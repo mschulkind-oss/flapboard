@@ -1,0 +1,641 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+	"github.com/mschulkind-oss/flapboard/internal/web"
+)
+
+// Options configures the HTTP + SSE server and embedded read-only Web UI.
+type Options struct {
+	TrustActorHeader  bool
+	DevMode           bool
+	DevWebDir         string
+	DisableWebUI      bool
+	HeartbeatInterval time.Duration
+}
+
+// Server exposes the flapboard HTTP/SSE API and embedded read-only Web UI.
+type Server struct {
+	hub    *hub.Hub
+	opts   Options
+	tokens []string
+	web    *web.Renderer
+	mux    *http.ServeMux
+}
+
+// New constructs a Server bound to h.
+func New(h *hub.Hub, opts Options) (*Server, error) {
+	if opts.HeartbeatInterval <= 0 {
+		opts.HeartbeatInterval = 20 * time.Second
+	}
+	tokens, err := h.Config().ResolveTokens()
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Server{
+		hub:    h,
+		opts:   opts,
+		tokens: tokens,
+		web:    web.NewRenderer(opts.DevMode, opts.DevWebDir),
+		mux:    http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s, nil
+}
+
+// Handler returns the root http.Handler.
+func (s *Server) Handler() http.Handler {
+	return s.mux
+}
+
+func (s *Server) registerRoutes() {
+	// Health is unauthenticated for liveness probes.
+	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
+
+	// Authenticated API routes.
+	s.mux.Handle("POST /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleCreateTicket)))
+	s.mux.Handle("GET /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleListTickets)))
+	s.mux.Handle("GET /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleGetTicket)))
+	s.mux.Handle("PATCH /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateTicket)))
+	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
+	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
+	s.mux.Handle("GET /v1/events", s.requireAuth(http.HandlerFunc(s.handleEvents)))
+	s.mux.Handle("POST /v1/admin/reindex", s.requireAuth(http.HandlerFunc(s.handleReindex)))
+
+	// Embedded read-only Web UI (enabled by default).
+	if !s.opts.DisableWebUI {
+		s.mux.HandleFunc("GET /{$}", s.handleWebBoard)
+		s.mux.HandleFunc("GET /tickets/{id}", s.handleWebTicket)
+		s.mux.HandleFunc("GET /static/style.css", s.handleWebCSS)
+		s.mux.HandleFunc("GET /ui/events", s.handleWebEvents)
+	}
+}
+
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		token := ""
+		if strings.HasPrefix(auth, "Bearer ") {
+			token = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		}
+		if !config.MatchToken(token, s.tokens) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) scopeProject(r *http.Request) string {
+	if !s.opts.TrustActorHeader {
+		return ""
+	}
+	return strings.TrimSpace(r.Header.Get("X-Scope-Project"))
+}
+
+func (s *Server) requireActor(w http.ResponseWriter, r *http.Request) (string, bool) {
+	actor := strings.TrimSpace(r.Header.Get("X-Actor"))
+	if actor == "" {
+		writeError(w, http.StatusBadRequest, "missing_actor", "X-Actor header is required on write endpoints")
+		return "", false
+	}
+	return actor, true
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	headSeq, _ := s.hub.HeadSeq()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "ok",
+		"epoch":      s.hub.Epoch(),
+		"head_seq":   headSeq,
+		"store_mode": "local",
+	})
+}
+
+type createTicketReq struct {
+	Project  string            `json:"project"`
+	Kind     string            `json:"kind"`
+	Title    string            `json:"title"`
+	Body     string            `json:"body"`
+	Priority string            `json:"priority"`
+	Labels   []string          `json:"labels"`
+	Assignee string            `json:"assignee"`
+	Context  map[string]string `json:"context"`
+}
+
+func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	var req createTicketReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+32*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if scope := s.scopeProject(r); scope != "" {
+		if req.Project == "" {
+			req.Project = scope
+		} else if req.Project != scope {
+			writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("scoped to project %q", scope))
+			return
+		}
+	}
+
+	created, replayed, err := s.hub.CreateTicket(hub.CreateTicketInput{
+		Project:        req.Project,
+		Kind:           req.Kind,
+		Title:          req.Title,
+		Body:           req.Body,
+		Priority:       req.Priority,
+		Labels:         req.Labels,
+		Assignee:       req.Assignee,
+		Context:        req.Context,
+		Actor:          actor,
+		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "create_failed", err.Error())
+		return
+	}
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, ticketResponse(created))
+}
+
+func (s *Server) handleListTickets(w http.ResponseWriter, r *http.Request) {
+	f, err := parseListFilter(r, s.scopeProject(r))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_filter", err.Error())
+		return
+	}
+	tickets, err := s.hub.ListTickets(f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_failed", err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(tickets))
+	for _, t := range tickets {
+		out = append(out, ticketResponse(t))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tickets": out})
+}
+
+func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	t, comments, err := s.hub.GetTicket(id, s.scopeProject(r))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "get_failed", err.Error())
+		return
+	}
+	if comments == nil {
+		comments = []model.Comment{}
+	}
+	writeJSON(w, http.StatusOK, model.TicketDetail{
+		Ticket:    t,
+		DisplayID: t.DisplayID(),
+		Comments:  comments,
+	})
+}
+
+type updateTicketReq struct {
+	Status       *string  `json:"status"`
+	Priority     *string  `json:"priority"`
+	Assignee     *string  `json:"assignee"`
+	Title        *string  `json:"title"`
+	Body         *string  `json:"body"`
+	AddLabels    []string `json:"add_labels"`
+	RemoveLabels []string `json:"remove_labels"`
+}
+
+func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	var req updateTicketReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+32*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
+		Status:       req.Status,
+		Priority:     req.Priority,
+		Assignee:     req.Assignee,
+		Title:        req.Title,
+		Body:         req.Body,
+		AddLabels:    req.AddLabels,
+		RemoveLabels: req.RemoveLabels,
+		Actor:        actor,
+		ScopeProject: s.scopeProject(r),
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "update_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ticketResponse(updated))
+}
+
+type addCommentReq struct {
+	Body string `json:"body"`
+}
+
+func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	var req addCommentReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+32*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	_, comment, replayed, err := s.hub.AddComment(r.PathValue("id"), hub.AddCommentInput{
+		Body:           req.Body,
+		Actor:          actor,
+		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+		ScopeProject:   s.scopeProject(r),
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "comment_failed", err.Error())
+		return
+	}
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, comment)
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	f, err := parseListFilter(r, s.scopeProject(r))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_filter", err.Error())
+		return
+	}
+	q := r.URL.Query().Get("q")
+	results, err := s.hub.SearchTickets(q, f)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "search_failed", err.Error())
+		return
+	}
+	if results == nil {
+		results = []model.SearchResult{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "streaming unsupported")
+		return
+	}
+
+	q := r.URL.Query()
+	ef := index.EventFilter{
+		Projects: q["project"],
+		Tickets:  q["ticket"],
+		Statuses: q["status"],
+		Kinds:    q["kind"],
+		Types:    q["type"],
+	}
+	if scope := s.scopeProject(r); scope != "" {
+		ef.Projects = []string{scope}
+	}
+
+	sinceRaw := strings.TrimSpace(q.Get("since"))
+	if sinceRaw == "" {
+		sinceRaw = strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	}
+	sinceEpoch, sinceSeq, hasSince, err := parseSince(sinceRaw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_since", err.Error())
+		return
+	}
+
+	sub, err := s.hub.Subscribe(r.Context(), ef, sinceEpoch, sinceSeq, hasSince)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "subscribe_failed", err.Error())
+		return
+	}
+	defer sub.Cancel()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	if sub.ResyncRequired {
+		payload, _ := json.Marshal(map[string]any{
+			"epoch":    sub.Epoch,
+			"head_seq": sub.HeadSeq,
+		})
+		_, _ = fmt.Fprintf(w, "event: resync_required\ndata: %s\n\n", payload)
+		flusher.Flush()
+	} else {
+		for _, ev := range sub.Replay {
+			writeSSEEvent(w, ev)
+		}
+		flusher.Flush()
+	}
+
+	ticker := time.NewTicker(s.opts.HeartbeatInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		case ev, open := <-sub.Live:
+			if !open {
+				return
+			}
+			writeSSEEvent(w, ev)
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleReindex(w http.ResponseWriter, _ *http.Request) {
+	epoch, count, err := s.hub.Reindex()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "reindex_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"epoch":   epoch,
+		"tickets": count,
+	})
+}
+
+func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	proj := strings.TrimSpace(q.Get("project"))
+	status := strings.TrimSpace(q.Get("status"))
+	kind := strings.TrimSpace(q.Get("kind"))
+	search := strings.TrimSpace(q.Get("q"))
+
+	f := index.ListFilter{Limit: 200}
+	if proj != "" {
+		f.Projects = []string{proj}
+	}
+	if status != "" {
+		f.Statuses = []string{status}
+	}
+	if kind != "" {
+		f.Kinds = []string{kind}
+	}
+
+	var rows []web.BoardRow
+	if search != "" {
+		res, err := s.hub.SearchTickets(search, f)
+		if err != nil {
+			http.Error(w, "search error: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		for _, item := range res {
+			rows = append(rows, web.BoardRow{
+				Ticket:    item.Ticket,
+				DisplayID: item.DisplayID,
+				Snippet:   item.Snippet,
+			})
+		}
+	} else {
+		tickets, err := s.hub.ListTickets(f)
+		if err != nil {
+			http.Error(w, "list error: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for _, tk := range tickets {
+			rows = append(rows, web.BoardRow{
+				Ticket:    tk,
+				DisplayID: tk.DisplayID(),
+			})
+		}
+	}
+
+	projects, _ := s.hub.ListProjects()
+	kinds := s.hub.Config().AllowedKinds(proj)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.web.RenderBoard(w, web.BoardData{
+		Projects:       projects,
+		Statuses:       model.ValidStatuses,
+		Kinds:          kinds,
+		SelectedProj:   proj,
+		SelectedStatus: status,
+		SelectedKind:   kind,
+		Query:          search,
+		Tickets:        rows,
+		TotalCount:     len(rows),
+	}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
+	t, comments, err := s.hub.GetTicket(r.PathValue("id"), "")
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.web.RenderTicket(w, t, comments); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleWebCSS(w http.ResponseWriter, _ *http.Request) {
+	css, err := s.web.ReadCSS()
+	if err != nil {
+		http.NotFound(w, nil)
+		return
+	}
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	_, _ = w.Write(css)
+}
+
+func (s *Server) handleWebEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	sub, err := s.hub.Subscribe(r.Context(), index.EventFilter{}, "", 0, false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer sub.Cancel()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprint(w, ": connected\n\n")
+	flusher.Flush()
+
+	ticker := time.NewTicker(s.opts.HeartbeatInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		case ev, open := <-sub.Live:
+			if !open {
+				return
+			}
+			payload, _ := json.Marshal(map[string]string{
+				"type":       ev.Type,
+				"ticket_id":  ev.TicketID,
+				"display_id": ev.DisplayID,
+			})
+			_, _ = fmt.Fprintf(w, "event: change\ndata: %s\n\n", payload)
+			flusher.Flush()
+		}
+	}
+}
+
+// IsLoopbackAddr reports whether bindAddr binds strictly to loopback (127.0.0.1, ::1, localhost).
+func IsLoopbackAddr(bindAddr string) bool {
+	host, _, err := net.SplitHostPort(bindAddr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func parseListFilter(r *http.Request, scopeProject string) (index.ListFilter, error) {
+	q := r.URL.Query()
+	f := index.ListFilter{
+		Projects: q["project"],
+		Statuses: q["status"],
+		Kinds:    q["kind"],
+		Labels:   q["label"],
+		Reporter: strings.TrimSpace(q.Get("reporter")),
+		Assignee: strings.TrimSpace(q.Get("assignee")),
+	}
+	if scopeProject != "" {
+		f.Projects = []string{scopeProject}
+	}
+	if lim := strings.TrimSpace(q.Get("limit")); lim != "" {
+		n, err := strconv.Atoi(lim)
+		if err != nil || n < 0 {
+			return index.ListFilter{}, fmt.Errorf("invalid limit %q", lim)
+		}
+		f.Limit = n
+	}
+	if us := strings.TrimSpace(q.Get("updated_since")); us != "" {
+		ts, err := time.Parse(time.RFC3339, us)
+		if err != nil {
+			return index.ListFilter{}, fmt.Errorf("invalid updated_since %q (expect RFC3339)", us)
+		}
+		f.UpdatedSince = &ts
+	}
+	return f, nil
+}
+
+func parseSince(raw string) (epoch string, seq int64, hasSince bool, err error) {
+	if raw == "" {
+		return "", 0, false, nil
+	}
+	if parts := strings.SplitN(raw, ":", 2); len(parts) == 2 {
+		n, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || n < 0 {
+			return "", 0, false, fmt.Errorf("invalid cursor %q", raw)
+		}
+		return parts[0], n, true, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 {
+		return "", 0, false, fmt.Errorf("invalid since sequence %q", raw)
+	}
+	return "", n, true, nil
+}
+
+func writeSSEEvent(w http.ResponseWriter, ev model.Event) {
+	data, _ := json.Marshal(ev)
+	_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.Cursor(), ev.Type, data)
+}
+
+func ticketResponse(t model.Ticket) map[string]any {
+	labels := t.Labels
+	if labels == nil {
+		labels = []string{}
+	}
+	return map[string]any{
+		"id":           t.ID,
+		"slug":         t.Slug,
+		"display_id":   t.DisplayID(),
+		"project":      t.Project,
+		"kind":         t.Kind,
+		"title":        t.Title,
+		"body":         t.Body,
+		"status":       t.Status,
+		"priority":     t.Priority,
+		"labels":       labels,
+		"reporter":     t.Reporter,
+		"assignee":     t.Assignee,
+		"context":      t.Context,
+		"external_ref": t.ExternalRef,
+		"created_at":   t.CreatedAt,
+		"updated_at":   t.UpdatedAt,
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{
+		"code":  code,
+		"error": msg,
+	})
+}

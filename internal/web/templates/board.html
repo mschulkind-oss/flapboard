@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>flapboard</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <a href="/" class="logo">
+        <span class="flap">F</span><span class="flap">L</span><span class="flap">A</span><span class="flap">P</span><span class="flap">B</span><span class="flap">O</span><span class="flap">A</span><span class="flap">R</span><span class="flap">D</span>
+      </a>
+      <span class="subtitle">read-only board</span>
+      {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
+    </div>
+    <div class="live-indicator" title="Live SSE updates">
+      <span class="dot" id="live-dot"></span>
+      <span id="live-label">LIVE</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <form class="filters" method="get" action="/">
+      <input type="search" name="q" value="{{.Query}}" placeholder="Search titles, bodies, comments (FTS5)..." class="search-input">
+      <select name="project" aria-label="Project">
+        <option value="">All projects</option>
+        {{range .Projects}}
+        <option value="{{.}}" {{if eq . $.SelectedProj}}selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+      <select name="status" aria-label="Status">
+        <option value="">All statuses</option>
+        {{range .Statuses}}
+        <option value="{{.}}" {{if eq . $.SelectedStatus}}selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+      <select name="kind" aria-label="Kind">
+        <option value="">All kinds</option>
+        {{range .Kinds}}
+        <option value="{{.}}" {{if eq . $.SelectedKind}}selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+      <button type="submit" class="btn">Filter</button>
+      {{if or .Query .SelectedProj .SelectedStatus .SelectedKind}}
+      <a href="/" class="btn btn-muted">Reset</a>
+      {{end}}
+    </form>
+
+    <section class="board">
+      <div class="board-head">
+        <span>TICKET</span>
+        <span>STATUS</span>
+        <span>KIND</span>
+        <span>TITLE</span>
+        <span>UPDATED</span>
+      </div>
+      {{if .Tickets}}
+        {{range .Tickets}}
+        <a class="board-row" href="/tickets/{{.DisplayID}}">
+          <span class="cell-id">
+            <span class="ticket-id">{{.Ticket.ID}}</span>
+            <span class="ticket-slug">{{.Ticket.Slug}}</span>
+          </span>
+          <span><span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span></span>
+          <span><span class="kind-chip">{{.Ticket.Kind}}</span></span>
+          <span class="cell-title">
+            <span class="title-text">{{.Ticket.Title}}</span>
+            {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
+            {{if .Ticket.Labels}}
+            <span class="labels">
+              {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+            </span>
+            {{end}}
+          </span>
+          <span class="cell-time">{{fmtTime .Ticket.UpdatedAt}}</span>
+        </a>
+        {{end}}
+      {{else}}
+        <div class="empty">
+          No tickets match the current filter. File one with <code>flapboard file --project &lt;name&gt; --title "..."</code>.
+        </div>
+      {{end}}
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const dot = document.getElementById("live-dot");
+      const label = document.getElementById("live-label");
+      if (!window.EventSource) return;
+      const es = new EventSource("/ui/events");
+      es.onopen = () => { dot.classList.add("connected"); label.textContent = "LIVE"; };
+      es.onerror = () => { dot.classList.remove("connected"); label.textContent = "RECONNECTING"; };
+      es.addEventListener("change", () => { window.location.reload(); });
+    })();
+  </script>
+</body>
+</html>

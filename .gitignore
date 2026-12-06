@@ -1,0 +1,20 @@
+# Build artifacts
+/flapboard
+/bin/
+/dist/
+/tmp/
+
+# Local SQLite databases & dev stores
+*.db
+*.db-shm
+*.db-wal
+.flapboard-dev/
+
+# Per-machine jail overrides (auto-merged over committed yolo-jail.toml)
+yolo-jail.local.toml
+yolo-jail.local.jsonc
+
+# Editor & OS files
+.DS_Store
+*.swp
+*.swo

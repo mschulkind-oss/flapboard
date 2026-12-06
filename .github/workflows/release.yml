@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  update-homebrew:
+    runs-on: ubuntu-latest
+    needs: goreleaser
+    steps:
+      - name: Update Homebrew formula
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          VERSION="${TAG#v}"
+          TARBALL="https://github.com/mschulkind-oss/flapboard/archive/refs/tags/${TAG}.tar.gz"
+          SHA256=$(curl -sL "$TARBALL" | sha256sum | cut -d' ' -f1)
+
+          cat > flapboard.rb <<FORMULA
+          class Flapboard < Formula
+            desc "Lightweight, local-first, cross-agent ticketing and feedback hub"
+            homepage "https://github.com/mschulkind-oss/flapboard"
+            url "${TARBALL}"
+            sha256 "${SHA256}"
+            license "Apache-2.0"
+
+            depends_on "go" => :build
+
+            def install
+              ldflags = %W[
+                -s -w
+                -X github.com/mschulkind-oss/flapboard/internal/cli.Version=#{version}
+              ]
+              system "go", "build", *std_go_args(ldflags:), "./cmd/flapboard"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/flapboard version")
+            end
+          end
+          FORMULA
+
+          sed -i 's/^          //' flapboard.rb
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/mschulkind-oss/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp flapboard.rb tap/Formula/flapboard.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/flapboard.rb
+          git commit -m "flapboard ${VERSION}"
+          git push

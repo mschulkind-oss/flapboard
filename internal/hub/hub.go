@@ -1,0 +1,467 @@
+package hub
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/cskr/pubsub/v2"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+const eventTopic = "events"
+
+// CreateTicketInput holds parameters for filing a new ticket.
+type CreateTicketInput struct {
+	Project        string
+	Kind           string
+	Title          string
+	Body           string
+	Priority       string
+	Labels         []string
+	Assignee       string
+	Context        map[string]string
+	Actor          string
+	IdempotencyKey string
+}
+
+// UpdateTicketInput holds partial update fields for a ticket.
+type UpdateTicketInput struct {
+	Status       *string
+	Priority     *string
+	Assignee     *string
+	Title        *string
+	Body         *string
+	AddLabels    []string
+	RemoveLabels []string
+	Actor        string
+	ScopeProject string
+}
+
+// AddCommentInput holds parameters for appending a comment.
+type AddCommentInput struct {
+	Body           string
+	Actor          string
+	IdempotencyKey string
+	ScopeProject   string
+}
+
+// Hub coordinates canonical Markdown storage, ephemeral SQLite indexing, and live pub/sub.
+type Hub struct {
+	cfg    *config.Config
+	store  *store.MarkdownStore
+	index  *index.Index
+	bus    *pubsub.PubSub[string, model.Event]
+	busMu  sync.Mutex
+	closed bool
+}
+
+// New creates a Hub and automatically populates an empty SQLite index from canonical Markdown files.
+func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, error) {
+	h := &Hub{
+		cfg:   cfg,
+		store: st,
+		index: idx,
+		bus:   pubsub.New[string, model.Event](64),
+	}
+
+	count, err := idx.TicketCount()
+	if err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		bundles, err := st.LoadAll()
+		if err != nil {
+			return nil, fmt.Errorf("initial store scan: %w", err)
+		}
+		if len(bundles) > 0 {
+			if _, _, err := idx.Rebuild(bundles); err != nil {
+				return nil, fmt.Errorf("initial reindex: %w", err)
+			}
+		}
+	}
+	return h, nil
+}
+
+// Close shuts down the pub/sub broker and SQLite index.
+func (h *Hub) Close() error {
+	h.busMu.Lock()
+	alreadyClosed := h.closed
+	h.closed = true
+	h.busMu.Unlock()
+	if !alreadyClosed {
+		h.bus.Shutdown()
+	}
+	return h.index.Close()
+}
+
+// Config returns the active hub config.
+func (h *Hub) Config() *config.Config { return h.cfg }
+
+// Store returns the canonical Markdown store.
+func (h *Hub) Store() *store.MarkdownStore { return h.store }
+
+// Index returns the SQLite index.
+func (h *Hub) Index() *index.Index { return h.index }
+
+// Epoch returns the current SQLite epoch UUID.
+func (h *Hub) Epoch() string { return h.index.Epoch() }
+
+// HeadSeq returns the latest event sequence number.
+func (h *Hub) HeadSeq() (int64, error) { return h.index.HeadSeq() }
+
+// CreateTicket validates, persists to Markdown first, updates SQLite + FTS5, and publishes an event.
+// Returns (ticket, replayedFromIdempotency, err).
+func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
+	if strings.TrimSpace(in.Actor) == "" {
+		return model.Ticket{}, false, fmt.Errorf("actor is required")
+	}
+	if strings.TrimSpace(in.Title) == "" {
+		return model.Ticket{}, false, fmt.Errorf("title is required")
+	}
+	if err := h.cfg.ValidateProject(in.Project); err != nil {
+		return model.Ticket{}, false, err
+	}
+	if in.Kind == "" {
+		in.Kind = h.cfg.AllowedKinds(in.Project)[0]
+	}
+	if err := h.cfg.ValidateKind(in.Project, in.Kind); err != nil {
+		return model.Ticket{}, false, err
+	}
+	if in.Priority == "" {
+		in.Priority = "normal"
+	}
+	if !model.IsValidPriority(in.Priority) {
+		return model.Ticket{}, false, fmt.Errorf("invalid priority %q", in.Priority)
+	}
+
+	if in.IdempotencyKey != "" {
+		resType, resID, ok, err := h.index.LookupIdempotency(in.IdempotencyKey)
+		if err != nil {
+			return model.Ticket{}, false, err
+		}
+		if ok && resType == "ticket" {
+			existing, _, err := h.index.GetTicket(resID)
+			if err == nil {
+				return existing, true, nil
+			}
+		}
+	}
+
+	created, err := h.store.CreateTicket(model.Ticket{
+		Project:  in.Project,
+		Kind:     in.Kind,
+		Title:    strings.TrimSpace(in.Title),
+		Body:     in.Body,
+		Status:   "open",
+		Priority: in.Priority,
+		Labels:   dedupeStrings(in.Labels),
+		Reporter: in.Actor,
+		Assignee: in.Assignee,
+		Context:  in.Context,
+	})
+	if err != nil {
+		return model.Ticket{}, false, err
+	}
+
+	ev, err := h.index.UpsertTicketAndEvent(created, model.Event{
+		Type:      "ticket.created",
+		Project:   created.Project,
+		TicketID:  created.ID,
+		DisplayID: created.DisplayID(),
+		Status:    created.Status,
+		Kind:      created.Kind,
+		Actor:     in.Actor,
+		Payload: map[string]any{
+			"title":    created.Title,
+			"priority": created.Priority,
+		},
+	}, in.IdempotencyKey)
+	if err != nil {
+		return model.Ticket{}, false, fmt.Errorf("index ticket after disk write (run reindex): %w", err)
+	}
+
+	h.bus.TryPub(ev, eventTopic)
+	return created, false, nil
+}
+
+// UpdateTicket mutates canonical Markdown first, updates SQLite + FTS5, and publishes an event.
+func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error) {
+	if strings.TrimSpace(in.Actor) == "" {
+		return model.Ticket{}, fmt.Errorf("actor is required")
+	}
+	if in.Status != nil && !model.IsValidStatus(*in.Status) {
+		return model.Ticket{}, fmt.Errorf("invalid status %q", *in.Status)
+	}
+	if in.Priority != nil && !model.IsValidPriority(*in.Priority) {
+		return model.Ticket{}, fmt.Errorf("invalid priority %q", *in.Priority)
+	}
+
+	existing, _, err := h.GetTicket(id, in.ScopeProject)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	oldStatus := existing.Status
+
+	updated, err := h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
+		if in.Status != nil {
+			t.Status = *in.Status
+		}
+		if in.Priority != nil {
+			t.Priority = *in.Priority
+		}
+		if in.Assignee != nil {
+			t.Assignee = *in.Assignee
+		}
+		if in.Title != nil && strings.TrimSpace(*in.Title) != "" {
+			t.Title = strings.TrimSpace(*in.Title)
+		}
+		if in.Body != nil {
+			t.Body = *in.Body
+		}
+		if len(in.AddLabels) > 0 {
+			t.Labels = dedupeStrings(append(t.Labels, in.AddLabels...))
+		}
+		if len(in.RemoveLabels) > 0 {
+			var filtered []string
+			for _, l := range t.Labels {
+				if !slices.Contains(in.RemoveLabels, l) {
+					filtered = append(filtered, l)
+				}
+			}
+			t.Labels = filtered
+		}
+		return nil
+	})
+	if err != nil {
+		return model.Ticket{}, err
+	}
+
+	evType := "ticket.updated"
+	payload := map[string]any{"title": updated.Title}
+	if updated.Status != oldStatus {
+		evType = "ticket.status_changed"
+		payload["from"] = oldStatus
+		payload["to"] = updated.Status
+	}
+
+	ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+		Type:      evType,
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     in.Actor,
+		Payload:   payload,
+	}, "")
+	if err != nil {
+		return model.Ticket{}, fmt.Errorf("index update after disk write (run reindex): %w", err)
+	}
+
+	h.bus.TryPub(ev, eventTopic)
+	return updated, nil
+}
+
+// AddComment appends a comment to canonical Markdown first, updates SQLite + FTS5, and publishes an event.
+func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Comment, bool, error) {
+	if strings.TrimSpace(in.Actor) == "" {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("actor is required")
+	}
+	if strings.TrimSpace(in.Body) == "" {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("comment body is required")
+	}
+
+	existing, _, err := h.GetTicket(id, in.ScopeProject)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, false, err
+	}
+
+	if in.IdempotencyKey != "" {
+		resType, resID, ok, err := h.index.LookupIdempotency(in.IdempotencyKey)
+		if err != nil {
+			return model.Ticket{}, model.Comment{}, false, err
+		}
+		if ok && resType == "comment" {
+			c, err := h.index.GetComment(resID)
+			if err == nil && c.TicketID == existing.ID {
+				return existing, c, true, nil
+			}
+		}
+	}
+
+	updated, comment, err := h.store.AddComment(existing.ID, in.Actor, in.Body)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, false, err
+	}
+
+	ev, err := h.index.AddCommentAndEvent(updated, comment, model.Event{
+		Type:      "comment.created",
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     in.Actor,
+		Payload: map[string]any{
+			"comment_id": comment.ID,
+		},
+	}, in.IdempotencyKey)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("index comment after disk write (run reindex): %w", err)
+	}
+
+	h.bus.TryPub(ev, eventTopic)
+	return updated, comment, false, nil
+}
+
+// GetTicket retrieves a ticket + comments, enforcing optional project scope (404 on mismatch).
+func (h *Hub) GetTicket(id, scopeProject string) (model.Ticket, []model.Comment, error) {
+	t, comments, err := h.index.GetTicket(id)
+	if err != nil {
+		return model.Ticket{}, nil, err
+	}
+	if scopeProject != "" && t.Project != scopeProject {
+		return model.Ticket{}, nil, store.ErrNotFound
+	}
+	return t, comments, nil
+}
+
+// ListTickets lists tickets matching f.
+func (h *Hub) ListTickets(f index.ListFilter) ([]model.Ticket, error) {
+	return h.index.ListTickets(f)
+}
+
+// SearchTickets performs FTS5 search with structured filters.
+func (h *Hub) SearchTickets(query string, f index.ListFilter) ([]model.SearchResult, error) {
+	return h.index.SearchTickets(query, f)
+}
+
+// ListProjects returns sorted distinct project slugs.
+func (h *Hub) ListProjects() ([]string, error) {
+	return h.index.ListProjects()
+}
+
+// Reindex rebuilds SQLite + FTS5 from canonical Markdown files on disk.
+func (h *Hub) Reindex() (string, int, error) {
+	bundles, err := h.store.LoadAll()
+	if err != nil {
+		return "", 0, err
+	}
+	return h.index.Rebuild(bundles)
+}
+
+// Subscription represents a gapless catch-up + live SSE stream subscription.
+type Subscription struct {
+	Replay         []model.Event
+	ResyncRequired bool
+	Epoch          string
+	HeadSeq        int64
+	Live           <-chan model.Event
+	Cancel         func()
+}
+
+// Subscribe performs gapless catch-up: subscribes to pub/sub first, then queries SQLite events.
+func (h *Hub) Subscribe(ctx context.Context, f index.EventFilter, sinceEpoch string, sinceSeq int64, hasSince bool) (*Subscription, error) {
+	rawCh := h.bus.Sub(eventTopic)
+	outCh := make(chan model.Event, 64)
+
+	curEpoch := h.index.Epoch()
+	headSeq, err := h.index.HeadSeq()
+	if err != nil {
+		h.bus.Unsub(rawCh, eventTopic)
+		return nil, err
+	}
+
+	var replay []model.Event
+	resyncRequired := false
+	maxReplayedSeq := sinceSeq
+
+	if hasSince {
+		if sinceEpoch != "" && sinceEpoch != curEpoch {
+			resyncRequired = true
+			maxReplayedSeq = headSeq
+		} else {
+			replay, err = h.index.EventsSince(sinceSeq, f)
+			if err != nil {
+				h.bus.Unsub(rawCh, eventTopic)
+				return nil, err
+			}
+			for _, ev := range replay {
+				if ev.Seq > maxReplayedSeq {
+					maxReplayedSeq = ev.Seq
+				}
+			}
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(outCh)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case ev, ok := <-rawCh:
+				if !ok {
+					return
+				}
+				if hasSince && ev.Epoch == curEpoch && ev.Seq <= maxReplayedSeq {
+					continue
+				}
+				if !f.Matches(ev) {
+					continue
+				}
+				select {
+				case outCh <- ev:
+				case <-ctx.Done():
+					return
+				case <-done:
+					return
+				}
+			}
+		}
+	}()
+
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			close(done)
+			h.busMu.Lock()
+			isClosed := h.closed
+			h.busMu.Unlock()
+			if !isClosed {
+				h.bus.Unsub(rawCh, eventTopic)
+			}
+		})
+	}
+
+	return &Subscription{
+		Replay:         replay,
+		ResyncRequired: resyncRequired,
+		Epoch:          curEpoch,
+		HeadSeq:        headSeq,
+		Live:           outCh,
+		Cancel:         cancel,
+	}, nil
+}
+
+func dedupeStrings(in []string) []string {
+	var out []string
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" || slices.Contains(out, s) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}

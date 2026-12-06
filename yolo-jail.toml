@@ -1,0 +1,10 @@
+# Generic contributor dev-environment config for flapboard.
+# Machine-specific overrides (mounts, env, ports, loopholes) belong in
+# yolo-jail.local.toml (gitignored and auto-merged over this file).
+[install]
+nix = [
+  "go",       # Go toolchain (CGO/gcc not needed: pure-Go modernc.org/sqlite)
+  "just",     # Universal task runner (check, check-ci, dev, build)
+  "go-tools", # Provides staticcheck enforced by `just lint` and `just check-ci`
+  "air",      # Live-reload runner used by `just dev` for Go + embedded Web UI
+]
