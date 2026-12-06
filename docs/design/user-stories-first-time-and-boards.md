@@ -1,7 +1,7 @@
 ---
 title: "User Stories: First-Time Experience and Multi-Project Boards"
 status: draft
-next: "Rule OQ-1 through OQ-4 to decide whether to add project listing, typo guards, and default open-only board filtering."
+next: "Rule OQ-2 and OQ-3 (doctor client mode and default open-only board filter)."
 depends-on:
   - ./founding.md
 ---
@@ -217,24 +217,18 @@ This document explores what happens when humans and agents encounter `flapboard`
 
 ---
 
+## Decision Ledger
+
+| ID | Decision | Settled |
+|---|---|---|
+| `OQ-1` | **No implicit project auto-creation.** Filing with `--project <slug>` refuses unadopted projects; omitting `--project` routes into the built-in `inbox` holding queue; `flapboard adopt <slug>` creates `<store>/<slug>/project.yaml`, and `flapboard move <id> --to <project>` routes tickets while preserving old IDs in `aliases`. (Folded into [founding.md](founding.md).) | 2026-12-06 |
+| `OQ-4` | **Add `flapboard projects` (`GET /v1/projects`)** returning adopted projects (`slug`, `display_name`, `description`, `id_prefix`, `kinds`, open/total counts) so humans, agents, and triage prompts align on project names effortlessly. (Folded into [founding.md](founding.md).) | 2026-12-06 |
+
+---
+
 ## Open Questions
 
-1. 💬 **OQ-1: How should `flapboard` handle project creation vs. typo protection on `file`?**
-
-   Maya filed feature requests for 3 existing projects and 1 brand-new project (`polyclav`), then accidentally mistyped `polycalv` and silently created a 5th ghost board. Open-by-default creation makes onboarding a 4th project effortless, while strict `allow_projects` stops typos at the cost of manual config edits.
-
-   - **A — Keep open-by-default, add `flapboard projects` + a `--create-project` / typo-warning UX later only if needed.** Zero friction for new projects; occasional typos are cleaned up manually.
-   - **B — Keep open-by-default on the API, but have `flapboard file` warn/prompt (or require `--new-project` in interactive TTYs) when a project has 0 existing tickets.** Preserves zero-friction automation while catching human typos at the CLI.
-   - **C — Require `allow_projects` or explicit `flapboard project create <slug>` before filing.** Eliminates ghost boards, but adds a mandatory setup step for every new project.
-
-   <!-- vantage: question id=OQ-1 leaning="Option B (or A with a `flapboard projects` command): keep the API open-by-default so new projects work on first ticket, and catch human typos in the CLI." -->
-
-   _Leaning:_ Option B (or A with a `flapboard projects` command): keep the API open-by-default so new projects work on first ticket, and catch human typos in the CLI.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
-2. 💬 **OQ-2: Should `flapboard doctor` support client-mode health checks inside sandboxes?**
+1. 💬 **OQ-2: Should `flapboard doctor` support client-mode health checks inside sandboxes?**
 
    Sam ran `flapboard doctor` inside a jail and hit a missing `~/.config/flapboard/config.yaml` error because `doctor` assumes host mode. Inside a sandbox, `FLAPBOARD_URL` is set and the local config does not exist.
 
@@ -248,7 +242,7 @@ This document explores what happens when humans and agents encounter `flapboard`
    **Answer:**
    > _(empty — fill in when decided)_
 
-3. 💬 **OQ-3: Should the default board (`GET /`) hide `resolved` / `closed` / `wontfix` tickets unless requested?**
+2. 💬 **OQ-3: Should the default board (`GET /`) hide `resolved` / `closed` / `wontfix` tickets unless requested?**
 
    Derek filed 12 tickets and closed 9; on Monday morning his 3 open tickets are buried among the 9 closed ones on `GET /`.
 
@@ -258,20 +252,6 @@ This document explores what happens when humans and agents encounter `flapboard`
    <!-- vantage: question id=OQ-3 leaning="Option A: default the human board to active statuses with an explicit 'All / Closed' option, matching how issue trackers stay scannable." -->
 
    _Leaning:_ Option A: default the human board to active statuses with an explicit 'All / Closed' option, matching how issue trackers stay scannable.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
-4. 💬 **OQ-4: Should `flapboard` expose `flapboard projects` (`GET /v1/projects`) for agent discovery?**
-
-   Kai wanted to check existing project slugs before filing (`tillr` vs `tillr-cli`) and had to run an unfiltered `flapboard list` instead.
-
-   - **A — Add `GET /v1/projects` and `flapboard projects`** returning project slugs with open/total ticket counts.
-   - **B — Defer** and rely on `flapboard list` / `flapboard search`.
-
-   <!-- vantage: question id=OQ-4 leaning="Option A: small, cheap endpoint and CLI command that prevents duplicate/misnamed project slugs." -->
-
-   _Leaning:_ Option A: small, cheap endpoint and CLI command that prevents duplicate/misnamed project slugs.
 
    **Answer:**
    > _(empty — fill in when decided)_

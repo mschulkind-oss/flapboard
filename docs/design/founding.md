@@ -142,16 +142,21 @@ Each configured project runs in one of two storage modes (v1 ships Local Mode; E
 
 - Canonical state lives as **plain Markdown files with YAML frontmatter** in a **separate private directory** configured on the host (e.g., `~/.local/share/flapboard/store/` or a `swarf`-managed directory).
 - Local ticket files are **never** stored inside a target OSS project's Git repository.
-- **Directory layout [Decided / Builder call]:** One directory per ticket using the full slugged display ID (`<ID>-<slug>`), with separate immutable files for comments:
+- **Directory layout [Decided / Builder call]:** One directory per adopted project (with a canonical `project.yaml` metadata file), plus a built-in `inbox` holding queue for untargeted tickets. Inside each project, one directory per ticket using the full slugged display ID (`<ID>-<slug>`), with separate immutable files for comments:
   ```text
   <store>/
+    inbox/                              # Built-in holding queue (when --project is omitted)
+      INBOX-42-audio-device-busy/
+        ticket.md
     <project>/
+      project.yaml                      # slug, display_name, description, id_prefix, kinds
       TILLR-14-sse-reconnect-drops/
-        ticket.md                       # YAML frontmatter + Markdown body
+        ticket.md                       # YAML frontmatter + Markdown body (includes aliases on move)
         comments/
           20261206T005000Z-<ulid>.md    # YAML frontmatter (id, author, created_at) + Markdown body
   ```
   Writes use atomic temp-file + `rename` so a crash or concurrent sync never observes a half-written file.
+- **No implicit project creation [Decided]:** Projects are never auto-created on `file`. Filing with `--project <slug>` requires `<slug>` to be adopted via `flapboard adopt <slug>` (returning a clear error otherwise). Omitting `--project` files into the built-in `inbox` holding queue, where a triage workflow (`tillr` `-p` or human) or a later `flapboard adopt` / `flapboard move` routes items to their destination project.
 - **Write ordering [Proposal / Builder call]:** Canonical files are always written *before* SQLite. On a mutation, the hub acquires a per-ticket (or per-project on create) mutex, atomically writes `ticket.md` or the new comment file, then updates SQLite + appends to `events` + publishes to the in-process pub/sub bus. If the SQLite step fails after the file write succeeds, the hub returns an error and flags/triggers a reindex so SQLite reconciles with disk state.
 - **Companion sync (`swarf`):** Local stores assume single-writer or sync-between-sessions (simultaneous multi-machine writes go through a single hub over HTTP or an external tracker). When remote changes arrive via `swarf`, an `on_pull` hook calls `POST /v1/admin/reindex` (or `flapboard reindex`).
 
@@ -178,7 +183,8 @@ Each configured project runs in one of two storage modes (v1 ships Local Mode; E
 | :--- | :--- | :--- |
 | `id` | string | Canonical sequential ID (`TILLR-14`). |
 | `slug` | string | Auto-generated short title slug (`sse-reconnect-drops`). Display ID is `<id>-<slug>`. |
-| `project` | string | Lowercase slug (e.g., `tillr`, `yolo-jail`). Open by default in v1 (optional allowlist in hub config). |
+| `project` | string | **[Decided]** Lowercase slug of an adopted project (e.g., `tillr`, `family`, `coloring-books`), or built-in `inbox` when omitted on `file`. Never auto-created implicitly. |
+| `aliases` | `[]string` (optional) | Prior canonical IDs preserved across `flapboard move` (e.g., `["INBOX-42"]`) so old links and references continue resolving cleanly. |
 | `kind` | string | **[Decided]** Defaults to `bug \| feature \| idea \| question \| task`. Projects may optionally configure a custom `kinds` list in hub config. |
 | `title` | string | Single-line summary. |
 | `body` | string | Markdown description (inline repros/logs up to 256 KB; no binary attachments in v1). |
@@ -210,7 +216,7 @@ Each configured project runs in one of two storage modes (v1 ships Local Mode; E
 
 #### Append-Only Event Log and Built-In Pub/Sub Watch [Decided]
 
-- **Event log:** Every state change (`ticket.created`, `ticket.updated`, `ticket.status_changed`, `comment.created`, `sync.external_updated`) writes an immutable row to SQLite `events` with monotonically increasing `seq`, `epoch` (UUID generated when `flapboard.db` is created or rebuilt), `type`, `project`, `ticket_id`, `actor`, `timestamp`, and compact JSON `payload`.
+- **Event log:** Every state change (`ticket.created`, `ticket.updated`, `ticket.status_changed`, `ticket.moved`, `comment.created`, `sync.external_updated`) writes an immutable row to SQLite `events` with monotonically increasing `seq`, `epoch` (UUID generated when `flapboard.db` is created or rebuilt), `type`, `project`, `ticket_id`, `actor`, `timestamp`, and compact JSON `payload`.
 - **In-process pub/sub:** After committing the canonical write and SQLite transaction, the hub publishes the event to an existing lightweight Go pub/sub library.
 - **Transport:** Server-Sent Events (SSE) over `GET /v1/events`, supporting `Last-Event-ID` and `since=<epoch>:<seq>`.
 - **Filtering:** Repeatable query params `project`, `ticket`, `status`, `kind`, `type`, plus `since`. Filters on `status` and `kind` evaluate against the ticket's current state at emission time.
@@ -222,7 +228,7 @@ Each configured project runs in one of two storage modes (v1 ships Local Mode; E
 
 A single Go binary serves all roles:
 - **Host daemon / admin commands:** `flapboard init`, `flapboard serve`, `flapboard reindex`, `flapboard doctor`.
-- **Client CLI commands (run inside sandboxes or on host):** `file`, `comment`, `show`, `list`, `search`, `update`, `watch`.
+- **Client CLI commands (run inside sandboxes or on host):** `file`, `comment`, `show`, `list`, `search`, `update`, `move`, `adopt`, `projects`, `watch`.
 
 #### Configuration & Environment [Proposal / Builder call]
 
@@ -237,7 +243,10 @@ A single Go binary serves all roles:
 
 | Command | Purpose | Key Flags / Behavior |
 | :--- | :--- | :--- |
-| `flapboard file` | Create a new ticket. | `--project`, `--kind`, `--title`, `--body` (or `--body-file` / stdin), `--label` (repeatable), `--priority`, `--context key=val` (repeatable), `--as`. Prints display ID (`TILLR-14-sse-reconnect-drops`) or JSON. |
+| `flapboard file` | Create a new ticket. | `--project` (optional; omits into `inbox`; refuses unadopted slugs), `--kind`, `--title`, `--body` (or `--body-file` / stdin), `--label` (repeatable), `--priority`, `--context key=val` (repeatable), `--as`. Prints display ID (`TILLR-14-sse-reconnect-drops`) or JSON. |
+| `flapboard adopt <slug>` | Register/adopt a new project (`project.yaml`). | `--name`, `--description`, `--prefix`, `--kind` (repeatable), `--from-inbox <query>`, `--as`. |
+| `flapboard projects` | List adopted projects (and `inbox`) with metadata & counts. | `--json`. Gives callers/prompts the full project directory before filing or routing. |
+| `flapboard move <id>` | Move a ticket to another adopted project. | `--to <project>`, `--as`. Reassigns sequential ID, preserves old ID in `aliases`, emits `ticket.moved`. |
 | `flapboard comment <id>` | Append a comment or repro. | Accepts `TILLR-14` or `TILLR-14-<slug>`. `--body` (or `--body-file` / stdin), `--as`. |
 | `flapboard show <id>` | Display full ticket and comment thread. | `--comments=true` (default), `--json`. |
 | `flapboard list` | List tickets matching filters. | `--project`, `--status`, `--kind`, `--label`, `--reporter`, `--assignee`, `--limit`, `--updated-since`. |
@@ -254,10 +263,13 @@ A single Go binary serves all roles:
 - **Idempotent writes (`Idempotency-Key`):** `POST /v1/tickets` and `POST /v1/tickets/{id}/comments` honor an optional `Idempotency-Key` header via SQLite deduplication so retrying gateways never create duplicates.
 - **Endpoints:**
   - `GET /v1/health` — liveness + current `epoch` + store mode.
-  - `POST /v1/tickets` — create ticket.
+  - `GET /v1/projects` — list adopted projects (and `inbox`) with metadata and open/total counts.
+  - `POST /v1/projects` — adopt a new project (`project.yaml`).
+  - `POST /v1/tickets` — create ticket (defaults to `inbox` when `project` is omitted; `404` on unadopted `project`).
   - `GET /v1/tickets` — filtered list.
-  - `GET /v1/tickets/{id}` — ticket + comments (accepts `TILLR-14` or `TILLR-14-<slug>`).
+  - `GET /v1/tickets/{id}` — ticket + comments (accepts `TILLR-14`, `TILLR-14-<slug>`, or moved-from alias like `INBOX-42`).
   - `PATCH /v1/tickets/{id}` — partial update.
+  - `POST /v1/tickets/{id}/move` — move ticket to another adopted project, recording prior ID in `aliases`.
   - `POST /v1/tickets/{id}/comments` — append comment.
   - `GET /v1/search?q=...` — FTS5 search + structured filters.
   - `GET /v1/events` — SSE event stream.
@@ -279,7 +291,7 @@ A single Go binary serves all roles:
 None of these connectors are required for v1 to ship, but v1 preserves their exact seams:
 
 1. **Optional Authz / Gating Gateway:** Sits in front as a reverse proxy using `--trust-actor-header`, `X-Actor`, `X-Scope-Project`, and `Idempotency-Key`.
-2. **Execution Queue Connector (`tillr`):** External process watching SSE events (`status=triaged` / `label=ready`) to enqueue work and posting status/commit updates back via CLI/HTTP.
+2. **Execution Queue & Triage Connector (`tillr`):** External process watching SSE events (`status=triaged` / `label=ready`) to enqueue work and posting status/commit updates back via CLI/HTTP — as well as an optional standalone `-p` triage invocation watching `project=inbox, status=open` to route unassigned items using `flapboard projects` + `flapboard move`.
 3. **External Two-Way Sync Adapters (`SyncAdapter`):** Internal Go interface (`Pull`, `PushTicket`, `PushComment`) + `external_ref` on tickets for future GitHub Issues, Forgejo, or Jira backends.
 
 ---
