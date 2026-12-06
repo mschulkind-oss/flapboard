@@ -1,0 +1,9 @@
+name = "flapboard"
+description = "Cross-agent ticketing and feedback hub CLI and agent workflow skill."
+
+[[program]]
+bin = "flapboard"
+via = "pack"
+from = "."
+build = "go build -o bin/flapboard ./cmd/flapboard"
+run = "bin/flapboard"

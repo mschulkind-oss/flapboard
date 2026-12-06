@@ -1,0 +1,5 @@
+[tools]
+go = "latest"
+just = "latest"
+"go:honnef.co/go/tools/cmd/staticcheck" = "latest"
+"go:github.com/air-verse/air" = "latest"

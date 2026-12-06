@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.DisplayID}} — flapboard</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <a href="/" class="logo">
+        <span class="flap">F</span><span class="flap">L</span><span class="flap">A</span><span class="flap">P</span><span class="flap">B</span><span class="flap">O</span><span class="flap">A</span><span class="flap">R</span><span class="flap">D</span>
+      </a>
+      <span class="subtitle"><a href="/?project={{.Ticket.Project}}">{{.Ticket.Project}}</a> / {{.Ticket.ID}}</span>
+      {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
+    </div>
+    <a href="/" class="btn btn-muted">← Back to board</a>
+  </header>
+
+  <main class="container detail">
+    <article class="card">
+      <div class="detail-head">
+        <div class="detail-id-row">
+          <span class="ticket-id">{{.Ticket.ID}}</span>
+          <span class="ticket-slug">{{.Ticket.Slug}}</span>
+          <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+          <span class="kind-chip">{{.Ticket.Kind}}</span>
+          <span class="priority-chip">{{.Ticket.Priority}}</span>
+        </div>
+        <h1>{{.Ticket.Title}}</h1>
+        <div class="meta-line">
+          <span>Reporter: <strong>{{.Ticket.Reporter}}</strong></span>
+          {{if .Ticket.Assignee}}<span>Assignee: <strong>{{.Ticket.Assignee}}</strong></span>{{end}}
+          <span>Created: {{fmtTime .Ticket.CreatedAt}}</span>
+          <span>Updated: {{fmtTime .Ticket.UpdatedAt}}</span>
+        </div>
+        {{if .Ticket.Labels}}
+        <div class="labels">
+          {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+        </div>
+        {{end}}
+      </div>
+
+      {{if .ContextKeys}}
+      <div class="context-box">
+        <h2>Context</h2>
+        <dl class="context-grid">
+          {{range .ContextKeys}}
+          <dt>{{.}}</dt>
+          <dd>{{index $.Ticket.Context .}}</dd>
+          {{end}}
+        </dl>
+      </div>
+      {{end}}
+
+      <div class="markdown-body">
+        {{if .Ticket.Body}}
+          {{.BodyHTML}}
+        {{else}}
+          <p class="muted"><em>No description provided.</em></p>
+        {{end}}
+      </div>
+    </article>
+
+    <section class="comments">
+      <h2>Comments ({{len .Comments}})</h2>
+      {{if .Comments}}
+        {{range .Comments}}
+        <div class="comment">
+          <div class="comment-head">
+            <strong>{{.Comment.Author}}</strong>
+            <span class="muted">{{fmtTime .Comment.CreatedAt}}</span>
+          </div>
+          <div class="markdown-body">{{.BodyHTML}}</div>
+        </div>
+        {{end}}
+      {{else}}
+        <p class="muted">No comments yet.</p>
+      {{end}}
+    </section>
+  </main>
+</body>
+</html>

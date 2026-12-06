@@ -1,0 +1,97 @@
+package store
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/mschulkind-oss/flapboard/internal/model"
+)
+
+func TestMarkdownStoreLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+
+	t1, err := st.CreateTicket(model.Ticket{
+		Project:  "tillr",
+		Kind:     "bug",
+		Title:    "SSE reconnect drops buffered events",
+		Body:     "Repro steps here.",
+		Labels:   []string{"repro-attached"},
+		Reporter: "project:consumer/agent",
+		Context:  map[string]string{"source_repo": "consumer"},
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket 1: %v", err)
+	}
+	if t1.ID != "TILLR-1" {
+		t.Fatalf("ID = %q, want TILLR-1", t1.ID)
+	}
+	if t1.DisplayID() != "TILLR-1-sse-reconnect-drops-buffered-events" {
+		t.Fatalf("DisplayID = %q", t1.DisplayID())
+	}
+
+	// Verify directory layout on disk.
+	ticketFile := filepath.Join(dir, "tillr", t1.DisplayID(), "ticket.md")
+	if _, err := os.Stat(ticketFile); err != nil {
+		t.Fatalf("expected ticket.md at %s: %v", ticketFile, err)
+	}
+
+	// Sequential numbering across a fresh store instance (ephemeral restart simulation).
+	st2, err := NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore 2: %v", err)
+	}
+	t2, err := st2.CreateTicket(model.Ticket{
+		Project:  "tillr",
+		Kind:     "feature",
+		Title:    "Add JSON output",
+		Reporter: "matt",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket 2: %v", err)
+	}
+	if t2.ID != "TILLR-2" {
+		t.Fatalf("second ID = %q, want TILLR-2", t2.ID)
+	}
+
+	// Forgiving lookup by lowercase short ID and full slugged ID.
+	_, c1, err := st2.AddComment("tillr-1", "upstream/agent", "Confirmed on main.")
+	if err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	if c1.TicketID != "TILLR-1" {
+		t.Fatalf("comment TicketID = %q", c1.TicketID)
+	}
+
+	updated, err := st2.UpdateTicket(t1.DisplayID(), func(tk *model.Ticket) error {
+		tk.Status = "triaged"
+		tk.Assignee = "upstream/agent"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateTicket: %v", err)
+	}
+	if updated.Status != "triaged" || updated.Assignee != "upstream/agent" {
+		t.Fatalf("unexpected updated ticket: %+v", updated)
+	}
+
+	got, comments, err := st2.GetTicket("TILLR-1")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if got.Status != "triaged" || len(comments) != 1 || comments[0].Body != "Confirmed on main." {
+		t.Fatalf("unexpected GetTicket result: %+v comments=%+v", got, comments)
+	}
+
+	bundles, err := st2.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	if len(bundles) != 2 {
+		t.Fatalf("LoadAll len = %d, want 2", len(bundles))
+	}
+}

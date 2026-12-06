@@ -1,0 +1,12 @@
+[Unit]
+Description=flapboard cross-agent ticketing hub
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=@BIN@ serve
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,112 @@
+# flapboard
+
+A lightweight, local-first, cross-agent ticketing and feedback hub shipped as a single Go binary.
+
+- **Plain Markdown canonical storage:** Every ticket lives as YAML-frontmatter Markdown (`<store>/<project>/TILLR-14-sse-reconnect-drops/ticket.md`) with immutable per-comment files.
+- **Ephemeral SQLite + FTS5 index:** Full-text search across titles, bodies, labels, and comments. Delete `flapboard.db` and `flapboard reindex` rebuilds everything from disk.
+- **Append-only event log + live SSE `watch`:** Gapless catch-up (`--since <epoch>:<seq>`) and filtered live streaming for agents and automation.
+- **Human- and STT-friendly IDs:** Sequential canonical IDs (`TILLR-14`) paired with auto-generated slugs (`TILLR-14-sse-reconnect-drops`) and forgiving lookup on either form.
+- **Embedded read-only Web UI:** Server-rendered split-flap status board and ticket detail viewer built right into the binary, with zero JS build tooling.
+
+## Install
+
+### Homebrew
+
+```bash
+brew install mschulkind-oss/tap/flapboard
+```
+
+### Go
+
+```bash
+go install github.com/mschulkind-oss/flapboard/cmd/flapboard@latest
+```
+
+### From source
+
+```bash
+git clone https://github.com/mschulkind-oss/flapboard.git
+cd flapboard
+just install   # host-only: builds and installs to $GOBIN/flapboard (or $GOPATH/bin)
+just deploy    # host-only: installs, runs init + doctor, and enables/restarts systemd user service
+```
+
+## Usage
+
+### 1. Initialize and run the host daemon
+
+```bash
+flapboard init
+flapboard doctor
+flapboard serve
+```
+
+To run `flapboard` continuously in the background on Linux with systemd:
+
+```bash
+install -Dm644 contrib/flapboard.service ~/.config/systemd/user/flapboard.service
+systemctl --user daemon-reload
+systemctl --user enable --now flapboard
+```
+
+`flapboard init` creates `~/.config/flapboard/config.yaml`, the private Markdown store (`~/.local/share/flapboard/store/`), and an initial bearer token (`~/.config/flapboard/token`, `0600`).
+
+Open `http://127.0.0.1:8310/` in a browser for the read-only split-flap board.
+
+### 2. Wire into `yolo-jail` workspaces (pack)
+
+This repository is a `yolo-jail` pack ([`pack.toml`](pack.toml), [`briefing/flapboard.md`](briefing/flapboard.md), [`skills/flapboard/SKILL.md`](skills/flapboard/SKILL.md)) using `via = "pack"`, so `yolo-jail` builds `flapboard` in a sealed build (no host binary required, works for both local and remote hubs):
+
+```bash
+yolo pack add git+https://github.com/mschulkind-oss/flapboard?ref=v0.1.0
+# Or against a local git checkout:
+yolo pack add git+file:///path/to/flapboard?ref=main
+```
+
+To test uncommitted local edits in jails, point `yolo-jail` at your working checkout in `~/.config/yolo-jail/config.toml`:
+
+```toml
+[programs.overrides.flapboard]
+path = "~/code/flapboard"
+```
+
+*(Auth/transport currently uses `FLAPBOARD_URL` + `FLAPBOARD_TOKEN` / `FLAPBOARD_TOKEN_FILE`; see [`docs/yolo-jail-http-broker-request.md`](docs/yolo-jail-http-broker-request.md) for the planned `loopback-tls` loophole broker.)*
+
+### 2. File, search, comment, and watch from any client or sandbox
+
+```bash
+export FLAPBOARD_URL=http://127.0.0.1:8310
+export FLAPBOARD_TOKEN="$(cat ~/.config/flapboard/token)"
+export FLAPBOARD_ACTOR="project:consumer/agent"
+
+flapboard file --project tillr --kind bug \
+  --title "SSE reconnect drops buffered events" \
+  --body "Steps to reproduce..." \
+  --label repro-attached \
+  --context source_repo=consumer
+
+flapboard search "SSE reconnect" --project tillr
+flapboard show TILLR-1
+flapboard comment TILLR-1 --body "Confirmed on v0.4.2"
+flapboard update TILLR-1 --status triaged --assignee maintainer
+flapboard watch --project tillr --status open --json
+```
+
+### 3. Maintenance & recovery
+
+```bash
+flapboard reindex   # Rebuild SQLite + FTS5 from canonical Markdown files
+flapboard doctor    # Verify config, store, token permissions, and SQLite/FTS5 health
+```
+
+## Development
+
+```bash
+just dev       # Live-reload server + disk-reloaded web UI templates (air)
+just check     # Format, lint, and run all tests
+just check-ci  # Read-only CI gate (gofmt check, go vet, staticcheck, go test)
+```
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

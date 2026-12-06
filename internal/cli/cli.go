@@ -1,0 +1,965 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/server"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+// Version is injected at build time via -ldflags.
+var Version = "dev"
+
+type stringSlice []string
+
+func (s *stringSlice) String() string { return strings.Join(*s, ",") }
+func (s *stringSlice) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// Run dispatches a CLI invocation and returns the process exit code.
+func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+	cmd := args[0]
+	rest := args[1:]
+
+	var err error
+	switch cmd {
+	case "init":
+		err = cmdInit(rest, stdout, stderr)
+	case "serve":
+		err = cmdServe(rest, stdout, stderr)
+	case "reindex":
+		err = cmdReindex(rest, stdout, stderr)
+	case "doctor":
+		err = cmdDoctor(rest, stdout, stderr)
+	case "file":
+		err = cmdFile(rest, stdin, stdout, stderr)
+	case "comment":
+		err = cmdComment(rest, stdin, stdout, stderr)
+	case "show":
+		err = cmdShow(rest, stdout, stderr)
+	case "list":
+		err = cmdList(rest, stdout, stderr)
+	case "search":
+		err = cmdSearch(rest, stdout, stderr)
+	case "update":
+		err = cmdUpdate(rest, stdin, stdout, stderr)
+	case "watch":
+		err = cmdWatch(rest, stdout, stderr)
+	case "version", "--version", "-v":
+		_, _ = fmt.Fprintf(stdout, "flapboard %s\n", Version)
+		return 0
+	case "help", "--help", "-h":
+		printUsage(stdout)
+		return 0
+	default:
+		_, _ = fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
+		printUsage(stderr)
+		return 2
+	}
+
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprint(w, `flapboard — local-first cross-agent ticketing & feedback hub
+
+Host / admin commands:
+  init       Initialize config, private Markdown store, and bearer token
+  serve      Run the HTTP/SSE API server and embedded read-only Web UI
+  reindex    Rebuild SQLite + FTS5 index from canonical Markdown files
+  doctor     Verify config, store, token permissions, and SQLite/FTS5 health
+
+Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
+  file       Create a new ticket
+  comment    Append a comment or repro to a ticket
+  show       Display a ticket and its comment thread
+  list       List tickets matching filters
+  search     Full-text search across tickets and comments (FTS5)
+  update     Update ticket status, priority, assignee, labels, or title
+  watch      Stream live SSE events matching filters
+  version    Print version
+`)
+}
+
+func cmdInit(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	storeDir := fs.String("store", "", "path to canonical Markdown store directory")
+	dbPath := fs.String("db", "", "path to ephemeral SQLite database")
+	bindAddr := fs.String("bind", config.DefaultBindAddr, "default bind address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, tok, tokPath, err := config.Init(*cfgPath, *storeDir, *dbPath, *bindAddr)
+	if err != nil {
+		return err
+	}
+	resolvedCfg := *cfgPath
+	if resolvedCfg == "" {
+		resolvedCfg, _ = config.DefaultConfigPath()
+	}
+
+	_, _ = fmt.Fprintf(stdout, "Initialized flapboard:\n")
+	_, _ = fmt.Fprintf(stdout, "  config: %s\n", resolvedCfg)
+	_, _ = fmt.Fprintf(stdout, "  store:  %s\n", cfg.StoreDir)
+	_, _ = fmt.Fprintf(stdout, "  db:     %s\n", cfg.DBPath)
+	_, _ = fmt.Fprintf(stdout, "  token:  %s (0600)\n", tokPath)
+	_, _ = fmt.Fprintf(stdout, "\nExport for clients:\n")
+	_, _ = fmt.Fprintf(stdout, "  export FLAPBOARD_URL=http://%s\n", cfg.BindAddr)
+	_, _ = fmt.Fprintf(stdout, "  export FLAPBOARD_TOKEN=%s\n", tok)
+	return nil
+}
+
+func cmdServe(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	bindOverride := fs.String("bind", "", "override bind address (e.g. 127.0.0.1:8310)")
+	trustActor := fs.Bool("trust-actor-header", false, "trust X-Actor and enforce X-Scope-Project from loopback reverse proxy")
+	devMode := fs.Bool("dev", false, "reload Web UI templates and CSS from disk on every request")
+	devWebDir := fs.String("dev-web-dir", "", "path to internal/web directory in --dev mode")
+	disableWebUI := fs.Bool("disable-web-ui", false, "disable the embedded read-only Web UI")
+	initIfMissing := fs.Bool("init-if-missing", false, "initialize config and dev store if config file does not exist")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	resolvedCfg := *cfgPath
+	if resolvedCfg == "" {
+		var err error
+		resolvedCfg, err = config.DefaultConfigPath()
+		if err != nil {
+			return err
+		}
+	}
+
+	if *initIfMissing {
+		if _, err := os.Stat(resolvedCfg); os.IsNotExist(err) {
+			base := filepath.Dir(resolvedCfg)
+			if _, _, _, err := config.Init(resolvedCfg, filepath.Join(base, "store"), filepath.Join(base, "flapboard.db"), config.DefaultBindAddr); err != nil {
+				return err
+			}
+		}
+	}
+
+	cfg, err := config.Load(resolvedCfg)
+	if err != nil {
+		return err
+	}
+	if *bindOverride != "" {
+		cfg.BindAddr = *bindOverride
+	}
+
+	if *trustActor && !server.IsLoopbackAddr(cfg.BindAddr) {
+		return fmt.Errorf("--trust-actor-header requires a loopback bind address (got %q)", cfg.BindAddr)
+	}
+
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		return err
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		_ = idx.Close()
+		return err
+	}
+	defer func() { _ = h.Close() }()
+
+	// Disable unauthenticated read-only Web UI when binding beyond loopback unless explicitly wanted.
+	webDisabled := *disableWebUI || !server.IsLoopbackAddr(cfg.BindAddr)
+	srv, err := server.New(h, server.Options{
+		TrustActorHeader: *trustActor,
+		DevMode:          *devMode,
+		DevWebDir:        *devWebDir,
+		DisableWebUI:     webDisabled,
+	})
+	if err != nil {
+		return err
+	}
+
+	httpSrv := &http.Server{
+		Addr:              cfg.BindAddr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
+
+	_, _ = fmt.Fprintf(stdout, "flapboard listening on http://%s (store=%s, web_ui=%v, dev=%v)\n",
+		cfg.BindAddr, cfg.StoreDir, !webDisabled, *devMode)
+
+	err = httpSrv.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func cmdReindex(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("reindex", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml (for local reindex)")
+	baseURL := fs.String("url", "", "hub URL (triggers POST /v1/admin/reindex)")
+	token := fs.String("token", "", "bearer token")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *baseURL != "" || (*cfgPath == "" && os.Getenv("FLAPBOARD_URL") != "") {
+		c, err := newClient(*baseURL, *token, "")
+		if err != nil {
+			return err
+		}
+		var out map[string]any
+		if err := c.doJSON(http.MethodPost, "/v1/admin/reindex", nil, "", &out); err != nil {
+			return err
+		}
+		if *asJSON {
+			return writeIndentedJSON(stdout, out)
+		}
+		_, _ = fmt.Fprintf(stdout, "Reindexed %.0f tickets (epoch %v)\n", out["tickets"], out["epoch"])
+		return nil
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		return err
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = idx.Close() }()
+
+	bundles, err := st.LoadAll()
+	if err != nil {
+		return err
+	}
+	epoch, count, err := idx.Rebuild(bundles)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, map[string]any{"epoch": epoch, "tickets": count})
+	}
+	_, _ = fmt.Fprintf(stdout, "Reindexed %d tickets (epoch %s)\n", count, epoch)
+	return nil
+}
+
+func cmdDoctor(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	okAll := true
+	check := func(name string, err error, detail string) {
+		if err != nil {
+			okAll = false
+			_, _ = fmt.Fprintf(stdout, "✗ %-14s %v\n", name, err)
+			return
+		}
+		_, _ = fmt.Fprintf(stdout, "✓ %-14s %s\n", name, detail)
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	check("config", err, "loaded")
+	if err != nil {
+		return errors.New("doctor found issues")
+	}
+
+	// Check store directory.
+	info, err := os.Stat(cfg.StoreDir)
+	if err == nil && !info.IsDir() {
+		err = fmt.Errorf("%s is not a directory", cfg.StoreDir)
+	}
+	check("store", err, cfg.StoreDir)
+
+	// Check tokens and file permissions.
+	tokens, err := cfg.ResolveTokens()
+	if err == nil && len(tokens) == 0 {
+		err = errors.New("no bearer tokens configured")
+	}
+	check("tokens", err, fmt.Sprintf("%d configured", len(tokens)))
+	for _, entry := range cfg.Tokens {
+		if entry.File != "" {
+			if fi, serr := os.Stat(entry.File); serr == nil {
+				if fi.Mode().Perm()&0o077 != 0 {
+					check("token-perms", fmt.Errorf("%s has mode %o (expected 0600)", entry.File, fi.Mode().Perm()), "")
+				}
+			}
+		}
+	}
+
+	// Check SQLite + FTS5.
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		check("sqlite", err, "")
+	} else {
+		defer func() { _ = idx.Close() }()
+		ftsErr := idx.CheckFTS5()
+		n, _ := idx.TicketCount()
+		check("sqlite+fts5", ftsErr, fmt.Sprintf("%s (tickets=%d, epoch=%s)", cfg.DBPath, n, idx.Epoch()))
+	}
+
+	if !okAll {
+		return errors.New("doctor found issues")
+	}
+	return nil
+}
+
+func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("file", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	project := fs.String("project", "", "project slug (required)")
+	kind := fs.String("kind", "", "ticket kind (default project's first allowed kind)")
+	title := fs.String("title", "", "ticket title (required)")
+	body := fs.String("body", "", "ticket Markdown body")
+	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
+	priority := fs.String("priority", "normal", "priority (low|normal|high|urgent)")
+	assignee := fs.String("assignee", "", "assignee actor")
+	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
+	asJSON := fs.Bool("json", false, "output JSON")
+	var labels, ctxPairs stringSlice
+	fs.Var(&labels, "label", "label (repeatable)")
+	fs.Var(&ctxPairs, "context", "context key=val (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	bodyText, err := resolveBody(*body, *bodyFile, stdin)
+	if err != nil {
+		return err
+	}
+	ctxMap, err := parseContextPairs(ctxPairs)
+	if err != nil {
+		return err
+	}
+
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"project":  *project,
+		"kind":     *kind,
+		"title":    *title,
+		"body":     bodyText,
+		"priority": *priority,
+		"labels":   []string(labels),
+		"assignee": *assignee,
+		"context":  ctxMap,
+	}
+	var out map[string]any
+	if err := c.doJSON(http.MethodPost, "/v1/tickets", payload, *idemKey, &out); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintln(stdout, out["display_id"])
+	return nil
+}
+
+func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	id, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New("usage: flapboard comment <id> --body <text>")
+	}
+	fs := flag.NewFlagSet("comment", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity")
+	body := fs.String("body", "", "comment Markdown body")
+	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
+	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if id == "" && fs.NArg() > 0 {
+		id = fs.Arg(0)
+	}
+	if id == "" {
+		return errors.New("ticket ID is required")
+	}
+
+	bodyText, err := resolveBody(*body, *bodyFile, stdin)
+	if err != nil {
+		return err
+	}
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+	var out model.Comment
+	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/comments", map[string]string{"body": bodyText}, *idemKey, &out); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintf(stdout, "comment %s added to %s\n", out.ID, out.TicketID)
+	return nil
+}
+
+func cmdShow(args []string, stdout, stderr io.Writer) error {
+	id, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New("usage: flapboard show <id>")
+	}
+	fs := flag.NewFlagSet("show", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	showComments := fs.Bool("comments", true, "include comments")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if id == "" && fs.NArg() > 0 {
+		id = fs.Arg(0)
+	}
+	if id == "" {
+		return errors.New("ticket ID is required")
+	}
+
+	c, err := newClient(*baseURL, *token, "")
+	if err != nil {
+		return err
+	}
+	var detail model.TicketDetail
+	if err := c.doJSON(http.MethodGet, "/v1/tickets/"+url.PathEscape(id), nil, "", &detail); err != nil {
+		return err
+	}
+	if !*showComments {
+		detail.Comments = nil
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, detail)
+	}
+
+	_, _ = fmt.Fprintf(stdout, "%s [%s | %s | %s]\n", detail.DisplayID, strings.ToUpper(detail.Status), detail.Kind, detail.Priority)
+	_, _ = fmt.Fprintf(stdout, "Title:    %s\n", detail.Title)
+	_, _ = fmt.Fprintf(stdout, "Project:  %s\n", detail.Project)
+	_, _ = fmt.Fprintf(stdout, "Reporter: %s\n", detail.Reporter)
+	if detail.Assignee != "" {
+		_, _ = fmt.Fprintf(stdout, "Assignee: %s\n", detail.Assignee)
+	}
+	if len(detail.Labels) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Labels:   %s\n", strings.Join(detail.Labels, ", "))
+	}
+	if detail.Body != "" {
+		_, _ = fmt.Fprintf(stdout, "\n%s\n", detail.Body)
+	}
+	if *showComments && len(detail.Comments) > 0 {
+		_, _ = fmt.Fprintf(stdout, "\n--- Comments (%d) ---\n", len(detail.Comments))
+		for _, cm := range detail.Comments {
+			_, _ = fmt.Fprintf(stdout, "\n[%s] %s:\n%s\n", cm.CreatedAt.UTC().Format(time.RFC3339), cm.Author, cm.Body)
+		}
+	}
+	return nil
+}
+
+func cmdList(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	reporter := fs.String("reporter", "", "filter by reporter")
+	assignee := fs.String("assignee", "", "filter by assignee")
+	updatedSince := fs.String("updated-since", "", "RFC3339 timestamp")
+	limit := fs.Int("limit", 0, "max results")
+	asJSON := fs.Bool("json", false, "output JSON")
+	var projects, statuses, kinds, labels stringSlice
+	fs.Var(&projects, "project", "project filter (repeatable)")
+	fs.Var(&statuses, "status", "status filter (repeatable)")
+	fs.Var(&kinds, "kind", "kind filter (repeatable)")
+	fs.Var(&labels, "label", "label filter (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *assignee, *updatedSince, *limit)
+	c, err := newClient(*baseURL, *token, "")
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Tickets []struct {
+			model.Ticket
+			DisplayID string `json:"display_id"`
+		} `json:"tickets"`
+	}
+	if err := c.doJSON(http.MethodGet, "/v1/tickets?"+q.Encode(), nil, "", &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, resp.Tickets)
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "TICKET\tSTATUS\tKIND\tTITLE")
+	for _, tk := range resp.Tickets {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", tk.DisplayID, tk.Status, tk.Kind, tk.Title)
+	}
+	return tw.Flush()
+}
+
+func cmdSearch(args []string, stdout, stderr io.Writer) error {
+	query, flagArgs, _ := extractLeadingPositional(args)
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	reporter := fs.String("reporter", "", "filter by reporter")
+	assignee := fs.String("assignee", "", "filter by assignee")
+	updatedSince := fs.String("updated-since", "", "RFC3339 timestamp")
+	limit := fs.Int("limit", 0, "max results")
+	asJSON := fs.Bool("json", false, "output JSON")
+	var projects, statuses, kinds, labels stringSlice
+	fs.Var(&projects, "project", "project filter (repeatable)")
+	fs.Var(&statuses, "status", "status filter (repeatable)")
+	fs.Var(&kinds, "kind", "kind filter (repeatable)")
+	fs.Var(&labels, "label", "label filter (repeatable)")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if query == "" && fs.NArg() > 0 {
+		query = strings.Join(fs.Args(), " ")
+	}
+
+	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *assignee, *updatedSince, *limit)
+	q.Set("q", query)
+	c, err := newClient(*baseURL, *token, "")
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Results []model.SearchResult `json:"results"`
+	}
+	if err := c.doJSON(http.MethodGet, "/v1/search?"+q.Encode(), nil, "", &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, resp.Results)
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "TICKET\tSTATUS\tKIND\tTITLE\tSNIPPET")
+	for _, r := range resp.Results {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.DisplayID, r.Status, r.Kind, r.Title, strings.ReplaceAll(r.Snippet, "\n", " "))
+	}
+	return tw.Flush()
+}
+
+func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	id, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New("usage: flapboard update <id> [flags]")
+	}
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity")
+	status := fs.String("status", "", "new status")
+	priority := fs.String("priority", "", "new priority")
+	assignee := fs.String("assignee", "", "new assignee")
+	title := fs.String("title", "", "new title")
+	body := fs.String("body", "", "new body")
+	bodyFile := fs.String("body-file", "", "read new body from file ('-' for stdin)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	var addLabels, rmLabels stringSlice
+	fs.Var(&addLabels, "add-label", "label to add (repeatable)")
+	fs.Var(&rmLabels, "remove-label", "label to remove (repeatable)")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if id == "" && fs.NArg() > 0 {
+		id = fs.Arg(0)
+	}
+	if id == "" {
+		return errors.New("ticket ID is required")
+	}
+
+	payload := map[string]any{}
+	if *status != "" {
+		payload["status"] = *status
+	}
+	if *priority != "" {
+		payload["priority"] = *priority
+	}
+	if *assignee != "" {
+		payload["assignee"] = *assignee
+	}
+	if *title != "" {
+		payload["title"] = *title
+	}
+	if *body != "" || *bodyFile != "" {
+		b, err := resolveBody(*body, *bodyFile, stdin)
+		if err != nil {
+			return err
+		}
+		payload["body"] = b
+	}
+	if len(addLabels) > 0 {
+		payload["add_labels"] = []string(addLabels)
+	}
+	if len(rmLabels) > 0 {
+		payload["remove_labels"] = []string(rmLabels)
+	}
+
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+	var out map[string]any
+	if err := c.doJSON(http.MethodPatch, "/v1/tickets/"+url.PathEscape(id), payload, "", &out); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintf(stdout, "%s -> %s\n", out["display_id"], out["status"])
+	return nil
+}
+
+func cmdWatch(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'")
+	once := fs.Bool("once", false, "exit after first matching event")
+	asJSON := fs.Bool("json", false, "output NDJSON")
+	var projects, tickets, statuses, kinds, types stringSlice
+	fs.Var(&projects, "project", "project filter (repeatable)")
+	fs.Var(&tickets, "ticket", "ticket ID filter (repeatable)")
+	fs.Var(&statuses, "status", "status filter (repeatable)")
+	fs.Var(&kinds, "kind", "kind filter (repeatable)")
+	fs.Var(&types, "type", "event type filter (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	q := url.Values{}
+	for _, v := range projects {
+		q.Add("project", v)
+	}
+	for _, v := range tickets {
+		q.Add("ticket", v)
+	}
+	for _, v := range statuses {
+		q.Add("status", v)
+	}
+	for _, v := range kinds {
+		q.Add("kind", v)
+	}
+	for _, v := range types {
+		q.Add("type", v)
+	}
+	if *since != "" {
+		q.Set("since", *since)
+	}
+
+	c, err := newClient(*baseURL, *token, "")
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/events?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("watch failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	var eventName, dataLine string
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event: ") {
+			eventName = strings.TrimPrefix(line, "event: ")
+			continue
+		}
+		if strings.HasPrefix(line, "data: ") {
+			dataLine = strings.TrimPrefix(line, "data: ")
+			continue
+		}
+		if line == "" && dataLine != "" {
+			if *asJSON {
+				_, _ = fmt.Fprintln(stdout, dataLine)
+			} else if eventName == "resync_required" {
+				_, _ = fmt.Fprintf(stdout, "[resync_required] %s\n", dataLine)
+			} else {
+				var ev model.Event
+				if err := json.Unmarshal([]byte(dataLine), &ev); err == nil {
+					_, _ = fmt.Fprintf(stdout, "%s  %-22s  %s  (%s by %s)\n",
+						ev.Cursor(), ev.Type, ev.DisplayID, ev.Status, ev.Actor)
+				} else {
+					_, _ = fmt.Fprintln(stdout, dataLine)
+				}
+			}
+			eventName = ""
+			dataLine = ""
+			if *once {
+				return nil
+			}
+		}
+	}
+	if err := sc.Err(); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}
+
+type apiClient struct {
+	baseURL string
+	token   string
+	actor   string
+	http    *http.Client
+}
+
+func newClient(baseURL, token, actor string) (*apiClient, error) {
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(os.Getenv("FLAPBOARD_URL"))
+	}
+	if baseURL == "" {
+		baseURL = "http://" + config.DefaultBindAddr
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN"))
+	}
+	if token == "" {
+		if tokenFile := strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN_FILE")); tokenFile != "" {
+			b, err := os.ReadFile(tokenFile)
+			if err != nil {
+				return nil, fmt.Errorf("read FLAPBOARD_TOKEN_FILE %s: %w", tokenFile, err)
+			}
+			token = strings.TrimSpace(string(b))
+		}
+	}
+	if token == "" {
+		// Convenience fallback on host: read ~/.config/flapboard/token if it exists.
+		if cfgPath, err := config.DefaultConfigPath(); err == nil {
+			if b, err := os.ReadFile(filepath.Join(filepath.Dir(cfgPath), "token")); err == nil {
+				token = strings.TrimSpace(string(b))
+			}
+		}
+	}
+	if actor == "" {
+		actor = strings.TrimSpace(os.Getenv("FLAPBOARD_ACTOR"))
+	}
+	return &apiClient{
+		baseURL: baseURL,
+		token:   token,
+		actor:   actor,
+		http:    &http.Client{Timeout: 30 * time.Second},
+	}, nil
+}
+
+func (c *apiClient) doJSON(method, path string, body any, idemKey string, out any) error {
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, c.baseURL+path, r)
+	if err != nil {
+		return err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.actor != "" {
+		req.Header.Set("X-Actor", c.actor)
+	}
+	if idemKey != "" {
+		req.Header.Set("Idempotency-Key", idemKey)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		var errEnv struct {
+			Code  string `json:"code"`
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errEnv) == nil && errEnv.Error != "" {
+			return fmt.Errorf("%s (%d): %s", errEnv.Code, resp.StatusCode, errEnv.Error)
+		}
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if out != nil && len(raw) > 0 {
+		return json.Unmarshal(raw, out)
+	}
+	return nil
+}
+
+func resolveBody(inline, filePath string, stdin io.Reader) (string, error) {
+	if filePath == "" {
+		return inline, nil
+	}
+	if filePath == "-" {
+		b, err := io.ReadAll(io.LimitReader(stdin, model.MaxBodyBytes+1))
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	b, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func parseContextPairs(pairs []string) (map[string]string, error) {
+	if len(pairs) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(pairs))
+	for _, p := range pairs {
+		k, v, ok := strings.Cut(p, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return nil, fmt.Errorf("invalid --context %q (expected key=val)", p)
+		}
+		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return out, nil
+}
+
+func buildFilterQuery(projects, statuses, kinds, labels []string, reporter, assignee, updatedSince string, limit int) url.Values {
+	q := url.Values{}
+	for _, v := range projects {
+		q.Add("project", v)
+	}
+	for _, v := range statuses {
+		q.Add("status", v)
+	}
+	for _, v := range kinds {
+		q.Add("kind", v)
+	}
+	for _, v := range labels {
+		q.Add("label", v)
+	}
+	if reporter != "" {
+		q.Set("reporter", reporter)
+	}
+	if assignee != "" {
+		q.Set("assignee", assignee)
+	}
+	if updatedSince != "" {
+		q.Set("updated_since", updatedSince)
+	}
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	return q
+}
+
+// extractLeadingPositional allows both `flapboard show TILLR-1 --json` and `flapboard show --json TILLR-1`.
+func extractLeadingPositional(args []string) (string, []string, error) {
+	if len(args) == 0 {
+		return "", nil, errors.New("missing argument")
+	}
+	if !strings.HasPrefix(args[0], "-") {
+		return args[0], args[1:], nil
+	}
+	return "", args, nil
+}
+
+func writeIndentedJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}

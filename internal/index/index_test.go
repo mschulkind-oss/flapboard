@@ -1,0 +1,104 @@
+package index
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+func TestIndexFTS5AndRebuild(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "flapboard.db")
+	idx, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := model.Ticket{
+		ID:        "TILLR-1",
+		Slug:      "sse-reconnect-drops-events",
+		Project:   "tillr",
+		Kind:      "bug",
+		Title:     "SSE reconnect drops events",
+		Body:      "When the client reconnects after a timeout, buffered events vanish.",
+		Status:    "open",
+		Priority:  "high",
+		Labels:    []string{"repro-attached"},
+		Reporter:  "consumer/agent",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	ev, err := idx.UpsertTicketAndEvent(t1, model.Event{
+		Type:      "ticket.created",
+		Project:   t1.Project,
+		TicketID:  t1.ID,
+		DisplayID: t1.DisplayID(),
+		Status:    t1.Status,
+		Kind:      t1.Kind,
+		Actor:     t1.Reporter,
+	}, "idem-1")
+	if err != nil {
+		t.Fatalf("UpsertTicketAndEvent: %v", err)
+	}
+	if ev.Seq != 1 || ev.Epoch != idx.Epoch() {
+		t.Fatalf("unexpected event: %+v", ev)
+	}
+
+	// Add comment and verify FTS5 matches comment text too.
+	c1 := model.Comment{
+		ID:        "01JTESTCOMMENT",
+		TicketID:  t1.ID,
+		Author:    "upstream/agent",
+		Body:      "Reproduced with curlie and Last-Event-ID header.",
+		CreatedAt: now.Add(time.Second),
+	}
+	t1.UpdatedAt = c1.CreatedAt
+	if _, err := idx.AddCommentAndEvent(t1, c1, model.Event{
+		Type:      "comment.created",
+		Project:   t1.Project,
+		TicketID:  t1.ID,
+		DisplayID: t1.DisplayID(),
+		Status:    t1.Status,
+		Kind:      t1.Kind,
+		Actor:     c1.Author,
+	}, ""); err != nil {
+		t.Fatalf("AddCommentAndEvent: %v", err)
+	}
+
+	res, err := idx.SearchTickets("curlie", ListFilter{Projects: []string{"tillr"}})
+	if err != nil {
+		t.Fatalf("SearchTickets: %v", err)
+	}
+	if len(res) != 1 || res[0].ID != "TILLR-1" {
+		t.Fatalf("expected TILLR-1 from comment FTS5 search, got %+v", res)
+	}
+
+	// Forgiving lookup by slugged ID.
+	got, comments, err := idx.GetTicket("tillr-1-sse-reconnect-drops-events")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if got.ID != "TILLR-1" || len(comments) != 1 {
+		t.Fatalf("unexpected GetTicket: %+v comments=%+v", got, comments)
+	}
+
+	// Rebuild generates a fresh epoch and preserves searchable state.
+	oldEpoch := idx.Epoch()
+	newEpoch, count, err := idx.Rebuild([]store.TicketBundle{{Ticket: t1, Comments: []model.Comment{c1}}})
+	if err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	if newEpoch == oldEpoch || count != 1 {
+		t.Fatalf("Rebuild epoch=%q old=%q count=%d", newEpoch, oldEpoch, count)
+	}
+	res2, err := idx.SearchTickets("buffered", ListFilter{})
+	if err != nil || len(res2) != 1 {
+		t.Fatalf("post-rebuild FTS5 search failed: res=%+v err=%v", res2, err)
+	}
+}

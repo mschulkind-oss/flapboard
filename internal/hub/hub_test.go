@@ -1,0 +1,115 @@
+package hub
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+func TestHubPubSubIdempotencyAndReindex(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Projects: map[string]config.ProjectConfig{
+			"home": {Kinds: []string{"chore", "errand"}},
+		},
+	}
+
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	// Idempotent ticket creation.
+	t1, replayed, err := h.CreateTicket(CreateTicketInput{
+		Project:        "tillr",
+		Kind:           "bug",
+		Title:          "Watch drops events",
+		Body:           "Details here",
+		Actor:          "consumer/agent",
+		IdempotencyKey: "gw:letter-1",
+	})
+	if err != nil || replayed {
+		t.Fatalf("CreateTicket 1: replayed=%v err=%v", replayed, err)
+	}
+	t1Dup, replayed, err := h.CreateTicket(CreateTicketInput{
+		Project:        "tillr",
+		Kind:           "bug",
+		Title:          "Watch drops events",
+		Body:           "Details here",
+		Actor:          "consumer/agent",
+		IdempotencyKey: "gw:letter-1",
+	})
+	if err != nil || !replayed || t1Dup.ID != t1.ID {
+		t.Fatalf("expected idempotent replay of %s, got id=%s replayed=%v err=%v", t1.ID, t1Dup.ID, replayed, err)
+	}
+
+	// Subscribe with catch-up from seq 0, then verify live delivery.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub, err := h.Subscribe(ctx, index.EventFilter{Projects: []string{"tillr"}}, h.Epoch(), 0, true)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Cancel()
+
+	if len(sub.Replay) != 1 || sub.Replay[0].Type != "ticket.created" {
+		t.Fatalf("expected 1 replayed ticket.created event, got %+v", sub.Replay)
+	}
+
+	status := "triaged"
+	if _, err := h.UpdateTicket(t1.DisplayID(), UpdateTicketInput{
+		Status: &status,
+		Actor:  "upstream/agent",
+	}); err != nil {
+		t.Fatalf("UpdateTicket: %v", err)
+	}
+
+	select {
+	case ev := <-sub.Live:
+		if ev.Type != "ticket.status_changed" || ev.Status != "triaged" {
+			t.Fatalf("unexpected live event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live event")
+	}
+
+	// Simulate deleting SQLite DB and restarting from canonical Markdown store.
+	_ = h.Close()
+	if err := os.Remove(cfg.DBPath); err != nil {
+		t.Fatalf("remove db: %v", err)
+	}
+	idx2, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	h2, err := New(cfg, st, idx2)
+	if err != nil {
+		t.Fatalf("hub.New after DB wipe: %v", err)
+	}
+	defer func() { _ = h2.Close() }()
+
+	got, _, err := h2.GetTicket("tillr-1", "")
+	if err != nil {
+		t.Fatalf("GetTicket after DB wipe: %v", err)
+	}
+	if got.Status != "triaged" || got.Title != "Watch drops events" {
+		t.Fatalf("unexpected ticket after rebuild: %+v", got)
+	}
+}
