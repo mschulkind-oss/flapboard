@@ -78,7 +78,13 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		return stdout.String()
 	}
 
-	// 3. file
+	// 3. adopt tillr before filing into it
+	adoptedTillr := runCLI("adopt", "tillr", "--name", "tillr", "--as", "maintainer")
+	if !strings.Contains(adoptedTillr, "Adopted tillr (prefix TILLR)") {
+		t.Fatalf("unexpected adopt output: %q", adoptedTillr)
+	}
+
+	// 4. file into tillr
 	displayID := strings.TrimSpace(runCLI(
 		"file", "--project", "tillr", "--kind", "bug",
 		"--title", "SSE reconnect drops events",
@@ -91,40 +97,83 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("file returned %q", displayID)
 	}
 
-	// 4. comment using short case-insensitive ID
+	// 5. comment using short case-insensitive ID
 	runCLI("comment", "tillr-1", "--body", "Confirmed on Linux", "--as", "upstream/agent")
 
-	// 5. update using full slugged ID
+	// 6. update using full slugged ID
 	upd := runCLI("update", displayID, "--status", "triaged", "--assignee", "upstream/agent", "--as", "upstream/agent")
 	if !strings.Contains(upd, "triaged") {
 		t.Fatalf("unexpected update output: %q", upd)
 	}
 
-	// 6. search via FTS5 (matches comment text)
+	// 7. search via FTS5 (matches comment text)
 	srch := runCLI("search", "Confirmed", "--project", "tillr")
 	if !strings.Contains(srch, displayID) {
 		t.Fatalf("search output missing ticket: %q", srch)
 	}
 
-	// 7. show
+	// 8. show
 	shown := runCLI("show", "TILLR-1")
 	if !strings.Contains(shown, "Confirmed on Linux") {
 		t.Fatalf("show output missing comment: %q", shown)
 	}
 
-	// 8. watch --since 0 --once --json
+	// 9. watch --since 0 --once --json
 	watched := runCLI("watch", "--project", "tillr", "--since", "0", "--once", "--json")
 	if !strings.Contains(watched, `"ticket_id":"TILLR-1"`) {
 		t.Fatalf("watch output missing TILLR-1: %q", watched)
 	}
 
-	// 9. reindex over HTTP
+	// 10. file without --project -> built-in inbox holding queue
+	inboxID := strings.TrimSpace(runCLI(
+		"file",
+		"--title", "Polyclav MIDI sync jitter",
+		"--body", "Clock drift observed on USB MIDI",
+		"--as", "project:consumer/agent",
+	))
+	if !strings.HasPrefix(inboxID, "INBOX-1-") {
+		t.Fatalf("inbox file returned %q, want INBOX-1-...", inboxID)
+	}
+
+	// 11. adopt polyclav with custom prefix and --from-inbox query
+	adoptedPC := runCLI(
+		"adopt", "polyclav",
+		"--name", "Polyclav",
+		"--prefix", "PC",
+		"--from-inbox", "MIDI",
+		"--as", "maintainer",
+	)
+	if !strings.Contains(adoptedPC, "Adopted polyclav (prefix PC)") || !strings.Contains(adoptedPC, "moved PC-1-") {
+		t.Fatalf("unexpected polyclav adopt output: %q", adoptedPC)
+	}
+
+	// 12. show INBOX-1 resolves via alias to PC-1
+	shownAlias := runCLI("show", "INBOX-1")
+	if !strings.Contains(shownAlias, "PC-1-") || !strings.Contains(shownAlias, "Project:  polyclav") {
+		t.Fatalf("show INBOX-1 did not resolve to PC-1: %q", shownAlias)
+	}
+
+	// 13. projects lists inbox, polyclav, tillr
+	projs := runCLI("projects")
+	for _, want := range []string{"inbox", "polyclav", "tillr"} {
+		if !strings.Contains(projs, want) {
+			t.Fatalf("projects output missing %q: %q", want, projs)
+		}
+	}
+
+	// 14. move ticket between adopted projects
+	movedOut := strings.TrimSpace(runCLI("move", "PC-1", "--to", "tillr", "--as", "maintainer"))
+	if !strings.HasPrefix(movedOut, "PC-1 -> TILLR-2-") {
+		t.Fatalf("unexpected move output: %q", movedOut)
+	}
+
+	// 15. reindex over HTTP
 	reidx := runCLI("reindex")
-	if !strings.Contains(reidx, "Reindexed 1 tickets") {
+	if !strings.Contains(reidx, "Reindexed 2 tickets") {
 		t.Fatalf("unexpected reindex output: %q", reidx)
 	}
 
-	// 10. FLAPBOARD_TOKEN_FILE resolution
+	// 16. FLAPBOARD_TOKEN_FILE resolution
 	t.Setenv("FLAPBOARD_TOKEN", "")
 	t.Setenv("FLAPBOARD_TOKEN_FILE", filepath.Join(dir, "token"))
 	var stdout, stderr bytes.Buffer

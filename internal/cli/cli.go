@@ -57,6 +57,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdReindex(rest, stdout, stderr)
 	case "doctor":
 		err = cmdDoctor(rest, stdout, stderr)
+	case "adopt":
+		err = cmdAdopt(rest, stdout, stderr)
+	case "projects":
+		err = cmdProjects(rest, stdout, stderr)
 	case "file":
 		err = cmdFile(rest, stdin, stdout, stderr)
 	case "comment":
@@ -69,6 +73,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdSearch(rest, stdout, stderr)
 	case "update":
 		err = cmdUpdate(rest, stdin, stdout, stderr)
+	case "move":
+		err = cmdMove(rest, stdout, stderr)
 	case "watch":
 		err = cmdWatch(rest, stdout, stderr)
 	case "version", "--version", "-v":
@@ -103,12 +109,15 @@ Host / admin commands:
   doctor     Verify config, store, token permissions, and SQLite/FTS5 health
 
 Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
+  adopt      Register a new project (optionally pulling matching inbox tickets)
+  projects   List inbox and adopted projects with ticket counts
   file       Create a new ticket
   comment    Append a comment or repro to a ticket
   show       Display a ticket and its comment thread
   list       List tickets matching filters
   search     Full-text search across tickets and comments (FTS5)
   update     Update ticket status, priority, assignee, labels, or title
+  move       Move a ticket to another adopted project
   watch      Stream live SSE events matching filters
   version    Print version
 `)
@@ -283,11 +292,15 @@ func cmdReindex(args []string, stdout, stderr io.Writer) error {
 	}
 	defer func() { _ = idx.Close() }()
 
+	projects, err := st.ListProjects()
+	if err != nil {
+		return err
+	}
 	bundles, err := st.LoadAll()
 	if err != nil {
 		return err
 	}
-	epoch, count, err := idx.Rebuild(bundles)
+	epoch, count, err := idx.Rebuild(projects, bundles)
 	if err != nil {
 		return err
 	}
@@ -368,7 +381,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
-	project := fs.String("project", "", "project slug (required)")
+	project := fs.String("project", "", "project slug (optional; omit to file into inbox)")
 	kind := fs.String("kind", "", "ticket kind (default project's first allowed kind)")
 	title := fs.String("title", "", "ticket title (required)")
 	body := fs.String("body", "", "ticket Markdown body")
@@ -678,6 +691,150 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return writeIndentedJSON(stdout, out)
 	}
 	_, _ = fmt.Fprintf(stdout, "%s -> %s\n", out["display_id"], out["status"])
+	return nil
+}
+
+func cmdAdopt(args []string, stdout, stderr io.Writer) error {
+	slug, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New("usage: flapboard adopt <slug> [flags]")
+	}
+	fs := flag.NewFlagSet("adopt", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	displayName := fs.String("name", "", "project display name")
+	description := fs.String("description", "", "project description")
+	prefix := fs.String("prefix", "", "explicit ticket ID prefix (e.g. PC)")
+	fromInbox := fs.String("from-inbox", "", "FTS query to pull matching tickets from inbox")
+	asJSON := fs.Bool("json", false, "output JSON")
+	var kinds stringSlice
+	fs.Var(&kinds, "kind", "allowed ticket kind (repeatable)")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if slug == "" && fs.NArg() > 0 {
+		slug = fs.Arg(0)
+	}
+	if slug == "" {
+		return errors.New("project slug is required")
+	}
+
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"slug":         slug,
+		"display_name": *displayName,
+		"description":  *description,
+		"id_prefix":    *prefix,
+		"kinds":        []string(kinds),
+		"from_inbox":   *fromInbox,
+	}
+	var resp struct {
+		Project model.Project `json:"project"`
+		Moved   []struct {
+			model.Ticket
+			DisplayID string `json:"display_id"`
+		} `json:"moved"`
+	}
+	if err := c.doJSON(http.MethodPost, "/v1/projects", payload, "", &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, resp)
+	}
+	_, _ = fmt.Fprintf(stdout, "Adopted %s (prefix %s)\n", resp.Project.Slug, resp.Project.EffectivePrefix())
+	for _, m := range resp.Moved {
+		disp := m.DisplayID
+		if disp == "" {
+			disp = m.Ticket.DisplayID()
+		}
+		_, _ = fmt.Fprintf(stdout, "  moved %s\n", disp)
+	}
+	return nil
+}
+
+func cmdProjects(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("projects", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	c, err := newClient(*baseURL, *token, "")
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Projects []model.ProjectSummary `json:"projects"`
+	}
+	if err := c.doJSON(http.MethodGet, "/v1/projects", nil, "", &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, resp.Projects)
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "PROJECT\tPREFIX\tOPEN\tTOTAL\tDESCRIPTION")
+	for _, p := range resp.Projects {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\n", p.Slug, p.EffectivePrefix(), p.OpenCount, p.TotalCount, p.Description)
+	}
+	return tw.Flush()
+}
+
+func cmdMove(args []string, stdout, stderr io.Writer) error {
+	id, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New("usage: flapboard move <id> --to <project>")
+	}
+	fs := flag.NewFlagSet("move", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	to := fs.String("to", "", "target project slug (required)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if id == "" && fs.NArg() > 0 {
+		id = fs.Arg(0)
+	}
+	if id == "" {
+		return errors.New("ticket ID is required")
+	}
+	if strings.TrimSpace(*to) == "" {
+		return errors.New("--to project is required")
+	}
+
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		FromID string `json:"from_id"`
+		Ticket struct {
+			model.Ticket
+			DisplayID string `json:"display_id"`
+		} `json:"ticket"`
+	}
+	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/move", map[string]string{"project": *to}, "", &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, resp)
+	}
+	disp := resp.Ticket.DisplayID
+	if disp == "" {
+		disp = resp.Ticket.Ticket.DisplayID()
+	}
+	_, _ = fmt.Fprintf(stdout, "%s -> %s\n", resp.FromID, disp)
 	return nil
 }
 

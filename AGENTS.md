@@ -6,7 +6,8 @@ Repo-specific guidance only. Portfolio-wide standards live in user-level agent c
 
 - **Canonical / ephemeral split:** Markdown files with YAML frontmatter in `<store>/<project>/<ID>-<slug>/ticket.md` (and `comments/<timestamp>-<ulid>.md`) are the single source of truth. SQLite (`flapboard.db`) is strictly ephemeral (index, FTS5, event log, idempotency cache) and must always be rebuildable via `flapboard reindex` without data loss.
 - **Write ordering:** Always acquire the store mutex and atomically write canonical Markdown (`temp file + rename`) *before* updating SQLite and publishing to the in-process pub/sub bus.
-- **Ticket IDs:** Sequential canonical IDs (`<PROJECT>-<N>`, e.g., `TILLR-14`) with auto-generated short title slugs (`TILLR-14-sse-reconnect-drops`). All CLI and HTTP lookups accept either `<ID>` (case-insensitive) or `<ID>-<slug>`, resolving strictly by `<ID>`.
+- **Ticket IDs:** Sequential canonical IDs (`<PROJECT>-<N>`, e.g., `TILLR-14`) with auto-generated short title slugs (`TILLR-14-sse-reconnect-drops`). All CLI and HTTP lookups accept either `<ID>` (case-insensitive), `<ID>-<slug>`, or a moved-from alias, resolving strictly by canonical ID.
+- **Explicit project adoption & `inbox`:** Projects are explicitly adopted via `<store>/<project>/project.yaml` (`flapboard adopt`); filing never auto-creates projects. Untargeted `file` calls default to the built-in `inbox` holding queue, and `flapboard move` reassigns a sequential ID in the destination project while preserving previous IDs in `aliases`.
 - **Kinds:** Default `bug | feature | idea | question | task`, with optional per-project `kinds` override in `config.yaml`.
 - **Trusted-proxy seam:** `flapboard serve --trust-actor-header` trusts `X-Actor` and enforces strict `X-Scope-Project` isolation on collection, search, SSE, and item-addressed routes (`404` on cross-project access).
 - **Embedded read-only Web UI:** `internal/web/` embeds HTML templates and CSS via `//go:embed` (tracked in Git so `go install ...@latest` always compiles cleanly). Under `--dev`, templates/CSS are read from disk for live reload.
@@ -21,7 +22,7 @@ Repo-specific guidance only. Portfolio-wide standards live in user-level agent c
 - `internal/hub/`: Coordinator tying `MarkdownStore` + `SQLite` index + `cskr/pubsub` together.
 - `internal/server/`: HTTP + SSE API (`net/http`), bearer auth, trusted-proxy scoping, and read-only Web UI routes.
 - `internal/web/`: Embedded `html/template` + CSS read-only split-flap board and ticket detail views.
-- `internal/cli/`: Subcommands (`init`, `serve`, `file`, `comment`, `show`, `list`, `search`, `update`, `watch`, `reindex`, `doctor`).
+- `internal/cli/`: Subcommands (`init`, `serve`, `adopt`, `projects`, `file`, `move`, `comment`, `show`, `list`, `search`, `update`, `watch`, `reindex`, `doctor`).
 - `docs/design/founding.md`: Founding design document.
 
 ## Commands

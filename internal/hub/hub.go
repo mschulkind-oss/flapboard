@@ -52,6 +52,24 @@ type AddCommentInput struct {
 	ScopeProject   string
 }
 
+// AdoptProjectInput holds parameters for adopting a new project on the hub.
+type AdoptProjectInput struct {
+	Slug           string
+	DisplayName    string
+	Description    string
+	IDPrefix       string
+	Kinds          []string
+	FromInboxQuery string
+	Actor          string
+}
+
+// MoveTicketInput holds parameters for moving a ticket to another adopted project.
+type MoveTicketInput struct {
+	TargetProject string
+	Actor         string
+	ScopeProject  string
+}
+
 // Hub coordinates canonical Markdown storage, ephemeral SQLite indexing, and live pub/sub.
 type Hub struct {
 	cfg    *config.Config
@@ -75,14 +93,24 @@ func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, e
 	if err != nil {
 		return nil, err
 	}
+	projects, err := st.ListProjects()
+	if err != nil {
+		return nil, fmt.Errorf("initial project scan: %w", err)
+	}
 	if count == 0 {
 		bundles, err := st.LoadAll()
 		if err != nil {
 			return nil, fmt.Errorf("initial store scan: %w", err)
 		}
-		if len(bundles) > 0 {
-			if _, _, err := idx.Rebuild(bundles); err != nil {
+		if len(bundles) > 0 || len(projects) > 0 {
+			if _, _, err := idx.Rebuild(projects, bundles); err != nil {
 				return nil, fmt.Errorf("initial reindex: %w", err)
+			}
+		}
+	} else {
+		for _, p := range projects {
+			if err := idx.UpsertProject(p); err != nil {
+				return nil, fmt.Errorf("sync project %s: %w", p.Slug, err)
 			}
 		}
 	}
@@ -125,14 +153,22 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if strings.TrimSpace(in.Title) == "" {
 		return model.Ticket{}, false, fmt.Errorf("title is required")
 	}
+	if strings.TrimSpace(in.Project) == "" {
+		in.Project = model.InboxProject
+	}
 	if err := h.cfg.ValidateProject(in.Project); err != nil {
 		return model.Ticket{}, false, err
 	}
-	if in.Kind == "" {
-		in.Kind = h.cfg.AllowedKinds(in.Project)[0]
-	}
-	if err := h.cfg.ValidateKind(in.Project, in.Kind); err != nil {
+	proj, err := h.store.GetProject(in.Project)
+	if err != nil {
 		return model.Ticket{}, false, err
+	}
+	allowedKinds := h.allowedKindsFor(proj)
+	if in.Kind == "" {
+		in.Kind = allowedKinds[0]
+	}
+	if !slices.Contains(allowedKinds, in.Kind) {
+		return model.Ticket{}, false, fmt.Errorf("invalid kind %q for project %q (allowed: %s)", in.Kind, in.Project, strings.Join(allowedKinds, ", "))
 	}
 	if in.Priority == "" {
 		in.Priority = "normal"
@@ -343,18 +379,133 @@ func (h *Hub) SearchTickets(query string, f index.ListFilter) ([]model.SearchRes
 	return h.index.SearchTickets(query, f)
 }
 
-// ListProjects returns sorted distinct project slugs.
+// ListProjects returns sorted distinct project slugs (inbox + adopted projects).
 func (h *Hub) ListProjects() ([]string, error) {
 	return h.index.ListProjects()
 }
 
-// Reindex rebuilds SQLite + FTS5 from canonical Markdown files on disk.
+// ListProjectSummaries returns metadata and live ticket counts for inbox + all adopted projects.
+func (h *Hub) ListProjectSummaries() ([]model.ProjectSummary, error) {
+	return h.index.ListProjectSummaries()
+}
+
+// AllowedKinds returns the permitted ticket kinds for project (project.yaml -> config.yaml -> defaults).
+func (h *Hub) AllowedKinds(project string) []string {
+	if p, err := h.store.GetProject(project); err == nil {
+		return h.allowedKindsFor(p)
+	}
+	return h.cfg.AllowedKinds(project)
+}
+
+func (h *Hub) allowedKindsFor(p model.Project) []string {
+	if len(p.Kinds) > 0 {
+		return p.Kinds
+	}
+	return h.cfg.AllowedKinds(p.Slug)
+}
+
+// AdoptProject registers a new project on disk and in SQLite, optionally pulling matching
+// tickets from the inbox holding queue when FromInboxQuery is non-empty.
+func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket, error) {
+	if err := h.cfg.ValidateProject(in.Slug); err != nil {
+		return model.Project{}, nil, err
+	}
+	adopted, err := h.store.AdoptProject(model.Project{
+		Slug:        in.Slug,
+		DisplayName: strings.TrimSpace(in.DisplayName),
+		Description: strings.TrimSpace(in.Description),
+		IDPrefix:    strings.TrimSpace(in.IDPrefix),
+		Kinds:       dedupeStrings(in.Kinds),
+	})
+	if err != nil {
+		return model.Project{}, nil, err
+	}
+	if err := h.index.UpsertProject(adopted); err != nil {
+		return model.Project{}, nil, fmt.Errorf("index project after disk write (run reindex): %w", err)
+	}
+
+	var moved []model.Ticket
+	if q := strings.TrimSpace(in.FromInboxQuery); q != "" {
+		actor := strings.TrimSpace(in.Actor)
+		if actor == "" {
+			actor = "system:adopt"
+		}
+		matches, err := h.index.SearchTickets(q, index.ListFilter{Projects: []string{model.InboxProject}})
+		if err != nil {
+			return adopted, nil, fmt.Errorf("search inbox for adoption: %w", err)
+		}
+		for _, m := range matches {
+			_, tk, err := h.MoveTicket(m.ID, MoveTicketInput{
+				TargetProject: adopted.Slug,
+				Actor:         actor,
+			})
+			if err != nil {
+				return adopted, moved, err
+			}
+			moved = append(moved, tk)
+		}
+	}
+	return adopted, moved, nil
+}
+
+// MoveTicket moves a ticket to another adopted project, reassigning its ID, preserving the old ID
+// in aliases, updating SQLite + FTS5, and publishing a ticket.moved event.
+func (h *Hub) MoveTicket(id string, in MoveTicketInput) (string, model.Ticket, error) {
+	if strings.TrimSpace(in.Actor) == "" {
+		return "", model.Ticket{}, fmt.Errorf("actor is required")
+	}
+	if err := h.cfg.ValidateProject(in.TargetProject); err != nil {
+		return "", model.Ticket{}, err
+	}
+	if in.ScopeProject != "" && in.TargetProject != in.ScopeProject {
+		return "", model.Ticket{}, store.ErrNotFound
+	}
+	existing, _, err := h.GetTicket(id, in.ScopeProject)
+	if err != nil {
+		return "", model.Ticket{}, err
+	}
+	oldProject := existing.Project
+	oldID, moved, comments, err := h.store.MoveTicket(existing.ID, in.TargetProject)
+	if err != nil {
+		return "", model.Ticket{}, err
+	}
+	if oldProject == moved.Project {
+		return oldID, moved, nil
+	}
+
+	ev, err := h.index.MoveTicketAndEvent(oldID, moved, comments, model.Event{
+		Type:      "ticket.moved",
+		Project:   moved.Project,
+		TicketID:  moved.ID,
+		DisplayID: moved.DisplayID(),
+		Status:    moved.Status,
+		Kind:      moved.Kind,
+		Actor:     in.Actor,
+		Payload: map[string]any{
+			"from_id":      oldID,
+			"to_id":        moved.ID,
+			"from_project": oldProject,
+			"to_project":   moved.Project,
+		},
+	})
+	if err != nil {
+		return "", model.Ticket{}, fmt.Errorf("index moved ticket after disk write (run reindex): %w", err)
+	}
+	h.bus.TryPub(ev, eventTopic)
+	return oldID, moved, nil
+}
+
+// Reindex rebuilds SQLite + FTS5 from canonical Markdown files and project.yaml on disk.
 func (h *Hub) Reindex() (string, int, error) {
+	projects, err := h.store.ListProjects()
+	if err != nil {
+		return "", 0, err
+	}
 	bundles, err := h.store.LoadAll()
 	if err != nil {
 		return "", 0, err
 	}
-	return h.index.Rebuild(bundles)
+	return h.index.Rebuild(projects, bundles)
 }
 
 // Subscription represents a gapless catch-up + live SSE stream subscription.

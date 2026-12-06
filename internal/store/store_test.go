@@ -15,6 +15,50 @@ func TestMarkdownStoreLifecycle(t *testing.T) {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
 
+	// Filing to an unadopted project must fail.
+	if _, err := st.CreateTicket(model.Ticket{
+		Project:  "tillr",
+		Kind:     "bug",
+		Title:    "Should fail before adopt",
+		Reporter: "consumer/agent",
+	}); err == nil {
+		t.Fatal("expected ErrProjectNotAdopted before adopting tillr")
+	}
+
+	// Omitting project defaults to built-in inbox holding queue.
+	inboxTk, err := st.CreateTicket(model.Ticket{
+		Kind:     "feature",
+		Title:    "Audio device support",
+		Reporter: "consumer/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket inbox: %v", err)
+	}
+	if inboxTk.Project != model.InboxProject || inboxTk.ID != "INBOX-1" {
+		t.Fatalf("expected INBOX-1 in inbox, got project=%q id=%q", inboxTk.Project, inboxTk.ID)
+	}
+
+	// Adopt tillr and polyclav (with custom prefix).
+	if _, err := st.AdoptProject(model.Project{Slug: "tillr", DisplayName: "tillr"}); err != nil {
+		t.Fatalf("AdoptProject tillr: %v", err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "polyclav", DisplayName: "Polyclav", IDPrefix: "PC"}); err != nil {
+		t.Fatalf("AdoptProject polyclav: %v", err)
+	}
+
+	// Move INBOX-1 -> polyclav and verify old alias resolves.
+	oldID, moved, _, err := st.MoveTicket(inboxTk.ID, "polyclav")
+	if err != nil {
+		t.Fatalf("MoveTicket: %v", err)
+	}
+	if oldID != "INBOX-1" || moved.ID != "PC-1" || moved.Project != "polyclav" {
+		t.Fatalf("unexpected move result: old=%q moved=%+v", oldID, moved)
+	}
+	byAlias, _, err := st.GetTicket("INBOX-1")
+	if err != nil || byAlias.ID != "PC-1" {
+		t.Fatalf("GetTicket by alias INBOX-1 failed: got=%+v err=%v", byAlias, err)
+	}
+
 	t1, err := st.CreateTicket(model.Ticket{
 		Project:  "tillr",
 		Kind:     "bug",
@@ -91,7 +135,7 @@ func TestMarkdownStoreLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadAll: %v", err)
 	}
-	if len(bundles) != 2 {
-		t.Fatalf("LoadAll len = %d, want 2", len(bundles))
+	if len(bundles) != 3 {
+		t.Fatalf("LoadAll len = %d, want 3", len(bundles))
 	}
 }

@@ -90,7 +90,10 @@ func TestIndexFTS5AndRebuild(t *testing.T) {
 
 	// Rebuild generates a fresh epoch and preserves searchable state.
 	oldEpoch := idx.Epoch()
-	newEpoch, count, err := idx.Rebuild([]store.TicketBundle{{Ticket: t1, Comments: []model.Comment{c1}}})
+	newEpoch, count, err := idx.Rebuild(
+		[]model.Project{{Slug: "tillr", DisplayName: "tillr", IDPrefix: "TILLR", CreatedAt: now}},
+		[]store.TicketBundle{{Ticket: t1, Comments: []model.Comment{c1}}},
+	)
 	if err != nil {
 		t.Fatalf("Rebuild: %v", err)
 	}

@@ -67,10 +67,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
 
 	// Authenticated API routes.
+	s.mux.Handle("GET /v1/projects", s.requireAuth(http.HandlerFunc(s.handleListProjects)))
+	s.mux.Handle("POST /v1/projects", s.requireAuth(http.HandlerFunc(s.handleAdoptProject)))
 	s.mux.Handle("POST /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleCreateTicket)))
 	s.mux.Handle("GET /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleListTickets)))
 	s.mux.Handle("GET /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleGetTicket)))
 	s.mux.Handle("PATCH /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateTicket)))
+	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
 	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
 	s.mux.Handle("GET /v1/events", s.requireAuth(http.HandlerFunc(s.handleEvents)))
@@ -126,6 +129,78 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	summaries, err := s.hub.ListProjectSummaries()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_projects_failed", err.Error())
+		return
+	}
+	if scope := s.scopeProject(r); scope != "" {
+		filtered := make([]model.ProjectSummary, 0, 1)
+		for _, p := range summaries {
+			if p.Slug == scope {
+				filtered = append(filtered, p)
+			}
+		}
+		summaries = filtered
+	}
+	if summaries == nil {
+		summaries = []model.ProjectSummary{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"projects": summaries})
+}
+
+type adoptProjectReq struct {
+	Slug        string   `json:"slug"`
+	DisplayName string   `json:"display_name"`
+	Description string   `json:"description"`
+	IDPrefix    string   `json:"id_prefix"`
+	Kinds       []string `json:"kinds"`
+	FromInbox   string   `json:"from_inbox"`
+}
+
+func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	var req adoptProjectReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+32*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if scope := s.scopeProject(r); scope != "" && req.Slug != scope {
+		writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("scoped to project %q", scope))
+		return
+	}
+
+	adopted, moved, err := s.hub.AdoptProject(hub.AdoptProjectInput{
+		Slug:           req.Slug,
+		DisplayName:    req.DisplayName,
+		Description:    req.Description,
+		IDPrefix:       req.IDPrefix,
+		Kinds:          req.Kinds,
+		FromInboxQuery: req.FromInbox,
+		Actor:          actor,
+	})
+	if errors.Is(err, store.ErrProjectExists) {
+		writeError(w, http.StatusConflict, "project_exists", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "adopt_failed", err.Error())
+		return
+	}
+	movedResponses := make([]map[string]any, 0, len(moved))
+	for _, t := range moved {
+		movedResponses = append(movedResponses, ticketResponse(t))
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"project": adopted,
+		"moved":   movedResponses,
+	})
+}
+
 type createTicketReq struct {
 	Project  string            `json:"project"`
 	Kind     string            `json:"kind"`
@@ -168,6 +243,10 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 	})
+	if errors.Is(err, store.ErrProjectNotAdopted) {
+		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "create_failed", err.Error())
 		return
@@ -258,6 +337,43 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, ticketResponse(updated))
+}
+
+type moveTicketReq struct {
+	Project string `json:"project"`
+}
+
+func (s *Server) handleMoveTicket(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	var req moveTicketReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+32*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	oldID, moved, err := s.hub.MoveTicket(r.PathValue("id"), hub.MoveTicketInput{
+		TargetProject: req.Project,
+		Actor:         actor,
+		ScopeProject:  s.scopeProject(r),
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
+	if errors.Is(err, store.ErrProjectNotAdopted) {
+		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "move_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"from_id": oldID,
+		"ticket":  ticketResponse(moved),
+	})
 }
 
 type addCommentReq struct {
@@ -447,7 +563,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	projects, _ := s.hub.ListProjects()
-	kinds := s.hub.Config().AllowedKinds(proj)
+	kinds := s.hub.AllowedKinds(proj)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.web.RenderBoard(w, web.BoardData{
@@ -607,9 +723,14 @@ func ticketResponse(t model.Ticket) map[string]any {
 	if labels == nil {
 		labels = []string{}
 	}
+	aliases := t.Aliases
+	if aliases == nil {
+		aliases = []string{}
+	}
 	return map[string]any{
 		"id":           t.ID,
 		"slug":         t.Slug,
+		"aliases":      aliases,
 		"display_id":   t.DisplayID(),
 		"project":      t.Project,
 		"kind":         t.Kind,

@@ -73,18 +73,27 @@ path = "~/code/flapboard"
 
 *(Auth/transport currently uses `FLAPBOARD_URL` + `FLAPBOARD_TOKEN` / `FLAPBOARD_TOKEN_FILE`; see [`docs/yolo-jail-http-broker-request.md`](docs/yolo-jail-http-broker-request.md) for the planned `loopback-tls` loophole broker.)*
 
-### 3. File, search, comment, and watch from any client or sandbox
+### 3. Adopt projects, file, route, comment, and watch
 
 ```bash
 export FLAPBOARD_URL=http://127.0.0.1:8310
 export FLAPBOARD_TOKEN="$(cat ~/.config/flapboard/token)"
 export FLAPBOARD_ACTOR="project:consumer/agent"
 
+# Explicitly adopt a project and list available projects (plus built-in inbox)
+flapboard adopt tillr --name "Tillr" --description "Work queue and lane orchestrator"
+flapboard projects
+
+# File into an adopted project
 flapboard file --project tillr --kind bug \
   --title "SSE reconnect drops buffered events" \
   --body "Steps to reproduce..." \
   --label repro-attached \
   --context source_repo=consumer
+
+# Or omit --project to file into the built-in inbox holding queue, then route later
+flapboard file --kind bug --title "Audio device busy on wake"
+flapboard move INBOX-1 --to tillr   # Assigns TILLR-2 and keeps INBOX-1 as an alias
 
 flapboard search "SSE reconnect" --project tillr
 flapboard show TILLR-1

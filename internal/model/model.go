@@ -13,9 +13,57 @@ const (
 	// MaxBodyBytes caps ticket and comment Markdown bodies in v1 (256 KiB).
 	MaxBodyBytes = 256 * 1024
 
+	// InboxProject is the built-in holding queue for tickets filed without --project.
+	InboxProject = "inbox"
+
 	maxSlugWords = 5
 	maxSlugChars = 36
 )
+
+// Project is the canonical metadata stored in <store>/<slug>/project.yaml.
+type Project struct {
+	Slug        string    `yaml:"slug" json:"slug"`
+	DisplayName string    `yaml:"display_name,omitempty" json:"display_name,omitempty"`
+	Description string    `yaml:"description,omitempty" json:"description,omitempty"`
+	IDPrefix    string    `yaml:"id_prefix,omitempty" json:"id_prefix,omitempty"`
+	Kinds       []string  `yaml:"kinds,omitempty" json:"kinds,omitempty"`
+	BuiltIn     bool      `yaml:"-" json:"built_in,omitempty"`
+	CreatedAt   time.Time `yaml:"created_at" json:"created_at"`
+}
+
+// EffectivePrefix returns IDPrefix if set, otherwise ProjectPrefix(Slug).
+func (p Project) EffectivePrefix() string {
+	if p.IDPrefix != "" {
+		return strings.ToUpper(strings.TrimSpace(p.IDPrefix))
+	}
+	return ProjectPrefix(p.Slug)
+}
+
+// EffectiveDisplayName returns DisplayName if set, otherwise Slug.
+func (p Project) EffectiveDisplayName() string {
+	if p.DisplayName != "" {
+		return p.DisplayName
+	}
+	return p.Slug
+}
+
+// InboxProjectMeta returns metadata for the built-in inbox holding queue.
+func InboxProjectMeta() Project {
+	return Project{
+		Slug:        InboxProject,
+		DisplayName: "Inbox",
+		Description: "Holding queue for untargeted tickets awaiting triage or project adoption",
+		IDPrefix:    "INBOX",
+		BuiltIn:     true,
+	}
+}
+
+// ProjectSummary combines canonical project metadata with live ticket counts.
+type ProjectSummary struct {
+	Project
+	OpenCount  int `json:"open_count"`
+	TotalCount int `json:"total_count"`
+}
 
 // DefaultKinds are allowed when a project does not configure custom kinds.
 var DefaultKinds = []string{"bug", "feature", "idea", "question", "task"}
@@ -47,6 +95,7 @@ type ExternalRef struct {
 type Ticket struct {
 	ID          string            `yaml:"id" json:"id"`
 	Slug        string            `yaml:"slug" json:"slug"`
+	Aliases     []string          `yaml:"aliases,omitempty" json:"aliases,omitempty"`
 	Project     string            `yaml:"project" json:"project"`
 	Kind        string            `yaml:"kind" json:"kind"`
 	Title       string            `yaml:"title" json:"title"`
@@ -135,7 +184,21 @@ func ProjectPrefix(project string) string {
 
 // FormatTicketID builds a canonical sequential ID like "TILLR-14".
 func FormatTicketID(project string, seq int) string {
-	return fmt.Sprintf("%s-%d", ProjectPrefix(project), seq)
+	return FormatTicketIDWithPrefix(ProjectPrefix(project), seq)
+}
+
+// FormatTicketIDWithPrefix builds a canonical sequential ID using an explicit prefix.
+func FormatTicketIDWithPrefix(prefix string, seq int) string {
+	return fmt.Sprintf("%s-%d", strings.ToUpper(strings.TrimSpace(prefix)), seq)
+}
+
+// ValidateIDPrefix checks that an explicit project ID prefix matches the ticket ID prefix grammar.
+func ValidateIDPrefix(prefix string) error {
+	p := strings.ToUpper(strings.TrimSpace(prefix))
+	if !projectSlugRe.MatchString(strings.ToLower(p)) {
+		return fmt.Errorf("invalid id_prefix %q: must be alphanumeric segments starting with a letter", prefix)
+	}
+	return nil
 }
 
 // ParseTicketID accepts either a canonical ID ("TILLR-14", case-insensitive) or

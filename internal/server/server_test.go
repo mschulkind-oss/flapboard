@@ -19,6 +19,50 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
+func doReq(t *testing.T, client *http.Client, method, url, token, actor, scope string, payload any) (int, []byte) {
+	t.Helper()
+	var body io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal %T: %v", payload, err)
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, url, body)
+	if err != nil {
+		t.Fatalf("NewRequest %s %s: %v", method, url, err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if actor != "" {
+		req.Header.Set("X-Actor", actor)
+	}
+	if scope != "" {
+		req.Header.Set("X-Scope-Project", scope)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body %s %s: %v", method, url, err)
+	}
+	return resp.StatusCode, raw
+}
+
+func decodeJSONMap(t *testing.T, raw []byte) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal json (%s): %v", raw, err)
+	}
+	return out
+}
+
 func newTestServer(t *testing.T, trustProxy bool) (*httptest.Server, string, *hub.Hub) {
 	t.Helper()
 	dir := t.TempDir()
@@ -78,6 +122,16 @@ func TestAPIAuthScopeSSEAndWebUI(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+
+	// Adopt projects before creating tickets in them.
+	for _, slug := range []string{"tillr", "swarf"} {
+		status, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", token, "admin/agent", "", map[string]any{
+			"slug": slug,
+		})
+		if status != http.StatusCreated {
+			t.Fatalf("adopt %s status = %d: %s", slug, status, raw)
+		}
 	}
 
 	// Create tickets in two projects.
@@ -171,5 +225,220 @@ func TestAPIAuthScopeSSEAndWebUI(t *testing.T) {
 		if path == "/" && !strings.Contains(string(b), "TILLR-1") {
 			t.Fatalf("board HTML missing TILLR-1")
 		}
+	}
+}
+
+func TestProjectsInboxAdoptAndMove(t *testing.T) {
+	ts, token, _ := newTestServer(t, true)
+	client := ts.Client()
+
+	// Filing to an unadopted project returns 404 project_not_adopted.
+	status, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", token, "consumer/agent", "", map[string]any{
+		"project": "polyclav",
+		"title":   "Should fail before adopt",
+	})
+	if status != http.StatusNotFound {
+		t.Fatalf("create in unadopted project status = %d, want 404 (%s)", status, raw)
+	}
+	if got := decodeJSONMap(t, raw)["code"]; got != "project_not_adopted" {
+		t.Fatalf("code = %v, want project_not_adopted", got)
+	}
+
+	// Filing with no project goes into built-in inbox holding queue (INBOX-1, INBOX-2).
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", token, "consumer/agent", "", map[string]any{
+		"kind":  "feature",
+		"title": "Polyclav MIDI routing",
+		"body":  "Add polyclav MIDI router",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create inbox ticket 1 status = %d: %s", status, raw)
+	}
+	inbox1 := decodeJSONMap(t, raw)
+	if inbox1["id"] != "INBOX-1" || inbox1["project"] != "inbox" {
+		t.Fatalf("unexpected inbox ticket 1: %+v", inbox1)
+	}
+	aliases1, ok := inbox1["aliases"].([]any)
+	if !ok || len(aliases1) != 0 {
+		t.Fatalf("expected non-nil empty aliases on new ticket, got %#v", inbox1["aliases"])
+	}
+
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", token, "consumer/agent", "", map[string]any{
+		"kind":  "bug",
+		"title": "Unrelated swarf sync glitch",
+		"body":  "Needs manual triage",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create inbox ticket 2 status = %d: %s", status, raw)
+	}
+	inbox2 := decodeJSONMap(t, raw)
+	if inbox2["id"] != "INBOX-2" {
+		t.Fatalf("unexpected inbox ticket 2: %+v", inbox2)
+	}
+
+	// Adopting without X-Actor returns 400.
+	status, _ = doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", token, "", "", map[string]any{
+		"slug": "polyclav",
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("adopt without actor status = %d, want 400", status)
+	}
+
+	// Scoped adopt for a different slug returns 403 project_out_of_scope.
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", token, "triage/agent", "tillr", map[string]any{
+		"slug": "polyclav",
+	})
+	if status != http.StatusForbidden {
+		t.Fatalf("cross-scope adopt status = %d, want 403 (%s)", status, raw)
+	}
+	if got := decodeJSONMap(t, raw)["code"]; got != "project_out_of_scope" {
+		t.Fatalf("code = %v, want project_out_of_scope", got)
+	}
+
+	// Adopt polyclav with from_inbox="MIDI": moves INBOX-1 -> POLYCLAV-1 and returns 201.
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", token, "triage/agent", "", map[string]any{
+		"slug":         "polyclav",
+		"display_name": "Polyclav",
+		"description":  "Polyphonic MIDI workstation",
+		"kinds":        []string{"bug", "feature"},
+		"from_inbox":   "MIDI",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("adopt polyclav status = %d: %s", status, raw)
+	}
+	adoptResp := decodeJSONMap(t, raw)
+	projObj, ok := adoptResp["project"].(map[string]any)
+	if !ok || projObj["slug"] != "polyclav" {
+		t.Fatalf("unexpected adopted project payload: %+v", adoptResp)
+	}
+	movedSlice, ok := adoptResp["moved"].([]any)
+	if !ok || len(movedSlice) != 1 {
+		t.Fatalf("expected 1 moved ticket, got %+v", adoptResp["moved"])
+	}
+	movedTk := movedSlice[0].(map[string]any)
+	if movedTk["id"] != "POLYCLAV-1" || movedTk["project"] != "polyclav" {
+		t.Fatalf("unexpected moved ticket: %+v", movedTk)
+	}
+	movedAliases, ok := movedTk["aliases"].([]any)
+	if !ok || len(movedAliases) != 1 || movedAliases[0] != "INBOX-1" {
+		t.Fatalf("expected aliases=[INBOX-1], got %#v", movedTk["aliases"])
+	}
+
+	// Re-adopting polyclav returns 409 project_exists.
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", token, "triage/agent", "", map[string]any{
+		"slug": "polyclav",
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("duplicate adopt status = %d, want 409 (%s)", status, raw)
+	}
+	if got := decodeJSONMap(t, raw)["code"]; got != "project_exists" {
+		t.Fatalf("code = %v, want project_exists", got)
+	}
+
+	// Adopt swarf as well (no from_inbox).
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", token, "triage/agent", "", map[string]any{
+		"slug": "swarf",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("adopt swarf status = %d: %s", status, raw)
+	}
+
+	// GET /v1/projects lists inbox + adopted projects with counts.
+	status, raw = doReq(t, client, http.MethodGet, ts.URL+"/v1/projects", token, "", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /v1/projects status = %d: %s", status, raw)
+	}
+	listResp := decodeJSONMap(t, raw)
+	projectsSlice, ok := listResp["projects"].([]any)
+	if !ok || len(projectsSlice) != 3 {
+		t.Fatalf("expected 3 projects (inbox, polyclav, swarf), got %+v", listResp["projects"])
+	}
+	countsBySlug := map[string][2]int{}
+	for _, item := range projectsSlice {
+		m := item.(map[string]any)
+		slug := m["slug"].(string)
+		countsBySlug[slug] = [2]int{int(m["open_count"].(float64)), int(m["total_count"].(float64))}
+	}
+	if countsBySlug["inbox"] != [2]int{1, 1} {
+		t.Fatalf("inbox counts = %v, want [1 1]", countsBySlug["inbox"])
+	}
+	if countsBySlug["polyclav"] != [2]int{1, 1} {
+		t.Fatalf("polyclav counts = %v, want [1 1]", countsBySlug["polyclav"])
+	}
+	if countsBySlug["swarf"] != [2]int{0, 0} {
+		t.Fatalf("swarf counts = %v, want [0 0]", countsBySlug["swarf"])
+	}
+
+	// Scoped GET /v1/projects filters strictly to scope.
+	status, raw = doReq(t, client, http.MethodGet, ts.URL+"/v1/projects", token, "", "polyclav", nil)
+	if status != http.StatusOK {
+		t.Fatalf("scoped GET /v1/projects status = %d: %s", status, raw)
+	}
+	scopedProjs := decodeJSONMap(t, raw)["projects"].([]any)
+	if len(scopedProjs) != 1 || scopedProjs[0].(map[string]any)["slug"] != "polyclav" {
+		t.Fatalf("unexpected scoped projects: %+v", scopedProjs)
+	}
+
+	// Web board for polyclav uses per-project kinds from project.yaml (bug, feature only).
+	status, boardHTML := doReq(t, client, http.MethodGet, ts.URL+"/?project=polyclav", "", "", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /?project=polyclav status = %d", status)
+	}
+	if !strings.Contains(string(boardHTML), `<option value="feature"`) || strings.Contains(string(boardHTML), `<option value="idea"`) {
+		t.Fatalf("expected polyclav custom kinds in web board filter, got:\n%s", boardHTML)
+	}
+
+	// Move to unadopted project returns 404 project_not_adopted.
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/INBOX-2/move", token, "triage/agent", "", map[string]any{
+		"project": "nope",
+	})
+	if status != http.StatusNotFound || decodeJSONMap(t, raw)["code"] != "project_not_adopted" {
+		t.Fatalf("move to unadopted status=%d body=%s", status, raw)
+	}
+
+	// Move missing ticket returns 404 not_found.
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/NOPE-99/move", token, "triage/agent", "", map[string]any{
+		"project": "swarf",
+	})
+	if status != http.StatusNotFound || decodeJSONMap(t, raw)["code"] != "not_found" {
+		t.Fatalf("move missing ticket status=%d body=%s", status, raw)
+	}
+
+	// Move INBOX-2 -> swarf (SWARF-1) and verify API + Web UI alias resolution.
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/INBOX-2/move", token, "triage/agent", "", map[string]any{
+		"project": "swarf",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("POST /v1/tickets/INBOX-2/move status = %d: %s", status, raw)
+	}
+	moveResp := decodeJSONMap(t, raw)
+	if moveResp["from_id"] != "INBOX-2" {
+		t.Fatalf("from_id = %v, want INBOX-2", moveResp["from_id"])
+	}
+	swarfTk := moveResp["ticket"].(map[string]any)
+	if swarfTk["id"] != "SWARF-1" || swarfTk["project"] != "swarf" {
+		t.Fatalf("moved ticket = %+v", swarfTk)
+	}
+	swarfAliases := swarfTk["aliases"].([]any)
+	if len(swarfAliases) != 1 || swarfAliases[0] != "INBOX-2" {
+		t.Fatalf("expected aliases=[INBOX-2], got %#v", swarfTk["aliases"])
+	}
+
+	// GET /v1/tickets/<old_id> resolves via alias.
+	status, raw = doReq(t, client, http.MethodGet, ts.URL+"/v1/tickets/INBOX-2", token, "", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /v1/tickets/INBOX-2 status = %d: %s", status, raw)
+	}
+	detail := decodeJSONMap(t, raw)
+	if detail["id"] != "SWARF-1" {
+		t.Fatalf("GET /v1/tickets/INBOX-2 resolved id = %v, want SWARF-1", detail["id"])
+	}
+
+	// GET /tickets/<old_id> resolves via alias and renders Formerly: <old_id>.
+	status, webHTML := doReq(t, client, http.MethodGet, ts.URL+"/tickets/INBOX-2", "", "", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /tickets/INBOX-2 status = %d", status)
+	}
+	if !strings.Contains(string(webHTML), "SWARF-1") || !strings.Contains(string(webHTML), "Formerly: INBOX-2") {
+		t.Fatalf("expected SWARF-1 and 'Formerly: INBOX-2' in web ticket HTML, got:\n%s", webHTML)
 	}
 }

@@ -20,8 +20,12 @@ import (
 )
 
 var (
-	// ErrNotFound is returned when a ticket or project does not exist in the store.
+	// ErrNotFound is returned when a ticket does not exist in the store.
 	ErrNotFound = errors.New("ticket not found")
+	// ErrProjectNotAdopted is returned when filing or moving to a project that has not been adopted.
+	ErrProjectNotAdopted = errors.New("project not adopted")
+	// ErrProjectExists is returned when adopting a project that already exists.
+	ErrProjectExists = errors.New("project already adopted")
 )
 
 // ExternalChange represents an inbound change pulled from an external tracker.
@@ -56,9 +60,128 @@ func (s *MarkdownStore) Root() string {
 	return s.root
 }
 
+// AdoptProject registers a new project by atomically writing <store>/<slug>/project.yaml.
+func (s *MarkdownStore) AdoptProject(p model.Project) (model.Project, error) {
+	if err := model.ValidateProjectSlug(p.Slug); err != nil {
+		return model.Project{}, err
+	}
+	if p.Slug == model.InboxProject {
+		return model.Project{}, fmt.Errorf("%w: %q is the built-in holding queue", ErrProjectExists, model.InboxProject)
+	}
+	if p.IDPrefix != "" {
+		if err := model.ValidateIDPrefix(p.IDPrefix); err != nil {
+			return model.Project{}, err
+		}
+		p.IDPrefix = strings.ToUpper(strings.TrimSpace(p.IDPrefix))
+	} else {
+		p.IDPrefix = model.ProjectPrefix(p.Slug)
+	}
+	if p.DisplayName == "" {
+		p.DisplayName = p.Slug
+	}
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = time.Now().UTC().Truncate(time.Second)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	projDir := filepath.Join(s.root, p.Slug)
+	projFile := filepath.Join(projDir, "project.yaml")
+	if _, err := os.Stat(projFile); err == nil {
+		return model.Project{}, fmt.Errorf("%w: %q", ErrProjectExists, p.Slug)
+	}
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		return model.Project{}, fmt.Errorf("create project dir: %w", err)
+	}
+	data, err := yaml.Marshal(p)
+	if err != nil {
+		return model.Project{}, err
+	}
+	if err := writeFileAtomic(projFile, data, 0o644); err != nil {
+		return model.Project{}, err
+	}
+	return p, nil
+}
+
+// GetProject returns canonical metadata for an adopted project (or the built-in inbox).
+func (s *MarkdownStore) GetProject(slug string) (model.Project, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getProjectLocked(slug)
+}
+
+// ListProjects returns all adopted projects from <store>/*/project.yaml sorted by slug.
+func (s *MarkdownStore) ListProjects() ([]model.Project, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read store root: %w", err)
+	}
+	var out []model.Project
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || e.Name() == model.InboxProject {
+			continue
+		}
+		p, err := readProjectYAML(filepath.Join(s.root, e.Name(), "project.yaml"))
+		if err != nil {
+			continue
+		}
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
+	return out, nil
+}
+
+func (s *MarkdownStore) getProjectLocked(slug string) (model.Project, error) {
+	if slug == model.InboxProject {
+		return model.InboxProjectMeta(), nil
+	}
+	projFile := filepath.Join(s.root, slug, "project.yaml")
+	p, err := readProjectYAML(projFile)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return model.Project{}, fmt.Errorf("%w: %q (omit --project to file into inbox, or run 'flapboard adopt %s')", ErrProjectNotAdopted, slug, slug)
+		}
+		return model.Project{}, err
+	}
+	return p, nil
+}
+
+func readProjectYAML(path string) (model.Project, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return model.Project{}, err
+	}
+	var p model.Project
+	if err := yaml.Unmarshal(raw, &p); err != nil {
+		return model.Project{}, fmt.Errorf("%s: parse project.yaml: %w", path, err)
+	}
+	if p.Slug == "" {
+		p.Slug = filepath.Base(filepath.Dir(path))
+	}
+	if p.IDPrefix == "" {
+		p.IDPrefix = model.ProjectPrefix(p.Slug)
+	}
+	if p.DisplayName == "" {
+		p.DisplayName = p.Slug
+	}
+	return p, nil
+}
+
 // CreateTicket assigns the next sequential ID for t.Project, generates its slug,
 // and atomically writes <store>/<project>/<ID>-<slug>/ticket.md.
+// When t.Project is empty, it defaults to the built-in "inbox" holding queue.
+// Filing to an unadopted project returns ErrProjectNotAdopted.
 func (s *MarkdownStore) CreateTicket(t model.Ticket) (model.Ticket, error) {
+	if strings.TrimSpace(t.Project) == "" {
+		t.Project = model.InboxProject
+	}
 	if err := model.ValidateProjectSlug(t.Project); err != nil {
 		return model.Ticket{}, err
 	}
@@ -69,18 +192,24 @@ func (s *MarkdownStore) CreateTicket(t model.Ticket) (model.Ticket, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	proj, err := s.getProjectLocked(t.Project)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+
 	projDir := filepath.Join(s.root, t.Project)
 	if err := os.MkdirAll(projDir, 0o755); err != nil {
 		return model.Ticket{}, fmt.Errorf("create project dir: %w", err)
 	}
 
-	nextSeq, err := s.nextSequenceLocked(projDir, model.ProjectPrefix(t.Project))
+	prefix := proj.EffectivePrefix()
+	nextSeq, err := s.nextSequenceLocked(projDir, prefix)
 	if err != nil {
 		return model.Ticket{}, err
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	t.ID = model.FormatTicketID(t.Project, nextSeq)
+	t.ID = model.FormatTicketIDWithPrefix(prefix, nextSeq)
 	t.Slug = model.Slugify(t.Title)
 	if t.Status == "" {
 		t.Status = "open"
@@ -106,6 +235,104 @@ func (s *MarkdownStore) CreateTicket(t model.Ticket) (model.Ticket, error) {
 		return model.Ticket{}, err
 	}
 	return t, nil
+}
+
+// MoveTicket moves an existing ticket (and all its comments) to targetProject,
+// allocating a new sequential ID in targetProject and recording the previous ID in Aliases.
+func (s *MarkdownStore) MoveTicket(id, targetProject string) (string, model.Ticket, []model.Comment, error) {
+	canonical, _, _, err := model.ParseTicketID(id)
+	if err != nil {
+		return "", model.Ticket{}, nil, err
+	}
+	if err := model.ValidateProjectSlug(targetProject); err != nil {
+		return "", model.Ticket{}, nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	targetProj, err := s.getProjectLocked(targetProject)
+	if err != nil {
+		return "", model.Ticket{}, nil, err
+	}
+
+	oldDir, err := s.findTicketDirLocked(canonical)
+	if err != nil {
+		return "", model.Ticket{}, nil, err
+	}
+	t, comments, err := readTicketDir(oldDir)
+	if err != nil {
+		return "", model.Ticket{}, nil, err
+	}
+	if t.Project == targetProject {
+		return t.ID, t, comments, nil
+	}
+
+	oldID := t.ID
+	targetProjDir := filepath.Join(s.root, targetProject)
+	if err := os.MkdirAll(targetProjDir, 0o755); err != nil {
+		return "", model.Ticket{}, nil, fmt.Errorf("create target project dir: %w", err)
+	}
+
+	prefix := targetProj.EffectivePrefix()
+	nextSeq, err := s.nextSequenceLocked(targetProjDir, prefix)
+	if err != nil {
+		return "", model.Ticket{}, nil, err
+	}
+
+	t.ID = model.FormatTicketIDWithPrefix(prefix, nextSeq)
+	t.Project = targetProject
+	t.UpdatedAt = time.Now().UTC().Truncate(time.Second)
+	hasAlias := false
+	for _, a := range t.Aliases {
+		if a == oldID {
+			hasAlias = true
+			break
+		}
+	}
+	if !hasAlias {
+		t.Aliases = append(t.Aliases, oldID)
+	}
+
+	// Update ticket.md and comments inside oldDir before atomic directory rename.
+	tdata, err := marshalTicketMarkdown(t)
+	if err != nil {
+		return "", model.Ticket{}, nil, err
+	}
+	if err := writeFileAtomic(filepath.Join(oldDir, "ticket.md"), tdata, 0o644); err != nil {
+		return "", model.Ticket{}, nil, err
+	}
+
+	commentsDir := filepath.Join(oldDir, "comments")
+	if entries, err := os.ReadDir(commentsDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+				continue
+			}
+			cPath := filepath.Join(commentsDir, e.Name())
+			c, err := readCommentMarkdown(cPath)
+			if err != nil {
+				return "", model.Ticket{}, nil, err
+			}
+			c.TicketID = t.ID
+			cdata, err := marshalCommentMarkdown(c)
+			if err != nil {
+				return "", model.Ticket{}, nil, err
+			}
+			if err := writeFileAtomic(cPath, cdata, 0o644); err != nil {
+				return "", model.Ticket{}, nil, err
+			}
+		}
+	}
+	for i := range comments {
+		comments[i].TicketID = t.ID
+	}
+
+	newDir := filepath.Join(targetProjDir, t.DisplayID())
+	if err := os.Rename(oldDir, newDir); err != nil {
+		return "", model.Ticket{}, nil, fmt.Errorf("move ticket dir: %w", err)
+	}
+	return oldID, t, comments, nil
 }
 
 // UpdateTicket atomically updates an existing ticket's ticket.md on disk.
@@ -300,6 +527,7 @@ func (s *MarkdownStore) findTicketDirLocked(canonical string) (string, error) {
 	if err != nil {
 		return "", ErrNotFound
 	}
+	var fallbackAliasDir string
 	for _, pe := range projEntries {
 		if !pe.IsDir() || strings.HasPrefix(pe.Name(), ".") {
 			continue
@@ -317,7 +545,21 @@ func (s *MarkdownStore) findTicketDirLocked(canonical string) (string, error) {
 			if err == nil && cid == canonical {
 				return filepath.Join(projDir, te.Name()), nil
 			}
+			if fallbackAliasDir == "" {
+				tDir := filepath.Join(projDir, te.Name())
+				if tk, rerr := readTicketMarkdown(filepath.Join(tDir, "ticket.md")); rerr == nil {
+					for _, a := range tk.Aliases {
+						if a == canonical {
+							fallbackAliasDir = tDir
+							break
+						}
+					}
+				}
+			}
 		}
+	}
+	if fallbackAliasDir != "" {
+		return fallbackAliasDir, nil
 	}
 	return "", ErrNotFound
 }

@@ -36,6 +36,35 @@ func TestHubPubSubIdempotencyAndReindex(t *testing.T) {
 	}
 	defer func() { _ = h.Close() }()
 
+	// Adopt tillr before filing into it.
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "tillr", DisplayName: "tillr"}); err != nil {
+		t.Fatalf("AdoptProject tillr: %v", err)
+	}
+
+	// File untargeted ticket -> inbox, then adopt polyclav pulling it from inbox.
+	inboxTk, _, err := h.CreateTicket(CreateTicketInput{
+		Kind:  "feature",
+		Title: "Polyclav MIDI routing",
+		Body:  "Needs polyclav support",
+		Actor: "consumer/agent",
+	})
+	if err != nil || inboxTk.Project != "inbox" || inboxTk.ID != "INBOX-1" {
+		t.Fatalf("CreateTicket inbox: tk=%+v err=%v", inboxTk, err)
+	}
+	_, movedList, err := h.AdoptProject(AdoptProjectInput{
+		Slug:           "polyclav",
+		DisplayName:    "Polyclav",
+		FromInboxQuery: "MIDI",
+		Actor:          "triage/agent",
+	})
+	if err != nil || len(movedList) != 1 || movedList[0].ID != "POLYCLAV-1" {
+		t.Fatalf("AdoptProject --from-inbox: moved=%+v err=%v", movedList, err)
+	}
+	resolvedByAlias, _, err := h.GetTicket("INBOX-1", "")
+	if err != nil || resolvedByAlias.ID != "POLYCLAV-1" {
+		t.Fatalf("GetTicket alias INBOX-1: got=%+v err=%v", resolvedByAlias, err)
+	}
+
 	// Idempotent ticket creation.
 	t1, replayed, err := h.CreateTicket(CreateTicketInput{
 		Project:        "tillr",

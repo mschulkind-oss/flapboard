@@ -32,6 +32,7 @@
         <div class="meta-line">
           <span>Reporter: <strong>{{.Ticket.Reporter}}</strong></span>
           {{if .Ticket.Assignee}}<span>Assignee: <strong>{{.Ticket.Assignee}}</strong></span>{{end}}
+          {{if .Ticket.Aliases}}<span class="muted">Formerly: {{range $i, $a := .Ticket.Aliases}}{{if $i}}, {{end}}{{$a}}{{end}}</span>{{end}}
           <span>Created: {{fmtTime .Ticket.CreatedAt}}</span>
           <span>Updated: {{fmtTime .Ticket.UpdatedAt}}</span>
         </div>

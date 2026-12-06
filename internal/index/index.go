@@ -166,9 +166,19 @@ func (idx *Index) initSchema() error {
 		value TEXT NOT NULL
 	);
 
+	CREATE TABLE IF NOT EXISTS projects (
+		slug TEXT PRIMARY KEY,
+		display_name TEXT NOT NULL,
+		description TEXT NOT NULL,
+		id_prefix TEXT NOT NULL,
+		kinds_json TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS tickets (
 		id TEXT PRIMARY KEY,
 		slug TEXT NOT NULL,
+		aliases_json TEXT NOT NULL DEFAULT '[]',
 		project TEXT NOT NULL,
 		kind TEXT NOT NULL,
 		title TEXT NOT NULL,
@@ -185,6 +195,12 @@ func (idx *Index) initSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_tickets_project_status ON tickets(project, status);
 	CREATE INDEX IF NOT EXISTS idx_tickets_updated_at ON tickets(updated_at DESC);
+
+	CREATE TABLE IF NOT EXISTS ticket_aliases (
+		alias TEXT PRIMARY KEY,
+		ticket_id TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_ticket_aliases_ticket_id ON ticket_aliases(ticket_id);
 
 	CREATE TABLE IF NOT EXISTS comments (
 		id TEXT PRIMARY KEY,
@@ -229,6 +245,8 @@ func (idx *Index) initSchema() error {
 	if _, err := idx.db.Exec(ddl); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
+	// Best-effort migration for existing ephemeral DBs created before aliases_json existed.
+	_, _ = idx.db.Exec(`ALTER TABLE tickets ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'`)
 
 	var epoch string
 	err := idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'epoch'`).Scan(&epoch)
@@ -244,8 +262,8 @@ func (idx *Index) initSchema() error {
 	return nil
 }
 
-// Rebuild wipes all cached tables, assigns a fresh epoch UUID, and re-indexes every bundle.
-func (idx *Index) Rebuild(bundles []store.TicketBundle) (string, int, error) {
+// Rebuild wipes all cached tables, assigns a fresh epoch UUID, and re-indexes every project & bundle.
+func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle) (string, int, error) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -256,7 +274,9 @@ func (idx *Index) Rebuild(bundles []store.TicketBundle) (string, int, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	for _, stmt := range []string{
+		`DELETE FROM projects`,
 		`DELETE FROM tickets`,
+		`DELETE FROM ticket_aliases`,
 		`DELETE FROM comments`,
 		`DELETE FROM tickets_fts`,
 		`DELETE FROM events`,
@@ -270,6 +290,12 @@ func (idx *Index) Rebuild(bundles []store.TicketBundle) (string, int, error) {
 	newEpoch := uuid.NewString()
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES('epoch', ?)`, newEpoch); err != nil {
 		return "", 0, fmt.Errorf("update epoch: %w", err)
+	}
+
+	for _, p := range projects {
+		if err := upsertProjectTx(tx, p); err != nil {
+			return "", 0, err
+		}
 	}
 
 	for _, b := range bundles {
@@ -291,6 +317,69 @@ func (idx *Index) Rebuild(bundles []store.TicketBundle) (string, int, error) {
 	}
 	idx.epoch = newEpoch
 	return newEpoch, len(bundles), nil
+}
+
+// UpsertProject records an adopted project in the index.
+func (idx *Index) UpsertProject(p model.Project) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := upsertProjectTx(tx, p); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MoveTicketAndEvent removes oldID's rows, indexes the moved ticket + comments + aliases, and appends an event.
+func (idx *Index) MoveTicketAndEvent(oldID string, moved model.Ticket, comments []model.Comment, ev model.Event) (model.Event, error) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return model.Event{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM tickets WHERE id = ?`, oldID); err != nil {
+		return model.Event{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM tickets_fts WHERE ticket_id = ?`, oldID); err != nil {
+		return model.Event{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM comments WHERE ticket_id = ?`, oldID); err != nil {
+		return model.Event{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM ticket_aliases WHERE ticket_id = ?`, oldID); err != nil {
+		return model.Event{}, err
+	}
+
+	if err := upsertTicketTx(tx, moved); err != nil {
+		return model.Event{}, err
+	}
+	for _, c := range comments {
+		if err := insertCommentTx(tx, c); err != nil {
+			return model.Event{}, err
+		}
+	}
+	if err := rebuildFTSTx(tx, moved, comments); err != nil {
+		return model.Event{}, err
+	}
+
+	ev.Epoch = idx.epoch
+	ev, err = appendEventTx(tx, ev)
+	if err != nil {
+		return model.Event{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Event{}, err
+	}
+	return ev, nil
 }
 
 // UpsertTicketAndEvent writes a ticket update, refreshes its FTS5 row, and appends an event atomically.
@@ -372,7 +461,7 @@ func (idx *Index) AddCommentAndEvent(t model.Ticket, c model.Comment, ev model.E
 	return ev, nil
 }
 
-// GetTicket fetches a ticket and its chronological comments by canonical or slugged ID.
+// GetTicket fetches a ticket and its chronological comments by canonical ID, slugged ID, or moved-from alias.
 func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 	canonical, _, _, err := model.ParseTicketID(id)
 	if err != nil {
@@ -382,15 +471,29 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
+	targetID := canonical
 	row := idx.db.QueryRow(`
-		SELECT id, slug, project, kind, title, body, status, priority,
+		SELECT id, slug, aliases_json, project, kind, title, body, status, priority,
 		       labels_json, reporter, assignee, context_json, external_ref_json,
 		       created_at, updated_at
-		FROM tickets WHERE id = ?`, canonical)
+		FROM tickets WHERE id = ?`, targetID)
 
 	t, err := scanTicket(row)
 	if errors.Is(err, sql.ErrNoRows) {
-		return model.Ticket{}, nil, store.ErrNotFound
+		// Fall back to moved-from aliases (e.g. INBOX-42 -> POLYCLAV-1).
+		var resolvedID string
+		if aerr := idx.db.QueryRow(`SELECT ticket_id FROM ticket_aliases WHERE alias = ?`, canonical).Scan(&resolvedID); aerr != nil {
+			return model.Ticket{}, nil, store.ErrNotFound
+		}
+		row = idx.db.QueryRow(`
+			SELECT id, slug, aliases_json, project, kind, title, body, status, priority,
+			       labels_json, reporter, assignee, context_json, external_ref_json,
+			       created_at, updated_at
+			FROM tickets WHERE id = ?`, resolvedID)
+		t, err = scanTicket(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.Ticket{}, nil, store.ErrNotFound
+		}
 	}
 	if err != nil {
 		return model.Ticket{}, nil, err
@@ -429,7 +532,7 @@ func (idx *Index) ListTickets(f ListFilter) ([]model.Ticket, error) {
 
 	where, args := buildFilterSQL(f, "t")
 	q := `
-		SELECT t.id, t.slug, t.project, t.kind, t.title, t.body, t.status, t.priority,
+		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority,
 		       t.labels_json, t.reporter, t.assignee, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at
 		FROM tickets t`
@@ -485,7 +588,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	where, args := buildFilterSQL(f, "t")
 	allArgs := append([]any{query}, args...)
 	q := `
-		SELECT t.id, t.slug, t.project, t.kind, t.title, t.body, t.status, t.priority,
+		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority,
 		       t.labels_json, t.reporter, t.assignee, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at,
 		       COALESCE(
@@ -514,16 +617,16 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	var out []model.SearchResult
 	for rows.Next() {
 		var t model.Ticket
-		var labelsJSON, ctxJSON, extJSON, createdStr, updatedStr, snip string
+		var aliasesJSON, labelsJSON, ctxJSON, extJSON, createdStr, updatedStr, snip string
 		var rank float64
 		if err := rows.Scan(
-			&t.ID, &t.Slug, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority,
+			&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority,
 			&labelsJSON, &t.Reporter, &t.Assignee, &ctxJSON, &extJSON,
 			&createdStr, &updatedStr, &snip, &rank,
 		); err != nil {
 			return nil, err
 		}
-		hydrateTicketJSON(&t, labelsJSON, ctxJSON, extJSON, createdStr, updatedStr)
+		hydrateTicketJSON(&t, aliasesJSON, labelsJSON, ctxJSON, extJSON, createdStr, updatedStr)
 		if !hasAllLabels(t.Labels, f.Labels) {
 			continue
 		}
@@ -576,24 +679,79 @@ func (idx *Index) EventsSince(since int64, f EventFilter) ([]model.Event, error)
 	return out, rows.Err()
 }
 
-// ListProjects returns sorted distinct project slugs present in the index.
+// ListProjects returns sorted distinct project slugs (adopted projects + inbox).
 func (idx *Index) ListProjects() ([]string, error) {
+	summaries, err := idx.ListProjectSummaries()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(summaries))
+	for _, s := range summaries {
+		out = append(out, s.Slug)
+	}
+	return out, nil
+}
+
+// ListProjectSummaries returns the built-in inbox plus all adopted projects with live open/total counts.
+func (idx *Index) ListProjectSummaries() ([]model.ProjectSummary, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	rows, err := idx.db.Query(`SELECT DISTINCT project FROM tickets ORDER BY project ASC`)
+	counts := map[string][2]int{}
+	cRows, err := idx.db.Query(`
+		SELECT project,
+		       SUM(CASE WHEN status NOT IN ('resolved', 'closed', 'wontfix') THEN 1 ELSE 0 END),
+		       COUNT(*)
+		FROM tickets
+		GROUP BY project`)
+	if err != nil {
+		return nil, err
+	}
+	for cRows.Next() {
+		var p string
+		var openCnt, totalCnt int
+		if err := cRows.Scan(&p, &openCnt, &totalCnt); err != nil {
+			_ = cRows.Close()
+			return nil, err
+		}
+		counts[p] = [2]int{openCnt, totalCnt}
+	}
+	_ = cRows.Close()
+
+	rows, err := idx.db.Query(`
+		SELECT slug, display_name, description, id_prefix, kinds_json, created_at
+		FROM projects
+		ORDER BY slug ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	var out []string
+	inboxCounts := counts[model.InboxProject]
+	out := []model.ProjectSummary{
+		{
+			Project:    model.InboxProjectMeta(),
+			OpenCount:  inboxCounts[0],
+			TotalCount: inboxCounts[1],
+		},
+	}
+
 	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
+		var p model.Project
+		var kindsJSON, createdStr string
+		if err := rows.Scan(&p.Slug, &p.DisplayName, &p.Description, &p.IDPrefix, &kindsJSON, &createdStr); err != nil {
 			return nil, err
 		}
-		out = append(out, p)
+		if kindsJSON != "" && kindsJSON != "null" {
+			_ = json.Unmarshal([]byte(kindsJSON), &p.Kinds)
+		}
+		p.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
+		c := counts[p.Slug]
+		out = append(out, model.ProjectSummary{
+			Project:    p,
+			OpenCount:  c[0],
+			TotalCount: c[1],
+		})
 	}
 	return out, rows.Err()
 }
@@ -617,22 +775,48 @@ func (idx *Index) LookupIdempotency(key string) (resourceType, resourceID string
 	return resourceType, resourceID, true, nil
 }
 
+func upsertProjectTx(tx *sql.Tx, p model.Project) error {
+	kindsJSON, _ := json.Marshal(nonNilSlice(p.Kinds))
+	_, err := tx.Exec(`
+		INSERT OR REPLACE INTO projects (slug, display_name, description, id_prefix, kinds_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		p.Slug, p.EffectiveDisplayName(), p.Description, p.EffectivePrefix(), string(kindsJSON),
+		p.CreatedAt.UTC().Format(time.RFC3339),
+	)
+	return err
+}
+
 func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
+	aliasesJSON, _ := json.Marshal(nonNilSlice(t.Aliases))
 	labelsJSON, _ := json.Marshal(nonNilSlice(t.Labels))
 	ctxJSON, _ := json.Marshal(t.Context)
 	extJSON, _ := json.Marshal(t.ExternalRef)
 
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO tickets (
-			id, slug, project, kind, title, body, status, priority,
+			id, slug, aliases_json, project, kind, title, body, status, priority,
 			labels_json, reporter, assignee, context_json, external_ref_json,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Slug, t.Project, t.Kind, t.Title, t.Body, t.Status, t.Priority,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Slug, string(aliasesJSON), t.Project, t.Kind, t.Title, t.Body, t.Status, t.Priority,
 		string(labelsJSON), t.Reporter, t.Assignee, string(ctxJSON), string(extJSON),
 		t.CreatedAt.UTC().Format(time.RFC3339), t.UpdatedAt.UTC().Format(time.RFC3339),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM ticket_aliases WHERE ticket_id = ?`, t.ID); err != nil {
+		return err
+	}
+	for _, a := range t.Aliases {
+		if a == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO ticket_aliases (alias, ticket_id) VALUES (?, ?)`, a, t.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func insertCommentTx(tx *sql.Tx, c model.Comment) error {
@@ -729,19 +913,22 @@ type scanner interface {
 
 func scanTicket(s scanner) (model.Ticket, error) {
 	var t model.Ticket
-	var labelsJSON, ctxJSON, extJSON, createdStr, updatedStr string
+	var aliasesJSON, labelsJSON, ctxJSON, extJSON, createdStr, updatedStr string
 	if err := s.Scan(
-		&t.ID, &t.Slug, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority,
+		&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority,
 		&labelsJSON, &t.Reporter, &t.Assignee, &ctxJSON, &extJSON,
 		&createdStr, &updatedStr,
 	); err != nil {
 		return model.Ticket{}, err
 	}
-	hydrateTicketJSON(&t, labelsJSON, ctxJSON, extJSON, createdStr, updatedStr)
+	hydrateTicketJSON(&t, aliasesJSON, labelsJSON, ctxJSON, extJSON, createdStr, updatedStr)
 	return t, nil
 }
 
-func hydrateTicketJSON(t *model.Ticket, labelsJSON, ctxJSON, extJSON, createdStr, updatedStr string) {
+func hydrateTicketJSON(t *model.Ticket, aliasesJSON, labelsJSON, ctxJSON, extJSON, createdStr, updatedStr string) {
+	if aliasesJSON != "" && aliasesJSON != "null" {
+		_ = json.Unmarshal([]byte(aliasesJSON), &t.Aliases)
+	}
 	_ = json.Unmarshal([]byte(labelsJSON), &t.Labels)
 	if t.Labels == nil {
 		t.Labels = []string{}
