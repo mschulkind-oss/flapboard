@@ -2,12 +2,19 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
@@ -349,4 +356,169 @@ func TestDoctorBindAddrForeignCollision(t *testing.T) {
 			t.Fatalf("expected clear port collision error naming %s, got:\n%s", addr, out.String())
 		}
 	})
+}
+
+func TestWatchReconnectOnEOFOnceJSON(t *testing.T) {
+	var attempts atomic.Int32
+	var mu sync.Mutex
+	var seenSince, seenLastEventID []string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		mu.Lock()
+		seenSince = append(seenSince, r.URL.Query().Get("since"))
+		seenLastEventID = append(seenLastEventID, r.Header.Get("Last-Event-ID"))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		if n == 1 {
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+
+		_, _ = fmt.Fprint(w, "id: ep1:7\nevent: ticket.created\ndata: {\"seq\":7,\"epoch\":\"ep1\",\"type\":\"ticket.created\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-7\",\"display_id\":\"TILLR-7-demo\",\"status\":\"open\",\"actor\":\"agent\"}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	rc := Run([]string{"watch", "--url", ts.URL, "--token", "tok", "--since", "ep1:5", "--once", "--json"}, strings.NewReader(""), &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("watch failed (%d): stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("expected 2 connection attempts, got %d", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenSince) != 2 || seenSince[1] != "ep1:5" {
+		t.Fatalf("expected reconnect since=ep1:5, got %v", seenSince)
+	}
+	if len(seenLastEventID) != 2 || seenLastEventID[1] != "ep1:5" {
+		t.Fatalf("expected reconnect Last-Event-ID=ep1:5, got %v", seenLastEventID)
+	}
+	if !strings.Contains(stdout.String(), `"ticket_id":"TILLR-7"`) {
+		t.Fatalf("expected TILLR-7 event on stdout, got %q", stdout.String())
+	}
+}
+
+func TestWatchReconnectAdvancesCursorAndRespectsContextCancel(t *testing.T) {
+	var attempts atomic.Int32
+	var mu sync.Mutex
+	var seenSince, seenLastEventID []string
+	thirdConnected := make(chan struct{})
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		mu.Lock()
+		seenSince = append(seenSince, r.URL.Query().Get("since"))
+		seenLastEventID = append(seenLastEventID, r.Header.Get("Last-Event-ID"))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		switch n {
+		case 1:
+			_, _ = fmt.Fprint(w, "id: ep1:10\nevent: ticket.created\ndata: {\"seq\":10,\"epoch\":\"ep1\",\"type\":\"ticket.created\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-10\",\"display_id\":\"TILLR-10-first\",\"status\":\"open\",\"actor\":\"agent\"}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case 2:
+			_, _ = fmt.Fprint(w, "id: ep1:11\nevent: ticket.updated\ndata: {\"seq\":11,\"epoch\":\"ep1\",\"type\":\"ticket.updated\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-10\",\"display_id\":\"TILLR-10-first\",\"status\":\"triaged\",\"actor\":\"agent\"}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		default:
+			close(thirdConnected)
+			<-r.Context().Done()
+		}
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stdout bytes.Buffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- watchStream(ctx, watchConfig{
+			client:         &apiClient{baseURL: ts.URL, token: "tok"},
+			query:          url.Values{},
+			once:           false,
+			asJSON:         true,
+			initialBackoff: 10 * time.Millisecond,
+			maxBackoff:     50 * time.Millisecond,
+		}, &stdout)
+	}()
+
+	select {
+	case <-thirdConnected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for third reconnect")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("watchStream returned unexpected error on cancel: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for watchStream to exit after cancel")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenSince) < 3 || seenSince[1] != "ep1:10" || seenSince[2] != "ep1:11" {
+		t.Fatalf("unexpected since cursors across reconnects: %v", seenSince)
+	}
+	if len(seenLastEventID) < 3 || seenLastEventID[1] != "ep1:10" || seenLastEventID[2] != "ep1:11" {
+		t.Fatalf("unexpected Last-Event-ID cursors across reconnects: %v", seenLastEventID)
+	}
+	out := stdout.String()
+	if !strings.Contains(out, `"seq":10`) || !strings.Contains(out, `"seq":11`) {
+		t.Fatalf("expected both events on stdout, got %q", out)
+	}
+}
+
+func TestWatchOnceNeverExitsZeroWithoutEventOnCancel(t *testing.T) {
+	var attempts atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+
+	var stdout bytes.Buffer
+	err := watchStream(ctx, watchConfig{
+		client:         &apiClient{baseURL: ts.URL, token: "tok"},
+		query:          url.Values{},
+		once:           true,
+		asJSON:         true,
+		initialBackoff: 10 * time.Millisecond,
+		maxBackoff:     20 * time.Millisecond,
+	}, &stdout)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected empty stdout, got %q", stdout.String())
+	}
+	if attempts.Load() < 2 {
+		t.Fatalf("expected multiple reconnect attempts before timeout, got %d", attempts.Load())
+	}
 }

@@ -1175,10 +1175,6 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	for _, v := range types {
 		q.Add("type", v)
 	}
-	if *since != "" {
-		q.Set("since", *since)
-	}
-
 	c, err := newClient(*baseURL, *token, "")
 	if err != nil {
 		return err
@@ -1186,65 +1182,208 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/events?"+q.Encode(), nil)
-	if err != nil {
-		return err
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	req.Header.Set("Accept", "text/event-stream")
+	return watchStream(ctx, watchConfig{
+		client:         c,
+		query:          q,
+		since:          *since,
+		once:           *once,
+		asJSON:         *asJSON,
+		initialBackoff: 250 * time.Millisecond,
+		maxBackoff:     5 * time.Second,
+	}, stdout)
+}
 
-	resp, err := (&http.Client{}).Do(req)
-	if err != nil {
-		return err
+type watchConfig struct {
+	client         *apiClient
+	query          url.Values
+	since          string
+	once           bool
+	asJSON         bool
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+}
+
+func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
+	initialBackoff := cfg.initialBackoff
+	if initialBackoff <= 0 {
+		initialBackoff = 250 * time.Millisecond
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("watch failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	maxBackoff := cfg.maxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = 5 * time.Second
+	}
+	backoff := initialBackoff
+	lastCursor := strings.TrimSpace(cfg.since)
+	printed := false
+	httpClient := &http.Client{}
+
+	sleepBackoff := func() bool {
+		timer := time.NewTimer(backoff)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			return true
+		}
 	}
 
-	sc := bufio.NewScanner(resp.Body)
-	var eventName, dataLine string
+	for {
+		if ctx.Err() != nil {
+			if cfg.once && !printed {
+				return ctx.Err()
+			}
+			return nil
+		}
+
+		reqQuery := make(url.Values, len(cfg.query)+1)
+		for k, v := range cfg.query {
+			reqQuery[k] = append([]string(nil), v...)
+		}
+		if lastCursor != "" {
+			reqQuery.Set("since", lastCursor)
+		}
+
+		endpoint := cfg.client.baseURL + "/v1/events"
+		if encoded := reqQuery.Encode(); encoded != "" {
+			endpoint += "?" + encoded
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return err
+		}
+		if cfg.client.token != "" {
+			req.Header.Set("Authorization", "Bearer "+cfg.client.token)
+		}
+		req.Header.Set("Accept", "text/event-stream")
+		if lastCursor != "" {
+			req.Header.Set("Last-Event-ID", lastCursor)
+		}
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				if cfg.once && !printed {
+					return ctx.Err()
+				}
+				return nil
+			}
+			if !sleepBackoff() {
+				if cfg.once && !printed {
+					return ctx.Err()
+				}
+				return nil
+			}
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				return fmt.Errorf("watch failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(b)))
+			}
+			if !sleepBackoff() {
+				if cfg.once && !printed {
+					return ctx.Err()
+				}
+				return nil
+			}
+			continue
+		}
+
+		gotEvent := consumeSSEStream(resp.Body, cfg.asJSON, cfg.once, &lastCursor, &printed, stdout)
+		_ = resp.Body.Close()
+		if cfg.once && printed {
+			return nil
+		}
+		if gotEvent {
+			backoff = initialBackoff
+		}
+		if ctx.Err() != nil {
+			if cfg.once && !printed {
+				return ctx.Err()
+			}
+			return nil
+		}
+		if !sleepBackoff() {
+			if cfg.once && !printed {
+				return ctx.Err()
+			}
+			return nil
+		}
+	}
+}
+
+func consumeSSEStream(body io.Reader, asJSON, once bool, lastCursor *string, printed *bool, stdout io.Writer) bool {
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var eventID, eventName, dataLine string
+	gotEvent := false
 	for sc.Scan() {
 		line := sc.Text()
 		if strings.HasPrefix(line, ":") {
 			continue
 		}
-		if strings.HasPrefix(line, "event: ") {
-			eventName = strings.TrimPrefix(line, "event: ")
+		if strings.HasPrefix(line, "id:") {
+			eventID = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
 			continue
 		}
-		if strings.HasPrefix(line, "data: ") {
-			dataLine = strings.TrimPrefix(line, "data: ")
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			dataLine = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			continue
 		}
 		if line == "" && dataLine != "" {
-			if *asJSON {
-				_, _ = fmt.Fprintln(stdout, dataLine)
-			} else if eventName == "resync_required" {
-				_, _ = fmt.Fprintf(stdout, "[resync_required] %s\n", dataLine)
+			gotEvent = true
+			if eventID != "" {
+				*lastCursor = eventID
+			}
+			if eventName == "resync_required" {
+				var resync struct {
+					Epoch   string `json:"epoch"`
+					HeadSeq int64  `json:"head_seq"`
+				}
+				if err := json.Unmarshal([]byte(dataLine), &resync); err == nil && resync.Epoch != "" {
+					*lastCursor = fmt.Sprintf("%s:%d", resync.Epoch, resync.HeadSeq)
+				}
+				if asJSON {
+					_, _ = fmt.Fprintln(stdout, dataLine)
+				} else {
+					_, _ = fmt.Fprintf(stdout, "[resync_required] %s\n", dataLine)
+				}
 			} else {
 				var ev model.Event
-				if err := json.Unmarshal([]byte(dataLine), &ev); err == nil {
+				hasEvent := json.Unmarshal([]byte(dataLine), &ev) == nil
+				if eventID == "" && hasEvent && (ev.Epoch != "" || ev.Seq > 0) {
+					*lastCursor = ev.Cursor()
+				}
+				if asJSON {
+					_, _ = fmt.Fprintln(stdout, dataLine)
+				} else if hasEvent {
 					_, _ = fmt.Fprintf(stdout, "%s  %-22s  %s  (%s by %s)\n",
 						ev.Cursor(), ev.Type, ev.DisplayID, ev.Status, ev.Actor)
 				} else {
 					_, _ = fmt.Fprintln(stdout, dataLine)
 				}
 			}
+			*printed = true
+			eventID = ""
 			eventName = ""
 			dataLine = ""
-			if *once {
-				return nil
+			if once {
+				return gotEvent
 			}
 		}
 	}
-	if err := sc.Err(); err != nil && !errors.Is(err, context.Canceled) {
-		return err
-	}
-	return nil
+	return gotEvent
 }
 
 type apiClient struct {
