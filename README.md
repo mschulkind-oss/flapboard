@@ -10,10 +10,10 @@ A lightweight, local-first, cross-agent ticketing and feedback hub shipped as a 
   </picture>
 </p>
 
-- **Plain Markdown canonical storage:** Every ticket lives as YAML-frontmatter Markdown (`<store>/<project>/TILLR-14-sse-reconnect-drops/ticket.md`) with immutable per-comment files.
+- **Plain Markdown canonical storage:** Every ticket lives as YAML-frontmatter Markdown (`<store>/<project>/BEACON-CLI-14-sse-reconnect-drops/ticket.md`) with immutable per-comment files.
 - **Ephemeral SQLite + FTS5 index:** Full-text search across titles, bodies, labels, and comments. Delete `flapboard.db` and `flapboard reindex` rebuilds everything from disk.
 - **Append-only event log + live SSE `watch`:** Gapless catch-up (`--since <epoch>:<seq>`) and filtered live streaming for agents and automation.
-- **Human- and STT-friendly IDs:** Sequential canonical IDs (`TILLR-14`) paired with auto-generated slugs (`TILLR-14-sse-reconnect-drops`) and forgiving lookup on either form.
+- **Human- and STT-friendly IDs:** Sequential canonical IDs (`BEACON-CLI-14`) paired with auto-generated slugs (`BEACON-CLI-14-sse-reconnect-drops`) and forgiving lookup on either form.
 - **Embedded read-only Web UI:** Server-rendered split-flap status board and ticket detail viewer built right into the binary, with zero JS build tooling.
 
 ## Install
@@ -89,31 +89,31 @@ export FLAPBOARD_TOKEN="$(cat ~/.config/flapboard/token)"
 export FLAPBOARD_ACTOR="project:consumer/agent"
 
 # Self-adopt a project with searchable metadata and discover projects
-flapboard adopt tillr --name "Tillr" --description "Work queue and lane orchestrator" \
-  --repo github.com/mschulkind-oss/tillr --keyword queue --keyword drains --meta lang=go
-flapboard projects --query "queue go"
-flapboard projects update tillr --add-keyword orchestration
+flapboard adopt beacon-cli --name "Beacon CLI" --description "Developer CLI for local workflows" \
+  --repo github.com/example/beacon-cli --keyword cli --keyword dx --meta lang=go
+flapboard projects --query "cli go"
+flapboard projects update beacon-cli --add-keyword workflows
 
 # File into an adopted project
-flapboard file --project tillr --kind bug \
+flapboard file --project beacon-cli --kind bug \
   --title "SSE reconnect drops buffered events" \
   --body "Steps to reproduce..." \
   --label repro-attached \
-  --context source_repo=consumer
+  --context source_repo=orbit-ui
 
 # Or omit --project to file into the built-in inbox holding queue, then route later
 flapboard file --kind bug --title "Audio device busy on wake"
-flapboard move INBOX-1 --to tillr   # Assigns TILLR-2 and keeps INBOX-1 as an alias
+flapboard move INBOX-1 --to beacon-cli   # Assigns BEACON-CLI-2 and keeps INBOX-1 as an alias
 
-flapboard search "SSE reconnect" --project tillr
-flapboard show TILLR-1
-flapboard comment TILLR-1 --body "Confirmed on v0.4.2"
-flapboard comment TILLR-1 --reply-to c1 --body "Can you share the stack trace?"
-flapboard comment resolve TILLR-1 c2
-flapboard comment reopen TILLR-1 c2
-flapboard show TILLR-1 --thread c1
-flapboard update TILLR-1 --status triaged --assignee maintainer
-flapboard watch --project tillr --status open --json
+flapboard search "SSE reconnect" --project beacon-cli
+flapboard show BEACON-CLI-1
+flapboard comment BEACON-CLI-1 --body "Confirmed on v0.4.2"
+flapboard comment BEACON-CLI-1 --reply-to c1 --body "Can you share the stack trace?"
+flapboard comment resolve BEACON-CLI-1 c2
+flapboard comment reopen BEACON-CLI-1 c2
+flapboard show BEACON-CLI-1 --thread c1
+flapboard update BEACON-CLI-1 --status triaged --assignee maintainer
+flapboard watch --project beacon-cli --status open --json
 ```
 
 ### 4. Maintenance & recovery
