@@ -869,6 +869,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 	kind := strings.TrimSpace(q.Get("kind"))
 	search := strings.TrimSpace(q.Get("q"))
+	window := index.NormalizeFlowWindow(q.Get("window"))
 
 	f := index.ListFilter{Limit: 200}
 	if proj != "" {
@@ -966,7 +967,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	dbProjectsDur := time.Since(tProjects)
 
 	tFlow := time.Now()
-	fs, _ := s.hub.FlowStats(proj)
+	fs, _ := s.hub.FlowStats(proj, window)
 	dbFlowDur := time.Since(tFlow)
 
 	done := fs.Resolved + fs.Closed
@@ -985,13 +986,13 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		OpenBugsCount:    fs.BugOpen,
 		DoneCount:        done,
 		TotalCount:       fs.Total,
-		WindowDays:       fs.WindowDays,
-		Created24h:       fs.Created24h,
-		CreatedWindow:    fs.CreatedWindow,
-		Cleared24h:       fs.Cleared24h,
-		ClearedWindow:    fs.ClearedWindow,
-		CreatedSparkline: web.BuildSparkline(fs.CreatedBuckets, 96, 22),
-		ClearedSparkline: web.BuildSparkline(fs.ClearedBuckets, 96, 22),
+		WindowKey:        fs.WindowKey,
+		WindowLabel:      fs.WindowLabel,
+		BucketUnit:       fs.BucketUnit,
+		CreatedInWindow:  fs.CreatedInWindow,
+		ClearedInWindow:  fs.ClearedInWindow,
+		CreatedSparkline: web.BuildSparkline(fs.CreatedBuckets, 128, 22),
+		ClearedSparkline: web.BuildSparkline(fs.ClearedBuckets, 128, 22),
 	}
 	if fs.Total > 0 {
 		flow.PctWaiting = (fs.Open * 100) / fs.Total
@@ -1019,6 +1020,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		SelectedProj:    proj,
 		SelectedStatus:  status,
 		SelectedKind:    kind,
+		SelectedWindow:  window,
 		Query:           search,
 		Tickets:         rows,
 		RecentlyCleared: recentlyCleared,

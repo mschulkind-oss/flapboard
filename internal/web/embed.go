@@ -64,20 +64,30 @@ type SidebarData struct {
 	VantageActive   bool
 }
 
-// Sparkline holds precomputed inline SVG polyline/area coordinates for a bucketed series.
+// SparkBar is a single vertical bar in an inline SVG histogram sparkline.
+type SparkBar struct {
+	X      string
+	Y      string
+	Width  string
+	Height string
+	Count  int
+	Active bool
+}
+
+// Sparkline holds precomputed inline SVG histogram bars for a bucketed time series.
 type Sparkline struct {
 	Width  int
 	Height int
-	Points string
-	Area   string
+	Bars   []SparkBar
 	Peak   int
 	HasAny bool
 }
 
-// BuildSparkline turns daily counts into crisp inline SVG polyline & filled area points.
+// BuildSparkline turns bucket counts into crisp inline SVG histogram bars anchored on a baseline.
 func BuildSparkline(counts []int, width, height int) Sparkline {
 	sp := Sparkline{Width: width, Height: height}
-	if len(counts) == 0 || width <= 0 || height <= 0 {
+	n := len(counts)
+	if n == 0 || width <= 0 || height <= 0 {
 		return sp
 	}
 	peak := 0
@@ -88,27 +98,40 @@ func BuildSparkline(counts []int, width, height int) Sparkline {
 	}
 	sp.Peak = peak
 	sp.HasAny = peak > 0
-	padY := 2.0
-	usableH := float64(height) - 2*padY
+
+	gap := 2.0
+	if n > 16 {
+		gap = 1.5
+	}
+	barW := (float64(width) - gap*float64(n-1)) / float64(n)
+	if barW < 1.5 {
+		barW = 1.5
+	}
+	maxH := float64(height) - 2.0
 	denom := float64(peak)
 	if denom < 1 {
 		denom = 1
 	}
-	stepX := 0.0
-	if len(counts) > 1 {
-		stepX = float64(width) / float64(len(counts)-1)
-	}
-	var pts strings.Builder
+
+	bars := make([]SparkBar, n)
 	for i, v := range counts {
-		if i > 0 {
-			pts.WriteByte(' ')
+		x := float64(i) * (barW + gap)
+		h := 2.0 // quiet baseline tick so empty buckets stay grounded
+		active := v > 0
+		if active {
+			h = 3.0 + (float64(v)/denom)*(maxH-3.0)
 		}
-		x := float64(i) * stepX
-		y := float64(height) - padY - (float64(v)/denom)*usableH
-		fmt.Fprintf(&pts, "%.1f,%.1f", x, y)
+		y := float64(height) - h
+		bars[i] = SparkBar{
+			X:      fmt.Sprintf("%.1f", x),
+			Y:      fmt.Sprintf("%.1f", y),
+			Width:  fmt.Sprintf("%.1f", barW),
+			Height: fmt.Sprintf("%.1f", h),
+			Count:  v,
+			Active: active,
+		}
 	}
-	sp.Points = pts.String()
-	sp.Area = fmt.Sprintf("0,%d %s %d,%d", height, sp.Points, width, height)
+	sp.Bars = bars
 	return sp
 }
 
@@ -130,11 +153,11 @@ type FlowOverview struct {
 	PctInTransit     int
 	PctBlocked       int
 	PctDone          int
-	WindowDays       int
-	Created24h       int
-	CreatedWindow    int
-	Cleared24h       int
-	ClearedWindow    int
+	WindowKey        string // "6h", "24h", or "7d"
+	WindowLabel      string // "6h", "24h", or "7d"
+	BucketUnit       string // "30m", "hr", or "day"
+	CreatedInWindow  int
+	ClearedInWindow  int
 	CreatedSparkline Sparkline
 	ClearedSparkline Sparkline
 	WaitingProjects  []WaitingProject
@@ -158,6 +181,7 @@ type BoardData struct {
 	SelectedProj    string
 	SelectedStatus  string
 	SelectedKind    string
+	SelectedWindow  string
 	Query           string
 	Tickets         []BoardRow
 	RecentlyCleared []BoardRow

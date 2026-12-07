@@ -119,12 +119,18 @@
 
       <section class="concourse-panel" aria-label="Concourse flow and health">
         <div class="concourse-panel-head">
-          <span class="eyebrow">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 12h12M3 9l3-3 3 2 4-5"/></svg>
-            {{if .SelectedDetail}}{{.SelectedDetail.DisplayName}} · Line Health{{else}}Concourse Telemetry{{end}}
-            <span class="window-pill" title="Activity window for sparklines and period totals">LAST {{.Flow.WindowDays}}D · +{{.Flow.Created24h}} IN / +{{.Flow.Cleared24h}} CLEARED (24H)</span>
-          </span>
-          <div class="flow-bar-wrap" title="Flow mix: {{.Flow.DoneCount}} cleared, {{.Flow.InTransitCount}} in transit, {{.Flow.WaitingCount}} waiting">
+          <div class="concourse-head-left">
+            <span class="eyebrow">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 12h12M3 9l3-3 3 2 4-5"/></svg>
+              {{if .SelectedDetail}}{{.SelectedDetail.DisplayName}} · Line Health{{else}}Concourse Telemetry{{end}}
+            </span>
+            <div class="window-switcher" role="group" aria-label="Activity window">
+              <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=6h" class="win-btn{{if eq .SelectedWindow "6h"}} active{{end}}" title="Last 6 hours (30m buckets)">6h</a>
+              <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=24h" class="win-btn{{if eq .SelectedWindow "24h"}} active{{end}}" title="Last 24 hours (hourly buckets)">24h</a>
+              <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=7d" class="win-btn{{if eq .SelectedWindow "7d"}} active{{end}}" title="Last 7 days (daily buckets)">7d</a>
+            </div>
+          </div>
+          <div class="flow-bar-wrap" title="All-time flow mix: {{.Flow.DoneCount}} cleared, {{.Flow.InTransitCount}} in transit, {{.Flow.WaitingCount}} waiting">
             <span class="flow-bar-label">{{.Flow.DoneCount}}/{{.Flow.TotalCount}} cleared</span>
             <div class="flow-bar">
               <span class="fb-done" style="width:{{.Flow.PctDone}}%"></span>
@@ -136,25 +142,34 @@
         </div>
 
         <div class="telemetry-grid">
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=open" class="metric-cell{{if gt .Flow.WaitingCount 0}} tone-amber{{end}}">
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=open&amp;window={{.SelectedWindow}}" class="metric-cell{{if gt .Flow.WaitingCount 0}} tone-amber{{end}}">
             <div class="metric-head">
               <span class="metric-label">Waiting</span>
               <span class="signal-dot{{if gt .Flow.WaitingCount 0}} sig-amber{{else}} sig-green{{end}}"></span>
             </div>
             <div class="metric-main">
               <div class="metric-num">{{.Flow.WaitingCount}}</div>
-              {{if .Flow.CreatedSparkline.Points}}
-              <svg class="sparkline spark-amber" viewBox="0 0 {{.Flow.CreatedSparkline.Width}} {{.Flow.CreatedSparkline.Height}}" width="{{.Flow.CreatedSparkline.Width}}" height="{{.Flow.CreatedSparkline.Height}}" aria-label="Daily tickets filed over last {{.Flow.WindowDays}} days">
-                <title>Filed per day (last {{.Flow.WindowDays}}d, peak {{.Flow.CreatedSparkline.Peak}})</title>
-                <polygon class="spark-area" points="{{.Flow.CreatedSparkline.Area}}"/>
-                <polyline class="spark-line" points="{{.Flow.CreatedSparkline.Points}}"/>
-              </svg>
-              {{end}}
+              <span class="delta-pill{{if gt .Flow.CreatedInWindow 0}} delta-amber{{end}}">{{if gt .Flow.CreatedInWindow 0}}+{{.Flow.CreatedInWindow}}{{else}}0{{end}} in {{.Flow.WindowLabel}}</span>
             </div>
-            <div class="metric-sub">{{if gt .Flow.InboxOpen 0}}{{.Flow.InboxOpen}} inbox · {{end}}+{{.Flow.Created24h}} 24h · {{.Flow.CreatedWindow}} / {{.Flow.WindowDays}}d</div>
+            {{if .Flow.CreatedSparkline.Bars}}
+            <div class="spark-wrap">
+              <svg class="sparkline spark-amber" viewBox="0 0 {{.Flow.CreatedSparkline.Width}} {{.Flow.CreatedSparkline.Height}}" preserveAspectRatio="none" aria-label="Tickets filed over last {{.Flow.WindowLabel}}">
+                <title>Filed per {{.Flow.BucketUnit}} (last {{.Flow.WindowLabel}}, peak {{.Flow.CreatedSparkline.Peak}}/{{.Flow.BucketUnit}})</title>
+                {{range .Flow.CreatedSparkline.Bars}}
+                <rect class="spark-bar{{if .Active}} is-active{{end}}" x="{{.X}}" y="{{.Y}}" width="{{.Width}}" height="{{.Height}}" rx="1"/>
+                {{end}}
+              </svg>
+              <div class="spark-axis">
+                <span>{{.Flow.WindowLabel}} ago</span>
+                {{if .Flow.CreatedSparkline.HasAny}}<span>peak {{.Flow.CreatedSparkline.Peak}}/{{.Flow.BucketUnit}}</span>{{end}}
+                <span>now</span>
+              </div>
+            </div>
+            {{end}}
+            <div class="metric-sub">{{if gt .Flow.InboxOpen 0}}{{.Flow.InboxOpen}} on inbox siding{{else}}untriaged open{{end}}</div>
           </a>
 
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress" class="metric-cell{{if gt .Flow.InTransitCount 0}} tone-blue{{end}}">
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress&amp;window={{.SelectedWindow}}" class="metric-cell{{if gt .Flow.InTransitCount 0}} tone-blue{{end}}">
             <div class="metric-head">
               <span class="metric-label">In Transit</span>
               <span class="signal-dot{{if gt .Flow.InProgressCount 0}} sig-blue{{end}}"></span>
@@ -165,7 +180,7 @@
             <div class="metric-sub">{{.Flow.InProgressCount}} moving · {{.Flow.TriagedCount}} triaged</div>
           </a>
 
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=active" class="metric-cell{{if gt .Flow.BlockedCount 0}} tone-red{{end}}">
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=active&amp;window={{.SelectedWindow}}" class="metric-cell{{if gt .Flow.BlockedCount 0}} tone-red{{end}}">
             <div class="metric-head">
               <span class="metric-label">Friction</span>
               <span class="signal-dot{{if gt .Flow.BlockedCount 0}} sig-red{{else}} sig-green{{end}}"></span>
@@ -176,22 +191,31 @@
             <div class="metric-sub">open bugs · {{.Flow.HighUrgentCount}} urgent · {{.Flow.NeedsInfoCount}} stalled</div>
           </a>
 
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=resolved" class="metric-cell tone-green">
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=resolved&amp;window={{.SelectedWindow}}" class="metric-cell tone-green">
             <div class="metric-head">
               <span class="metric-label">Cleared</span>
               <span class="signal-dot sig-green"></span>
             </div>
             <div class="metric-main">
               <div class="metric-num">{{.Flow.DoneCount}}</div>
-              {{if .Flow.ClearedSparkline.Points}}
-              <svg class="sparkline spark-green" viewBox="0 0 {{.Flow.ClearedSparkline.Width}} {{.Flow.ClearedSparkline.Height}}" width="{{.Flow.ClearedSparkline.Width}}" height="{{.Flow.ClearedSparkline.Height}}" aria-label="Daily tickets cleared over last {{.Flow.WindowDays}} days">
-                <title>Cleared per day (last {{.Flow.WindowDays}}d, peak {{.Flow.ClearedSparkline.Peak}})</title>
-                <polygon class="spark-area" points="{{.Flow.ClearedSparkline.Area}}"/>
-                <polyline class="spark-line" points="{{.Flow.ClearedSparkline.Points}}"/>
-              </svg>
-              {{end}}
+              <span class="delta-pill{{if gt .Flow.ClearedInWindow 0}} delta-green{{end}}">{{if gt .Flow.ClearedInWindow 0}}+{{.Flow.ClearedInWindow}}{{else}}0{{end}} in {{.Flow.WindowLabel}}</span>
             </div>
-            <div class="metric-sub">+{{.Flow.Cleared24h}} 24h · {{.Flow.ClearedWindow}} / {{.Flow.WindowDays}}d</div>
+            {{if .Flow.ClearedSparkline.Bars}}
+            <div class="spark-wrap">
+              <svg class="sparkline spark-green" viewBox="0 0 {{.Flow.ClearedSparkline.Width}} {{.Flow.ClearedSparkline.Height}}" preserveAspectRatio="none" aria-label="Tickets cleared over last {{.Flow.WindowLabel}}">
+                <title>Cleared per {{.Flow.BucketUnit}} (last {{.Flow.WindowLabel}}, peak {{.Flow.ClearedSparkline.Peak}}/{{.Flow.BucketUnit}})</title>
+                {{range .Flow.ClearedSparkline.Bars}}
+                <rect class="spark-bar{{if .Active}} is-active{{end}}" x="{{.X}}" y="{{.Y}}" width="{{.Width}}" height="{{.Height}}" rx="1"/>
+                {{end}}
+              </svg>
+              <div class="spark-axis">
+                <span>{{.Flow.WindowLabel}} ago</span>
+                {{if .Flow.ClearedSparkline.HasAny}}<span>peak {{.Flow.ClearedSparkline.Peak}}/{{.Flow.BucketUnit}}</span>{{end}}
+                <span>now</span>
+              </div>
+            </div>
+            {{end}}
+            <div class="metric-sub">resolved &amp; closed</div>
           </a>
         </div>
 

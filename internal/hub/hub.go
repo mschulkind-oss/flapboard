@@ -529,9 +529,9 @@ func (h *Hub) OutgoingCounts() (map[string][2]int, error) {
 	return h.index.OutgoingCounts()
 }
 
-// FlowStats returns station-concourse flow and health metrics (pass project="" for global).
-func (h *Hub) FlowStats(project string) (index.FlowStats, error) {
-	return h.index.FlowStats(project)
+// FlowStats returns station-concourse flow and health metrics (pass project="" for global, window="" for default "24h").
+func (h *Hub) FlowStats(project, window string) (index.FlowStats, error) {
+	return h.index.FlowStats(project, window)
 }
 
 // SearchProjectSummaries filters project summaries by query across slug, name, description, repo, keywords, and metadata.

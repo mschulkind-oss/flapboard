@@ -305,7 +305,7 @@ func TestCoveringIndexesAndQueryPlans(t *testing.T) {
 	if err != nil || oc["gamma"] != [2]int{10, 10} {
 		t.Fatalf("OutgoingCounts = %v, err=%v", oc, err)
 	}
-	fs, err := idx.FlowStats("alpha")
+	fs, err := idx.FlowStats("alpha", "")
 	if err != nil || fs.Total != 5 || fs.Open != 5 || fs.HighUrgent != 5 || fs.BugOpen != 5 {
 		t.Fatalf("FlowStats(alpha) = %+v, err=%v", fs, err)
 	}
@@ -494,20 +494,39 @@ func TestFlowStatsWindowBuckets(t *testing.T) {
 		}
 	}
 
-	fs, err := idx.FlowStats("")
+	// Default 24h window: 24 hourly buckets.
+	fs24, err := idx.FlowStats("", "")
 	if err != nil {
-		t.Fatalf("FlowStats: %v", err)
+		t.Fatalf("FlowStats 24h: %v", err)
 	}
-	if fs.WindowDays != 14 || len(fs.CreatedBuckets) != 14 || len(fs.ClearedBuckets) != 14 {
-		t.Fatalf("window shape = %d/%d/%d, want 14/14/14", fs.WindowDays, len(fs.CreatedBuckets), len(fs.ClearedBuckets))
+	if fs24.WindowKey != "24h" || len(fs24.CreatedBuckets) != 24 || len(fs24.ClearedBuckets) != 24 {
+		t.Fatalf("24h window shape = %q/%d/%d, want 24h/24/24", fs24.WindowKey, len(fs24.CreatedBuckets), len(fs24.ClearedBuckets))
 	}
-	if fs.Created24h != 1 || fs.CreatedWindow != 2 {
-		t.Fatalf("created counts = 24h:%d window:%d, want 1/2", fs.Created24h, fs.CreatedWindow)
+	if fs24.CreatedInWindow != 1 || fs24.ClearedInWindow != 1 {
+		t.Fatalf("24h counts = created:%d cleared:%d, want 1/1", fs24.CreatedInWindow, fs24.ClearedInWindow)
 	}
-	if fs.Cleared24h != 1 || fs.ClearedWindow != 1 {
-		t.Fatalf("cleared counts = 24h:%d window:%d, want 1/1", fs.Cleared24h, fs.ClearedWindow)
+
+	// 6h window: 12 x 30m buckets.
+	fs6, err := idx.FlowStats("", "6h")
+	if err != nil {
+		t.Fatalf("FlowStats 6h: %v", err)
 	}
-	if fs.CreatedBuckets[13] != 1 || fs.ClearedBuckets[13] != 1 {
-		t.Fatalf("today buckets = created:%d cleared:%d, want 1/1", fs.CreatedBuckets[13], fs.ClearedBuckets[13])
+	if fs6.WindowKey != "6h" || len(fs6.CreatedBuckets) != 12 {
+		t.Fatalf("6h window shape = %q/%d, want 6h/12", fs6.WindowKey, len(fs6.CreatedBuckets))
+	}
+	if fs6.CreatedInWindow != 1 || fs6.ClearedInWindow != 1 {
+		t.Fatalf("6h counts = created:%d cleared:%d, want 1/1", fs6.CreatedInWindow, fs6.ClearedInWindow)
+	}
+
+	// 7d window: 7 daily buckets (includes 3-day-old ticket, excludes 30-day-old ticket).
+	fs7, err := idx.FlowStats("", "7d")
+	if err != nil {
+		t.Fatalf("FlowStats 7d: %v", err)
+	}
+	if fs7.WindowKey != "7d" || len(fs7.CreatedBuckets) != 7 {
+		t.Fatalf("7d window shape = %q/%d, want 7d/7", fs7.WindowKey, len(fs7.CreatedBuckets))
+	}
+	if fs7.CreatedInWindow != 2 || fs7.ClearedInWindow != 1 {
+		t.Fatalf("7d counts = created:%d cleared:%d, want 2/1", fs7.CreatedInWindow, fs7.ClearedInWindow)
 	}
 }

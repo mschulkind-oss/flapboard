@@ -1322,25 +1322,37 @@ func needsFTS5Quote(tok string) bool {
 
 // FlowStats holds live station-concourse health and flow metrics across all tickets (or a single project).
 type FlowStats struct {
-	Total          int
-	InboxOpen      int
-	Open           int
-	Triaged        int
-	InProgress     int
-	NeedsInfo      int
-	Resolved       int
-	Closed         int
-	Wontfix        int
-	HighUrgent     int
-	BugOpen        int
-	WindowDays     int
-	Created24h     int
-	CreatedWindow  int
-	Cleared24h     int
-	ClearedWindow  int
-	CreatedBuckets []int // daily counts over WindowDays (oldest -> today, UTC)
-	ClearedBuckets []int // daily cleared counts over WindowDays (oldest -> today, UTC)
-	WaitingMost    []ProjectWaitStat
+	Total           int
+	InboxOpen       int
+	Open            int
+	Triaged         int
+	InProgress      int
+	NeedsInfo       int
+	Resolved        int
+	Closed          int
+	Wontfix         int
+	HighUrgent      int
+	BugOpen         int
+	WindowKey       string // "6h", "24h", or "7d"
+	WindowLabel     string // human label, e.g. "6h", "24h", "7d"
+	BucketUnit      string // "30m", "hr", or "day"
+	CreatedInWindow int
+	ClearedInWindow int
+	CreatedBuckets  []int // bucket counts over the selected window (oldest -> now, UTC)
+	ClearedBuckets  []int // cleared bucket counts over the selected window (oldest -> now, UTC)
+	WaitingMost     []ProjectWaitStat
+}
+
+// NormalizeFlowWindow clamps a requested timeframe key to a supported window ("6h", "24h", "7d").
+func NormalizeFlowWindow(w string) string {
+	switch strings.ToLower(strings.TrimSpace(w)) {
+	case "6h":
+		return "6h"
+	case "7d":
+		return "7d"
+	default:
+		return "24h"
+	}
 }
 
 // ProjectWaitStat summarizes how many open outgoing tickets a project is waiting on.
@@ -1350,13 +1362,33 @@ type ProjectWaitStat struct {
 	TotalFiled  int
 }
 
-// FlowStats computes live flow and health metrics (pass project="" for global concourse view).
-func (idx *Index) FlowStats(project string) (FlowStats, error) {
-	const windowDays = 14
+// FlowStats computes live flow and health metrics (pass project="" for global concourse view, window="" for default "24h").
+func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
+	win := NormalizeFlowWindow(window)
+	var numBuckets int
+	var bucketDur time.Duration
+	var bucketUnit string
+	switch win {
+	case "6h":
+		numBuckets = 12
+		bucketDur = 30 * time.Minute
+		bucketUnit = "30m"
+	case "7d":
+		numBuckets = 7
+		bucketDur = 24 * time.Hour
+		bucketUnit = "day"
+	default: // "24h"
+		numBuckets = 24
+		bucketDur = time.Hour
+		bucketUnit = "hr"
+	}
+
 	fs := FlowStats{
-		WindowDays:     windowDays,
-		CreatedBuckets: make([]int, windowDays),
-		ClearedBuckets: make([]int, windowDays),
+		WindowKey:      win,
+		WindowLabel:    win,
+		BucketUnit:     bucketUnit,
+		CreatedBuckets: make([]int, numBuckets),
+		ClearedBuckets: make([]int, numBuckets),
 	}
 	query := `SELECT project, status, priority, kind, reporter, created_at, updated_at FROM tickets`
 	var args []any
@@ -1371,9 +1403,14 @@ func (idx *Index) FlowStats(project string) (FlowStats, error) {
 	defer rows.Close()
 
 	now := time.Now().UTC()
-	cutoff24h := now.Add(-24 * time.Hour)
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	windowStart := todayStart.AddDate(0, 0, -(windowDays - 1))
+	var windowEnd time.Time
+	if win == "7d" {
+		todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		windowEnd = todayStart.Add(24 * time.Hour)
+	} else {
+		windowEnd = now.Truncate(bucketDur).Add(bucketDur)
+	}
+	windowStart := windowEnd.Add(-time.Duration(numBuckets) * bucketDur)
 
 	waitByProj := make(map[string]*ProjectWaitStat)
 	for rows.Next() {
@@ -1408,28 +1445,22 @@ func (idx *Index) FlowStats(project string) (FlowStats, error) {
 		}
 		if createdAt, err := time.Parse(time.RFC3339, createdRaw); err == nil {
 			createdUTC := createdAt.UTC()
-			if !createdUTC.Before(cutoff24h) {
-				fs.Created24h++
-			}
-			if !createdUTC.Before(windowStart) {
-				dayIdx := int(createdUTC.Sub(windowStart) / (24 * time.Hour))
-				if dayIdx >= 0 && dayIdx < windowDays {
-					fs.CreatedBuckets[dayIdx]++
-					fs.CreatedWindow++
+			if !createdUTC.Before(windowStart) && createdUTC.Before(windowEnd) {
+				bIdx := int(createdUTC.Sub(windowStart) / bucketDur)
+				if bIdx >= 0 && bIdx < numBuckets {
+					fs.CreatedBuckets[bIdx]++
+					fs.CreatedInWindow++
 				}
 			}
 		}
 		if cleared {
 			if updatedAt, err := time.Parse(time.RFC3339, updatedRaw); err == nil {
 				updatedUTC := updatedAt.UTC()
-				if !updatedUTC.Before(cutoff24h) {
-					fs.Cleared24h++
-				}
-				if !updatedUTC.Before(windowStart) {
-					dayIdx := int(updatedUTC.Sub(windowStart) / (24 * time.Hour))
-					if dayIdx >= 0 && dayIdx < windowDays {
-						fs.ClearedBuckets[dayIdx]++
-						fs.ClearedWindow++
+				if !updatedUTC.Before(windowStart) && updatedUTC.Before(windowEnd) {
+					bIdx := int(updatedUTC.Sub(windowStart) / bucketDur)
+					if bIdx >= 0 && bIdx < numBuckets {
+						fs.ClearedBuckets[bIdx]++
+						fs.ClearedInWindow++
 					}
 				}
 			}

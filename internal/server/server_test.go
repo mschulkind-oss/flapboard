@@ -1069,7 +1069,11 @@ func TestWebBoardSparklinesAndRecentlyCleared(t *testing.T) {
 	body := string(bodyBytes)
 
 	for _, want := range []string{
-		"LAST 14D",
+		"window=6h",
+		"window=24h",
+		"window=7d",
+		"+2 in 24h",
+		"+1 in 24h",
 		"spark-amber",
 		"spark-green",
 		"Recently Cleared",
