@@ -1,0 +1,8 @@
+{
+  "id": "go-check",
+  "label": "Go format, vet, staticcheck, and race tests",
+  "scope": "tree",
+  "tier": "fast",
+  "budget_ms": 120000,
+  "command": ["just", "check-ci"]
+}

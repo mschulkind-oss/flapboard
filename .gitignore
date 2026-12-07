@@ -9,6 +9,7 @@
 *.db-shm
 *.db-wal
 .flapboard-dev/
+.tillr/
 
 # Per-machine jail overrides (auto-merged over committed yolo-jail.toml)
 yolo-jail.local.toml
