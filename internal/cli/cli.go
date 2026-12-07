@@ -160,10 +160,13 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to config.yaml")
 	bindOverride := fs.String("bind", "", "override bind address (e.g. 127.0.0.1:8311)")
+	storeDirOverride := fs.String("store-dir", "", "override canonical store directory")
+	dbPathOverride := fs.String("db-path", "", "override ephemeral SQLite DB path")
 	trustActor := fs.Bool("trust-actor-header", false, "trust X-Actor and enforce X-Scope-Project from loopback reverse proxy")
 	devMode := fs.Bool("dev", false, "reload Web UI templates and CSS from disk on every request")
 	devWebDir := fs.String("dev-web-dir", "", "path to internal/web directory in --dev mode")
 	disableWebUI := fs.Bool("disable-web-ui", false, "disable the embedded read-only Web UI")
+	readOnly := fs.Bool("read-only", false, "refuse all write HTTP methods (safe for read-only store previews)")
 	initIfMissing := fs.Bool("init-if-missing", false, "initialize config and dev store if config file does not exist")
 	verbose := fs.Bool("verbose", false, "enable verbose HTTP request logging (also FLAPBOARD_VERBOSE=1)")
 	if err := fs.Parse(args); err != nil {
@@ -195,6 +198,12 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	if *bindOverride != "" {
 		cfg.BindAddr = *bindOverride
 	}
+	if *storeDirOverride != "" {
+		cfg.StoreDir = *storeDirOverride
+	}
+	if *dbPathOverride != "" {
+		cfg.DBPath = *dbPathOverride
+	}
 
 	if *trustActor && !server.IsLoopbackAddr(cfg.BindAddr) {
 		return fmt.Errorf("--trust-actor-header requires a loopback bind address (got %q)", cfg.BindAddr)
@@ -215,8 +224,8 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	}
 	defer func() { _ = h.Close() }()
 
-	// Disable unauthenticated read-only Web UI when binding beyond loopback unless explicitly wanted.
-	webDisabled := *disableWebUI || !server.IsLoopbackAddr(cfg.BindAddr)
+	// Disable unauthenticated read-only Web UI when binding beyond loopback unless --dev or --read-only is set.
+	webDisabled := *disableWebUI || (!server.IsLoopbackAddr(cfg.BindAddr) && !*devMode && !*readOnly)
 	isVerbose := *verbose || os.Getenv("FLAPBOARD_VERBOSE") == "1" || strings.EqualFold(os.Getenv("FLAPBOARD_VERBOSE"), "true")
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	srv, err := server.New(h, server.Options{
@@ -224,6 +233,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		DevMode:          *devMode,
 		DevWebDir:        *devWebDir,
 		DisableWebUI:     webDisabled,
+		ReadOnly:         *readOnly,
 		Logger:           logger,
 		Verbose:          isVerbose,
 	})

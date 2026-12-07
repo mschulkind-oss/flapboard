@@ -52,6 +52,16 @@ deploy name="flapboard": (install name)
 dev:
     air -c .air.toml
 
+# Read-only dev preview against a mounted real store (e.g. /ctx/flapboard-store) on 0.0.0.0:8312.
+dev-ro store="/ctx/flapboard-store" bind="0.0.0.0:8312":
+    rm -f .flapboard-dev/ro.db .flapboard-dev/ro.db-shm .flapboard-dev/ro.db-wal
+    go run ./cmd/flapboard serve --dev --read-only --init-if-missing \
+        --config .flapboard-dev/ro-config.yaml \
+        --store-dir "{{store}}" \
+        --db-path .flapboard-dev/ro.db \
+        --bind "{{bind}}" \
+        --verbose
+
 check: format lint test
 
 check-ci: lint-ci test

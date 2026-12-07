@@ -15,7 +15,13 @@
       <span class="subtitle"><a href="/?project={{.Ticket.Project}}">{{.Ticket.Project}}</a> / {{.Ticket.ID}}</span>
       {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
     </div>
-    <a href="/" class="btn btn-muted">← Back to board</a>
+    <div style="display:flex;align-items:center;gap:0.75rem;">
+      <div class="live-indicator" title="Live SSE updates">
+        <span class="dot" id="live-dot"></span>
+        <span id="live-label">LIVE</span>
+      </div>
+      <a href="/" class="btn btn-muted">← Back to board</a>
+    </div>
   </header>
 
   <main class="container detail">
@@ -75,6 +81,18 @@
       {{end}}
     </section>
   </main>
+
+  <script>
+    (function () {
+      const dot = document.getElementById("live-dot");
+      const label = document.getElementById("live-label");
+      if (!window.EventSource) return;
+      const es = new EventSource("/ui/events?ticket={{.Ticket.ID}}");
+      es.onopen = () => { dot.classList.add("connected"); label.textContent = "LIVE"; };
+      es.onerror = () => { dot.classList.remove("connected"); label.textContent = "RECONNECTING"; };
+      es.addEventListener("change", () => { window.location.reload(); });
+    })();
+  </script>
 </body>
 </html>
 {{define "commentNode"}}

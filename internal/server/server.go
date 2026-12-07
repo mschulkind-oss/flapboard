@@ -26,6 +26,7 @@ type Options struct {
 	DevMode           bool
 	DevWebDir         string
 	DisableWebUI      bool
+	ReadOnly          bool
 	HeartbeatInterval time.Duration
 	Logger            *slog.Logger
 	Verbose           bool
@@ -63,12 +64,26 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 	return s, nil
 }
 
-// Handler returns the root http.Handler (wrapped with structured request logging when Logger is set).
+// Handler returns the root http.Handler (wrapped with read-only guard and structured logging when configured).
 func (s *Server) Handler() http.Handler {
-	if s.logger == nil {
-		return s.mux
+	var h http.Handler = s.mux
+	if s.opts.ReadOnly {
+		h = s.readOnlyMiddleware(h)
 	}
-	return s.loggingMiddleware(s.mux)
+	if s.logger != nil {
+		h = s.loggingMiddleware(h)
+	}
+	return h
+}
+
+func (s *Server) readOnlyMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			writeError(w, http.StatusForbidden, "read_only", "server is running in read-only mode")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 type statusResponseWriter struct {
@@ -792,7 +807,11 @@ func (s *Server) handleWebEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	sub, err := s.hub.Subscribe(r.Context(), index.EventFilter{}, "", 0, false)
+	var filter index.EventFilter
+	if tid := strings.TrimSpace(r.URL.Query().Get("ticket")); tid != "" {
+		filter.Tickets = []string{tid}
+	}
+	sub, err := s.hub.Subscribe(r.Context(), filter, "", 0, false)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

@@ -539,7 +539,7 @@ func TestServerBranchingThreadsAndProjectMetadata(t *testing.T) {
 		t.Fatalf("GET /tickets/%s status=%d", tkID, status)
 	}
 	html := string(htmlBytes)
-	for _, want := range []string{"comment-children", "comment-resolved", "RESOLVED by b", "Deep reply to c2"} {
+	for _, want := range []string{"comment-children", "comment-resolved", "RESOLVED by b", "Deep reply to c2", `/ui/events?ticket=` + tkID} {
 		if !strings.Contains(html, want) {
 			t.Errorf("web HTML missing %q:\n%s", want, html)
 		}
@@ -607,5 +607,48 @@ func TestServerVerboseLogging(t *testing.T) {
 	}
 	if strings.Contains(logged, token) {
 		t.Fatalf("log output leaked bearer token:\n%s", logged)
+	}
+}
+
+func TestServerReadOnlyMode(t *testing.T) {
+	dir := t.TempDir()
+	token := "fb_ro_test_token"
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "test", Value: token}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	srv, err := New(h, Options{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// GET succeeds
+	status, _ := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/projects", token, "", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /v1/projects in read-only mode status = %d", status)
+	}
+	// POST is refused with 403 read_only
+	status, raw := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "a", "", map[string]any{
+		"kind": "bug", "title": "Should fail",
+	})
+	if status != http.StatusForbidden || decodeJSONMap(t, raw)["code"] != "read_only" {
+		t.Fatalf("POST /v1/tickets in read-only mode status=%d body=%s", status, raw)
 	}
 }
