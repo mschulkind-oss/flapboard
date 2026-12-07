@@ -3,10 +3,9 @@ tmp_dir = "tmp"
 
 [build]
   cmd = "go build -o ./tmp/flapboard ./cmd/flapboard"
-  bin = "./tmp/flapboard"
-  full_bin = "./tmp/flapboard serve --dev --config .flapboard-dev/config.yaml --init-if-missing"
+  entrypoint = ["./tmp/flapboard", "serve", "--dev", "--config", ".flapboard-dev/config.yaml", "--init-if-missing"]
   include_ext = ["go", "html", "css"]
-  exclude_dir = ["tmp", ".git", ".yolo", ".flapboard-dev", "docs", "bin", "dist"]
+  exclude_dir = ["tmp", ".git", ".yolo", ".flapboard-dev", "docs", "bin", "dist", "node_modules"]
   delay = 250
   kill_delay = "500ms"
 

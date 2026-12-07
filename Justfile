@@ -75,8 +75,24 @@ deploy name="flapboard": (install name)
         echo "⚠ systemctl not found — skipped user service registration." >&2
     fi
 
-dev:
-    air -c .air.toml
+# Live-reload dev server. Usage: just dev [port | host:port | host port]
+dev host="127.0.0.1" port="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    h="{{host}}"
+    p="{{port}}"
+    if [ -z "$p" ]; then
+        if [[ "$h" =~ ^[0-9]+$ ]]; then
+            bind="127.0.0.1:$h"
+        elif [[ "$h" == *:* ]]; then
+            bind="$h"
+        else
+            bind="$h:8311"
+        fi
+    else
+        bind="$h:$p"
+    fi
+    exec air -c .air.toml -- --bind "$bind"
 
 # Read-only dev preview against a mounted real store (e.g. /ctx/flapboard-store) on 0.0.0.0:8312.
 dev-ro store="/ctx/flapboard-store" bind="0.0.0.0:8312":
