@@ -44,6 +44,15 @@ func TestInitLoadAndTokens(t *testing.T) {
 	if MatchToken("wrong", tokens) {
 		t.Fatal("unexpected match for wrong token")
 	}
+
+	// Empty bindAddr falls back to DefaultBindAddr (127.0.0.1:8311).
+	cfgDef, _, _, err := Init(filepath.Join(t.TempDir(), "config.yaml"), storeDir, dbPath, "")
+	if err != nil {
+		t.Fatalf("Init default bind: %v", err)
+	}
+	if cfgDef.BindAddr != DefaultBindAddr || DefaultBindAddr != "127.0.0.1:8311" {
+		t.Fatalf("default BindAddr = %q, want 127.0.0.1:8311", cfgDef.BindAddr)
+	}
 }
 
 func TestPerProjectKinds(t *testing.T) {

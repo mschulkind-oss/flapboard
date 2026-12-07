@@ -15,7 +15,7 @@
 Allow a pack's `loophole.toml` to declare a declarative HTTP/SSE reverse-proxy loophole handled by `yolo-jail` itself, so every HTTP tool does not have to re-implement `loopback-tls` listener/cert-pinning boilerplate:
 
 - **User-scope settings** (under `[allow.<pack>]`):
-  - `url` (string, e.g. `http://127.0.0.1:8310` for local host or `https://flapboard.example.ts.net` for a remote hub)
+  - `url` (string, e.g. `http://127.0.0.1:8311` for local host or `https://flapboard.example.ts.net` for a remote hub)
   - `token_file` (host-only path, e.g. `~/.config/flapboard/token`, read strictly on the host)
 - **Host-side header injection (never controlled by the jail):**
   - `Authorization: Bearer <token from token_file>`

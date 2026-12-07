@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	DefaultBindAddr = "127.0.0.1:8310"
+	DefaultBindAddr = "127.0.0.1:8311"
 )
 
 // Config holds the host daemon configuration (config.yaml).

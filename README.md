@@ -52,7 +52,7 @@ systemctl --user enable --now flapboard
 
 `flapboard init` creates `~/.config/flapboard/config.yaml`, the private Markdown store (`~/.local/share/flapboard/store/`), and an initial bearer token (`~/.config/flapboard/token`, `0600`).
 
-Open `http://127.0.0.1:8310/` in a browser for the read-only split-flap board.
+Open `http://127.0.0.1:8311/` in a browser for the read-only split-flap board.
 
 ### 2. Wire into `yolo-jail` workspaces (pack)
 
@@ -76,7 +76,7 @@ path = "~/code/flapboard"
 ### 3. Adopt projects, file, route, comment, and watch
 
 ```bash
-export FLAPBOARD_URL=http://127.0.0.1:8310
+export FLAPBOARD_URL=http://127.0.0.1:8311
 export FLAPBOARD_TOKEN="$(cat ~/.config/flapboard/token)"
 export FLAPBOARD_ACTOR="project:consumer/agent"
 

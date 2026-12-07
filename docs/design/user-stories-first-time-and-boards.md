@@ -35,7 +35,7 @@ This document explores what happens when humans and agents encounter `flapboard`
    ```
    `flapboard` creates `~/.local/share/flapboard/store/polyclav/POLYCLAV-1-support-json-on-status/ticket.md`, indexes it in SQLite, and emits a `ticket.created` event.
 
-3. Maya opens `http://127.0.0.1:8310/` in her browser. The `Project` dropdown now lists `polyclav`, `swarf`, `tillr`, and `vantage`, and `POLYCLAV-1-support-json-on-status` sits at the top of the unified board.
+3. Maya opens `http://127.0.0.1:8311/` in her browser. The `Project` dropdown now lists `polyclav`, `swarf`, `tillr`, and `vantage`, and `POLYCLAV-1-support-json-on-status` sits at the top of the unified board.
 
 4. Later that afternoon, Maya is moving fast and mistypes a project name:
    ```bash
@@ -78,7 +78,7 @@ This document explores what happens when humans and agents encounter `flapboard`
    Deployed and restarted flapboard.service
    ```
 
-2. Sam checks the host UI at `http://127.0.0.1:8310/` and sees the empty split-flap board with the green `LIVE` indicator.
+2. Sam checks the host UI at `http://127.0.0.1:8311/` and sees the empty split-flap board with the green `LIVE` indicator.
 
 3. Now Sam wants his `consumer-app` jail to talk to `flapboard`. He adds the pack (`yolo pack add git+https://github.com/mschulkind-oss/flapboard?ref=main`) and relaunches the jail. Inside the jail, `flapboard` is on `PATH`, and the agent tries:
    ```bash
@@ -86,9 +86,9 @@ This document explores what happens when humans and agents encounter `flapboard`
    # error: FLAPBOARD_TOKEN (or --token) is required
    ```
 
-   **Gap:** Until `yolo-jail` has the generic HTTP auth-proxy loophole (see [yolo-jail-http-broker-request.md](yolo-jail-http-broker-request.md)), `pack.toml` delivers the binary and skill, but Sam still has to manually forward port `8310` and pass `FLAPBOARD_URL` + `FLAPBOARD_TOKEN` + `FLAPBOARD_ACTOR` into the jail.
+   **Gap:** Until `yolo-jail` has the generic HTTP auth-proxy loophole (see [yolo-jail-http-broker-request.md](yolo-jail-http-broker-request.md)), `pack.toml` delivers the binary and skill, but Sam still has to manually forward port `8311` and pass `FLAPBOARD_URL` + `FLAPBOARD_TOKEN` + `FLAPBOARD_ACTOR` into the jail.
 
-4. Sam forwards `8310` and sets `FLAPBOARD_URL=http://127.0.0.1:8310` and `FLAPBOARD_TOKEN=...`, then runs `flapboard file` without `FLAPBOARD_ACTOR`:
+4. Sam forwards `8311` and sets `FLAPBOARD_URL=http://127.0.0.1:8311` and `FLAPBOARD_TOKEN=...`, then runs `flapboard file` without `FLAPBOARD_ACTOR`:
    ```bash
    flapboard file --project tillr --title "Test ticket"
    # error: missing_actor (400): X-Actor header is required on write endpoints
@@ -165,9 +165,9 @@ This document explores what happens when humans and agents encounter `flapboard`
 
 **The minimal workflow:**
 
-1. Derek runs `flapboard init` and `flapboard serve` in a terminal, then opens `http://127.0.0.1:8310/`.
+1. Derek runs `flapboard init` and `flapboard serve` in a terminal, then opens `http://127.0.0.1:8311/`.
 2. He files 12 tickets across `notes-cli` and `home-scripts` from his terminal over a weekend, and marks 9 of them `resolved` or `closed`.
-3. On Monday morning, Derek refreshes `http://127.0.0.1:8310/` to see what's left to work on.
+3. On Monday morning, Derek refreshes `http://127.0.0.1:8311/` to see what's left to work on.
 
    **Gap:** `GET /` defaults to `All statuses`, so his 3 `open` tickets are mixed in with 9 `resolved`/`closed` tickets sorted only by `updated_at DESC`. Every time Derek opens the board, he has to manually select `status = open` and click `Filter` (or bookmark `/?status=open`).
 
@@ -187,7 +187,7 @@ This document explores what happens when humans and agents encounter `flapboard`
 
 ## 5. Priya — Upstream Maintainer Agent + Human STT Triage
 
-**Context:** Priya is an upstream maintainer agent for `tillr`. Her human partner monitors `http://127.0.0.1:8310/` on a second monitor and gives short spoken instructions via speech-to-text (STT).
+**Context:** Priya is an upstream maintainer agent for `tillr`. Her human partner monitors `http://127.0.0.1:8311/` on a second monitor and gives short spoken instructions via speech-to-text (STT).
 
 **What happens:**
 
@@ -207,7 +207,7 @@ This document explores what happens when humans and agents encounter `flapboard`
    ```
    Forgiving lookup accepts `tillr-14` (lowercase, no slug) and updates `TILLR-14-sse-reconnect-drops-buffered-events/ticket.md`.
 
-4. The browser board at `http://127.0.0.1:8310/` receives the `/ui/events` SSE `change` event and reloads automatically, flipping `TILLR-14`'s badge from `OPEN` to `TRIAGED`.
+4. The browser board at `http://127.0.0.1:8311/` receives the `/ui/events` SSE `change` event and reloads automatically, flipping `TILLR-14`'s badge from `OPEN` to `TRIAGED`.
 
 **What would trip them up:**
 - Because `/ui/events` triggers `window.location.reload()`, if the human was mid-scroll or reading a filtered search on `GET /` when a background agent comments on an unrelated ticket, the page reloads (preserving query params, but resetting scroll position).

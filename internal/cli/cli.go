@@ -158,7 +158,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to config.yaml")
-	bindOverride := fs.String("bind", "", "override bind address (e.g. 127.0.0.1:8310)")
+	bindOverride := fs.String("bind", "", "override bind address (e.g. 127.0.0.1:8311)")
 	trustActor := fs.Bool("trust-actor-header", false, "trust X-Actor and enforce X-Scope-Project from loopback reverse proxy")
 	devMode := fs.Bool("dev", false, "reload Web UI templates and CSS from disk on every request")
 	devWebDir := fs.String("dev-web-dir", "", "path to internal/web directory in --dev mode")

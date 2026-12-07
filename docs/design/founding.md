@@ -68,7 +68,7 @@ Even if the system technically works, it is a failure if it becomes any of the f
 2. **Simple v1 auth with shared visibility [Decided]:** V1 uses static bearer token(s) only. All consumers sharing a hub can search, read, and comment on tickets for projects hosted on that hub—matching how humans use an issue tracker to deduplicate reports and pile on repros.
 3. **Receiving-side gating deferred past v1 [Decided]:** Do not block v1 on policy engines or approval gates. Design the HTTP/SSE and actor-header seams so a reverse-proxy gateway can sit in front later without rewriting `flapboard`.
 4. **Go single binary, standard tooling [Decided]:** Single Go binary (CLI + daemon + embedded read-only web UI), using an existing Go in-process pub/sub library rather than hand-rolling a bespoke broker, and SQLite (with FTS5) for local indexing.
-5. **Jail-friendly transport [Proposal / Builder call]:** Isolated agents have no filesystem mount to the host's ticket store; they talk to the hub strictly over HTTP/SSE (e.g., `http://127.0.0.1:8310` via host-to-jail port forwarding) using a bearer token passed via environment variable or config file.
+5. **Jail-friendly transport [Proposal / Builder call]:** Isolated agents have no filesystem mount to the host's ticket store; they talk to the hub strictly over HTTP/SSE (e.g., `http://127.0.0.1:8311` via host-to-jail port forwarding) using a bearer token passed via environment variable or config file.
 
 ---
 
@@ -234,7 +234,7 @@ A single Go binary serves all roles:
 
 - **Host bootstrap (`flapboard init`):** Initializes config (default `~/.config/flapboard/`), creates the private canonical store and SQLite path, and generates an initial bearer token (`0600` file, printed once). Multiple named bearer tokens are supported in config for clean rotation.
 - **Client environment:**
-  - `FLAPBOARD_URL` (e.g., `http://127.0.0.1:8310`)
+  - `FLAPBOARD_URL` (e.g., `http://127.0.0.1:8311`)
   - `FLAPBOARD_TOKEN` (bearer token)
   - `FLAPBOARD_ACTOR` (default actor identity, overridable with `--as`)
 - All client commands support `--json` (NDJSON for `watch`) plus concise human-readable output displaying `<ID>-<slug>`.
@@ -313,4 +313,4 @@ The builder may settle the following without coming back for sign-off:
 - **SQLite DDL and FTS5 details:** Table schemas, indexes, FTS5 tokenizer (`porter unicode61` recommended), and snippet formatting.
 - **File I/O mechanics:** YAML frontmatter parser, atomic write helper, per-project/per-ticket mutexes, and incremental vs. full reindex heuristics.
 - **CLI & Web UI ergonomics:** Flag short-names, table formatting, exit codes, stdin handling, CSS styling of the read-only board, and SSE heartbeat interval (15–30s).
-- **Operational defaults:** Default bind address (`127.0.0.1:8310`), `flapboard doctor` checks, standard JSON error envelope (`{error, code}`), and optional optimistic concurrency (`If-Match` / `updated_at` check on `PATCH`).
+- **Operational defaults:** Default bind address (`127.0.0.1:8311`), `flapboard doctor` checks, standard JSON error envelope (`{error, code}`), and optional optimistic concurrency (`If-Match` / `updated_at` check on `PATCH`).
