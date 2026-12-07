@@ -1,0 +1,94 @@
+name: Hero Screenshots
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'internal/web/**'
+      - 'internal/server/**'
+      - 'internal/index/**'
+      - 'scripts/seed-demo.sh'
+      - '.github/workflows/hero-screenshots.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hero-screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update-hero:
+    name: Refresh README hero screenshots
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install shot-scraper
+        run: |
+          pip install --upgrade shot-scraper
+          shot-scraper install
+
+      - name: Build flapboard and seed fictional demo hub
+        run: |
+          DEMO_DIR="$(mktemp -d)"
+          go build -trimpath -o "$DEMO_DIR/flapboard" ./cmd/flapboard
+          "$DEMO_DIR/flapboard" init \
+            --config "$DEMO_DIR/config.yaml" \
+            --store "$DEMO_DIR/store" \
+            --db "$DEMO_DIR/flapboard.db" \
+            --bind 127.0.0.1:8319
+          "$DEMO_DIR/flapboard" serve --config "$DEMO_DIR/config.yaml" > "$DEMO_DIR/server.log" 2>&1 &
+          echo "$!" > "$DEMO_DIR/server.pid"
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8319/v1/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          FLAPBOARD_BIN="$DEMO_DIR/flapboard" \
+          FLAPBOARD_URL="http://127.0.0.1:8319" \
+          FLAPBOARD_TOKEN_FILE="$DEMO_DIR/token" \
+            bash scripts/seed-demo.sh
+          echo "DEMO_DIR=$DEMO_DIR" >> "$GITHUB_ENV"
+
+      - name: Capture dark and light hero screenshots
+        run: |
+          mkdir -p docs/images
+          shot-scraper http://127.0.0.1:8319/ \
+            -o docs/images/hero-dark.png \
+            --width 1440 --height 900 --wait 1200 \
+            --javascript 'document.documentElement.setAttribute("data-theme","dark");document.documentElement.setAttribute("data-theme-pref","dark");const l=document.getElementById("theme-label");if(l)l.textContent="DARK";'
+          shot-scraper http://127.0.0.1:8319/ \
+            -o docs/images/hero-light.png \
+            --width 1440 --height 900 --wait 1200 \
+            --javascript 'document.documentElement.setAttribute("data-theme","light");document.documentElement.setAttribute("data-theme-pref","light");const l=document.getElementById("theme-label");if(l)l.textContent="LIGHT";'
+
+      - name: Stop demo hub
+        if: always()
+        run: |
+          if [ -n "${DEMO_DIR:-}" ] && [ -f "$DEMO_DIR/server.pid" ]; then
+            kill "$(cat "$DEMO_DIR/server.pid")" 2>/dev/null || true
+          fi
+
+      - name: Commit updated screenshots if changed
+        run: |
+          if git diff --quiet -- docs/images/hero-dark.png docs/images/hero-light.png; then
+            echo "Hero screenshots unchanged."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/images/hero-dark.png docs/images/hero-light.png
+          git commit -m "docs(readme): refresh Web UI hero screenshots [skip ci]"
+          git push origin HEAD:main
