@@ -467,77 +467,49 @@
       const flaps = Array.from(logo.querySelectorAll(".flap"));
       if (!flaps.length) return;
       const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-      const state = flaps.map((el) => ({
-        el, rx: 0, vrx: 0, rz: 0, vrz: 0, ty: 0, vty: 0, trx: 0, trz: 0, tty: 0
-      }));
-      let lastX = null, lastY = null, rafId = 0, inside = false;
-      const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+      let lastIdx = -1;
 
-      function step() {
-        rafId = 0;
-        let moving = false;
-        for (let i = 0; i < state.length; i++) {
-          const s = state[i];
-          s.vrx = (s.vrx + (s.trx - s.rx) * 0.22) * 0.78;
-          s.vrz = (s.vrz + (s.trz - s.rz) * 0.24) * 0.76;
-          s.vty = (s.vty + (s.tty - s.ty) * 0.25) * 0.76;
-          s.rx = clamp(s.rx + s.vrx, -48, 48);
-          s.rz = clamp(s.rz + s.vrz, -24, 24);
-          s.ty = clamp(s.ty + s.vty, -10, 6);
-          if (
-            Math.abs(s.rx - s.trx) > 0.05 || Math.abs(s.vrx) > 0.05 ||
-            Math.abs(s.rz - s.trz) > 0.05 || Math.abs(s.vrz) > 0.05 ||
-            Math.abs(s.ty - s.tty) > 0.05 || Math.abs(s.vty) > 0.05
-          ) {
-            moving = true;
-            s.el.style.transform =
-              "translate3d(0," + s.ty.toFixed(2) + "px,0) rotateX(" + s.rx.toFixed(1) + "deg) rotateZ(" + s.rz.toFixed(1) + "deg)";
-          } else if (!inside && s.trx === 0 && s.trz === 0 && s.tty === 0) {
-            s.rx = s.rz = s.ty = s.vrx = s.vrz = s.vty = 0;
-            s.el.style.transform = "";
-          }
-        }
-        if (moving) rafId = requestAnimationFrame(step);
+      flaps.forEach((el, i) => {
+        el.style.setProperty("--flap-delay", (i * 24) + "ms");
+        el.addEventListener("animationend", (e) => {
+          if (e.animationName === "flap-nudge") el.classList.remove("flap-wave");
+          if (e.animationName === "flap-scrub") el.classList.remove("flap-scrub");
+        });
+      });
+
+      function trigger(el, cls) {
+        el.classList.remove("flap-wave", "flap-scrub");
+        void el.offsetWidth;
+        el.classList.add(cls);
       }
 
-      function kick() {
-        if (!rafId) rafId = requestAnimationFrame(step);
-      }
+      logo.addEventListener("pointerenter", () => {
+        if (reducedMotion.matches) return;
+        lastIdx = -1;
+        flaps.forEach((el) => trigger(el, "flap-wave"));
+      });
 
       logo.addEventListener("pointermove", (e) => {
         if (reducedMotion.matches) return;
-        inside = true;
-        const mvx = lastX === null ? 0 : clamp(e.clientX - lastX, -28, 28);
-        const mvy = lastY === null ? 0 : clamp(e.clientY - lastY, -28, 28);
-        lastX = e.clientX;
-        lastY = e.clientY;
-        const speed = Math.abs(mvx) + Math.abs(mvy) * 0.5;
-        for (let i = 0; i < state.length; i++) {
-          const s = state[i];
-          const r = s.el.getBoundingClientRect();
-          const dx = e.clientX - (r.left + r.width * 0.5);
-          const dy = e.clientY - (r.top + r.height * 0.5);
-          const inf = Math.max(0, 1 - Math.abs(dx) / 58);
-          const w = inf * inf;
-          s.tty = -4.5 * w;
-          s.trx = clamp((-dy / 16) * 28, -32, 32) * w;
-          s.trz = clamp((dx / 24) * 10, -12, 12) * w;
-          if (w > 0.01) {
-            s.vrz = clamp(s.vrz + mvx * 0.55 * w, -18, 18);
-            s.vrx = clamp(s.vrx + (-mvy * 0.9 - speed * 0.75) * w, -42, 42);
-            s.vty = clamp(s.vty - speed * 0.12 * w, -6, 6);
+        let idx = -1;
+        for (let i = 0; i < flaps.length; i++) {
+          const r = flaps[i].getBoundingClientRect();
+          if (e.clientX >= r.left - 1 && e.clientX <= r.right + 1) {
+            idx = i;
+            break;
           }
         }
-        kick();
+        if (idx !== -1 && idx !== lastIdx) {
+          lastIdx = idx;
+          const el = flaps[idx];
+          if (!el.classList.contains("flap-wave")) {
+            trigger(el, "flap-scrub");
+          }
+        }
       });
 
       logo.addEventListener("pointerleave", () => {
-        inside = false;
-        lastX = lastY = null;
-        for (let i = 0; i < state.length; i++) {
-          state[i].trx = state[i].trz = state[i].tty = 0;
-        }
-        kick();
+        lastIdx = -1;
       });
     })();
   </script>
