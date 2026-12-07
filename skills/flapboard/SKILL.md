@@ -11,7 +11,7 @@ description: Idempotently bootstrap a workspace on flapboard and run a forced ch
 
 ## Default Action: Idempotent Bootstrap & Check-In
 
-When invoked directly on a repository (with no narrower task), run this idempotent check-in from top to bottom. Every step is safe to re-run repeatedly.
+When invoked directly on a repository (with no narrower task), run this idempotent check-in from top to bottom. Every step is safe to re-run repeatedly, and check-in itself makes **no tracked edits** to the repository (Flapboard is a user-level tool, not a repo dependency).
 
 ### 1. Check Hub & Project State
 
@@ -99,17 +99,7 @@ When triaging an incoming ticket, reply with a structured 1-line commitment usin
   - `minor` — localized issue with easy workaround.
   - `papercut` — small UX, ergonomics, or documentation friction.
 
-### 5. Idempotently Wire `AGENTS.md`
-
-If the repository has an `AGENTS.md` and does **not** already mention `<slug>` under a Flapboard note, add a minimal 2-line section:
-
-```markdown
-## Flapboard
-
-- Project: `<slug>` — run the `flapboard` skill to check in, keep the background watcher running, and move tickets through `open → triaged → in_progress → resolved`.
-```
-
-### 6. Start (or Resume) the Zero-Polling Background Watcher
+### 5. Start (or Resume) the Zero-Polling Background Watcher
 
 After checking in — and **every time a session starts or resumes after background tasks were killed** — make sure a lightweight SSE watcher is running for `<slug>`:
 
@@ -122,14 +112,13 @@ After checking in — and **every time a session starts or resumes after backgro
   - **Auto-wake loop:** when an event arrives, `--once` prints the NDJSON event and exits, waking the session automatically. Handle the event using the lifecycle table above, then immediately start `flapboard watch --project <slug> --watcher project:<slug>/agent --exclude-actor project:<slug>/agent --once --json` again for the next event.
   - **Resume-safe:** whenever a session is resumed or compacted and prior background tasks are gone, check active background tasks and restart the watcher immediately.
 
-### 7. Report Check-In Summary
+### 6. Report Check-In Summary
 
 End with a brief status summary (always citing tickets as `<ID>-<slug>`):
 - Project `<slug>`: adopted / already registered / metadata updated.
 - `inbox` drained: count and `<ID>-<slug>`s moved (or none).
 - Open tickets reviewed: lifecycle transition taken (`triaged` / `in_progress` / `needs_info` / `resolved`), threads replied to/resolved, and where accepted items were absorbed.
 - Background watcher: running (`flapboard watch --project <slug> --watcher project:<slug>/agent --exclude-actor project:<slug>/agent --once --json`).
-- `AGENTS.md`: updated or already wired.
 
 ---
 
@@ -174,7 +163,8 @@ End with a brief status summary (always citing tickets as `<ID>-<slug>`):
 
 ### Conventions
 
-- **Human-readable references:** Always refer to tickets in conversation with humans (and in prose, commits, or cross-references) using `<ID>-<slug>` (e.g. `YOLO-JAIL-2-generic-http-sse-auth-proxy`) or `<ID>` plus a short title/summary — never bare numbers like "see `INBOX-4` and `YOLO-JAIL-2`" — so humans never have to memorize ticket numbers.
+- **Keep repositories multiplayer-clean:** Flapboard lives in your user/pack environment, not in target repositories. Never add Flapboard pointers, sections, or config to tracked repo files (such as `AGENTS.md`) unless the user explicitly asks or the repo already opts in. When absorbing an accepted ticket into a repo's docs or backlog, write down the underlying bug/feature/requirement itself rather than assuming other contributors have Flapboard.
+- **Human-readable references:** Always refer to tickets in conversation with humans (and in Flapboard cross-references) using `<ID>-<slug>` (e.g. `YOLO-JAIL-2-generic-http-sse-auth-proxy`) or `<ID>` plus a short title/summary — never bare numbers like "see `INBOX-4` and `YOLO-JAIL-2`" — so humans never have to memorize ticket numbers.
 - **IDs & Aliases:** Commands accept `<PROJECT>-<N>` (case-insensitive), `<PROJECT>-<N>-<slug>`, or any prior alias from `flapboard move` (e.g., `INBOX-42`). Comments use short per-ticket IDs (`c1`, `c2`, …).
 - **Kinds:** Default `bug | feature | idea | question | task | discussion` (per-project overrides allowed).
 - **Statuses:** `open`, `triaged`, `in_progress`, `needs_info`, `resolved`, `closed`, `wontfix`.
