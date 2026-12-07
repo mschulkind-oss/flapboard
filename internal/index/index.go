@@ -160,19 +160,46 @@ func (idx *Index) CheckFTS5() error {
 }
 
 func (idx *Index) initSchema() error {
-	ddl := `
-	CREATE TABLE IF NOT EXISTS meta (
-		key TEXT PRIMARY KEY,
-		value TEXT NOT NULL
-	);
+	if _, err := idx.db.Exec(`
+		CREATE TABLE IF NOT EXISTS meta (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("init meta table: %w", err)
+	}
 
+	const targetSchemaVersion = "2"
+	var curVersion string
+	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
+	if curVersion != targetSchemaVersion {
+		for _, stmt := range []string{
+			`DROP TABLE IF EXISTS projects`,
+			`DROP TABLE IF EXISTS tickets`,
+			`DROP TABLE IF EXISTS ticket_aliases`,
+			`DROP TABLE IF EXISTS comments`,
+			`DROP TABLE IF EXISTS tickets_fts`,
+			`DROP TABLE IF EXISTS events`,
+			`DROP TABLE IF EXISTS idempotency_keys`,
+		} {
+			if _, err := idx.db.Exec(stmt); err != nil {
+				return fmt.Errorf("reset ephemeral schema: %w", err)
+			}
+		}
+	}
+
+	ddl := `
 	CREATE TABLE IF NOT EXISTS projects (
 		slug TEXT PRIMARY KEY,
 		display_name TEXT NOT NULL,
 		description TEXT NOT NULL,
 		id_prefix TEXT NOT NULL,
 		kinds_json TEXT NOT NULL,
-		created_at TEXT NOT NULL
+		repo TEXT NOT NULL DEFAULT '',
+		keywords_json TEXT NOT NULL DEFAULT '[]',
+		metadata_json TEXT NOT NULL DEFAULT '{}',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL DEFAULT ''
 	);
 
 	CREATE TABLE IF NOT EXISTS tickets (
@@ -203,11 +230,16 @@ func (idx *Index) initSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_ticket_aliases_ticket_id ON ticket_aliases(ticket_id);
 
 	CREATE TABLE IF NOT EXISTS comments (
-		id TEXT PRIMARY KEY,
+		id TEXT NOT NULL,
 		ticket_id TEXT NOT NULL,
+		parent_id TEXT NOT NULL DEFAULT '',
 		author TEXT NOT NULL,
 		body TEXT NOT NULL,
-		created_at TEXT NOT NULL
+		resolved INTEGER NOT NULL DEFAULT 0,
+		resolved_by TEXT NOT NULL DEFAULT '',
+		resolved_at TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (ticket_id, id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_comments_ticket_id ON comments(ticket_id, created_at ASC);
 
@@ -245,8 +277,9 @@ func (idx *Index) initSchema() error {
 	if _, err := idx.db.Exec(ddl); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
-	// Best-effort migration for existing ephemeral DBs created before aliases_json existed.
-	_, _ = idx.db.Exec(`ALTER TABLE tickets ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'`)
+	if _, err := idx.db.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)`, targetSchemaVersion); err != nil {
+		return fmt.Errorf("write schema_version: %w", err)
+	}
 
 	var epoch string
 	err := idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'epoch'`).Scan(&epoch)
@@ -461,6 +494,34 @@ func (idx *Index) AddCommentAndEvent(t model.Ticket, c model.Comment, ev model.E
 	return ev, nil
 }
 
+// UpdateCommentAndEvent updates a comment (e.g. resolved state) + ticket updated_at and appends an event.
+func (idx *Index) UpdateCommentAndEvent(t model.Ticket, c model.Comment, ev model.Event) (model.Event, error) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return model.Event{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := upsertTicketTx(tx, t); err != nil {
+		return model.Event{}, err
+	}
+	if err := insertCommentTx(tx, c); err != nil {
+		return model.Event{}, err
+	}
+	ev.Epoch = idx.epoch
+	ev, err = appendEventTx(tx, ev)
+	if err != nil {
+		return model.Event{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Event{}, err
+	}
+	return ev, nil
+}
+
 // GetTicket fetches a ticket and its chronological comments by canonical ID, slugged ID, or moved-from alias.
 func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 	canonical, _, _, err := model.ParseTicketID(id)
@@ -506,20 +567,30 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 	return t, comments, nil
 }
 
-// GetComment fetches a single comment by ULID.
-func (idx *Index) GetComment(commentID string) (model.Comment, error) {
+// GetComment fetches a single comment on ticketID by its comment ID.
+func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
+	norm := model.NormalizeCommentID(commentID)
 	var c model.Comment
-	var ts string
-	err := idx.db.QueryRow(`SELECT id, ticket_id, author, body, created_at FROM comments WHERE id = ?`, commentID).
-		Scan(&c.ID, &c.TicketID, &c.Author, &c.Body, &ts)
+	var resolvedInt int
+	var resolvedAtStr, ts string
+	err := idx.db.QueryRow(`
+		SELECT id, ticket_id, parent_id, author, body, resolved, resolved_by, resolved_at, created_at
+		FROM comments WHERE ticket_id = ? AND id = ?`, ticketID, norm).
+		Scan(&c.ID, &c.TicketID, &c.ParentID, &c.Author, &c.Body, &resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Comment{}, store.ErrNotFound
 	}
 	if err != nil {
 		return model.Comment{}, err
+	}
+	c.Resolved = resolvedInt != 0
+	if resolvedAtStr != "" {
+		if parsed, err := time.Parse(time.RFC3339, resolvedAtStr); err == nil {
+			c.ResolvedAt = &parsed
+		}
 	}
 	c.CreatedAt, _ = time.Parse(time.RFC3339, ts)
 	return c, nil
@@ -719,7 +790,7 @@ func (idx *Index) ListProjectSummaries() ([]model.ProjectSummary, error) {
 	_ = cRows.Close()
 
 	rows, err := idx.db.Query(`
-		SELECT slug, display_name, description, id_prefix, kinds_json, created_at
+		SELECT slug, display_name, description, id_prefix, kinds_json, repo, keywords_json, metadata_json, created_at, updated_at
 		FROM projects
 		ORDER BY slug ASC`)
 	if err != nil {
@@ -738,14 +809,26 @@ func (idx *Index) ListProjectSummaries() ([]model.ProjectSummary, error) {
 
 	for rows.Next() {
 		var p model.Project
-		var kindsJSON, createdStr string
-		if err := rows.Scan(&p.Slug, &p.DisplayName, &p.Description, &p.IDPrefix, &kindsJSON, &createdStr); err != nil {
+		var kindsJSON, keywordsJSON, metadataJSON, createdStr, updatedStr string
+		if err := rows.Scan(
+			&p.Slug, &p.DisplayName, &p.Description, &p.IDPrefix, &kindsJSON,
+			&p.Repo, &keywordsJSON, &metadataJSON, &createdStr, &updatedStr,
+		); err != nil {
 			return nil, err
 		}
 		if kindsJSON != "" && kindsJSON != "null" {
 			_ = json.Unmarshal([]byte(kindsJSON), &p.Kinds)
 		}
+		if keywordsJSON != "" && keywordsJSON != "null" {
+			_ = json.Unmarshal([]byte(keywordsJSON), &p.Keywords)
+		}
+		if metadataJSON != "" && metadataJSON != "null" {
+			_ = json.Unmarshal([]byte(metadataJSON), &p.Metadata)
+		}
 		p.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
+		if updatedStr != "" {
+			p.UpdatedAt, _ = time.Parse(time.RFC3339, updatedStr)
+		}
 		c := counts[p.Slug]
 		out = append(out, model.ProjectSummary{
 			Project:    p,
@@ -754,6 +837,33 @@ func (idx *Index) ListProjectSummaries() ([]model.ProjectSummary, error) {
 		})
 	}
 	return out, rows.Err()
+}
+
+// SearchProjectSummaries filters ListProjectSummaries by case-insensitive token match across all project metadata.
+func (idx *Index) SearchProjectSummaries(query string) ([]model.ProjectSummary, error) {
+	all, err := idx.ListProjectSummaries()
+	if err != nil {
+		return nil, err
+	}
+	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(tokens) == 0 {
+		return all, nil
+	}
+	var matched []model.ProjectSummary
+	for _, s := range all {
+		hay := strings.ToLower(s.SearchText())
+		ok := true
+		for _, tok := range tokens {
+			if !strings.Contains(hay, tok) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			matched = append(matched, s)
+		}
+	}
+	return matched, nil
 }
 
 // LookupIdempotency checks whether key was already processed in this DB epoch.
@@ -777,11 +887,23 @@ func (idx *Index) LookupIdempotency(key string) (resourceType, resourceID string
 
 func upsertProjectTx(tx *sql.Tx, p model.Project) error {
 	kindsJSON, _ := json.Marshal(nonNilSlice(p.Kinds))
+	keywordsJSON, _ := json.Marshal(nonNilSlice(p.Keywords))
+	metadataJSON, _ := json.Marshal(p.Metadata)
+	if len(p.Metadata) == 0 {
+		metadataJSON = []byte("{}")
+	}
+	updatedStr := ""
+	if !p.UpdatedAt.IsZero() {
+		updatedStr = p.UpdatedAt.UTC().Format(time.RFC3339)
+	}
 	_, err := tx.Exec(`
-		INSERT OR REPLACE INTO projects (slug, display_name, description, id_prefix, kinds_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
+		INSERT OR REPLACE INTO projects (
+			slug, display_name, description, id_prefix, kinds_json,
+			repo, keywords_json, metadata_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.Slug, p.EffectiveDisplayName(), p.Description, p.EffectivePrefix(), string(kindsJSON),
-		p.CreatedAt.UTC().Format(time.RFC3339),
+		p.Repo, string(keywordsJSON), string(metadataJSON),
+		p.CreatedAt.UTC().Format(time.RFC3339), updatedStr,
 	)
 	return err
 }
@@ -820,10 +942,20 @@ func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
 }
 
 func insertCommentTx(tx *sql.Tx, c model.Comment) error {
+	resolvedInt := 0
+	if c.Resolved {
+		resolvedInt = 1
+	}
+	resolvedAtStr := ""
+	if c.ResolvedAt != nil && !c.ResolvedAt.IsZero() {
+		resolvedAtStr = c.ResolvedAt.UTC().Format(time.RFC3339)
+	}
 	_, err := tx.Exec(`
-		INSERT OR REPLACE INTO comments (id, ticket_id, author, body, created_at)
-		VALUES (?, ?, ?, ?, ?)`,
-		c.ID, c.TicketID, c.Author, c.Body, c.CreatedAt.UTC().Format(time.RFC3339),
+		INSERT OR REPLACE INTO comments (
+			id, ticket_id, parent_id, author, body, resolved, resolved_by, resolved_at, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, c.TicketID, c.ParentID, c.Author, c.Body, resolvedInt, c.ResolvedBy, resolvedAtStr,
+		c.CreatedAt.UTC().Format(time.RFC3339),
 	)
 	return err
 }
@@ -876,7 +1008,9 @@ func recordIdempotencyTx(tx *sql.Tx, key, resType, resID string) error {
 }
 
 func loadCommentsTx(tx *sql.Tx, ticketID string) ([]model.Comment, error) {
-	rows, err := tx.Query(`SELECT id, ticket_id, author, body, created_at FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
+	rows, err := tx.Query(`
+		SELECT id, ticket_id, parent_id, author, body, resolved, resolved_by, resolved_at, created_at
+		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
 	}
@@ -885,7 +1019,9 @@ func loadCommentsTx(tx *sql.Tx, ticketID string) ([]model.Comment, error) {
 }
 
 func loadCommentsDB(db *sql.DB, ticketID string) ([]model.Comment, error) {
-	rows, err := db.Query(`SELECT id, ticket_id, author, body, created_at FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
+	rows, err := db.Query(`
+		SELECT id, ticket_id, parent_id, author, body, resolved, resolved_by, resolved_at, created_at
+		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
 	}
@@ -897,9 +1033,19 @@ func scanComments(rows *sql.Rows) ([]model.Comment, error) {
 	var out []model.Comment
 	for rows.Next() {
 		var c model.Comment
-		var ts string
-		if err := rows.Scan(&c.ID, &c.TicketID, &c.Author, &c.Body, &ts); err != nil {
+		var resolvedInt int
+		var resolvedAtStr, ts string
+		if err := rows.Scan(
+			&c.ID, &c.TicketID, &c.ParentID, &c.Author, &c.Body,
+			&resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts,
+		); err != nil {
 			return nil, err
+		}
+		c.Resolved = resolvedInt != 0
+		if resolvedAtStr != "" {
+			if parsed, err := time.Parse(time.RFC3339, resolvedAtStr); err == nil {
+				c.ResolvedAt = &parsed
+			}
 		}
 		c.CreatedAt, _ = time.Parse(time.RFC3339, ts)
 		out = append(out, c)

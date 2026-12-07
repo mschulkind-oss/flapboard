@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,13 +23,17 @@ const (
 
 // Project is the canonical metadata stored in <store>/<slug>/project.yaml.
 type Project struct {
-	Slug        string    `yaml:"slug" json:"slug"`
-	DisplayName string    `yaml:"display_name,omitempty" json:"display_name,omitempty"`
-	Description string    `yaml:"description,omitempty" json:"description,omitempty"`
-	IDPrefix    string    `yaml:"id_prefix,omitempty" json:"id_prefix,omitempty"`
-	Kinds       []string  `yaml:"kinds,omitempty" json:"kinds,omitempty"`
-	BuiltIn     bool      `yaml:"-" json:"built_in,omitempty"`
-	CreatedAt   time.Time `yaml:"created_at" json:"created_at"`
+	Slug        string            `yaml:"slug" json:"slug"`
+	DisplayName string            `yaml:"display_name,omitempty" json:"display_name,omitempty"`
+	Description string            `yaml:"description,omitempty" json:"description,omitempty"`
+	IDPrefix    string            `yaml:"id_prefix,omitempty" json:"id_prefix,omitempty"`
+	Kinds       []string          `yaml:"kinds,omitempty" json:"kinds,omitempty"`
+	Repo        string            `yaml:"repo,omitempty" json:"repo,omitempty"`
+	Keywords    []string          `yaml:"keywords,omitempty" json:"keywords,omitempty"`
+	Metadata    map[string]string `yaml:"metadata,omitempty" json:"metadata,omitempty"`
+	BuiltIn     bool              `yaml:"-" json:"built_in,omitempty"`
+	CreatedAt   time.Time         `yaml:"created_at" json:"created_at"`
+	UpdatedAt   time.Time         `yaml:"updated_at,omitempty" json:"updated_at,omitempty"`
 }
 
 // EffectivePrefix returns IDPrefix if set, otherwise ProjectPrefix(Slug).
@@ -66,7 +71,7 @@ type ProjectSummary struct {
 }
 
 // DefaultKinds are allowed when a project does not configure custom kinds.
-var DefaultKinds = []string{"bug", "feature", "idea", "question", "task"}
+var DefaultKinds = []string{"bug", "feature", "idea", "question", "task", "discussion"}
 
 // ValidStatuses is the fixed v1 lifecycle status set.
 var ValidStatuses = []string{
@@ -119,13 +124,24 @@ func (t Ticket) DisplayID() string {
 	return t.ID + "-" + t.Slug
 }
 
-// Comment is an immutable threaded reply stored under comments/<timestamp>-<ulid>.md.
+// Comment is a threaded reply stored under comments/<timestamp>-<id>-<ulid>.md.
 type Comment struct {
-	ID        string    `yaml:"id" json:"id"`
-	TicketID  string    `yaml:"ticket_id" json:"ticket_id"`
-	Author    string    `yaml:"author" json:"author"`
-	Body      string    `yaml:"-" json:"body"`
-	CreatedAt time.Time `yaml:"created_at" json:"created_at"`
+	ID         string     `yaml:"id" json:"id"`
+	TicketID   string     `yaml:"ticket_id" json:"ticket_id"`
+	ParentID   string     `yaml:"parent_id,omitempty" json:"parent_id,omitempty"`
+	Author     string     `yaml:"author" json:"author"`
+	Body       string     `yaml:"-" json:"body"`
+	Resolved   bool       `yaml:"resolved,omitempty" json:"resolved,omitempty"`
+	ResolvedBy string     `yaml:"resolved_by,omitempty" json:"resolved_by,omitempty"`
+	ResolvedAt *time.Time `yaml:"resolved_at,omitempty" json:"resolved_at,omitempty"`
+	CreatedAt  time.Time  `yaml:"created_at" json:"created_at"`
+}
+
+// CommentNode represents a comment in an arbitrary-depth branching discussion tree.
+type CommentNode struct {
+	Comment  Comment
+	Children []*CommentNode
+	Depth    int
 }
 
 // TicketDetail bundles a ticket with its chronological comments.
@@ -248,4 +264,156 @@ func IsValidStatus(s string) bool {
 // IsValidPriority reports whether p is a valid v1 ticket priority.
 func IsValidPriority(p string) bool {
 	return slices.Contains(ValidPriorities, p)
+}
+
+var commentSeqRe = regexp.MustCompile(`^[cC]([1-9][0-9]*)$`)
+
+// ParseCommentSeq parses a sequential per-ticket comment ID like "c1" or "C12".
+func ParseCommentSeq(id string) (int, bool) {
+	m := commentSeqRe.FindStringSubmatch(strings.TrimSpace(id))
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// NormalizeCommentID normalizes "C1" -> "c1" while preserving legacy ULIDs as-is.
+func NormalizeCommentID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if n, ok := ParseCommentSeq(trimmed); ok {
+		return fmt.Sprintf("c%d", n)
+	}
+	return trimmed
+}
+
+// SearchText returns a concatenated, deterministic string of all searchable project metadata.
+func (p Project) SearchText() string {
+	parts := []string{p.Slug, p.DisplayName, p.Description, p.IDPrefix, p.Repo}
+	parts = append(parts, p.Keywords...)
+	if len(p.Metadata) > 0 {
+		keys := make([]string, 0, len(p.Metadata))
+		for k := range p.Metadata {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			parts = append(parts, k, p.Metadata[k])
+		}
+	}
+	var nonEmpty []string
+	for _, s := range parts {
+		if s = strings.TrimSpace(s); s != "" {
+			nonEmpty = append(nonEmpty, s)
+		}
+	}
+	return strings.Join(nonEmpty, " ")
+}
+
+// BuildCommentTree constructs an arbitrary-depth forest of comments ordered chronologically.
+// Any comment referencing an unknown parent_id is gracefully attached at the root level.
+func BuildCommentTree(comments []Comment) []*CommentNode {
+	if len(comments) == 0 {
+		return nil
+	}
+	sorted := make([]Comment, len(comments))
+	copy(sorted, comments)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if !sorted[i].CreatedAt.Equal(sorted[j].CreatedAt) {
+			return sorted[i].CreatedAt.Before(sorted[j].CreatedAt)
+		}
+		si, oki := ParseCommentSeq(sorted[i].ID)
+		sj, okj := ParseCommentSeq(sorted[j].ID)
+		if oki && okj {
+			return si < sj
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+
+	nodes := make(map[string]*CommentNode, len(sorted))
+	ordered := make([]*CommentNode, 0, len(sorted))
+	for _, c := range sorted {
+		n := &CommentNode{Comment: c}
+		nodes[c.ID] = n
+		ordered = append(ordered, n)
+	}
+
+	var roots []*CommentNode
+	for _, n := range ordered {
+		pid := n.Comment.ParentID
+		if pid != "" && pid != n.Comment.ID {
+			if parent, ok := nodes[pid]; ok {
+				parent.Children = append(parent.Children, n)
+				continue
+			}
+		}
+		roots = append(roots, n)
+	}
+
+	var assignDepth func(list []*CommentNode, depth int)
+	assignDepth = func(list []*CommentNode, depth int) {
+		for _, n := range list {
+			n.Depth = depth
+			assignDepth(n.Children, depth+1)
+		}
+	}
+	assignDepth(roots, 0)
+	return roots
+}
+
+// CommentRootID walks ParentID links from commentID up to its top-level root comment ID.
+func CommentRootID(comments []Comment, commentID string) string {
+	norm := NormalizeCommentID(commentID)
+	parentOf := make(map[string]string, len(comments))
+	for _, c := range comments {
+		parentOf[c.ID] = c.ParentID
+	}
+	cur := norm
+	seen := map[string]bool{cur: true}
+	for {
+		pid, ok := parentOf[cur]
+		if !ok || pid == "" || seen[pid] {
+			return cur
+		}
+		seen[pid] = true
+		cur = pid
+	}
+}
+
+// FilterCommentSubtree returns the target comment and all of its descendants in chronological order.
+func FilterCommentSubtree(comments []Comment, rootID string) ([]Comment, bool) {
+	norm := NormalizeCommentID(rootID)
+	byID := make(map[string]Comment, len(comments))
+	children := make(map[string][]string)
+	for _, c := range comments {
+		byID[c.ID] = c
+		if c.ParentID != "" {
+			children[c.ParentID] = append(children[c.ParentID], c.ID)
+		}
+	}
+	if _, ok := byID[norm]; !ok {
+		return nil, false
+	}
+	keep := map[string]bool{norm: true}
+	queue := []string{norm}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, ch := range children[cur] {
+			if !keep[ch] {
+				keep[ch] = true
+				queue = append(queue, ch)
+			}
+		}
+	}
+	var out []Comment
+	for _, c := range comments {
+		if keep[c.ID] {
+			out = append(out, c)
+		}
+	}
+	return out, true
 }

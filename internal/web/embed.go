@@ -43,18 +43,21 @@ type BoardRow struct {
 
 // TicketPageData is the template model for GET /tickets/{id}.
 type TicketPageData struct {
-	Ticket      model.Ticket
-	DisplayID   string
-	BodyHTML    template.HTML
-	ContextKeys []string
-	Comments    []RenderedComment
-	DevMode     bool
+	Ticket       model.Ticket
+	DisplayID    string
+	BodyHTML     template.HTML
+	ContextKeys  []string
+	CommentCount int
+	CommentTree  []*RenderedCommentNode
+	DevMode      bool
 }
 
-// RenderedComment pairs a comment with its safely rendered Markdown HTML.
-type RenderedComment struct {
+// RenderedCommentNode pairs a comment tree node with its safely rendered Markdown HTML.
+type RenderedCommentNode struct {
 	Comment  model.Comment
 	BodyHTML template.HTML
+	Children []*RenderedCommentNode
+	Depth    int
 }
 
 // Renderer serves the embedded (or disk-reloaded in --dev) read-only Web UI.
@@ -121,21 +124,31 @@ func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Co
 	}
 	sort.Strings(keys)
 
-	rendered := make([]RenderedComment, 0, len(comments))
-	for _, c := range comments {
-		rendered = append(rendered, RenderedComment{
-			Comment:  c,
-			BodyHTML: r.RenderMarkdown(c.Body),
-		})
+	var buildRendered func(nodes []*model.CommentNode) []*RenderedCommentNode
+	buildRendered = func(nodes []*model.CommentNode) []*RenderedCommentNode {
+		if len(nodes) == 0 {
+			return nil
+		}
+		out := make([]*RenderedCommentNode, 0, len(nodes))
+		for _, n := range nodes {
+			out = append(out, &RenderedCommentNode{
+				Comment:  n.Comment,
+				BodyHTML: r.RenderMarkdown(n.Comment.Body),
+				Children: buildRendered(n.Children),
+				Depth:    n.Depth,
+			})
+		}
+		return out
 	}
 
 	return tmpl.Execute(w, TicketPageData{
-		Ticket:      t,
-		DisplayID:   t.DisplayID(),
-		BodyHTML:    r.RenderMarkdown(t.Body),
-		ContextKeys: keys,
-		Comments:    rendered,
-		DevMode:     r.devMode,
+		Ticket:       t,
+		DisplayID:    t.DisplayID(),
+		BodyHTML:     r.RenderMarkdown(t.Body),
+		ContextKeys:  keys,
+		CommentCount: len(comments),
+		CommentTree:  buildRendered(model.BuildCommentTree(comments)),
+		DevMode:      r.devMode,
 	})
 }
 

@@ -105,3 +105,58 @@ func TestIndexFTS5AndRebuild(t *testing.T) {
 		t.Fatalf("post-rebuild FTS5 search failed: res=%+v err=%v", res2, err)
 	}
 }
+
+func TestIndexThreadedCommentsAndProjectSearch(t *testing.T) {
+	idx, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := idx.UpsertProject(model.Project{
+		Slug:        "yolo-jail",
+		DisplayName: "Yolo Jail",
+		Description: "Podman sandbox runner",
+		Repo:        "github.com/mschulkind-oss/yolo-jail",
+		Keywords:    []string{"sandbox", "containers"},
+		Metadata:    map[string]string{"owner": "platform"},
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+
+	found, err := idx.SearchProjectSummaries("podman platform")
+	if err != nil {
+		t.Fatalf("SearchProjectSummaries: %v", err)
+	}
+	if len(found) != 1 || found[0].Slug != "yolo-jail" {
+		t.Fatalf("SearchProjectSummaries got %+v, want yolo-jail", found)
+	}
+
+	// Verify composite PK allows both tickets to have c1 without collision.
+	for _, tid := range []string{"TILLR-1", "TILLR-2"} {
+		tk := model.Ticket{ID: tid, Slug: "test", Project: "tillr", Kind: "task", Title: tid, Status: "open", Priority: "normal", Reporter: "a", CreatedAt: now, UpdatedAt: now}
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "tillr", TicketID: tid, Actor: "a"}, ""); err != nil {
+			t.Fatalf("UpsertTicket %s: %v", tid, err)
+		}
+		c := model.Comment{ID: "c1", TicketID: tid, Author: "a", Body: "root on " + tid, CreatedAt: now}
+		if _, err := idx.AddCommentAndEvent(tk, c, model.Event{Type: "comment.created", Project: "tillr", TicketID: tid, Actor: "a"}, ""); err != nil {
+			t.Fatalf("AddComment %s/c1: %v", tid, err)
+		}
+	}
+
+	resolvedAt := now.Add(time.Minute)
+	c1Resolved := model.Comment{
+		ID: "c1", TicketID: "TILLR-1", Author: "a", Body: "root on TILLR-1",
+		Resolved: true, ResolvedBy: "maintainer", ResolvedAt: &resolvedAt, CreatedAt: now,
+	}
+	tk1 := model.Ticket{ID: "TILLR-1", Slug: "test", Project: "tillr", Kind: "task", Title: "TILLR-1", Status: "open", Priority: "normal", Reporter: "a", CreatedAt: now, UpdatedAt: resolvedAt}
+	if _, err := idx.UpdateCommentAndEvent(tk1, c1Resolved, model.Event{Type: "comment.resolved", Project: "tillr", TicketID: "TILLR-1", Actor: "maintainer"}); err != nil {
+		t.Fatalf("UpdateCommentAndEvent: %v", err)
+	}
+	gotC, err := idx.GetComment("TILLR-1", "C1")
+	if err != nil || !gotC.Resolved || gotC.ResolvedBy != "maintainer" {
+		t.Fatalf("GetComment(TILLR-1, C1) = %+v, err=%v", gotC, err)
+	}
+}

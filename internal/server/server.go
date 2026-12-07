@@ -69,12 +69,14 @@ func (s *Server) registerRoutes() {
 	// Authenticated API routes.
 	s.mux.Handle("GET /v1/projects", s.requireAuth(http.HandlerFunc(s.handleListProjects)))
 	s.mux.Handle("POST /v1/projects", s.requireAuth(http.HandlerFunc(s.handleAdoptProject)))
+	s.mux.Handle("PATCH /v1/projects/{slug}", s.requireAuth(http.HandlerFunc(s.handleUpdateProject)))
 	s.mux.Handle("POST /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleCreateTicket)))
 	s.mux.Handle("GET /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleListTickets)))
 	s.mux.Handle("GET /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleGetTicket)))
 	s.mux.Handle("PATCH /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
+	s.mux.Handle("PATCH /v1/tickets/{id}/comments/{cid}", s.requireAuth(http.HandlerFunc(s.handleUpdateComment)))
 	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
 	s.mux.Handle("GET /v1/events", s.requireAuth(http.HandlerFunc(s.handleEvents)))
 	s.mux.Handle("POST /v1/admin/reindex", s.requireAuth(http.HandlerFunc(s.handleReindex)))
@@ -130,7 +132,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
-	summaries, err := s.hub.ListProjectSummaries()
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	summaries, err := s.hub.SearchProjectSummaries(q)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "list_projects_failed", err.Error())
 		return
@@ -151,12 +154,15 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 type adoptProjectReq struct {
-	Slug        string   `json:"slug"`
-	DisplayName string   `json:"display_name"`
-	Description string   `json:"description"`
-	IDPrefix    string   `json:"id_prefix"`
-	Kinds       []string `json:"kinds"`
-	FromInbox   string   `json:"from_inbox"`
+	Slug        string            `json:"slug"`
+	DisplayName string            `json:"display_name"`
+	Description string            `json:"description"`
+	IDPrefix    string            `json:"id_prefix"`
+	Kinds       []string          `json:"kinds"`
+	Repo        string            `json:"repo"`
+	Keywords    []string          `json:"keywords"`
+	Metadata    map[string]string `json:"metadata"`
+	FromInbox   string            `json:"from_inbox"`
 }
 
 func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +186,9 @@ func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
 		Description:    req.Description,
 		IDPrefix:       req.IDPrefix,
 		Kinds:          req.Kinds,
+		Repo:           req.Repo,
+		Keywords:       req.Keywords,
+		Metadata:       req.Metadata,
 		FromInboxQuery: req.FromInbox,
 		Actor:          actor,
 	})
@@ -199,6 +208,50 @@ func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
 		"project": adopted,
 		"moved":   movedResponses,
 	})
+}
+
+type updateProjectReq struct {
+	DisplayName    *string           `json:"display_name"`
+	Description    *string           `json:"description"`
+	Repo           *string           `json:"repo"`
+	Kinds          []string          `json:"kinds"`
+	AddKeywords    []string          `json:"add_keywords"`
+	RemoveKeywords []string          `json:"remove_keywords"`
+	SetMetadata    map[string]string `json:"set_metadata"`
+	RemoveMetadata []string          `json:"remove_metadata"`
+}
+
+func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	var req updateProjectReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+32*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	updated, err := s.hub.UpdateProject(r.PathValue("slug"), hub.UpdateProjectInput{
+		DisplayName:    req.DisplayName,
+		Description:    req.Description,
+		Repo:           req.Repo,
+		Kinds:          req.Kinds,
+		AddKeywords:    req.AddKeywords,
+		RemoveKeywords: req.RemoveKeywords,
+		SetMetadata:    req.SetMetadata,
+		RemoveMetadata: req.RemoveMetadata,
+		Actor:          actor,
+		ScopeProject:   s.scopeProject(r),
+	})
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrProjectNotAdopted) {
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "update_project_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 type createTicketReq struct {
@@ -377,7 +430,8 @@ func (s *Server) handleMoveTicket(w http.ResponseWriter, r *http.Request) {
 }
 
 type addCommentReq struct {
-	Body string `json:"body"`
+	Body     string `json:"body"`
+	ParentID string `json:"parent_id"`
 }
 
 func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
@@ -392,12 +446,13 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 	}
 	_, comment, replayed, err := s.hub.AddComment(r.PathValue("id"), hub.AddCommentInput{
 		Body:           req.Body,
+		ParentID:       req.ParentID,
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		ScopeProject:   s.scopeProject(r),
 	})
 	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
 		return
 	}
 	if err != nil {
@@ -409,6 +464,40 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 	}
 	writeJSON(w, status, comment)
+}
+
+type updateCommentReq struct {
+	Resolved *bool `json:"resolved"`
+}
+
+func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	var req updateCommentReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if req.Resolved == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "resolved field is required")
+		return
+	}
+	_, comment, err := s.hub.SetCommentResolved(r.PathValue("id"), r.PathValue("cid"), hub.ResolveCommentInput{
+		Resolved:     *req.Resolved,
+		Actor:        actor,
+		ScopeProject: s.scopeProject(r),
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "update_comment_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, comment)
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {

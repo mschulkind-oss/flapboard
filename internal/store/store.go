@@ -104,6 +104,45 @@ func (s *MarkdownStore) AdoptProject(p model.Project) (model.Project, error) {
 	return p, nil
 }
 
+// UpdateProject atomically mutates an adopted project's project.yaml metadata on disk.
+func (s *MarkdownStore) UpdateProject(slug string, mutate func(p *model.Project) error) (model.Project, error) {
+	if err := model.ValidateProjectSlug(slug); err != nil {
+		return model.Project{}, err
+	}
+	if slug == model.InboxProject {
+		return model.Project{}, fmt.Errorf("cannot update built-in project %q", model.InboxProject)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p, err := s.getProjectLocked(slug)
+	if err != nil {
+		return model.Project{}, err
+	}
+	origSlug := p.Slug
+	origPrefix := p.IDPrefix
+	if err := mutate(&p); err != nil {
+		return model.Project{}, err
+	}
+	p.Slug = origSlug
+	p.IDPrefix = origPrefix
+	if strings.TrimSpace(p.DisplayName) == "" {
+		p.DisplayName = p.Slug
+	}
+	p.UpdatedAt = time.Now().UTC().Truncate(time.Second)
+
+	projFile := filepath.Join(s.root, p.Slug, "project.yaml")
+	data, err := yaml.Marshal(p)
+	if err != nil {
+		return model.Project{}, err
+	}
+	if err := writeFileAtomic(projFile, data, 0o644); err != nil {
+		return model.Project{}, err
+	}
+	return p, nil
+}
+
 // GetProject returns canonical metadata for an adopted project (or the built-in inbox).
 func (s *MarkdownStore) GetProject(slug string) (model.Project, error) {
 	s.mu.Lock()
@@ -373,8 +412,8 @@ func (s *MarkdownStore) UpdateTicket(id string, mutate func(t *model.Ticket) err
 	return t, nil
 }
 
-// AddComment appends an immutable comment file under comments/ and bumps ticket.UpdatedAt.
-func (s *MarkdownStore) AddComment(ticketID, author, body string) (model.Ticket, model.Comment, error) {
+// AddComment appends a comment file under comments/ (optionally replying to parentID) and bumps ticket.UpdatedAt.
+func (s *MarkdownStore) AddComment(ticketID, author, body, parentID string) (model.Ticket, model.Comment, error) {
 	canonical, _, _, err := model.ParseTicketID(ticketID)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
@@ -391,15 +430,43 @@ func (s *MarkdownStore) AddComment(ticketID, author, body string) (model.Ticket,
 		return model.Ticket{}, model.Comment{}, err
 	}
 	ticketPath := filepath.Join(ticketDir, "ticket.md")
-	t, err := readTicketMarkdown(ticketPath)
+	t, existingComments, err := readTicketDir(ticketDir)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
 	}
 
+	// Allocate next sequential per-ticket comment ID (c1, c2, ...).
+	maxSeq := 0
+	for _, ec := range existingComments {
+		if n, ok := model.ParseCommentSeq(ec.ID); ok && n > maxSeq {
+			maxSeq = n
+		}
+	}
+	if maxSeq < len(existingComments) {
+		maxSeq = len(existingComments)
+	}
+
+	resolvedParent := ""
+	if strings.TrimSpace(parentID) != "" {
+		want := model.NormalizeCommentID(parentID)
+		found := false
+		for _, ec := range existingComments {
+			if ec.ID == want || model.NormalizeCommentID(ec.ID) == want {
+				resolvedParent = ec.ID
+				found = true
+				break
+			}
+		}
+		if !found {
+			return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: parent comment %q on %s", ErrNotFound, parentID, t.ID)
+		}
+	}
+
 	now := time.Now().UTC().Truncate(time.Second)
 	c := model.Comment{
-		ID:        ulid.Make().String(),
+		ID:        fmt.Sprintf("c%d", maxSeq+1),
 		TicketID:  t.ID,
+		ParentID:  resolvedParent,
 		Author:    author,
 		Body:      body,
 		CreatedAt: now,
@@ -409,7 +476,7 @@ func (s *MarkdownStore) AddComment(ticketID, author, body string) (model.Ticket,
 	if err := os.MkdirAll(commentsDir, 0o755); err != nil {
 		return model.Ticket{}, model.Comment{}, fmt.Errorf("create comments dir: %w", err)
 	}
-	filename := fmt.Sprintf("%s-%s.md", now.Format("20060102T150405Z"), c.ID)
+	filename := fmt.Sprintf("%s-%s-%s.md", now.Format("20060102T150405Z"), c.ID, ulid.Make().String())
 	cdata, err := marshalCommentMarkdown(c)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
@@ -428,6 +495,91 @@ func (s *MarkdownStore) AddComment(ticketID, author, body string) (model.Ticket,
 	}
 
 	return t, c, nil
+}
+
+// SetCommentResolved atomically marks a comment branch as resolved or reopened on disk.
+func (s *MarkdownStore) SetCommentResolved(ticketID, commentID, actor string, resolved bool) (model.Ticket, model.Comment, error) {
+	canonical, _, _, err := model.ParseTicketID(ticketID)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	wantID := model.NormalizeCommentID(commentID)
+	if wantID == "" {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: comment ID is required", ErrNotFound)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ticketDir, err := s.findTicketDirLocked(canonical)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	ticketPath := filepath.Join(ticketDir, "ticket.md")
+	t, err := readTicketMarkdown(ticketPath)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	commentsDir := filepath.Join(ticketDir, "comments")
+	entries, err := os.ReadDir(commentsDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: comment %q on %s", ErrNotFound, commentID, t.ID)
+		}
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	var targetPath string
+	var target model.Comment
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		cPath := filepath.Join(commentsDir, e.Name())
+		c, err := readCommentMarkdown(cPath)
+		if err != nil {
+			return model.Ticket{}, model.Comment{}, err
+		}
+		if c.ID == wantID || model.NormalizeCommentID(c.ID) == wantID {
+			targetPath = cPath
+			target = c
+			break
+		}
+	}
+	if targetPath == "" {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: comment %q on %s", ErrNotFound, commentID, t.ID)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	target.Resolved = resolved
+	if resolved {
+		target.ResolvedBy = actor
+		ts := now
+		target.ResolvedAt = &ts
+	} else {
+		target.ResolvedBy = ""
+		target.ResolvedAt = nil
+	}
+
+	cdata, err := marshalCommentMarkdown(target)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if err := writeFileAtomic(targetPath, cdata, 0o644); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	t.UpdatedAt = now
+	tdata, err := marshalTicketMarkdown(t)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if err := writeFileAtomic(ticketPath, tdata, 0o644); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	return t, target, nil
 }
 
 // GetTicket loads a single ticket and its comments directly from disk.

@@ -135,16 +135,57 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("inbox file returned %q, want INBOX-1-...", inboxID)
 	}
 
-	// 11. adopt polyclav with custom prefix and --from-inbox query
+	// 11. adopt polyclav with custom prefix, searchable metadata, and --from-inbox query
 	adoptedPC := runCLI(
 		"adopt", "polyclav",
 		"--name", "Polyclav",
 		"--prefix", "PC",
+		"--repo", "github.com/mschulkind-oss/polyclav",
+		"--keyword", "midi",
+		"--keyword", "synth",
+		"--meta", "lang=rust",
 		"--from-inbox", "MIDI",
 		"--as", "maintainer",
 	)
 	if !strings.Contains(adoptedPC, "Adopted polyclav (prefix PC)") || !strings.Contains(adoptedPC, "moved PC-1-") {
 		t.Fatalf("unexpected polyclav adopt output: %q", adoptedPC)
+	}
+
+	// 11b. enrich project metadata and search projects
+	updProj := runCLI(
+		"projects", "update", "polyclav",
+		"--add-keyword", "audio",
+		"--meta", "hardware=usb",
+		"--as", "maintainer",
+	)
+	if !strings.Contains(updProj, "Updated polyclav") {
+		t.Fatalf("unexpected projects update output: %q", updProj)
+	}
+	foundProj := runCLI("projects", "--query", "audio rust")
+	if !strings.Contains(foundProj, "polyclav") || strings.Contains(foundProj, "tillr") {
+		t.Fatalf("projects --query output unexpected: %q", foundProj)
+	}
+
+	// 11c. branching comments, resolve/reopen, and show --thread
+	c2Out := runCLI("comment", "TILLR-1", "--reply-to", "c1", "--body", "Can you share the stack trace?", "--as", "upstream/agent")
+	if !strings.Contains(c2Out, "comment c2 added to TILLR-1 (reply to c1)") {
+		t.Fatalf("unexpected c2 output: %q", c2Out)
+	}
+	c3Out := runCLI("comment", "TILLR-1", "--reply-to", "c2", "--body", "Attached trace here.", "--as", "project:consumer/agent")
+	if !strings.Contains(c3Out, "comment c3 added to TILLR-1 (reply to c2)") {
+		t.Fatalf("unexpected c3 output: %q", c3Out)
+	}
+	resOut := runCLI("comment", "resolve", "TILLR-1", "c2", "--as", "upstream/agent")
+	if !strings.Contains(resOut, "comment c2 on TILLR-1 resolved") {
+		t.Fatalf("unexpected resolve output: %q", resOut)
+	}
+	threadShow := runCLI("show", "TILLR-1", "--thread", "c2")
+	if !strings.Contains(threadShow, "[c2]") || !strings.Contains(threadShow, "[RESOLVED by upstream/agent]") || !strings.Contains(threadShow, "[c3]") || strings.Contains(threadShow, "[c1]") {
+		t.Fatalf("unexpected show --thread c2 output:\n%s", threadShow)
+	}
+	reopenOut := runCLI("comment", "reopen", "TILLR-1", "c2", "--as", "project:consumer/agent")
+	if !strings.Contains(reopenOut, "comment c2 on TILLR-1 reopened") {
+		t.Fatalf("unexpected reopen output: %q", reopenOut)
 	}
 
 	// 12. show INBOX-1 resolves via alias to PC-1

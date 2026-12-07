@@ -44,12 +44,20 @@ type UpdateTicketInput struct {
 	ScopeProject string
 }
 
-// AddCommentInput holds parameters for appending a comment.
+// AddCommentInput holds parameters for appending a comment (optionally replying to a parent comment).
 type AddCommentInput struct {
 	Body           string
+	ParentID       string
 	Actor          string
 	IdempotencyKey string
 	ScopeProject   string
+}
+
+// ResolveCommentInput holds parameters for resolving or reopening a comment branch.
+type ResolveCommentInput struct {
+	Resolved     bool
+	Actor        string
+	ScopeProject string
 }
 
 // AdoptProjectInput holds parameters for adopting a new project on the hub.
@@ -59,8 +67,25 @@ type AdoptProjectInput struct {
 	Description    string
 	IDPrefix       string
 	Kinds          []string
+	Repo           string
+	Keywords       []string
+	Metadata       map[string]string
 	FromInboxQuery string
 	Actor          string
+}
+
+// UpdateProjectInput holds partial metadata updates for an adopted project.
+type UpdateProjectInput struct {
+	DisplayName    *string
+	Description    *string
+	Repo           *string
+	Kinds          []string
+	AddKeywords    []string
+	RemoveKeywords []string
+	SetMetadata    map[string]string
+	RemoveMetadata []string
+	Actor          string
+	ScopeProject   string
 }
 
 // MoveTicketInput holds parameters for moving a ticket to another adopted project.
@@ -314,7 +339,7 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("comment body is required")
 	}
 
-	existing, _, err := h.GetTicket(id, in.ScopeProject)
+	existing, existingComments, err := h.GetTicket(id, in.ScopeProject)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, err
 	}
@@ -325,16 +350,26 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 			return model.Ticket{}, model.Comment{}, false, err
 		}
 		if ok && resType == "comment" {
-			c, err := h.index.GetComment(resID)
+			c, err := h.index.GetComment(existing.ID, resID)
 			if err == nil && c.TicketID == existing.ID {
 				return existing, c, true, nil
 			}
 		}
 	}
 
-	updated, comment, err := h.store.AddComment(existing.ID, in.Actor, in.Body)
+	updated, comment, err := h.store.AddComment(existing.ID, in.Actor, in.Body, in.ParentID)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, err
+	}
+
+	allComments := append(append([]model.Comment{}, existingComments...), comment)
+	rootID := model.CommentRootID(allComments, comment.ID)
+	payload := map[string]any{
+		"comment_id": comment.ID,
+		"root_id":    rootID,
+	}
+	if comment.ParentID != "" {
+		payload["parent_id"] = comment.ParentID
 	}
 
 	ev, err := h.index.AddCommentAndEvent(updated, comment, model.Event{
@@ -345,9 +380,7 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		Status:    updated.Status,
 		Kind:      updated.Kind,
 		Actor:     in.Actor,
-		Payload: map[string]any{
-			"comment_id": comment.ID,
-		},
+		Payload:   payload,
 	}, in.IdempotencyKey)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("index comment after disk write (run reindex): %w", err)
@@ -355,6 +388,51 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 
 	h.bus.TryPub(ev, eventTopic)
 	return updated, comment, false, nil
+}
+
+// SetCommentResolved resolves or reopens a comment branch on disk, updates SQLite, and publishes an event.
+func (h *Hub) SetCommentResolved(ticketID, commentID string, in ResolveCommentInput) (model.Ticket, model.Comment, error) {
+	if strings.TrimSpace(in.Actor) == "" {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("actor is required")
+	}
+	existing, _, err := h.GetTicket(ticketID, in.ScopeProject)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	updated, comment, err := h.store.SetCommentResolved(existing.ID, commentID, in.Actor, in.Resolved)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	evType := "comment.reopened"
+	if comment.Resolved {
+		evType = "comment.resolved"
+	}
+	payload := map[string]any{
+		"comment_id": comment.ID,
+		"resolved":   comment.Resolved,
+	}
+	if comment.ParentID != "" {
+		payload["parent_id"] = comment.ParentID
+	}
+
+	ev, err := h.index.UpdateCommentAndEvent(updated, comment, model.Event{
+		Type:      evType,
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     in.Actor,
+		Payload:   payload,
+	})
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("index comment update after disk write (run reindex): %w", err)
+	}
+
+	h.bus.TryPub(ev, eventTopic)
+	return updated, comment, nil
 }
 
 // GetTicket retrieves a ticket + comments, enforcing optional project scope (404 on mismatch).
@@ -389,6 +467,11 @@ func (h *Hub) ListProjectSummaries() ([]model.ProjectSummary, error) {
 	return h.index.ListProjectSummaries()
 }
 
+// SearchProjectSummaries filters project summaries by query across slug, name, description, repo, keywords, and metadata.
+func (h *Hub) SearchProjectSummaries(query string) ([]model.ProjectSummary, error) {
+	return h.index.SearchProjectSummaries(query)
+}
+
 // AllowedKinds returns the permitted ticket kinds for project (project.yaml -> config.yaml -> defaults).
 func (h *Hub) AllowedKinds(project string) []string {
 	if p, err := h.store.GetProject(project); err == nil {
@@ -416,6 +499,9 @@ func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket,
 		Description: strings.TrimSpace(in.Description),
 		IDPrefix:    strings.TrimSpace(in.IDPrefix),
 		Kinds:       dedupeStrings(in.Kinds),
+		Repo:        strings.TrimSpace(in.Repo),
+		Keywords:    dedupeStrings(in.Keywords),
+		Metadata:    cleanMetadataMap(in.Metadata),
 	})
 	if err != nil {
 		return model.Project{}, nil, err
@@ -446,6 +532,87 @@ func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket,
 		}
 	}
 	return adopted, moved, nil
+}
+
+// UpdateProject mutates searchable metadata on an adopted project on disk and in SQLite.
+func (h *Hub) UpdateProject(slug string, in UpdateProjectInput) (model.Project, error) {
+	if strings.TrimSpace(in.Actor) == "" {
+		return model.Project{}, fmt.Errorf("actor is required")
+	}
+	if in.ScopeProject != "" && slug != in.ScopeProject {
+		return model.Project{}, store.ErrNotFound
+	}
+	updated, err := h.store.UpdateProject(slug, func(p *model.Project) error {
+		if in.DisplayName != nil {
+			p.DisplayName = strings.TrimSpace(*in.DisplayName)
+		}
+		if in.Description != nil {
+			p.Description = strings.TrimSpace(*in.Description)
+		}
+		if in.Repo != nil {
+			p.Repo = strings.TrimSpace(*in.Repo)
+		}
+		if in.Kinds != nil {
+			p.Kinds = dedupeStrings(in.Kinds)
+		}
+		if len(in.AddKeywords) > 0 {
+			p.Keywords = dedupeStrings(append(p.Keywords, in.AddKeywords...))
+		}
+		if len(in.RemoveKeywords) > 0 {
+			rm := map[string]bool{}
+			for _, k := range in.RemoveKeywords {
+				rm[strings.TrimSpace(k)] = true
+			}
+			var kept []string
+			for _, k := range p.Keywords {
+				if !rm[k] {
+					kept = append(kept, k)
+				}
+			}
+			p.Keywords = kept
+		}
+		if len(in.SetMetadata) > 0 {
+			if p.Metadata == nil {
+				p.Metadata = map[string]string{}
+			}
+			for k, v := range in.SetMetadata {
+				k = strings.TrimSpace(k)
+				if k != "" {
+					p.Metadata[k] = strings.TrimSpace(v)
+				}
+			}
+		}
+		if len(in.RemoveMetadata) > 0 && p.Metadata != nil {
+			for _, k := range in.RemoveMetadata {
+				delete(p.Metadata, strings.TrimSpace(k))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return model.Project{}, err
+	}
+	if err := h.index.UpsertProject(updated); err != nil {
+		return model.Project{}, fmt.Errorf("index updated project after disk write (run reindex): %w", err)
+	}
+	return updated, nil
+}
+
+func cleanMetadataMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			out[k] = strings.TrimSpace(v)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // MoveTicket moves a ticket to another adopted project, reassigning its ID, preserving the old ID

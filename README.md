@@ -80,9 +80,11 @@ export FLAPBOARD_URL=http://127.0.0.1:8310
 export FLAPBOARD_TOKEN="$(cat ~/.config/flapboard/token)"
 export FLAPBOARD_ACTOR="project:consumer/agent"
 
-# Explicitly adopt a project and list available projects (plus built-in inbox)
-flapboard adopt tillr --name "Tillr" --description "Work queue and lane orchestrator"
-flapboard projects
+# Self-adopt a project with searchable metadata and discover projects
+flapboard adopt tillr --name "Tillr" --description "Work queue and lane orchestrator" \
+  --repo github.com/mschulkind-oss/tillr --keyword queue --keyword drains --meta lang=go
+flapboard projects --query "queue go"
+flapboard projects update tillr --add-keyword orchestration
 
 # File into an adopted project
 flapboard file --project tillr --kind bug \
@@ -98,6 +100,10 @@ flapboard move INBOX-1 --to tillr   # Assigns TILLR-2 and keeps INBOX-1 as an al
 flapboard search "SSE reconnect" --project tillr
 flapboard show TILLR-1
 flapboard comment TILLR-1 --body "Confirmed on v0.4.2"
+flapboard comment TILLR-1 --reply-to c1 --body "Can you share the stack trace?"
+flapboard comment resolve TILLR-1 c2
+flapboard comment reopen TILLR-1 c2
+flapboard show TILLR-1 --thread c1
 flapboard update TILLR-1 --status triaged --assignee maintainer
 flapboard watch --project tillr --status open --json
 ```

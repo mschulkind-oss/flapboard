@@ -8,7 +8,9 @@ Repo-specific guidance only. Portfolio-wide standards live in user-level agent c
 - **Write ordering:** Always acquire the store mutex and atomically write canonical Markdown (`temp file + rename`) *before* updating SQLite and publishing to the in-process pub/sub bus.
 - **Ticket IDs:** Sequential canonical IDs (`<PROJECT>-<N>`, e.g., `TILLR-14`) with auto-generated short title slugs (`TILLR-14-sse-reconnect-drops`). All CLI and HTTP lookups accept either `<ID>` (case-insensitive), `<ID>-<slug>`, or a moved-from alias, resolving strictly by canonical ID.
 - **Explicit project adoption & `inbox`:** Projects are explicitly adopted via `<store>/<project>/project.yaml` (`flapboard adopt`); filing never auto-creates projects. Untargeted `file` calls default to the built-in `inbox` holding queue, and `flapboard move` reassigns a sequential ID in the destination project while preserving previous IDs in `aliases`.
-- **Kinds:** Default `bug | feature | idea | question | task`, with optional per-project `kinds` override in `config.yaml`.
+- **Kinds:** Default `bug | feature | idea | question | task | discussion`, with optional per-project `kinds` override in `project.yaml` or `config.yaml`.
+- **Branching discussions:** Comments get sequential per-ticket IDs (`c1`, `c2`, …), support arbitrary-depth replies via `parent_id` (`--reply-to`), and can be resolved/reopened (`PATCH /v1/tickets/{id}/comments/{cid}`).
+- **Searchable project metadata:** `project.yaml` stores optional `repo`, `keywords`, and `metadata` key-value pairs searchable via `GET /v1/projects?q=...` and `flapboard projects --query`.
 - **Trusted-proxy seam:** `flapboard serve --trust-actor-header` trusts `X-Actor` and enforces strict `X-Scope-Project` isolation on collection, search, SSE, and item-addressed routes (`404` on cross-project access).
 - **Embedded read-only Web UI:** `internal/web/` embeds HTML templates and CSS via `//go:embed` (tracked in Git so `go install ...@latest` always compiles cleanly). Under `--dev`, templates/CSS are read from disk for live reload.
 

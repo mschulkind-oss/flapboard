@@ -142,3 +142,95 @@ func TestHubPubSubIdempotencyAndReindex(t *testing.T) {
 		t.Fatalf("unexpected ticket after rebuild: %+v", got)
 	}
 }
+
+func TestHubThreadedCommentsAndProjectMetadata(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	adopted, _, err := h.AdoptProject(AdoptProjectInput{
+		Slug:        "yolo-jail",
+		DisplayName: "Yolo Jail",
+		Description: "Podman sandbox runner",
+		Repo:        "github.com/mschulkind-oss/yolo-jail",
+		Keywords:    []string{"sandbox", "containers"},
+		Metadata:    map[string]string{"owner": "platform"},
+		Actor:       "project:yolo-jail/agent",
+	})
+	if err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	if adopted.Repo != "github.com/mschulkind-oss/yolo-jail" {
+		t.Fatalf("adopted = %+v", adopted)
+	}
+
+	newDesc := "Podman & macOS sandbox runner"
+	updatedProj, err := h.UpdateProject("yolo-jail", UpdateProjectInput{
+		Description: &newDesc,
+		AddKeywords: []string{"loopholes"},
+		SetMetadata: map[string]string{"lang": "go"},
+		Actor:       "project:yolo-jail/agent",
+	})
+	if err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+	if updatedProj.Metadata["lang"] != "go" {
+		t.Fatalf("updatedProj = %+v", updatedProj)
+	}
+
+	hits, err := h.SearchProjectSummaries("loopholes go")
+	if err != nil || len(hits) != 1 || hits[0].Slug != "yolo-jail" {
+		t.Fatalf("SearchProjectSummaries(loopholes go) = %+v, err=%v", hits, err)
+	}
+
+	tk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "yolo-jail",
+		Kind:    "discussion",
+		Title:   "HTTP broker design",
+		Actor:   "project:flapboard/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+
+	_, c1, _, err := h.AddComment(tk.ID, AddCommentInput{Body: "Option A vs B", Actor: "a"})
+	if err != nil {
+		t.Fatalf("AddComment c1: %v", err)
+	}
+	_, c2, _, err := h.AddComment(tk.ID, AddCommentInput{Body: "Prefer Option A", ParentID: c1.ID, Actor: "b"})
+	if err != nil {
+		t.Fatalf("AddComment c2: %v", err)
+	}
+	_, c3, _, err := h.AddComment(tk.ID, AddCommentInput{Body: "Agreed on SSE flush", ParentID: c2.ID, Actor: "a"})
+	if err != nil {
+		t.Fatalf("AddComment c3: %v", err)
+	}
+	if c3.ParentID != "c2" {
+		t.Fatalf("c3.ParentID = %q, want c2", c3.ParentID)
+	}
+
+	_, resolved, err := h.SetCommentResolved(tk.ID, c2.ID, ResolveCommentInput{Resolved: true, Actor: "b"})
+	if err != nil || !resolved.Resolved || resolved.ResolvedBy != "b" {
+		t.Fatalf("SetCommentResolved true: %+v err=%v", resolved, err)
+	}
+	_, reopened, err := h.SetCommentResolved(tk.ID, c2.ID, ResolveCommentInput{Resolved: false, Actor: "a"})
+	if err != nil || reopened.Resolved {
+		t.Fatalf("SetCommentResolved false: %+v err=%v", reopened, err)
+	}
+}

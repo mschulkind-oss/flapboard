@@ -103,12 +103,61 @@ func TestMarkdownStoreLifecycle(t *testing.T) {
 	}
 
 	// Forgiving lookup by lowercase short ID and full slugged ID.
-	_, c1, err := st2.AddComment("tillr-1", "upstream/agent", "Confirmed on main.")
+	_, c1, err := st2.AddComment("tillr-1", "upstream/agent", "Confirmed on main.", "")
 	if err != nil {
 		t.Fatalf("AddComment: %v", err)
 	}
-	if c1.TicketID != "TILLR-1" {
-		t.Fatalf("comment TicketID = %q", c1.TicketID)
+	if c1.TicketID != "TILLR-1" || c1.ID != "c1" {
+		t.Fatalf("comment = %+v", c1)
+	}
+
+	// Branching replies (arbitrary depth) + resolve/reopen.
+	_, c2, err := st2.AddComment("TILLR-1", "consumer/agent", "Can you share logs?", "C1")
+	if err != nil {
+		t.Fatalf("AddComment reply c2: %v", err)
+	}
+	if c2.ID != "c2" || c2.ParentID != "c1" {
+		t.Fatalf("c2 = %+v, want id=c2 parent=c1", c2)
+	}
+	_, c3, err := st2.AddComment("TILLR-1", "upstream/agent", "Logs attached.", "c2")
+	if err != nil {
+		t.Fatalf("AddComment nested reply c3: %v", err)
+	}
+	if c3.ID != "c3" || c3.ParentID != "c2" {
+		t.Fatalf("c3 = %+v, want id=c3 parent=c2", c3)
+	}
+	if _, _, err := st2.AddComment("TILLR-1", "upstream/agent", "Bad parent", "c99"); err == nil {
+		t.Fatal("expected error for missing parent comment")
+	}
+
+	_, resolvedC2, err := st2.SetCommentResolved("TILLR-1", "C2", "maintainer", true)
+	if err != nil {
+		t.Fatalf("SetCommentResolved true: %v", err)
+	}
+	if !resolvedC2.Resolved || resolvedC2.ResolvedBy != "maintainer" || resolvedC2.ResolvedAt == nil {
+		t.Fatalf("resolvedC2 = %+v", resolvedC2)
+	}
+	_, reopenedC2, err := st2.SetCommentResolved("TILLR-1", "c2", "maintainer", false)
+	if err != nil {
+		t.Fatalf("SetCommentResolved false: %v", err)
+	}
+	if reopenedC2.Resolved || reopenedC2.ResolvedBy != "" || reopenedC2.ResolvedAt != nil {
+		t.Fatalf("reopenedC2 = %+v", reopenedC2)
+	}
+
+	// UpdateProject persists searchable metadata on disk.
+	updatedProj, err := st2.UpdateProject("tillr", func(p *model.Project) error {
+		p.Description = "Orchestration runner"
+		p.Repo = "github.com/mschulkind-oss/tillr"
+		p.Keywords = []string{"queue", "drains"}
+		p.Metadata = map[string]string{"language": "go"}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+	if updatedProj.Repo != "github.com/mschulkind-oss/tillr" || len(updatedProj.Keywords) != 2 || updatedProj.Metadata["language"] != "go" {
+		t.Fatalf("updatedProj = %+v", updatedProj)
 	}
 
 	updated, err := st2.UpdateTicket(t1.DisplayID(), func(tk *model.Ticket) error {
@@ -127,7 +176,7 @@ func TestMarkdownStoreLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTicket: %v", err)
 	}
-	if got.Status != "triaged" || len(comments) != 1 || comments[0].Body != "Confirmed on main." {
+	if got.Status != "triaged" || len(comments) != 3 || comments[0].Body != "Confirmed on main." {
 		t.Fatalf("unexpected GetTicket result: %+v comments=%+v", got, comments)
 	}
 

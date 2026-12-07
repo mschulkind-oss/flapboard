@@ -442,3 +442,116 @@ func TestProjectsInboxAdoptAndMove(t *testing.T) {
 		t.Fatalf("expected SWARF-1 and 'Formerly: INBOX-2' in web ticket HTML, got:\n%s", webHTML)
 	}
 }
+
+func TestServerBranchingThreadsAndProjectMetadata(t *testing.T) {
+	ts, token, _ := newTestServer(t, false)
+	client := ts.Client()
+
+	// Adopt project with searchable metadata.
+	status, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", token, "project:yolo-jail/agent", "", map[string]any{
+		"slug":         "yolo-jail",
+		"display_name": "Yolo Jail",
+		"description":  "Podman sandbox runner",
+		"repo":         "github.com/mschulkind-oss/yolo-jail",
+		"keywords":     []string{"sandbox", "containers"},
+		"metadata":     map[string]string{"owner": "platform"},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST /v1/projects status=%d body=%s", status, raw)
+	}
+
+	// Enrich project metadata via PATCH /v1/projects/{slug}.
+	status, raw = doReq(t, client, http.MethodPatch, ts.URL+"/v1/projects/yolo-jail", token, "project:yolo-jail/agent", "", map[string]any{
+		"add_keywords": []string{"loopholes"},
+		"set_metadata": map[string]string{"lang": "go"},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH /v1/projects/yolo-jail status=%d body=%s", status, raw)
+	}
+
+	// Search projects via GET /v1/projects?q=...
+	status, raw = doReq(t, client, http.MethodGet, ts.URL+"/v1/projects?q=loopholes+platform", token, "", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /v1/projects?q=... status=%d body=%s", status, raw)
+	}
+	projs := decodeJSONMap(t, raw)["projects"].([]any)
+	if len(projs) != 1 || projs[0].(map[string]any)["slug"] != "yolo-jail" {
+		t.Fatalf("expected only yolo-jail, got %+v", projs)
+	}
+
+	// File a discussion ticket and create an arbitrary-depth thread.
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", token, "project:flapboard/agent", "", map[string]any{
+		"project": "yolo-jail",
+		"kind":    "discussion",
+		"title":   "Generic HTTP loophole contract",
+		"body":    "Let's compare Option A and Option B.",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST /v1/tickets status=%d body=%s", status, raw)
+	}
+	tkID := decodeJSONMap(t, raw)["id"].(string)
+
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/"+tkID+"/comments", token, "a", "", map[string]any{
+		"body": "Root comment on Option A",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST comment c1 status=%d body=%s", status, raw)
+	}
+	c1 := decodeJSONMap(t, raw)
+	if c1["id"] != "c1" {
+		t.Fatalf("c1 = %+v", c1)
+	}
+
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/"+tkID+"/comments", token, "b", "", map[string]any{
+		"body":      "Reply to c1",
+		"parent_id": "c1",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST comment c2 status=%d body=%s", status, raw)
+	}
+	c2 := decodeJSONMap(t, raw)
+	if c2["id"] != "c2" || c2["parent_id"] != "c1" {
+		t.Fatalf("c2 = %+v", c2)
+	}
+
+	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/"+tkID+"/comments", token, "a", "", map[string]any{
+		"body":      "Deep reply to c2",
+		"parent_id": "c2",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST comment c3 status=%d body=%s", status, raw)
+	}
+
+	// Resolve c2, then verify Web UI renders nested threads + RESOLVED badge.
+	status, raw = doReq(t, client, http.MethodPatch, ts.URL+"/v1/tickets/"+tkID+"/comments/c2", token, "b", "", map[string]any{
+		"resolved": true,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH comment c2 resolve status=%d body=%s", status, raw)
+	}
+	if decodeJSONMap(t, raw)["resolved"] != true {
+		t.Fatalf("expected resolved=true: %s", raw)
+	}
+
+	status, htmlBytes := doReq(t, client, http.MethodGet, ts.URL+"/tickets/"+tkID, "", "", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /tickets/%s status=%d", tkID, status)
+	}
+	html := string(htmlBytes)
+	for _, want := range []string{"comment-children", "comment-resolved", "RESOLVED by b", "Deep reply to c2"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("web HTML missing %q:\n%s", want, html)
+		}
+	}
+
+	// Reopen c2.
+	status, raw = doReq(t, client, http.MethodPatch, ts.URL+"/v1/tickets/"+tkID+"/comments/c2", token, "a", "", map[string]any{
+		"resolved": false,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH comment c2 reopen status=%d body=%s", status, raw)
+	}
+	if decodeJSONMap(t, raw)["resolved"] == true {
+		t.Fatalf("expected resolved=false: %s", raw)
+	}
+}

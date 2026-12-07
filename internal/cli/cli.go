@@ -109,11 +109,11 @@ Host / admin commands:
   doctor     Verify config, store, token permissions, and SQLite/FTS5 health
 
 Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
-  adopt      Register a new project (optionally pulling matching inbox tickets)
-  projects   List inbox and adopted projects with ticket counts
+  adopt      Register a new project with searchable metadata (optionally pulling from inbox)
+  projects   List/search projects (or 'projects update <slug>' to enrich metadata)
   file       Create a new ticket
-  comment    Append a comment or repro to a ticket
-  show       Display a ticket and its comment thread
+  comment    Add a comment/reply (--reply-to), or 'comment resolve|reopen <ticket> <cid>'
+  show       Display a ticket and its branching comment threads (--thread <cid>)
   list       List tickets matching filters
   search     Full-text search across tickets and comments (FTS5)
   update     Update ticket status, priority, assignee, labels, or title
@@ -432,15 +432,19 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 }
 
 func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if len(args) > 0 && (args[0] == "resolve" || args[0] == "reopen") {
+		return cmdCommentResolve(args[0] == "resolve", args[1:], stdout, stderr)
+	}
 	id, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard comment <id> --body <text>")
+		return errors.New("usage: flapboard comment <id> [--reply-to <cid>] --body <text>")
 	}
 	fs := flag.NewFlagSet("comment", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity")
+	replyTo := fs.String("reply-to", "", "parent comment ID to reply to (e.g. c1)")
 	body := fs.String("body", "", "comment Markdown body")
 	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
@@ -463,14 +467,71 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if err != nil {
 		return err
 	}
+	payload := map[string]string{"body": bodyText}
+	if strings.TrimSpace(*replyTo) != "" {
+		payload["parent_id"] = strings.TrimSpace(*replyTo)
+	}
 	var out model.Comment
-	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/comments", map[string]string{"body": bodyText}, *idemKey, &out); err != nil {
+	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/comments", payload, *idemKey, &out); err != nil {
 		return err
 	}
 	if *asJSON {
 		return writeIndentedJSON(stdout, out)
 	}
-	_, _ = fmt.Fprintf(stdout, "comment %s added to %s\n", out.ID, out.TicketID)
+	if out.ParentID != "" {
+		_, _ = fmt.Fprintf(stdout, "comment %s added to %s (reply to %s)\n", out.ID, out.TicketID, out.ParentID)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "comment %s added to %s\n", out.ID, out.TicketID)
+	}
+	return nil
+}
+
+func cmdCommentResolve(resolve bool, args []string, stdout, stderr io.Writer) error {
+	verb := "reopen"
+	if resolve {
+		verb = "resolve"
+	}
+	var positionals []string
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		if strings.HasPrefix(args[i], "-") {
+			flagArgs = append(flagArgs, args[i:]...)
+			break
+		}
+		positionals = append(positionals, args[i])
+	}
+	fs := flag.NewFlagSet("comment "+verb, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	positionals = append(positionals, fs.Args()...)
+	if len(positionals) < 2 {
+		return fmt.Errorf("usage: flapboard comment %s <ticket-id> <comment-id> [--as <actor>]", verb)
+	}
+	ticketID, commentID := positionals[0], positionals[1]
+
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+	var out model.Comment
+	endpoint := "/v1/tickets/" + url.PathEscape(ticketID) + "/comments/" + url.PathEscape(commentID)
+	if err := c.doJSON(http.MethodPatch, endpoint, map[string]bool{"resolved": resolve}, "", &out); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	if out.Resolved {
+		_, _ = fmt.Fprintf(stdout, "comment %s on %s resolved\n", out.ID, out.TicketID)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "comment %s on %s reopened\n", out.ID, out.TicketID)
+	}
 	return nil
 }
 
@@ -484,6 +545,7 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	showComments := fs.Bool("comments", true, "include comments")
+	threadID := fs.String("thread", "", "show only the comment subtree rooted at <comment-id>")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
@@ -502,6 +564,13 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	var detail model.TicketDetail
 	if err := c.doJSON(http.MethodGet, "/v1/tickets/"+url.PathEscape(id), nil, "", &detail); err != nil {
 		return err
+	}
+	if strings.TrimSpace(*threadID) != "" {
+		sub, ok := model.FilterCommentSubtree(detail.Comments, *threadID)
+		if !ok {
+			return fmt.Errorf("comment %q not found on %s", *threadID, detail.ID)
+		}
+		detail.Comments = sub
 	}
 	if !*showComments {
 		detail.Comments = nil
@@ -524,10 +593,36 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 		_, _ = fmt.Fprintf(stdout, "\n%s\n", detail.Body)
 	}
 	if *showComments && len(detail.Comments) > 0 {
-		_, _ = fmt.Fprintf(stdout, "\n--- Comments (%d) ---\n", len(detail.Comments))
-		for _, cm := range detail.Comments {
-			_, _ = fmt.Fprintf(stdout, "\n[%s] %s:\n%s\n", cm.CreatedAt.UTC().Format(time.RFC3339), cm.Author, cm.Body)
+		_, _ = fmt.Fprintf(stdout, "\n--- Discussion (%d) ---\n", len(detail.Comments))
+		var renderNodes func(nodes []*model.CommentNode)
+		renderNodes = func(nodes []*model.CommentNode) {
+			for _, n := range nodes {
+				cm := n.Comment
+				indent := strings.Repeat("  ", n.Depth)
+				prefix := indent
+				if n.Depth > 0 {
+					prefix = strings.Repeat("  ", n.Depth-1) + "└─ "
+				}
+				badge := ""
+				if cm.Resolved {
+					if cm.ResolvedBy != "" {
+						badge = fmt.Sprintf(" [RESOLVED by %s]", cm.ResolvedBy)
+					} else {
+						badge = " [RESOLVED]"
+					}
+				}
+				_, _ = fmt.Fprintf(stdout, "\n%s[%s] %s (%s)%s:\n", prefix, cm.ID, cm.Author, cm.CreatedAt.UTC().Format(time.RFC3339), badge)
+				bodyIndent := indent + "  "
+				if n.Depth == 0 {
+					bodyIndent = ""
+				}
+				for _, line := range strings.Split(cm.Body, "\n") {
+					_, _ = fmt.Fprintf(stdout, "%s%s\n", bodyIndent, line)
+				}
+				renderNodes(n.Children)
+			}
 		}
+		renderNodes(model.BuildCommentTree(detail.Comments))
 	}
 	return nil
 }
@@ -707,10 +802,13 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 	displayName := fs.String("name", "", "project display name")
 	description := fs.String("description", "", "project description")
 	prefix := fs.String("prefix", "", "explicit ticket ID prefix (e.g. PC)")
+	repo := fs.String("repo", "", "source repository URL or identifier")
 	fromInbox := fs.String("from-inbox", "", "FTS query to pull matching tickets from inbox")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var kinds stringSlice
+	var kinds, keywords, metaPairs stringSlice
 	fs.Var(&kinds, "kind", "allowed ticket kind (repeatable)")
+	fs.Var(&keywords, "keyword", "searchable project keyword/topic (repeatable)")
+	fs.Var(&metaPairs, "meta", "searchable key=value project metadata (repeatable)")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
@@ -721,6 +819,10 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 		return errors.New("project slug is required")
 	}
 
+	metaMap, err := parseContextPairs(metaPairs)
+	if err != nil {
+		return err
+	}
 	c, err := newClient(*baseURL, *token, *actor)
 	if err != nil {
 		return err
@@ -731,6 +833,9 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 		"description":  *description,
 		"id_prefix":    *prefix,
 		"kinds":        []string(kinds),
+		"repo":         *repo,
+		"keywords":     []string(keywords),
+		"metadata":     metaMap,
 		"from_inbox":   *fromInbox,
 	}
 	var resp struct {
@@ -758,34 +863,123 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdProjects(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "update" {
+		return cmdProjectUpdate(args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet("projects", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
+	query := fs.String("query", "", "search projects by slug, name, description, repo, keywords, or metadata")
+	fs.StringVar(query, "q", "", "alias for --query")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	q := strings.TrimSpace(*query)
+	if q == "" && fs.NArg() > 0 {
+		q = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
 
 	c, err := newClient(*baseURL, *token, "")
 	if err != nil {
 		return err
 	}
+	endpoint := "/v1/projects"
+	if q != "" {
+		endpoint += "?q=" + url.QueryEscape(q)
+	}
 	var resp struct {
 		Projects []model.ProjectSummary `json:"projects"`
 	}
-	if err := c.doJSON(http.MethodGet, "/v1/projects", nil, "", &resp); err != nil {
+	if err := c.doJSON(http.MethodGet, endpoint, nil, "", &resp); err != nil {
 		return err
 	}
 	if *asJSON {
 		return writeIndentedJSON(stdout, resp.Projects)
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "PROJECT\tPREFIX\tOPEN\tTOTAL\tDESCRIPTION")
+	_, _ = fmt.Fprintln(tw, "PROJECT\tPREFIX\tOPEN\tTOTAL\tKEYWORDS\tDESCRIPTION")
 	for _, p := range resp.Projects {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\n", p.Slug, p.EffectivePrefix(), p.OpenCount, p.TotalCount, p.Description)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\n",
+			p.Slug, p.EffectivePrefix(), p.OpenCount, p.TotalCount, strings.Join(p.Keywords, ","), p.Description)
 	}
 	return tw.Flush()
+}
+
+func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
+	slug, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New("usage: flapboard projects update <slug> [flags]")
+	}
+	fs := flag.NewFlagSet("projects update", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	displayName := fs.String("name", "", "updated display name")
+	description := fs.String("description", "", "updated description")
+	repo := fs.String("repo", "", "updated repository URL or identifier")
+	asJSON := fs.Bool("json", false, "output JSON")
+	var kinds, addKeywords, removeKeywords, setMetaPairs, removeMeta stringSlice
+	fs.Var(&kinds, "kind", "replace allowed ticket kinds (repeatable)")
+	fs.Var(&addKeywords, "add-keyword", "add searchable keyword (repeatable)")
+	fs.Var(&removeKeywords, "remove-keyword", "remove searchable keyword (repeatable)")
+	fs.Var(&setMetaPairs, "meta", "set searchable key=value metadata (repeatable)")
+	fs.Var(&removeMeta, "remove-meta", "remove metadata key (repeatable)")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if slug == "" && fs.NArg() > 0 {
+		slug = fs.Arg(0)
+	}
+	if slug == "" {
+		return errors.New("project slug is required")
+	}
+
+	payload := map[string]any{}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "name":
+			payload["display_name"] = *displayName
+		case "description":
+			payload["description"] = *description
+		case "repo":
+			payload["repo"] = *repo
+		case "kind":
+			payload["kinds"] = []string(kinds)
+		}
+	})
+	if len(addKeywords) > 0 {
+		payload["add_keywords"] = []string(addKeywords)
+	}
+	if len(removeKeywords) > 0 {
+		payload["remove_keywords"] = []string(removeKeywords)
+	}
+	if len(setMetaPairs) > 0 {
+		m, err := parseContextPairs(setMetaPairs)
+		if err != nil {
+			return err
+		}
+		payload["set_metadata"] = m
+	}
+	if len(removeMeta) > 0 {
+		payload["remove_metadata"] = []string(removeMeta)
+	}
+
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+	var updated model.Project
+	if err := c.doJSON(http.MethodPatch, "/v1/projects/"+url.PathEscape(slug), payload, "", &updated); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, updated)
+	}
+	_, _ = fmt.Fprintf(stdout, "Updated %s\n", updated.Slug)
+	return nil
 }
 
 func cmdMove(args []string, stdout, stderr io.Writer) error {

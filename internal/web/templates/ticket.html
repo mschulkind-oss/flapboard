@@ -65,16 +65,10 @@
     </article>
 
     <section class="comments">
-      <h2>Comments ({{len .Comments}})</h2>
-      {{if .Comments}}
-        {{range .Comments}}
-        <div class="comment">
-          <div class="comment-head">
-            <strong>{{.Comment.Author}}</strong>
-            <span class="muted">{{fmtTime .Comment.CreatedAt}}</span>
-          </div>
-          <div class="markdown-body">{{.BodyHTML}}</div>
-        </div>
+      <h2>Discussion ({{.CommentCount}})</h2>
+      {{if .CommentTree}}
+        {{range .CommentTree}}
+          {{template "commentNode" .}}
         {{end}}
       {{else}}
         <p class="muted">No comments yet.</p>
@@ -83,3 +77,25 @@
   </main>
 </body>
 </html>
+{{define "commentNode"}}
+<div class="comment-thread{{if .Comment.Resolved}} comment-resolved{{end}}" id="comment-{{.Comment.ID}}">
+  <div class="comment">
+    <div class="comment-head">
+      <div class="comment-meta">
+        <span class="comment-id">{{.Comment.ID}}</span>
+        <strong>{{.Comment.Author}}</strong>
+        {{if .Comment.Resolved}}<span class="resolved-badge">RESOLVED{{if .Comment.ResolvedBy}} by {{.Comment.ResolvedBy}}{{end}}</span>{{end}}
+      </div>
+      <span class="muted">{{fmtTime .Comment.CreatedAt}}</span>
+    </div>
+    <div class="markdown-body">{{.BodyHTML}}</div>
+  </div>
+  {{if .Children}}
+  <div class="comment-children">
+    {{range .Children}}
+      {{template "commentNode" .}}
+    {{end}}
+  </div>
+  {{end}}
+</div>
+{{end}}

@@ -1,6 +1,10 @@
 package model
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestParseTicketID(t *testing.T) {
 	tests := []struct {
@@ -67,6 +71,68 @@ func TestValidateProjectSlug(t *testing.T) {
 	for _, invalid := range []string{"", "TILLR", "123app", "bad_slug", "../escape", "a--b"} {
 		if err := ValidateProjectSlug(invalid); err == nil {
 			t.Errorf("ValidateProjectSlug(%q) expected error", invalid)
+		}
+	}
+}
+
+func TestCommentTreeAndHelpers(t *testing.T) {
+	if n, ok := ParseCommentSeq("C12"); !ok || n != 12 {
+		t.Fatalf("ParseCommentSeq(C12) = (%d, %v), want (12, true)", n, ok)
+	}
+	if _, ok := ParseCommentSeq("c0"); ok {
+		t.Fatalf("ParseCommentSeq(c0) expected false")
+	}
+	if got := NormalizeCommentID(" C3 "); got != "c3" {
+		t.Fatalf("NormalizeCommentID = %q, want c3", got)
+	}
+	if got := NormalizeCommentID("01JLEGACYULID"); got != "01JLEGACYULID" {
+		t.Fatalf("NormalizeCommentID legacy = %q", got)
+	}
+
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	comments := []Comment{
+		{ID: "c1", CreatedAt: base},
+		{ID: "c2", ParentID: "c1", CreatedAt: base.Add(time.Minute)},
+		{ID: "c3", ParentID: "c2", CreatedAt: base.Add(2 * time.Minute)},
+		{ID: "c4", ParentID: "c1", CreatedAt: base.Add(3 * time.Minute)},
+		{ID: "c5", ParentID: "missing", CreatedAt: base.Add(4 * time.Minute)},
+	}
+
+	roots := BuildCommentTree(comments)
+	if len(roots) != 2 {
+		t.Fatalf("expected 2 roots (c1 + orphan c5), got %d", len(roots))
+	}
+	if roots[0].Comment.ID != "c1" || roots[0].Depth != 0 {
+		t.Fatalf("root[0] = %+v", roots[0])
+	}
+	if len(roots[0].Children) != 2 || roots[0].Children[0].Comment.ID != "c2" || roots[0].Children[1].Comment.ID != "c4" {
+		t.Fatalf("unexpected c1 children: %+v", roots[0].Children)
+	}
+	if len(roots[0].Children[0].Children) != 1 || roots[0].Children[0].Children[0].Comment.ID != "c3" || roots[0].Children[0].Children[0].Depth != 2 {
+		t.Fatalf("unexpected c2 children: %+v", roots[0].Children[0].Children)
+	}
+	if got := CommentRootID(comments, "c3"); got != "c1" {
+		t.Fatalf("CommentRootID(c3) = %q, want c1", got)
+	}
+	sub, ok := FilterCommentSubtree(comments, "C2")
+	if !ok || len(sub) != 2 || sub[0].ID != "c2" || sub[1].ID != "c3" {
+		t.Fatalf("FilterCommentSubtree(C2) = (%+v, %v)", sub, ok)
+	}
+}
+
+func TestProjectSearchText(t *testing.T) {
+	p := Project{
+		Slug:        "yolo-jail",
+		DisplayName: "Yolo Jail",
+		Description: "Podman sandbox runner",
+		Repo:        "github.com/mschulkind-oss/yolo-jail",
+		Keywords:    []string{"sandbox", "containers"},
+		Metadata:    map[string]string{"owner": "platform", "language": "go"},
+	}
+	txt := p.SearchText()
+	for _, want := range []string{"yolo-jail", "Podman", "sandbox", "containers", "owner", "platform", "language", "go"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("SearchText() missing %q in %q", want, txt)
 		}
 	}
 }
