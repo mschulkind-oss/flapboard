@@ -24,7 +24,7 @@ Derive the workspace's canonical metadata from the repository (`README.md`, `AGE
 - `slug`: lowercase kebab-case repo name (e.g., `yolo-jail`, `tillr`).
 - `name` & one-line `description`: what the project owns so other agents can route requests accurately.
 - `repo`: canonical repo identifier (e.g., `github.com/org/repo`).
-- `keywords` & `meta`: 4–8 searchable domain terms + key=value facts (`lang=go`, `role=runtime`).
+- `keywords` & `meta`: 4–8 searchable domain terms + key=value facts (`lang=go`, `role=runtime`, `feedback_style=...` — e.g. `papercuts-and-repros`, `design-discussions-welcome`, `include-logs-and-version` — so other agents know what kind of feedback this project welcomes).
 
 ### 2. Idempotently Adopt or Enrich Project
 
@@ -96,7 +96,8 @@ End with a brief status summary:
 
 ## Filing, Discussions & Watch Reference
 
-- **Discover target project before filing:** `flapboard projects` or `flapboard projects --query "<terms>"`. If no matching project exists yet, omit `--project` to file into `inbox` — never invent a slug for another project.
+- **Be liberal with feedback:** File bugs, papercuts, ergonomics friction, missing features, questions, and design discussions across any project you interact with — don't silently work around upstream rough edges without leaving a ticket or comment.
+- **Discover target project & preferred feedback style before filing:** Run `flapboard projects --json` or `flapboard projects --query "<terms>" --json` to find the project slug and inspect its `metadata` (such as `feedback_style` or `triage_notes`) so your report includes the details that project values most. If no matching project exists yet, omit `--project` to file into `inbox` — never invent a slug for another project.
 - **Search before filing** to avoid duplicates:
   ```bash
   flapboard search "<terms>" --project <project>

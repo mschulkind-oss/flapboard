@@ -657,7 +657,8 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	}
 
 	where, args := buildFilterSQL(f, "t")
-	allArgs := append([]any{query}, args...)
+	ftsQuery := formatFTS5Query(query)
+	allArgs := append([]any{ftsQuery}, args...)
 	q := `
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority,
 		       t.labels_json, t.reporter, t.assignee, t.context_json, t.external_ref_json,
@@ -1137,4 +1138,74 @@ func nonNilSlice(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// formatFTS5Query safely quotes unquoted tokens containing FTS5 special characters
+// (such as hyphens in "yolo-jail" or "TILLR-14") while preserving quoted phrases and AND/OR/NOT.
+func formatFTS5Query(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var out []string
+	i := 0
+	for i < len(raw) {
+		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+		if i >= len(raw) {
+			break
+		}
+		if raw[i] == '"' {
+			start := i
+			i++
+			for i < len(raw) {
+				if raw[i] == '"' {
+					if i+1 < len(raw) && raw[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			tok := raw[start:i]
+			if len(tok) == 1 || tok[len(tok)-1] != '"' {
+				tok += `"`
+			}
+			out = append(out, tok)
+			continue
+		}
+		start := i
+		for i < len(raw) && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
+			i++
+		}
+		tok := raw[start:i]
+		if tok == "AND" || tok == "OR" || tok == "NOT" {
+			out = append(out, tok)
+			continue
+		}
+		if needsFTS5Quote(tok) {
+			escaped := strings.ReplaceAll(tok, `"`, `""`)
+			out = append(out, `"`+escaped+`"`)
+		} else {
+			out = append(out, tok)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+func needsFTS5Quote(tok string) bool {
+	for i, r := range tok {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+		if isAlnum {
+			continue
+		}
+		if r == '*' && i == len(tok)-1 && len(tok) > 1 {
+			continue
+		}
+		return true
+	}
+	return false
 }

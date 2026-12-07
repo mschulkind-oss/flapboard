@@ -160,3 +160,30 @@ func TestIndexThreadedCommentsAndProjectSearch(t *testing.T) {
 		t.Fatalf("GetComment(TILLR-1, C1) = %+v, err=%v", gotC, err)
 	}
 }
+
+func TestSearchTicketsHyphenatedFTS5Query(t *testing.T) {
+	idx, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	tk := model.Ticket{
+		ID: "INBOX-1", Slug: "yolo-jail-pack-bug", Project: model.InboxProject,
+		Kind: "bug", Title: "yolo-jail: pack build capture fails", Body: "Happens on Go modules.",
+		Status: "open", Priority: "normal", Reporter: "project:flapboard/agent",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: tk.Project, TicketID: tk.ID, Actor: tk.Reporter}, ""); err != nil {
+		t.Fatalf("UpsertTicketAndEvent: %v", err)
+	}
+
+	res, err := idx.SearchTickets("yolo-jail", ListFilter{Projects: []string{model.InboxProject}})
+	if err != nil {
+		t.Fatalf("SearchTickets(\"yolo-jail\") failed: %v", err)
+	}
+	if len(res) != 1 || res[0].ID != "INBOX-1" {
+		t.Fatalf("SearchTickets(\"yolo-jail\") = %+v, want [INBOX-1]", res)
+	}
+}

@@ -493,6 +493,14 @@ func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket,
 	if err := h.cfg.ValidateProject(in.Slug); err != nil {
 		return model.Project{}, nil, err
 	}
+	var inboxMatches []model.SearchResult
+	if q := strings.TrimSpace(in.FromInboxQuery); q != "" {
+		var err error
+		inboxMatches, err = h.index.SearchTickets(q, index.ListFilter{Projects: []string{model.InboxProject}})
+		if err != nil {
+			return model.Project{}, nil, fmt.Errorf("search inbox for adoption: %w", err)
+		}
+	}
 	adopted, err := h.store.AdoptProject(model.Project{
 		Slug:        in.Slug,
 		DisplayName: strings.TrimSpace(in.DisplayName),
@@ -511,16 +519,12 @@ func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket,
 	}
 
 	var moved []model.Ticket
-	if q := strings.TrimSpace(in.FromInboxQuery); q != "" {
+	if len(inboxMatches) > 0 {
 		actor := strings.TrimSpace(in.Actor)
 		if actor == "" {
 			actor = "system:adopt"
 		}
-		matches, err := h.index.SearchTickets(q, index.ListFilter{Projects: []string{model.InboxProject}})
-		if err != nil {
-			return adopted, nil, fmt.Errorf("search inbox for adoption: %w", err)
-		}
-		for _, m := range matches {
+		for _, m := range inboxMatches {
 			_, tk, err := h.MoveTicket(m.ID, MoveTicketInput{
 				TargetProject: adopted.Slug,
 				Actor:         actor,
