@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{.DisplayID}} — flapboard</title>
+  <title>{{if .DevMode}}[DEV] {{else if .ReadOnly}}[RO] {{end}}{{.Ticket.ID}}: {{.Ticket.Title}} · Flapboard</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script>
     (function () {
       try {

@@ -19,7 +19,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
-//go:embed templates/*.html static/*.css
+//go:embed templates/*.html static/*.css static/*.svg
 var embeddedFS embed.FS
 
 // ProjectNavItem holds display metadata, live ticket counts, and external links for a project.
@@ -400,6 +400,16 @@ func (r *Renderer) ReadCSS() ([]byte, error) {
 		}
 	}
 	return embeddedFS.ReadFile("static/style.css")
+}
+
+// ReadFavicon returns the SVG favicon bytes (from disk in --dev mode, embedded otherwise).
+func (r *Renderer) ReadFavicon() ([]byte, error) {
+	if r.devMode {
+		if b, err := os.ReadFile(filepath.Join(r.devDir, "static", "favicon.svg")); err == nil {
+			return b, nil
+		}
+	}
+	return embeddedFS.ReadFile("static/favicon.svg")
 }
 
 func (r *Renderer) loadTemplate(name string) (*template.Template, error) {

@@ -699,6 +699,30 @@ func TestWebCSSETagAndCacheControl(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || len(cssBody) == 0 {
 		t.Fatalf("GET /static/style.css status=%d len=%d", resp.StatusCode, len(cssBody))
 	}
+
+	favResp, err := client.Get(ts.URL + "/favicon.svg")
+	if err != nil {
+		t.Fatalf("GET /favicon.svg: %v", err)
+	}
+	favBody, _ := io.ReadAll(favResp.Body)
+	_ = favResp.Body.Close()
+	if favResp.StatusCode != http.StatusOK || !strings.Contains(favResp.Header.Get("Content-Type"), "image/svg+xml") || !strings.Contains(string(favBody), "<svg") {
+		t.Fatalf("GET /favicon.svg status=%d ct=%q len=%d", favResp.StatusCode, favResp.Header.Get("Content-Type"), len(favBody))
+	}
+	favETag := favResp.Header.Get("ETag")
+	if favETag == "" {
+		t.Fatal("expected ETag on /favicon.svg")
+	}
+	favReq304, _ := http.NewRequest(http.MethodGet, ts.URL+"/favicon.svg", nil)
+	favReq304.Header.Set("If-None-Match", favETag)
+	fav304, err := client.Do(favReq304)
+	if err != nil {
+		t.Fatalf("GET /favicon.svg with If-None-Match: %v", err)
+	}
+	_ = fav304.Body.Close()
+	if fav304.StatusCode != http.StatusNotModified {
+		t.Fatalf("GET /favicon.svg 304 status = %d, want 304", fav304.StatusCode)
+	}
 	etag := resp.Header.Get("ETag")
 	if etag == "" || !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) || strings.HasPrefix(etag, `W/`) {
 		t.Fatalf("expected strong ETag, got %q", etag)

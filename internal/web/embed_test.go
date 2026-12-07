@@ -161,3 +161,49 @@ func TestRenderer_IncludesLogoWiggleInteraction(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderer_FaviconAndTitles(t *testing.T) {
+	r := NewRenderer(false, "")
+
+	svg, err := r.ReadFavicon()
+	if err != nil {
+		t.Fatalf("ReadFavicon: %v", err)
+	}
+	if !strings.Contains(string(svg), "<svg") {
+		t.Fatalf("expected SVG markup, got %q", string(svg))
+	}
+
+	var boardAll bytes.Buffer
+	if err := r.RenderBoard(&boardAll, BoardData{}); err != nil {
+		t.Fatalf("RenderBoard all: %v", err)
+	}
+	if !strings.Contains(boardAll.String(), `<title>Flapboard — Concourse</title>`) {
+		t.Errorf("unexpected default board title in %q", boardAll.String()[:400])
+	}
+	if !strings.Contains(boardAll.String(), `<link rel="icon" type="image/svg+xml" href="/favicon.svg">`) {
+		t.Error("board.html missing favicon link")
+	}
+
+	var boardProj bytes.Buffer
+	if err := r.RenderBoard(&boardProj, BoardData{
+		SelectedDetail: &ProjectNavItem{Slug: "tillr", DisplayName: "Tillr"},
+		Query:          "sse",
+	}); err != nil {
+		t.Fatalf("RenderBoard proj: %v", err)
+	}
+	if !strings.Contains(boardProj.String(), `<title>“sse” · Tillr · Flapboard</title>`) {
+		t.Errorf("unexpected filtered board title in %q", boardProj.String()[:400])
+	}
+
+	devR := NewRenderer(true, "")
+	var ticketBuf bytes.Buffer
+	if err := devR.RenderTicket(&ticketBuf, model.Ticket{ID: "PROJ-7", Project: "proj", Title: "Fix tab title"}, nil, nil, nil); err != nil {
+		t.Fatalf("RenderTicket: %v", err)
+	}
+	if !strings.Contains(ticketBuf.String(), `<title>[DEV] PROJ-7: Fix tab title · Flapboard</title>`) {
+		t.Errorf("unexpected ticket title in %q", ticketBuf.String()[:400])
+	}
+	if !strings.Contains(ticketBuf.String(), `<link rel="icon" type="image/svg+xml" href="/favicon.svg">`) {
+		t.Error("ticket.html missing favicon link")
+	}
+}

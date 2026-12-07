@@ -199,6 +199,8 @@ func (s *Server) registerRoutes() {
 		s.mux.HandleFunc("GET /{$}", s.handleWebBoard)
 		s.mux.HandleFunc("GET /tickets/{id}", s.handleWebTicket)
 		s.mux.HandleFunc("GET /static/style.css", s.handleWebCSS)
+		s.mux.HandleFunc("GET /favicon.svg", s.handleWebFavicon)
+		s.mux.HandleFunc("GET /static/favicon.svg", s.handleWebFavicon)
 		s.mux.HandleFunc("GET /ui/events", s.handleWebEvents)
 	}
 }
@@ -1074,6 +1076,26 @@ func (s *Server) handleWebCSS(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	_, _ = w.Write(css)
+}
+
+func (s *Server) handleWebFavicon(w http.ResponseWriter, r *http.Request) {
+	svg, err := s.web.ReadFavicon()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !s.opts.DevMode {
+		sum := sha256.Sum256(svg)
+		etag := fmt.Sprintf(`"%x"`, sum)
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "image/svg+xml")
+	_, _ = w.Write(svg)
 }
 
 func etagMatches(header, etag string) bool {
