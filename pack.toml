@@ -5,5 +5,7 @@ description = "Cross-agent ticketing and feedback hub CLI and agent workflow ski
 bin = "flapboard"
 via = "pack"
 from = "."
-build = "go build -o bin/flapboard ./cmd/flapboard"
+# Keep Go's caches out of the captured home: Go makes its module cache read-only,
+# so yolo cannot drop a captured ~/go and the whole build fails.
+build = 'GOMODCACHE="${TMPDIR:-/tmp}/gomodcache" GOCACHE="${TMPDIR:-/tmp}/gocache" go build -o bin/flapboard ./cmd/flapboard'
 run = "bin/flapboard"
