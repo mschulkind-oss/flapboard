@@ -265,11 +265,51 @@
         }
       }
 
+      let devBoot = null;
+      function onDevBoot(boot) {
+        if (!boot) return;
+        if (devBoot === null) {
+          devBoot = boot;
+        } else if (boot !== devBoot) {
+          window.location.reload();
+        }
+      }
+      function onDevReload(kind) {
+        if (kind === "css") {
+          const link = document.querySelector('link[rel="stylesheet"][href^="/static/style.css"]');
+          if (link) {
+            link.href = "/static/style.css?v=" + Date.now();
+            return;
+          }
+        }
+        window.location.reload();
+      }
+      function handleHello(raw) {
+        try {
+          const d = JSON.parse(raw || "{}");
+          if (d.boot) onDevBoot(d.boot);
+          return d.boot || "";
+        } catch (_) {
+          return "";
+        }
+      }
+      function handleDevReload(raw) {
+        let kind = "page";
+        try {
+          const d = JSON.parse(raw || "{}");
+          if (d.kind) kind = d.kind;
+        } catch (_) {}
+        onDevReload(kind);
+        return kind;
+      }
+
       if (!canUseShared()) {
         es = new EventSource("/ui/events?ticket={{.Ticket.ID}}");
         es.onopen = () => setUI("open");
         es.onerror = () => setUI("error");
         es.addEventListener("change", () => window.location.reload());
+        es.addEventListener("hello", (ev) => handleHello(ev.data));
+        es.addEventListener("dev_reload", (ev) => handleDevReload(ev.data));
         window.addEventListener("pagehide", closeES);
         window.addEventListener("beforeunload", closeES);
         return;
@@ -333,6 +373,14 @@
           broadcast({ type: "change", data: data, sender: TAB_ID });
           onChangeEvent(data);
         });
+        es.addEventListener("hello", (ev) => {
+          const boot = handleHello(ev.data);
+          if (boot) broadcast({ type: "dev_boot", boot: boot, sender: TAB_ID });
+        });
+        es.addEventListener("dev_reload", (ev) => {
+          const kind = handleDevReload(ev.data);
+          broadcast({ type: "dev_reload", kind: kind, sender: TAB_ID });
+        });
       }
 
       function tryAcquireOrRenew() {
@@ -364,6 +412,10 @@
         if (!msg || msg.sender === TAB_ID) return;
         if (msg.type === "change") {
           onChangeEvent(msg.data || "");
+        } else if (msg.type === "dev_reload") {
+          onDevReload(msg.kind || "page");
+        } else if (msg.type === "dev_boot") {
+          onDevBoot(msg.boot);
         } else if (msg.type === "state" || msg.type === "heartbeat") {
           if (isLeader) {
             const cur = readLease();

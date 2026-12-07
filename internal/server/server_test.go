@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -917,5 +918,103 @@ func TestServerWatchersEndpointsAndCrossProjectSSE(t *testing.T) {
 		if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"project":"proj-b"`) {
 			t.Fatalf("trusted-proxy X-Scope-Project leaked cross-project watcher event: %s", line)
 		}
+	}
+}
+
+func TestWebEvents_DevModeLiveReload(t *testing.T) {
+	devDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(devDir, "static"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(devDir, "templates"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cssPath := filepath.Join(devDir, "static", "style.css")
+	boardPath := filepath.Join(devDir, "templates", "board.html")
+	if err := os.WriteFile(cssPath, []byte("body{color:red}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(boardPath, []byte("<html>v1</html>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "test", Value: "fb_dev_reload"}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	srv, err := New(h, Options{
+		DevMode:         true,
+		DevWebDir:       devDir,
+		DevPollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/ui/events", nil)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /ui/events: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	sc := bufio.NewScanner(resp.Body)
+	readEvent := func() (evName, data string) {
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "event: ") {
+				evName = strings.TrimPrefix(line, "event: ")
+			} else if strings.HasPrefix(line, "data: ") {
+				data = strings.TrimPrefix(line, "data: ")
+			} else if line == "" && evName != "" {
+				return evName, data
+			}
+		}
+		return "", ""
+	}
+
+	ev, data := readEvent()
+	if ev != "hello" || !strings.Contains(data, `"boot":"`) {
+		t.Fatalf("first event = (%q, %q), want hello with boot ID", ev, data)
+	}
+
+	// Modify CSS -> expect dev_reload css event.
+	time.Sleep(25 * time.Millisecond)
+	if err := os.WriteFile(cssPath, []byte("body{color:blue}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ev, data = readEvent()
+	if ev != "dev_reload" || data != `{"kind":"css"}` {
+		t.Fatalf("css change event = (%q, %q), want (dev_reload, {\"kind\":\"css\"})", ev, data)
+	}
+
+	// Modify template -> expect dev_reload page event.
+	time.Sleep(25 * time.Millisecond)
+	if err := os.WriteFile(boardPath, []byte("<html>v2</html>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ev, data = readEvent()
+	if ev != "dev_reload" || data != `{"kind":"page"}` {
+		t.Fatalf("template change event = (%q, %q), want (dev_reload, {\"kind\":\"page\"})", ev, data)
 	}
 }

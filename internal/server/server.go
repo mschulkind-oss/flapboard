@@ -32,6 +32,7 @@ type Options struct {
 	ReadOnly          bool
 	LinkConfig        web.LinkConfig
 	HeartbeatInterval time.Duration
+	DevPollInterval   time.Duration
 	Logger            *slog.Logger
 	Verbose           bool
 }
@@ -45,12 +46,16 @@ type Server struct {
 	mux           *http.ServeMux
 	logger        *slog.Logger
 	slowThreshold time.Duration
+	bootID        string
 }
 
 // New constructs a Server bound to h.
 func New(h *hub.Hub, opts Options) (*Server, error) {
 	if opts.HeartbeatInterval <= 0 {
 		opts.HeartbeatInterval = 20 * time.Second
+	}
+	if opts.DevPollInterval <= 0 {
+		opts.DevPollInterval = 250 * time.Millisecond
 	}
 	tokens, err := h.Config().ResolveTokens()
 	if err != nil {
@@ -65,6 +70,7 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 		mux:           http.NewServeMux(),
 		logger:        opts.Logger,
 		slowThreshold: 50 * time.Millisecond,
+		bootID:        fmt.Sprintf("%d", time.Now().UnixNano()),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -1134,10 +1140,22 @@ func (s *Server) handleWebEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	_, _ = fmt.Fprint(w, ": connected\n\n")
+	if s.opts.DevMode {
+		_, _ = fmt.Fprintf(w, "event: hello\ndata: {\"boot\":%q}\n\n", s.bootID)
+	}
 	flusher.Flush()
 
 	ticker := time.NewTicker(s.opts.HeartbeatInterval)
 	defer ticker.Stop()
+
+	var devC <-chan time.Time
+	var cssSig, pageSig string
+	if s.opts.DevMode {
+		cssSig, pageSig = s.web.DevSnapshot()
+		devTicker := time.NewTicker(s.opts.DevPollInterval)
+		defer devTicker.Stop()
+		devC = devTicker.C
+	}
 
 	for {
 		select {
@@ -1146,6 +1164,18 @@ func (s *Server) handleWebEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
+		case <-devC:
+			newCSS, newPage := s.web.DevSnapshot()
+			if newPage != pageSig {
+				pageSig = newPage
+				cssSig = newCSS
+				_, _ = fmt.Fprint(w, "event: dev_reload\ndata: {\"kind\":\"page\"}\n\n")
+				flusher.Flush()
+			} else if newCSS != cssSig {
+				cssSig = newCSS
+				_, _ = fmt.Fprint(w, "event: dev_reload\ndata: {\"kind\":\"css\"}\n\n")
+				flusher.Flush()
+			}
 		case ev, open := <-sub.Live:
 			if !open {
 				return
