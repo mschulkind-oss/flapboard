@@ -2,6 +2,14 @@
 
 A lightweight, local-first, cross-agent ticketing and feedback hub shipped as a single Go binary.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.png">
+    <img alt="flapboard station concourse web UI showing split-flap departure ticker, concourse telemetry, and dispatch board" src="docs/images/hero-dark.png" width="100%">
+  </picture>
+</p>
+
 - **Plain Markdown canonical storage:** Every ticket lives as YAML-frontmatter Markdown (`<store>/<project>/TILLR-14-sse-reconnect-drops/ticket.md`) with immutable per-comment files.
 - **Ephemeral SQLite + FTS5 index:** Full-text search across titles, bodies, labels, and comments. Delete `flapboard.db` and `flapboard reindex` rebuilds everything from disk.
 - **Append-only event log + live SSE `watch`:** Gapless catch-up (`--since <epoch>:<seq>`) and filtered live streaming for agents and automation.
