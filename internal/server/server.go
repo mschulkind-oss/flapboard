@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -36,12 +37,13 @@ type Options struct {
 
 // Server exposes the flapboard HTTP/SSE API and embedded read-only Web UI.
 type Server struct {
-	hub    *hub.Hub
-	opts   Options
-	tokens []string
-	web    *web.Renderer
-	mux    *http.ServeMux
-	logger *slog.Logger
+	hub           *hub.Hub
+	opts          Options
+	tokens        []string
+	web           *web.Renderer
+	mux           *http.ServeMux
+	logger        *slog.Logger
+	slowThreshold time.Duration
 }
 
 // New constructs a Server bound to h.
@@ -55,12 +57,13 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 	}
 
 	s := &Server{
-		hub:    h,
-		opts:   opts,
-		tokens: tokens,
-		web:    web.NewRenderer(opts.DevMode, opts.DevWebDir, web.WithLinkConfig(opts.LinkConfig), web.WithReadOnly(opts.ReadOnly)),
-		mux:    http.NewServeMux(),
-		logger: opts.Logger,
+		hub:           h,
+		opts:          opts,
+		tokens:        tokens,
+		web:           web.NewRenderer(opts.DevMode, opts.DevWebDir, web.WithLinkConfig(opts.LinkConfig), web.WithReadOnly(opts.ReadOnly)),
+		mux:           http.NewServeMux(),
+		logger:        opts.Logger,
+		slowThreshold: 50 * time.Millisecond,
 	}
 	s.registerRoutes()
 	return s, nil
@@ -720,7 +723,37 @@ func (s *Server) handleReindex(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func durMS(d time.Duration) float64 {
+	return math.Round(float64(d)/float64(time.Millisecond)*1000) / 1000
+}
+
+func formatServerTiming(dbDur, renderDur, totalDur time.Duration) string {
+	return fmt.Sprintf("db;dur=%.2f, render;dur=%.2f, total;dur=%.2f", durMS(dbDur), durMS(renderDur), durMS(totalDur))
+}
+
+func (s *Server) logWebPerf(route, query string, dbCounts, dbList, dbFlow, dbProjects, render, total time.Duration, rows, respBytes int) {
+	if s.logger == nil {
+		return
+	}
+	if !s.opts.Verbose && total <= s.slowThreshold {
+		return
+	}
+	s.logger.Info("web.perf",
+		"route", route,
+		"query", query,
+		"db_counts_ms", durMS(dbCounts),
+		"db_list_ms", durMS(dbList),
+		"db_flow_ms", durMS(dbFlow),
+		"db_projects_ms", durMS(dbProjects),
+		"render_ms", durMS(render),
+		"total_ms", durMS(total),
+		"rows", rows,
+		"bytes", respBytes,
+	)
+}
+
 func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
+	totalStart := time.Now()
 	q := r.URL.Query()
 	proj := strings.TrimSpace(q.Get("project"))
 	status := strings.TrimSpace(q.Get("status"))
@@ -743,8 +776,10 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		f.Kinds = []string{kind}
 	}
 
+	tCounts := time.Now()
 	commentCounts, _ := s.hub.CommentCounts()
 	outgoingCounts, _ := s.hub.OutgoingCounts()
+	dbCountsDur := time.Since(tCounts)
 
 	fetchRows := func(filter index.ListFilter) ([]web.BoardRow, int, error) {
 		var out []web.BoardRow
@@ -777,6 +812,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		return out, http.StatusOK, nil
 	}
 
+	tList := time.Now()
 	rows, code, err := fetchRows(f)
 	if err != nil {
 		http.Error(w, err.Error(), code)
@@ -798,16 +834,22 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	dbListDur := time.Since(tList)
 
 	tickerRows := make([]web.BoardRow, 0, len(rows)+len(filedByRows))
 	tickerRows = append(tickerRows, rows...)
 	tickerRows = append(tickerRows, filedByRows...)
 
+	tProjects := time.Now()
 	summaries, _ := s.hub.ListProjectSummaries()
 	sidebar, bySlug := s.web.BuildSidebar(summaries, outgoingCounts, proj)
 	projects, _ := s.hub.ListProjects()
 	kinds := s.hub.AllowedKinds(proj)
+	dbProjectsDur := time.Since(tProjects)
+
+	tFlow := time.Now()
 	fs, _ := s.hub.FlowStats(proj)
+	dbFlowDur := time.Since(tFlow)
 
 	done := fs.Resolved + fs.Closed
 	inTransit := fs.InProgress + fs.Triaged
@@ -840,8 +882,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.web.RenderBoard(w, web.BoardData{
+	tRender := time.Now()
+	var buf bytes.Buffer
+	if err := s.web.RenderBoard(&buf, web.BoardData{
 		Sidebar:        sidebar,
 		SelectedDetail: bySlug[proj],
 		Flow:           flow,
@@ -859,11 +902,25 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		FiledByCount:   len(filedByRows),
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
+	renderDur := time.Since(tRender)
+	dbDur := dbCountsDur + dbListDur + dbFlowDur + dbProjectsDur
+	totalDur := time.Since(totalStart)
+
+	s.logWebPerf("/", r.URL.RawQuery, dbCountsDur, dbListDur, dbFlowDur, dbProjectsDur, renderDur, totalDur, len(rows)+len(filedByRows), buf.Len())
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, totalDur))
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
+	totalStart := time.Now()
+
+	tList := time.Now()
 	t, comments, err := s.hub.GetTicket(r.PathValue("id"), "")
+	dbListDur := time.Since(tList)
 	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
 		return
@@ -872,12 +929,32 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+
+	tProjects := time.Now()
 	summaries, _ := s.hub.ListProjectSummaries()
+	dbProjectsDur := time.Since(tProjects)
+
+	tCounts := time.Now()
 	outgoingCounts, _ := s.hub.OutgoingCounts()
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.web.RenderTicket(w, t, comments, summaries, outgoingCounts); err != nil {
+	dbCountsDur := time.Since(tCounts)
+
+	var dbFlowDur time.Duration
+
+	tRender := time.Now()
+	var buf bytes.Buffer
+	if err := s.web.RenderTicket(&buf, t, comments, summaries, outgoingCounts); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
+	renderDur := time.Since(tRender)
+	dbDur := dbCountsDur + dbListDur + dbFlowDur + dbProjectsDur
+	totalDur := time.Since(totalStart)
+
+	s.logWebPerf("/tickets/{id}", r.URL.RawQuery, dbCountsDur, dbListDur, dbFlowDur, dbProjectsDur, renderDur, totalDur, len(comments), buf.Len())
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, totalDur))
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *Server) handleWebCSS(w http.ResponseWriter, r *http.Request) {
