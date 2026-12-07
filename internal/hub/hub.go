@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cskr/pubsub/v2"
 
@@ -25,6 +26,7 @@ type CreateTicketInput struct {
 	Slug           string
 	Body           string
 	Priority       string
+	Severity       string
 	Labels         []string
 	Assignee       string
 	Context        map[string]string
@@ -36,6 +38,7 @@ type CreateTicketInput struct {
 type UpdateTicketInput struct {
 	Status       *string
 	Priority     *string
+	Severity     *string
 	Assignee     *string
 	Title        *string
 	Slug         *string
@@ -203,6 +206,10 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if !model.IsValidPriority(in.Priority) {
 		return model.Ticket{}, false, fmt.Errorf("invalid priority %q", in.Priority)
 	}
+	in.Severity = strings.ToLower(strings.TrimSpace(in.Severity))
+	if !model.IsValidSeverity(in.Severity) {
+		return model.Ticket{}, false, fmt.Errorf("invalid severity %q (allowed: %s)", in.Severity, strings.Join(model.ValidSeverities, ", "))
+	}
 
 	if in.IdempotencyKey != "" {
 		resType, resID, ok, err := h.index.LookupIdempotency(in.IdempotencyKey)
@@ -225,6 +232,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Body:     in.Body,
 		Status:   "open",
 		Priority: in.Priority,
+		Severity: in.Severity,
 		Labels:   dedupeStrings(in.Labels),
 		Reporter: in.Actor,
 		Assignee: in.Assignee,
@@ -266,6 +274,13 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 	if in.Priority != nil && !model.IsValidPriority(*in.Priority) {
 		return model.Ticket{}, fmt.Errorf("invalid priority %q", *in.Priority)
 	}
+	if in.Severity != nil {
+		s := strings.ToLower(strings.TrimSpace(*in.Severity))
+		if !model.IsValidSeverity(s) {
+			return model.Ticket{}, fmt.Errorf("invalid severity %q (allowed: %s)", *in.Severity, strings.Join(model.ValidSeverities, ", "))
+		}
+		in.Severity = &s
+	}
 
 	existing, _, err := h.GetTicket(id, in.ScopeProject)
 	if err != nil {
@@ -279,6 +294,9 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		}
 		if in.Priority != nil {
 			t.Priority = *in.Priority
+		}
+		if in.Severity != nil {
+			t.Severity = *in.Severity
 		}
 		if in.Assignee != nil {
 			t.Assignee = *in.Assignee
@@ -698,6 +716,22 @@ func (h *Hub) Reindex() (string, int, error) {
 		return "", 0, err
 	}
 	return h.index.Rebuild(projects, bundles)
+}
+
+// NotifyExternalChange reindexes from canonical disk files and broadcasts a
+// synthetic change event so read-only Web UI previews live-reload via SSE.
+func (h *Hub) NotifyExternalChange() (int, error) {
+	epoch, count, err := h.Reindex()
+	if err != nil {
+		return 0, err
+	}
+	h.bus.TryPub(model.Event{
+		Epoch:     epoch,
+		Type:      "store.reindexed",
+		Timestamp: time.Now().UTC(),
+		Payload:   map[string]any{"tickets": count},
+	}, eventTopic)
+	return count, nil
 }
 
 // Subscription represents a gapless catch-up + live SSE stream subscription.

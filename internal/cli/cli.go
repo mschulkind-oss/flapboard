@@ -275,6 +275,10 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if *readOnly {
+		go watchStoreReadOnly(ctx, cfg.StoreDir, h, logger)
+	}
+
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -428,7 +432,8 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	slug := fs.String("slug", "", "optional short kebab-case slug (e.g. fts5-hyphen-queries)")
 	body := fs.String("body", "", "ticket Markdown body")
 	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
-	priority := fs.String("priority", "normal", "priority (low|normal|high|urgent)")
+	priority := fs.String("priority", "normal", "priority / queue rate (low|normal|high|urgent)")
+	severity := fs.String("severity", "", "optional impact severity (papercut|minor|major|blocker)")
 	assignee := fs.String("assignee", "", "assignee actor")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -459,6 +464,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		"slug":     *slug,
 		"body":     bodyText,
 		"priority": *priority,
+		"severity": *severity,
 		"labels":   []string(labels),
 		"assignee": *assignee,
 		"context":  ctxMap,
@@ -771,7 +777,8 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity")
 	status := fs.String("status", "", "new status")
-	priority := fs.String("priority", "", "new priority")
+	priority := fs.String("priority", "", "new priority / queue rate (low|normal|high|urgent)")
+	severity := fs.String("severity", "", "new impact severity (papercut|minor|major|blocker)")
 	assignee := fs.String("assignee", "", "new assignee")
 	title := fs.String("title", "", "new title")
 	slug := fs.String("slug", "", "new short kebab-case slug (renames ticket display ID)")
@@ -797,6 +804,9 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	if *priority != "" {
 		payload["priority"] = *priority
+	}
+	if *severity != "" {
+		payload["severity"] = *severity
 	}
 	if *assignee != "" {
 		payload["assignee"] = *assignee
@@ -1360,4 +1370,56 @@ func writeIndentedJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+func watchStoreReadOnly(ctx context.Context, storeDir string, h *hub.Hub, logger *slog.Logger) {
+	last := storeFingerprint(storeDir)
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cur := storeFingerprint(storeDir)
+			if cur == last {
+				continue
+			}
+			last = cur
+			count, err := h.NotifyExternalChange()
+			if err != nil {
+				logger.Warn("read-only store sync failed", "err", err)
+				continue
+			}
+			logger.Info("read-only store synced", "tickets", count)
+		}
+	}
+}
+
+func storeFingerprint(root string) string {
+	var count int
+	var totalSize int64
+	var maxMod int64
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") && d.Name() != "." {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		count++
+		totalSize += info.Size()
+		if mt := info.ModTime().UnixNano(); mt > maxMod {
+			maxMod = mt
+		}
+		return nil
+	})
+	return fmt.Sprintf("%d:%d:%d", count, totalSize, maxMod)
 }

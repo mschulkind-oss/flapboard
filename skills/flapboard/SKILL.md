@@ -78,11 +78,26 @@ For each ticket needing action, follow the **Ticket Lifecycle Playbook** — nev
 
 Commands for each transition:
 ```bash
-flapboard update <ID> --status triaged --assignee project:<slug>/agent --as project:<slug>/agent
-flapboard comment <ID> --body "Absorbed into <doc-path or backlog ref>." --as project:<slug>/agent
+flapboard update <ID> --status triaged --priority high --severity major --assignee project:<slug>/agent --as project:<slug>/agent
+flapboard comment <ID> --body "Triaged — priority: high (next up) · severity: major · absorbed into <doc-path or backlog ref>." --as project:<slug>/agent
 flapboard update <ID> --status in_progress --assignee project:<slug>/agent --as project:<slug>/agent
 flapboard update <ID> --status resolved --as project:<slug>/agent
 ```
+
+#### Shared Priority (Queue Rate) & Severity (Impact) Rubric
+
+When triaging an incoming ticket, reply with a structured 1-line commitment using these portfolio-wide meanings so the reporter knows how you see it **without leaking your full internal roadmap**:
+
+- **`--priority` (owned by the receiving project — *when* you expect to act):**
+  - `urgent` — **Now:** actively blocking/breaking another workspace; interrupting current work.
+  - `high` — **Next:** near-term, ahead of regular backlog.
+  - `normal` — **Queued:** accepted into normal backlog cadence.
+  - `low` — **Opportunistic:** nice-to-have; batch when touching nearby code.
+- **`--severity` (optional impact axis — *how bad* the issue is):**
+  - `blocker` — workflow broken with no workaround.
+  - `major` — significant defect or missing capability with painful workaround.
+  - `minor` — localized issue with easy workaround.
+  - `papercut` — small UX, ergonomics, or documentation friction.
 
 ### 5. Idempotently Wire `AGENTS.md`
 

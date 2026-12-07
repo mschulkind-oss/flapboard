@@ -168,7 +168,20 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 				if t.IsZero() {
 					return ""
 				}
-				return t.UTC().Format("2006-01-02 15:04")
+				return t.UTC().Format("2006-01-02 15:04 UTC")
+			},
+			"isoTime": func(t time.Time) string {
+				if t.IsZero() {
+					return ""
+				}
+				return t.UTC().Format(time.RFC3339)
+			},
+			"relTime": formatRelativeTime,
+			"shortActor": func(a string) string {
+				a = strings.TrimSpace(a)
+				a = strings.TrimPrefix(a, "project:")
+				a = strings.TrimSuffix(a, "/agent")
+				return a
 			},
 			"statusClass": func(s string) string {
 				return "status-" + strings.ReplaceAll(strings.ToLower(s), "_", "-")
@@ -393,6 +406,30 @@ func (r *Renderer) loadTemplate(name string) (*template.Template, error) {
 		return nil, fmt.Errorf("read embedded template %s: %w", name, err)
 	}
 	return template.New(name).Funcs(r.funcs).Parse(string(b))
+}
+
+func formatRelativeTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	d := time.Since(t)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < 10*time.Second:
+		return "just now"
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 14*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	default:
+		return t.UTC().Format("Jan 2")
+	}
 }
 
 func describeFeedbackStyle(raw string) (string, string) {

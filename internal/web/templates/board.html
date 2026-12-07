@@ -282,31 +282,30 @@
       {{end}}
 
       <section class="board">
-        <div class="board-head{{if eq .SelectedProj ""}} show-proj{{end}}">
-          <span>TICKET</span>
-          {{if eq .SelectedProj ""}}<span>PROJECT</span>{{end}}
-          <span>STATUS</span>
-          <span>KIND</span>
-          <span>TITLE &amp; LABELS</span>
-          <span>REPORTER</span>
-          <span>UPDATED</span>
+        <div class="board-head">
+          <span>ID / LINE</span>
+          <span>STATUS / META</span>
+          <span>DISPATCH</span>
+          <span class="head-right">ACTIVITY</span>
         </div>
         {{if .Tickets}}
           {{range .Tickets}}
-          <a class="board-row{{if eq $.SelectedProj ""}} show-proj{{end}}" href="/tickets/{{.DisplayID}}">
+          <a class="board-row" href="/tickets/{{.DisplayID}}">
             <span class="cell-id">
               <span class="ticket-id">{{.Ticket.ID}}</span>
-              <span class="ticket-slug">{{.Ticket.Slug}}</span>
+              <span class="proj-pill{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}">{{.Ticket.Project}}</span>
             </span>
-            {{if eq $.SelectedProj ""}}
-            <span><span class="proj-pill{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}">{{.Ticket.Project}}</span></span>
-            {{end}}
-            <span><span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span></span>
-            <span class="cell-kind">
-              <span class="kind-chip">{{.Ticket.Kind}}</span>
-              {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
-              <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
-              {{end}}
+            <span class="cell-meta-col">
+              <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+              <span class="cell-kind">
+                <span class="kind-chip">{{.Ticket.Kind}}</span>
+                {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
+                <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+                {{end}}
+                {{if .Ticket.Severity}}
+                <span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>
+                {{end}}
+              </span>
             </span>
             <span class="cell-title">
               <span class="title-line">
@@ -322,11 +321,12 @@
               </span>
               {{end}}
             </span>
-            <span class="cell-actor" title="Reporter: {{.Ticket.Reporter}}{{if .Ticket.Assignee}} | Assignee: {{.Ticket.Assignee}}{{end}}">
-              <span class="actor-main">{{.Ticket.Reporter}}</span>
-              {{if .Ticket.Assignee}}<span class="actor-sub">→ {{.Ticket.Assignee}}</span>{{end}}
+            <span class="cell-activity">
+              <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
+              <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}{{if .Ticket.Assignee}} · Assignee: {{.Ticket.Assignee}}{{end}}">
+                {{shortActor .Ticket.Reporter}}{{if .Ticket.Assignee}} → {{shortActor .Ticket.Assignee}}{{end}}
+              </span>
             </span>
-            <span class="cell-time">{{fmtTime .Ticket.UpdatedAt}}</span>
           </a>
           {{end}}
         {{else}}
@@ -343,29 +343,30 @@
       </div>
 
       <section class="board">
-        <div class="board-head show-proj">
-          <span>TICKET</span>
-          <span>TARGET</span>
-          <span>STATUS</span>
-          <span>KIND</span>
-          <span>TITLE &amp; LABELS</span>
-          <span>ASSIGNEE</span>
-          <span>UPDATED</span>
+        <div class="board-head">
+          <span>ID / TARGET</span>
+          <span>STATUS / META</span>
+          <span>DISPATCH</span>
+          <span class="head-right">ACTIVITY</span>
         </div>
         {{if .FiledByTickets}}
           {{range .FiledByTickets}}
-          <a class="board-row show-proj" href="/tickets/{{.DisplayID}}">
+          <a class="board-row" href="/tickets/{{.DisplayID}}">
             <span class="cell-id">
               <span class="ticket-id">{{.Ticket.ID}}</span>
-              <span class="ticket-slug">{{.Ticket.Slug}}</span>
+              <span class="proj-pill{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}">→ {{.Ticket.Project}}</span>
             </span>
-            <span><span class="proj-pill{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}">→ {{.Ticket.Project}}</span></span>
-            <span><span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span></span>
-            <span class="cell-kind">
-              <span class="kind-chip">{{.Ticket.Kind}}</span>
-              {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
-              <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
-              {{end}}
+            <span class="cell-meta-col">
+              <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+              <span class="cell-kind">
+                <span class="kind-chip">{{.Ticket.Kind}}</span>
+                {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
+                <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+                {{end}}
+                {{if .Ticket.Severity}}
+                <span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>
+                {{end}}
+              </span>
             </span>
             <span class="cell-title">
               <span class="title-line">
@@ -381,10 +382,12 @@
               </span>
               {{end}}
             </span>
-            <span class="cell-actor" title="Reporter: {{.Ticket.Reporter}}{{if .Ticket.Assignee}} | Assignee: {{.Ticket.Assignee}}{{end}}">
-              {{if .Ticket.Assignee}}<span class="actor-sub">{{.Ticket.Assignee}}</span>{{else}}<span class="actor-main muted">unassigned</span>{{end}}
+            <span class="cell-activity">
+              <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
+              <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}{{if .Ticket.Assignee}} · Assignee: {{.Ticket.Assignee}}{{end}}">
+                {{if .Ticket.Assignee}}→ {{shortActor .Ticket.Assignee}}{{else}}unassigned{{end}}
+              </span>
             </span>
-            <span class="cell-time">{{fmtTime .Ticket.UpdatedAt}}</span>
           </a>
           {{end}}
         {{else}}
@@ -680,6 +683,31 @@
       window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
         if (cur === "auto") apply("auto");
       });
+    })();
+
+    (function () {
+      function fmtRel(ms) {
+        const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+        if (s < 10) return "just now";
+        if (s < 60) return s + "s ago";
+        const m = Math.floor(s / 60);
+        if (m < 60) return m + "m ago";
+        const h = Math.floor(m / 60);
+        if (h < 24) return h + "h ago";
+        const d = Math.floor(h / 24);
+        if (d < 14) return d + "d ago";
+        return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      }
+      function refreshTimes() {
+        document.querySelectorAll("time.rel-time[datetime]").forEach((el) => {
+          const dt = new Date(el.getAttribute("datetime"));
+          if (isNaN(dt.getTime())) return;
+          el.textContent = fmtRel(dt.getTime());
+          el.title = dt.toLocaleString() + " (" + dt.toISOString().replace("T", " ").slice(0, 19) + " UTC)";
+        });
+      }
+      refreshTimes();
+      setInterval(refreshTimes, 15000);
     })();
   </script>
 </body>

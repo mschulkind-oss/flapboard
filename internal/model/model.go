@@ -84,8 +84,11 @@ var ValidStatuses = []string{
 	"wontfix",
 }
 
-// ValidPriorities is the fixed v1 priority set.
+// ValidPriorities is the fixed v1 priority set (receiving project's queue rate).
 var ValidPriorities = []string{"low", "normal", "high", "urgent"}
+
+// ValidSeverities is the optional impact severity set.
+var ValidSeverities = []string{"papercut", "minor", "major", "blocker"}
 
 // ExternalRef links a ticket to an external issue tracker (GitHub, Forgejo, Jira).
 type ExternalRef struct {
@@ -107,6 +110,7 @@ type Ticket struct {
 	Body        string            `yaml:"-" json:"body"`
 	Status      string            `yaml:"status" json:"status"`
 	Priority    string            `yaml:"priority" json:"priority"`
+	Severity    string            `yaml:"severity,omitempty" json:"severity,omitempty"`
 	Labels      []string          `yaml:"labels,omitempty" json:"labels"`
 	Reporter    string            `yaml:"reporter" json:"reporter"`
 	Assignee    string            `yaml:"assignee,omitempty" json:"assignee,omitempty"`
@@ -297,6 +301,11 @@ func IsValidStatus(s string) bool {
 // IsValidPriority reports whether p is a valid v1 ticket priority.
 func IsValidPriority(p string) bool {
 	return slices.Contains(ValidPriorities, p)
+}
+
+// IsValidSeverity reports whether s is empty or a valid ticket severity.
+func IsValidSeverity(s string) bool {
+	return s == "" || slices.Contains(ValidSeverities, s)
 }
 
 var commentSeqRe = regexp.MustCompile(`^[cC]([1-9][0-9]*)$`)

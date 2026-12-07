@@ -367,6 +367,7 @@ type createTicketReq struct {
 	Slug     string            `json:"slug"`
 	Body     string            `json:"body"`
 	Priority string            `json:"priority"`
+	Severity string            `json:"severity"`
 	Labels   []string          `json:"labels"`
 	Assignee string            `json:"assignee"`
 	Context  map[string]string `json:"context"`
@@ -398,6 +399,7 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		Slug:           req.Slug,
 		Body:           req.Body,
 		Priority:       req.Priority,
+		Severity:       req.Severity,
 		Labels:         req.Labels,
 		Assignee:       req.Assignee,
 		Context:        req.Context,
@@ -461,6 +463,7 @@ func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 type updateTicketReq struct {
 	Status       *string  `json:"status"`
 	Priority     *string  `json:"priority"`
+	Severity     *string  `json:"severity"`
 	Assignee     *string  `json:"assignee"`
 	Title        *string  `json:"title"`
 	Slug         *string  `json:"slug"`
@@ -482,6 +485,7 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
 		Status:       req.Status,
 		Priority:     req.Priority,
+		Severity:     req.Severity,
 		Assignee:     req.Assignee,
 		Title:        req.Title,
 		Slug:         req.Slug,
