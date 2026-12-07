@@ -1,0 +1,10 @@
+[trunk]
+branch = "main"
+
+[gate]
+checks_dir = "tools/gate/checks"
+
+[push]
+what = "after-land"
+remote = "origin"
+ref = "main"
