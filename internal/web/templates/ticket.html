@@ -467,26 +467,39 @@
       const flaps = Array.from(logo.querySelectorAll(".flap"));
       if (!flaps.length) return;
       const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+      const REARM_DISTANCE = 72;
       let lastIdx = -1;
+      let waveArmed = true;
 
       flaps.forEach((el, i) => {
         el.style.setProperty("--flap-delay", (i * 24) + "ms");
         el.addEventListener("animationend", (e) => {
           if (e.animationName === "flap-nudge") el.classList.remove("flap-wave");
-          if (e.animationName === "flap-scrub") el.classList.remove("flap-scrub");
+          if (e.animationName === "flap-scrub-up") el.classList.remove("flap-scrub-up");
+          if (e.animationName === "flap-scrub-down") el.classList.remove("flap-scrub-down");
         });
       });
 
       function trigger(el, cls) {
-        el.classList.remove("flap-wave", "flap-scrub");
+        el.classList.remove("flap-wave", "flap-scrub-up", "flap-scrub-down");
         void el.offsetWidth;
         el.classList.add(cls);
+      }
+
+      function scrubFlap(el) {
+        if (el.classList.contains("flap-wave")) return;
+        const dir = Math.random() < 0.5 ? "flap-scrub-up" : "flap-scrub-down";
+        el.style.setProperty("--flap-dur", (240 + Math.floor(Math.random() * 90)) + "ms");
+        trigger(el, dir);
       }
 
       logo.addEventListener("pointerenter", () => {
         if (reducedMotion.matches) return;
         lastIdx = -1;
-        flaps.forEach((el) => trigger(el, "flap-wave"));
+        if (waveArmed) {
+          waveArmed = false;
+          flaps.forEach((el) => trigger(el, "flap-wave"));
+        }
       });
 
       logo.addEventListener("pointermove", (e) => {
@@ -501,15 +514,26 @@
         }
         if (idx !== -1 && idx !== lastIdx) {
           lastIdx = idx;
-          const el = flaps[idx];
-          if (!el.classList.contains("flap-wave")) {
-            trigger(el, "flap-scrub");
-          }
+          scrubFlap(flaps[idx]);
         }
       });
 
       logo.addEventListener("pointerleave", () => {
         lastIdx = -1;
+      });
+
+      document.addEventListener("pointermove", (e) => {
+        if (waveArmed) return;
+        const r = logo.getBoundingClientRect();
+        const dx = e.clientX < r.left ? r.left - e.clientX : e.clientX > r.right ? e.clientX - r.right : 0;
+        const dy = e.clientY < r.top ? r.top - e.clientY : e.clientY > r.bottom ? e.clientY - r.bottom : 0;
+        if (dx * dx + dy * dy >= REARM_DISTANCE * REARM_DISTANCE) {
+          waveArmed = true;
+        }
+      });
+
+      document.documentElement.addEventListener("pointerleave", () => {
+        waveArmed = true;
       });
     })();
   </script>

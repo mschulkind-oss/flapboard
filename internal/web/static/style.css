@@ -208,8 +208,12 @@ a { color: inherit; text-decoration: none; }
   animation-delay: var(--flap-delay, 0ms);
 }
 
-.flap.flap-scrub {
-  animation: flap-scrub 280ms cubic-bezier(0.22, 1, 0.36, 1);
+.flap.flap-scrub-up {
+  animation: flap-scrub-up var(--flap-dur, 280ms) cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.flap.flap-scrub-down {
+  animation: flap-scrub-down var(--flap-dur, 280ms) cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @keyframes flap-nudge {
@@ -219,16 +223,24 @@ a { color: inherit; text-decoration: none; }
   100% { transform: rotateX(0deg); }
 }
 
-@keyframes flap-scrub {
+@keyframes flap-scrub-up {
   0% { transform: rotateX(0deg); }
-  40% { transform: rotateX(-52deg); }
-  74% { transform: rotateX(10deg); }
+  40% { transform: rotateX(-54deg); }
+  74% { transform: rotateX(12deg); }
+  100% { transform: rotateX(0deg); }
+}
+
+@keyframes flap-scrub-down {
+  0% { transform: rotateX(0deg); }
+  40% { transform: rotateX(54deg); }
+  74% { transform: rotateX(-12deg); }
   100% { transform: rotateX(0deg); }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .flap.flap-wave,
-  .flap.flap-scrub { animation: none; }
+  .flap.flap-scrub-up,
+  .flap.flap-scrub-down { animation: none; }
 }
 
 /* Mechanical Split-Flap Departure Display */

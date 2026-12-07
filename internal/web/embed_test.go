@@ -144,7 +144,7 @@ func TestRenderer_IncludesLogoWiggleInteraction(t *testing.T) {
 		"board.html":  boardBuf.String(),
 		"ticket.html": ticketBuf.String(),
 	} {
-		for _, want := range []string{`class="logo"`, `querySelectorAll(".flap")`, `pointerenter`, `pointermove`, `flap-wave`, `flap-scrub`, `prefers-reduced-motion`} {
+		for _, want := range []string{`class="logo"`, `querySelectorAll(".flap")`, `pointerenter`, `pointermove`, `flap-wave`, `flap-scrub-up`, `flap-scrub-down`, `REARM_DISTANCE`, `prefers-reduced-motion`} {
 			if !strings.Contains(html, want) {
 				t.Errorf("%s missing %q", name, want)
 			}
@@ -155,7 +155,7 @@ func TestRenderer_IncludesLogoWiggleInteraction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadCSS: %v", err)
 	}
-	for _, want := range []string{`.flap {`, `@keyframes flap-nudge`, `@keyframes flap-scrub`, `prefers-reduced-motion`} {
+	for _, want := range []string{`.flap {`, `@keyframes flap-nudge`, `@keyframes flap-scrub-up`, `@keyframes flap-scrub-down`, `prefers-reduced-motion`} {
 		if !strings.Contains(string(css), want) {
 			t.Errorf("style.css missing %q", want)
 		}
