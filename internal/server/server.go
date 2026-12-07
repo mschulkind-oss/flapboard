@@ -991,8 +991,8 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		BucketUnit:       fs.BucketUnit,
 		CreatedInWindow:  fs.CreatedInWindow,
 		ClearedInWindow:  fs.ClearedInWindow,
-		CreatedSparkline: web.BuildSparkline(fs.CreatedBuckets, 128, 22),
-		ClearedSparkline: web.BuildSparkline(fs.ClearedBuckets, 128, 22),
+		CreatedSparkline: web.BuildSparkline(fs.CreatedBuckets, fs.BucketTimes, 160, 32),
+		ClearedSparkline: web.BuildSparkline(fs.ClearedBuckets, fs.BucketTimes, 160, 32),
 	}
 	if fs.Total > 0 {
 		flow.PctWaiting = (fs.Open * 100) / fs.Total

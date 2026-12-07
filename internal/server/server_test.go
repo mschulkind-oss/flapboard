@@ -1072,8 +1072,10 @@ func TestWebBoardSparklinesAndRecentlyCleared(t *testing.T) {
 		"window=6h",
 		"window=24h",
 		"window=7d",
-		"+2 in 24h",
-		"+1 in 24h",
+		"+2 filed",
+		"+1 cleared",
+		"in last 24h",
+		"data-spark-points",
 		"spark-amber",
 		"spark-green",
 		"Recently Cleared",
@@ -1082,6 +1084,39 @@ func TestWebBoardSparklinesAndRecentlyCleared(t *testing.T) {
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("GET / missing %q", want)
+		}
+	}
+
+	// Verify OP and Assignee badges render on ticket comments.
+	code, _ = doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+created.ID, token, "project:acme/agent", "", map[string]any{
+		"assignee": "project:acme/agent",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("assign status = %d, want 200", code)
+	}
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+created.ID+"/comments", token, "project:ui/agent", "", map[string]any{
+		"body": "Follow-up from original poster",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("comment OP status = %d, want 201", code)
+	}
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+created.ID+"/comments", token, "project:acme/agent", "", map[string]any{
+		"body": "Fix landed by assignee",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("comment assignee status = %d, want 201", code)
+	}
+
+	tkResp, err := http.Get(ts.URL + "/tickets/" + created.ID)
+	if err != nil {
+		t.Fatalf("GET /tickets/%s: %v", created.ID, err)
+	}
+	defer tkResp.Body.Close()
+	tkBytes, _ := io.ReadAll(tkResp.Body)
+	tkBody := string(tkBytes)
+	for _, want := range []string{"role-author", ">OP<", "role-assignee", ">Assignee<"} {
+		if !strings.Contains(tkBody, want) {
+			t.Fatalf("GET /tickets/%s missing %q", created.ID, want)
 		}
 	}
 }

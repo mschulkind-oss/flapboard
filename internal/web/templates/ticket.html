@@ -634,6 +634,8 @@
       <div class="comment-meta">
         <a href="#comment-{{.Comment.ID}}" class="comment-id">{{.Comment.ID}}</a>
         <strong>{{.Comment.Author}}</strong>
+        {{if .IsAuthor}}<span class="role-badge role-author" title="Original poster (ticket reporter)">OP</span>{{end}}
+        {{if .IsAssignee}}<span class="role-badge role-assignee" title="Ticket assignee">Assignee</span>{{end}}
         {{if .Comment.Resolved}}<span class="resolved-badge">RESOLVED{{if .Comment.ResolvedBy}} by {{.Comment.ResolvedBy}}{{end}}</span>{{end}}
       </div>
       <span class="muted"><time class="rel-time" datetime="{{isoTime .Comment.CreatedAt}}" title="{{fmtTime .Comment.CreatedAt}}">{{relTime .Comment.CreatedAt}}</time></span>

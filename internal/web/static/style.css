@@ -716,76 +716,153 @@ a { color: inherit; text-decoration: none; }
   color: var(--btn-ink, #14171f);
 }
 
+.metric-link {
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+  color: inherit;
+  text-decoration: none;
+}
+
 .metric-main {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 0.5rem;
+  gap: 0.48rem;
 }
 
-.delta-pill {
+.metric-context {
   font-family: var(--mono);
-  font-size: 0.68rem;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  padding: 0.12rem 0.44rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--chip-bg);
+  font-size: 0.72rem;
   color: var(--muted);
-  white-space: nowrap;
 }
 
-.delta-amber {
-  color: var(--amber);
-  border-color: rgba(234, 179, 70, 0.36);
-  background: var(--amber-dim);
+.metric-period {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.32rem;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  margin-top: 0.05rem;
 }
 
-.delta-green {
-  color: var(--green);
-  border-color: rgba(63, 185, 114, 0.36);
-  background: rgba(63, 185, 114, 0.12);
+.period-val {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.period-val.val-amber { color: var(--amber); }
+.period-val.val-green { color: var(--green); }
+.period-val.val-blue { color: var(--blue); }
+.period-val.val-red { color: var(--red); }
+
+.period-span {
+  color: var(--muted);
 }
 
 .spark-wrap {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 0.18rem;
-  margin-top: 0.25rem;
-  margin-bottom: 0.1rem;
+  gap: 0.22rem;
+  margin-top: 0.35rem;
+  cursor: crosshair;
+  user-select: none;
 }
 
 .sparkline {
   display: block;
   width: 100%;
-  height: 22px;
+  height: 32px;
   overflow: visible;
 }
 
-.spark-bar {
-  fill: var(--border-strong);
-  opacity: 0.45;
+.spark-line {
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
-.spark-amber .spark-bar.is-active {
-  fill: var(--amber);
-  opacity: 0.9;
+.spark-amber .spark-line { stroke: var(--amber); }
+.spark-green .spark-line { stroke: var(--green); }
+
+.spark-guide {
+  stroke: var(--text-secondary);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+  opacity: 0;
+  transition: opacity 0.08s ease;
+  pointer-events: none;
 }
 
-.spark-green .spark-bar.is-active {
-  fill: var(--green);
-  opacity: 0.9;
+.spark-wrap.is-scrubbing .spark-guide {
+  opacity: 0.55;
 }
 
-.spark-axis {
+.spark-dot {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.08s ease;
+  background: var(--amber);
+  box-shadow: 0 0 0 2px var(--surface-2);
+}
+
+.tone-green .spark-dot {
+  background: var(--green);
+}
+
+.spark-wrap.is-scrubbing .spark-dot {
+  opacity: 1;
+}
+
+.spark-footer {
   display: flex;
   justify-content: space-between;
   align-items: center;
   font-family: var(--mono);
-  font-size: 0.62rem;
+  font-size: 0.66rem;
   color: var(--muted);
-  opacity: 0.85;
+  min-height: 1rem;
+}
+
+.spark-wrap.is-scrubbing .spark-readout {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.spark-range {
+  opacity: 0.78;
+}
+
+.role-badge {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 0.06rem 0.38rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  line-height: 1.3;
+}
+
+.role-author {
+  color: var(--amber);
+  border-color: rgba(234, 179, 70, 0.42);
+  background: var(--amber-dim);
+}
+
+.role-assignee {
+  color: var(--blue);
+  border-color: rgba(93, 166, 245, 0.42);
+  background: rgba(93, 166, 245, 0.14);
 }
 
 .metric-label {

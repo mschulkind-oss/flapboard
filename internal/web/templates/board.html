@@ -142,81 +142,109 @@
         </div>
 
         <div class="telemetry-grid">
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=open&amp;window={{.SelectedWindow}}" class="metric-cell{{if gt .Flow.WaitingCount 0}} tone-amber{{end}}">
-            <div class="metric-head">
-              <span class="metric-label">Waiting</span>
-              <span class="signal-dot{{if gt .Flow.WaitingCount 0}} sig-amber{{else}} sig-green{{end}}"></span>
-            </div>
-            <div class="metric-main">
-              <div class="metric-num">{{.Flow.WaitingCount}}</div>
-              <span class="delta-pill{{if gt .Flow.CreatedInWindow 0}} delta-amber{{end}}">{{if gt .Flow.CreatedInWindow 0}}+{{.Flow.CreatedInWindow}}{{else}}0{{end}} in {{.Flow.WindowLabel}}</span>
-            </div>
-            {{if .Flow.CreatedSparkline.Bars}}
-            <div class="spark-wrap">
+          <div class="metric-cell{{if gt .Flow.WaitingCount 0}} tone-amber{{end}}">
+            <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=open&amp;window={{.SelectedWindow}}" class="metric-link">
+              <div class="metric-head">
+                <span class="metric-label">Waiting</span>
+                <span class="signal-dot{{if gt .Flow.WaitingCount 0}} sig-amber{{else}} sig-green{{end}}"></span>
+              </div>
+              <div class="metric-main">
+                <div class="metric-num">{{.Flow.WaitingCount}}</div>
+                <span class="metric-context">{{if gt .Flow.InboxOpen 0}}{{.Flow.InboxOpen}} inbox{{else}}untriaged{{end}}</span>
+              </div>
+              <div class="metric-period">
+                <strong class="period-val{{if gt .Flow.CreatedInWindow 0}} val-amber{{end}}">{{if gt .Flow.CreatedInWindow 0}}+{{.Flow.CreatedInWindow}}{{else}}0{{end}} filed</strong>
+                <span class="period-span">in last {{.Flow.WindowLabel}}</span>
+              </div>
+            </a>
+            {{if .Flow.CreatedSparkline.LinePath}}
+            <div class="spark-wrap" data-spark-points="{{.Flow.CreatedSparkline.PointsJSON}}" data-spark-unit="{{.Flow.BucketUnit}}" data-spark-noun="filed" data-spark-window="{{.Flow.WindowLabel}}" data-spark-peak="{{.Flow.CreatedSparkline.Peak}}">
               <svg class="sparkline spark-amber" viewBox="0 0 {{.Flow.CreatedSparkline.Width}} {{.Flow.CreatedSparkline.Height}}" preserveAspectRatio="none" aria-label="Tickets filed over last {{.Flow.WindowLabel}}">
-                <title>Filed per {{.Flow.BucketUnit}} (last {{.Flow.WindowLabel}}, peak {{.Flow.CreatedSparkline.Peak}}/{{.Flow.BucketUnit}})</title>
-                {{range .Flow.CreatedSparkline.Bars}}
-                <rect class="spark-bar{{if .Active}} is-active{{end}}" x="{{.X}}" y="{{.Y}}" width="{{.Width}}" height="{{.Height}}" rx="1"/>
-                {{end}}
+                <defs>
+                  <linearGradient id="grad-amber" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="var(--amber)" stop-opacity="0.26"/>
+                    <stop offset="100%" stop-color="var(--amber)" stop-opacity="0.01"/>
+                  </linearGradient>
+                </defs>
+                <path class="spark-area" d="{{.Flow.CreatedSparkline.AreaPath}}" fill="url(#grad-amber)"/>
+                <path class="spark-line" d="{{.Flow.CreatedSparkline.LinePath}}" vector-effect="non-scaling-stroke"/>
+                <line class="spark-guide" x1="0" y1="0" x2="0" y2="{{.Flow.CreatedSparkline.Height}}" vector-effect="non-scaling-stroke"/>
               </svg>
-              <div class="spark-axis">
-                <span>{{.Flow.WindowLabel}} ago</span>
-                {{if .Flow.CreatedSparkline.HasAny}}<span>peak {{.Flow.CreatedSparkline.Peak}}/{{.Flow.BucketUnit}}</span>{{end}}
-                <span>now</span>
+              <span class="spark-dot" aria-hidden="true"></span>
+              <div class="spark-footer">
+                <span class="spark-readout">{{if .Flow.CreatedSparkline.HasAny}}peak {{.Flow.CreatedSparkline.Peak}}/{{.Flow.BucketUnit}}{{else}}no activity{{end}}</span>
+                <span class="spark-range">{{.Flow.WindowLabel}} → now</span>
               </div>
             </div>
             {{end}}
-            <div class="metric-sub">{{if gt .Flow.InboxOpen 0}}{{.Flow.InboxOpen}} on inbox siding{{else}}untriaged open{{end}}</div>
-          </a>
+          </div>
 
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress&amp;window={{.SelectedWindow}}" class="metric-cell{{if gt .Flow.InTransitCount 0}} tone-blue{{end}}">
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress&amp;window={{.SelectedWindow}}" class="metric-cell metric-cell-link{{if gt .Flow.InTransitCount 0}} tone-blue{{end}}">
             <div class="metric-head">
               <span class="metric-label">In Transit</span>
               <span class="signal-dot{{if gt .Flow.InProgressCount 0}} sig-blue{{end}}"></span>
             </div>
             <div class="metric-main">
               <div class="metric-num">{{.Flow.InTransitCount}}</div>
+              <span class="metric-context">active</span>
             </div>
-            <div class="metric-sub">{{.Flow.InProgressCount}} moving · {{.Flow.TriagedCount}} triaged</div>
+            <div class="metric-period">
+              <strong class="period-val val-blue">{{.Flow.InProgressCount}} moving</strong>
+              <span class="period-span">· {{.Flow.TriagedCount}} triaged</span>
+            </div>
           </a>
 
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=active&amp;window={{.SelectedWindow}}" class="metric-cell{{if gt .Flow.BlockedCount 0}} tone-red{{end}}">
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=active&amp;window={{.SelectedWindow}}" class="metric-cell metric-cell-link{{if gt .Flow.BlockedCount 0}} tone-red{{end}}">
             <div class="metric-head">
               <span class="metric-label">Friction</span>
               <span class="signal-dot{{if gt .Flow.BlockedCount 0}} sig-red{{else}} sig-green{{end}}"></span>
             </div>
             <div class="metric-main">
               <div class="metric-num">{{.Flow.OpenBugsCount}}</div>
+              <span class="metric-context">open bugs</span>
             </div>
-            <div class="metric-sub">open bugs · {{.Flow.HighUrgentCount}} urgent · {{.Flow.NeedsInfoCount}} stalled</div>
+            <div class="metric-period">
+              <strong class="period-val{{if gt .Flow.HighUrgentCount 0}} val-red{{end}}">{{.Flow.HighUrgentCount}} urgent</strong>
+              <span class="period-span">· {{.Flow.NeedsInfoCount}} stalled</span>
+            </div>
           </a>
 
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=resolved&amp;window={{.SelectedWindow}}" class="metric-cell tone-green">
-            <div class="metric-head">
-              <span class="metric-label">Cleared</span>
-              <span class="signal-dot sig-green"></span>
-            </div>
-            <div class="metric-main">
-              <div class="metric-num">{{.Flow.DoneCount}}</div>
-              <span class="delta-pill{{if gt .Flow.ClearedInWindow 0}} delta-green{{end}}">{{if gt .Flow.ClearedInWindow 0}}+{{.Flow.ClearedInWindow}}{{else}}0{{end}} in {{.Flow.WindowLabel}}</span>
-            </div>
-            {{if .Flow.ClearedSparkline.Bars}}
-            <div class="spark-wrap">
+          <div class="metric-cell tone-green">
+            <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=resolved&amp;window={{.SelectedWindow}}" class="metric-link">
+              <div class="metric-head">
+                <span class="metric-label">Cleared</span>
+                <span class="signal-dot sig-green"></span>
+              </div>
+              <div class="metric-main">
+                <div class="metric-num">{{.Flow.DoneCount}}</div>
+                <span class="metric-context">all time</span>
+              </div>
+              <div class="metric-period">
+                <strong class="period-val{{if gt .Flow.ClearedInWindow 0}} val-green{{end}}">{{if gt .Flow.ClearedInWindow 0}}+{{.Flow.ClearedInWindow}}{{else}}0{{end}} cleared</strong>
+                <span class="period-span">in last {{.Flow.WindowLabel}}</span>
+              </div>
+            </a>
+            {{if .Flow.ClearedSparkline.LinePath}}
+            <div class="spark-wrap" data-spark-points="{{.Flow.ClearedSparkline.PointsJSON}}" data-spark-unit="{{.Flow.BucketUnit}}" data-spark-noun="cleared" data-spark-window="{{.Flow.WindowLabel}}" data-spark-peak="{{.Flow.ClearedSparkline.Peak}}">
               <svg class="sparkline spark-green" viewBox="0 0 {{.Flow.ClearedSparkline.Width}} {{.Flow.ClearedSparkline.Height}}" preserveAspectRatio="none" aria-label="Tickets cleared over last {{.Flow.WindowLabel}}">
-                <title>Cleared per {{.Flow.BucketUnit}} (last {{.Flow.WindowLabel}}, peak {{.Flow.ClearedSparkline.Peak}}/{{.Flow.BucketUnit}})</title>
-                {{range .Flow.ClearedSparkline.Bars}}
-                <rect class="spark-bar{{if .Active}} is-active{{end}}" x="{{.X}}" y="{{.Y}}" width="{{.Width}}" height="{{.Height}}" rx="1"/>
-                {{end}}
+                <defs>
+                  <linearGradient id="grad-green" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="var(--green)" stop-opacity="0.26"/>
+                    <stop offset="100%" stop-color="var(--green)" stop-opacity="0.01"/>
+                  </linearGradient>
+                </defs>
+                <path class="spark-area" d="{{.Flow.ClearedSparkline.AreaPath}}" fill="url(#grad-green)"/>
+                <path class="spark-line" d="{{.Flow.ClearedSparkline.LinePath}}" vector-effect="non-scaling-stroke"/>
+                <line class="spark-guide" x1="0" y1="0" x2="0" y2="{{.Flow.ClearedSparkline.Height}}" vector-effect="non-scaling-stroke"/>
               </svg>
-              <div class="spark-axis">
-                <span>{{.Flow.WindowLabel}} ago</span>
-                {{if .Flow.ClearedSparkline.HasAny}}<span>peak {{.Flow.ClearedSparkline.Peak}}/{{.Flow.BucketUnit}}</span>{{end}}
-                <span>now</span>
+              <span class="spark-dot" aria-hidden="true"></span>
+              <div class="spark-footer">
+                <span class="spark-readout">{{if .Flow.ClearedSparkline.HasAny}}peak {{.Flow.ClearedSparkline.Peak}}/{{.Flow.BucketUnit}}{{else}}no activity{{end}}</span>
+                <span class="spark-range">{{.Flow.WindowLabel}} → now</span>
               </div>
             </div>
             {{end}}
-            <div class="metric-sub">resolved &amp; closed</div>
-          </a>
+          </div>
         </div>
 
         {{if and (eq .SelectedProj "") .Flow.WaitingProjects}}
@@ -1127,6 +1155,73 @@
 
       document.documentElement.addEventListener("pointerleave", () => {
         waveArmed = true;
+      });
+    })();
+
+    // Interactive hover crosshair & local-time readout for Concourse Telemetry sparklines.
+    (() => {
+      const wraps = document.querySelectorAll(".spark-wrap[data-spark-points]");
+      wraps.forEach((wrap) => {
+        let pts;
+        try {
+          pts = JSON.parse(wrap.getAttribute("data-spark-points") || "[]");
+        } catch (_) {
+          return;
+        }
+        if (!Array.isArray(pts) || pts.length === 0) return;
+
+        const svg = wrap.querySelector("svg.sparkline");
+        const guide = wrap.querySelector(".spark-guide");
+        const dot = wrap.querySelector(".spark-dot");
+        const readout = wrap.querySelector(".spark-readout");
+        if (!svg || !guide || !dot || !readout) return;
+
+        const defaultText = readout.textContent;
+        const unit = wrap.getAttribute("data-spark-unit") || "hr";
+        const noun = wrap.getAttribute("data-spark-noun") || "tickets";
+        const vb = (svg.getAttribute("viewBox") || "0 0 160 32").split(/\s+/).map(Number);
+        const vbW = vb[2] || 160;
+        const vbH = vb[3] || 32;
+
+        function fmtBucketTime(iso) {
+          if (!iso) return "";
+          const d = new Date(iso);
+          if (isNaN(d.getTime())) return "";
+          if (unit === "day") {
+            return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+          }
+          return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+        }
+
+        function showIndex(idx) {
+          const p = pts[idx];
+          if (!p) return;
+          wrap.classList.add("is-scrubbing");
+          guide.setAttribute("x1", String(p.x));
+          guide.setAttribute("x2", String(p.x));
+          const svgRect = svg.getBoundingClientRect();
+          const wrapRect = wrap.getBoundingClientRect();
+          const pxX = (svgRect.left - wrapRect.left) + (p.x / vbW) * svgRect.width;
+          const pxY = (svgRect.top - wrapRect.top) + (p.y / vbH) * svgRect.height;
+          dot.style.left = pxX.toFixed(1) + "px";
+          dot.style.top = pxY.toFixed(1) + "px";
+          const tLabel = fmtBucketTime(p.t);
+          readout.textContent = (tLabel ? tLabel + " · " : "") + p.v + " " + noun;
+        }
+
+        function reset() {
+          wrap.classList.remove("is-scrubbing");
+          readout.textContent = defaultText;
+        }
+
+        wrap.addEventListener("pointermove", (e) => {
+          const r = svg.getBoundingClientRect();
+          if (r.width <= 0) return;
+          const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+          const idx = Math.round(ratio * (pts.length - 1));
+          showIndex(idx);
+        });
+        wrap.addEventListener("pointerleave", reset);
       });
     })();
   </script>

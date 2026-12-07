@@ -3,9 +3,11 @@ package web
 import (
 	"bytes"
 	"embed"
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -64,27 +66,27 @@ type SidebarData struct {
 	VantageActive   bool
 }
 
-// SparkBar is a single vertical bar in an inline SVG histogram sparkline.
-type SparkBar struct {
-	X      string
-	Y      string
-	Width  string
-	Height string
-	Count  int
-	Active bool
+// SparkPoint is a single serialized coordinate for interactive hover scrubbing on a sparkline.
+type SparkPoint struct {
+	Time  string  `json:"t"`
+	Value int     `json:"v"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
 }
 
-// Sparkline holds precomputed inline SVG histogram bars for a bucketed time series.
+// Sparkline holds precomputed smooth monotone-cubic SVG paths and hover points for a bucketed series.
 type Sparkline struct {
-	Width  int
-	Height int
-	Bars   []SparkBar
-	Peak   int
-	HasAny bool
+	Width      int
+	Height     int
+	LinePath   string
+	AreaPath   string
+	PointsJSON string
+	Peak       int
+	HasAny     bool
 }
 
-// BuildSparkline turns bucket counts into crisp inline SVG histogram bars anchored on a baseline.
-func BuildSparkline(counts []int, width, height int) Sparkline {
+// BuildSparkline computes a smooth monotone-cubic SVG line + filled area path and interactive hover points.
+func BuildSparkline(counts []int, times []time.Time, width, height int) Sparkline {
 	sp := Sparkline{Width: width, Height: height}
 	n := len(counts)
 	if n == 0 || width <= 0 || height <= 0 {
@@ -99,39 +101,90 @@ func BuildSparkline(counts []int, width, height int) Sparkline {
 	sp.Peak = peak
 	sp.HasAny = peak > 0
 
-	gap := 2.0
-	if n > 16 {
-		gap = 1.5
-	}
-	barW := (float64(width) - gap*float64(n-1)) / float64(n)
-	if barW < 1.5 {
-		barW = 1.5
-	}
-	maxH := float64(height) - 2.0
+	padTop := 4.0
+	padBottom := 3.0
+	usableH := float64(height) - padTop - padBottom
 	denom := float64(peak)
 	if denom < 1 {
 		denom = 1
 	}
+	stepX := 0.0
+	if n > 1 {
+		stepX = float64(width) / float64(n-1)
+	}
 
-	bars := make([]SparkBar, n)
+	pts := make([]SparkPoint, n)
 	for i, v := range counts {
-		x := float64(i) * (barW + gap)
-		h := 2.0 // quiet baseline tick so empty buckets stay grounded
-		active := v > 0
-		if active {
-			h = 3.0 + (float64(v)/denom)*(maxH-3.0)
+		x := float64(i) * stepX
+		y := float64(height) - padBottom - (float64(v)/denom)*usableH
+		ts := ""
+		if i < len(times) && !times[i].IsZero() {
+			ts = times[i].UTC().Format(time.RFC3339)
 		}
-		y := float64(height) - h
-		bars[i] = SparkBar{
-			X:      fmt.Sprintf("%.1f", x),
-			Y:      fmt.Sprintf("%.1f", y),
-			Width:  fmt.Sprintf("%.1f", barW),
-			Height: fmt.Sprintf("%.1f", h),
-			Count:  v,
-			Active: active,
+		pts[i] = SparkPoint{
+			Time:  ts,
+			Value: v,
+			X:     math.Round(x*10) / 10,
+			Y:     math.Round(y*10) / 10,
 		}
 	}
-	sp.Bars = bars
+
+	// Build smooth monotone-clamped cubic Bezier path (prevents overshoot below zero).
+	var line strings.Builder
+	fmt.Fprintf(&line, "M %.1f %.1f", pts[0].X, pts[0].Y)
+	if n == 2 {
+		fmt.Fprintf(&line, " L %.1f %.1f", pts[1].X, pts[1].Y)
+	} else if n > 2 {
+		d := make([]float64, n-1)
+		for i := 0; i < n-1; i++ {
+			dx := pts[i+1].X - pts[i].X
+			if dx == 0 {
+				d[i] = 0
+			} else {
+				d[i] = (pts[i+1].Y - pts[i].Y) / dx
+			}
+		}
+		m := make([]float64, n)
+		m[0] = d[0]
+		m[n-1] = d[n-2]
+		for i := 1; i < n-1; i++ {
+			if d[i-1]*d[i] <= 0 {
+				m[i] = 0
+			} else {
+				m[i] = (d[i-1] + d[i]) / 2
+			}
+		}
+		// Fritsch-Carlson monotonicity clamp so curves never dip under the baseline.
+		for i := 0; i < n-1; i++ {
+			if d[i] == 0 {
+				m[i] = 0
+				m[i+1] = 0
+				continue
+			}
+			a := m[i] / d[i]
+			b := m[i+1] / d[i]
+			s := a*a + b*b
+			if s > 9 {
+				tau := 3.0 / math.Sqrt(s)
+				m[i] = tau * a * d[i]
+				m[i+1] = tau * b * d[i]
+			}
+		}
+		for i := 0; i < n-1; i++ {
+			dx := (pts[i+1].X - pts[i].X) / 3.0
+			cx1 := pts[i].X + dx
+			cy1 := pts[i].Y + m[i]*dx
+			cx2 := pts[i+1].X - dx
+			cy2 := pts[i+1].Y - m[i+1]*dx
+			fmt.Fprintf(&line, " C %.1f %.1f, %.1f %.1f, %.1f %.1f", cx1, cy1, cx2, cy2, pts[i+1].X, pts[i+1].Y)
+		}
+	}
+
+	sp.LinePath = line.String()
+	sp.AreaPath = fmt.Sprintf("%s L %.1f %d L %.1f %d Z", sp.LinePath, pts[n-1].X, height, pts[0].X, height)
+	if raw, err := json.Marshal(pts); err == nil {
+		sp.PointsJSON = string(raw)
+	}
 	return sp
 }
 
@@ -217,10 +270,12 @@ type TicketPageData struct {
 
 // RenderedCommentNode pairs a comment tree node with its safely rendered Markdown HTML.
 type RenderedCommentNode struct {
-	Comment  model.Comment
-	BodyHTML template.HTML
-	Children []*RenderedCommentNode
-	Depth    int
+	Comment    model.Comment
+	BodyHTML   template.HTML
+	Children   []*RenderedCommentNode
+	Depth      int
+	IsAuthor   bool
+	IsAssignee bool
 }
 
 // Renderer serves the embedded (or disk-reloaded in --dev) read-only Web UI.
@@ -441,6 +496,8 @@ func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Co
 		})
 	}
 
+	reporter := strings.TrimSpace(t.Reporter)
+	assignee := strings.TrimSpace(t.Assignee)
 	var buildRendered func(nodes []*model.CommentNode) []*RenderedCommentNode
 	buildRendered = func(nodes []*model.CommentNode) []*RenderedCommentNode {
 		if len(nodes) == 0 {
@@ -448,11 +505,14 @@ func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Co
 		}
 		out := make([]*RenderedCommentNode, 0, len(nodes))
 		for _, n := range nodes {
+			author := strings.TrimSpace(n.Comment.Author)
 			out = append(out, &RenderedCommentNode{
-				Comment:  n.Comment,
-				BodyHTML: r.RenderMarkdown(n.Comment.Body, lctx),
-				Children: buildRendered(n.Children),
-				Depth:    n.Depth,
+				Comment:    n.Comment,
+				BodyHTML:   r.RenderMarkdown(n.Comment.Body, lctx),
+				Children:   buildRendered(n.Children),
+				Depth:      n.Depth,
+				IsAuthor:   reporter != "" && strings.EqualFold(author, reporter),
+				IsAssignee: assignee != "" && strings.EqualFold(author, assignee),
 			})
 		}
 		return out

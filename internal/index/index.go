@@ -1338,8 +1338,9 @@ type FlowStats struct {
 	BucketUnit      string // "30m", "hr", or "day"
 	CreatedInWindow int
 	ClearedInWindow int
-	CreatedBuckets  []int // bucket counts over the selected window (oldest -> now, UTC)
-	ClearedBuckets  []int // cleared bucket counts over the selected window (oldest -> now, UTC)
+	BucketTimes     []time.Time // UTC start timestamp of each bucket (oldest -> now)
+	CreatedBuckets  []int       // bucket counts over the selected window (oldest -> now, UTC)
+	ClearedBuckets  []int       // cleared bucket counts over the selected window (oldest -> now, UTC)
 	WaitingMost     []ProjectWaitStat
 }
 
@@ -1411,6 +1412,10 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 		windowEnd = now.Truncate(bucketDur).Add(bucketDur)
 	}
 	windowStart := windowEnd.Add(-time.Duration(numBuckets) * bucketDur)
+	fs.BucketTimes = make([]time.Time, numBuckets)
+	for i := 0; i < numBuckets; i++ {
+		fs.BucketTimes[i] = windowStart.Add(time.Duration(i) * bucketDur)
+	}
 
 	waitByProj := make(map[string]*ProjectWaitStat)
 	for rows.Next() {
