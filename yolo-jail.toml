@@ -8,3 +8,6 @@ nix = [
   "go-tools", # Provides staticcheck enforced by `just lint` and `just check-ci`
   "air",      # Live-reload runner used by `just dev` for Go + embedded Web UI
 ]
+
+[requests.git]
+push = ["main"]
