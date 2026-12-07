@@ -522,3 +522,167 @@ func TestWatchOnceNeverExitsZeroWithoutEventOnCancel(t *testing.T) {
 		t.Fatalf("expected multiple reconnect attempts before timeout, got %d", attempts.Load())
 	}
 }
+
+func TestWatchExcludeActorOnce(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		events := []string{
+			"id: ep1:1\nevent: ticket.created\ndata: {\"seq\":1,\"epoch\":\"ep1\",\"type\":\"ticket.created\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-1\",\"display_id\":\"TILLR-1-self\",\"status\":\"open\",\"actor\":\"project:consumer/agent\"}\n\n",
+			"id: ep1:2\nevent: comment.created\ndata: {\"seq\":2,\"epoch\":\"ep1\",\"type\":\"comment.created\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-2\",\"display_id\":\"TILLR-2-bot\",\"status\":\"open\",\"actor\":\"other/bot\"}\n\n",
+			"id: ep1:3\nevent: ticket.updated\ndata: {\"seq\":3,\"epoch\":\"ep1\",\"type\":\"ticket.updated\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-3\",\"display_id\":\"TILLR-3-human\",\"status\":\"triaged\",\"actor\":\"maintainer\"}\n\n",
+		}
+		for _, ev := range events {
+			_, _ = fmt.Fprint(w, ev)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	rc := Run([]string{
+		"watch", "--url", ts.URL, "--token", "tok",
+		"--exclude-actor", "project:consumer/agent",
+		"--exclude-actor", "other/bot",
+		"--once", "--json",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("watch failed (%d): stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
+	}
+
+	out := stdout.String()
+	if strings.Contains(out, "TILLR-1") || strings.Contains(out, "TILLR-2") {
+		t.Fatalf("expected excluded actor events to be skipped, got %q", out)
+	}
+	if !strings.Contains(out, `"ticket_id":"TILLR-3"`) {
+		t.Fatalf("expected non-excluded TILLR-3 event on stdout, got %q", out)
+	}
+}
+
+func TestWatchExcludeActorStreamingAndReconnectCursor(t *testing.T) {
+	t.Run("streaming skips excluded actors and outputs non-excluded", func(t *testing.T) {
+		var attempts atomic.Int32
+		secondConnected := make(chan struct{})
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := attempts.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+
+			if n == 1 {
+				events := []string{
+					"id: ep1:10\nevent: ticket.created\ndata: {\"seq\":10,\"epoch\":\"ep1\",\"type\":\"ticket.created\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-10\",\"display_id\":\"TILLR-10-first\",\"status\":\"open\",\"actor\":\"maintainer\"}\n\n",
+					"id: ep1:11\nevent: comment.created\ndata: {\"seq\":11,\"epoch\":\"ep1\",\"type\":\"comment.created\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-10\",\"display_id\":\"TILLR-10-first\",\"status\":\"open\",\"actor\":\"project:tillr/agent\"}\n\n",
+					"id: ep1:12\nevent: ticket.updated\ndata: {\"seq\":12,\"epoch\":\"ep1\",\"type\":\"ticket.updated\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-10\",\"display_id\":\"TILLR-10-first\",\"status\":\"triaged\",\"actor\":\"reviewer\"}\n\n",
+				}
+				for _, ev := range events {
+					_, _ = fmt.Fprint(w, ev)
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+				return
+			}
+			close(secondConnected)
+			<-r.Context().Done()
+		}))
+		defer ts.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var stdout bytes.Buffer
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- watchStream(ctx, watchConfig{
+				client:         &apiClient{baseURL: ts.URL, token: "tok"},
+				query:          url.Values{},
+				excludeActors:  []string{"project:tillr/agent"},
+				once:           false,
+				asJSON:         true,
+				initialBackoff: 10 * time.Millisecond,
+				maxBackoff:     50 * time.Millisecond,
+			}, &stdout)
+		}()
+
+		select {
+		case <-secondConnected:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for reconnect")
+		}
+		cancel()
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("watchStream returned error: %v", err)
+		}
+		out := stdout.String()
+		if strings.Contains(out, `"seq":11`) {
+			t.Fatalf("expected excluded actor event seq 11 to be skipped, got %q", out)
+		}
+		if !strings.Contains(out, `"seq":10`) || !strings.Contains(out, `"seq":12`) {
+			t.Fatalf("expected non-excluded events seq 10 and 12, got %q", out)
+		}
+	})
+
+	t.Run("once reconnects after excluded event EOF with updated cursor", func(t *testing.T) {
+		var attempts atomic.Int32
+		var mu sync.Mutex
+		var seenSince []string
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := attempts.Add(1)
+			mu.Lock()
+			seenSince = append(seenSince, r.URL.Query().Get("since"))
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+
+			if n == 1 {
+				_, _ = fmt.Fprint(w, "id: ep1:20\nevent: comment.created\ndata: {\"seq\":20,\"epoch\":\"ep1\",\"type\":\"comment.created\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-20\",\"display_id\":\"TILLR-20-self\",\"status\":\"open\",\"actor\":\"project:tillr/agent\"}\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+				return
+			}
+
+			_, _ = fmt.Fprint(w, "id: ep1:21\nevent: ticket.updated\ndata: {\"seq\":21,\"epoch\":\"ep1\",\"type\":\"ticket.updated\",\"project\":\"tillr\",\"ticket_id\":\"TILLR-21\",\"display_id\":\"TILLR-21-other\",\"status\":\"open\",\"actor\":\"maintainer\"}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}))
+		defer ts.Close()
+
+		var stdout bytes.Buffer
+		err := watchStream(context.Background(), watchConfig{
+			client:         &apiClient{baseURL: ts.URL, token: "tok"},
+			query:          url.Values{},
+			excludeActors:  []string{"project:tillr/agent"},
+			once:           true,
+			asJSON:         true,
+			initialBackoff: 10 * time.Millisecond,
+			maxBackoff:     20 * time.Millisecond,
+		}, &stdout)
+		if err != nil {
+			t.Fatalf("watchStream failed: %v", err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("expected 2 attempts, got %d", got)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seenSince) != 2 || seenSince[1] != "ep1:20" {
+			t.Fatalf("expected reconnect since=ep1:20 past excluded event, got %v", seenSince)
+		}
+		out := stdout.String()
+		if strings.Contains(out, "TILLR-20") || !strings.Contains(out, `"ticket_id":"TILLR-21"`) {
+			t.Fatalf("unexpected stdout: %q", out)
+		}
+	})
+}

@@ -1149,12 +1149,13 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'")
 	once := fs.Bool("once", false, "exit after first matching event")
 	asJSON := fs.Bool("json", false, "output NDJSON")
-	var projects, tickets, statuses, kinds, types stringSlice
+	var projects, tickets, statuses, kinds, types, excludeActors stringSlice
 	fs.Var(&projects, "project", "project filter (repeatable)")
 	fs.Var(&tickets, "ticket", "ticket ID filter (repeatable)")
 	fs.Var(&statuses, "status", "status filter (repeatable)")
 	fs.Var(&kinds, "kind", "kind filter (repeatable)")
 	fs.Var(&types, "type", "event type filter (repeatable)")
+	fs.Var(&excludeActors, "exclude-actor", "exclude events authored by actor (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1185,6 +1186,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	return watchStream(ctx, watchConfig{
 		client:         c,
 		query:          q,
+		excludeActors:  excludeActors,
 		since:          *since,
 		once:           *once,
 		asJSON:         *asJSON,
@@ -1196,6 +1198,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 type watchConfig struct {
 	client         *apiClient
 	query          url.Values
+	excludeActors  []string
 	since          string
 	once           bool
 	asJSON         bool
@@ -1216,6 +1219,15 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 	lastCursor := strings.TrimSpace(cfg.since)
 	printed := false
 	httpClient := &http.Client{}
+	var excluded map[string]struct{}
+	if len(cfg.excludeActors) > 0 {
+		excluded = make(map[string]struct{}, len(cfg.excludeActors))
+		for _, a := range cfg.excludeActors {
+			if a != "" {
+				excluded[a] = struct{}{}
+			}
+		}
+	}
 
 	sleepBackoff := func() bool {
 		timer := time.NewTimer(backoff)
@@ -1296,7 +1308,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			continue
 		}
 
-		gotEvent := consumeSSEStream(resp.Body, cfg.asJSON, cfg.once, &lastCursor, &printed, stdout)
+		gotEvent := consumeSSEStream(resp.Body, cfg.asJSON, cfg.once, excluded, &lastCursor, &printed, stdout)
 		_ = resp.Body.Close()
 		if cfg.once && printed {
 			return nil
@@ -1319,7 +1331,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 	}
 }
 
-func consumeSSEStream(body io.Reader, asJSON, once bool, lastCursor *string, printed *bool, stdout io.Writer) bool {
+func consumeSSEStream(body io.Reader, asJSON, once bool, excludedActors map[string]struct{}, lastCursor *string, printed *bool, stdout io.Writer) bool {
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var eventID, eventName, dataLine string
@@ -1364,6 +1376,14 @@ func consumeSSEStream(body io.Reader, asJSON, once bool, lastCursor *string, pri
 				hasEvent := json.Unmarshal([]byte(dataLine), &ev) == nil
 				if eventID == "" && hasEvent && (ev.Epoch != "" || ev.Seq > 0) {
 					*lastCursor = ev.Cursor()
+				}
+				if hasEvent && len(excludedActors) > 0 {
+					if _, skip := excludedActors[ev.Actor]; skip {
+						eventID = ""
+						eventName = ""
+						dataLine = ""
+						continue
+					}
 				}
 				if asJSON {
 					_, _ = fmt.Fprintln(stdout, dataLine)
