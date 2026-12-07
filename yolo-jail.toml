@@ -11,3 +11,6 @@ nix = [
 
 [requests.git]
 push = ["main"]
+
+[requests.journal]
+read = true

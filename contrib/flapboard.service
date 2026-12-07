@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=@BIN@ serve
+ExecStart=@BIN@ serve --verbose
 Restart=on-failure
 RestartSec=2
 

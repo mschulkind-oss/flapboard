@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -553,5 +554,58 @@ func TestServerBranchingThreadsAndProjectMetadata(t *testing.T) {
 	}
 	if decodeJSONMap(t, raw)["resolved"] == true {
 		t.Fatalf("expected resolved=false: %s", raw)
+	}
+}
+
+func TestServerVerboseLogging(t *testing.T) {
+	dir := t.TempDir()
+	token := "fb_super_secret_do_not_log"
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "test", Value: token}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	srv, err := New(h, Options{Logger: logger, Verbose: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// 200 OK request
+	status, _ := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/projects?q=test", token, "", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /v1/projects status = %d", status)
+	}
+	// 404 request with actor
+	status, _ = doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/tickets/NOPE-99", token, "debug/agent", "", nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("GET missing ticket status = %d", status)
+	}
+
+	logged := logBuf.String()
+	for _, want := range []string{"path=/v1/projects", `query="q=test"`, "status=200", "path=/v1/tickets/NOPE-99", "status=404", "actor=debug/agent", "error_body="} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("log output missing %q:\n%s", want, logged)
+		}
+	}
+	if strings.Contains(logged, token) {
+		t.Fatalf("log output leaked bearer token:\n%s", logged)
 	}
 }

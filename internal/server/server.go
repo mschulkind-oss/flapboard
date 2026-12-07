@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -25,6 +27,8 @@ type Options struct {
 	DevWebDir         string
 	DisableWebUI      bool
 	HeartbeatInterval time.Duration
+	Logger            *slog.Logger
+	Verbose           bool
 }
 
 // Server exposes the flapboard HTTP/SSE API and embedded read-only Web UI.
@@ -34,6 +38,7 @@ type Server struct {
 	tokens []string
 	web    *web.Renderer
 	mux    *http.ServeMux
+	logger *slog.Logger
 }
 
 // New constructs a Server bound to h.
@@ -52,14 +57,99 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 		tokens: tokens,
 		web:    web.NewRenderer(opts.DevMode, opts.DevWebDir),
 		mux:    http.NewServeMux(),
+		logger: opts.Logger,
 	}
 	s.registerRoutes()
 	return s, nil
 }
 
-// Handler returns the root http.Handler.
+// Handler returns the root http.Handler (wrapped with structured request logging when Logger is set).
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	if s.logger == nil {
+		return s.mux
+	}
+	return s.loggingMiddleware(s.mux)
+}
+
+type statusResponseWriter struct {
+	http.ResponseWriter
+	status  int
+	errBody bytes.Buffer
+}
+
+func (w *statusResponseWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusResponseWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.status >= 400 && w.errBody.Len() < 1024 {
+		rem := 1024 - w.errBody.Len()
+		if len(b) > rem {
+			w.errBody.Write(b[:rem])
+		} else {
+			w.errBody.Write(b)
+		}
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusResponseWriter{ResponseWriter: w}
+		next.ServeHTTP(sw, r)
+
+		status := sw.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		attrs := []any{
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", status,
+			"duration_ms", time.Since(start).Milliseconds(),
+		}
+		if actor := strings.TrimSpace(r.Header.Get("X-Actor")); actor != "" {
+			attrs = append(attrs, "actor", actor)
+		}
+		if s.opts.Verbose || status >= 400 {
+			if r.URL.RawQuery != "" {
+				attrs = append(attrs, "query", r.URL.RawQuery)
+			}
+			attrs = append(attrs, "remote", r.RemoteAddr)
+			if scope := strings.TrimSpace(r.Header.Get("X-Scope-Project")); scope != "" {
+				attrs = append(attrs, "scope", scope)
+			}
+			if body := strings.TrimSpace(sw.errBody.String()); body != "" {
+				attrs = append(attrs, "error_body", body)
+			}
+		}
+
+		switch {
+		case status >= 500:
+			s.logger.Error("http request", attrs...)
+		case status >= 400:
+			s.logger.Warn("http request", attrs...)
+		default:
+			s.logger.Info("http request", attrs...)
+		}
+	})
 }
 
 func (s *Server) registerRoutes() {
