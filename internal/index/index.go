@@ -1140,6 +1140,25 @@ func nonNilSlice(s []string) []string {
 	return s
 }
 
+// CommentCounts returns a map of ticket_id -> comment count across all indexed tickets.
+func (idx *Index) CommentCounts() (map[string]int, error) {
+	rows, err := idx.db.Query(`SELECT ticket_id, COUNT(*) FROM comments GROUP BY ticket_id`)
+	if err != nil {
+		return nil, fmt.Errorf("comment counts: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var tid string
+		var n int
+		if err := rows.Scan(&tid, &n); err != nil {
+			return nil, err
+		}
+		out[tid] = n
+	}
+	return out, rows.Err()
+}
+
 // formatFTS5Query safely quotes unquoted tokens containing FTS5 special characters
 // (such as hyphens in "yolo-jail" or "TILLR-14") while preserving quoted phrases and AND/OR/NOT.
 func formatFTS5Query(raw string) string {

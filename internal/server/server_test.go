@@ -439,8 +439,8 @@ func TestProjectsInboxAdoptAndMove(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET /tickets/INBOX-2 status = %d", status)
 	}
-	if !strings.Contains(string(webHTML), "SWARF-1") || !strings.Contains(string(webHTML), "Formerly: INBOX-2") {
-		t.Fatalf("expected SWARF-1 and 'Formerly: INBOX-2' in web ticket HTML, got:\n%s", webHTML)
+	if !strings.Contains(string(webHTML), "SWARF-1") || !strings.Contains(string(webHTML), "Formerly") || !strings.Contains(string(webHTML), "INBOX-2") {
+		t.Fatalf("expected SWARF-1 and Formerly/INBOX-2 in web ticket HTML, got:\n%s", webHTML)
 	}
 }
 

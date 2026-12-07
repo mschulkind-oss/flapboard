@@ -21,12 +21,14 @@ const (
 
 // Config holds the host daemon configuration (config.yaml).
 type Config struct {
-	BindAddr      string                   `yaml:"bind_addr"`
-	StoreDir      string                   `yaml:"store_dir"`
-	DBPath        string                   `yaml:"db_path"`
-	AllowProjects []string                 `yaml:"allow_projects,omitempty"`
-	Tokens        []TokenEntry             `yaml:"tokens,omitempty"`
-	Projects      map[string]ProjectConfig `yaml:"projects,omitempty"`
+	BindAddr          string                   `yaml:"bind_addr"`
+	StoreDir          string                   `yaml:"store_dir"`
+	DBPath            string                   `yaml:"db_path"`
+	VantageURL        string                   `yaml:"vantage_url,omitempty"`
+	VantageDocPattern string                   `yaml:"vantage_doc_pattern,omitempty"`
+	AllowProjects     []string                 `yaml:"allow_projects,omitempty"`
+	Tokens            []TokenEntry             `yaml:"tokens,omitempty"`
+	Projects          map[string]ProjectConfig `yaml:"projects,omitempty"`
 }
 
 // TokenEntry defines a named bearer token (inline or referenced from a 0600 file).
@@ -36,9 +38,11 @@ type TokenEntry struct {
 	Value string `yaml:"value,omitempty"`
 }
 
-// ProjectConfig holds optional per-project overrides such as custom ticket kinds.
+// ProjectConfig holds optional per-project overrides such as custom ticket kinds and link targets.
 type ProjectConfig struct {
-	Kinds []string `yaml:"kinds,omitempty"`
+	Kinds         []string `yaml:"kinds,omitempty"`
+	VantageURL    string   `yaml:"vantage_url,omitempty"`
+	DefaultBranch string   `yaml:"default_branch,omitempty"`
 }
 
 // DefaultConfigPath returns ~/.config/flapboard/config.yaml (respecting XDG_CONFIG_HOME).
@@ -125,7 +129,7 @@ func Init(configPath, storeDir, dbPath, bindAddr string) (*Config, string, strin
 		StoreDir: storeDir,
 		DBPath:   dbPath,
 		Tokens: []TokenEntry{
-			{Name: "default", File: tokenPath},
+			{Name: "default", File: filepath.Base(tokenPath)},
 		},
 	}
 

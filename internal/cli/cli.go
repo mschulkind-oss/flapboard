@@ -26,6 +26,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/server"
 	"github.com/mschulkind-oss/flapboard/internal/store"
+	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
 // Version is injected at build time via -ldflags.
@@ -167,6 +168,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	devWebDir := fs.String("dev-web-dir", "", "path to internal/web directory in --dev mode")
 	disableWebUI := fs.Bool("disable-web-ui", false, "disable the embedded read-only Web UI")
 	readOnly := fs.Bool("read-only", false, "refuse all write HTTP methods (safe for read-only store previews)")
+	vantageURL := fs.String("vantage-url", "", "base URL of a running Vantage instance for doc links (also FLAPBOARD_VANTAGE_URL)")
 	initIfMissing := fs.Bool("init-if-missing", false, "initialize config and dev store if config file does not exist")
 	verbose := fs.Bool("verbose", false, "enable verbose HTTP request logging (also FLAPBOARD_VERBOSE=1)")
 	if err := fs.Parse(args); err != nil {
@@ -227,6 +229,28 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	// Disable unauthenticated read-only Web UI when binding beyond loopback unless --dev or --read-only is set.
 	webDisabled := *disableWebUI || (!server.IsLoopbackAddr(cfg.BindAddr) && !*devMode && !*readOnly)
 	isVerbose := *verbose || os.Getenv("FLAPBOARD_VERBOSE") == "1" || strings.EqualFold(os.Getenv("FLAPBOARD_VERBOSE"), "true")
+
+	vURL := strings.TrimSpace(*vantageURL)
+	if vURL == "" {
+		vURL = strings.TrimSpace(os.Getenv("FLAPBOARD_VANTAGE_URL"))
+	}
+	if vURL == "" {
+		vURL = strings.TrimSpace(cfg.VantageURL)
+	}
+	linkCfg := web.LinkConfig{
+		VantageURL:        vURL,
+		VantageDocPattern: cfg.VantageDocPattern,
+		Projects:          make(map[string]web.ProjectLinkConfig, len(cfg.Projects)),
+	}
+	for slug, pc := range cfg.Projects {
+		if pc.VantageURL != "" || pc.DefaultBranch != "" {
+			linkCfg.Projects[slug] = web.ProjectLinkConfig{
+				VantageURL:    pc.VantageURL,
+				DefaultBranch: pc.DefaultBranch,
+			}
+		}
+	}
+
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	srv, err := server.New(h, server.Options{
 		TrustActorHeader: *trustActor,
@@ -234,6 +258,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		DevWebDir:        *devWebDir,
 		DisableWebUI:     webDisabled,
 		ReadOnly:         *readOnly,
+		LinkConfig:       linkCfg,
 		Logger:           logger,
 		Verbose:          isVerbose,
 	})

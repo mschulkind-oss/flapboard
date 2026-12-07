@@ -467,6 +467,11 @@ func (h *Hub) ListProjectSummaries() ([]model.ProjectSummary, error) {
 	return h.index.ListProjectSummaries()
 }
 
+// CommentCounts returns a map of ticket_id -> comment count.
+func (h *Hub) CommentCounts() (map[string]int, error) {
+	return h.index.CommentCounts()
+}
+
 // SearchProjectSummaries filters project summaries by query across slug, name, description, repo, keywords, and metadata.
 func (h *Hub) SearchProjectSummaries(query string) ([]model.ProjectSummary, error) {
 	return h.index.SearchProjectSummaries(query)

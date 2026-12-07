@@ -27,6 +27,7 @@ type Options struct {
 	DevWebDir         string
 	DisableWebUI      bool
 	ReadOnly          bool
+	LinkConfig        web.LinkConfig
 	HeartbeatInterval time.Duration
 	Logger            *slog.Logger
 	Verbose           bool
@@ -56,7 +57,7 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 		hub:    h,
 		opts:   opts,
 		tokens: tokens,
-		web:    web.NewRenderer(opts.DevMode, opts.DevWebDir),
+		web:    web.NewRenderer(opts.DevMode, opts.DevWebDir, web.WithLinkConfig(opts.LinkConfig), web.WithReadOnly(opts.ReadOnly)),
 		mux:    http.NewServeMux(),
 		logger: opts.Logger,
 	}
@@ -721,12 +722,16 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	if proj != "" {
 		f.Projects = []string{proj}
 	}
-	if status != "" {
+	if status == "active" {
+		f.Statuses = []string{"open", "triaged", "in_progress", "needs_info"}
+	} else if status != "" {
 		f.Statuses = []string{status}
 	}
 	if kind != "" {
 		f.Kinds = []string{kind}
 	}
+
+	commentCounts, _ := s.hub.CommentCounts()
 
 	var rows []web.BoardRow
 	if search != "" {
@@ -737,9 +742,10 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, item := range res {
 			rows = append(rows, web.BoardRow{
-				Ticket:    item.Ticket,
-				DisplayID: item.DisplayID,
-				Snippet:   item.Snippet,
+				Ticket:       item.Ticket,
+				DisplayID:    item.DisplayID,
+				Snippet:      item.Snippet,
+				CommentCount: commentCounts[item.Ticket.ID],
 			})
 		}
 	} else {
@@ -750,17 +756,22 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, tk := range tickets {
 			rows = append(rows, web.BoardRow{
-				Ticket:    tk,
-				DisplayID: tk.DisplayID(),
+				Ticket:       tk,
+				DisplayID:    tk.DisplayID(),
+				CommentCount: commentCounts[tk.ID],
 			})
 		}
 	}
 
+	summaries, _ := s.hub.ListProjectSummaries()
+	sidebar, bySlug := s.web.BuildSidebar(summaries, proj)
 	projects, _ := s.hub.ListProjects()
 	kinds := s.hub.AllowedKinds(proj)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.web.RenderBoard(w, web.BoardData{
+		Sidebar:        sidebar,
+		SelectedDetail: bySlug[proj],
 		Projects:       projects,
 		Statuses:       model.ValidStatuses,
 		Kinds:          kinds,
@@ -785,8 +796,9 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	summaries, _ := s.hub.ListProjectSummaries()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.web.RenderTicket(w, t, comments); err != nil {
+	if err := s.web.RenderTicket(w, t, comments, summaries); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/extension"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
@@ -20,8 +21,48 @@ import (
 //go:embed templates/*.html static/*.css
 var embeddedFS embed.FS
 
+// ProjectNavItem holds display metadata, live ticket counts, and external links for a project.
+type ProjectNavItem struct {
+	Slug          string
+	DisplayName   string
+	Description   string
+	Repo          string
+	RepoURL       string
+	VantageURL    string
+	Keywords      []string
+	MetaPairs     []MetaPair
+	OpenCount     int // open + triaged + in_progress + needs_info
+	TotalCount    int
+	FeedbackStyle string
+	IsInbox       bool
+}
+
+// MetaPair is a sorted key/value pair for template rendering.
+type MetaPair struct {
+	Key   string
+	Value string
+}
+
+// ContextItem is a sorted ticket context entry with auto-linked HTML value.
+type ContextItem struct {
+	Key       string
+	ValueHTML template.HTML
+}
+
+// SidebarData feeds the persistent left project navigation rail on board and ticket pages.
+type SidebarData struct {
+	InboxItem       *ProjectNavItem
+	AdoptedProjects []ProjectNavItem
+	AllOpenCount    int
+	AllTotalCount   int
+	SelectedProj    string
+	VantageActive   bool
+}
+
 // BoardData is the template model for GET /.
 type BoardData struct {
+	Sidebar        SidebarData
+	SelectedDetail *ProjectNavItem
 	Projects       []string
 	Statuses       []string
 	Kinds          []string
@@ -31,25 +72,30 @@ type BoardData struct {
 	Query          string
 	Tickets        []BoardRow
 	DevMode        bool
+	ReadOnly       bool
 	TotalCount     int
 }
 
 // BoardRow represents a single row on the split-flap board.
 type BoardRow struct {
-	Ticket    model.Ticket
-	DisplayID string
-	Snippet   string
+	Ticket       model.Ticket
+	DisplayID    string
+	Snippet      string
+	CommentCount int
 }
 
 // TicketPageData is the template model for GET /tickets/{id}.
 type TicketPageData struct {
+	Sidebar      SidebarData
+	ProjectInfo  *ProjectNavItem
 	Ticket       model.Ticket
 	DisplayID    string
 	BodyHTML     template.HTML
-	ContextKeys  []string
+	ContextItems []ContextItem
 	CommentCount int
 	CommentTree  []*RenderedCommentNode
 	DevMode      bool
+	ReadOnly     bool
 }
 
 // RenderedCommentNode pairs a comment tree node with its safely rendered Markdown HTML.
@@ -62,44 +108,121 @@ type RenderedCommentNode struct {
 
 // Renderer serves the embedded (or disk-reloaded in --dev) read-only Web UI.
 type Renderer struct {
-	devMode bool
-	devDir  string
-	md      goldmark.Markdown
-	funcs   template.FuncMap
+	devMode  bool
+	readOnly bool
+	devDir   string
+	linkCfg  LinkConfig
+	md       goldmark.Markdown
+	funcs    template.FuncMap
 }
 
 // NewRenderer creates a Renderer. When devMode is true, templates and CSS are read
 // from devDir on every request for live reload.
-func NewRenderer(devMode bool, devDir string) *Renderer {
+func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer {
 	if devDir == "" {
 		devDir = filepath.Join("internal", "web")
 	}
-	return &Renderer{
+	r := &Renderer{
 		devMode: devMode,
 		devDir:  devDir,
-		md:      goldmark.New(),
+		md:      goldmark.New(goldmark.WithExtensions(extension.GFM)),
 		funcs: template.FuncMap{
 			"upper": strings.ToUpper,
 			"fmtTime": func(t time.Time) string {
 				if t.IsZero() {
 					return ""
 				}
-				return t.UTC().Format("2006-01-02 15:04 UTC")
+				return t.UTC().Format("2006-01-02 15:04")
 			},
 			"statusClass": func(s string) string {
 				return "status-" + strings.ReplaceAll(strings.ToLower(s), "_", "-")
 			},
 		},
 	}
+	for _, opt := range opts {
+		opt(r)
+	}
+	return r
 }
 
-// RenderMarkdown converts Markdown to safe HTML (goldmark omits raw HTML by default).
-func (r *Renderer) RenderMarkdown(src string) template.HTML {
+// RendererOption customizes a Renderer.
+type RendererOption func(*Renderer)
+
+// WithLinkConfig configures Vantage and GitHub auto-linking.
+func WithLinkConfig(cfg LinkConfig) RendererOption {
+	return func(r *Renderer) {
+		r.linkCfg = cfg
+	}
+}
+
+// WithReadOnly marks the renderer as serving a read-only preview.
+func WithReadOnly(ro bool) RendererOption {
+	return func(r *Renderer) {
+		r.readOnly = ro
+	}
+}
+
+// BuildSidebar converts ProjectSummary rows into sidebar and overview card models.
+func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, selectedProj string) (SidebarData, map[string]*ProjectNavItem) {
+	sb := SidebarData{
+		SelectedProj:  selectedProj,
+		VantageActive: strings.TrimSpace(r.linkCfg.VantageURL) != "",
+	}
+	bySlug := make(map[string]*ProjectNavItem, len(summaries))
+	for _, s := range summaries {
+		lctx := ResolveLinkContext(s.Slug, s.Repo, s.Metadata, r.linkCfg)
+		if lctx.VantageURL != "" {
+			sb.VantageActive = true
+		}
+		var pairs []MetaPair
+		var keys []string
+		for k := range s.Metadata {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			pairs = append(pairs, MetaPair{Key: k, Value: s.Metadata[k]})
+		}
+		display := s.DisplayName
+		if display == "" {
+			display = s.Slug
+		}
+		item := ProjectNavItem{
+			Slug:          s.Slug,
+			DisplayName:   display,
+			Description:   s.Description,
+			Repo:          s.Repo,
+			RepoURL:       RepoWebURL(s.Repo),
+			VantageURL:    lctx.VantageProjectURL(),
+			Keywords:      s.Keywords,
+			MetaPairs:     pairs,
+			OpenCount:     s.OpenCount,
+			TotalCount:    s.TotalCount,
+			FeedbackStyle: s.Metadata["feedback_style"],
+			IsInbox:       s.Slug == model.InboxProject,
+		}
+		sb.AllOpenCount += s.OpenCount
+		sb.AllTotalCount += s.TotalCount
+
+		itemCopy := item
+		bySlug[s.Slug] = &itemCopy
+		if item.IsInbox {
+			sb.InboxItem = &itemCopy
+		} else {
+			sb.AdoptedProjects = append(sb.AdoptedProjects, item)
+		}
+	}
+	return sb, bySlug
+}
+
+// RenderMarkdown converts Markdown to safe HTML (goldmark omits raw HTML by default)
+// and auto-links Vantage/GitHub docs, commits, repos, and ticket IDs.
+func (r *Renderer) RenderMarkdown(src string, ctx LinkContext) template.HTML {
 	var buf bytes.Buffer
 	if err := r.md.Convert([]byte(src), &buf); err != nil {
 		return template.HTML(template.HTMLEscapeString(src))
 	}
-	return template.HTML(buf.String())
+	return template.HTML(LinkifyHTML(buf.String(), ctx))
 }
 
 // RenderBoard renders the split-flap board page.
@@ -109,20 +232,70 @@ func (r *Renderer) RenderBoard(w io.Writer, data BoardData) error {
 		return err
 	}
 	data.DevMode = r.devMode
+	data.ReadOnly = r.readOnly
 	return tmpl.Execute(w, data)
 }
 
 // RenderTicket renders a single ticket detail page.
-func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Comment) error {
+func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Comment, summaries []model.ProjectSummary) error {
 	tmpl, err := r.loadTemplate("ticket.html")
 	if err != nil {
 		return err
 	}
+	sb, bySlug := r.BuildSidebar(summaries, t.Project)
+	projInfo := bySlug[t.Project]
+
+	var repo string
+	var meta map[string]string
+	for _, s := range summaries {
+		if s.Slug == t.Project {
+			repo = s.Repo
+			meta = s.Metadata
+			break
+		}
+	}
+	// If the ticket is in inbox (no repo on inbox itself), fall back to the reporter's project repo if known!
+	if repo == "" && strings.HasPrefix(t.Reporter, "project:") {
+		repProj := strings.TrimPrefix(t.Reporter, "project:")
+		if idx := strings.IndexByte(repProj, '/'); idx > 0 {
+			repProj = repProj[:idx]
+		}
+		for _, s := range summaries {
+			if s.Slug == repProj && s.Repo != "" {
+				repo = s.Repo
+				meta = s.Metadata
+				break
+			}
+		}
+	}
+	lctx := ResolveLinkContext(t.Project, repo, meta, r.linkCfg)
+
 	var keys []string
 	for k := range t.Context {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	contextItems := make([]ContextItem, 0, len(keys))
+	for _, k := range keys {
+		// For source_doc, if reporter came from another adopted project, prefer that project's repo/Vantage context.
+		valCtx := lctx
+		if k == "source_doc" && strings.HasPrefix(t.Reporter, "project:") {
+			repProj := strings.TrimPrefix(t.Reporter, "project:")
+			if idx := strings.IndexByte(repProj, '/'); idx > 0 {
+				repProj = repProj[:idx]
+			}
+			for _, s := range summaries {
+				if s.Slug == repProj {
+					valCtx = ResolveLinkContext(s.Slug, s.Repo, s.Metadata, r.linkCfg)
+					break
+				}
+			}
+		}
+		contextItems = append(contextItems, ContextItem{
+			Key:       k,
+			ValueHTML: LinkifyValue(t.Context[k], valCtx),
+		})
+	}
 
 	var buildRendered func(nodes []*model.CommentNode) []*RenderedCommentNode
 	buildRendered = func(nodes []*model.CommentNode) []*RenderedCommentNode {
@@ -133,7 +306,7 @@ func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Co
 		for _, n := range nodes {
 			out = append(out, &RenderedCommentNode{
 				Comment:  n.Comment,
-				BodyHTML: r.RenderMarkdown(n.Comment.Body),
+				BodyHTML: r.RenderMarkdown(n.Comment.Body, lctx),
 				Children: buildRendered(n.Children),
 				Depth:    n.Depth,
 			})
@@ -142,13 +315,16 @@ func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Co
 	}
 
 	return tmpl.Execute(w, TicketPageData{
+		Sidebar:      sb,
+		ProjectInfo:  projInfo,
 		Ticket:       t,
 		DisplayID:    t.DisplayID(),
-		BodyHTML:     r.RenderMarkdown(t.Body),
-		ContextKeys:  keys,
+		BodyHTML:     r.RenderMarkdown(t.Body, lctx),
+		ContextItems: contextItems,
 		CommentCount: len(comments),
 		CommentTree:  buildRendered(model.BuildCommentTree(comments)),
 		DevMode:      r.devMode,
+		ReadOnly:     r.readOnly,
 	})
 }
 

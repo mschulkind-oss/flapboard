@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>flapboard</title>
+  <title>{{if .SelectedDetail}}{{.SelectedDetail.DisplayName}} — {{end}}flapboard</title>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -12,78 +12,216 @@
       <a href="/" class="logo">
         <span class="flap">F</span><span class="flap">L</span><span class="flap">A</span><span class="flap">P</span><span class="flap">B</span><span class="flap">O</span><span class="flap">A</span><span class="flap">R</span><span class="flap">D</span>
       </a>
-      <span class="subtitle">read-only board</span>
+      <span class="subtitle">
+        {{if .SelectedDetail}}
+          <a href="/">all</a> / <strong>{{.SelectedDetail.Slug}}</strong>
+        {{else}}
+          cross-agent board
+        {{end}}
+      </span>
       {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
+      {{if .ReadOnly}}<span class="badge ro-badge">READ-ONLY</span>{{end}}
     </div>
-    <div class="live-indicator" title="Live SSE updates">
-      <span class="dot" id="live-dot"></span>
-      <span id="live-label">LIVE</span>
+    <div class="topbar-right">
+      <span class="link-mode-badge{{if .Sidebar.VantageActive}} vantage-on{{end}}" title="Document link target">
+        {{if .Sidebar.VantageActive}}Docs: Vantage{{else}}Docs: GitHub{{end}}
+      </span>
+      <div class="live-indicator" title="Live SSE updates">
+        <span class="dot" id="live-dot"></span>
+        <span id="live-label">LIVE</span>
+      </div>
     </div>
   </header>
 
-  <main class="container">
-    <form class="filters" method="get" action="/">
-      <input type="search" name="q" value="{{.Query}}" placeholder="Search titles, bodies, comments (FTS5)..." class="search-input">
-      <select name="project" aria-label="Project">
-        <option value="">All projects</option>
-        {{range .Projects}}
-        <option value="{{.}}" {{if eq . $.SelectedProj}}selected{{end}}>{{.}}</option>
-        {{end}}
-      </select>
-      <select name="status" aria-label="Status">
-        <option value="">All statuses</option>
-        {{range .Statuses}}
-        <option value="{{.}}" {{if eq . $.SelectedStatus}}selected{{end}}>{{.}}</option>
-        {{end}}
-      </select>
-      <select name="kind" aria-label="Kind">
-        <option value="">All kinds</option>
-        {{range .Kinds}}
-        <option value="{{.}}" {{if eq . $.SelectedKind}}selected{{end}}>{{.}}</option>
-        {{end}}
-      </select>
-      <button type="submit" class="btn">Filter</button>
-      {{if or .Query .SelectedProj .SelectedStatus .SelectedKind}}
-      <a href="/" class="btn btn-muted">Reset</a>
-      {{end}}
-    </form>
-
-    <section class="board">
-      <div class="board-head">
-        <span>TICKET</span>
-        <span>STATUS</span>
-        <span>KIND</span>
-        <span>TITLE</span>
-        <span>UPDATED</span>
-      </div>
-      {{if .Tickets}}
-        {{range .Tickets}}
-        <a class="board-row" href="/tickets/{{.DisplayID}}">
-          <span class="cell-id">
-            <span class="ticket-id">{{.Ticket.ID}}</span>
-            <span class="ticket-slug">{{.Ticket.Slug}}</span>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Projects">
+      <div class="sidebar-section">
+        <div class="sidebar-label">Views</div>
+        <a href="/" class="nav-item{{if eq .SelectedProj ""}} active{{end}}">
+          <span class="nav-name">All Tickets</span>
+          <span class="nav-counts">
+            <span class="count-open{{if gt .Sidebar.AllOpenCount 0}} has-open{{end}}">{{.Sidebar.AllOpenCount}}</span>
+            <span class="count-total">/{{.Sidebar.AllTotalCount}}</span>
           </span>
-          <span><span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span></span>
-          <span><span class="kind-chip">{{.Ticket.Kind}}</span></span>
-          <span class="cell-title">
-            <span class="title-text">{{.Ticket.Title}}</span>
-            {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
-            {{if .Ticket.Labels}}
-            <span class="labels">
-              {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
-            </span>
-            {{end}}
+        </a>
+        {{if .Sidebar.InboxItem}}
+        <a href="/?project=inbox" class="nav-item nav-inbox{{if eq .SelectedProj "inbox"}} active{{end}}">
+          <span class="nav-name">Inbox <span class="nav-hint">holding</span></span>
+          <span class="nav-counts">
+            <span class="count-open{{if gt .Sidebar.InboxItem.OpenCount 0}} has-inbox{{end}}">{{.Sidebar.InboxItem.OpenCount}}</span>
+            <span class="count-total">/{{.Sidebar.InboxItem.TotalCount}}</span>
           </span>
-          <span class="cell-time">{{fmtTime .Ticket.UpdatedAt}}</span>
         </a>
         {{end}}
-      {{else}}
-        <div class="empty">
-          No tickets match the current filter. File one with <code>flapboard file --project &lt;name&gt; --title "..."</code>.
+      </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label">Projects ({{len .Sidebar.AdoptedProjects}})</div>
+        {{range .Sidebar.AdoptedProjects}}
+        <a href="/?project={{.Slug}}" class="nav-item{{if eq $.SelectedProj .Slug}} active{{end}}">
+          <span class="nav-name-stack">
+            <span class="nav-name">{{.DisplayName}}</span>
+            <span class="nav-slug">{{.Slug}}</span>
+          </span>
+          <span class="nav-counts">
+            <span class="count-open{{if gt .OpenCount 0}} has-open{{end}}">{{.OpenCount}}</span>
+            <span class="count-total">/{{.TotalCount}}</span>
+          </span>
+        </a>
+        {{end}}
+      </div>
+    </aside>
+
+    <main class="main-canvas">
+      {{if .SelectedDetail}}
+      <section class="project-banner">
+        <div class="project-banner-top">
+          <div>
+            <div class="project-title-row">
+              <h1>{{.SelectedDetail.DisplayName}}</h1>
+              <span class="project-slug-tag">{{.SelectedDetail.Slug}}</span>
+              <span class="count-pill">{{.SelectedDetail.OpenCount}} open · {{.SelectedDetail.TotalCount}} total</span>
+            </div>
+            {{if .SelectedDetail.Description}}
+            <p class="project-desc">{{.SelectedDetail.Description}}</p>
+            {{end}}
+          </div>
+          <div class="project-links">
+            {{if .SelectedDetail.VantageURL}}
+            <a class="ext-btn ext-vantage" href="{{.SelectedDetail.VantageURL}}" target="_blank" rel="noopener">Open in Vantage ↗</a>
+            {{end}}
+            {{if .SelectedDetail.RepoURL}}
+            <a class="ext-btn ext-github" href="{{.SelectedDetail.RepoURL}}" target="_blank" rel="noopener">{{.SelectedDetail.Repo}} ↗</a>
+            {{end}}
+          </div>
         </div>
+        {{if or .SelectedDetail.MetaPairs .SelectedDetail.Keywords}}
+        <div class="project-meta-strip">
+          {{range .SelectedDetail.MetaPairs}}
+          <span class="meta-chip"><span class="meta-k">{{.Key}}:</span> {{.Value}}</span>
+          {{end}}
+          {{range .SelectedDetail.Keywords}}
+          <span class="kw-chip">#{{.}}</span>
+          {{end}}
+        </div>
+        {{end}}
+      </section>
+      {{else if eq .Query ""}}
+      <section class="project-grid" aria-label="Project overview">
+        {{if and .Sidebar.InboxItem (gt .Sidebar.InboxItem.TotalCount 0)}}
+        <div class="project-card card-inbox">
+          <div class="project-card-head">
+            <a href="/?project=inbox" class="project-card-title">Inbox <span class="nav-hint">untriaged</span></a>
+            <span class="count-pill inbox-pill">{{.Sidebar.InboxItem.OpenCount}} open / {{.Sidebar.InboxItem.TotalCount}}</span>
+          </div>
+          <p class="project-card-desc">Untargeted tickets waiting to be adopted or moved into a project.</p>
+          <div class="project-card-foot">
+            <a href="/?project=inbox" class="card-action">Triage inbox →</a>
+          </div>
+        </div>
+        {{end}}
+        {{range .Sidebar.AdoptedProjects}}
+        <div class="project-card">
+          <div class="project-card-head">
+            <a href="/?project={{.Slug}}" class="project-card-title">{{.DisplayName}}</a>
+            <span class="count-pill{{if gt .OpenCount 0}} open-pill{{end}}">{{.OpenCount}} open / {{.TotalCount}}</span>
+          </div>
+          {{if .Description}}<p class="project-card-desc">{{.Description}}</p>{{end}}
+          <div class="project-card-foot">
+            <div class="project-card-links">
+              {{if .VantageURL}}<a href="{{.VantageURL}}" target="_blank" rel="noopener" class="mini-link vantage-link">Vantage ↗</a>{{end}}
+              {{if .RepoURL}}<a href="{{.RepoURL}}" target="_blank" rel="noopener" class="mini-link">GitHub ↗</a>{{end}}
+            </div>
+            {{if .FeedbackStyle}}<span class="style-chip" title="Preferred feedback style">{{.FeedbackStyle}}</span>{{end}}
+          </div>
+        </div>
+        {{end}}
+      </section>
       {{end}}
-    </section>
-  </main>
+
+      <section class="toolbar">
+        <div class="status-tabs" role="tablist">
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .Query}}q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus ""}} active{{end}}">All</a>
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=active{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "active"}} active{{end}}">Active</a>
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=open{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "open"}} active{{end}}">Open</a>
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=triaged{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "triaged"}} active{{end}}">Triaged</a>
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "in_progress"}} active{{end}}">In Progress</a>
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=resolved{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "resolved"}} active{{end}}">Resolved</a>
+        </div>
+
+        <form class="filters" method="get" action="/">
+          {{if .SelectedProj}}<input type="hidden" name="project" value="{{.SelectedProj}}">{{end}}
+          {{if .SelectedStatus}}<input type="hidden" name="status" value="{{.SelectedStatus}}">{{end}}
+          <input type="search" name="q" value="{{.Query}}" placeholder="Search titles, bodies, comments (FTS5)..." class="search-input">
+          <select name="kind" aria-label="Kind" onchange="this.form.submit()">
+            <option value="">All kinds</option>
+            {{range .Kinds}}
+            <option value="{{.}}" {{if eq . $.SelectedKind}}selected{{end}}>{{.}}</option>
+            {{end}}
+          </select>
+          <button type="submit" class="btn">Search</button>
+          {{if or .Query .SelectedStatus .SelectedKind}}
+          <a href="/{{if .SelectedProj}}?project={{.SelectedProj}}{{end}}" class="btn btn-muted">Clear</a>
+          {{end}}
+        </form>
+      </section>
+
+      <section class="board">
+        <div class="board-head{{if eq .SelectedProj ""}} show-proj{{end}}">
+          <span>TICKET</span>
+          {{if eq .SelectedProj ""}}<span>PROJECT</span>{{end}}
+          <span>STATUS</span>
+          <span>KIND</span>
+          <span>TITLE &amp; LABELS</span>
+          <span>REPORTER</span>
+          <span>UPDATED</span>
+        </div>
+        {{if .Tickets}}
+          {{range .Tickets}}
+          <a class="board-row{{if eq $.SelectedProj ""}} show-proj{{end}}" href="/tickets/{{.DisplayID}}">
+            <span class="cell-id">
+              <span class="ticket-id">{{.Ticket.ID}}</span>
+              <span class="ticket-slug">{{.Ticket.Slug}}</span>
+            </span>
+            {{if eq $.SelectedProj ""}}
+            <span><span class="proj-pill{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}">{{.Ticket.Project}}</span></span>
+            {{end}}
+            <span><span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span></span>
+            <span class="cell-kind">
+              <span class="kind-chip">{{.Ticket.Kind}}</span>
+              {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
+              <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+              {{end}}
+            </span>
+            <span class="cell-title">
+              <span class="title-line">
+                <span class="title-text">{{.Ticket.Title}}</span>
+                {{if gt .CommentCount 0}}
+                <span class="comment-count" title="{{.CommentCount}} comments">💬 {{.CommentCount}}</span>
+                {{end}}
+              </span>
+              {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
+              {{if .Ticket.Labels}}
+              <span class="labels">
+                {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+              </span>
+              {{end}}
+            </span>
+            <span class="cell-actor" title="Reporter: {{.Ticket.Reporter}}{{if .Ticket.Assignee}} | Assignee: {{.Ticket.Assignee}}{{end}}">
+              <span class="actor-main">{{.Ticket.Reporter}}</span>
+              {{if .Ticket.Assignee}}<span class="actor-sub">→ {{.Ticket.Assignee}}</span>{{end}}
+            </span>
+            <span class="cell-time">{{fmtTime .Ticket.UpdatedAt}}</span>
+          </a>
+          {{end}}
+        {{else}}
+          <div class="empty">
+            No tickets match the current filter. File one with <code>flapboard file --project &lt;name&gt; --title "..."</code>.
+          </div>
+        {{end}}
+      </section>
+    </main>
+  </div>
 
   <script>
     (function () {

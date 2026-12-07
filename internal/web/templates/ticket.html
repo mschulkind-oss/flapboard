@@ -12,75 +12,156 @@
       <a href="/" class="logo">
         <span class="flap">F</span><span class="flap">L</span><span class="flap">A</span><span class="flap">P</span><span class="flap">B</span><span class="flap">O</span><span class="flap">A</span><span class="flap">R</span><span class="flap">D</span>
       </a>
-      <span class="subtitle"><a href="/?project={{.Ticket.Project}}">{{.Ticket.Project}}</a> / {{.Ticket.ID}}</span>
+      <span class="subtitle"><a href="/">all</a> / <a href="/?project={{.Ticket.Project}}">{{.Ticket.Project}}</a> / <strong>{{.Ticket.ID}}</strong></span>
       {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
+      {{if .ReadOnly}}<span class="badge ro-badge">READ-ONLY</span>{{end}}
     </div>
-    <div style="display:flex;align-items:center;gap:0.75rem;">
+    <div class="topbar-right">
+      <span class="link-mode-badge{{if .Sidebar.VantageActive}} vantage-on{{end}}" title="Document link target">
+        {{if .Sidebar.VantageActive}}Docs: Vantage{{else}}Docs: GitHub{{end}}
+      </span>
       <div class="live-indicator" title="Live SSE updates">
         <span class="dot" id="live-dot"></span>
         <span id="live-label">LIVE</span>
       </div>
-      <a href="/" class="btn btn-muted">← Back to board</a>
+      <a href="/?project={{.Ticket.Project}}" class="btn btn-muted">← {{.Ticket.Project}}</a>
     </div>
   </header>
 
-  <main class="container detail">
-    <article class="card">
-      <div class="detail-head">
-        <div class="detail-id-row">
-          <span class="ticket-id">{{.Ticket.ID}}</span>
-          <span class="ticket-slug">{{.Ticket.Slug}}</span>
-          <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
-          <span class="kind-chip">{{.Ticket.Kind}}</span>
-          <span class="priority-chip">{{.Ticket.Priority}}</span>
-        </div>
-        <h1>{{.Ticket.Title}}</h1>
-        <div class="meta-line">
-          <span>Reporter: <strong>{{.Ticket.Reporter}}</strong></span>
-          {{if .Ticket.Assignee}}<span>Assignee: <strong>{{.Ticket.Assignee}}</strong></span>{{end}}
-          {{if .Ticket.Aliases}}<span class="muted">Formerly: {{range $i, $a := .Ticket.Aliases}}{{if $i}}, {{end}}{{$a}}{{end}}</span>{{end}}
-          <span>Created: {{fmtTime .Ticket.CreatedAt}}</span>
-          <span>Updated: {{fmtTime .Ticket.UpdatedAt}}</span>
-        </div>
-        {{if .Ticket.Labels}}
-        <div class="labels">
-          {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
-        </div>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Projects">
+      <div class="sidebar-section">
+        <div class="sidebar-label">Views</div>
+        <a href="/" class="nav-item">
+          <span class="nav-name">All Tickets</span>
+          <span class="nav-counts">
+            <span class="count-open{{if gt .Sidebar.AllOpenCount 0}} has-open{{end}}">{{.Sidebar.AllOpenCount}}</span>
+            <span class="count-total">/{{.Sidebar.AllTotalCount}}</span>
+          </span>
+        </a>
+        {{if .Sidebar.InboxItem}}
+        <a href="/?project=inbox" class="nav-item nav-inbox{{if eq .Ticket.Project "inbox"}} active{{end}}">
+          <span class="nav-name">Inbox <span class="nav-hint">holding</span></span>
+          <span class="nav-counts">
+            <span class="count-open{{if gt .Sidebar.InboxItem.OpenCount 0}} has-inbox{{end}}">{{.Sidebar.InboxItem.OpenCount}}</span>
+            <span class="count-total">/{{.Sidebar.InboxItem.TotalCount}}</span>
+          </span>
+        </a>
         {{end}}
       </div>
 
-      {{if .ContextKeys}}
-      <div class="context-box">
-        <h2>Context</h2>
-        <dl class="context-grid">
-          {{range .ContextKeys}}
-          <dt>{{.}}</dt>
-          <dd>{{index $.Ticket.Context .}}</dd>
+      <div class="sidebar-section">
+        <div class="sidebar-label">Projects ({{len .Sidebar.AdoptedProjects}})</div>
+        {{range .Sidebar.AdoptedProjects}}
+        <a href="/?project={{.Slug}}" class="nav-item{{if eq $.Ticket.Project .Slug}} active{{end}}">
+          <span class="nav-name-stack">
+            <span class="nav-name">{{.DisplayName}}</span>
+            <span class="nav-slug">{{.Slug}}</span>
+          </span>
+          <span class="nav-counts">
+            <span class="count-open{{if gt .OpenCount 0}} has-open{{end}}">{{.OpenCount}}</span>
+            <span class="count-total">/{{.TotalCount}}</span>
+          </span>
+        </a>
+        {{end}}
+      </div>
+    </aside>
+
+    <main class="main-canvas detail-layout">
+      <div class="detail-primary">
+        <article class="card">
+          <div class="detail-head">
+            <div class="detail-id-row">
+              <span class="ticket-id">{{.Ticket.ID}}</span>
+              <span class="ticket-slug">{{.Ticket.Slug}}</span>
+              <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+              <span class="kind-chip">{{.Ticket.Kind}}</span>
+              <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+            </div>
+            <h1>{{.Ticket.Title}}</h1>
+          </div>
+
+          <div class="markdown-body">
+            {{if .Ticket.Body}}
+              {{.BodyHTML}}
+            {{else}}
+              <p class="muted"><em>No description provided.</em></p>
+            {{end}}
+          </div>
+        </article>
+
+        <section class="comments">
+          <h2>Discussion ({{.CommentCount}})</h2>
+          {{if .CommentTree}}
+            {{range .CommentTree}}
+              {{template "commentNode" .}}
+            {{end}}
+          {{else}}
+            <p class="muted">No comments yet.</p>
           {{end}}
-        </dl>
+        </section>
       </div>
-      {{end}}
 
-      <div class="markdown-body">
-        {{if .Ticket.Body}}
-          {{.BodyHTML}}
-        {{else}}
-          <p class="muted"><em>No description provided.</em></p>
-        {{end}}
-      </div>
-    </article>
+      <aside class="detail-inspector" aria-label="Ticket metadata">
+        <div class="inspector-card">
+          <h3>Ticket Info</h3>
+          <dl class="inspector-dl">
+            <dt>Project</dt>
+            <dd><a href="/?project={{.Ticket.Project}}" class="auto-link">{{.Ticket.Project}}</a></dd>
+            <dt>Reporter</dt>
+            <dd>{{.Ticket.Reporter}}</dd>
+            {{if .Ticket.Assignee}}
+            <dt>Assignee</dt>
+            <dd>{{.Ticket.Assignee}}</dd>
+            {{end}}
+            {{if .Ticket.Aliases}}
+            <dt>Formerly</dt>
+            <dd>{{range $i, $a := .Ticket.Aliases}}{{if $i}}, {{end}}<span class="alias-tag">{{$a}}</span>{{end}}</dd>
+            {{end}}
+            <dt>Created</dt>
+            <dd>{{fmtTime .Ticket.CreatedAt}} UTC</dd>
+            <dt>Updated</dt>
+            <dd>{{fmtTime .Ticket.UpdatedAt}} UTC</dd>
+          </dl>
+          {{if .Ticket.Labels}}
+          <div class="inspector-sub">
+            <div class="inspector-sub-label">Labels</div>
+            <div class="labels">
+              {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+            </div>
+          </div>
+          {{end}}
+        </div>
 
-    <section class="comments">
-      <h2>Discussion ({{.CommentCount}})</h2>
-      {{if .CommentTree}}
-        {{range .CommentTree}}
-          {{template "commentNode" .}}
+        {{if .ContextItems}}
+        <div class="inspector-card">
+          <h3>Context &amp; Links</h3>
+          <dl class="inspector-dl">
+            {{range .ContextItems}}
+            <dt>{{.Key}}</dt>
+            <dd class="context-val">{{.ValueHTML}}</dd>
+            {{end}}
+          </dl>
+        </div>
         {{end}}
-      {{else}}
-        <p class="muted">No comments yet.</p>
-      {{end}}
-    </section>
-  </main>
+
+        {{if .ProjectInfo}}
+        <div class="inspector-card">
+          <h3>{{.ProjectInfo.DisplayName}}</h3>
+          {{if .ProjectInfo.Description}}<p class="inspector-desc">{{.ProjectInfo.Description}}</p>{{end}}
+          <div class="inspector-links">
+            {{if .ProjectInfo.VantageURL}}
+            <a class="ext-btn ext-vantage" href="{{.ProjectInfo.VantageURL}}" target="_blank" rel="noopener">Open in Vantage ↗</a>
+            {{end}}
+            {{if .ProjectInfo.RepoURL}}
+            <a class="ext-btn ext-github" href="{{.ProjectInfo.RepoURL}}" target="_blank" rel="noopener">{{.ProjectInfo.Repo}} ↗</a>
+            {{end}}
+          </div>
+        </div>
+        {{end}}
+      </aside>
+    </main>
+  </div>
 
   <script>
     (function () {
@@ -100,11 +181,11 @@
   <div class="comment">
     <div class="comment-head">
       <div class="comment-meta">
-        <span class="comment-id">{{.Comment.ID}}</span>
+        <a href="#comment-{{.Comment.ID}}" class="comment-id">{{.Comment.ID}}</a>
         <strong>{{.Comment.Author}}</strong>
         {{if .Comment.Resolved}}<span class="resolved-badge">RESOLVED{{if .Comment.ResolvedBy}} by {{.Comment.ResolvedBy}}{{end}}</span>{{end}}
       </div>
-      <span class="muted">{{fmtTime .Comment.CreatedAt}}</span>
+      <span class="muted">{{fmtTime .Comment.CreatedAt}} UTC</span>
     </div>
     <div class="markdown-body">{{.BodyHTML}}</div>
   </div>
