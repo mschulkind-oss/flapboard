@@ -228,19 +228,21 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	}
 
 	created, err := h.store.CreateTicket(model.Ticket{
-		Project:  in.Project,
-		Kind:     in.Kind,
-		Title:    strings.TrimSpace(in.Title),
-		Slug:     strings.TrimSpace(in.Slug),
-		Body:     in.Body,
-		Status:   "open",
-		Priority: in.Priority,
-		Severity: in.Severity,
-		Labels:   dedupeStrings(in.Labels),
-		Reporter: in.Actor,
-		Assignee: in.Assignee,
-		Watchers: dedupeStrings([]string{in.Actor}),
-		Context:  in.Context,
+		Project:          in.Project,
+		Kind:             in.Kind,
+		Title:            strings.TrimSpace(in.Title),
+		Slug:             strings.TrimSpace(in.Slug),
+		Body:             in.Body,
+		Status:           "open",
+		Priority:         in.Priority,
+		ProposedPriority: in.Priority,
+		Severity:         in.Severity,
+		ProposedSeverity: in.Severity,
+		Labels:           dedupeStrings(in.Labels),
+		Reporter:         in.Actor,
+		Assignee:         in.Assignee,
+		Watchers:         dedupeStrings([]string{in.Actor}),
+		Context:          in.Context,
 	})
 	if err != nil {
 		return model.Ticket{}, false, err

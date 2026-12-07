@@ -190,7 +190,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "4"
+	const targetSchemaVersion = "5"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -233,7 +233,9 @@ func (idx *Index) initSchema() error {
 		body TEXT NOT NULL,
 		status TEXT NOT NULL,
 		priority TEXT NOT NULL,
+		proposed_priority TEXT NOT NULL DEFAULT '',
 		severity TEXT NOT NULL DEFAULT '',
+		proposed_severity TEXT NOT NULL DEFAULT '',
 		labels_json TEXT NOT NULL,
 		reporter TEXT NOT NULL,
 		assignee TEXT NOT NULL,
@@ -562,7 +564,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 
 	targetID := canonical
 	row := idx.db.QueryRow(`
-		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, severity,
+		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 		       labels_json, reporter, assignee, watchers_json, context_json, external_ref_json,
 		       created_at, updated_at
 		FROM tickets WHERE id = ?`, targetID)
@@ -575,7 +577,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 			return model.Ticket{}, nil, store.ErrNotFound
 		}
 		row = idx.db.QueryRow(`
-			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, severity,
+			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 			       labels_json, reporter, assignee, watchers_json, context_json, external_ref_json,
 			       created_at, updated_at
 			FROM tickets WHERE id = ?`, resolvedID)
@@ -631,7 +633,7 @@ func (idx *Index) ListTickets(f ListFilter) ([]model.Ticket, error) {
 
 	where, args := buildFilterSQL(f, "t")
 	q := `
-		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.severity,
+		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.reporter, t.assignee, t.watchers_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at
 		FROM tickets t`
@@ -688,7 +690,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	ftsQuery := formatFTS5Query(query)
 	allArgs := append([]any{ftsQuery}, args...)
 	q := `
-		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.severity,
+		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.reporter, t.assignee, t.watchers_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at,
 		       COALESCE(
@@ -720,7 +722,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 		var aliasesJSON, labelsJSON, watchersJSON, ctxJSON, extJSON, createdStr, updatedStr, snip string
 		var rank float64
 		if err := rows.Scan(
-			&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.Severity,
+			&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
 			&labelsJSON, &t.Reporter, &t.Assignee, &watchersJSON, &ctxJSON, &extJSON,
 			&createdStr, &updatedStr, &snip, &rank,
 		); err != nil {
@@ -949,11 +951,11 @@ func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
 
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO tickets (
-			id, slug, aliases_json, project, kind, title, body, status, priority, severity,
+			id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 			labels_json, reporter, assignee, watchers_json, context_json, external_ref_json,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Slug, string(aliasesJSON), t.Project, t.Kind, t.Title, t.Body, t.Status, t.Priority, t.Severity,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Slug, string(aliasesJSON), t.Project, t.Kind, t.Title, t.Body, t.Status, t.Priority, t.ProposedPriority, t.Severity, t.ProposedSeverity,
 		string(labelsJSON), t.Reporter, t.Assignee, string(watchersJSON), string(ctxJSON), string(extJSON),
 		t.CreatedAt.UTC().Format(time.RFC3339), t.UpdatedAt.UTC().Format(time.RFC3339),
 	)
@@ -1095,7 +1097,7 @@ func scanTicket(s scanner) (model.Ticket, error) {
 	var t model.Ticket
 	var aliasesJSON, labelsJSON, watchersJSON, ctxJSON, extJSON, createdStr, updatedStr string
 	if err := s.Scan(
-		&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.Severity,
+		&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
 		&labelsJSON, &t.Reporter, &t.Assignee, &watchersJSON, &ctxJSON, &extJSON,
 		&createdStr, &updatedStr,
 	); err != nil {

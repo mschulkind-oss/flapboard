@@ -101,24 +101,26 @@ type ExternalRef struct {
 
 // Ticket is the canonical work item stored in <store>/<project>/<ID>-<slug>/ticket.md.
 type Ticket struct {
-	ID          string            `yaml:"id" json:"id"`
-	Slug        string            `yaml:"slug" json:"slug"`
-	Aliases     []string          `yaml:"aliases,omitempty" json:"aliases,omitempty"`
-	Project     string            `yaml:"project" json:"project"`
-	Kind        string            `yaml:"kind" json:"kind"`
-	Title       string            `yaml:"title" json:"title"`
-	Body        string            `yaml:"-" json:"body"`
-	Status      string            `yaml:"status" json:"status"`
-	Priority    string            `yaml:"priority" json:"priority"`
-	Severity    string            `yaml:"severity,omitempty" json:"severity,omitempty"`
-	Labels      []string          `yaml:"labels,omitempty" json:"labels"`
-	Reporter    string            `yaml:"reporter" json:"reporter"`
-	Assignee    string            `yaml:"assignee,omitempty" json:"assignee,omitempty"`
-	Watchers    []string          `yaml:"watchers,omitempty" json:"watchers,omitempty"`
-	Context     map[string]string `yaml:"context,omitempty" json:"context,omitempty"`
-	ExternalRef *ExternalRef      `yaml:"external_ref,omitempty" json:"external_ref,omitempty"`
-	CreatedAt   time.Time         `yaml:"created_at" json:"created_at"`
-	UpdatedAt   time.Time         `yaml:"updated_at" json:"updated_at"`
+	ID               string            `yaml:"id" json:"id"`
+	Slug             string            `yaml:"slug" json:"slug"`
+	Aliases          []string          `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	Project          string            `yaml:"project" json:"project"`
+	Kind             string            `yaml:"kind" json:"kind"`
+	Title            string            `yaml:"title" json:"title"`
+	Body             string            `yaml:"-" json:"body"`
+	Status           string            `yaml:"status" json:"status"`
+	Priority         string            `yaml:"priority" json:"priority"`
+	ProposedPriority string            `yaml:"proposed_priority,omitempty" json:"proposed_priority,omitempty"`
+	Severity         string            `yaml:"severity,omitempty" json:"severity,omitempty"`
+	ProposedSeverity string            `yaml:"proposed_severity,omitempty" json:"proposed_severity,omitempty"`
+	Labels           []string          `yaml:"labels,omitempty" json:"labels"`
+	Reporter         string            `yaml:"reporter" json:"reporter"`
+	Assignee         string            `yaml:"assignee,omitempty" json:"assignee,omitempty"`
+	Watchers         []string          `yaml:"watchers,omitempty" json:"watchers,omitempty"`
+	Context          map[string]string `yaml:"context,omitempty" json:"context,omitempty"`
+	ExternalRef      *ExternalRef      `yaml:"external_ref,omitempty" json:"external_ref,omitempty"`
+	CreatedAt        time.Time         `yaml:"created_at" json:"created_at"`
+	UpdatedAt        time.Time         `yaml:"updated_at" json:"updated_at"`
 }
 
 // DisplayID returns the human-readable "<ID>-<slug>" form (or ID if slug is empty).

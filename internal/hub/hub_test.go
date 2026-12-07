@@ -314,3 +314,102 @@ func TestHubWatchersAutoWatchAndExplicitUpdate(t *testing.T) {
 		t.Fatalf("after Reindex watchers = %v, err=%v", reloaded.Watchers, err)
 	}
 }
+
+func TestProposedPriorityAndSeverityImmutability(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "alpha", Actor: "admin"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+
+	created, _, err := h.CreateTicket(CreateTicketInput{
+		Project:  "alpha",
+		Kind:     "bug",
+		Title:    "Filer proposes urgent blocker",
+		Body:     "Unique search token xylophone",
+		Priority: "urgent",
+		Severity: "blocker",
+		Actor:    "filer/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	if created.Priority != "urgent" || created.ProposedPriority != "urgent" {
+		t.Fatalf("created priority=%q proposed_priority=%q, want urgent/urgent", created.Priority, created.ProposedPriority)
+	}
+	if created.Severity != "blocker" || created.ProposedSeverity != "blocker" {
+		t.Fatalf("created severity=%q proposed_severity=%q, want blocker/blocker", created.Severity, created.ProposedSeverity)
+	}
+
+	// Acceptor revises priority and severity during triage.
+	newStatus := "triaged"
+	newPrio := "normal"
+	newSev := "minor"
+	updated, err := h.UpdateTicket(created.ID, UpdateTicketInput{
+		Status:   &newStatus,
+		Priority: &newPrio,
+		Severity: &newSev,
+		Actor:    "acceptor/agent",
+	})
+	if err != nil {
+		t.Fatalf("UpdateTicket: %v", err)
+	}
+	if updated.Priority != "normal" || updated.ProposedPriority != "urgent" {
+		t.Fatalf("updated priority=%q proposed_priority=%q, want normal/urgent", updated.Priority, updated.ProposedPriority)
+	}
+	if updated.Severity != "minor" || updated.ProposedSeverity != "blocker" {
+		t.Fatalf("updated severity=%q proposed_severity=%q, want minor/blocker", updated.Severity, updated.ProposedSeverity)
+	}
+
+	// Verify GetTicket, ListTickets, SearchTickets before and after Reindex.
+	checkQueries := func(phase string) {
+		t.Helper()
+		got, _, err := h.GetTicket(created.ID, "")
+		if err != nil {
+			t.Fatalf("%s GetTicket: %v", phase, err)
+		}
+		if got.Priority != "normal" || got.ProposedPriority != "urgent" || got.Severity != "minor" || got.ProposedSeverity != "blocker" {
+			t.Fatalf("%s GetTicket got %+v", phase, got)
+		}
+
+		listed, err := h.ListTickets(index.ListFilter{Projects: []string{"alpha"}})
+		if err != nil || len(listed) != 1 {
+			t.Fatalf("%s ListTickets: len=%d err=%v", phase, len(listed), err)
+		}
+		if listed[0].Priority != "normal" || listed[0].ProposedPriority != "urgent" || listed[0].Severity != "minor" || listed[0].ProposedSeverity != "blocker" {
+			t.Fatalf("%s ListTickets[0] got %+v", phase, listed[0])
+		}
+
+		searched, err := h.SearchTickets("xylophone", index.ListFilter{Projects: []string{"alpha"}})
+		if err != nil || len(searched) != 1 {
+			t.Fatalf("%s SearchTickets: len=%d err=%v", phase, len(searched), err)
+		}
+		if searched[0].Priority != "normal" || searched[0].ProposedPriority != "urgent" || searched[0].Severity != "minor" || searched[0].ProposedSeverity != "blocker" {
+			t.Fatalf("%s SearchTickets[0] got %+v", phase, searched[0])
+		}
+	}
+
+	checkQueries("before Reindex")
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	checkQueries("after Reindex")
+}

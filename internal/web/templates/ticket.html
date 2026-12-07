@@ -104,10 +104,6 @@
             <div class="detail-id-row">
               <span class="ticket-id">{{.Ticket.ID}}</span>
               <span class="ticket-slug">{{.Ticket.Slug}}</span>
-              <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
-              <span class="kind-chip">{{.Ticket.Kind}}</span>
-              <span class="priority-chip prio-{{.Ticket.Priority}}">priority: {{.Ticket.Priority}}</span>
-              {{if .Ticket.Severity}}<span class="sev-chip sev-{{.Ticket.Severity}}">severity: {{.Ticket.Severity}}</span>{{end}}
             </div>
             <h1>{{.Ticket.Title}}</h1>
           </div>
@@ -137,6 +133,46 @@
         <div class="inspector-card">
           <h3>Ticket Info</h3>
           <dl class="inspector-dl">
+            <dt>Status</dt>
+            <dd><span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span></dd>
+            <dt>Kind</dt>
+            <dd><span class="kind-chip">{{.Ticket.Kind}}</span></dd>
+            <dt>Priority</dt>
+            <dd>
+              {{if and .Ticket.ProposedPriority (ne .Ticket.ProposedPriority .Ticket.Priority)}}
+                <span class="muted">Proposed:</span> <span class="priority-chip prio-{{.Ticket.ProposedPriority}}">{{.Ticket.ProposedPriority}}</span>
+                <span class="muted">&rarr; Accepted:</span> <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+              {{else if .Ticket.ProposedPriority}}
+                <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+                {{if eq .Ticket.Status "open"}}
+                  <span class="muted">(proposed by filer)</span>
+                {{else}}
+                  <span class="muted">(accepted)</span>
+                {{end}}
+              {{else}}
+                <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+              {{end}}
+            </dd>
+            <dt>Severity</dt>
+            <dd>
+              {{if and .Ticket.ProposedSeverity (ne .Ticket.ProposedSeverity .Ticket.Severity)}}
+                <span class="muted">Proposed:</span> <span class="sev-chip sev-{{.Ticket.ProposedSeverity}}">{{.Ticket.ProposedSeverity}}</span>
+                {{if .Ticket.Severity}}
+                  <span class="muted">&rarr; Accepted:</span> <span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>
+                {{end}}
+              {{else if and .Ticket.ProposedSeverity .Ticket.Severity}}
+                <span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>
+                {{if eq .Ticket.Status "open"}}
+                  <span class="muted">(proposed by filer)</span>
+                {{else}}
+                  <span class="muted">(accepted)</span>
+                {{end}}
+              {{else if .Ticket.Severity}}
+                <span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>
+              {{else}}
+                <span class="muted">&mdash;</span>
+              {{end}}
+            </dd>
             <dt>Project</dt>
             <dd><a href="/?project={{.Ticket.Project}}" class="auto-link">{{.Ticket.Project}}</a></dd>
             <dt>Reporter</dt>

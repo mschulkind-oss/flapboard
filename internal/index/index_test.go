@@ -397,3 +397,65 @@ func TestIndexWatchersPersistenceAndEventFilter(t *testing.T) {
 		t.Fatalf("EventsSince ScopeProject leak = %+v, err=%v", replayedScoped, err)
 	}
 }
+
+func TestIndexProposedPriorityAndSeverity(t *testing.T) {
+	dir := t.TempDir()
+	idx, err := Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	tk := model.Ticket{
+		ID:               "TILLR-9",
+		Slug:             "proposed-fields",
+		Project:          "tillr",
+		Kind:             "bug",
+		Title:            "Proposed fields persistence",
+		Body:             "Token quicksilver",
+		Status:           "triaged",
+		Priority:         "low",
+		ProposedPriority: "urgent",
+		Severity:         "papercut",
+		ProposedSeverity: "major",
+		Reporter:         "filer",
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if _, err := idx.UpsertTicketAndEvent(tk, model.Event{
+		Type:      "ticket.created",
+		Project:   tk.Project,
+		TicketID:  tk.ID,
+		DisplayID: tk.DisplayID(),
+		Status:    tk.Status,
+		Kind:      tk.Kind,
+		Actor:     tk.Reporter,
+	}, ""); err != nil {
+		t.Fatalf("UpsertTicketAndEvent: %v", err)
+	}
+
+	got, _, err := idx.GetTicket(tk.ID)
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if got.ProposedPriority != "urgent" || got.ProposedSeverity != "major" || got.Priority != "low" || got.Severity != "papercut" {
+		t.Fatalf("GetTicket mismatch: %+v", got)
+	}
+
+	listed, err := idx.ListTickets(ListFilter{Projects: []string{"tillr"}})
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListTickets: len=%d err=%v", len(listed), err)
+	}
+	if listed[0].ProposedPriority != "urgent" || listed[0].ProposedSeverity != "major" {
+		t.Fatalf("ListTickets mismatch: %+v", listed[0])
+	}
+
+	searched, err := idx.SearchTickets("quicksilver", ListFilter{Projects: []string{"tillr"}})
+	if err != nil || len(searched) != 1 {
+		t.Fatalf("SearchTickets: len=%d err=%v", len(searched), err)
+	}
+	if searched[0].ProposedPriority != "urgent" || searched[0].ProposedSeverity != "major" {
+		t.Fatalf("SearchTickets mismatch: %+v", searched[0])
+	}
+}
