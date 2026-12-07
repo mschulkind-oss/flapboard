@@ -63,6 +63,7 @@ type SidebarData struct {
 
 // FlowOverview summarizes live concourse health and throughput for human operators.
 type FlowOverview struct {
+	ActiveCount     int // open + triaged + in_progress + needs_info
 	WaitingCount    int // open (untriaged)
 	InboxOpen       int
 	InTransitCount  int // triaged + in_progress

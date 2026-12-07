@@ -808,6 +808,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	inTransit := fs.InProgress + fs.Triaged
 	blocked := fs.NeedsInfo + fs.HighUrgent
 	flow := web.FlowOverview{
+		ActiveCount:     fs.Open + fs.Triaged + fs.InProgress + fs.NeedsInfo,
 		WaitingCount:    fs.Open,
 		InboxOpen:       fs.InboxOpen,
 		InTransitCount:  inTransit,
