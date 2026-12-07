@@ -652,3 +652,115 @@ func TestServerReadOnlyMode(t *testing.T) {
 		t.Fatalf("POST /v1/tickets in read-only mode status=%d body=%s", status, raw)
 	}
 }
+
+func TestWebCSSETagAndCacheControl(t *testing.T) {
+	newServerWithDevMode := func(devMode bool) *httptest.Server {
+		t.Helper()
+		dir := t.TempDir()
+		cfg := &config.Config{
+			StoreDir: filepath.Join(dir, "store"),
+			DBPath:   filepath.Join(dir, "flapboard.db"),
+			Tokens:   []config.TokenEntry{{Name: "test", Value: "fb_css_test"}},
+		}
+		st, err := store.NewMarkdownStore(cfg.StoreDir)
+		if err != nil {
+			t.Fatalf("NewMarkdownStore: %v", err)
+		}
+		idx, err := index.Open(cfg.DBPath)
+		if err != nil {
+			t.Fatalf("index.Open: %v", err)
+		}
+		h, err := hub.New(cfg, st, idx)
+		if err != nil {
+			t.Fatalf("hub.New: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+
+		srv, err := New(h, Options{DevMode: devMode})
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
+		ts := httptest.NewServer(srv.Handler())
+		t.Cleanup(ts.Close)
+		return ts
+	}
+
+	// Non-devMode emits strong ETag, Cache-Control, and honors If-None-Match.
+	ts := newServerWithDevMode(false)
+	client := ts.Client()
+
+	resp, err := client.Get(ts.URL + "/static/style.css")
+	if err != nil {
+		t.Fatalf("GET /static/style.css: %v", err)
+	}
+	cssBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK || len(cssBody) == 0 {
+		t.Fatalf("GET /static/style.css status=%d len=%d", resp.StatusCode, len(cssBody))
+	}
+	etag := resp.Header.Get("ETag")
+	if etag == "" || !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) || strings.HasPrefix(etag, `W/`) {
+		t.Fatalf("expected strong ETag, got %q", etag)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "public, max-age=60" {
+		t.Fatalf("Cache-Control = %q, want %q", cc, "public, max-age=60")
+	}
+
+	// Matching If-None-Match returns 304 Not Modified with empty body.
+	for _, inm := range []string{etag, `"other", ` + etag, `*`} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/static/style.css", nil)
+		req.Header.Set("If-None-Match", inm)
+		r304, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET with If-None-Match=%s: %v", inm, err)
+		}
+		b, _ := io.ReadAll(r304.Body)
+		_ = r304.Body.Close()
+		if r304.StatusCode != http.StatusNotModified {
+			t.Fatalf("If-None-Match=%s status=%d, want 304", inm, r304.StatusCode)
+		}
+		if len(b) != 0 {
+			t.Fatalf("If-None-Match=%s expected empty body, got %d bytes", inm, len(b))
+		}
+		if got := r304.Header.Get("ETag"); got != etag {
+			t.Fatalf("304 ETag = %q, want %q", got, etag)
+		}
+		if got := r304.Header.Get("Cache-Control"); got != "public, max-age=60" {
+			t.Fatalf("304 Cache-Control = %q, want %q", got, "public, max-age=60")
+		}
+	}
+
+	// Non-matching If-None-Match returns 200 OK with CSS body.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/static/style.css", nil)
+	req.Header.Set("If-None-Match", `"stale-etag"`)
+	r200, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET with stale If-None-Match: %v", err)
+	}
+	b200, _ := io.ReadAll(r200.Body)
+	_ = r200.Body.Close()
+	if r200.StatusCode != http.StatusOK || !bytes.Equal(b200, cssBody) {
+		t.Fatalf("stale If-None-Match status=%d len=%d (want 200 and full body)", r200.StatusCode, len(b200))
+	}
+
+	// DevMode omits ETag and Cache-Control and does not return 304.
+	devTS := newServerWithDevMode(true)
+	devReq, _ := http.NewRequest(http.MethodGet, devTS.URL+"/static/style.css", nil)
+	devReq.Header.Set("If-None-Match", "*")
+	devResp, err := devTS.Client().Do(devReq)
+	if err != nil {
+		t.Fatalf("GET /static/style.css in devMode: %v", err)
+	}
+	devBody, _ := io.ReadAll(devResp.Body)
+	_ = devResp.Body.Close()
+	if devResp.StatusCode != http.StatusOK || len(devBody) == 0 {
+		t.Fatalf("devMode GET /static/style.css status=%d len=%d", devResp.StatusCode, len(devBody))
+	}
+	if got := devResp.Header.Get("ETag"); got != "" {
+		t.Fatalf("devMode expected no ETag, got %q", got)
+	}
+	if got := devResp.Header.Get("Cache-Control"); got != "" {
+		t.Fatalf("devMode expected no Cache-Control, got %q", got)
+	}
+}

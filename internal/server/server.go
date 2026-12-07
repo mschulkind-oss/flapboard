@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -879,14 +880,38 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleWebCSS(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleWebCSS(w http.ResponseWriter, r *http.Request) {
 	css, err := s.web.ReadCSS()
 	if err != nil {
-		http.NotFound(w, nil)
+		http.NotFound(w, r)
 		return
+	}
+	if !s.opts.DevMode {
+		sum := sha256.Sum256(css)
+		etag := fmt.Sprintf(`"%x"`, sum)
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	_, _ = w.Write(css)
+}
+
+func etagMatches(header, etag string) bool {
+	if strings.TrimSpace(header) == "*" {
+		return true
+	}
+	for _, part := range strings.Split(header, ",") {
+		candidate := strings.TrimSpace(part)
+		candidate = strings.TrimPrefix(candidate, "W/")
+		if candidate == etag {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleWebEvents(w http.ResponseWriter, r *http.Request) {
