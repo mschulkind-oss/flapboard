@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -685,4 +686,104 @@ func TestWatchExcludeActorStreamingAndReconnectCursor(t *testing.T) {
 			t.Fatalf("unexpected stdout: %q", out)
 		}
 	})
+}
+
+func TestCLIWatchersAndCrossProjectWatch(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "test", Value: "fb_cli_watchers"}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	srv, err := server.New(h, server.Options{HeartbeatInterval: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		full := append(append([]string(nil), args...), "--url", ts.URL, "--token", "fb_cli_watchers")
+		code := Run(full, strings.NewReader(""), &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("flapboard %v failed (code %d): %s", args, code, errBuf.String())
+		}
+		return out.String()
+	}
+
+	runCLI("adopt", "proj-a", "--as", "admin")
+	runCLI("adopt", "proj-b", "--as", "admin")
+
+	// File ticket in proj-b as project:proj-a/agent -> auto-watched.
+	out := runCLI("file", "--project", "proj-b", "--kind", "bug", "--title", "CLI watcher bug", "--as", "project:proj-a/agent", "--json")
+	var filed map[string]any
+	if err := json.Unmarshal([]byte(out), &filed); err != nil {
+		t.Fatalf("unmarshal filed: %v", err)
+	}
+	tid := filed["id"].(string)
+
+	// Comment with --no-watch does not add observer.
+	runCLI("comment", tid, "--no-watch", "--body", "Observer note", "--as", "observer")
+
+	// Update --add-watcher and --remove-watcher reflected in flapboard show.
+	runCLI("update", tid, "--add-watcher", "project:proj-c/agent", "--as", "admin")
+	showOut := runCLI("show", tid, "--comments=false")
+	if !strings.Contains(showOut, "Watchers: project:proj-a/agent, project:proj-c/agent") {
+		t.Fatalf("show missing expected Watchers line:\n%s", showOut)
+	}
+	if strings.Contains(showOut, "observer") {
+		t.Fatalf("show should not include --no-watch observer:\n%s", showOut)
+	}
+	runCLI("update", tid, "--remove-watcher", "project:proj-c/agent", "--as", "admin")
+
+	// Start cross-project watch with --project proj-a --watcher project:proj-a/agent --exclude-actor project:proj-a/agent --once --json.
+	var watchOut, watchErr bytes.Buffer
+	watchDone := make(chan int, 1)
+	go func() {
+		watchDone <- Run([]string{
+			"watch", "--url", ts.URL, "--token", "fb_cli_watchers",
+			"--project", "proj-a",
+			"--watcher", "project:proj-a/agent",
+			"--exclude-actor", "project:proj-a/agent",
+			"--since", "0",
+			"--once", "--json",
+		}, strings.NewReader(""), &watchOut, &watchErr)
+	}()
+
+	// Wait briefly until the watcher connects, then comment as proj-b/agent.
+	time.Sleep(50 * time.Millisecond)
+	runCLI("comment", tid, "--body", "Reply from proj-b", "--as", "project:proj-b/agent")
+
+	select {
+	case code := <-watchDone:
+		if code != 0 {
+			t.Fatalf("watch exited %d: %s", code, watchErr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for cross-project watch --once; stderr=%s", watchErr.String())
+	}
+
+	got := watchOut.String()
+	if !strings.Contains(got, `"type":"comment.created"`) || !strings.Contains(got, tid) {
+		t.Fatalf("expected comment.created for %s, got %q", tid, got)
+	}
+	if strings.Contains(got, `"actor":"project:proj-a/agent"`) {
+		t.Fatalf("self-echo should have been excluded, got %q", got)
+	}
 }

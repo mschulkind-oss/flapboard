@@ -2,6 +2,7 @@ package index
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -311,5 +312,88 @@ func TestCoveringIndexesAndQueryPlans(t *testing.T) {
 	listed, err := idx.ListTickets(ListFilter{Projects: []string{"alpha"}, Statuses: []string{"open"}})
 	if err != nil || len(listed) != 5 {
 		t.Fatalf("ListTickets(alpha,open) len=%d, err=%v", len(listed), err)
+	}
+}
+
+func TestIndexWatchersPersistenceAndEventFilter(t *testing.T) {
+	idx, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	tk := model.Ticket{
+		ID:        "BETA-1",
+		Slug:      "cross-proj-watcher",
+		Project:   "beta",
+		Kind:      "bug",
+		Title:     "Watcher search target",
+		Body:      "Body text for watcher test",
+		Status:    "open",
+		Priority:  "normal",
+		Reporter:  "project:alpha/agent",
+		Watchers:  []string{"project:alpha/agent", "project:beta/agent"},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	ev, err := idx.UpsertTicketAndEvent(tk, model.Event{
+		Type:      "ticket.created",
+		Project:   tk.Project,
+		TicketID:  tk.ID,
+		DisplayID: tk.DisplayID(),
+		Status:    tk.Status,
+		Kind:      tk.Kind,
+		Actor:     tk.Reporter,
+		Watchers:  tk.Watchers,
+	}, "")
+	if err != nil {
+		t.Fatalf("UpsertTicketAndEvent: %v", err)
+	}
+	if !slices.Equal(ev.Watchers, tk.Watchers) {
+		t.Fatalf("event watchers = %v, want %v", ev.Watchers, tk.Watchers)
+	}
+
+	got, _, err := idx.GetTicket(tk.ID)
+	if err != nil || !slices.Equal(got.Watchers, tk.Watchers) {
+		t.Fatalf("GetTicket watchers = %v, want %v (err=%v)", got.Watchers, tk.Watchers, err)
+	}
+	listed, err := idx.ListTickets(ListFilter{Projects: []string{"beta"}})
+	if err != nil || len(listed) != 1 || !slices.Equal(listed[0].Watchers, tk.Watchers) {
+		t.Fatalf("ListTickets watchers = %+v, err=%v", listed, err)
+	}
+	searched, err := idx.SearchTickets("Watcher", ListFilter{Projects: []string{"beta"}})
+	if err != nil || len(searched) != 1 || !slices.Equal(searched[0].Watchers, tk.Watchers) {
+		t.Fatalf("SearchTickets watchers = %+v, err=%v", searched, err)
+	}
+
+	// EventsSince preserves ev.Watchers and applies EventFilter OR/AND semantics.
+	replayed, err := idx.EventsSince(0, EventFilter{
+		Projects: []string{"alpha"},
+		Watchers: []string{"project:alpha/agent"},
+		Statuses: []string{"open"},
+	})
+	if err != nil || len(replayed) != 1 || !slices.Equal(replayed[0].Watchers, tk.Watchers) {
+		t.Fatalf("EventsSince OR match = %+v, err=%v", replayed, err)
+	}
+
+	// Statuses remain an AND filter even when Projects and Watchers are ORed.
+	replayedClosed, err := idx.EventsSince(0, EventFilter{
+		Projects: []string{"alpha"},
+		Watchers: []string{"project:alpha/agent"},
+		Statuses: []string{"closed"},
+	})
+	if err != nil || len(replayedClosed) != 0 {
+		t.Fatalf("EventsSince status AND filter = %+v, err=%v", replayedClosed, err)
+	}
+
+	// ScopeProject remains a strict AND filter so ?watcher=... cannot leak cross-project events.
+	replayedScoped, err := idx.EventsSince(0, EventFilter{
+		Projects:     []string{"alpha"},
+		Watchers:     []string{"project:alpha/agent"},
+		ScopeProject: "alpha",
+	})
+	if err != nil || len(replayedScoped) != 0 {
+		t.Fatalf("EventsSince ScopeProject leak = %+v, err=%v", replayedScoped, err)
 	}
 }

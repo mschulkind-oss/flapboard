@@ -548,6 +548,7 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	replyTo := fs.String("reply-to", "", "parent comment ID to reply to (e.g. c1)")
 	body := fs.String("body", "", "comment Markdown body")
 	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
+	noWatch := fs.Bool("no-watch", false, "do not auto-add actor to ticket watchers")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(flagArgs); err != nil {
@@ -568,9 +569,12 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if err != nil {
 		return err
 	}
-	payload := map[string]string{"body": bodyText}
+	payload := map[string]any{"body": bodyText}
 	if strings.TrimSpace(*replyTo) != "" {
 		payload["parent_id"] = strings.TrimSpace(*replyTo)
+	}
+	if *noWatch {
+		payload["no_watch"] = true
 	}
 	var out model.Comment
 	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/comments", payload, *idemKey, &out); err != nil {
@@ -686,6 +690,9 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	_, _ = fmt.Fprintf(stdout, "Reporter: %s\n", detail.Reporter)
 	if detail.Assignee != "" {
 		_, _ = fmt.Fprintf(stdout, "Assignee: %s\n", detail.Assignee)
+	}
+	if len(detail.Watchers) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Watchers: %s\n", strings.Join(detail.Watchers, ", "))
 	}
 	if len(detail.Labels) > 0 {
 		_, _ = fmt.Fprintf(stdout, "Labels:   %s\n", strings.Join(detail.Labels, ", "))
@@ -837,9 +844,11 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	body := fs.String("body", "", "new body")
 	bodyFile := fs.String("body-file", "", "read new body from file ('-' for stdin)")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var addLabels, rmLabels stringSlice
+	var addLabels, rmLabels, addWatchers, rmWatchers stringSlice
 	fs.Var(&addLabels, "add-label", "label to add (repeatable)")
 	fs.Var(&rmLabels, "remove-label", "label to remove (repeatable)")
+	fs.Var(&addWatchers, "add-watcher", "watcher actor to add (repeatable)")
+	fs.Var(&rmWatchers, "remove-watcher", "watcher actor to remove (repeatable)")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
@@ -881,6 +890,12 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	if len(rmLabels) > 0 {
 		payload["remove_labels"] = []string(rmLabels)
+	}
+	if len(addWatchers) > 0 {
+		payload["add_watchers"] = []string(addWatchers)
+	}
+	if len(rmWatchers) > 0 {
+		payload["remove_watchers"] = []string(rmWatchers)
 	}
 
 	c, err := newClient(*baseURL, *token, *actor)
@@ -1149,8 +1164,9 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'")
 	once := fs.Bool("once", false, "exit after first matching event")
 	asJSON := fs.Bool("json", false, "output NDJSON")
-	var projects, tickets, statuses, kinds, types, excludeActors stringSlice
+	var projects, watchers, tickets, statuses, kinds, types, excludeActors stringSlice
 	fs.Var(&projects, "project", "project filter (repeatable)")
+	fs.Var(&watchers, "watcher", "watcher actor filter (repeatable; ORed with --project when both are given)")
 	fs.Var(&tickets, "ticket", "ticket ID filter (repeatable)")
 	fs.Var(&statuses, "status", "status filter (repeatable)")
 	fs.Var(&kinds, "kind", "kind filter (repeatable)")
@@ -1163,6 +1179,9 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	q := url.Values{}
 	for _, v := range projects {
 		q.Add("project", v)
+	}
+	for _, v := range watchers {
+		q.Add("watcher", v)
 	}
 	for _, v := range tickets {
 		q.Add("ticket", v)

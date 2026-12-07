@@ -114,6 +114,7 @@ type Ticket struct {
 	Labels      []string          `yaml:"labels,omitempty" json:"labels"`
 	Reporter    string            `yaml:"reporter" json:"reporter"`
 	Assignee    string            `yaml:"assignee,omitempty" json:"assignee,omitempty"`
+	Watchers    []string          `yaml:"watchers,omitempty" json:"watchers,omitempty"`
 	Context     map[string]string `yaml:"context,omitempty" json:"context,omitempty"`
 	ExternalRef *ExternalRef      `yaml:"external_ref,omitempty" json:"external_ref,omitempty"`
 	CreatedAt   time.Time         `yaml:"created_at" json:"created_at"`
@@ -174,6 +175,7 @@ type Event struct {
 	Status    string         `json:"status,omitempty"`
 	Kind      string         `json:"kind,omitempty"`
 	Actor     string         `json:"actor"`
+	Watchers  []string       `json:"watchers,omitempty"`
 	Timestamp time.Time      `json:"timestamp"`
 	Payload   map[string]any `json:"payload,omitempty"`
 }

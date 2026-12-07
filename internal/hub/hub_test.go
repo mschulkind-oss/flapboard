@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -232,5 +233,84 @@ func TestHubThreadedCommentsAndProjectMetadata(t *testing.T) {
 	_, reopened, err := h.SetCommentResolved(tk.ID, c2.ID, ResolveCommentInput{Resolved: false, Actor: "a"})
 	if err != nil || reopened.Resolved {
 		t.Fatalf("SetCommentResolved false: %+v err=%v", reopened, err)
+	}
+}
+
+func TestHubWatchersAutoWatchAndExplicitUpdate(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "test", Value: "secret"}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "alpha", Actor: "admin"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+
+	// Filing auto-adds reporter to Watchers.
+	tk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "alpha",
+		Kind:    "bug",
+		Title:   "Auto-watch check",
+		Actor:   "project:beta/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	if !slices.Equal(tk.Watchers, []string{"project:beta/agent"}) {
+		t.Fatalf("CreateTicket watchers = %v, want [project:beta/agent]", tk.Watchers)
+	}
+
+	// Commenting auto-adds author; commenting with NoWatch does not.
+	tk, _, _, err = h.AddComment(tk.ID, AddCommentInput{Body: "Triaging", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	if !slices.Equal(tk.Watchers, []string{"project:beta/agent", "project:alpha/agent"}) {
+		t.Fatalf("AddComment watchers = %v", tk.Watchers)
+	}
+
+	tk, _, _, err = h.AddComment(tk.ID, AddCommentInput{Body: "Drive-by note", Actor: "observer", NoWatch: true})
+	if err != nil {
+		t.Fatalf("AddComment no_watch: %v", err)
+	}
+	if slices.Contains(tk.Watchers, "observer") {
+		t.Fatalf("expected observer not to be added with NoWatch=true, got %v", tk.Watchers)
+	}
+
+	// Explicit add/remove watchers.
+	tk, err = h.UpdateTicket(tk.ID, UpdateTicketInput{
+		AddWatchers:    []string{"project:gamma/agent"},
+		RemoveWatchers: []string{"project:beta/agent"},
+		Actor:          "project:alpha/agent",
+	})
+	if err != nil {
+		t.Fatalf("UpdateTicket watchers: %v", err)
+	}
+	if !slices.Equal(tk.Watchers, []string{"project:alpha/agent", "project:gamma/agent"}) {
+		t.Fatalf("UpdateTicket watchers = %v", tk.Watchers)
+	}
+
+	// Reindex preserves watchers from canonical Markdown frontmatter.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	reloaded, _, err := h.GetTicket(tk.ID, "")
+	if err != nil || !slices.Equal(reloaded.Watchers, []string{"project:alpha/agent", "project:gamma/agent"}) {
+		t.Fatalf("after Reindex watchers = %v, err=%v", reloaded.Watchers, err)
 	}
 }

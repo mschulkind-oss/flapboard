@@ -36,23 +36,26 @@ type CreateTicketInput struct {
 
 // UpdateTicketInput holds partial update fields for a ticket.
 type UpdateTicketInput struct {
-	Status       *string
-	Priority     *string
-	Severity     *string
-	Assignee     *string
-	Title        *string
-	Slug         *string
-	Body         *string
-	AddLabels    []string
-	RemoveLabels []string
-	Actor        string
-	ScopeProject string
+	Status         *string
+	Priority       *string
+	Severity       *string
+	Assignee       *string
+	Title          *string
+	Slug           *string
+	Body           *string
+	AddLabels      []string
+	RemoveLabels   []string
+	AddWatchers    []string
+	RemoveWatchers []string
+	Actor          string
+	ScopeProject   string
 }
 
 // AddCommentInput holds parameters for appending a comment (optionally replying to a parent comment).
 type AddCommentInput struct {
 	Body           string
 	ParentID       string
+	NoWatch        bool
 	Actor          string
 	IdempotencyKey string
 	ScopeProject   string
@@ -236,6 +239,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Labels:   dedupeStrings(in.Labels),
 		Reporter: in.Actor,
 		Assignee: in.Assignee,
+		Watchers: dedupeStrings([]string{in.Actor}),
 		Context:  in.Context,
 	})
 	if err != nil {
@@ -250,6 +254,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Status:    created.Status,
 		Kind:      created.Kind,
 		Actor:     in.Actor,
+		Watchers:  created.Watchers,
 		Payload: map[string]any{
 			"title":    created.Title,
 			"priority": created.Priority,
@@ -322,6 +327,24 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 			}
 			t.Labels = filtered
 		}
+		if len(in.AddWatchers) > 0 {
+			t.Watchers = dedupeStrings(append(t.Watchers, in.AddWatchers...))
+		}
+		if len(in.RemoveWatchers) > 0 {
+			rm := make([]string, 0, len(in.RemoveWatchers))
+			for _, w := range in.RemoveWatchers {
+				if trimmed := strings.TrimSpace(w); trimmed != "" {
+					rm = append(rm, trimmed)
+				}
+			}
+			var filtered []string
+			for _, w := range t.Watchers {
+				if !slices.Contains(rm, w) {
+					filtered = append(filtered, w)
+				}
+			}
+			t.Watchers = filtered
+		}
 		return nil
 	})
 	if err != nil {
@@ -344,6 +367,7 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		Status:    updated.Status,
 		Kind:      updated.Kind,
 		Actor:     in.Actor,
+		Watchers:  updated.Watchers,
 		Payload:   payload,
 	}, "")
 	if err != nil {
@@ -381,7 +405,7 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		}
 	}
 
-	updated, comment, err := h.store.AddComment(existing.ID, in.Actor, in.Body, in.ParentID)
+	updated, comment, err := h.store.AddCommentWithWatch(existing.ID, in.Actor, in.Body, in.ParentID, !in.NoWatch)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, err
 	}
@@ -404,6 +428,7 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		Status:    updated.Status,
 		Kind:      updated.Kind,
 		Actor:     in.Actor,
+		Watchers:  updated.Watchers,
 		Payload:   payload,
 	}, in.IdempotencyKey)
 	if err != nil {
@@ -449,6 +474,7 @@ func (h *Hub) SetCommentResolved(ticketID, commentID string, in ResolveCommentIn
 		Status:    updated.Status,
 		Kind:      updated.Kind,
 		Actor:     in.Actor,
+		Watchers:  updated.Watchers,
 		Payload:   payload,
 	})
 	if err != nil {
@@ -691,6 +717,7 @@ func (h *Hub) MoveTicket(id string, in MoveTicketInput) (string, model.Ticket, e
 		Status:    moved.Status,
 		Kind:      moved.Kind,
 		Actor:     in.Actor,
+		Watchers:  moved.Watchers,
 		Payload: map[string]any{
 			"from_id":      oldID,
 			"to_id":        moved.ID,

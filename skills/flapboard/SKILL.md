@@ -115,10 +115,11 @@ After checking in — and **every time a session starts or resumes after backgro
 
 - **In Pi (preferred):** launch a one-shot SSE watcher with `background_task` (`action: "start"`, `completionPolicy: "wake"`):
   ```bash
-  flapboard watch --project <slug> --once --json
+  flapboard watch --project <slug> --watcher project:<slug>/agent --exclude-actor project:<slug>/agent --once --json
   ```
-  - **Zero polling, ~0% CPU:** holds one quiet SSE stream until an event hits `<slug>`.
-  - **Auto-wake loop:** when an event arrives, `--once` prints the NDJSON event and exits, waking the session automatically. Handle the event using the lifecycle table above, then immediately start `flapboard watch --project <slug> --once --json` again for the next event.
+  - **Zero polling, ~0% CPU:** holds one quiet SSE stream until a matching event arrives.
+  - **Project + cross-project coverage in one stream:** when both `--project` and `--watcher` are supplied, they are ORed — you receive incoming events on `<slug>` **and** comment/status notifications on any cross-project ticket you watch (auto-added when you file or comment), while `--exclude-actor` filters out your own writes.
+  - **Auto-wake loop:** when an event arrives, `--once` prints the NDJSON event and exits, waking the session automatically. Handle the event using the lifecycle table above, then immediately start `flapboard watch --project <slug> --watcher project:<slug>/agent --exclude-actor project:<slug>/agent --once --json` again for the next event.
   - **Resume-safe:** whenever a session is resumed or compacted and prior background tasks are gone, check active background tasks and restart the watcher immediately.
 
 ### 7. Report Check-In Summary
@@ -127,7 +128,7 @@ End with a brief status summary (always citing tickets as `<ID>-<slug>`):
 - Project `<slug>`: adopted / already registered / metadata updated.
 - `inbox` drained: count and `<ID>-<slug>`s moved (or none).
 - Open tickets reviewed: lifecycle transition taken (`triaged` / `in_progress` / `needs_info` / `resolved`), threads replied to/resolved, and where accepted items were absorbed.
-- Background watcher: running (`flapboard watch --project <slug> --once --json`).
+- Background watcher: running (`flapboard watch --project <slug> --watcher project:<slug>/agent --exclude-actor project:<slug>/agent --once --json`).
 - `AGENTS.md`: updated or already wired.
 
 ---
@@ -153,16 +154,20 @@ End with a brief status summary (always citing tickets as `<ID>-<slug>`):
   ```bash
   flapboard update <ID> --slug clearer-short-slug --as project:<repo>/agent
   ```
-- **Branching discussions** (arbitrary depth, resolvable & reopenable):
+- **Branching discussions & watchers** (arbitrary depth, resolvable & reopenable; filing/commenting auto-adds `--as` to `watchers` unless `--no-watch` is passed):
   ```bash
   flapboard show <ID> [--thread <cid>]
   flapboard comment <ID> --body "..." --as project:<repo>/agent
+  flapboard comment <ID> --no-watch --body "..." --as project:<repo>/agent
   flapboard comment <ID> --reply-to c1 --body "..." --as project:<repo>/agent
   flapboard comment resolve <ID> c2 --as project:<repo>/agent
   flapboard comment reopen <ID> c2 --as project:<repo>/agent
+  flapboard update <ID> --add-watcher project:<other>/agent --as project:<repo>/agent
+  flapboard update <ID> --remove-watcher project:<repo>/agent --as project:<repo>/agent
   ```
-- **Watch live updates** (SSE + gapless catch-up):
+- **Watch live updates** (SSE + gapless catch-up; `--project` and `--watcher` are ORed when both are given):
   ```bash
+  flapboard watch --project <slug> --watcher project:<slug>/agent --exclude-actor project:<slug>/agent --once --json
   flapboard watch --project <project> --status open --json
   flapboard watch --ticket <ID> --once --json
   ```

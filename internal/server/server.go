@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -184,6 +185,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleListTickets)))
 	s.mux.Handle("GET /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleGetTicket)))
 	s.mux.Handle("PATCH /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateTicket)))
+	s.mux.Handle("POST /v1/tickets/{id}/watchers", s.requireAuth(http.HandlerFunc(s.handleAddWatchers)))
+	s.mux.Handle("DELETE /v1/tickets/{id}/watchers", s.requireAuth(http.HandlerFunc(s.handleRemoveWatchers)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
 	s.mux.Handle("PATCH /v1/tickets/{id}/comments/{cid}", s.requireAuth(http.HandlerFunc(s.handleUpdateComment)))
@@ -465,15 +468,17 @@ func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateTicketReq struct {
-	Status       *string  `json:"status"`
-	Priority     *string  `json:"priority"`
-	Severity     *string  `json:"severity"`
-	Assignee     *string  `json:"assignee"`
-	Title        *string  `json:"title"`
-	Slug         *string  `json:"slug"`
-	Body         *string  `json:"body"`
-	AddLabels    []string `json:"add_labels"`
-	RemoveLabels []string `json:"remove_labels"`
+	Status         *string  `json:"status"`
+	Priority       *string  `json:"priority"`
+	Severity       *string  `json:"severity"`
+	Assignee       *string  `json:"assignee"`
+	Title          *string  `json:"title"`
+	Slug           *string  `json:"slug"`
+	Body           *string  `json:"body"`
+	AddLabels      []string `json:"add_labels"`
+	RemoveLabels   []string `json:"remove_labels"`
+	AddWatchers    []string `json:"add_watchers"`
+	RemoveWatchers []string `json:"remove_watchers"`
 }
 
 func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
@@ -487,17 +492,107 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
-		Status:       req.Status,
-		Priority:     req.Priority,
-		Severity:     req.Severity,
-		Assignee:     req.Assignee,
-		Title:        req.Title,
-		Slug:         req.Slug,
-		Body:         req.Body,
-		AddLabels:    req.AddLabels,
-		RemoveLabels: req.RemoveLabels,
+		Status:         req.Status,
+		Priority:       req.Priority,
+		Severity:       req.Severity,
+		Assignee:       req.Assignee,
+		Title:          req.Title,
+		Slug:           req.Slug,
+		Body:           req.Body,
+		AddLabels:      req.AddLabels,
+		RemoveLabels:   req.RemoveLabels,
+		AddWatchers:    req.AddWatchers,
+		RemoveWatchers: req.RemoveWatchers,
+		Actor:          actor,
+		ScopeProject:   s.scopeProject(r),
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "update_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ticketResponse(updated))
+}
+
+type watchersReq struct {
+	Watcher  string   `json:"watcher"`
+	Watchers []string `json:"watchers"`
+}
+
+func collectWatchersFromReq(req watchersReq) []string {
+	var out []string
+	if w := strings.TrimSpace(req.Watcher); w != "" {
+		out = append(out, w)
+	}
+	for _, w := range req.Watchers {
+		if trimmed := strings.TrimSpace(w); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func (s *Server) handleAddWatchers(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	var req watchersReq
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+	}
+	watchers := collectWatchersFromReq(req)
+	if len(watchers) == 0 {
+		watchers = []string{actor}
+	}
+	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
+		AddWatchers:  watchers,
 		Actor:        actor,
 		ScopeProject: s.scopeProject(r),
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "update_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ticketResponse(updated))
+}
+
+func (s *Server) handleRemoveWatchers(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	var watchers []string
+	for _, qv := range r.URL.Query()["watcher"] {
+		if trimmed := strings.TrimSpace(qv); trimmed != "" {
+			watchers = append(watchers, trimmed)
+		}
+	}
+	if r.Body != nil {
+		var req watchersReq
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+		watchers = append(watchers, collectWatchersFromReq(req)...)
+	}
+	if len(watchers) == 0 {
+		watchers = []string{actor}
+	}
+	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
+		RemoveWatchers: watchers,
+		Actor:          actor,
+		ScopeProject:   s.scopeProject(r),
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
@@ -550,6 +645,7 @@ func (s *Server) handleMoveTicket(w http.ResponseWriter, r *http.Request) {
 type addCommentReq struct {
 	Body     string `json:"body"`
 	ParentID string `json:"parent_id"`
+	NoWatch  bool   `json:"no_watch"`
 }
 
 func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
@@ -565,6 +661,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 	_, comment, replayed, err := s.hub.AddComment(r.PathValue("id"), hub.AddCommentInput{
 		Body:           req.Body,
 		ParentID:       req.ParentID,
+		NoWatch:        req.NoWatch,
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		ScopeProject:   s.scopeProject(r),
@@ -646,12 +743,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	ef := index.EventFilter{
 		Projects: q["project"],
+		Watchers: q["watcher"],
 		Tickets:  q["ticket"],
 		Statuses: q["status"],
 		Kinds:    q["kind"],
 		Types:    q["type"],
 	}
 	if scope := s.scopeProject(r); scope != "" {
+		ef.ScopeProject = scope
 		ef.Projects = []string{scope}
 	}
 
@@ -1115,6 +1214,10 @@ func ticketResponse(t model.Ticket) map[string]any {
 	if aliases == nil {
 		aliases = []string{}
 	}
+	watchers := t.Watchers
+	if watchers == nil {
+		watchers = []string{}
+	}
 	return map[string]any{
 		"id":           t.ID,
 		"slug":         t.Slug,
@@ -1129,6 +1232,7 @@ func ticketResponse(t model.Ticket) map[string]any {
 		"labels":       labels,
 		"reporter":     t.Reporter,
 		"assignee":     t.Assignee,
+		"watchers":     watchers,
 		"context":      t.Context,
 		"external_ref": t.ExternalRef,
 		"created_at":   t.CreatedAt,

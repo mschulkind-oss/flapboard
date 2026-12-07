@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -432,6 +433,12 @@ func (s *MarkdownStore) UpdateTicket(id string, mutate func(t *model.Ticket) err
 
 // AddComment appends a comment file under comments/ (optionally replying to parentID) and bumps ticket.UpdatedAt.
 func (s *MarkdownStore) AddComment(ticketID, author, body, parentID string) (model.Ticket, model.Comment, error) {
+	return s.AddCommentWithWatch(ticketID, author, body, parentID, false)
+}
+
+// AddCommentWithWatch appends a comment file under comments/, bumps ticket.UpdatedAt,
+// and optionally auto-adds author to ticket.Watchers in ticket.md.
+func (s *MarkdownStore) AddCommentWithWatch(ticketID, author, body, parentID string, autoWatch bool) (model.Ticket, model.Comment, error) {
 	canonical, _, _, err := model.ParseTicketID(ticketID)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
@@ -504,6 +511,9 @@ func (s *MarkdownStore) AddComment(ticketID, author, body, parentID string) (mod
 	}
 
 	t.UpdatedAt = now
+	if autoWatch && strings.TrimSpace(author) != "" && !slices.Contains(t.Watchers, author) {
+		t.Watchers = append(t.Watchers, author)
+	}
 	tdata, err := marshalTicketMarkdown(t)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err

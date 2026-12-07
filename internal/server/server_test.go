@@ -764,3 +764,134 @@ func TestWebCSSETagAndCacheControl(t *testing.T) {
 		t.Fatalf("devMode expected no Cache-Control, got %q", got)
 	}
 }
+
+func TestServerWatchersEndpointsAndCrossProjectSSE(t *testing.T) {
+	ts, tok, _ := newTestServer(t, false)
+	client := ts.Client()
+
+	// Adopt proj-a and proj-b.
+	for _, slug := range []string{"proj-a", "proj-b"} {
+		st, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", tok, "admin", "", map[string]any{"slug": slug})
+		if st != http.StatusCreated {
+			t.Fatalf("adopt %s status=%d body=%s", slug, st, raw)
+		}
+	}
+
+	// proj-a/agent files a ticket in proj-b -> auto-watched by project:proj-a/agent.
+	st, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", tok, "project:proj-a/agent", "", map[string]any{
+		"project": "proj-b",
+		"kind":    "bug",
+		"title":   "Cross-project watcher ticket",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create ticket status=%d body=%s", st, raw)
+	}
+	created := decodeJSONMap(t, raw)
+	tid := created["id"].(string)
+
+	// Comment with no_watch=true does not add observer.
+	st, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/"+tid+"/comments", tok, "observer", "", map[string]any{
+		"body":     "Silent comment",
+		"no_watch": true,
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("comment no_watch status=%d body=%s", st, raw)
+	}
+
+	// POST /v1/tickets/{id}/watchers adds watcher, DELETE removes watcher.
+	st, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/"+tid+"/watchers", tok, "admin", "", map[string]any{
+		"watcher": "project:proj-c/agent",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("POST watchers status=%d body=%s", st, raw)
+	}
+	if !strings.Contains(string(raw), "project:proj-c/agent") {
+		t.Fatalf("expected project:proj-c/agent in watchers response: %s", raw)
+	}
+
+	st, raw = doReq(t, client, http.MethodDelete, ts.URL+"/v1/tickets/"+tid+"/watchers?watcher=project:proj-c/agent", tok, "admin", "", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE watchers status=%d body=%s", st, raw)
+	}
+	if strings.Contains(string(raw), "project:proj-c/agent") || strings.Contains(string(raw), "observer") {
+		t.Fatalf("unexpected watcher still present: %s", raw)
+	}
+
+	// Web UI ticket detail inspector displays Watchers.
+	uiResp, err := client.Get(ts.URL + "/tickets/" + tid)
+	if err != nil {
+		t.Fatalf("GET /tickets/%s: %v", tid, err)
+	}
+	uiBody, _ := io.ReadAll(uiResp.Body)
+	_ = uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiBody), "Watchers") || !strings.Contains(string(uiBody), "project:proj-a/agent") {
+		t.Fatalf("Web UI missing Watchers inspector: status=%d body=%s", uiResp.StatusCode, uiBody)
+	}
+
+	// SSE with ?project=proj-a&watcher=project:proj-a/agent receives cross-project comment on proj-b!
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sseReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events?project=proj-a&watcher=project:proj-a/agent&since=0", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+tok)
+	sseResp, err := client.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /v1/events: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+
+	// Trigger a comment from proj-b/agent on the proj-b ticket watched by proj-a/agent.
+	st, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/"+tid+"/comments", tok, "project:proj-b/agent", "", map[string]any{
+		"body": "Fixed on main",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("proj-b comment status=%d body=%s", st, raw)
+	}
+
+	sc := bufio.NewScanner(sseResp.Body)
+	foundCrossProject := false
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"type":"comment.created"`) && strings.Contains(line, tid) {
+			foundCrossProject = true
+			break
+		}
+	}
+	if !foundCrossProject {
+		t.Fatalf("expected cross-project comment.created event for %s on SSE stream", tid)
+	}
+
+	// Trusted-proxy X-Scope-Project=proj-a must NOT leak proj-b events even with ?watcher=project:proj-a/agent.
+	tsScoped, scopedTok, _ := newTestServer(t, true)
+	scopedClient := tsScoped.Client()
+	for _, slug := range []string{"proj-a", "proj-b"} {
+		st, _ = doReq(t, scopedClient, http.MethodPost, tsScoped.URL+"/v1/projects", scopedTok, "admin", "", map[string]any{"slug": slug})
+		if st != http.StatusCreated {
+			t.Fatalf("adopt scoped %s status=%d", slug, st)
+		}
+	}
+	st, _ = doReq(t, scopedClient, http.MethodPost, tsScoped.URL+"/v1/tickets", scopedTok, "project:proj-a/agent", "", map[string]any{
+		"project": "proj-b",
+		"kind":    "bug",
+		"title":   "Scoped leak check",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create scoped proj-b ticket status=%d", st)
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel2()
+	scopedReq, _ := http.NewRequestWithContext(ctx2, http.MethodGet, tsScoped.URL+"/v1/events?watcher=project:proj-a/agent&since=0", nil)
+	scopedReq.Header.Set("Authorization", "Bearer "+scopedTok)
+	scopedReq.Header.Set("X-Scope-Project", "proj-a")
+	scopedResp, err := scopedClient.Do(scopedReq)
+	if err != nil {
+		t.Fatalf("scoped GET /v1/events: %v", err)
+	}
+	defer func() { _ = scopedResp.Body.Close() }()
+	sc2 := bufio.NewScanner(scopedResp.Body)
+	for sc2.Scan() {
+		line := sc2.Text()
+		if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"project":"proj-b"`) {
+			t.Fatalf("trusted-proxy X-Scope-Project leaked cross-project watcher event: %s", line)
+		}
+	}
+}
