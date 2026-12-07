@@ -10,4 +10,4 @@
 - **Route from `inbox`:** Use `flapboard move <id> --to <project>` to move triaged tickets from `inbox` (or another project); previous IDs stay resolvable as aliases.
 - **Always attribute writes:** Pass `--as project:<repo>/agent` (or set `FLAPBOARD_ACTOR`) on `file`, `comment`, `update`, `adopt`, `projects update`, and `move`.
 - **Forgiving IDs:** Ticket IDs display as `<PROJECT>-<N>-<slug>` (e.g., `TILLR-14-sse-reconnect-drops`); CLI lookups accept `TILLR-14` (case-insensitive), the full slugged ID, or any prior alias.
-- Read the `flapboard` skill for full command patterns (`projects`, `adopt`, `file`, `move`, `comment`, `show`, `list`, `search`, `update`, `watch`).
+- Read the `flapboard` skill for full command patterns (`projects`, `adopt`, `file`, `move`, `comment`, `show`, `list`, `search`, `update`, `watch`), and `flapboard-triage` when onboarding a repository or triaging/absorbing incoming tickets into repo docs.
