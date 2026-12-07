@@ -127,3 +127,37 @@ func TestRenderer_ConcurrentRenderNonDevMode(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRenderer_IncludesLogoWiggleInteraction(t *testing.T) {
+	r := NewRenderer(false, "")
+
+	var boardBuf bytes.Buffer
+	if err := r.RenderBoard(&boardBuf, BoardData{}); err != nil {
+		t.Fatalf("RenderBoard: %v", err)
+	}
+	var ticketBuf bytes.Buffer
+	if err := r.RenderTicket(&ticketBuf, model.Ticket{ID: "PROJ-1", Project: "proj", Title: "t"}, nil, nil, nil); err != nil {
+		t.Fatalf("RenderTicket: %v", err)
+	}
+
+	for name, html := range map[string]string{
+		"board.html":  boardBuf.String(),
+		"ticket.html": ticketBuf.String(),
+	} {
+		for _, want := range []string{`class="logo"`, `querySelectorAll(".flap")`, `pointermove`, `pointerleave`, `prefers-reduced-motion`} {
+			if !strings.Contains(html, want) {
+				t.Errorf("%s missing %q", name, want)
+			}
+		}
+	}
+
+	css, err := r.ReadCSS()
+	if err != nil {
+		t.Fatalf("ReadCSS: %v", err)
+	}
+	for _, want := range []string{`.flap {`, `will-change: transform;`, `prefers-reduced-motion`} {
+		if !strings.Contains(string(css), want) {
+			t.Errorf("style.css missing %q", want)
+		}
+	}
+}
