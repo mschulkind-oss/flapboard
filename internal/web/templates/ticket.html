@@ -198,10 +198,206 @@
       const dot = document.getElementById("live-dot");
       const label = document.getElementById("live-label");
       if (!window.EventSource) return;
-      const es = new EventSource("/ui/events?ticket={{.Ticket.ID}}");
-      es.onopen = () => { dot.classList.add("connected"); label.textContent = "LIVE"; };
-      es.onerror = () => { dot.classList.remove("connected"); label.textContent = "RECONNECTING"; };
-      es.addEventListener("change", () => { window.location.reload(); });
+
+      const TICKET_ID = "{{.Ticket.ID}}";
+      const CHANNEL_NAME = "flapboard-sse";
+      const LEASE_KEY = "flapboard.sse.leader";
+      const LEASE_TTL_MS = 6000;
+      const HEARTBEAT_MS = 2000;
+      const TAB_ID = Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
+
+      let es = null;
+      let bc = null;
+      let timer = null;
+      let isLeader = false;
+      let curState = "connecting";
+      let closed = false;
+
+      function setUI(state) {
+        curState = state;
+        if (!dot || !label) return;
+        if (state === "open") {
+          dot.classList.add("connected");
+          label.textContent = "LIVE";
+        } else if (state === "error") {
+          dot.classList.remove("connected");
+          label.textContent = "RECONNECTING";
+        }
+      }
+
+      function onChangeEvent(rawData) {
+        if (rawData) {
+          try {
+            const payload = JSON.parse(rawData);
+            if (payload && payload.ticket_id && payload.ticket_id !== TICKET_ID) {
+              return;
+            }
+          } catch (_) {}
+        }
+        window.location.reload();
+      }
+
+      function closeES() {
+        if (es) {
+          es.close();
+          es = null;
+        }
+      }
+
+      function canUseShared() {
+        if (typeof BroadcastChannel === "undefined") return false;
+        try {
+          const probe = "__fb_sse_probe__";
+          localStorage.setItem(probe, "1");
+          localStorage.removeItem(probe);
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      if (!canUseShared()) {
+        es = new EventSource("/ui/events?ticket={{.Ticket.ID}}");
+        es.onopen = () => setUI("open");
+        es.onerror = () => setUI("error");
+        es.addEventListener("change", () => window.location.reload());
+        window.addEventListener("pagehide", closeES);
+        window.addEventListener("beforeunload", closeES);
+        return;
+      }
+
+      function readLease() {
+        try {
+          const raw = localStorage.getItem(LEASE_KEY);
+          return raw ? JSON.parse(raw) : null;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function writeLease() {
+        try {
+          localStorage.setItem(LEASE_KEY, JSON.stringify({ id: TAB_ID, exp: Date.now() + LEASE_TTL_MS }));
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function clearOwnLease() {
+        try {
+          const cur = readLease();
+          if (cur && cur.id === TAB_ID) {
+            localStorage.removeItem(LEASE_KEY);
+          }
+        } catch (_) {}
+      }
+
+      function broadcast(msg) {
+        if (!bc || closed) return;
+        try {
+          bc.postMessage(msg);
+        } catch (_) {}
+      }
+
+      function stepDown() {
+        if (!isLeader) return;
+        isLeader = false;
+        closeES();
+      }
+
+      function becomeLeader() {
+        if (closed || isLeader) return;
+        isLeader = true;
+        closeES();
+        es = new EventSource("/ui/events");
+        es.onopen = () => {
+          setUI("open");
+          broadcast({ type: "state", state: "open", sender: TAB_ID });
+        };
+        es.onerror = () => {
+          setUI("error");
+          broadcast({ type: "state", state: "error", sender: TAB_ID });
+        };
+        es.addEventListener("change", (ev) => {
+          const data = ev.data || "";
+          broadcast({ type: "change", data: data, sender: TAB_ID });
+          onChangeEvent(data);
+        });
+      }
+
+      function tryAcquireOrRenew() {
+        if (closed) return;
+        const now = Date.now();
+        const cur = readLease();
+        if (isLeader) {
+          if (cur && cur.id !== TAB_ID && cur.exp > now) {
+            stepDown();
+            return;
+          }
+          writeLease();
+          broadcast({ type: "heartbeat", state: curState, sender: TAB_ID });
+          return;
+        }
+        if (!cur || !cur.id || cur.exp <= now || cur.id === TAB_ID) {
+          if (writeLease()) {
+            const check = readLease();
+            if (check && check.id === TAB_ID) {
+              becomeLeader();
+            }
+          }
+        }
+      }
+
+      bc = new BroadcastChannel("flapboard-sse");
+      bc.onmessage = (ev) => {
+        const msg = ev.data;
+        if (!msg || msg.sender === TAB_ID) return;
+        if (msg.type === "change") {
+          onChangeEvent(msg.data || "");
+        } else if (msg.type === "state" || msg.type === "heartbeat") {
+          if (isLeader) {
+            const cur = readLease();
+            if (cur && cur.id !== TAB_ID && cur.exp > Date.now()) {
+              stepDown();
+            }
+          }
+          setUI(msg.state);
+        } else if (msg.type === "hello") {
+          if (isLeader) {
+            broadcast({ type: "state", state: curState, sender: TAB_ID });
+          }
+        } else if (msg.type === "resign") {
+          tryAcquireOrRenew();
+        }
+      };
+
+      tryAcquireOrRenew();
+      if (!isLeader) {
+        broadcast({ type: "hello", sender: TAB_ID });
+      }
+      timer = setInterval(tryAcquireOrRenew, HEARTBEAT_MS);
+
+      function cleanup() {
+        if (closed) return;
+        closed = true;
+        clearInterval(timer);
+        closeES();
+        if (isLeader) {
+          isLeader = false;
+          clearOwnLease();
+          if (bc) {
+            try { bc.postMessage({ type: "resign", sender: TAB_ID }); } catch (_) {}
+          }
+        }
+        if (bc) {
+          bc.close();
+          bc = null;
+        }
+      }
+
+      window.addEventListener("pagehide", cleanup);
+      window.addEventListener("beforeunload", cleanup);
     })();
 
     (function () {
