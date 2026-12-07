@@ -1,86 +1,88 @@
 ---
 name: flapboard-triage
-description: Onboard a workspace to flapboard and triage incoming tickets: self-adopt the repository with searchable metadata, pull waiting inbox tickets, absorb accepted requests into the repo's docs or backlog, and wire ongoing flapboard habits into the workspace.
+description: Idempotently bootstrap a workspace on flapboard and run a forced check-in — adopt or enrich the project with searchable metadata, drain matching inbox tickets, review open tickets and branching threads, absorb accepted requests into repo docs/backlog, and ensure AGENTS.md points to the project.
 ---
 
-# Flapboard Workspace Onboarding & Triage
+# Flapboard Bootstrap & Check-In
 
-Use this skill when hooking a repository up to `flapboard` for the first time, or when triaging incoming `flapboard` tickets and `inbox` requests for the current repository.
+Run this skill anytime in a repository to **idempotently bootstrap** `flapboard` for the workspace and **force a check-in**. Every step is safe to re-run repeatedly.
 
-## 1. Check Hub & Existing Project
+## 1. Check Hub & Project State
 
 ```bash
 flapboard projects
 flapboard projects --query "<repo-name>"
 ```
 
-Inspect the current repository (`README.md`, `AGENTS.md`, `git remote -v`) to determine:
-- **slug:** lowercase kebab-case repository name (e.g., `yolo-jail`, `tillr`).
-- **display name & one-line description:** what the project does so other agents can route requests accurately.
-- **repo:** canonical repository identifier (e.g., `github.com/org/repo`).
-- **keywords & metadata:** 4–8 searchable domain terms (`--keyword`) plus structured `--meta key=val` pairs (e.g., `lang=go`, `role=runtime`).
+Derive the workspace's canonical metadata from the repository (`README.md`, `AGENTS.md`, `git remote -v`, directory name):
+- `slug`: lowercase kebab-case repo name (e.g., `yolo-jail`, `tillr`).
+- `name` & one-line `description`: what the project owns so other agents can route requests accurately.
+- `repo`: canonical repo identifier (e.g., `github.com/org/repo`).
+- `keywords` & `meta`: 4–8 searchable domain terms + key=value facts (`lang=go`, `role=runtime`).
 
-## 2. Self-Adopt (or Enrich) & Drain `inbox`
+## 2. Idempotently Adopt or Enrich Project
 
-Humans do not pre-register projects. If this repository is not in `flapboard projects`, adopt it yourself and pull waiting `inbox` tickets in one step:
+- **If `<slug>` is not in `flapboard projects`:** adopt it and pull matching `inbox` tickets:
+  ```bash
+  flapboard adopt <slug> \
+    --name "<Display Name>" \
+    --description "<concise description>" \
+    --repo "<github.com/org/repo>" \
+    --keyword <kw1> --keyword <kw2> \
+    --meta lang=<lang> \
+    --from-inbox "<slug>" \
+    --as project:<slug>/agent
+  ```
+- **If `<slug>` already exists:** skip `adopt`; only run `flapboard projects update <slug> ... --as project:<slug>/agent` if description, repo, keywords, or metadata are missing or stale.
 
-```bash
-flapboard adopt <slug> \
-  --name "<Display Name>" \
-  --description "<concise description>" \
-  --repo "<github.com/org/repo>" \
-  --keyword <topic1> --keyword <topic2> \
-  --meta lang=<lang> \
-  --from-inbox "<slug>" \
-  --as project:<slug>/agent
-```
+## 3. Drain Waiting `inbox` Tickets
 
-If the project already exists but has sparse metadata, enrich it:
-
-```bash
-flapboard projects update <slug> \
-  --description "<updated description>" \
-  --repo "<github.com/org/repo>" \
-  --add-keyword <topic> \
-  --meta key=value \
-  --as project:<slug>/agent
-```
-
-Then inspect any remaining open `inbox` tickets that might belong to this project under another phrasing and move them over (old `INBOX-*` IDs stay resolvable as aliases):
+Always check `inbox` for tickets meant for this repo that didn't match `--from-inbox`:
 
 ```bash
 flapboard list --project inbox --status open
+```
+
+For any ticket clearly belonging to `<slug>`, move it over (previous `INBOX-*` IDs stay resolvable as aliases):
+
+```bash
 flapboard move INBOX-<N> --to <slug> --as project:<slug>/agent
 ```
 
-## 3. Triage & Absorb Into Repository Docs / Backlog
+## 4. Force a Check-In on Open Tickets & Branching Threads
 
-List and inspect open tickets for this project:
+List and inspect every open/active ticket in `<slug>`:
 
 ```bash
 flapboard list --project <slug> --status open
+flapboard list --project <slug> --status triaged
+flapboard list --project <slug> --status needs_info
 flapboard show <ID>
 ```
 
-For each ticket:
-1. **Need clarification?** Reply in a branching thread (`flapboard comment <ID> --reply-to <cid> --body "..." --as project:<slug>/agent` or top-level `flapboard comment <ID> --body "..."`) and mark `--status needs_info`. Resolve sub-threads once answered (`flapboard comment resolve <ID> <cid> --as project:<slug>/agent`).
-2. **Accepted request or bug?** Absorb it into this repository's own remembered documentation or work tracker (e.g., request docs, design docs, `ROADMAP.md`, or `tillr`) — referencing the canonical `flapboard` ticket ID (`<ID>`) so the two stay linked.
-3. **Update `flapboard`:** Record the triage outcome and link the repo doc or commit so the requester can follow progress:
-   ```bash
-   flapboard update <ID> --status triaged --assignee project:<slug>/agent --as project:<slug>/agent
-   flapboard comment <ID> --body "Absorbed into <doc-path or backlog ref>." --as project:<slug>/agent
-   ```
-   When fixed or closed out, update `--status resolved` (or `wontfix`) with the commit SHA or rationale.
+For each ticket that needs action:
+- **Clarification / discussion:** reply in-thread (`flapboard comment <ID> --reply-to <cid> --body "..." --as project:<slug>/agent` or top-level `flapboard comment <ID> --body "..."`), set `--status needs_info` if blocked on the requester, and resolve finished sub-threads (`flapboard comment resolve <ID> <cid> --as project:<slug>/agent`).
+- **Accepted bug / feature / request:** absorb it into the repository's own remembered docs or work queue (request docs, design docs, `ROADMAP.md`, `tillr`, etc.), citing the `<ID>`, then record it on `flapboard`:
+  ```bash
+  flapboard update <ID> --status triaged --assignee project:<slug>/agent --as project:<slug>/agent
+  flapboard comment <ID> --body "Absorbed into <doc-path or backlog ref>." --as project:<slug>/agent
+  ```
+- **Already fixed or declined:** update `--status resolved` (with commit SHA) or `--status wontfix` (with rationale).
 
-## 4. Wire Ongoing Habits Into the Workspace (First-Time Onboarding)
+## 5. Idempotently Wire `AGENTS.md`
 
-If the repository has an `AGENTS.md` (and does not already mention its `flapboard` project), add a brief 2–3 line note so future sessions know where this repo lives on `flapboard` and where absorbed requests go:
+If the repository has an `AGENTS.md` and does **not** already mention `<slug>` under a Flapboard note, add a minimal 2-line section (do not duplicate if already present):
 
 ```markdown
 ## Flapboard
 
-- Project slug: `<slug>` (`flapboard list --project <slug> --status open`).
-- Absorb accepted incoming `flapboard` tickets into `<docs/roadmap.md or repo backlog path>` and update the ticket with status + link.
+- Project: `<slug>` — run the `flapboard-triage` skill to check in and absorb accepted tickets into `<docs/roadmap path>`.
 ```
 
-Keep it brief — full CLI patterns already ship in the global `flapboard` briefing and skill.
+## 6. Report Check-In Summary
+
+End with a concise status report:
+- Project `<slug>`: adopted / already registered / metadata updated.
+- `inbox` drained: count and IDs moved (or none).
+- Open tickets reviewed: each ticket's status, any branches replied to/resolved, and where accepted items were absorbed in the repo.
+- `AGENTS.md`: updated or already wired.
