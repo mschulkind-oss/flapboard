@@ -413,3 +413,64 @@ func TestProposedPriorityAndSeverityImmutability(t *testing.T) {
 	}
 	checkQueries("after Reindex")
 }
+
+func TestProjectAdoptAndUpdatePublishEvents(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	sub, err := h.Subscribe(context.Background(), index.EventFilter{}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Cancel()
+
+	if _, _, err := h.AdoptProject(AdoptProjectInput{
+		Slug:        "beacon-cli",
+		DisplayName: "Beacon CLI",
+		Actor:       "project:beacon-cli/agent",
+	}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+
+	select {
+	case ev := <-sub.Live:
+		if ev.Type != "project.adopted" || ev.Project != "beacon-cli" {
+			t.Fatalf("got event %+v, want project.adopted for beacon-cli", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for project.adopted event")
+	}
+
+	desc := "Updated description"
+	if _, err := h.UpdateProject("beacon-cli", UpdateProjectInput{
+		Description: &desc,
+		Actor:       "project:beacon-cli/agent",
+	}); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+
+	select {
+	case ev := <-sub.Live:
+		if ev.Type != "project.updated" || ev.Project != "beacon-cli" {
+			t.Fatalf("got event %+v, want project.updated for beacon-cli", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for project.updated event")
+	}
+}

@@ -584,13 +584,22 @@ func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket,
 	if err := h.index.UpsertProject(adopted); err != nil {
 		return model.Project{}, nil, fmt.Errorf("index project after disk write (run reindex): %w", err)
 	}
+	epoch := h.index.Epoch()
+	actor := strings.TrimSpace(in.Actor)
+	if actor == "" {
+		actor = "system:adopt"
+	}
+	h.bus.TryPub(model.Event{
+		Epoch:     epoch,
+		Type:      "project.adopted",
+		Project:   adopted.Slug,
+		Actor:     actor,
+		Timestamp: time.Now().UTC(),
+		Payload:   map[string]any{"slug": adopted.Slug, "display_name": adopted.DisplayName},
+	}, eventTopic)
 
 	var moved []model.Ticket
 	if len(inboxMatches) > 0 {
-		actor := strings.TrimSpace(in.Actor)
-		if actor == "" {
-			actor = "system:adopt"
-		}
 		for _, m := range inboxMatches {
 			_, tk, err := h.MoveTicket(m.ID, MoveTicketInput{
 				TargetProject: adopted.Slug,
@@ -666,6 +675,15 @@ func (h *Hub) UpdateProject(slug string, in UpdateProjectInput) (model.Project, 
 	if err := h.index.UpsertProject(updated); err != nil {
 		return model.Project{}, fmt.Errorf("index updated project after disk write (run reindex): %w", err)
 	}
+	epoch := h.index.Epoch()
+	h.bus.TryPub(model.Event{
+		Epoch:     epoch,
+		Type:      "project.updated",
+		Project:   updated.Slug,
+		Actor:     strings.TrimSpace(in.Actor),
+		Timestamp: time.Now().UTC(),
+		Payload:   map[string]any{"slug": updated.Slug, "display_name": updated.DisplayName},
+	}, eventTopic)
 	return updated, nil
 }
 
