@@ -719,6 +719,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	proj := strings.TrimSpace(q.Get("project"))
 	status := strings.TrimSpace(q.Get("status"))
+	if status == "" {
+		status = "active"
+	}
 	kind := strings.TrimSpace(q.Get("kind"))
 	search := strings.TrimSpace(q.Get("q"))
 
@@ -728,7 +731,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 	if status == "active" {
 		f.Statuses = []string{"open", "triaged", "in_progress", "needs_info"}
-	} else if status != "" {
+	} else if status != "all" {
 		f.Statuses = []string{status}
 	}
 	if kind != "" {
@@ -799,11 +802,43 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	sidebar, bySlug := s.web.BuildSidebar(summaries, outgoingCounts, proj)
 	projects, _ := s.hub.ListProjects()
 	kinds := s.hub.AllowedKinds(proj)
+	fs, _ := s.hub.FlowStats(proj)
+
+	done := fs.Resolved + fs.Closed
+	inTransit := fs.InProgress + fs.Triaged
+	blocked := fs.NeedsInfo + fs.HighUrgent
+	flow := web.FlowOverview{
+		WaitingCount:    fs.Open,
+		InboxOpen:       fs.InboxOpen,
+		InTransitCount:  inTransit,
+		InProgressCount: fs.InProgress,
+		TriagedCount:    fs.Triaged,
+		BlockedCount:    blocked,
+		NeedsInfoCount:  fs.NeedsInfo,
+		HighUrgentCount: fs.HighUrgent,
+		OpenBugsCount:   fs.BugOpen,
+		DoneCount:       done,
+		TotalCount:      fs.Total,
+	}
+	if fs.Total > 0 {
+		flow.PctWaiting = (fs.Open * 100) / fs.Total
+		flow.PctInTransit = (inTransit * 100) / fs.Total
+		flow.PctBlocked = (fs.NeedsInfo * 100) / fs.Total
+		flow.PctDone = (done * 100) / fs.Total
+	}
+	for _, wp := range fs.WaitingMost {
+		flow.WaitingProjects = append(flow.WaitingProjects, web.WaitingProject{
+			Project:     wp.Project,
+			OpenWaiting: wp.OpenWaiting,
+			TotalFiled:  wp.TotalFiled,
+		})
+	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.web.RenderBoard(w, web.BoardData{
 		Sidebar:        sidebar,
 		SelectedDetail: bySlug[proj],
+		Flow:           flow,
 		Projects:       projects,
 		Statuses:       model.ValidStatuses,
 		Kinds:          kinds,

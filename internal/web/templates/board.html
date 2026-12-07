@@ -9,14 +9,22 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <a href="/" class="logo">
+      <a href="/" class="logo" aria-label="Flapboard">
+        <svg class="brand-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="3" width="16" height="14" rx="3"/>
+          <path d="M4 11h16"/>
+          <path d="M12 3v8"/>
+          <circle cx="8.5" cy="14" r="1" fill="currentColor"/>
+          <circle cx="15.5" cy="14" r="1" fill="currentColor"/>
+          <path d="M8 17l-2.5 4M16 17l2.5 4M6.5 19.5h11"/>
+        </svg>
         <span class="flap">F</span><span class="flap">L</span><span class="flap">A</span><span class="flap">P</span><span class="flap">B</span><span class="flap">O</span><span class="flap">A</span><span class="flap">R</span><span class="flap">D</span>
       </a>
       <span class="subtitle">
         {{if .SelectedDetail}}
-          <a href="/">all</a> / <strong>{{.SelectedDetail.Slug}}</strong>
+          <a href="/">concourse</a> / <strong>{{.SelectedDetail.Slug}}</strong>
         {{else}}
-          cross-agent board
+          station concourse
         {{end}}
       </span>
       {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
@@ -34,38 +42,45 @@
   </header>
 
   <div class="app-shell">
-    <aside class="sidebar" aria-label="Projects">
+    <aside class="sidebar" aria-label="Station Lines">
       <div class="sidebar-section">
-        <div class="sidebar-label">Views</div>
+        <div class="sidebar-label">Concourse</div>
         <a href="/" class="nav-item{{if eq .SelectedProj ""}} active{{end}}">
-          <span class="nav-name">All Tickets</span>
-          <span class="nav-counts">
-            <span class="count-open{{if gt .Sidebar.AllOpenCount 0}} has-open{{end}}">{{.Sidebar.AllOpenCount}}</span>
-            <span class="count-total">/{{.Sidebar.AllTotalCount}}</span>
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M1.5 6h13M5.5 6v7.5"/></svg>
+            <span class="nav-name">All Lines</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-in{{if gt .Sidebar.AllOpenCount 0}} active{{end}}" title="Active open tickets across all lines">{{.Sidebar.AllOpenCount}} open</span>
           </span>
         </a>
         {{if .Sidebar.InboxItem}}
         <a href="/?project=inbox" class="nav-item nav-inbox{{if eq .SelectedProj "inbox"}} active{{end}}">
-          <span class="nav-name">Inbox <span class="nav-hint">holding</span></span>
-          <span class="nav-counts">
-            <span class="count-open{{if gt .Sidebar.InboxItem.OpenCount 0}} has-inbox{{end}}">{{.Sidebar.InboxItem.OpenCount}}</span>
-            <span class="count-total">/{{.Sidebar.InboxItem.TotalCount}}</span>
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 10h3.2l1.3 2h3l1.3-2H14M3 3h10l1 7v3.5H2V10l1-7z"/></svg>
+            <span class="nav-name">Inbox <span class="nav-hint">siding</span></span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-inbox{{if gt .Sidebar.InboxItem.OpenCount 0}} active{{end}}" title="Untriaged tickets waiting in inbox">{{.Sidebar.InboxItem.OpenCount}}</span>
           </span>
         </a>
         {{end}}
       </div>
 
       <div class="sidebar-section">
-        <div class="sidebar-label">Projects ({{len .Sidebar.AdoptedProjects}})</div>
+        <div class="sidebar-label-row">
+          <span class="sidebar-label">Lines ({{len .Sidebar.AdoptedProjects}})</span>
+          <span class="sidebar-legend" title="Incoming open for project / Outgoing open filed by project">↓in · ↑out</span>
+        </div>
         {{range .Sidebar.AdoptedProjects}}
         <a href="/?project={{.Slug}}" class="nav-item{{if eq $.SelectedProj .Slug}} active{{end}}">
           <span class="nav-name-stack">
             <span class="nav-name">{{.DisplayName}}</span>
             <span class="nav-slug">{{.Slug}}</span>
           </span>
-          <span class="nav-counts">
-            <span class="count-open{{if gt .OpenCount 0}} has-open{{end}}">{{.OpenCount}}</span>
-            <span class="count-total">/{{.TotalCount}}</span>
+          <span class="nav-io">
+            <span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open incoming for {{.Slug}}">↓{{.OpenCount}}</span>
+            <span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}" title="{{.OutgoingOpenCount}} open outgoing filed by {{.Slug}}">↑{{.OutgoingOpenCount}}</span>
           </span>
         </a>
         {{end}}
@@ -75,6 +90,7 @@
     <main class="main-canvas">
       {{if .TickerTickets}}
       <section class="solari-bar" aria-label="Live split-flap departure ticker">
+        <span class="solari-lamp" aria-hidden="true"></span>
         <a id="solari-link" class="solari-link" href="/tickets/{{(index .TickerTickets 0).DisplayID}}" title="Open displayed ticket">
           <div id="solari-cells" class="solari-cells"></div>
         </a>
@@ -82,6 +98,78 @@
           <span id="solari-counter" class="solari-counter">1/{{len .TickerTickets}}</span>
           <button type="button" id="solari-next" class="solari-btn" title="Flip to next ticket">NEXT ▸</button>
           <button type="button" id="solari-toggle" class="solari-btn" title="Pause or resume ticker">PAUSE</button>
+        </div>
+      </section>
+      {{end}}
+
+      <section class="telemetry-strip" aria-label="Concourse flow and health">
+        <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=open" class="gauge-card gauge-waiting{{if gt .Flow.WaitingCount 0}} lit-amber{{end}}">
+          <div class="gauge-top">
+            <span class="gauge-label">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>
+              WAITING
+            </span>
+            <span class="signal-dot{{if gt .Flow.WaitingCount 0}} sig-amber{{else}} sig-green{{end}}"></span>
+          </div>
+          <div class="gauge-num">{{.Flow.WaitingCount}}</div>
+          <div class="gauge-sub">{{if gt .Flow.InboxOpen 0}}{{.Flow.InboxOpen}} on inbox siding{{else}}untriaged open{{end}}</div>
+        </a>
+
+        <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress" class="gauge-card gauge-transit{{if gt .Flow.InTransitCount 0}} lit-blue{{end}}">
+          <div class="gauge-top">
+            <span class="gauge-label">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 8h10M9 4l4 4-4 4"/></svg>
+              IN TRANSIT
+            </span>
+            <span class="signal-dot{{if gt .Flow.InProgressCount 0}} sig-blue{{end}}"></span>
+          </div>
+          <div class="gauge-num">{{.Flow.InTransitCount}}</div>
+          <div class="gauge-sub">{{.Flow.InProgressCount}} moving · {{.Flow.TriagedCount}} triaged</div>
+        </a>
+
+        <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=active" class="gauge-card gauge-friction{{if gt .Flow.BlockedCount 0}} lit-red{{end}}">
+          <div class="gauge-top">
+            <span class="gauge-label">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M8 2.2l6 11H2l6-11zM8 6.5v3.2M8 11.4v.4"/></svg>
+              FRICTION
+            </span>
+            <span class="signal-dot{{if gt .Flow.BlockedCount 0}} sig-red{{else}} sig-green{{end}}"></span>
+          </div>
+          <div class="gauge-num">{{.Flow.OpenBugsCount}}</div>
+          <div class="gauge-sub">open bugs · {{.Flow.HighUrgentCount}} urgent · {{.Flow.NeedsInfoCount}} stalled</div>
+        </a>
+
+        <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=resolved" class="gauge-card gauge-done">
+          <div class="gauge-top">
+            <span class="gauge-label">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>
+              CLEARED
+            </span>
+            <span class="signal-dot sig-green"></span>
+          </div>
+          <div class="gauge-num">{{.Flow.DoneCount}}</div>
+          <div class="flow-bar" title="Flow mix: {{.Flow.DoneCount}} cleared, {{.Flow.InTransitCount}} in transit, {{.Flow.WaitingCount}} waiting">
+            <span class="fb-done" style="width:{{.Flow.PctDone}}%"></span>
+            <span class="fb-transit" style="width:{{.Flow.PctInTransit}}%"></span>
+            <span class="fb-wait" style="width:{{.Flow.PctWaiting}}%"></span>
+            <span class="fb-blocked" style="width:{{.Flow.PctBlocked}}%"></span>
+          </div>
+        </a>
+      </section>
+
+      {{if and (eq .SelectedProj "") .Flow.WaitingProjects}}
+      <section class="waiting-strip" aria-label="Projects waiting on other lines">
+        <span class="waiting-label">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 12h12M4 12V6l4-3 4 3v6"/></svg>
+          WAITING ON OTHER LINES:
+        </span>
+        <div class="waiting-chips">
+          {{range .Flow.WaitingProjects}}
+          <a href="/?project={{.Project}}#outgoing" class="wait-chip">
+            <span class="wait-proj">{{.Project}}</span>
+            <span class="wait-num">{{.OpenWaiting}} waiting</span>
+          </a>
+          {{end}}
         </div>
       </section>
       {{end}}
@@ -166,8 +254,8 @@
 
       <section class="toolbar">
         <div class="status-tabs" role="tablist">
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .Query}}q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus ""}} active{{end}}">All</a>
           <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=active{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "active"}} active{{end}}">Active</a>
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=all{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "all"}} active{{end}}">All</a>
           <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=open{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "open"}} active{{end}}">Open</a>
           <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=triaged{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "triaged"}} active{{end}}">Triaged</a>
           <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "in_progress"}} active{{end}}">In Progress</a>

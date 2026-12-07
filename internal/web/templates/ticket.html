@@ -9,10 +9,18 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <a href="/" class="logo">
+      <a href="/" class="logo" aria-label="Flapboard">
+        <svg class="brand-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="3" width="16" height="14" rx="3"/>
+          <path d="M4 11h16"/>
+          <path d="M12 3v8"/>
+          <circle cx="8.5" cy="14" r="1" fill="currentColor"/>
+          <circle cx="15.5" cy="14" r="1" fill="currentColor"/>
+          <path d="M8 17l-2.5 4M16 17l2.5 4M6.5 19.5h11"/>
+        </svg>
         <span class="flap">F</span><span class="flap">L</span><span class="flap">A</span><span class="flap">P</span><span class="flap">B</span><span class="flap">O</span><span class="flap">A</span><span class="flap">R</span><span class="flap">D</span>
       </a>
-      <span class="subtitle"><a href="/">all</a> / <a href="/?project={{.Ticket.Project}}">{{.Ticket.Project}}</a> / <strong>{{.Ticket.ID}}</strong></span>
+      <span class="subtitle"><a href="/">concourse</a> / <a href="/?project={{.Ticket.Project}}">{{.Ticket.Project}}</a> / <strong>{{.Ticket.ID}}</strong></span>
       {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
       {{if .ReadOnly}}<span class="badge ro-badge">READ-ONLY</span>{{end}}
     </div>
@@ -29,38 +37,45 @@
   </header>
 
   <div class="app-shell">
-    <aside class="sidebar" aria-label="Projects">
+    <aside class="sidebar" aria-label="Station Lines">
       <div class="sidebar-section">
-        <div class="sidebar-label">Views</div>
+        <div class="sidebar-label">Concourse</div>
         <a href="/" class="nav-item">
-          <span class="nav-name">All Tickets</span>
-          <span class="nav-counts">
-            <span class="count-open{{if gt .Sidebar.AllOpenCount 0}} has-open{{end}}">{{.Sidebar.AllOpenCount}}</span>
-            <span class="count-total">/{{.Sidebar.AllTotalCount}}</span>
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M1.5 6h13M5.5 6v7.5"/></svg>
+            <span class="nav-name">All Lines</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-in{{if gt .Sidebar.AllOpenCount 0}} active{{end}}">{{.Sidebar.AllOpenCount}} open</span>
           </span>
         </a>
         {{if .Sidebar.InboxItem}}
         <a href="/?project=inbox" class="nav-item nav-inbox{{if eq .Ticket.Project "inbox"}} active{{end}}">
-          <span class="nav-name">Inbox <span class="nav-hint">holding</span></span>
-          <span class="nav-counts">
-            <span class="count-open{{if gt .Sidebar.InboxItem.OpenCount 0}} has-inbox{{end}}">{{.Sidebar.InboxItem.OpenCount}}</span>
-            <span class="count-total">/{{.Sidebar.InboxItem.TotalCount}}</span>
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 10h3.2l1.3 2h3l1.3-2H14M3 3h10l1 7v3.5H2V10l1-7z"/></svg>
+            <span class="nav-name">Inbox <span class="nav-hint">siding</span></span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-inbox{{if gt .Sidebar.InboxItem.OpenCount 0}} active{{end}}">{{.Sidebar.InboxItem.OpenCount}}</span>
           </span>
         </a>
         {{end}}
       </div>
 
       <div class="sidebar-section">
-        <div class="sidebar-label">Projects ({{len .Sidebar.AdoptedProjects}})</div>
+        <div class="sidebar-label-row">
+          <span class="sidebar-label">Lines ({{len .Sidebar.AdoptedProjects}})</span>
+          <span class="sidebar-legend" title="Incoming open / Outgoing open">↓in · ↑out</span>
+        </div>
         {{range .Sidebar.AdoptedProjects}}
         <a href="/?project={{.Slug}}" class="nav-item{{if eq $.Ticket.Project .Slug}} active{{end}}">
           <span class="nav-name-stack">
             <span class="nav-name">{{.DisplayName}}</span>
             <span class="nav-slug">{{.Slug}}</span>
           </span>
-          <span class="nav-counts">
-            <span class="count-open{{if gt .OpenCount 0}} has-open{{end}}">{{.OpenCount}}</span>
-            <span class="count-total">/{{.TotalCount}}</span>
+          <span class="nav-io">
+            <span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open incoming for {{.Slug}}">↓{{.OpenCount}}</span>
+            <span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}" title="{{.OutgoingOpenCount}} open outgoing filed by {{.Slug}}">↑{{.OutgoingOpenCount}}</span>
           </span>
         </a>
         {{end}}

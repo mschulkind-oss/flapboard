@@ -61,10 +61,38 @@ type SidebarData struct {
 	VantageActive   bool
 }
 
+// FlowOverview summarizes live concourse health and throughput for human operators.
+type FlowOverview struct {
+	WaitingCount    int // open (untriaged)
+	InboxOpen       int
+	InTransitCount  int // triaged + in_progress
+	InProgressCount int
+	TriagedCount    int
+	BlockedCount    int // needs_info + high/urgent active
+	NeedsInfoCount  int
+	HighUrgentCount int
+	OpenBugsCount   int
+	DoneCount       int // resolved + closed
+	TotalCount      int
+	PctWaiting      int
+	PctInTransit    int
+	PctBlocked      int
+	PctDone         int
+	WaitingProjects []WaitingProject
+}
+
+// WaitingProject shows a project that has open outgoing tickets waiting on other lines.
+type WaitingProject struct {
+	Project     string
+	OpenWaiting int
+	TotalFiled  int
+}
+
 // BoardData is the template model for GET /.
 type BoardData struct {
 	Sidebar        SidebarData
 	SelectedDetail *ProjectNavItem
+	Flow           FlowOverview
 	Projects       []string
 	Statuses       []string
 	Kinds          []string

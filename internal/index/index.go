@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1273,4 +1274,119 @@ func needsFTS5Quote(tok string) bool {
 		return true
 	}
 	return false
+}
+
+// FlowStats holds live station-concourse health and flow metrics across all tickets (or a single project).
+type FlowStats struct {
+	Total       int
+	InboxOpen   int
+	Open        int
+	Triaged     int
+	InProgress  int
+	NeedsInfo   int
+	Resolved    int
+	Closed      int
+	Wontfix     int
+	HighUrgent  int
+	BugOpen     int
+	WaitingMost []ProjectWaitStat
+}
+
+// ProjectWaitStat summarizes how many open outgoing tickets a project is waiting on.
+type ProjectWaitStat struct {
+	Project     string
+	OpenWaiting int
+	TotalFiled  int
+}
+
+// FlowStats computes live flow and health metrics (pass project="" for global concourse view).
+func (idx *Index) FlowStats(project string) (FlowStats, error) {
+	var fs FlowStats
+	query := `SELECT project, status, priority, kind, reporter FROM tickets`
+	var args []any
+	if project != "" {
+		query += ` WHERE project = ?`
+		args = append(args, project)
+	}
+	rows, err := idx.db.Query(query, args...)
+	if err != nil {
+		return fs, fmt.Errorf("flow stats: %w", err)
+	}
+	defer rows.Close()
+
+	waitByProj := make(map[string]*ProjectWaitStat)
+	for rows.Next() {
+		var proj, status, priority, kind, reporter string
+		if err := rows.Scan(&proj, &status, &priority, &kind, &reporter); err != nil {
+			return fs, err
+		}
+		fs.Total++
+		active := false
+		switch status {
+		case "open":
+			fs.Open++
+			active = true
+		case "triaged":
+			fs.Triaged++
+			active = true
+		case "in_progress":
+			fs.InProgress++
+			active = true
+		case "needs_info":
+			fs.NeedsInfo++
+			active = true
+		case "resolved":
+			fs.Resolved++
+		case "closed":
+			fs.Closed++
+		case "wontfix":
+			fs.Wontfix++
+		}
+		if active {
+			if proj == model.InboxProject {
+				fs.InboxOpen++
+			}
+			if priority == "high" || priority == "urgent" {
+				fs.HighUrgent++
+			}
+			if kind == "bug" {
+				fs.BugOpen++
+			}
+		}
+
+		low := strings.ToLower(strings.TrimSpace(reporter))
+		if strings.HasPrefix(low, "project:") {
+			src := strings.TrimPrefix(low, "project:")
+			if slash := strings.IndexByte(src, '/'); slash >= 0 {
+				src = src[:slash]
+			}
+			if src != "" && src != strings.ToLower(proj) {
+				st := waitByProj[src]
+				if st == nil {
+					st = &ProjectWaitStat{Project: src}
+					waitByProj[src] = st
+				}
+				st.TotalFiled++
+				if active {
+					st.OpenWaiting++
+				}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fs, err
+	}
+
+	for _, st := range waitByProj {
+		if st.OpenWaiting > 0 {
+			fs.WaitingMost = append(fs.WaitingMost, *st)
+		}
+	}
+	sort.Slice(fs.WaitingMost, func(i, j int) bool {
+		if fs.WaitingMost[i].OpenWaiting != fs.WaitingMost[j].OpenWaiting {
+			return fs.WaitingMost[i].OpenWaiting > fs.WaitingMost[j].OpenWaiting
+		}
+		return fs.WaitingMost[i].Project < fs.WaitingMost[j].Project
+	})
+	return fs, nil
 }
