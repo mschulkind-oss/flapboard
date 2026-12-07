@@ -64,25 +64,80 @@ type SidebarData struct {
 	VantageActive   bool
 }
 
+// Sparkline holds precomputed inline SVG polyline/area coordinates for a bucketed series.
+type Sparkline struct {
+	Width  int
+	Height int
+	Points string
+	Area   string
+	Peak   int
+	HasAny bool
+}
+
+// BuildSparkline turns daily counts into crisp inline SVG polyline & filled area points.
+func BuildSparkline(counts []int, width, height int) Sparkline {
+	sp := Sparkline{Width: width, Height: height}
+	if len(counts) == 0 || width <= 0 || height <= 0 {
+		return sp
+	}
+	peak := 0
+	for _, v := range counts {
+		if v > peak {
+			peak = v
+		}
+	}
+	sp.Peak = peak
+	sp.HasAny = peak > 0
+	padY := 2.0
+	usableH := float64(height) - 2*padY
+	denom := float64(peak)
+	if denom < 1 {
+		denom = 1
+	}
+	stepX := 0.0
+	if len(counts) > 1 {
+		stepX = float64(width) / float64(len(counts)-1)
+	}
+	var pts strings.Builder
+	for i, v := range counts {
+		if i > 0 {
+			pts.WriteByte(' ')
+		}
+		x := float64(i) * stepX
+		y := float64(height) - padY - (float64(v)/denom)*usableH
+		fmt.Fprintf(&pts, "%.1f,%.1f", x, y)
+	}
+	sp.Points = pts.String()
+	sp.Area = fmt.Sprintf("0,%d %s %d,%d", height, sp.Points, width, height)
+	return sp
+}
+
 // FlowOverview summarizes live concourse health and throughput for human operators.
 type FlowOverview struct {
-	ActiveCount     int // open + triaged + in_progress + needs_info
-	WaitingCount    int // open (untriaged)
-	InboxOpen       int
-	InTransitCount  int // triaged + in_progress
-	InProgressCount int
-	TriagedCount    int
-	BlockedCount    int // needs_info + high/urgent active
-	NeedsInfoCount  int
-	HighUrgentCount int
-	OpenBugsCount   int
-	DoneCount       int // resolved + closed
-	TotalCount      int
-	PctWaiting      int
-	PctInTransit    int
-	PctBlocked      int
-	PctDone         int
-	WaitingProjects []WaitingProject
+	ActiveCount      int // open + triaged + in_progress + needs_info
+	WaitingCount     int // open (untriaged)
+	InboxOpen        int
+	InTransitCount   int // triaged + in_progress
+	InProgressCount  int
+	TriagedCount     int
+	BlockedCount     int // needs_info + high/urgent active
+	NeedsInfoCount   int
+	HighUrgentCount  int
+	OpenBugsCount    int
+	DoneCount        int // resolved + closed
+	TotalCount       int
+	PctWaiting       int
+	PctInTransit     int
+	PctBlocked       int
+	PctDone          int
+	WindowDays       int
+	Created24h       int
+	CreatedWindow    int
+	Cleared24h       int
+	ClearedWindow    int
+	CreatedSparkline Sparkline
+	ClearedSparkline Sparkline
+	WaitingProjects  []WaitingProject
 }
 
 // WaitingProject shows a project that has open outgoing tickets waiting on other lines.
@@ -94,23 +149,24 @@ type WaitingProject struct {
 
 // BoardData is the template model for GET /.
 type BoardData struct {
-	Sidebar        SidebarData
-	SelectedDetail *ProjectNavItem
-	Flow           FlowOverview
-	Projects       []string
-	Statuses       []string
-	Kinds          []string
-	SelectedProj   string
-	SelectedStatus string
-	SelectedKind   string
-	Query          string
-	Tickets        []BoardRow
-	FiledByTickets []BoardRow
-	TickerTickets  []BoardRow
-	DevMode        bool
-	ReadOnly       bool
-	TotalCount     int
-	FiledByCount   int
+	Sidebar         SidebarData
+	SelectedDetail  *ProjectNavItem
+	Flow            FlowOverview
+	Projects        []string
+	Statuses        []string
+	Kinds           []string
+	SelectedProj    string
+	SelectedStatus  string
+	SelectedKind    string
+	Query           string
+	Tickets         []BoardRow
+	RecentlyCleared []BoardRow
+	FiledByTickets  []BoardRow
+	TickerTickets   []BoardRow
+	DevMode         bool
+	ReadOnly        bool
+	TotalCount      int
+	FiledByCount    int
 }
 
 // BoardRow represents a single row on the split-flap board.

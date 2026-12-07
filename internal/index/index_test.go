@@ -459,3 +459,55 @@ func TestIndexProposedPriorityAndSeverity(t *testing.T) {
 		t.Fatalf("SearchTickets mismatch: %+v", searched[0])
 	}
 }
+
+func TestFlowStatsWindowBuckets(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC()
+	tickets := []model.Ticket{
+		{
+			ID: "ACME-1", Project: "acme", Slug: "open-today",
+			Kind: "bug", Status: "open", Priority: "high", Title: "Open today",
+			Reporter: "project:ui/agent", CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-1 * time.Hour),
+		},
+		{
+			ID: "ACME-2", Project: "acme", Slug: "resolved-today",
+			Kind: "task", Status: "resolved", Priority: "normal", Title: "Resolved today",
+			Reporter: "project:ui/agent", CreatedAt: now.AddDate(0, 0, -3), UpdatedAt: now.Add(-30 * time.Minute),
+		},
+		{
+			ID: "ACME-3", Project: "acme", Slug: "resolved-old",
+			Kind: "feature", Status: "resolved", Priority: "low", Title: "Resolved long ago",
+			Reporter: "project:ui/agent", CreatedAt: now.AddDate(0, 0, -30), UpdatedAt: now.AddDate(0, 0, -25),
+		},
+	}
+	for _, tk := range tickets {
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{
+			Type: "ticket.created", Project: tk.Project, TicketID: tk.ID,
+			DisplayID: tk.DisplayID(), Status: tk.Status, Kind: tk.Kind, Actor: tk.Reporter,
+		}, ""); err != nil {
+			t.Fatalf("UpsertTicketAndEvent %s: %v", tk.ID, err)
+		}
+	}
+
+	fs, err := idx.FlowStats("")
+	if err != nil {
+		t.Fatalf("FlowStats: %v", err)
+	}
+	if fs.WindowDays != 14 || len(fs.CreatedBuckets) != 14 || len(fs.ClearedBuckets) != 14 {
+		t.Fatalf("window shape = %d/%d/%d, want 14/14/14", fs.WindowDays, len(fs.CreatedBuckets), len(fs.ClearedBuckets))
+	}
+	if fs.Created24h != 1 || fs.CreatedWindow != 2 {
+		t.Fatalf("created counts = 24h:%d window:%d, want 1/2", fs.Created24h, fs.CreatedWindow)
+	}
+	if fs.Cleared24h != 1 || fs.ClearedWindow != 1 {
+		t.Fatalf("cleared counts = 24h:%d window:%d, want 1/1", fs.Cleared24h, fs.ClearedWindow)
+	}
+	if fs.CreatedBuckets[13] != 1 || fs.ClearedBuckets[13] != 1 {
+		t.Fatalf("today buckets = created:%d cleared:%d, want 1/1", fs.CreatedBuckets[13], fs.ClearedBuckets[13])
+	}
+}

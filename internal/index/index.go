@@ -1322,18 +1322,25 @@ func needsFTS5Quote(tok string) bool {
 
 // FlowStats holds live station-concourse health and flow metrics across all tickets (or a single project).
 type FlowStats struct {
-	Total       int
-	InboxOpen   int
-	Open        int
-	Triaged     int
-	InProgress  int
-	NeedsInfo   int
-	Resolved    int
-	Closed      int
-	Wontfix     int
-	HighUrgent  int
-	BugOpen     int
-	WaitingMost []ProjectWaitStat
+	Total          int
+	InboxOpen      int
+	Open           int
+	Triaged        int
+	InProgress     int
+	NeedsInfo      int
+	Resolved       int
+	Closed         int
+	Wontfix        int
+	HighUrgent     int
+	BugOpen        int
+	WindowDays     int
+	Created24h     int
+	CreatedWindow  int
+	Cleared24h     int
+	ClearedWindow  int
+	CreatedBuckets []int // daily counts over WindowDays (oldest -> today, UTC)
+	ClearedBuckets []int // daily cleared counts over WindowDays (oldest -> today, UTC)
+	WaitingMost    []ProjectWaitStat
 }
 
 // ProjectWaitStat summarizes how many open outgoing tickets a project is waiting on.
@@ -1345,8 +1352,13 @@ type ProjectWaitStat struct {
 
 // FlowStats computes live flow and health metrics (pass project="" for global concourse view).
 func (idx *Index) FlowStats(project string) (FlowStats, error) {
-	var fs FlowStats
-	query := `SELECT project, status, priority, kind, reporter FROM tickets`
+	const windowDays = 14
+	fs := FlowStats{
+		WindowDays:     windowDays,
+		CreatedBuckets: make([]int, windowDays),
+		ClearedBuckets: make([]int, windowDays),
+	}
+	query := `SELECT project, status, priority, kind, reporter, created_at, updated_at FROM tickets`
 	var args []any
 	if project != "" {
 		query += ` WHERE project = ?`
@@ -1358,14 +1370,20 @@ func (idx *Index) FlowStats(project string) (FlowStats, error) {
 	}
 	defer rows.Close()
 
+	now := time.Now().UTC()
+	cutoff24h := now.Add(-24 * time.Hour)
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	windowStart := todayStart.AddDate(0, 0, -(windowDays - 1))
+
 	waitByProj := make(map[string]*ProjectWaitStat)
 	for rows.Next() {
-		var proj, status, priority, kind, reporter string
-		if err := rows.Scan(&proj, &status, &priority, &kind, &reporter); err != nil {
+		var proj, status, priority, kind, reporter, createdRaw, updatedRaw string
+		if err := rows.Scan(&proj, &status, &priority, &kind, &reporter, &createdRaw, &updatedRaw); err != nil {
 			return fs, err
 		}
 		fs.Total++
 		active := false
+		cleared := false
 		switch status {
 		case "open":
 			fs.Open++
@@ -1381,10 +1399,40 @@ func (idx *Index) FlowStats(project string) (FlowStats, error) {
 			active = true
 		case "resolved":
 			fs.Resolved++
+			cleared = true
 		case "closed":
 			fs.Closed++
+			cleared = true
 		case "wontfix":
 			fs.Wontfix++
+		}
+		if createdAt, err := time.Parse(time.RFC3339, createdRaw); err == nil {
+			createdUTC := createdAt.UTC()
+			if !createdUTC.Before(cutoff24h) {
+				fs.Created24h++
+			}
+			if !createdUTC.Before(windowStart) {
+				dayIdx := int(createdUTC.Sub(windowStart) / (24 * time.Hour))
+				if dayIdx >= 0 && dayIdx < windowDays {
+					fs.CreatedBuckets[dayIdx]++
+					fs.CreatedWindow++
+				}
+			}
+		}
+		if cleared {
+			if updatedAt, err := time.Parse(time.RFC3339, updatedRaw); err == nil {
+				updatedUTC := updatedAt.UTC()
+				if !updatedUTC.Before(cutoff24h) {
+					fs.Cleared24h++
+				}
+				if !updatedUTC.Before(windowStart) {
+					dayIdx := int(updatedUTC.Sub(windowStart) / (24 * time.Hour))
+					if dayIdx >= 0 && dayIdx < windowDays {
+						fs.ClearedBuckets[dayIdx]++
+						fs.ClearedWindow++
+					}
+				}
+			}
 		}
 		if active {
 			if proj == model.InboxProject {

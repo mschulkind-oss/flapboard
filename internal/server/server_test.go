@@ -1018,3 +1018,66 @@ func TestWebEvents_DevModeLiveReload(t *testing.T) {
 		t.Fatalf("template change event = (%q, %q), want (dev_reload, {\"kind\":\"page\"})", ev, data)
 	}
 }
+
+func TestWebBoardSparklinesAndRecentlyCleared(t *testing.T) {
+	ts, token, _ := newTestServer(t, false)
+	defer ts.Close()
+
+	// Adopt a project, file one active ticket and one resolved ticket.
+	code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "project:acme/agent", "", map[string]any{
+		"slug":         "acme",
+		"display_name": "Acme",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("adopt status = %d, want 201", code)
+	}
+
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:ui/agent", "", map[string]any{
+		"project": "acme", "kind": "bug", "title": "Active queue item", "priority": "high", "severity": "major",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create active status = %d, want 201", code)
+	}
+
+	code, raw := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:ui/agent", "", map[string]any{
+		"project": "acme", "kind": "task", "title": "Recently cleared item", "priority": "normal",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create resolved status = %d, want 201", code)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatalf("unmarshal created: %v", err)
+	}
+
+	code, _ = doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+created.ID, token, "project:acme/agent", "", map[string]any{
+		"status": "resolved",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("resolve status = %d, want 200", code)
+	}
+
+	// Default concourse view (status=active) should render window pill, SVG sparklines, and Recently Cleared.
+	pageResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	defer pageResp.Body.Close()
+	bodyBytes, _ := io.ReadAll(pageResp.Body)
+	body := string(bodyBytes)
+
+	for _, want := range []string{
+		"LAST 14D",
+		"spark-amber",
+		"spark-green",
+		"Recently Cleared",
+		"Active queue item",
+		"Recently cleared item",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET / missing %q", want)
+		}
+	}
+}

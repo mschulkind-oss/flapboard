@@ -122,6 +122,7 @@
           <span class="eyebrow">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 12h12M3 9l3-3 3 2 4-5"/></svg>
             {{if .SelectedDetail}}{{.SelectedDetail.DisplayName}} · Line Health{{else}}Concourse Telemetry{{end}}
+            <span class="window-pill" title="Activity window for sparklines and period totals">LAST {{.Flow.WindowDays}}D · +{{.Flow.Created24h}} IN / +{{.Flow.Cleared24h}} CLEARED (24H)</span>
           </span>
           <div class="flow-bar-wrap" title="Flow mix: {{.Flow.DoneCount}} cleared, {{.Flow.InTransitCount}} in transit, {{.Flow.WaitingCount}} waiting">
             <span class="flow-bar-label">{{.Flow.DoneCount}}/{{.Flow.TotalCount}} cleared</span>
@@ -140,8 +141,17 @@
               <span class="metric-label">Waiting</span>
               <span class="signal-dot{{if gt .Flow.WaitingCount 0}} sig-amber{{else}} sig-green{{end}}"></span>
             </div>
-            <div class="metric-num">{{.Flow.WaitingCount}}</div>
-            <div class="metric-sub">{{if gt .Flow.InboxOpen 0}}{{.Flow.InboxOpen}} on inbox siding{{else}}untriaged open{{end}}</div>
+            <div class="metric-main">
+              <div class="metric-num">{{.Flow.WaitingCount}}</div>
+              {{if .Flow.CreatedSparkline.Points}}
+              <svg class="sparkline spark-amber" viewBox="0 0 {{.Flow.CreatedSparkline.Width}} {{.Flow.CreatedSparkline.Height}}" width="{{.Flow.CreatedSparkline.Width}}" height="{{.Flow.CreatedSparkline.Height}}" aria-label="Daily tickets filed over last {{.Flow.WindowDays}} days">
+                <title>Filed per day (last {{.Flow.WindowDays}}d, peak {{.Flow.CreatedSparkline.Peak}})</title>
+                <polygon class="spark-area" points="{{.Flow.CreatedSparkline.Area}}"/>
+                <polyline class="spark-line" points="{{.Flow.CreatedSparkline.Points}}"/>
+              </svg>
+              {{end}}
+            </div>
+            <div class="metric-sub">{{if gt .Flow.InboxOpen 0}}{{.Flow.InboxOpen}} inbox · {{end}}+{{.Flow.Created24h}} 24h · {{.Flow.CreatedWindow}} / {{.Flow.WindowDays}}d</div>
           </a>
 
           <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress" class="metric-cell{{if gt .Flow.InTransitCount 0}} tone-blue{{end}}">
@@ -149,7 +159,9 @@
               <span class="metric-label">In Transit</span>
               <span class="signal-dot{{if gt .Flow.InProgressCount 0}} sig-blue{{end}}"></span>
             </div>
-            <div class="metric-num">{{.Flow.InTransitCount}}</div>
+            <div class="metric-main">
+              <div class="metric-num">{{.Flow.InTransitCount}}</div>
+            </div>
             <div class="metric-sub">{{.Flow.InProgressCount}} moving · {{.Flow.TriagedCount}} triaged</div>
           </a>
 
@@ -158,7 +170,9 @@
               <span class="metric-label">Friction</span>
               <span class="signal-dot{{if gt .Flow.BlockedCount 0}} sig-red{{else}} sig-green{{end}}"></span>
             </div>
-            <div class="metric-num">{{.Flow.OpenBugsCount}}</div>
+            <div class="metric-main">
+              <div class="metric-num">{{.Flow.OpenBugsCount}}</div>
+            </div>
             <div class="metric-sub">open bugs · {{.Flow.HighUrgentCount}} urgent · {{.Flow.NeedsInfoCount}} stalled</div>
           </a>
 
@@ -167,8 +181,17 @@
               <span class="metric-label">Cleared</span>
               <span class="signal-dot sig-green"></span>
             </div>
-            <div class="metric-num">{{.Flow.DoneCount}}</div>
-            <div class="metric-sub">resolved &amp; closed</div>
+            <div class="metric-main">
+              <div class="metric-num">{{.Flow.DoneCount}}</div>
+              {{if .Flow.ClearedSparkline.Points}}
+              <svg class="sparkline spark-green" viewBox="0 0 {{.Flow.ClearedSparkline.Width}} {{.Flow.ClearedSparkline.Height}}" width="{{.Flow.ClearedSparkline.Width}}" height="{{.Flow.ClearedSparkline.Height}}" aria-label="Daily tickets cleared over last {{.Flow.WindowDays}} days">
+                <title>Cleared per day (last {{.Flow.WindowDays}}d, peak {{.Flow.ClearedSparkline.Peak}})</title>
+                <polygon class="spark-area" points="{{.Flow.ClearedSparkline.Area}}"/>
+                <polyline class="spark-line" points="{{.Flow.ClearedSparkline.Points}}"/>
+              </svg>
+              {{end}}
+            </div>
+            <div class="metric-sub">+{{.Flow.Cleared24h}} 24h · {{.Flow.ClearedWindow}} / {{.Flow.WindowDays}}d</div>
           </a>
         </div>
 
@@ -314,13 +337,13 @@
                 {{if gt .CommentCount 0}}
                 <span class="comment-count" title="{{.CommentCount}} comments">💬 {{.CommentCount}}</span>
                 {{end}}
+                {{if .Ticket.Labels}}
+                <span class="labels inline-labels">
+                  {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+                </span>
+                {{end}}
               </span>
               {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
-              {{if .Ticket.Labels}}
-              <span class="labels">
-                {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
-              </span>
-              {{end}}
             </span>
             <span class="cell-activity">
               <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
@@ -336,6 +359,64 @@
           </div>
         {{end}}
       </section>
+
+      {{if .RecentlyCleared}}
+      <div class="section-header section-cleared" id="recently-cleared">
+        <h2>✓ Recently Cleared</h2>
+        <div class="section-actions">
+          <span class="section-count">showing {{len .RecentlyCleared}} of {{.Flow.DoneCount}} cleared</span>
+          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=resolved{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}" class="section-link">View all →</a>
+        </div>
+      </div>
+
+      <section class="board board-cleared" aria-label="Recently cleared tickets">
+        <div class="board-head">
+          <span>ID / LINE</span>
+          <span>STATUS / META</span>
+          <span>DISPATCH</span>
+          <span class="head-right">CLEARED</span>
+        </div>
+        {{range .RecentlyCleared}}
+        <a class="board-row row-cleared" href="/tickets/{{.DisplayID}}">
+          <span class="cell-id">
+            <span class="ticket-id">{{.Ticket.ID}}</span>
+            <span class="proj-pill{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}">{{.Ticket.Project}}</span>
+          </span>
+          <span class="cell-meta-col">
+            <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+            <span class="cell-kind">
+              <span class="kind-chip">{{.Ticket.Kind}}</span>
+              {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
+              <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+              {{end}}
+              {{if .Ticket.Severity}}
+              <span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>
+              {{end}}
+            </span>
+          </span>
+          <span class="cell-title">
+            <span class="title-line">
+              <span class="title-text">{{.Ticket.Title}}</span>
+              {{if gt .CommentCount 0}}
+              <span class="comment-count" title="{{.CommentCount}} comments">💬 {{.CommentCount}}</span>
+              {{end}}
+              {{if .Ticket.Labels}}
+              <span class="labels inline-labels">
+                {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+              </span>
+              {{end}}
+            </span>
+          </span>
+          <span class="cell-activity">
+            <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="Cleared {{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
+            <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}{{if .Ticket.Assignee}} · Assignee: {{.Ticket.Assignee}}{{end}}">
+              {{shortActor .Ticket.Reporter}}{{if .Ticket.Assignee}} → {{shortActor .Ticket.Assignee}}{{end}}
+            </span>
+          </span>
+        </a>
+        {{end}}
+      </section>
+      {{end}}
 
       {{if and .SelectedDetail (not .SelectedDetail.IsInbox)}}
       <div class="section-header section-outgoing" id="outgoing">

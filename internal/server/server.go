@@ -926,6 +926,17 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var recentlyCleared []web.BoardRow
+	if status == "active" {
+		clearedFilter := index.ListFilter{
+			Projects: f.Projects,
+			Statuses: []string{"resolved", "closed"},
+			Kinds:    f.Kinds,
+			Limit:    12,
+		}
+		recentlyCleared, _, _ = fetchRows(clearedFilter)
+	}
+
 	var filedByRows []web.BoardRow
 	if proj != "" && proj != model.InboxProject {
 		outFilter := index.ListFilter{
@@ -962,18 +973,25 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	inTransit := fs.InProgress + fs.Triaged
 	blocked := fs.NeedsInfo + fs.HighUrgent
 	flow := web.FlowOverview{
-		ActiveCount:     fs.Open + fs.Triaged + fs.InProgress + fs.NeedsInfo,
-		WaitingCount:    fs.Open,
-		InboxOpen:       fs.InboxOpen,
-		InTransitCount:  inTransit,
-		InProgressCount: fs.InProgress,
-		TriagedCount:    fs.Triaged,
-		BlockedCount:    blocked,
-		NeedsInfoCount:  fs.NeedsInfo,
-		HighUrgentCount: fs.HighUrgent,
-		OpenBugsCount:   fs.BugOpen,
-		DoneCount:       done,
-		TotalCount:      fs.Total,
+		ActiveCount:      fs.Open + fs.Triaged + fs.InProgress + fs.NeedsInfo,
+		WaitingCount:     fs.Open,
+		InboxOpen:        fs.InboxOpen,
+		InTransitCount:   inTransit,
+		InProgressCount:  fs.InProgress,
+		TriagedCount:     fs.Triaged,
+		BlockedCount:     blocked,
+		NeedsInfoCount:   fs.NeedsInfo,
+		HighUrgentCount:  fs.HighUrgent,
+		OpenBugsCount:    fs.BugOpen,
+		DoneCount:        done,
+		TotalCount:       fs.Total,
+		WindowDays:       fs.WindowDays,
+		Created24h:       fs.Created24h,
+		CreatedWindow:    fs.CreatedWindow,
+		Cleared24h:       fs.Cleared24h,
+		ClearedWindow:    fs.ClearedWindow,
+		CreatedSparkline: web.BuildSparkline(fs.CreatedBuckets, 96, 22),
+		ClearedSparkline: web.BuildSparkline(fs.ClearedBuckets, 96, 22),
 	}
 	if fs.Total > 0 {
 		flow.PctWaiting = (fs.Open * 100) / fs.Total
@@ -992,21 +1010,22 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderBoard(&buf, web.BoardData{
-		Sidebar:        sidebar,
-		SelectedDetail: bySlug[proj],
-		Flow:           flow,
-		Projects:       projects,
-		Statuses:       model.ValidStatuses,
-		Kinds:          kinds,
-		SelectedProj:   proj,
-		SelectedStatus: status,
-		SelectedKind:   kind,
-		Query:          search,
-		Tickets:        rows,
-		FiledByTickets: filedByRows,
-		TickerTickets:  tickerRows,
-		TotalCount:     len(rows),
-		FiledByCount:   len(filedByRows),
+		Sidebar:         sidebar,
+		SelectedDetail:  bySlug[proj],
+		Flow:            flow,
+		Projects:        projects,
+		Statuses:        model.ValidStatuses,
+		Kinds:           kinds,
+		SelectedProj:    proj,
+		SelectedStatus:  status,
+		SelectedKind:    kind,
+		Query:           search,
+		Tickets:         rows,
+		RecentlyCleared: recentlyCleared,
+		FiledByTickets:  filedByRows,
+		TickerTickets:   tickerRows,
+		TotalCount:      len(rows),
+		FiledByCount:    len(filedByRows),
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
