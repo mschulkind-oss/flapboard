@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yuin/goldmark"
@@ -150,6 +151,8 @@ type Renderer struct {
 	linkCfg  LinkConfig
 	md       goldmark.Markdown
 	funcs    template.FuncMap
+	tmplMu   sync.RWMutex
+	tmpls    map[string]*template.Template
 }
 
 // NewRenderer creates a Renderer. When devMode is true, templates and CSS are read
@@ -190,6 +193,11 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 	}
 	for _, opt := range opts {
 		opt(r)
+	}
+	if !r.devMode {
+		r.tmpls = make(map[string]*template.Template, 2)
+		_, _ = r.loadTemplate("board.html")
+		_, _ = r.loadTemplate("ticket.html")
 	}
 	return r
 }
@@ -400,12 +408,38 @@ func (r *Renderer) loadTemplate(name string) (*template.Template, error) {
 		if b, err := os.ReadFile(p); err == nil {
 			return template.New(name).Funcs(r.funcs).Parse(string(b))
 		}
+		b, err := embeddedFS.ReadFile("templates/" + name)
+		if err != nil {
+			return nil, fmt.Errorf("read embedded template %s: %w", name, err)
+		}
+		return template.New(name).Funcs(r.funcs).Parse(string(b))
+	}
+
+	r.tmplMu.RLock()
+	if tmpl, ok := r.tmpls[name]; ok {
+		r.tmplMu.RUnlock()
+		return tmpl, nil
+	}
+	r.tmplMu.RUnlock()
+
+	r.tmplMu.Lock()
+	defer r.tmplMu.Unlock()
+	if tmpl, ok := r.tmpls[name]; ok {
+		return tmpl, nil
 	}
 	b, err := embeddedFS.ReadFile("templates/" + name)
 	if err != nil {
 		return nil, fmt.Errorf("read embedded template %s: %w", name, err)
 	}
-	return template.New(name).Funcs(r.funcs).Parse(string(b))
+	tmpl, err := template.New(name).Funcs(r.funcs).Parse(string(b))
+	if err != nil {
+		return nil, err
+	}
+	if r.tmpls == nil {
+		r.tmpls = make(map[string]*template.Template, 2)
+	}
+	r.tmpls[name] = tmpl
+	return tmpl, nil
 }
 
 func formatRelativeTime(t time.Time) string {

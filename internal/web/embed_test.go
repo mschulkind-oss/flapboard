@@ -1,0 +1,129 @@
+package web
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/model"
+)
+
+func TestRenderer_CachesTemplatesWhenNotDevMode(t *testing.T) {
+	r := NewRenderer(false, "")
+
+	board1, err := r.loadTemplate("board.html")
+	if err != nil {
+		t.Fatalf("loadTemplate(board.html) first call: %v", err)
+	}
+	board2, err := r.loadTemplate("board.html")
+	if err != nil {
+		t.Fatalf("loadTemplate(board.html) second call: %v", err)
+	}
+	if board1 != board2 {
+		t.Fatalf("expected cached *template.Template pointer for board.html, got %p and %p", board1, board2)
+	}
+
+	ticket1, err := r.loadTemplate("ticket.html")
+	if err != nil {
+		t.Fatalf("loadTemplate(ticket.html) first call: %v", err)
+	}
+	ticket2, err := r.loadTemplate("ticket.html")
+	if err != nil {
+		t.Fatalf("loadTemplate(ticket.html) second call: %v", err)
+	}
+	if ticket1 != ticket2 {
+		t.Fatalf("expected cached *template.Template pointer for ticket.html, got %p and %p", ticket1, ticket2)
+	}
+
+	if _, err := r.loadTemplate("nonexistent.html"); err == nil {
+		t.Fatal("expected error for nonexistent template")
+	}
+}
+
+func TestRenderer_ReloadsTemplatesFromDiskInDevMode(t *testing.T) {
+	devDir := t.TempDir()
+	tmplDir := filepath.Join(devDir, "templates")
+	if err := os.MkdirAll(tmplDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	boardPath := filepath.Join(tmplDir, "board.html")
+	if err := os.WriteFile(boardPath, []byte(`<div>version-1:{{.Query}}</div>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewRenderer(true, devDir)
+
+	tmpl1, err := r.loadTemplate("board.html")
+	if err != nil {
+		t.Fatalf("loadTemplate(board.html) v1: %v", err)
+	}
+	var buf1 bytes.Buffer
+	if err := r.RenderBoard(&buf1, BoardData{Query: "q1"}); err != nil {
+		t.Fatalf("RenderBoard v1: %v", err)
+	}
+	if !strings.Contains(buf1.String(), "version-1:q1") {
+		t.Fatalf("expected version-1:q1, got %q", buf1.String())
+	}
+
+	if err := os.WriteFile(boardPath, []byte(`<div>version-2:{{.Query}}</div>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpl2, err := r.loadTemplate("board.html")
+	if err != nil {
+		t.Fatalf("loadTemplate(board.html) v2: %v", err)
+	}
+	if tmpl1 == tmpl2 {
+		t.Fatalf("expected fresh *template.Template pointer in devMode, got same %p", tmpl1)
+	}
+
+	var buf2 bytes.Buffer
+	if err := r.RenderBoard(&buf2, BoardData{Query: "q2"}); err != nil {
+		t.Fatalf("RenderBoard v2: %v", err)
+	}
+	if !strings.Contains(buf2.String(), "version-2:q2") {
+		t.Fatalf("expected version-2:q2, got %q", buf2.String())
+	}
+}
+
+func TestRenderer_ConcurrentRenderNonDevMode(t *testing.T) {
+	r := NewRenderer(false, "")
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	ticket := model.Ticket{
+		ID:        "PROJ-1",
+		Project:   "proj",
+		Title:     "Test ticket",
+		Body:      "Hello **world**",
+		Kind:      "bug",
+		Status:    "open",
+		Priority:  "medium",
+		Reporter:  "tester",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	summaries := []model.ProjectSummary{{Project: model.Project{Slug: "proj"}, OpenCount: 1, TotalCount: 1}}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var b1 bytes.Buffer
+			if err := r.RenderBoard(&b1, BoardData{
+				Tickets: []BoardRow{{Ticket: ticket, DisplayID: ticket.DisplayID()}},
+			}); err != nil {
+				t.Errorf("RenderBoard: %v", err)
+			}
+			var b2 bytes.Buffer
+			if err := r.RenderTicket(&b2, ticket, nil, summaries, nil); err != nil {
+				t.Errorf("RenderTicket: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
