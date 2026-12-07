@@ -36,6 +36,8 @@ type ProjectNavItem struct {
 	OutgoingOpenCount  int // open + triaged + in_progress + needs_info filed BY this project elsewhere
 	OutgoingTotalCount int
 	FeedbackStyle      string
+	FeedbackStyleLabel string
+	FeedbackStyleDesc  string
 	IsInbox            bool
 }
 
@@ -222,6 +224,8 @@ func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, outgoing map[s
 			display = s.Slug
 		}
 		outCounts := outgoing[strings.ToLower(s.Slug)]
+		fbRaw := strings.TrimSpace(s.Metadata["feedback_style"])
+		fbLabel, fbDesc := describeFeedbackStyle(fbRaw)
 		item := ProjectNavItem{
 			Slug:               s.Slug,
 			DisplayName:        display,
@@ -235,7 +239,9 @@ func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, outgoing map[s
 			TotalCount:         s.TotalCount,
 			OutgoingOpenCount:  outCounts[0],
 			OutgoingTotalCount: outCounts[1],
-			FeedbackStyle:      s.Metadata["feedback_style"],
+			FeedbackStyle:      fbRaw,
+			FeedbackStyleLabel: fbLabel,
+			FeedbackStyleDesc:  fbDesc,
 			IsInbox:            s.Slug == model.InboxProject,
 		}
 		sb.AllOpenCount += s.OpenCount
@@ -387,4 +393,27 @@ func (r *Renderer) loadTemplate(name string) (*template.Template, error) {
 		return nil, fmt.Errorf("read embedded template %s: %w", name, err)
 	}
 	return template.New(name).Funcs(r.funcs).Parse(string(b))
+}
+
+func describeFeedbackStyle(raw string) (string, string) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", ""
+	case "papercuts-and-repros":
+		return "Papercuts & Repros", "Welcomes small UX friction, papercuts, and minimal bug reproductions — file issues instead of silently working around them."
+	case "papercuts-repros-and-discussions":
+		return "Papercuts, Repros & Discussions", "Welcomes UX papercuts, minimal bug reproductions, missing capabilities, and open design/architecture discussions."
+	case "design-discussions-welcome":
+		return "Design Discussions Welcome", "Encourages early architecture questions, trade-off threads, and proposals alongside bug reports."
+	case "include-logs-and-version":
+		return "Include Logs & Version", "Prefers concrete bug reports that attach relevant command output, logs, and exact tool/commit versions."
+	default:
+		parts := strings.Split(strings.ReplaceAll(raw, "_", "-"), "-")
+		for i, p := range parts {
+			if len(p) > 0 {
+				parts[i] = strings.ToUpper(p[:1]) + p[1:]
+			}
+		}
+		return strings.Join(parts, " "), fmt.Sprintf("Custom project preference (%s) guiding agents and humans on what details to include when filing tickets.", raw)
+	}
 }

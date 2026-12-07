@@ -14,3 +14,9 @@ push = ["main"]
 
 [requests.journal]
 read = true
+
+[skill_imports.impeccable]
+git = "https://github.com/pbakaus/impeccable"
+ref = "main"
+path = ".claude/skills"
+only = ["impeccable"]

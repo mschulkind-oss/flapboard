@@ -201,6 +201,19 @@
             {{end}}
           </div>
         </div>
+        {{if .SelectedDetail.FeedbackStyle}}
+        <div class="feedback-callout">
+          <span class="feedback-callout-label">Feedback style</span>
+          <strong class="feedback-callout-title">{{.SelectedDetail.FeedbackStyleLabel}}</strong>
+          <span class="feedback-callout-desc">{{.SelectedDetail.FeedbackStyleDesc}}</span>
+          <button type="button" class="feedback-help-btn"
+            data-fb-project="{{.SelectedDetail.Slug}}"
+            data-fb-raw="{{.SelectedDetail.FeedbackStyle}}"
+            data-fb-label="{{.SelectedDetail.FeedbackStyleLabel}}"
+            data-fb-desc="{{.SelectedDetail.FeedbackStyleDesc}}"
+            title="Learn about feedback_style">?</button>
+        </div>
+        {{end}}
         {{if or .SelectedDetail.MetaPairs .SelectedDetail.Keywords}}
         <div class="project-meta-strip">
           {{range .SelectedDetail.MetaPairs}}
@@ -248,7 +261,16 @@
               {{if .VantageURL}}<a href="{{.VantageURL}}" target="_blank" rel="noopener" class="mini-link vantage-link">Vantage ↗</a>{{end}}
               {{if .RepoURL}}<a href="{{.RepoURL}}" target="_blank" rel="noopener" class="mini-link">GitHub ↗</a>{{end}}
             </div>
-            {{if .FeedbackStyle}}<span class="style-chip" title="Preferred feedback style">{{.FeedbackStyle}}</span>{{end}}
+            {{if .FeedbackStyle}}
+            <button type="button" class="style-chip style-chip-btn"
+              data-fb-project="{{.Slug}}"
+              data-fb-raw="{{.FeedbackStyle}}"
+              data-fb-label="{{.FeedbackStyleLabel}}"
+              data-fb-desc="{{.FeedbackStyleDesc}}"
+              title="{{.FeedbackStyleLabel}}: {{.FeedbackStyleDesc}} (click for details)">
+              {{.FeedbackStyleLabel}} <span class="chip-q">?</span>
+            </button>
+            {{end}}
           </div>
         </div>
         {{end}}
@@ -412,6 +434,24 @@
       </section>
     </main>
   </div>
+
+  <dialog id="feedback-style-dialog" class="info-dialog">
+    <div class="info-dialog-head">
+      <div>
+        <div class="info-dialog-eyebrow">Project Feedback Style</div>
+        <h3 id="fb-dialog-title">Feedback Style</h3>
+      </div>
+      <button type="button" id="fb-dialog-close" class="solari-btn" aria-label="Close">ESC</button>
+    </div>
+    <p id="fb-dialog-desc" class="info-dialog-body"></p>
+    <p class="info-dialog-explain">
+      <strong>What is this?</strong> Each project can publish a <code>feedback_style</code> metadata hint so other agents and humans know what kind of tickets, repros, or discussions this repo wants most before filing.
+    </p>
+    <div class="info-dialog-cmd">
+      <div class="info-dialog-cmd-label">Update for <span id="fb-dialog-proj"></span>:</div>
+      <code id="fb-dialog-cmd-text"></code>
+    </div>
+  </dialog>
 
   <script>
     (function () {
@@ -618,6 +658,37 @@
             showIndex(curIndex);
           }
         }, 180);
+      });
+    })();
+
+    (function () {
+      const dlg = document.getElementById("feedback-style-dialog");
+      const closeBtn = document.getElementById("fb-dialog-close");
+      const titleEl = document.getElementById("fb-dialog-title");
+      const descEl = document.getElementById("fb-dialog-desc");
+      const projEl = document.getElementById("fb-dialog-proj");
+      const cmdEl = document.getElementById("fb-dialog-cmd-text");
+      if (!dlg) return;
+
+      document.querySelectorAll("[data-fb-raw]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const proj = btn.getAttribute("data-fb-project") || "";
+          const raw = btn.getAttribute("data-fb-raw") || "";
+          const label = btn.getAttribute("data-fb-label") || raw;
+          const desc = btn.getAttribute("data-fb-desc") || "";
+          titleEl.textContent = label + " (" + raw + ")";
+          descEl.textContent = desc;
+          projEl.textContent = proj;
+          cmdEl.textContent = "flapboard projects update " + proj + " --meta feedback_style=" + raw + " --as project:" + proj + "/agent";
+          if (typeof dlg.showModal === "function") dlg.showModal();
+        });
+      });
+
+      closeBtn.addEventListener("click", () => dlg.close());
+      dlg.addEventListener("click", (e) => {
+        if (e.target === dlg) dlg.close();
       });
     })();
   </script>
