@@ -73,6 +73,19 @@
     </aside>
 
     <main class="main-canvas">
+      {{if .Tickets}}
+      <section class="solari-bar" aria-label="Live split-flap departure ticker">
+        <a id="solari-link" class="solari-link" href="/tickets/{{(index .Tickets 0).DisplayID}}" title="Open displayed ticket">
+          <div id="solari-cells" class="solari-cells"></div>
+        </a>
+        <div class="solari-controls">
+          <span id="solari-counter" class="solari-counter">1/{{len .Tickets}}</span>
+          <button type="button" id="solari-next" class="solari-btn" title="Flip to next ticket">NEXT ▸</button>
+          <button type="button" id="solari-toggle" class="solari-btn" title="Pause or resume ticker">PAUSE</button>
+        </div>
+      </section>
+      {{end}}
+
       {{if .SelectedDetail}}
       <section class="project-banner">
         <div class="project-banner-top">
@@ -232,6 +245,195 @@
       es.onopen = () => { dot.classList.add("connected"); label.textContent = "LIVE"; };
       es.onerror = () => { dot.classList.remove("connected"); label.textContent = "RECONNECTING"; };
       es.addEventListener("change", () => { window.location.reload(); });
+    })();
+
+    (function () {
+      const cellsEl = document.getElementById("solari-cells");
+      const linkEl = document.getElementById("solari-link");
+      const counterEl = document.getElementById("solari-counter");
+      const nextBtn = document.getElementById("solari-next");
+      const toggleBtn = document.getElementById("solari-toggle");
+      if (!cellsEl) return;
+
+      const items = [
+        {{- range .Tickets}}
+        { id: {{.Ticket.ID}}, status: {{upper .Ticket.Status}}, title: {{.Ticket.Title}}, href: "/tickets/{{.DisplayID}}" },
+        {{- end}}
+      ];
+      if (!items.length) return;
+
+      const WHEEL = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/:.#_";
+      const ID_LEN = 12;
+      const ST_LEN = 11;
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+      function computeCols() {
+        const w = cellsEl.clientWidth || 900;
+        return Math.max(28, Math.min(76, Math.floor(w / 17.5)));
+      }
+
+      let totalCols = computeCols();
+      let cells = [];
+
+      function buildCells(n) {
+        totalCols = n;
+        cellsEl.innerHTML = "";
+        cells = [];
+        for (let i = 0; i < n; i++) {
+          const el = document.createElement("span");
+          let role = "sf-title";
+          if (i < ID_LEN) role = "sf-id";
+          else if (i >= ID_LEN + 1 && i < ID_LEN + 1 + ST_LEN) role = "sf-status";
+          el.className = "sf-cell " + role;
+          el.innerHTML =
+            '<span class="sf-half sf-top"><span> </span></span>' +
+            '<span class="sf-half sf-bottom"><span> </span></span>';
+          cellsEl.appendChild(el);
+          cells.push({
+            el,
+            role,
+            topSpan: el.querySelector(".sf-top span"),
+            botSpan: el.querySelector(".sf-bottom span"),
+            cur: " ",
+            timer: null,
+          });
+        }
+      }
+
+      function normalizeChar(ch) {
+        const up = (ch || " ").toUpperCase();
+        return WHEEL.indexOf(up) !== -1 ? up : " ";
+      }
+
+      function formatItem(it) {
+        const idPart = it.id.toUpperCase().slice(0, ID_LEN).padEnd(ID_LEN, " ");
+        const stPart = it.status.replace(/_/g, " ").toUpperCase().slice(0, ST_LEN).padEnd(ST_LEN, " ");
+        const titleLen = Math.max(4, totalCols - ID_LEN - ST_LEN - 2);
+        const titlePart = it.title.toUpperCase().slice(0, titleLen).padEnd(titleLen, " ");
+        return (idPart + " " + stPart + " " + titlePart).slice(0, totalCols).padEnd(totalCols, " ");
+      }
+
+      function flipOnce(cell, nextChar) {
+        const prev = cell.cur;
+        cell.cur = nextChar;
+        cell.el.classList.toggle("sf-space", nextChar === " ");
+
+        if (reduced) {
+          cell.topSpan.textContent = nextChar;
+          cell.botSpan.textContent = nextChar;
+          return;
+        }
+
+        // Static top shows next char (revealed as old top falls), static bottom keeps prev until new bottom lands
+        cell.topSpan.textContent = nextChar;
+        cell.botSpan.textContent = prev;
+
+        const oldFlips = cell.el.querySelectorAll(".sf-flip-top, .sf-flip-bottom");
+        oldFlips.forEach((n) => n.remove());
+
+        const fTop = document.createElement("span");
+        fTop.className = "sf-half sf-top sf-flip-top";
+        fTop.innerHTML = "<span></span>";
+        fTop.firstChild.textContent = prev;
+
+        const fBot = document.createElement("span");
+        fBot.className = "sf-half sf-bottom sf-flip-bottom";
+        fBot.innerHTML = "<span></span>";
+        fBot.firstChild.textContent = nextChar;
+
+        cell.el.appendChild(fTop);
+        cell.el.appendChild(fBot);
+
+        setTimeout(() => {
+          cell.botSpan.textContent = nextChar;
+          fTop.remove();
+          fBot.remove();
+        }, 165);
+      }
+
+      function flipCellTo(cell, target, delayMs) {
+        if (cell.timer) {
+          clearTimeout(cell.timer);
+          cell.timer = null;
+        }
+        const targetCh = normalizeChar(target);
+        if (cell.cur === targetCh) return;
+        if (reduced) {
+          flipOnce(cell, targetCh);
+          return;
+        }
+
+        // Build a fast mechanical drum path: 3-6 intermediate wheel flaps landing on targetCh
+        const startIdx = Math.max(0, WHEEL.indexOf(cell.cur));
+        const endIdx = Math.max(0, WHEEL.indexOf(targetCh));
+        const dist = (endIdx - startIdx + WHEEL.length) % WHEEL.length;
+        const steps = Math.min(6, Math.max(2, Math.ceil(dist / 5)));
+        const seq = [];
+        for (let s = 1; s < steps; s++) {
+          const idx = (startIdx + Math.round((dist * s) / steps)) % WHEEL.length;
+          seq.push(WHEEL[idx]);
+        }
+        seq.push(targetCh);
+
+        let stepIdx = 0;
+        function tick() {
+          flipOnce(cell, seq[stepIdx++]);
+          if (stepIdx < seq.length) {
+            cell.timer = setTimeout(tick, 58);
+          } else {
+            cell.timer = null;
+          }
+        }
+        cell.timer = setTimeout(tick, delayMs);
+      }
+
+      let curIndex = 0;
+      let paused = false;
+      let autoTimer = null;
+
+      function showIndex(idx) {
+        curIndex = ((idx % items.length) + items.length) % items.length;
+        const it = items[curIndex];
+        linkEl.href = it.href;
+        counterEl.textContent = (curIndex + 1) + "/" + items.length;
+        const text = formatItem(it);
+        for (let i = 0; i < cells.length; i++) {
+          flipCellTo(cells[i], text[i], i * 14);
+        }
+      }
+
+      function scheduleAuto() {
+        clearInterval(autoTimer);
+        if (items.length <= 1 || paused) return;
+        autoTimer = setInterval(() => showIndex(curIndex + 1), 4600);
+      }
+
+      buildCells(computeCols());
+      showIndex(0);
+      scheduleAuto();
+
+      nextBtn.addEventListener("click", () => {
+        showIndex(curIndex + 1);
+        scheduleAuto();
+      });
+
+      toggleBtn.addEventListener("click", () => {
+        paused = !paused;
+        toggleBtn.textContent = paused ? "PLAY" : "PAUSE";
+        scheduleAuto();
+      });
+
+      let resizeTimer = null;
+      window.addEventListener("resize", () => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          const nextCols = computeCols();
+          if (nextCols !== totalCols) {
+            buildCells(nextCols);
+            showIndex(curIndex);
+          }
+        }, 180);
+      });
     })();
   </script>
 </body>
