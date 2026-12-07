@@ -94,14 +94,54 @@ dev host="127.0.0.1" port="":
     fi
     exec air -c .air.toml -- --bind "$bind"
 
-# Read-only dev preview against a mounted real store (e.g. /ctx/flapboard-store) on 0.0.0.0:8312.
-dev-ro store="/ctx/flapboard-store" bind="0.0.0.0:8312":
+# Read-only dev preview against your real store (auto-detects /ctx/flapboard-store in jail or host config/XDG store).
+# Usage: just dev-ro [port | host:port | host port [store]]
+dev-ro host="" port="" store="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    h="{{host}}"
+    p="{{port}}"
+    s="{{store}}"
+    if [ -n "$h" ] && [ -d "$h" ]; then
+        s="$h"
+        h="${p:-}"
+        p=""
+    fi
+    if [ -z "$h" ]; then
+        if [ -n "${YOLO_VERSION:-}" ]; then
+            bind="0.0.0.0:8312"
+        else
+            bind="127.0.0.1:8312"
+        fi
+    elif [ -z "$p" ]; then
+        if [[ "$h" =~ ^[0-9]+$ ]]; then
+            bind="127.0.0.1:$h"
+        elif [[ "$h" == *:* ]]; then
+            bind="$h"
+        else
+            bind="$h:8312"
+        fi
+    else
+        bind="$h:$p"
+    fi
+    if [ -z "$s" ]; then
+        if [ -d "/ctx/flapboard-store" ]; then
+            s="/ctx/flapboard-store"
+        else
+            cfg_file="${XDG_CONFIG_HOME:-$HOME/.config}/flapboard/config.yaml"
+            if [ -f "$cfg_file" ]; then
+                s="$(awk -F': ' '/^store_dir:/ {print $2; exit}' "$cfg_file" 2>/dev/null | tr -d '"' | tr -d "'" | xargs || true)"
+                s="${s/#\~/$HOME}"
+            fi
+            s="${s:-${XDG_DATA_HOME:-$HOME/.local/share}/flapboard/store}"
+        fi
+    fi
     rm -f .flapboard-dev/ro.db .flapboard-dev/ro.db-shm .flapboard-dev/ro.db-wal
-    go run ./cmd/flapboard serve --dev --read-only --init-if-missing \
+    exec go run ./cmd/flapboard serve --dev --read-only --init-if-missing \
         --config .flapboard-dev/ro-config.yaml \
-        --store-dir "{{store}}" \
+        --store-dir "$s" \
         --db-path .flapboard-dev/ro.db \
-        --bind "{{bind}}" \
+        --bind "$bind" \
         --verbose
 
 check: format lint test
