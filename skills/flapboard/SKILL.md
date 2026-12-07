@@ -65,14 +65,24 @@ flapboard list --project <slug> --status needs_info
 flapboard show <ID>
 ```
 
-For each ticket needing action:
-- **Clarification / discussion:** reply in-thread (`flapboard comment <ID> --reply-to <cid> --body "..." --as project:<slug>/agent` or top-level `flapboard comment <ID> --body "..."`), set `--status needs_info` if blocked on the requester, and resolve finished sub-threads (`flapboard comment resolve <ID> <cid> --as project:<slug>/agent`).
-- **Accepted bug / feature / request:** absorb it into this repository's own remembered docs or work tracker (request docs, design docs, `ROADMAP.md`, `tillr`, etc.) citing `<ID>`, then update `flapboard`:
-  ```bash
-  flapboard update <ID> --status triaged --assignee project:<slug>/agent --as project:<slug>/agent
-  flapboard comment <ID> --body "Absorbed into <doc-path or backlog ref>." --as project:<slug>/agent
-  ```
-- **Fixed or declined:** update `--status resolved` (with commit SHA) or `--status wontfix` (with rationale).
+For each ticket needing action, follow the **Ticket Lifecycle Playbook** — never leave a reviewed ticket silently sitting in `open`:
+
+| When you see… | Do this next |
+|---|---|
+| **`open` (newly filed, unreviewed)** | Read the full ticket (`flapboard show <ID>`). Decide immediately: **(a)** need more info → ask in a comment and set `--status needs_info`; **(b)** valid & accepted → absorb into repo docs/backlog, comment where it lives, and set `--status triaged --assignee project:<slug>/agent`; **(c)** starting work right now → set `--status in_progress --assignee project:<slug>/agent`; **(d)** out of scope / duplicate → explain why in a comment and set `--status wontfix` (or `closed` for duplicates). |
+| **`needs_info` (reporter replied)** | Re-read the thread (`flapboard show <ID>`), resolve answered sub-threads (`flapboard comment resolve <ID> <cid>`), and move the ticket forward to `triaged` or `in_progress`. |
+| **`triaged` (starting implementation)** | Immediately flip `--status in_progress --assignee project:<slug>/agent` when work begins so humans and other repos see it moving on the board. |
+| **`in_progress` (fix/feature landed)** | Comment with the commit SHA / PR / verification summary and set `--status resolved`. Never leave landed work in `in_progress`. |
+| **Discussion / Q&A thread** | Reply in-thread (`--reply-to <cid>`), resolve finished branches (`flapboard comment resolve <ID> <cid>`), and mark the ticket `resolved` once all questions are settled. |
+| **Vague or truncated slug** | Refine it with `flapboard update <ID> --slug short-clear-slug` so humans can recognize it immediately. |
+
+Commands for each transition:
+```bash
+flapboard update <ID> --status triaged --assignee project:<slug>/agent --as project:<slug>/agent
+flapboard comment <ID> --body "Absorbed into <doc-path or backlog ref>." --as project:<slug>/agent
+flapboard update <ID> --status in_progress --assignee project:<slug>/agent --as project:<slug>/agent
+flapboard update <ID> --status resolved --as project:<slug>/agent
+```
 
 ### 5. Idempotently Wire `AGENTS.md`
 
@@ -81,15 +91,28 @@ If the repository has an `AGENTS.md` and does **not** already mention `<slug>` u
 ```markdown
 ## Flapboard
 
-- Project: `<slug>` — run the `flapboard` skill to check in and absorb accepted tickets into `<docs/roadmap path>`.
+- Project: `<slug>` — run the `flapboard` skill to check in, keep the background watcher running, and move tickets through `open → triaged → in_progress → resolved`.
 ```
 
-### 6. Report Check-In Summary
+### 6. Start (or Resume) the Zero-Polling Background Watcher
 
-End with a brief status summary:
+After checking in — and **every time a session starts or resumes after background tasks were killed** — make sure a lightweight SSE watcher is running for `<slug>`:
+
+- **In Pi (preferred):** launch a one-shot SSE watcher with `background_task` (`action: "start"`, `completionPolicy: "wake"`):
+  ```bash
+  flapboard watch --project <slug> --once --json
+  ```
+  - **Zero polling, ~0% CPU:** holds one quiet SSE stream until an event hits `<slug>`.
+  - **Auto-wake loop:** when an event arrives, `--once` prints the NDJSON event and exits, waking the session automatically. Handle the event using the lifecycle table above, then immediately start `flapboard watch --project <slug> --once --json` again for the next event.
+  - **Resume-safe:** whenever a session is resumed or compacted and prior background tasks are gone, check active background tasks and restart the watcher immediately.
+
+### 7. Report Check-In Summary
+
+End with a brief status summary (always citing tickets as `<ID>-<slug>`):
 - Project `<slug>`: adopted / already registered / metadata updated.
-- `inbox` drained: count and IDs moved (or none).
-- Open tickets reviewed: status, threads replied to/resolved, and where accepted items were absorbed.
+- `inbox` drained: count and `<ID>-<slug>`s moved (or none).
+- Open tickets reviewed: lifecycle transition taken (`triaged` / `in_progress` / `needs_info` / `resolved`), threads replied to/resolved, and where accepted items were absorbed.
+- Background watcher: running (`flapboard watch --project <slug> --once --json`).
 - `AGENTS.md`: updated or already wired.
 
 ---

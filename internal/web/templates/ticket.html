@@ -4,6 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.DisplayID}} — flapboard</title>
+  <script>
+    (function () {
+      try {
+        var m = localStorage.getItem("flapboard.theme") || "auto";
+        var eff = m === "auto" ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : m;
+        document.documentElement.setAttribute("data-theme", eff);
+        document.documentElement.setAttribute("data-theme-pref", m);
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -25,6 +35,10 @@
       {{if .ReadOnly}}<span class="badge ro-badge">READ-ONLY</span>{{end}}
     </div>
     <div class="topbar-right">
+      <button type="button" id="theme-toggle" class="theme-btn" title="Switch theme (Auto / Light / Dark)">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
+        <span id="theme-label">AUTO</span>
+      </button>
       <span class="link-mode-badge{{if .Sidebar.VantageActive}} vantage-on{{end}}" title="Document link target">
         {{if .Sidebar.VantageActive}}Docs: Vantage{{else}}Docs: GitHub{{end}}
       </span>
@@ -187,6 +201,33 @@
       es.onopen = () => { dot.classList.add("connected"); label.textContent = "LIVE"; };
       es.onerror = () => { dot.classList.remove("connected"); label.textContent = "RECONNECTING"; };
       es.addEventListener("change", () => { window.location.reload(); });
+    })();
+
+    (function () {
+      const btn = document.getElementById("theme-toggle");
+      const lbl = document.getElementById("theme-label");
+      if (!btn || !lbl) return;
+      const KEY = "flapboard.theme";
+      const order = ["auto", "light", "dark"];
+      function apply(pref) {
+        const eff = pref === "auto"
+          ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+          : pref;
+        document.documentElement.setAttribute("data-theme", eff);
+        document.documentElement.setAttribute("data-theme-pref", pref);
+        lbl.textContent = pref.toUpperCase();
+      }
+      let cur = "auto";
+      try { cur = localStorage.getItem(KEY) || "auto"; } catch (_) {}
+      apply(cur);
+      btn.addEventListener("click", () => {
+        cur = order[(order.indexOf(cur) + 1) % order.length];
+        try { localStorage.setItem(KEY, cur); } catch (_) {}
+        apply(cur);
+      });
+      window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
+        if (cur === "auto") apply("auto");
+      });
     })();
   </script>
 </body>

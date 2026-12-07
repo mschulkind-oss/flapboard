@@ -4,6 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{if .SelectedDetail}}{{.SelectedDetail.DisplayName}} — {{end}}flapboard</title>
+  <script>
+    (function () {
+      try {
+        var m = localStorage.getItem("flapboard.theme") || "auto";
+        var eff = m === "auto" ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : m;
+        document.documentElement.setAttribute("data-theme", eff);
+        document.documentElement.setAttribute("data-theme-pref", m);
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -31,6 +41,10 @@
       {{if .ReadOnly}}<span class="badge ro-badge">READ-ONLY</span>{{end}}
     </div>
     <div class="topbar-right">
+      <button type="button" id="theme-toggle" class="theme-btn" title="Switch theme (Auto / Light / Dark)">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
+        <span id="theme-label">AUTO</span>
+      </button>
       <span class="link-mode-badge{{if .Sidebar.VantageActive}} vantage-on{{end}}" title="Document link target">
         {{if .Sidebar.VantageActive}}Docs: Vantage{{else}}Docs: GitHub{{end}}
       </span>
@@ -224,57 +238,6 @@
           {{end}}
         </div>
         {{end}}
-      </section>
-      {{else if eq .Query ""}}
-      <section class="band" aria-label="Station lines overview">
-        <div class="band-head">
-          <h2 class="band-title">Station Lines</h2>
-          <span class="band-meta">{{len .Sidebar.AdoptedProjects}} adopted projects</span>
-        </div>
-        <div class="project-grid">
-        {{if and .Sidebar.InboxItem (gt .Sidebar.InboxItem.TotalCount 0)}}
-        <div class="project-card card-inbox">
-          <div class="project-card-head">
-            <a href="/?project=inbox" class="project-card-title">Inbox <span class="nav-hint">siding</span></a>
-            <span class="count-pill inbox-pill">{{.Sidebar.InboxItem.OpenCount}} open</span>
-          </div>
-          <p class="project-card-desc">Untargeted tickets waiting to be adopted or moved into a project.</p>
-          <div class="project-card-foot">
-            <a href="/?project=inbox" class="card-action">Triage inbox →</a>
-          </div>
-        </div>
-        {{end}}
-        {{range .Sidebar.AdoptedProjects}}
-        <div class="project-card">
-          <div class="project-card-head">
-            <a href="/?project={{.Slug}}" class="project-card-title">{{.DisplayName}}</a>
-            <div class="card-counts">
-              <span class="count-pill{{if gt .OpenCount 0}} open-pill{{end}}" title="Incoming tickets for {{.Slug}}">↓ {{.OpenCount}}</span>
-              {{if gt .OutgoingOpenCount 0}}
-              <span class="count-pill out-pill" title="Outgoing open tickets filed by {{.Slug}}">↑ {{.OutgoingOpenCount}}</span>
-              {{end}}
-            </div>
-          </div>
-          {{if .Description}}<p class="project-card-desc">{{.Description}}</p>{{end}}
-          <div class="project-card-foot">
-            <div class="project-card-links">
-              {{if .VantageURL}}<a href="{{.VantageURL}}" target="_blank" rel="noopener" class="mini-link vantage-link">Vantage ↗</a>{{end}}
-              {{if .RepoURL}}<a href="{{.RepoURL}}" target="_blank" rel="noopener" class="mini-link">GitHub ↗</a>{{end}}
-            </div>
-            {{if .FeedbackStyle}}
-            <button type="button" class="style-chip style-chip-btn"
-              data-fb-project="{{.Slug}}"
-              data-fb-raw="{{.FeedbackStyle}}"
-              data-fb-label="{{.FeedbackStyleLabel}}"
-              data-fb-desc="{{.FeedbackStyleDesc}}"
-              title="{{.FeedbackStyleLabel}}: {{.FeedbackStyleDesc}} (click for details)">
-              {{.FeedbackStyleLabel}} <span class="chip-q">?</span>
-            </button>
-            {{end}}
-          </div>
-        </div>
-        {{end}}
-        </div>
       </section>
       {{end}}
 
@@ -689,6 +652,33 @@
       closeBtn.addEventListener("click", () => dlg.close());
       dlg.addEventListener("click", (e) => {
         if (e.target === dlg) dlg.close();
+      });
+    })();
+
+    (function () {
+      const btn = document.getElementById("theme-toggle");
+      const lbl = document.getElementById("theme-label");
+      if (!btn || !lbl) return;
+      const KEY = "flapboard.theme";
+      const order = ["auto", "light", "dark"];
+      function apply(pref) {
+        const eff = pref === "auto"
+          ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+          : pref;
+        document.documentElement.setAttribute("data-theme", eff);
+        document.documentElement.setAttribute("data-theme-pref", pref);
+        lbl.textContent = pref.toUpperCase();
+      }
+      let cur = "auto";
+      try { cur = localStorage.getItem(KEY) || "auto"; } catch (_) {}
+      apply(cur);
+      btn.addEventListener("click", () => {
+        cur = order[(order.indexOf(cur) + 1) % order.length];
+        try { localStorage.setItem(KEY, cur); } catch (_) {}
+        apply(cur);
+      });
+      window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
+        if (cur === "auto") apply("auto");
       });
     })();
   </script>
