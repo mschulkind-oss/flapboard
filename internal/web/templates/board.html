@@ -387,8 +387,13 @@
         cell.timer = setTimeout(tick, delayMs);
       }
 
+      const PAUSE_KEY = "flapboard.solari.paused";
       let curIndex = 0;
       let paused = false;
+      try {
+        paused = localStorage.getItem(PAUSE_KEY) === "1";
+      } catch (_) {}
+      toggleBtn.textContent = paused ? "PLAY" : "PAUSE";
       let autoTimer = null;
 
       function showIndex(idx) {
@@ -420,6 +425,9 @@
       toggleBtn.addEventListener("click", () => {
         paused = !paused;
         toggleBtn.textContent = paused ? "PLAY" : "PAUSE";
+        try {
+          localStorage.setItem(PAUSE_KEY, paused ? "1" : "0");
+        } catch (_) {}
         scheduleAuto();
       });
 
