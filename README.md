@@ -1,6 +1,6 @@
 # flapboard
 
-A lightweight, local-first, cross-agent ticketing and feedback hub shipped as a single Go binary.
+A lightweight, local-first, cross-agent ticketing and feedback hub shipped as a single Go binary — built to reduce the friction of reducing friction across multi-repo agent ecosystems (see [Charter](docs/charter.md)).
 
 <p align="center">
   <picture>
