@@ -1,24 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
   <defs>
-    <linearGradient id="topHalf" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#2a3140"/>
-      <stop offset="100%" stop-color="#1d222c"/>
-    </linearGradient>
-    <linearGradient id="botHalf" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#151921"/>
-      <stop offset="100%" stop-color="#202633"/>
-    </linearGradient>
     <clipPath id="tileClip">
-      <rect x="2" y="2" width="28" height="28" rx="6"/>
+      <rect x="1" y="1" width="30" height="30" rx="6"/>
     </clipPath>
   </defs>
   <g clip-path="url(#tileClip)">
-    <rect x="2" y="2" width="28" height="14" fill="url(#topHalf)"/>
-    <rect x="2" y="16" width="28" height="14" fill="url(#botHalf)"/>
-    <path d="M11.2 8.2h10.6v3.1h-7.1v3.7h6v3h-6v6h-3.5V8.2z" fill="#f5b942"/>
-    <rect x="2" y="15.3" width="28" height="1.5" fill="#090b0f"/>
-    <rect x="2" y="14.2" width="2.2" height="3.6" rx="0.6" fill="#090b0f"/>
-    <rect x="27.8" y="14.2" width="2.2" height="3.6" rx="0.6" fill="#090b0f"/>
+    <rect x="1" y="1" width="30" height="15" fill="#1e2430"/>
+    <rect x="1" y="16" width="30" height="15" fill="#131720"/>
+    <path d="M8.5 5.5h16v5.2H14.2v3.8h8.6v4.8h-8.6v7.2H8.5V5.5z" fill="#ffc547"/>
+    <rect x="1" y="15.4" width="30" height="1.2" fill="#090b0f" opacity="0.72"/>
   </g>
-  <rect x="2.6" y="2.6" width="26.8" height="26.8" rx="5.4" fill="none" stroke="#3b4559" stroke-width="1.2"/>
+  <rect x="1.5" y="1.5" width="29" height="29" rx="5.5" fill="none" stroke="#46526a" stroke-width="1.2"/>
 </svg>
