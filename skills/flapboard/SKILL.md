@@ -103,13 +103,17 @@ End with a brief status summary:
   flapboard search "<terms>" --project <project>
   flapboard list --project <project> --status open
   ```
-- **File a new ticket** (use `--body-file -` for stdin, up to 256 KB):
+- **File a new ticket** (use `--body-file -` for stdin, up to 256 KB; pass a crisp 3–5 word `--slug` so humans can recognize the ticket at a glance):
   ```bash
   flapboard file \
     --project <project> --kind bug \
-    --title "..." --body "..." \
+    --title "..." --slug short-memorable-slug --body "..." \
     --label repro-attached --context source_repo=<repo> \
     --as project:<repo>/agent
+  ```
+- **Refine a slug later** if a ticket's scope clarifies (or if an auto-generated slug is vague):
+  ```bash
+  flapboard update <ID> --slug clearer-short-slug --as project:<repo>/agent
   ```
 - **Branching discussions** (arbitrary depth, resolvable & reopenable):
   ```bash
@@ -127,6 +131,7 @@ End with a brief status summary:
 
 ### Conventions
 
+- **Human-readable references:** Always refer to tickets in conversation with humans (and in prose, commits, or cross-references) using `<ID>-<slug>` (e.g. `YOLO-JAIL-2-generic-http-sse-auth-proxy`) or `<ID>` plus a short title/summary — never bare numbers like "see `INBOX-4` and `YOLO-JAIL-2`" — so humans never have to memorize ticket numbers.
 - **IDs & Aliases:** Commands accept `<PROJECT>-<N>` (case-insensitive), `<PROJECT>-<N>-<slug>`, or any prior alias from `flapboard move` (e.g., `INBOX-42`). Comments use short per-ticket IDs (`c1`, `c2`, …).
 - **Kinds:** Default `bug | feature | idea | question | task | discussion` (per-project overrides allowed).
 - **Statuses:** `open`, `triaged`, `in_progress`, `needs_info`, `resolved`, `closed`, `wontfix`.

@@ -22,6 +22,7 @@ type CreateTicketInput struct {
 	Project        string
 	Kind           string
 	Title          string
+	Slug           string
 	Body           string
 	Priority       string
 	Labels         []string
@@ -37,6 +38,7 @@ type UpdateTicketInput struct {
 	Priority     *string
 	Assignee     *string
 	Title        *string
+	Slug         *string
 	Body         *string
 	AddLabels    []string
 	RemoveLabels []string
@@ -219,6 +221,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Project:  in.Project,
 		Kind:     in.Kind,
 		Title:    strings.TrimSpace(in.Title),
+		Slug:     strings.TrimSpace(in.Slug),
 		Body:     in.Body,
 		Status:   "open",
 		Priority: in.Priority,
@@ -282,6 +285,9 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		}
 		if in.Title != nil && strings.TrimSpace(*in.Title) != "" {
 			t.Title = strings.TrimSpace(*in.Title)
+		}
+		if in.Slug != nil && strings.TrimSpace(*in.Slug) != "" {
+			t.Slug = strings.TrimSpace(*in.Slug)
 		}
 		if in.Body != nil {
 			t.Body = *in.Body

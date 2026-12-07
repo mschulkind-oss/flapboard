@@ -235,6 +235,8 @@ func ParseTicketID(raw string) (canonical string, prefix string, num int, err er
 }
 
 // Slugify derives a compact kebab-case slug from a ticket title (max ~5 words / 36 chars).
+// Slugify turns a title or custom slug into a lowercase kebab-case slug,
+// trimming cleanly on word boundaries instead of cutting words in half.
 func Slugify(title string) string {
 	s := strings.ToLower(strings.TrimSpace(title))
 	s = nonAlnumRe.ReplaceAllString(s, "-")
@@ -243,17 +245,48 @@ func Slugify(title string) string {
 		return "ticket"
 	}
 	parts := strings.Split(s, "-")
-	if len(parts) > maxSlugWords {
-		parts = parts[:maxSlugWords]
+	var kept []string
+	totalLen := 0
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		if len(kept) >= maxSlugWords {
+			break
+		}
+		addLen := len(p)
+		if len(kept) > 0 {
+			addLen++ // hyphen
+		}
+		if totalLen+addLen > maxSlugChars {
+			if len(kept) == 0 {
+				kept = append(kept, p[:maxSlugChars])
+			}
+			break
+		}
+		kept = append(kept, p)
+		totalLen += addLen
 	}
-	out := strings.Join(parts, "-")
-	if len(out) > maxSlugChars {
-		out = strings.TrimRight(out[:maxSlugChars], "-")
-	}
+	out := strings.TrimRight(strings.Join(kept, "-"), "-")
 	if out == "" {
 		return "ticket"
 	}
 	return out
+}
+
+// SlugifyForProject generates a clean slug from title while stripping a redundant
+// leading "<project>-" prefix (e.g. "yolo-jail: generic http proxy" -> "generic-http-proxy").
+func SlugifyForProject(title, project string) string {
+	s := strings.ToLower(strings.TrimSpace(title))
+	s = nonAlnumRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-")
+	proj := strings.ToLower(strings.TrimSpace(project))
+	if proj != "" && proj != InboxProject {
+		if trimmed, ok := strings.CutPrefix(s, proj+"-"); ok && strings.Trim(trimmed, "-") != "" {
+			s = trimmed
+		}
+	}
+	return Slugify(s)
 }
 
 // IsValidStatus reports whether s is a valid v1 ticket status.

@@ -249,7 +249,11 @@ func (s *MarkdownStore) CreateTicket(t model.Ticket) (model.Ticket, error) {
 
 	now := time.Now().UTC().Truncate(time.Second)
 	t.ID = model.FormatTicketIDWithPrefix(prefix, nextSeq)
-	t.Slug = model.Slugify(t.Title)
+	if strings.TrimSpace(t.Slug) != "" {
+		t.Slug = model.Slugify(t.Slug)
+	} else {
+		t.Slug = model.SlugifyForProject(t.Title, t.Project)
+	}
 	if t.Status == "" {
 		t.Status = "open"
 	}
@@ -394,8 +398,14 @@ func (s *MarkdownStore) UpdateTicket(id string, mutate func(t *model.Ticket) err
 		return model.Ticket{}, err
 	}
 
+	oldSlug := t.Slug
 	if err := mutate(&t); err != nil {
 		return model.Ticket{}, err
+	}
+	if strings.TrimSpace(t.Slug) == "" {
+		t.Slug = oldSlug
+	} else if t.Slug != oldSlug {
+		t.Slug = model.Slugify(t.Slug)
 	}
 	if len(t.Body) > model.MaxBodyBytes {
 		return model.Ticket{}, fmt.Errorf("ticket body exceeds %d bytes", model.MaxBodyBytes)
@@ -408,6 +418,14 @@ func (s *MarkdownStore) UpdateTicket(id string, mutate func(t *model.Ticket) err
 	}
 	if err := writeFileAtomic(ticketPath, data, 0o644); err != nil {
 		return model.Ticket{}, err
+	}
+	if t.Slug != oldSlug {
+		newDir := filepath.Join(filepath.Dir(ticketDir), t.DisplayID())
+		if newDir != ticketDir {
+			if err := os.Rename(ticketDir, newDir); err != nil {
+				return model.Ticket{}, fmt.Errorf("rename ticket dir for slug update: %w", err)
+			}
+		}
 	}
 	return t, nil
 }

@@ -425,6 +425,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	project := fs.String("project", "", "project slug (optional; omit to file into inbox)")
 	kind := fs.String("kind", "", "ticket kind (default project's first allowed kind)")
 	title := fs.String("title", "", "ticket title (required)")
+	slug := fs.String("slug", "", "optional short kebab-case slug (e.g. fts5-hyphen-queries)")
 	body := fs.String("body", "", "ticket Markdown body")
 	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
 	priority := fs.String("priority", "normal", "priority (low|normal|high|urgent)")
@@ -455,6 +456,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		"project":  *project,
 		"kind":     *kind,
 		"title":    *title,
+		"slug":     *slug,
 		"body":     bodyText,
 		"priority": *priority,
 		"labels":   []string(labels),
@@ -772,6 +774,7 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	priority := fs.String("priority", "", "new priority")
 	assignee := fs.String("assignee", "", "new assignee")
 	title := fs.String("title", "", "new title")
+	slug := fs.String("slug", "", "new short kebab-case slug (renames ticket display ID)")
 	body := fs.String("body", "", "new body")
 	bodyFile := fs.String("body-file", "", "read new body from file ('-' for stdin)")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -800,6 +803,9 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	if *title != "" {
 		payload["title"] = *title
+	}
+	if *slug != "" {
+		payload["slug"] = *slug
 	}
 	if *body != "" || *bodyFile != "" {
 		b, err := resolveBody(*body, *bodyFile, stdin)

@@ -364,6 +364,7 @@ type createTicketReq struct {
 	Project  string            `json:"project"`
 	Kind     string            `json:"kind"`
 	Title    string            `json:"title"`
+	Slug     string            `json:"slug"`
 	Body     string            `json:"body"`
 	Priority string            `json:"priority"`
 	Labels   []string          `json:"labels"`
@@ -394,6 +395,7 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		Project:        req.Project,
 		Kind:           req.Kind,
 		Title:          req.Title,
+		Slug:           req.Slug,
 		Body:           req.Body,
 		Priority:       req.Priority,
 		Labels:         req.Labels,
@@ -461,6 +463,7 @@ type updateTicketReq struct {
 	Priority     *string  `json:"priority"`
 	Assignee     *string  `json:"assignee"`
 	Title        *string  `json:"title"`
+	Slug         *string  `json:"slug"`
 	Body         *string  `json:"body"`
 	AddLabels    []string `json:"add_labels"`
 	RemoveLabels []string `json:"remove_labels"`
@@ -481,6 +484,7 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		Priority:     req.Priority,
 		Assignee:     req.Assignee,
 		Title:        req.Title,
+		Slug:         req.Slug,
 		Body:         req.Body,
 		AddLabels:    req.AddLabels,
 		RemoveLabels: req.RemoveLabels,

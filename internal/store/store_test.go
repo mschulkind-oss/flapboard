@@ -188,3 +188,47 @@ func TestMarkdownStoreLifecycle(t *testing.T) {
 		t.Fatalf("LoadAll len = %d, want 3", len(bundles))
 	}
 }
+
+func TestCustomAndUpdatableSlug(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "flapboard", DisplayName: "Flapboard"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+
+	created, err := st.CreateTicket(model.Ticket{
+		Project:  "flapboard",
+		Kind:     "bug",
+		Title:    "Adopt from inbox fails on hyphenated slugs",
+		Slug:     "fts5-hyphen-adopt",
+		Reporter: "project:yolo-jail/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	if created.Slug != "fts5-hyphen-adopt" {
+		t.Fatalf("created.Slug = %q, want fts5-hyphen-adopt", created.Slug)
+	}
+
+	updated, err := st.UpdateTicket(created.ID, func(tk *model.Ticket) error {
+		tk.Slug = "fts5-quoted-queries"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateTicket slug: %v", err)
+	}
+	if updated.Slug != "fts5-quoted-queries" {
+		t.Fatalf("updated.Slug = %q, want fts5-quoted-queries", updated.Slug)
+	}
+
+	got, _, err := st.GetTicket(created.ID)
+	if err != nil {
+		t.Fatalf("GetTicket after slug rename: %v", err)
+	}
+	if got.DisplayID() != "FLAPBOARD-1-fts5-quoted-queries" {
+		t.Fatalf("DisplayID = %q, want FLAPBOARD-1-fts5-quoted-queries", got.DisplayID())
+	}
+}

@@ -62,6 +62,15 @@ func TestSlugify(t *testing.T) {
 	}
 }
 
+func TestSlugifyForProjectAndWordBoundaries(t *testing.T) {
+	if got := SlugifyForProject("yolo-jail: Named execution environments (virtualenvs)", "yolo-jail"); got != "named-execution-environments" {
+		t.Errorf("SlugifyForProject = %q, want %q", got, "named-execution-environments")
+	}
+	if got := Slugify("very longwordthatexceedsboundary anotherword"); got != "very-longwordthatexceedsboundary" {
+		t.Errorf("Slugify word boundary = %q, want %q", got, "very-longwordthatexceedsboundary")
+	}
+}
+
 func TestValidateProjectSlug(t *testing.T) {
 	for _, valid := range []string{"tillr", "yolo-jail", "v2-app"} {
 		if err := ValidateProjectSlug(valid); err != nil {
