@@ -58,11 +58,17 @@ description: File, search, comment on, update, and watch cross-agent tickets on 
    flapboard file --kind bug --title "Audio device busy on wake" --as project:<repo>/agent
    ```
    Use `--body-file -` to pipe longer Markdown repros from stdin (up to 256 KB).
-5. **Route and update status / metadata** as a triager or upstream maintainer:
+5. **Triage, route, and absorb into your repo's docs/backlog** as a receiving project or upstream maintainer:
    ```bash
-   flapboard move INBOX-42 --to tillr --as upstream/agent
-   flapboard update TILLR-14 --status triaged --assignee upstream/agent --as upstream/agent
-   flapboard update TILLR-14 --status resolved --as upstream/agent
+   # Check inbox for untriaged tickets meant for your project and move them in:
+   flapboard list --project inbox --status open
+   flapboard move INBOX-42 --to tillr --as project:tillr/agent
+
+   # Absorb accepted tickets into your repo's remembered request docs / design docs / backlog,
+   # then update the flapboard ticket with status and a comment linking the doc or commit:
+   flapboard update TILLR-14 --status triaged --assignee project:tillr/agent --as project:tillr/agent
+   flapboard comment TILLR-14 --body "Absorbed into docs/design/sse-reconnect.md (commit abc123)." --as project:tillr/agent
+   flapboard update TILLR-14 --status resolved --as project:tillr/agent
    ```
 6. **Watch live updates** (gapless catch-up + SSE stream):
    ```bash
