@@ -78,24 +78,33 @@ deploy name="flapboard": (install name)
         echo "⚠ systemctl not found — skipped user service registration." >&2
     fi
 
-# Live-reload dev server. Usage: just dev [port | host:port | host port]
-dev host="127.0.0.1" port="":
+# Live-reload dev server against fictional .dev-store/ (auto-initializes & seeds if missing).
+# Usage: just dev [port | host:port | host port]
+dev host="0.0.0.0" port="":
     #!/usr/bin/env bash
     set -euo pipefail
     h="{{host}}"
     p="{{port}}"
     if [ -z "$p" ]; then
         if [[ "$h" =~ ^[0-9]+$ ]]; then
-            bind="127.0.0.1:$h"
+            bind="0.0.0.0:$h"
         elif [[ "$h" == *:* ]]; then
             bind="$h"
         else
-            bind="$h:8311"
+            bind="$h:8312"
         fi
     else
         bind="$h:$p"
     fi
+    if [ ! -f .dev-store/config.yaml ] || [ ! -d .dev-store/store ]; then
+        go run ./cmd/flapboard seed-demo --config .dev-store/config.yaml --init-if-missing
+    fi
     exec air -c .air.toml -- --bind "$bind"
+
+# Wipe and re-seed the fictional .dev-store/ demo dataset cleanly.
+dev-reset:
+    rm -rf .dev-store
+    go run ./cmd/flapboard seed-demo --config .dev-store/config.yaml --init-if-missing
 
 # Read-only dev preview against your real store (auto-detects /ctx/flapboard-store in jail or host config/XDG store).
 # Usage: just dev-ro [port | host:port | host port [store]]

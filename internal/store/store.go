@@ -728,6 +728,100 @@ func (s *MarkdownStore) SetCommentResolved(ticketID, commentID, actor string, re
 	return t, target, nil
 }
 
+// SetTicketTimestamps atomically updates CreatedAt and UpdatedAt on an existing ticket.md.
+func (s *MarkdownStore) SetTicketTimestamps(id string, createdAt, updatedAt time.Time) error {
+	canonical, _, _, err := model.ParseTicketID(id)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ticketDir, err := s.findTicketDirLocked(canonical)
+	if err != nil {
+		return err
+	}
+	ticketPath := filepath.Join(ticketDir, "ticket.md")
+	t, err := readTicketMarkdown(ticketPath)
+	if err != nil {
+		return err
+	}
+	t.CreatedAt = createdAt.UTC().Truncate(time.Second)
+	t.UpdatedAt = updatedAt.UTC().Truncate(time.Second)
+
+	tdata, err := marshalTicketMarkdown(t)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(ticketPath, tdata, 0o644)
+}
+
+// SetCommentTimestamps atomically updates CreatedAt (and ResolvedAt if resolved) on an existing comment file.
+func (s *MarkdownStore) SetCommentTimestamps(ticketID, commentID string, createdAt time.Time, resolvedAt *time.Time) error {
+	canonical, _, _, err := model.ParseTicketID(ticketID)
+	if err != nil {
+		return err
+	}
+	wantID := model.NormalizeCommentID(commentID)
+	if wantID == "" {
+		return fmt.Errorf("%w: comment ID is required", ErrNotFound)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ticketDir, err := s.findTicketDirLocked(canonical)
+	if err != nil {
+		return err
+	}
+	commentsDir := filepath.Join(ticketDir, "comments")
+	entries, err := os.ReadDir(commentsDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: comment %q on %s", ErrNotFound, commentID, canonical)
+		}
+		return err
+	}
+
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		cPath := filepath.Join(commentsDir, e.Name())
+		c, err := readCommentMarkdown(cPath)
+		if err != nil {
+			return err
+		}
+		if c.ID == wantID || model.NormalizeCommentID(c.ID) == wantID {
+			c.CreatedAt = createdAt.UTC().Truncate(time.Second)
+			if c.Resolved && resolvedAt != nil {
+				ts := resolvedAt.UTC().Truncate(time.Second)
+				c.ResolvedAt = &ts
+			}
+			cdata, err := marshalCommentMarkdown(c)
+			if err != nil {
+				return err
+			}
+			if err := writeFileAtomic(cPath, cdata, 0o644); err != nil {
+				return err
+			}
+			// Keep the filename timestamp prefix aligned with CreatedAt.
+			parts := strings.SplitN(e.Name(), "-", 3)
+			if len(parts) == 3 {
+				newName := fmt.Sprintf("%s-%s-%s", c.CreatedAt.Format("20060102T150405Z"), parts[1], parts[2])
+				if newName != e.Name() {
+					if err := os.Rename(cPath, filepath.Join(commentsDir, newName)); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: comment %q on %s", ErrNotFound, commentID, canonical)
+}
+
 // GetTicket loads a single ticket and its comments directly from disk.
 func (s *MarkdownStore) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 	canonical, _, _, err := model.ParseTicketID(id)

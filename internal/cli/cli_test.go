@@ -1741,3 +1741,27 @@ func TestNewClientURLResolution(t *testing.T) {
 		t.Fatalf("--url baseURL = %q, want http://127.0.0.1:9999", c.baseURL)
 	}
 }
+
+func TestCLISeedDemo(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, ".dev-store", "config.yaml")
+
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"seed-demo", "--config", cfgPath, "--init-if-missing"}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("seed-demo failed (%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Seeded demo dataset") || !strings.Contains(out.String(), "5 projects") {
+		t.Fatalf("unexpected seed-demo output: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"reindex", "--config", cfgPath}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("reindex failed (%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Reindexed") {
+		t.Fatalf("unexpected reindex output: %q", out.String())
+	}
+}

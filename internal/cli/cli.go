@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/demo"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
@@ -62,6 +63,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdReindex(rest, stdout, stderr)
 	case "doctor":
 		err = cmdDoctor(rest, stdout, stderr)
+	case "seed-demo":
+		err = cmdSeedDemo(rest, stdout, stderr)
 	case "adopt":
 		err = cmdAdopt(rest, stdout, stderr)
 	case "projects":
@@ -120,6 +123,7 @@ Host / admin commands:
   serve      Run the HTTP/SSE API server and embedded read-only Web UI
   reindex    Rebuild SQLite + FTS5 index from canonical Markdown files
   doctor     Verify config, store, token permissions, and SQLite/FTS5 health
+  seed-demo  Populate a store with a fictional demo dataset for local dev
 
 Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   adopt      Register a new project with searchable metadata (optionally pulling from inbox)
@@ -450,6 +454,89 @@ func cmdReindex(args []string, stdout, stderr io.Writer) error {
 		return writeIndentedJSON(stdout, map[string]any{"epoch": epoch, "tickets": count})
 	}
 	_, _ = fmt.Fprintf(stdout, "Reindexed %d tickets (epoch %s)\n", count, epoch)
+	return nil
+}
+
+func cmdSeedDemo(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("seed-demo", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	storeDirOverride := fs.String("store-dir", "", "override canonical store directory")
+	dbPathOverride := fs.String("db-path", "", "override ephemeral SQLite DB path")
+	initIfMissing := fs.Bool("init-if-missing", false, "initialize config and dev store if config file does not exist")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	resolvedCfg := *cfgPath
+	if resolvedCfg == "" {
+		var err error
+		resolvedCfg, err = config.DefaultConfigPath()
+		if err != nil {
+			return err
+		}
+	}
+
+	if *initIfMissing {
+		if _, err := os.Stat(resolvedCfg); os.IsNotExist(err) {
+			absCfg, err := filepath.Abs(resolvedCfg)
+			if err != nil {
+				return err
+			}
+			base := filepath.Dir(absCfg)
+			initStore := *storeDirOverride
+			if initStore == "" {
+				initStore = filepath.Join(base, "store")
+			}
+			initDB := *dbPathOverride
+			if initDB == "" {
+				initDB = filepath.Join(base, "flapboard.db")
+			}
+			if _, _, _, err := config.Init(absCfg, initStore, initDB, config.DefaultBindAddr); err != nil {
+				return err
+			}
+		}
+	}
+
+	cfg, err := config.Load(resolvedCfg)
+	if err != nil {
+		return err
+	}
+	if *storeDirOverride != "" {
+		cfg.StoreDir = *storeDirOverride
+	}
+	if *dbPathOverride != "" {
+		cfg.DBPath = *dbPathOverride
+	}
+
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		return err
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		_ = idx.Close()
+		return err
+	}
+	defer func() { _ = h.Close() }()
+
+	if err := demo.Seed(h); err != nil {
+		return err
+	}
+
+	projects, err := st.ListProjects()
+	if err != nil {
+		return err
+	}
+	tickets, err := h.ListTickets(index.ListFilter{})
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(stdout, "Seeded demo dataset in %s (%d projects, %d tickets)\n", cfg.StoreDir, len(projects), len(tickets))
 	return nil
 }
 
