@@ -227,8 +227,11 @@ func (idx *Index) initSchema() error {
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL
 	);
+	-- Covering indexes for board listings, flow/summary counts, and comment counts.
 	CREATE INDEX IF NOT EXISTS idx_tickets_project_status ON tickets(project, status);
+	CREATE INDEX IF NOT EXISTS idx_tickets_proj_status_updated ON tickets(project, status, updated_at DESC, id DESC);
 	CREATE INDEX IF NOT EXISTS idx_tickets_updated_at ON tickets(updated_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_tickets_updated ON tickets(updated_at DESC, id DESC);
 
 	CREATE TABLE IF NOT EXISTS ticket_aliases (
 		alias TEXT PRIMARY KEY,
@@ -249,6 +252,7 @@ func (idx *Index) initSchema() error {
 		PRIMARY KEY (ticket_id, id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_comments_ticket_id ON comments(ticket_id, created_at ASC);
+	CREATE INDEX IF NOT EXISTS idx_comments_ticket ON comments(ticket_id);
 
 	CREATE VIRTUAL TABLE IF NOT EXISTS tickets_fts USING fts5(
 		ticket_id UNINDEXED,

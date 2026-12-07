@@ -2,6 +2,7 @@ package index
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -185,5 +186,130 @@ func TestSearchTicketsHyphenatedFTS5Query(t *testing.T) {
 	}
 	if len(res) != 1 || res[0].ID != "INBOX-1" {
 		t.Fatalf("SearchTickets(\"yolo-jail\") = %+v, want [INBOX-1]", res)
+	}
+}
+
+func TestCoveringIndexesAndQueryPlans(t *testing.T) {
+	idx, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	// Verify required SQLite indexes exist.
+	wantIndexes := []string{
+		"idx_tickets_proj_status_updated",
+		"idx_tickets_updated",
+		"idx_comments_ticket",
+	}
+	for _, name := range wantIndexes {
+		var found string
+		err := idx.db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&found)
+		if err != nil {
+			t.Fatalf("expected index %q in sqlite_master: %v", name, err)
+		}
+	}
+
+	// Seed sample data across projects so SQLite query planner has realistic statistics.
+	now := time.Now().UTC().Truncate(time.Second)
+	for i := 0; i < 10; i++ {
+		proj := "alpha"
+		prefix := "ALPHA"
+		if i%2 == 1 {
+			proj = "beta"
+			prefix = "BETA"
+		}
+		tk := model.Ticket{
+			ID:        prefix + "-" + string(rune('1'+i)),
+			Slug:      "ticket",
+			Project:   proj,
+			Kind:      "bug",
+			Title:     "Ticket",
+			Status:    "open",
+			Priority:  "high",
+			Reporter:  "project:gamma/agent",
+			CreatedAt: now,
+			UpdatedAt: now.Add(time.Duration(i) * time.Second),
+		}
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: proj, TicketID: tk.ID, Actor: tk.Reporter}, ""); err != nil {
+			t.Fatalf("UpsertTicketAndEvent: %v", err)
+		}
+		c := model.Comment{
+			ID:        "c1",
+			TicketID:  tk.ID,
+			Author:    "agent",
+			Body:      "comment body",
+			CreatedAt: now,
+		}
+		if _, err := idx.AddCommentAndEvent(tk, c, model.Event{Type: "comment.created", Project: proj, TicketID: tk.ID, Actor: "agent"}, ""); err != nil {
+			t.Fatalf("AddCommentAndEvent: %v", err)
+		}
+	}
+
+	explain := func(query string, args ...any) string {
+		t.Helper()
+		rows, err := idx.db.Query("EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN %q: %v", query, err)
+		}
+		defer func() { _ = rows.Close() }()
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("scan explain: %v", err)
+			}
+			details = append(details, detail)
+		}
+		return strings.Join(details, "\n")
+	}
+
+	// CommentCounts uses covering index idx_comments_ticket.
+	ccPlan := explain(`SELECT ticket_id, COUNT(*) FROM comments GROUP BY ticket_id`)
+	if !strings.Contains(ccPlan, "COVERING INDEX idx_comments_ticket") {
+		t.Fatalf("CommentCounts plan did not use covering index idx_comments_ticket:\n%s", ccPlan)
+	}
+
+	// ListTickets with project+status filter uses idx_tickets_proj_status_updated without temp B-tree sort.
+	projPlan := explain(`SELECT id FROM tickets t WHERE t.project IN (?) AND t.status IN (?) ORDER BY t.updated_at DESC, t.id DESC`, "alpha", "open")
+	if !strings.Contains(projPlan, "idx_tickets_proj_status_updated") {
+		t.Fatalf("ListTickets(project,status) plan did not use idx_tickets_proj_status_updated:\n%s", projPlan)
+	}
+	if strings.Contains(projPlan, "TEMP B-TREE") {
+		t.Fatalf("ListTickets(project,status) plan used TEMP B-TREE:\n%s", projPlan)
+	}
+
+	// ListTickets unfiltered uses idx_tickets_updated without temp B-tree sort.
+	allPlan := explain(`SELECT id FROM tickets t ORDER BY t.updated_at DESC, t.id DESC`)
+	if !strings.Contains(allPlan, "idx_tickets_updated") {
+		t.Fatalf("ListTickets(all) plan did not use idx_tickets_updated:\n%s", allPlan)
+	}
+	if strings.Contains(allPlan, "TEMP B-TREE") {
+		t.Fatalf("ListTickets(all) plan used TEMP B-TREE:\n%s", allPlan)
+	}
+
+	// FlowStats with project filter uses an index search rather than a full table scan.
+	flowPlan := explain(`SELECT project, status, priority, kind, reporter FROM tickets WHERE project = ?`, "alpha")
+	if !strings.Contains(flowPlan, "SEARCH tickets USING INDEX") {
+		t.Fatalf("FlowStats(project) plan did not search using index:\n%s", flowPlan)
+	}
+
+	// Verify CommentCounts, OutgoingCounts, FlowStats, and ListTickets return expected results.
+	cc, err := idx.CommentCounts()
+	if err != nil || len(cc) != 10 {
+		t.Fatalf("CommentCounts = %v (len=%d), err=%v", cc, len(cc), err)
+	}
+	oc, err := idx.OutgoingCounts()
+	if err != nil || oc["gamma"] != [2]int{10, 10} {
+		t.Fatalf("OutgoingCounts = %v, err=%v", oc, err)
+	}
+	fs, err := idx.FlowStats("alpha")
+	if err != nil || fs.Total != 5 || fs.Open != 5 || fs.HighUrgent != 5 || fs.BugOpen != 5 {
+		t.Fatalf("FlowStats(alpha) = %+v, err=%v", fs, err)
+	}
+	listed, err := idx.ListTickets(ListFilter{Projects: []string{"alpha"}, Statuses: []string{"open"}})
+	if err != nil || len(listed) != 5 {
+		t.Fatalf("ListTickets(alpha,open) len=%d, err=%v", len(listed), err)
 	}
 }
