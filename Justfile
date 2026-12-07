@@ -44,7 +44,33 @@ deploy name="flapboard": (install name)
         systemctl --user daemon-reload
         systemctl --user enable --now "{{name}}.service"
         systemctl --user restart "{{name}}.service"
-        echo "Deployed and restarted {{name}}.service"
+        systemctl --user is-active --quiet "{{name}}.service"
+        cfg_file="${XDG_CONFIG_HOME:-$HOME/.config}/flapboard/config.yaml"
+        bind_addr="$(awk -F': ' '/^bind_addr:/ {print $2; exit}' "$cfg_file" 2>/dev/null | tr -d '"' | tr -d "'" | xargs || true)"
+        bind_addr="${bind_addr:-127.0.0.1:8311}"
+        bind_addr="${bind_addr/#0.0.0.0:/127.0.0.1:}"
+        bind_addr="${bind_addr/#:/127.0.0.1:}"
+        health_url="http://${bind_addr}/v1/health"
+        health_ok=0
+        for _ in $(seq 1 20); do
+            if health_json="$(curl -fsS "$health_url" 2>/dev/null)"; then
+                if command -v jq >/dev/null 2>&1; then
+                    if printf '%s' "$health_json" | jq -e '.epoch | strings | length > 0' >/dev/null 2>&1; then
+                        health_ok=1
+                        break
+                    fi
+                elif printf '%s' "$health_json" | rg -q '"epoch"\s*:\s*"[^"]+"'; then
+                    health_ok=1
+                    break
+                fi
+            fi
+            sleep 0.25
+        done
+        if [ "$health_ok" -ne 1 ]; then
+            echo "✗ {{name}}.service failed /v1/health verification at $health_url" >&2
+            exit 1
+        fi
+        echo "Deployed and restarted {{name}}.service ($health_url)"
     else
         echo "⚠ systemctl not found — skipped user service registration." >&2
     fi

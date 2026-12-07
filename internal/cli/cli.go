@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -414,10 +415,61 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 		check("sqlite+fts5", ftsErr, fmt.Sprintf("%s (tickets=%d, epoch=%s)", cfg.DBPath, n, idx.Epoch()))
 	}
 
+	// Check bind_addr availability or running flapboard health.
+	bindDetail, bindErr := checkBindAddr(cfg.BindAddr)
+	check("bind_addr", bindErr, bindDetail)
+
 	if !okAll {
 		return errors.New("doctor found issues")
 	}
 	return nil
+}
+
+func checkBindAddr(bindAddr string) (string, error) {
+	ln, listenErr := net.Listen("tcp", bindAddr)
+	if listenErr == nil {
+		_ = ln.Close()
+		return fmt.Sprintf("bind_addr available (%s)", bindAddr), nil
+	}
+
+	probeAddr := bindAddr
+	if host, port, err := net.SplitHostPort(bindAddr); err == nil {
+		switch host {
+		case "", "0.0.0.0":
+			probeAddr = net.JoinHostPort("127.0.0.1", port)
+		case "::":
+			probeAddr = net.JoinHostPort("::1", port)
+		}
+	}
+
+	probeURL := fmt.Sprintf("http://%s/v1/health", probeAddr)
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, getErr := client.Get(probeURL)
+	if getErr != nil {
+		return "", fmt.Errorf("port collision on %s: listener already bound (%v) and GET %s failed (%v) — stop the conflicting process or change bind_addr in config.yaml", bindAddr, listenErr, probeURL, getErr)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("port collision on %s: another service answered GET %s with HTTP %d — stop the conflicting process or change bind_addr in config.yaml", bindAddr, probeURL, resp.StatusCode)
+	}
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil {
+		return "", fmt.Errorf("port collision on %s: failed reading GET %s response (%v) — stop the conflicting process or change bind_addr in config.yaml", bindAddr, probeURL, readErr)
+	}
+
+	var health struct {
+		Epoch string `json:"epoch"`
+	}
+	if err := json.Unmarshal(body, &health); err != nil {
+		return "", fmt.Errorf("port collision on %s: GET %s returned invalid JSON (%v) — stop the conflicting process or change bind_addr in config.yaml", bindAddr, probeURL, err)
+	}
+	if strings.TrimSpace(health.Epoch) == "" {
+		return "", fmt.Errorf("port collision on %s: GET %s JSON missing non-empty \"epoch\" field — stop the conflicting process or change bind_addr in config.yaml", bindAddr, probeURL)
+	}
+
+	return fmt.Sprintf("flapboard already running (%s, epoch=%s)", bindAddr, health.Epoch), nil
 }
 
 func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {

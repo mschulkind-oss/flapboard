@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -221,4 +223,130 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if rc := Run([]string{"show", "TILLR-1", "--url", ts.URL}, strings.NewReader(""), &stdout, &stderr); rc != 0 {
 		t.Fatalf("show via FLAPBOARD_TOKEN_FILE failed (%d): %s", rc, stderr.String())
 	}
+}
+
+func initDoctorTestConfig(t *testing.T, bindAddr string) string {
+	t.Helper()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath, "--bind", bindAddr}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("init failed (%d): %s", code, errBuf.String())
+	}
+	return cfgPath
+}
+
+func TestDoctorBindAddrFreePort(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	cfgPath := initDoctorTestConfig(t, addr)
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"doctor", "--config", cfgPath}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("doctor failed (%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "bind_addr available") {
+		t.Fatalf("expected bind_addr available in output, got:\n%s", out.String())
+	}
+}
+
+func TestDoctorBindAddrFlapboardRunning(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","epoch":"epoch-123","head_seq":0,"store_mode":"local"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	cfgPath := initDoctorTestConfig(t, ts.Listener.Addr().String())
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"doctor", "--config", cfgPath}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("doctor failed (%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "flapboard already running") {
+		t.Fatalf("expected flapboard already running in output, got:\n%s", out.String())
+	}
+}
+
+func TestDoctorBindAddrForeignCollision(t *testing.T) {
+	t.Run("foreign HTTP service without flapboard epoch", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("not flapboard"))
+		}))
+		defer ts.Close()
+
+		addr := ts.Listener.Addr().String()
+		cfgPath := initDoctorTestConfig(t, addr)
+		var out, errBuf bytes.Buffer
+		code := Run([]string{"doctor", "--config", cfgPath}, strings.NewReader(""), &out, &errBuf)
+		if code == 0 {
+			t.Fatalf("expected doctor to fail on foreign HTTP collision, got exit 0:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "port collision") || !strings.Contains(out.String(), addr) {
+			t.Fatalf("expected clear port collision error naming %s, got:\n%s", addr, out.String())
+		}
+	})
+
+	t.Run("foreign HTTP 200 JSON missing epoch", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}))
+		defer ts.Close()
+
+		addr := ts.Listener.Addr().String()
+		cfgPath := initDoctorTestConfig(t, addr)
+		var out, errBuf bytes.Buffer
+		code := Run([]string{"doctor", "--config", cfgPath}, strings.NewReader(""), &out, &errBuf)
+		if code == 0 {
+			t.Fatalf("expected doctor to fail when /v1/health lacks epoch, got exit 0:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "port collision") || !strings.Contains(out.String(), addr) {
+			t.Fatalf("expected clear port collision error naming %s, got:\n%s", addr, out.String())
+		}
+	})
+
+	t.Run("non-HTTP TCP listener", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				conn, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				_ = conn.Close()
+			}
+		}()
+
+		addr := ln.Addr().String()
+		cfgPath := initDoctorTestConfig(t, addr)
+		var out, errBuf bytes.Buffer
+		code := Run([]string{"doctor", "--config", cfgPath}, strings.NewReader(""), &out, &errBuf)
+		if code == 0 {
+			t.Fatalf("expected doctor to fail on non-HTTP TCP collision, got exit 0:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "port collision") || !strings.Contains(out.String(), addr) {
+			t.Fatalf("expected clear port collision error naming %s, got:\n%s", addr, out.String())
+		}
+	})
 }
