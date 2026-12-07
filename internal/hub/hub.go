@@ -478,6 +478,11 @@ func (h *Hub) CommentCounts() (map[string]int, error) {
 	return h.index.CommentCounts()
 }
 
+// OutgoingCounts returns map[projectSlug][2]int{openCount, totalCount} for tickets filed by each project elsewhere.
+func (h *Hub) OutgoingCounts() (map[string][2]int, error) {
+	return h.index.OutgoingCounts()
+}
+
 // SearchProjectSummaries filters project summaries by query across slug, name, description, repo, keywords, and metadata.
 func (h *Hub) SearchProjectSummaries(query string) ([]model.ProjectSummary, error) {
 	return h.index.SearchProjectSummaries(query)

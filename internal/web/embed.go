@@ -23,18 +23,20 @@ var embeddedFS embed.FS
 
 // ProjectNavItem holds display metadata, live ticket counts, and external links for a project.
 type ProjectNavItem struct {
-	Slug          string
-	DisplayName   string
-	Description   string
-	Repo          string
-	RepoURL       string
-	VantageURL    string
-	Keywords      []string
-	MetaPairs     []MetaPair
-	OpenCount     int // open + triaged + in_progress + needs_info
-	TotalCount    int
-	FeedbackStyle string
-	IsInbox       bool
+	Slug               string
+	DisplayName        string
+	Description        string
+	Repo               string
+	RepoURL            string
+	VantageURL         string
+	Keywords           []string
+	MetaPairs          []MetaPair
+	OpenCount          int // open + triaged + in_progress + needs_info filed FOR this project
+	TotalCount         int
+	OutgoingOpenCount  int // open + triaged + in_progress + needs_info filed BY this project elsewhere
+	OutgoingTotalCount int
+	FeedbackStyle      string
+	IsInbox            bool
 }
 
 // MetaPair is a sorted key/value pair for template rendering.
@@ -71,9 +73,12 @@ type BoardData struct {
 	SelectedKind   string
 	Query          string
 	Tickets        []BoardRow
+	FiledByTickets []BoardRow
+	TickerTickets  []BoardRow
 	DevMode        bool
 	ReadOnly       bool
 	TotalCount     int
+	FiledByCount   int
 }
 
 // BoardRow represents a single row on the split-flap board.
@@ -162,8 +167,8 @@ func WithReadOnly(ro bool) RendererOption {
 	}
 }
 
-// BuildSidebar converts ProjectSummary rows into sidebar and overview card models.
-func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, selectedProj string) (SidebarData, map[string]*ProjectNavItem) {
+// BuildSidebar converts ProjectSummary rows and outgoing counts into sidebar and overview card models.
+func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, outgoing map[string][2]int, selectedProj string) (SidebarData, map[string]*ProjectNavItem) {
 	sb := SidebarData{
 		SelectedProj:  selectedProj,
 		VantageActive: strings.TrimSpace(r.linkCfg.VantageURL) != "",
@@ -187,19 +192,22 @@ func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, selectedProj s
 		if display == "" {
 			display = s.Slug
 		}
+		outCounts := outgoing[strings.ToLower(s.Slug)]
 		item := ProjectNavItem{
-			Slug:          s.Slug,
-			DisplayName:   display,
-			Description:   s.Description,
-			Repo:          s.Repo,
-			RepoURL:       RepoWebURL(s.Repo),
-			VantageURL:    lctx.VantageProjectURL(),
-			Keywords:      s.Keywords,
-			MetaPairs:     pairs,
-			OpenCount:     s.OpenCount,
-			TotalCount:    s.TotalCount,
-			FeedbackStyle: s.Metadata["feedback_style"],
-			IsInbox:       s.Slug == model.InboxProject,
+			Slug:               s.Slug,
+			DisplayName:        display,
+			Description:        s.Description,
+			Repo:               s.Repo,
+			RepoURL:            RepoWebURL(s.Repo),
+			VantageURL:         lctx.VantageProjectURL(),
+			Keywords:           s.Keywords,
+			MetaPairs:          pairs,
+			OpenCount:          s.OpenCount,
+			TotalCount:         s.TotalCount,
+			OutgoingOpenCount:  outCounts[0],
+			OutgoingTotalCount: outCounts[1],
+			FeedbackStyle:      s.Metadata["feedback_style"],
+			IsInbox:            s.Slug == model.InboxProject,
 		}
 		sb.AllOpenCount += s.OpenCount
 		sb.AllTotalCount += s.TotalCount
@@ -237,12 +245,12 @@ func (r *Renderer) RenderBoard(w io.Writer, data BoardData) error {
 }
 
 // RenderTicket renders a single ticket detail page.
-func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Comment, summaries []model.ProjectSummary) error {
+func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Comment, summaries []model.ProjectSummary, outgoing map[string][2]int) error {
 	tmpl, err := r.loadTemplate("ticket.html")
 	if err != nil {
 		return err
 	}
-	sb, bySlug := r.BuildSidebar(summaries, t.Project)
+	sb, bySlug := r.BuildSidebar(summaries, outgoing, t.Project)
 	projInfo := bySlug[t.Project]
 
 	var repo string

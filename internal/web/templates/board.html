@@ -73,13 +73,13 @@
     </aside>
 
     <main class="main-canvas">
-      {{if .Tickets}}
+      {{if .TickerTickets}}
       <section class="solari-bar" aria-label="Live split-flap departure ticker">
-        <a id="solari-link" class="solari-link" href="/tickets/{{(index .Tickets 0).DisplayID}}" title="Open displayed ticket">
+        <a id="solari-link" class="solari-link" href="/tickets/{{(index .TickerTickets 0).DisplayID}}" title="Open displayed ticket">
           <div id="solari-cells" class="solari-cells"></div>
         </a>
         <div class="solari-controls">
-          <span id="solari-counter" class="solari-counter">1/{{len .Tickets}}</span>
+          <span id="solari-counter" class="solari-counter">1/{{len .TickerTickets}}</span>
           <button type="button" id="solari-next" class="solari-btn" title="Flip to next ticket">NEXT ▸</button>
           <button type="button" id="solari-toggle" class="solari-btn" title="Pause or resume ticker">PAUSE</button>
         </div>
@@ -93,7 +93,14 @@
             <div class="project-title-row">
               <h1>{{.SelectedDetail.DisplayName}}</h1>
               <span class="project-slug-tag">{{.SelectedDetail.Slug}}</span>
-              <span class="count-pill">{{.SelectedDetail.OpenCount}} open · {{.SelectedDetail.TotalCount}} total</span>
+              <a href="#incoming" class="count-pill{{if gt .SelectedDetail.OpenCount 0}} open-pill{{end}}" title="Tickets filed for {{.SelectedDetail.Slug}}">
+                ↓ For {{.SelectedDetail.Slug}}: {{.SelectedDetail.OpenCount}} open · {{.SelectedDetail.TotalCount}} total
+              </a>
+              {{if not .SelectedDetail.IsInbox}}
+              <a href="#outgoing" class="count-pill{{if gt .SelectedDetail.OutgoingOpenCount 0}} out-pill{{end}}" title="Tickets filed by {{.SelectedDetail.Slug}} against other projects">
+                ↑ Filed by {{.SelectedDetail.Slug}}: {{.SelectedDetail.OutgoingOpenCount}} open · {{.SelectedDetail.OutgoingTotalCount}} total
+              </a>
+              {{end}}
             </div>
             {{if .SelectedDetail.Description}}
             <p class="project-desc">{{.SelectedDetail.Description}}</p>
@@ -137,7 +144,12 @@
         <div class="project-card">
           <div class="project-card-head">
             <a href="/?project={{.Slug}}" class="project-card-title">{{.DisplayName}}</a>
-            <span class="count-pill{{if gt .OpenCount 0}} open-pill{{end}}">{{.OpenCount}} open / {{.TotalCount}}</span>
+            <div class="card-counts">
+              <span class="count-pill{{if gt .OpenCount 0}} open-pill{{end}}" title="Incoming tickets for {{.Slug}}">↓ {{.OpenCount}} open / {{.TotalCount}}</span>
+              {{if gt .OutgoingTotalCount 0}}
+              <span class="count-pill{{if gt .OutgoingOpenCount 0}} out-pill{{end}}" title="Outgoing tickets filed by {{.Slug}}">↑ {{.OutgoingOpenCount}} / {{.OutgoingTotalCount}} filed</span>
+              {{end}}
+            </div>
           </div>
           {{if .Description}}<p class="project-card-desc">{{.Description}}</p>{{end}}
           <div class="project-card-foot">
@@ -178,6 +190,13 @@
           {{end}}
         </form>
       </section>
+
+      {{if and .SelectedDetail (not .SelectedDetail.IsInbox)}}
+      <div class="section-header" id="incoming">
+        <h2>↓ Incoming — Filed for {{.SelectedDetail.DisplayName}}</h2>
+        <span class="section-count">{{.TotalCount}} matching</span>
+      </div>
+      {{end}}
 
       <section class="board">
         <div class="board-head{{if eq .SelectedProj ""}} show-proj{{end}}">
@@ -229,10 +248,69 @@
           {{end}}
         {{else}}
           <div class="empty">
-            No tickets match the current filter. File one with <code>flapboard file --project &lt;name&gt; --title "..."</code>.
+            No incoming tickets match the current filter.
           </div>
         {{end}}
       </section>
+
+      {{if and .SelectedDetail (not .SelectedDetail.IsInbox)}}
+      <div class="section-header section-outgoing" id="outgoing">
+        <h2>↑ Outgoing — Filed by {{.SelectedDetail.DisplayName}}</h2>
+        <span class="section-count">{{.FiledByCount}} matching</span>
+      </div>
+
+      <section class="board">
+        <div class="board-head show-proj">
+          <span>TICKET</span>
+          <span>TARGET</span>
+          <span>STATUS</span>
+          <span>KIND</span>
+          <span>TITLE &amp; LABELS</span>
+          <span>ASSIGNEE</span>
+          <span>UPDATED</span>
+        </div>
+        {{if .FiledByTickets}}
+          {{range .FiledByTickets}}
+          <a class="board-row show-proj" href="/tickets/{{.DisplayID}}">
+            <span class="cell-id">
+              <span class="ticket-id">{{.Ticket.ID}}</span>
+              <span class="ticket-slug">{{.Ticket.Slug}}</span>
+            </span>
+            <span><span class="proj-pill{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}">→ {{.Ticket.Project}}</span></span>
+            <span><span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span></span>
+            <span class="cell-kind">
+              <span class="kind-chip">{{.Ticket.Kind}}</span>
+              {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
+              <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+              {{end}}
+            </span>
+            <span class="cell-title">
+              <span class="title-line">
+                <span class="title-text">{{.Ticket.Title}}</span>
+                {{if gt .CommentCount 0}}
+                <span class="comment-count" title="{{.CommentCount}} comments">💬 {{.CommentCount}}</span>
+                {{end}}
+              </span>
+              {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
+              {{if .Ticket.Labels}}
+              <span class="labels">
+                {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+              </span>
+              {{end}}
+            </span>
+            <span class="cell-actor" title="Reporter: {{.Ticket.Reporter}}{{if .Ticket.Assignee}} | Assignee: {{.Ticket.Assignee}}{{end}}">
+              {{if .Ticket.Assignee}}<span class="actor-sub">{{.Ticket.Assignee}}</span>{{else}}<span class="actor-main muted">unassigned</span>{{end}}
+            </span>
+            <span class="cell-time">{{fmtTime .Ticket.UpdatedAt}}</span>
+          </a>
+          {{end}}
+        {{else}}
+          <div class="empty">
+            No outgoing tickets filed by {{.SelectedDetail.DisplayName}} match the current filter.
+          </div>
+        {{end}}
+      </section>
+      {{end}}
     </main>
   </div>
 
@@ -256,7 +334,7 @@
       if (!cellsEl) return;
 
       const items = [
-        {{- range .Tickets}}
+        {{- range .TickerTickets}}
         { id: {{.Ticket.ID}}, status: {{upper .Ticket.Status}}, title: {{.Ticket.Title}}, href: "/tickets/{{.DisplayID}}" },
         {{- end}}
       ];

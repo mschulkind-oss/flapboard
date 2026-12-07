@@ -736,39 +736,67 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	commentCounts, _ := s.hub.CommentCounts()
+	outgoingCounts, _ := s.hub.OutgoingCounts()
 
-	var rows []web.BoardRow
-	if search != "" {
-		res, err := s.hub.SearchTickets(search, f)
-		if err != nil {
-			http.Error(w, "search error: "+err.Error(), http.StatusBadRequest)
-			return
+	fetchRows := func(filter index.ListFilter) ([]web.BoardRow, int, error) {
+		var out []web.BoardRow
+		if search != "" {
+			res, err := s.hub.SearchTickets(search, filter)
+			if err != nil {
+				return nil, http.StatusBadRequest, err
+			}
+			for _, item := range res {
+				out = append(out, web.BoardRow{
+					Ticket:       item.Ticket,
+					DisplayID:    item.DisplayID,
+					Snippet:      item.Snippet,
+					CommentCount: commentCounts[item.Ticket.ID],
+				})
+			}
+			return out, http.StatusOK, nil
 		}
-		for _, item := range res {
-			rows = append(rows, web.BoardRow{
-				Ticket:       item.Ticket,
-				DisplayID:    item.DisplayID,
-				Snippet:      item.Snippet,
-				CommentCount: commentCounts[item.Ticket.ID],
-			})
-		}
-	} else {
-		tickets, err := s.hub.ListTickets(f)
+		tickets, err := s.hub.ListTickets(filter)
 		if err != nil {
-			http.Error(w, "list error: "+err.Error(), http.StatusInternalServerError)
-			return
+			return nil, http.StatusInternalServerError, err
 		}
 		for _, tk := range tickets {
-			rows = append(rows, web.BoardRow{
+			out = append(out, web.BoardRow{
 				Ticket:       tk,
 				DisplayID:    tk.DisplayID(),
 				CommentCount: commentCounts[tk.ID],
 			})
 		}
+		return out, http.StatusOK, nil
 	}
 
+	rows, code, err := fetchRows(f)
+	if err != nil {
+		http.Error(w, err.Error(), code)
+		return
+	}
+
+	var filedByRows []web.BoardRow
+	if proj != "" && proj != model.InboxProject {
+		outFilter := index.ListFilter{
+			ExcludeProject: proj,
+			Statuses:       f.Statuses,
+			Kinds:          f.Kinds,
+			ReporterPrefix: "project:" + proj,
+			Limit:          200,
+		}
+		filedByRows, code, err = fetchRows(outFilter)
+		if err != nil {
+			http.Error(w, err.Error(), code)
+			return
+		}
+	}
+
+	tickerRows := make([]web.BoardRow, 0, len(rows)+len(filedByRows))
+	tickerRows = append(tickerRows, rows...)
+	tickerRows = append(tickerRows, filedByRows...)
+
 	summaries, _ := s.hub.ListProjectSummaries()
-	sidebar, bySlug := s.web.BuildSidebar(summaries, proj)
+	sidebar, bySlug := s.web.BuildSidebar(summaries, outgoingCounts, proj)
 	projects, _ := s.hub.ListProjects()
 	kinds := s.hub.AllowedKinds(proj)
 
@@ -784,7 +812,10 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		SelectedKind:   kind,
 		Query:          search,
 		Tickets:        rows,
+		FiledByTickets: filedByRows,
+		TickerTickets:  tickerRows,
 		TotalCount:     len(rows),
+		FiledByCount:   len(filedByRows),
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
@@ -801,8 +832,9 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	summaries, _ := s.hub.ListProjectSummaries()
+	outgoingCounts, _ := s.hub.OutgoingCounts()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.web.RenderTicket(w, t, comments, summaries); err != nil {
+	if err := s.web.RenderTicket(w, t, comments, summaries, outgoingCounts); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }

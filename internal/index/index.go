@@ -21,14 +21,16 @@ import (
 
 // ListFilter narrows ticket listings and FTS5 search results.
 type ListFilter struct {
-	Projects     []string
-	Statuses     []string
-	Kinds        []string
-	Labels       []string
-	Reporter     string
-	Assignee     string
-	UpdatedSince *time.Time
-	Limit        int
+	Projects       []string
+	ExcludeProject string
+	Statuses       []string
+	Kinds          []string
+	Labels         []string
+	Reporter       string
+	ReporterPrefix string
+	Assignee       string
+	UpdatedSince   *time.Time
+	Limit          int
 }
 
 // EventFilter narrows event replay and live pub/sub subscriptions.
@@ -1107,11 +1109,19 @@ func buildFilterSQL(f ListFilter, alias string) (string, []any) {
 	}
 
 	addIn("project", f.Projects)
+	if f.ExcludeProject != "" {
+		clauses = append(clauses, fmt.Sprintf("%s.project != ?", alias))
+		args = append(args, f.ExcludeProject)
+	}
 	addIn("status", f.Statuses)
 	addIn("kind", f.Kinds)
 	if f.Reporter != "" {
 		clauses = append(clauses, fmt.Sprintf("%s.reporter = ?", alias))
 		args = append(args, f.Reporter)
+	}
+	if f.ReporterPrefix != "" {
+		clauses = append(clauses, fmt.Sprintf("(LOWER(%s.reporter) = LOWER(?) OR LOWER(%s.reporter) LIKE LOWER(?))", alias, alias))
+		args = append(args, f.ReporterPrefix, f.ReporterPrefix+"/%")
 	}
 	if f.Assignee != "" {
 		clauses = append(clauses, fmt.Sprintf("%s.assignee = ?", alias))
@@ -1155,6 +1165,42 @@ func (idx *Index) CommentCounts() (map[string]int, error) {
 			return nil, err
 		}
 		out[tid] = n
+	}
+	return out, rows.Err()
+}
+
+// OutgoingCounts returns map[reporterProjectSlug][2]int{openCount, totalCount}
+// for tickets filed by "project:<slug>" or "project:<slug>/..." against other projects.
+func (idx *Index) OutgoingCounts() (map[string][2]int, error) {
+	rows, err := idx.db.Query(`SELECT project, reporter, status FROM tickets`)
+	if err != nil {
+		return nil, fmt.Errorf("outgoing counts: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string][2]int)
+	for rows.Next() {
+		var proj, reporter, status string
+		if err := rows.Scan(&proj, &reporter, &status); err != nil {
+			return nil, err
+		}
+		low := strings.ToLower(strings.TrimSpace(reporter))
+		if !strings.HasPrefix(low, "project:") {
+			continue
+		}
+		src := strings.TrimPrefix(low, "project:")
+		if slash := strings.IndexByte(src, '/'); slash >= 0 {
+			src = src[:slash]
+		}
+		if src == "" || src == strings.ToLower(proj) {
+			continue
+		}
+		counts := out[src]
+		counts[1]++
+		switch status {
+		case "open", "triaged", "in_progress", "needs_info":
+			counts[0]++
+		}
+		out[src] = counts
 	}
 	return out, rows.Err()
 }
