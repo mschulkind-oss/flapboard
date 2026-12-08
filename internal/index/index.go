@@ -56,6 +56,11 @@ func (f EventFilter) Matches(ev model.Event) bool {
 		return true
 	}
 	if len(f.ForProjects) > 0 {
+		// Pure attention-queue acknowledgments by another project never require
+		// action from a project-duty watcher unless explicitly requested via Types.
+		if ev.Type == "ticket.acked" && len(f.Types) == 0 {
+			return false
+		}
 		// Suppress self-authored events from any project in the duty set unless IncludeSelf is set.
 		if !f.IncludeSelf {
 			if actorProj := model.CanonicalProject(ev.Actor); actorProj != "" && slices.Contains(f.ForProjects, actorProj) {

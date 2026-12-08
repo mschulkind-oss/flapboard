@@ -530,3 +530,35 @@ func TestFlowStatsWindowBuckets(t *testing.T) {
 		t.Fatalf("7d counts = created:%d cleared:%d, want 2/1", fs7.CreatedInWindow, fs7.ClearedInWindow)
 	}
 }
+
+func TestEventFilterForProjectsSuppressesTicketAcked(t *testing.T) {
+	ackEv := model.Event{
+		Type:     "ticket.acked",
+		Project:  "flapboard",
+		TicketID: "FLAPBOARD-9",
+		Actor:    "project:yolo-jail/agent",
+		Watchers: []string{"project:yolo-jail/agent", "project:flapboard/agent"},
+	}
+
+	// Project-duty watch (--for flapboard) should NOT wake on another project's ack.
+	if (EventFilter{ForProjects: []string{"flapboard"}}).Matches(ackEv) {
+		t.Fatalf("ForProjects filter unexpectedly matched ticket.acked event")
+	}
+
+	// Explicit type filter still receives ticket.acked if requested.
+	if !(EventFilter{ForProjects: []string{"flapboard"}, Types: []string{"ticket.acked"}}).Matches(ackEv) {
+		t.Fatalf("ForProjects filter with explicit Types=[ticket.acked] should match")
+	}
+
+	// Unscoped streams (e.g. Web UI / admin) still receive ticket.acked.
+	if !(EventFilter{}).Matches(ackEv) {
+		t.Fatalf("unscoped filter should still match ticket.acked")
+	}
+
+	// Normal actionable events (e.g. comment.created) still wake ForProjects watchers.
+	commentEv := ackEv
+	commentEv.Type = "comment.created"
+	if !(EventFilter{ForProjects: []string{"flapboard"}}).Matches(commentEv) {
+		t.Fatalf("ForProjects filter should still match comment.created")
+	}
+}
