@@ -10,6 +10,7 @@ import (
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
@@ -664,5 +665,97 @@ func TestAttentionDutyInlineMentionsAndReindex(t *testing.T) {
 		if it.TicketID == tk2.ID {
 			t.Fatalf("expected %s cleared after ack, still present: %+v", tk2.ID, it)
 		}
+	}
+}
+
+func TestExternalBoardTypeIsolationLifecycleAndReindex(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(AdoptProjectInput{
+		Slug:  "owned-app",
+		Actor: "project:owned-app/agent",
+	}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+
+	// Refuses to shadow an existing managed project with --external.
+	if _, _, err := h.CreateTicket(CreateTicketInput{
+		Project:   "owned-app",
+		BoardType: model.BoardTypeExternal,
+		Title:     "Should fail",
+		Actor:     "project:owned-app/agent",
+	}); err == nil {
+		t.Fatalf("expected error shadowing managed project with BoardType=external")
+	}
+
+	// Auto-creates external board on first report.
+	extTk, _, err := h.CreateTicket(CreateTicketInput{
+		Project:   "podman",
+		BoardType: model.BoardTypeExternal,
+		Repo:      "github.com/containers/podman",
+		Kind:      "bug",
+		Title:     "Rootless port forward stalls on reconnect",
+		Actor:     "project:owned-app/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket(external): %v", err)
+	}
+	if extTk.Project != "podman" {
+		t.Fatalf("extTk.Project = %q, want podman", extTk.Project)
+	}
+
+	// Excluded from global Concourse FlowStats, counted in ExternalSummary.
+	fs, err := h.FlowStats("", "24h")
+	if err != nil {
+		t.Fatalf("FlowStats: %v", err)
+	}
+	if fs.Total != 0 || fs.Open != 0 {
+		t.Fatalf("external ticket leaked into Concourse FlowStats: %+v", fs)
+	}
+	es, err := h.ExternalSummary()
+	if err != nil {
+		t.Fatalf("ExternalSummary: %v", err)
+	}
+	if es.SourceCount != 1 || es.OpenCount != 1 || es.TotalCount != 1 {
+		t.Fatalf("ExternalSummary = %+v, want {1 1 1}", es)
+	}
+
+	// External board rejects managed-only statuses (e.g. triaged) and accepts upstreamed.
+	badStatus := "triaged"
+	if _, err := h.UpdateTicket(extTk.ID, UpdateTicketInput{Status: &badStatus, Actor: "human:matt"}); err == nil {
+		t.Fatalf("expected error setting managed-only status 'triaged' on external board")
+	}
+	goodStatus := "upstreamed"
+	if _, err := h.UpdateTicket(extTk.ID, UpdateTicketInput{Status: &goodStatus, Actor: "human:matt"}); err != nil {
+		t.Fatalf("UpdateTicket(upstreamed): %v", err)
+	}
+
+	// Reindex preserves external board type and counts.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	esAfter, err := h.ExternalSummary()
+	if err != nil {
+		t.Fatalf("ExternalSummary after reindex: %v", err)
+	}
+	if esAfter.SourceCount != 1 || esAfter.OpenCount != 0 || esAfter.TotalCount != 1 {
+		t.Fatalf("ExternalSummary after reindex = %+v, want {1 0 1}", esAfter)
 	}
 }

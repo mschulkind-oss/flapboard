@@ -484,7 +484,9 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
-	project := fs.String("project", "", "project slug (optional; omit to file into inbox)")
+	project := fs.String("project", "", "managed project slug (optional; omit to file into inbox)")
+	external := fs.String("external", "", "external/unowned source slug (auto-creates an external board; mutually exclusive with --project)")
+	repo := fs.String("repo", "", "optional upstream repo/URL when auto-creating an --external source")
 	kind := fs.String("kind", "", "ticket kind (default project's first allowed kind)")
 	title := fs.String("title", "", "ticket title (required)")
 	slug := fs.String("slug", "", "optional short kebab-case slug (e.g. fts5-hyphen-queries)")
@@ -500,6 +502,9 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if strings.TrimSpace(*project) != "" && strings.TrimSpace(*external) != "" {
+		return errors.New("cannot pass both --project and --external")
+	}
 
 	bodyText, err := resolveBody(*body, *bodyFile, stdin)
 	if err != nil {
@@ -514,8 +519,9 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	targetProject := strings.TrimSpace(*project)
 	payload := map[string]any{
-		"project":  *project,
+		"project":  targetProject,
 		"kind":     *kind,
 		"title":    *title,
 		"slug":     *slug,
@@ -524,6 +530,13 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		"severity": *severity,
 		"labels":   []string(labels),
 		"context":  ctxMap,
+	}
+	if ext := strings.TrimSpace(*external); ext != "" {
+		payload["project"] = ext
+		payload["board_type"] = model.BoardTypeExternal
+		if r := strings.TrimSpace(*repo); r != "" {
+			payload["repo"] = r
+		}
 	}
 	var out map[string]any
 	if err := c.doJSON(http.MethodPost, "/v1/tickets", payload, *idemKey, &out); err != nil {
@@ -747,6 +760,7 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	reporter := fs.String("reporter", "", "filter by reporter")
+	boardType := fs.String("type", "", "filter by board type (managed|external)")
 	updatedSince := fs.String("updated-since", "", "RFC3339 timestamp")
 	limit := fs.Int("limit", 0, "max results")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -759,7 +773,7 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *updatedSince, *limit)
+	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *boardType, *updatedSince, *limit)
 	c, err := newClient(*baseURL, *token, "")
 	if err != nil {
 		return err
@@ -791,6 +805,7 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	reporter := fs.String("reporter", "", "filter by reporter")
+	boardType := fs.String("type", "", "filter by board type (managed|external)")
 	updatedSince := fs.String("updated-since", "", "RFC3339 timestamp")
 	limit := fs.Int("limit", 0, "max results")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -806,7 +821,7 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 		query = strings.Join(fs.Args(), " ")
 	}
 
-	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *updatedSince, *limit)
+	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *boardType, *updatedSince, *limit)
 	q.Set("q", query)
 	c, err := newClient(*baseURL, *token, "")
 	if err != nil {
@@ -996,6 +1011,7 @@ func cmdProjects(args []string, stdout, stderr io.Writer) error {
 	token := fs.String("token", "", "bearer token")
 	query := fs.String("query", "", "search projects by slug, name, description, repo, keywords, or metadata")
 	fs.StringVar(query, "q", "", "alias for --query")
+	boardType := fs.String("type", "", "filter by board type (managed|external)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -1010,8 +1026,15 @@ func cmdProjects(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	endpoint := "/v1/projects"
+	qp := url.Values{}
 	if q != "" {
-		endpoint += "?q=" + url.QueryEscape(q)
+		qp.Set("q", q)
+	}
+	if bt := strings.TrimSpace(*boardType); bt != "" {
+		qp.Set("type", bt)
+	}
+	if encoded := qp.Encode(); encoded != "" {
+		endpoint += "?" + encoded
 	}
 	var resp struct {
 		Projects []model.ProjectSummary `json:"projects"`
@@ -1023,10 +1046,10 @@ func cmdProjects(args []string, stdout, stderr io.Writer) error {
 		return writeIndentedJSON(stdout, resp.Projects)
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "PROJECT\tPREFIX\tOPEN\tTOTAL\tKEYWORDS\tDESCRIPTION")
+	_, _ = fmt.Fprintln(tw, "PROJECT\tTYPE\tPREFIX\tOPEN\tTOTAL\tKEYWORDS\tDESCRIPTION")
 	for _, p := range resp.Projects {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\n",
-			p.Slug, p.EffectivePrefix(), p.OpenCount, p.TotalCount, strings.Join(p.Keywords, ","), p.Description)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
+			p.Slug, p.EffectiveType(), p.EffectivePrefix(), p.OpenCount, p.TotalCount, strings.Join(p.Keywords, ","), p.Description)
 	}
 	return tw.Flush()
 }
@@ -1763,7 +1786,7 @@ func parseContextPairs(pairs []string) (map[string]string, error) {
 	return out, nil
 }
 
-func buildFilterQuery(projects, statuses, kinds, labels []string, reporter, updatedSince string, limit int) url.Values {
+func buildFilterQuery(projects, statuses, kinds, labels []string, reporter, boardType, updatedSince string, limit int) url.Values {
 	q := url.Values{}
 	for _, v := range projects {
 		q.Add("project", v)
@@ -1779,6 +1802,9 @@ func buildFilterQuery(projects, statuses, kinds, labels []string, reporter, upda
 	}
 	if reporter != "" {
 		q.Set("reporter", reporter)
+	}
+	if bt := strings.TrimSpace(boardType); bt != "" {
+		q.Set("type", bt)
 	}
 	if updatedSince != "" {
 		q.Set("updated_since", updatedSince)

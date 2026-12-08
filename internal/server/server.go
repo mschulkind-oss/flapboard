@@ -205,6 +205,7 @@ func (s *Server) registerRoutes() {
 	// Embedded read-only Web UI (enabled by default).
 	if !s.opts.DisableWebUI {
 		s.mux.HandleFunc("GET /{$}", s.handleWebBoard)
+		s.mux.HandleFunc("GET /external", s.handleWebExternal)
 		s.mux.HandleFunc("GET /tickets/{id}", s.handleWebTicket)
 		s.mux.HandleFunc("GET /static/style.css", s.handleWebCSS)
 		s.mux.HandleFunc("GET /favicon.svg", s.handleWebFavicon)
@@ -256,10 +257,24 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	typeFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type")))
+	if typeFilter != "" && !model.IsValidBoardType(typeFilter) {
+		writeError(w, http.StatusBadRequest, "invalid_type", fmt.Sprintf("invalid board type %q", typeFilter))
+		return
+	}
 	summaries, err := s.hub.SearchProjectSummaries(q)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "list_projects_failed", err.Error())
 		return
+	}
+	if typeFilter != "" {
+		filtered := make([]model.ProjectSummary, 0, len(summaries))
+		for _, p := range summaries {
+			if p.EffectiveType() == typeFilter {
+				filtered = append(filtered, p)
+			}
+		}
+		summaries = filtered
 	}
 	if scope := s.scopeProject(r); scope != "" {
 		filtered := make([]model.ProjectSummary, 0, 1)
@@ -278,6 +293,7 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 
 type adoptProjectReq struct {
 	Slug        string            `json:"slug"`
+	Type        string            `json:"type"`
 	DisplayName string            `json:"display_name"`
 	Description string            `json:"description"`
 	IDPrefix    string            `json:"id_prefix"`
@@ -305,6 +321,7 @@ func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
 
 	adopted, moved, err := s.hub.AdoptProject(hub.AdoptProjectInput{
 		Slug:           req.Slug,
+		Type:           req.Type,
 		DisplayName:    req.DisplayName,
 		Description:    req.Description,
 		IDPrefix:       req.IDPrefix,
@@ -378,15 +395,17 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 }
 
 type createTicketReq struct {
-	Project  string            `json:"project"`
-	Kind     string            `json:"kind"`
-	Title    string            `json:"title"`
-	Slug     string            `json:"slug"`
-	Body     string            `json:"body"`
-	Priority string            `json:"priority"`
-	Severity string            `json:"severity"`
-	Labels   []string          `json:"labels"`
-	Context  map[string]string `json:"context"`
+	Project   string            `json:"project"`
+	BoardType string            `json:"board_type"`
+	Repo      string            `json:"repo"`
+	Kind      string            `json:"kind"`
+	Title     string            `json:"title"`
+	Slug      string            `json:"slug"`
+	Body      string            `json:"body"`
+	Priority  string            `json:"priority"`
+	Severity  string            `json:"severity"`
+	Labels    []string          `json:"labels"`
+	Context   map[string]string `json:"context"`
 }
 
 func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
@@ -410,6 +429,8 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 
 	created, replayed, err := s.hub.CreateTicket(hub.CreateTicketInput{
 		Project:        req.Project,
+		BoardType:      req.BoardType,
+		Repo:           req.Repo,
 		Kind:           req.Kind,
 		Title:          req.Title,
 		Slug:           req.Slug,
@@ -938,6 +959,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	f := index.ListFilter{Limit: 200}
 	if proj != "" {
 		f.Projects = []string{proj}
+	} else {
+		// Concourse view shows only managed boards (external feedback lives at /external).
+		f.ProjectType = model.BoardTypeManaged
 	}
 	if status == "active" {
 		f.Statuses = []string{"open", "triaged", "in_progress", "needs_info"}
@@ -994,10 +1018,11 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	var recentlyCleared []web.BoardRow
 	if status == "active" {
 		clearedFilter := index.ListFilter{
-			Projects: f.Projects,
-			Statuses: []string{"resolved", "closed"},
-			Kinds:    f.Kinds,
-			Limit:    12,
+			Projects:    f.Projects,
+			ProjectType: f.ProjectType,
+			Statuses:    []string{"resolved", "closed"},
+			Kinds:       f.Kinds,
+			Limit:       12,
 		}
 		recentlyCleared, _, _ = fetchRows(clearedFilter)
 	}
@@ -1006,6 +1031,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	if proj != "" && proj != model.InboxProject {
 		outFilter := index.ListFilter{
 			ExcludeProject: proj,
+			ProjectType:    model.BoardTypeManaged,
 			Statuses:       f.Statuses,
 			Kinds:          f.Kinds,
 			ReporterPrefix: "project:" + proj,
@@ -1024,8 +1050,15 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	tickerRows = append(tickerRows, filedByRows...)
 
 	tProjects := time.Now()
-	summaries, _ := s.hub.ListProjectSummaries()
-	sidebar, bySlug := s.web.BuildSidebar(summaries, outgoingCounts, proj)
+	allSummaries, _ := s.hub.ListProjectSummaries()
+	managedSummaries := make([]model.ProjectSummary, 0, len(allSummaries))
+	for _, ps := range allSummaries {
+		if ps.EffectiveType() != model.BoardTypeExternal {
+			managedSummaries = append(managedSummaries, ps)
+		}
+	}
+	sidebar, bySlug := s.web.BuildSidebar(managedSummaries, outgoingCounts, proj)
+	extSummary, _ := s.hub.ExternalSummary()
 	projects, _ := s.hub.ListProjects()
 	kinds := s.hub.AllowedKinds(proj)
 	dbProjectsDur := time.Since(tProjects)
@@ -1092,6 +1125,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		TickerTickets:   tickerRows,
 		TotalCount:      len(rows),
 		FiledByCount:    len(filedByRows),
+		ExternalSummary: extSummary,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1104,6 +1138,84 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, totalDur))
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	source := strings.ToLower(strings.TrimSpace(q.Get("source")))
+	status := strings.TrimSpace(q.Get("status"))
+	if status == "" {
+		status = "open"
+	}
+	search := strings.TrimSpace(q.Get("q"))
+
+	allSummaries, _ := s.hub.ListProjectSummaries()
+	var sources []model.ProjectSummary
+	for _, ps := range allSummaries {
+		if ps.EffectiveType() == model.BoardTypeExternal {
+			sources = append(sources, ps)
+		}
+	}
+	extSummary, _ := s.hub.ExternalSummary()
+	commentCounts, _ := s.hub.CommentCounts()
+
+	f := index.ListFilter{
+		ProjectType: model.BoardTypeExternal,
+		Limit:       200,
+	}
+	if source != "" {
+		f.Projects = []string{source}
+	}
+	if status != "all" {
+		f.Statuses = []string{status}
+	}
+
+	var rows []web.BoardRow
+	if search != "" {
+		res, err := s.hub.SearchTickets(search, f)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		for _, item := range res {
+			rows = append(rows, web.BoardRow{
+				Ticket:       item.Ticket,
+				DisplayID:    item.DisplayID,
+				Snippet:      item.Snippet,
+				CommentCount: commentCounts[item.Ticket.ID],
+			})
+		}
+	} else {
+		tickets, err := s.hub.ListTickets(f)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for _, tk := range tickets {
+			rows = append(rows, web.BoardRow{
+				Ticket:       tk,
+				DisplayID:    tk.DisplayID(),
+				CommentCount: commentCounts[tk.ID],
+			})
+		}
+	}
+
+	bt, _ := model.LookupBoardType(model.BoardTypeExternal)
+	var buf bytes.Buffer
+	if err := s.web.RenderExternal(&buf, web.ExternalData{
+		Sources:        sources,
+		SelectedSource: source,
+		SelectedStatus: status,
+		Query:          search,
+		Statuses:       bt.Statuses,
+		Tickets:        rows,
+		Summary:        extSummary,
+	}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(buf.Bytes())
 }
 
@@ -1292,11 +1404,15 @@ func IsLoopbackAddr(bindAddr string) bool {
 func parseListFilter(r *http.Request, scopeProject string) (index.ListFilter, error) {
 	q := r.URL.Query()
 	f := index.ListFilter{
-		Projects: q["project"],
-		Statuses: q["status"],
-		Kinds:    q["kind"],
-		Labels:   q["label"],
-		Reporter: strings.TrimSpace(q.Get("reporter")),
+		Projects:    q["project"],
+		ProjectType: strings.ToLower(strings.TrimSpace(q.Get("type"))),
+		Statuses:    q["status"],
+		Kinds:       q["kind"],
+		Labels:      q["label"],
+		Reporter:    strings.TrimSpace(q.Get("reporter")),
+	}
+	if f.ProjectType != "" && !model.IsValidBoardType(f.ProjectType) {
+		return index.ListFilter{}, fmt.Errorf("invalid board type %q", f.ProjectType)
 	}
 	if scopeProject != "" {
 		f.Projects = []string{scopeProject}

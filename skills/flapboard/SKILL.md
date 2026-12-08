@@ -162,6 +162,16 @@ Flapboard's goal is to **reduce the friction of reducing friction** across indep
     --label repro-attached --context source_repo=<repo> \
     --as project:<repo>/agent
   ```
+- **Log friction against an external / unowned tool or OSS component** (explicit positive choice — kept walled off in the **External Shelf** at `/external`, excluded from Concourse metrics and `inbox`; auto-creates the `external` board on first report and refuses to shadow any `managed` project):
+  ```bash
+  flapboard projects --type external
+  flapboard search --type external "<terms>"
+  flapboard file \
+    --external <source> --repo <optional-upstream-url> --kind bug \
+    --title "..." --slug short-memorable-slug --body "..." \
+    --as project:<repo>/agent
+  # External board statuses: open | upstreamed | resolved | dismissed
+  ```
 - **Refine a slug later** if a ticket's scope clarifies (or if an auto-generated slug is vague):
   ```bash
   flapboard update <ID> --slug clearer-short-slug --as project:<repo>/agent

@@ -920,3 +920,83 @@ func TestWatchForReconnectRunsAttentionCatchUp(t *testing.T) {
 		t.Fatalf("expected reconnect forced catch-up to emit PROJ-C-9, got %q", stdout.String())
 	}
 }
+
+func TestCLIExternalFeedbackWorkflow(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var outBuf, errBuf bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) string {
+		t.Helper()
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		var o, e bytes.Buffer
+		if rc := Run(full, strings.NewReader(""), &o, &e); rc != 0 {
+			t.Fatalf("cli %v failed (%d): %s", args, rc, e.String())
+		}
+		return strings.TrimSpace(o.String())
+	}
+
+	// Mutual exclusion: --project + --external must fail.
+	var oBad, eBad bytes.Buffer
+	if rc := Run([]string{"file", "--project", "a", "--external", "b", "--title", "x", "--url", ts.URL, "--token", tokens[0], "--as", "agent"}, strings.NewReader(""), &oBad, &eBad); rc == 0 {
+		t.Fatalf("expected error passing both --project and --external")
+	}
+
+	tid := runCLI("file", "--external", "podman", "--repo", "github.com/containers/podman", "--kind", "bug", "--title", "Slirp reconnect drop", "--as", "project:yolo-jail/agent")
+	if !strings.HasPrefix(tid, "PODMAN-1-") {
+		t.Fatalf("unexpected external ticket id %q", tid)
+	}
+
+	projs := runCLI("projects", "--type", "external")
+	if !strings.Contains(projs, "podman") || !strings.Contains(projs, "external") {
+		t.Fatalf("projects --type external = %q, want podman/external", projs)
+	}
+
+	listed := runCLI("list", "--type", "external")
+	if !strings.Contains(listed, "PODMAN-1") {
+		t.Fatalf("list --type external = %q, want PODMAN-1", listed)
+	}
+
+	searched := runCLI("search", "Slirp", "--type", "external")
+	if !strings.Contains(searched, "PODMAN-1") {
+		t.Fatalf("search --type external = %q, want PODMAN-1", searched)
+	}
+
+	upd := runCLI("update", tid, "--status", "upstreamed", "--as", "human:matt")
+	if !strings.Contains(upd, "upstreamed") {
+		t.Fatalf("update upstreamed = %q", upd)
+	}
+}

@@ -22,6 +22,8 @@ const eventTopic = "events"
 // CreateTicketInput holds parameters for filing a new ticket.
 type CreateTicketInput struct {
 	Project        string
+	BoardType      string // optional: e.g. "external" for auto-created external feedback boards
+	Repo           string // optional: upstream repo/URL when auto-creating an external board
 	Kind           string
 	Title          string
 	Slug           string
@@ -71,6 +73,7 @@ type ResolveCommentInput struct {
 // AdoptProjectInput holds parameters for adopting a new project on the hub.
 type AdoptProjectInput struct {
 	Slug           string
+	Type           string // optional board type (default "managed")
 	DisplayName    string
 	Description    string
 	IDPrefix       string
@@ -186,11 +189,42 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if strings.TrimSpace(in.Title) == "" {
 		return model.Ticket{}, false, fmt.Errorf("title is required")
 	}
-	if strings.TrimSpace(in.Project) == "" {
-		in.Project = model.InboxProject
-	}
-	if err := h.cfg.ValidateProject(in.Project); err != nil {
-		return model.Ticket{}, false, err
+	boardType := strings.ToLower(strings.TrimSpace(in.BoardType))
+	if boardType != "" {
+		bt, ok := model.LookupBoardType(boardType)
+		if !ok {
+			return model.Ticket{}, false, fmt.Errorf("invalid board type %q", in.BoardType)
+		}
+		if strings.TrimSpace(in.Project) == "" || strings.EqualFold(strings.TrimSpace(in.Project), model.InboxProject) {
+			return model.Ticket{}, false, fmt.Errorf("source/project slug is required when using board type %q", bt.Name)
+		}
+		if err := h.cfg.ValidateProject(in.Project); err != nil {
+			return model.Ticket{}, false, err
+		}
+		existingProj, gerr := h.store.GetProject(in.Project)
+		if gerr == nil {
+			if existingProj.EffectiveType() != bt.Name {
+				return model.Ticket{}, false, fmt.Errorf("project %q is a %s board; file directly with --project %s instead", existingProj.Slug, existingProj.EffectiveType(), existingProj.Slug)
+			}
+		} else if (errors.Is(gerr, store.ErrNotFound) || errors.Is(gerr, store.ErrProjectNotAdopted)) && bt.AutoCreate {
+			if _, _, aerr := h.AdoptProject(AdoptProjectInput{
+				Slug:  in.Project,
+				Type:  bt.Name,
+				Repo:  strings.TrimSpace(in.Repo),
+				Actor: in.Actor,
+			}); aerr != nil && !errors.Is(aerr, store.ErrProjectExists) {
+				return model.Ticket{}, false, aerr
+			}
+		} else {
+			return model.Ticket{}, false, gerr
+		}
+	} else {
+		if strings.TrimSpace(in.Project) == "" {
+			in.Project = model.InboxProject
+		}
+		if err := h.cfg.ValidateProject(in.Project); err != nil {
+			return model.Ticket{}, false, err
+		}
 	}
 	proj, err := h.store.GetProject(in.Project)
 	if err != nil {
@@ -289,9 +323,6 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 	if strings.TrimSpace(in.Actor) == "" {
 		return model.Ticket{}, fmt.Errorf("actor is required")
 	}
-	if in.Status != nil && !model.IsValidStatus(*in.Status) {
-		return model.Ticket{}, fmt.Errorf("invalid status %q", *in.Status)
-	}
 	if in.Priority != nil && !model.IsValidPriority(*in.Priority) {
 		return model.Ticket{}, fmt.Errorf("invalid priority %q", *in.Priority)
 	}
@@ -306,6 +337,16 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 	existing, _, err := h.GetTicket(id, in.ScopeProject)
 	if err != nil {
 		return model.Ticket{}, err
+	}
+	if in.Status != nil {
+		btype := model.BoardTypeManaged
+		if proj, perr := h.store.GetProject(existing.Project); perr == nil {
+			btype = proj.EffectiveType()
+		}
+		if !model.IsValidStatusForType(btype, *in.Status) {
+			bt, _ := model.LookupBoardType(btype)
+			return model.Ticket{}, fmt.Errorf("invalid status %q for %s board (allowed: %s)", *in.Status, btype, strings.Join(bt.Statuses, ", "))
+		}
 	}
 	oldStatus := existing.Status
 
@@ -589,6 +630,11 @@ func (h *Hub) FlowStats(project, window string) (index.FlowStats, error) {
 	return h.index.FlowStats(project, window)
 }
 
+// ExternalSummary returns high-level counts across all external boards for the quiet Concourse badge.
+func (h *Hub) ExternalSummary() (model.ExternalSummary, error) {
+	return h.index.ExternalSummary()
+}
+
 // ListAttention returns the persistent project-keyed attention queue for forProjects.
 // Every slug in forProjects must be an adopted project (or "inbox") to prevent silent typos.
 func (h *Hub) ListAttention(forProjects []string, includeResolved bool) ([]model.AttentionItem, error) {
@@ -693,6 +739,7 @@ func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket,
 	}
 	adopted, err := h.store.AdoptProject(model.Project{
 		Slug:        in.Slug,
+		Type:        strings.TrimSpace(in.Type),
 		DisplayName: strings.TrimSpace(in.DisplayName),
 		Description: strings.TrimSpace(in.Description),
 		IDPrefix:    strings.TrimSpace(in.IDPrefix),

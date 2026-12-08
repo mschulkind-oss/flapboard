@@ -1121,3 +1121,52 @@ func TestWebBoardSparklinesAndRecentlyCleared(t *testing.T) {
 		}
 	}
 }
+
+func TestWebExternalShelfIsolation(t *testing.T) {
+	ts, token, _ := newTestServer(t, false)
+	defer ts.Close()
+
+	// File an external ticket (auto-creates external board 'podman').
+	code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:acme/agent", "", map[string]any{
+		"project":    "podman",
+		"board_type": "external",
+		"repo":       "github.com/containers/podman",
+		"kind":       "bug",
+		"title":      "External podman papercut",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create external ticket status = %d, want 201", code)
+	}
+
+	// Main Concourse (/) must NOT show the external ticket, only the quiet External Shelf link.
+	respHome, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	defer respHome.Body.Close()
+	homeBytes, _ := io.ReadAll(respHome.Body)
+	homeHTML := string(homeBytes)
+	if strings.Contains(homeHTML, "External podman papercut") {
+		t.Fatalf("external ticket leaked onto main Concourse /")
+	}
+	if !strings.Contains(homeHTML, `href="/external"`) {
+		t.Fatalf("main Concourse / missing quiet /external link")
+	}
+
+	// Dedicated /external page renders the source and ticket.
+	respExt, err := http.Get(ts.URL + "/external")
+	if err != nil {
+		t.Fatalf("GET /external: %v", err)
+	}
+	defer respExt.Body.Close()
+	if respExt.StatusCode != http.StatusOK {
+		t.Fatalf("GET /external status = %d, want 200", respExt.StatusCode)
+	}
+	extBytes, _ := io.ReadAll(respExt.Body)
+	extHTML := string(extBytes)
+	for _, want := range []string{"External Feedback", "podman", "External podman papercut"} {
+		if !strings.Contains(extHTML, want) {
+			t.Fatalf("GET /external missing %q", want)
+		}
+	}
+}

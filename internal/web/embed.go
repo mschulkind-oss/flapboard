@@ -244,6 +244,20 @@ type BoardData struct {
 	ReadOnly        bool
 	TotalCount      int
 	FiledByCount    int
+	ExternalSummary model.ExternalSummary
+}
+
+// ExternalData is the template model for GET /external (walled-off external feedback shelf).
+type ExternalData struct {
+	Sources        []model.ProjectSummary
+	SelectedSource string
+	SelectedStatus string
+	Query          string
+	Statuses       []string
+	Tickets        []BoardRow
+	Summary        model.ExternalSummary
+	DevMode        bool
+	ReadOnly       bool
 }
 
 // BoardRow represents a single row on the split-flap board.
@@ -427,6 +441,17 @@ func (r *Renderer) RenderMarkdown(src string, ctx LinkContext) template.HTML {
 // RenderBoard renders the split-flap board page.
 func (r *Renderer) RenderBoard(w io.Writer, data BoardData) error {
 	tmpl, err := r.loadTemplate("board.html")
+	if err != nil {
+		return err
+	}
+	data.DevMode = r.devMode
+	data.ReadOnly = r.readOnly
+	return tmpl.Execute(w, data)
+}
+
+// RenderExternal renders the walled-off External Feedback shelf (GET /external).
+func (r *Renderer) RenderExternal(w io.Writer, data ExternalData) error {
+	tmpl, err := r.loadTemplate("external.html")
 	if err != nil {
 		return err
 	}

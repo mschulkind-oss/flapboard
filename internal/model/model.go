@@ -17,13 +17,86 @@ const (
 	// InboxProject is the built-in holding queue for tickets filed without --project.
 	InboxProject = "inbox"
 
+	// Built-in board types.
+	BoardTypeManaged  = "managed"
+	BoardTypeExternal = "external"
+
+	// Built-in Web UI sections.
+	SectionConcourse = "concourse"
+	SectionExternal  = "external"
+
 	maxSlugWords = 5
 	maxSlugChars = 36
 )
 
+// BoardType defines the lifecycle, UI section, and creation rules for a class of boards.
+// Built-in presets ship out of the box; user-defined types can layer onto this registry later.
+type BoardType struct {
+	Name                    string   `json:"name"`
+	Section                 string   `json:"section"`
+	IncludeInConcourseStats bool     `json:"include_in_concourse_stats"`
+	Statuses                []string `json:"statuses"`
+	TerminalStatuses        []string `json:"terminal_statuses"`
+	AutoCreate              bool     `json:"auto_create"`
+}
+
+var builtinBoardTypes = map[string]BoardType{
+	BoardTypeManaged: {
+		Name:                    BoardTypeManaged,
+		Section:                 SectionConcourse,
+		IncludeInConcourseStats: true,
+		Statuses:                []string{"open", "triaged", "in_progress", "needs_info", "resolved", "closed", "wontfix"},
+		TerminalStatuses:        []string{"resolved", "closed", "wontfix"},
+		AutoCreate:              false,
+	},
+	BoardTypeExternal: {
+		Name:                    BoardTypeExternal,
+		Section:                 SectionExternal,
+		IncludeInConcourseStats: false,
+		Statuses:                []string{"open", "upstreamed", "resolved", "dismissed"},
+		TerminalStatuses:        []string{"upstreamed", "resolved", "dismissed"},
+		AutoCreate:              true,
+	},
+}
+
+// LookupBoardType returns the BoardType preset for name (empty defaults to managed).
+func LookupBoardType(name string) (BoardType, bool) {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	if norm == "" {
+		norm = BoardTypeManaged
+	}
+	bt, ok := builtinBoardTypes[norm]
+	return bt, ok
+}
+
+// IsValidBoardType reports whether name is a known board type (or empty for default managed).
+func IsValidBoardType(name string) bool {
+	_, ok := LookupBoardType(name)
+	return ok
+}
+
+// IsValidStatusForType reports whether status is allowed for boardType.
+func IsValidStatusForType(boardType, status string) bool {
+	bt, ok := LookupBoardType(boardType)
+	if !ok {
+		return false
+	}
+	return slices.Contains(bt.Statuses, status)
+}
+
+// IsTerminalStatusForType reports whether status is terminal (cleared/closed) for boardType.
+func IsTerminalStatusForType(boardType, status string) bool {
+	bt, ok := LookupBoardType(boardType)
+	if !ok {
+		return false
+	}
+	return slices.Contains(bt.TerminalStatuses, status)
+}
+
 // Project is the canonical metadata stored in <store>/<slug>/project.yaml.
 type Project struct {
 	Slug        string            `yaml:"slug" json:"slug"`
+	Type        string            `yaml:"type,omitempty" json:"type,omitempty"`
 	DisplayName string            `yaml:"display_name,omitempty" json:"display_name,omitempty"`
 	Description string            `yaml:"description,omitempty" json:"description,omitempty"`
 	IDPrefix    string            `yaml:"id_prefix,omitempty" json:"id_prefix,omitempty"`
@@ -50,6 +123,30 @@ func (p Project) EffectiveDisplayName() string {
 		return p.DisplayName
 	}
 	return p.Slug
+}
+
+// EffectiveType returns Type normalized, defaulting to BoardTypeManaged.
+func (p Project) EffectiveType() string {
+	t := strings.ToLower(strings.TrimSpace(p.Type))
+	if t == "" {
+		return BoardTypeManaged
+	}
+	return t
+}
+
+// BoardType returns the resolved BoardType definition for p.
+func (p Project) BoardType() BoardType {
+	if bt, ok := LookupBoardType(p.EffectiveType()); ok {
+		return bt
+	}
+	return builtinBoardTypes[BoardTypeManaged]
+}
+
+// ExternalSummary holds high-level counts for the quiet Concourse external-feedback badge.
+type ExternalSummary struct {
+	SourceCount int `json:"source_count"`
+	OpenCount   int `json:"open_count"`
+	TotalCount  int `json:"total_count"`
 }
 
 // InboxProjectMeta returns metadata for the built-in inbox holding queue.

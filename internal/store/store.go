@@ -69,6 +69,10 @@ func (s *MarkdownStore) AdoptProject(p model.Project) (model.Project, error) {
 	if p.Slug == model.InboxProject {
 		return model.Project{}, fmt.Errorf("%w: %q is the built-in holding queue", ErrProjectExists, model.InboxProject)
 	}
+	if !model.IsValidBoardType(p.Type) {
+		return model.Project{}, fmt.Errorf("invalid board type %q", p.Type)
+	}
+	p.Type = p.EffectiveType()
 	if p.IDPrefix != "" {
 		if err := model.ValidateIDPrefix(p.IDPrefix); err != nil {
 			return model.Project{}, err

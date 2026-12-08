@@ -23,6 +23,7 @@ import (
 // ListFilter narrows ticket listings and FTS5 search results.
 type ListFilter struct {
 	Projects       []string
+	ProjectType    string
 	ExcludeProject string
 	Statuses       []string
 	Kinds          []string
@@ -215,7 +216,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "7"
+	const targetSchemaVersion = "8"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -237,6 +238,7 @@ func (idx *Index) initSchema() error {
 	ddl := `
 	CREATE TABLE IF NOT EXISTS projects (
 		slug TEXT PRIMARY KEY,
+		type TEXT NOT NULL DEFAULT 'managed',
 		display_name TEXT NOT NULL,
 		description TEXT NOT NULL,
 		id_prefix TEXT NOT NULL,
@@ -853,7 +855,7 @@ func (idx *Index) ListProjectSummaries() ([]model.ProjectSummary, error) {
 	_ = cRows.Close()
 
 	rows, err := idx.db.Query(`
-		SELECT slug, display_name, description, id_prefix, kinds_json, repo, keywords_json, metadata_json, created_at, updated_at
+		SELECT slug, type, display_name, description, id_prefix, kinds_json, repo, keywords_json, metadata_json, created_at, updated_at
 		FROM projects
 		ORDER BY slug ASC`)
 	if err != nil {
@@ -874,7 +876,7 @@ func (idx *Index) ListProjectSummaries() ([]model.ProjectSummary, error) {
 		var p model.Project
 		var kindsJSON, keywordsJSON, metadataJSON, createdStr, updatedStr string
 		if err := rows.Scan(
-			&p.Slug, &p.DisplayName, &p.Description, &p.IDPrefix, &kindsJSON,
+			&p.Slug, &p.Type, &p.DisplayName, &p.Description, &p.IDPrefix, &kindsJSON,
 			&p.Repo, &keywordsJSON, &metadataJSON, &createdStr, &updatedStr,
 		); err != nil {
 			return nil, err
@@ -961,10 +963,10 @@ func upsertProjectTx(tx *sql.Tx, p model.Project) error {
 	}
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO projects (
-			slug, display_name, description, id_prefix, kinds_json,
+			slug, type, display_name, description, id_prefix, kinds_json,
 			repo, keywords_json, metadata_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.Slug, p.EffectiveDisplayName(), p.Description, p.EffectivePrefix(), string(kindsJSON),
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.Slug, p.EffectiveType(), p.EffectiveDisplayName(), p.Description, p.EffectivePrefix(), string(kindsJSON),
 		p.Repo, string(keywordsJSON), string(metadataJSON),
 		p.CreatedAt.UTC().Format(time.RFC3339), updatedStr,
 	)
@@ -1185,6 +1187,10 @@ func buildFilterSQL(f ListFilter, alias string) (string, []any) {
 	}
 
 	addIn("project", f.Projects)
+	if f.ProjectType != "" {
+		clauses = append(clauses, fmt.Sprintf("COALESCE((SELECT p.type FROM projects p WHERE p.slug = %s.project), 'managed') = ?", alias))
+		args = append(args, strings.ToLower(strings.TrimSpace(f.ProjectType)))
+	}
 	if f.ExcludeProject != "" {
 		clauses = append(clauses, fmt.Sprintf("%s.project != ?", alias))
 		args = append(args, f.ExcludeProject)
@@ -1432,6 +1438,11 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 	if project != "" {
 		query += ` WHERE project = ?`
 		args = append(args, project)
+	} else {
+		// Global Concourse flow stats exclude external boards so third-party friction
+		// never pollutes owned-project metrics or "Waiting on Other Lines".
+		query += ` WHERE COALESCE((SELECT p.type FROM projects p WHERE p.slug = tickets.project), 'managed') != ?`
+		args = append(args, model.BoardTypeExternal)
 	}
 	rows, err := idx.db.Query(query, args...)
 	if err != nil {
@@ -1475,13 +1486,13 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 		case "needs_info":
 			fs.NeedsInfo++
 			active = true
-		case "resolved":
+		case "resolved", "upstreamed":
 			fs.Resolved++
 			cleared = true
 		case "closed":
 			fs.Closed++
 			cleared = true
-		case "wontfix":
+		case "wontfix", "dismissed":
 			fs.Wontfix++
 		}
 		if createdAt, err := time.Parse(time.RFC3339, createdRaw); err == nil {
@@ -1581,7 +1592,7 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 		       created_at, updated_at
 		FROM tickets`
 	if !includeResolved {
-		q += ` WHERE status NOT IN ('resolved', 'closed', 'wontfix')`
+		q += ` WHERE status NOT IN ('resolved', 'closed', 'wontfix', 'upstreamed', 'dismissed')`
 	}
 	rows, err := idx.db.Query(q)
 	if err != nil {
@@ -1807,4 +1818,26 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string)
 	}
 
 	return model.AttentionItem{}, false
+}
+
+// ExternalSummary returns total external source count and open/total ticket counts across external boards.
+func (idx *Index) ExternalSummary() (model.ExternalSummary, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	var sum model.ExternalSummary
+	if err := idx.db.QueryRow(`SELECT COUNT(*) FROM projects WHERE type = ?`, model.BoardTypeExternal).Scan(&sum.SourceCount); err != nil {
+		return sum, err
+	}
+	if sum.SourceCount == 0 {
+		return sum, nil
+	}
+	err := idx.db.QueryRow(`
+		SELECT
+			COALESCE(SUM(CASE WHEN t.status NOT IN ('upstreamed', 'resolved', 'dismissed', 'closed', 'wontfix') THEN 1 ELSE 0 END), 0),
+			COUNT(*)
+		FROM tickets t
+		JOIN projects p ON p.slug = t.project
+		WHERE p.type = ?`, model.BoardTypeExternal).Scan(&sum.OpenCount, &sum.TotalCount)
+	return sum, err
 }
