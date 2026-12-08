@@ -229,6 +229,21 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		}
 	}
 
+	watchers := []string{in.Actor}
+	if mentions := model.ExtractProjectMentions(in.Title + "\n" + in.Body); len(mentions) > 0 {
+		adoptedSet := make(map[string]bool)
+		if projs, perr := h.store.ListProjects(); perr == nil {
+			for _, p := range projs {
+				adoptedSet[p.Slug] = true
+			}
+		}
+		for _, m := range mentions {
+			if adoptedSet[m] {
+				watchers = append(watchers, "project:"+m)
+			}
+		}
+	}
+
 	created, err := h.store.CreateTicket(model.Ticket{
 		Project:          in.Project,
 		Kind:             in.Kind,
@@ -243,7 +258,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Labels:           dedupeStrings(in.Labels),
 		Reporter:         in.Actor,
 		Assignee:         in.Assignee,
-		Watchers:         dedupeStrings([]string{in.Actor}),
+		Watchers:         dedupeStrings(watchers),
 		Context:          in.Context,
 	})
 	if err != nil {

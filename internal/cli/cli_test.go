@@ -873,3 +873,50 @@ func TestAttentionAckAndWatchForCatchUp(t *testing.T) {
 		t.Fatalf("expected cleared attention for proj-c after ack, got %q", attAfter)
 	}
 }
+
+func TestWatchForReconnectRunsAttentionCatchUp(t *testing.T) {
+	var attCalls atomic.Int32
+	var sseCalls atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/attention":
+			n := attCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				// First connect: no pending items yet.
+				_, _ = w.Write([]byte(`{"items":[]}`))
+				return
+			}
+			// Reconnect after hub restart: newly surfaced unacknowledged ticket!
+			_, _ = w.Write([]byte(`{"items":[{"for_project":"proj-c","reason":"incoming_open","ticket_id":"PROJ-C-9","display_id":"PROJ-C-9-new-bug","project":"proj-c","status":"open","kind":"bug","priority":"high","title":"Filed during restart"}]}`))
+		case "/v1/events":
+			sseCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				_, _ = fmt.Fprint(w, ": keepalive\n\n")
+				f.Flush()
+			}
+			// Drop connection immediately to simulate hub restart.
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	rc := Run([]string{"watch", "--for", "proj-c", "--url", ts.URL, "--token", "tok", "--once", "--json"}, strings.NewReader(""), &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("watch --for reconnect failed (%d): stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
+	}
+	if got := attCalls.Load(); got < 2 {
+		t.Fatalf("expected >= 2 /v1/attention calls (initial + reconnect), got %d", got)
+	}
+	if got := sseCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 SSE connection before reconnect catch-up exited, got %d", got)
+	}
+	if !strings.Contains(stdout.String(), `"type":"attention.pending"`) || !strings.Contains(stdout.String(), `"ticket_id":"PROJ-C-9"`) {
+		t.Fatalf("expected reconnect forced catch-up to emit PROJ-C-9, got %q", stdout.String())
+	}
+}

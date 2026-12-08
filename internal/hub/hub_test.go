@@ -627,4 +627,42 @@ func TestAttentionDutyInlineMentionsAndReindex(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for cross-project watched event for gamma")
 	}
+
+	// 6. New cross-project ticket tagging @gamma in ticket body auto-watches gamma
+	//    and surfaces in gamma's forced catch-up as targeted_ticket until acked.
+	tk2, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "beta",
+		Kind:    "feature",
+		Title:   "Coordinate API change",
+		Body:    "Hey @gamma please confirm schema compatibility",
+		Actor:   "project:alpha/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket(tk2): %v", err)
+	}
+	gammaNew, err := h.ListAttention([]string{"gamma"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention(gamma) for tk2: %v", err)
+	}
+	foundTargetedTicket := false
+	for _, it := range gammaNew {
+		if it.TicketID == tk2.ID && it.Reason == "targeted_ticket" {
+			foundTargetedTicket = true
+		}
+	}
+	if !foundTargetedTicket {
+		t.Fatalf("expected targeted_ticket for %s in gamma attention, got %+v", tk2.ID, gammaNew)
+	}
+	if _, err := h.AckTicket(tk2.ID, "project:gamma/agent", ""); err != nil {
+		t.Fatalf("AckTicket(tk2): %v", err)
+	}
+	gammaAfterTk2Ack, err := h.ListAttention([]string{"gamma"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention(gamma) after tk2 ack: %v", err)
+	}
+	for _, it := range gammaAfterTk2Ack {
+		if it.TicketID == tk2.ID {
+			t.Fatalf("expected %s cleared after ack, still present: %+v", tk2.ID, it)
+		}
+	}
 }

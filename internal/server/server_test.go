@@ -998,11 +998,20 @@ func TestWebEvents_DevModeLiveReload(t *testing.T) {
 		t.Fatalf("first event = (%q, %q), want hello with boot ID", ev, data)
 	}
 
+	writeAtomic := func(path, content string) {
+		t.Helper()
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// Modify CSS -> expect dev_reload css event.
 	time.Sleep(25 * time.Millisecond)
-	if err := os.WriteFile(cssPath, []byte("body{color:blue}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeAtomic(cssPath, "body{color:blue}\n")
 	ev, data = readEvent()
 	if ev != "dev_reload" || data != `{"kind":"css"}` {
 		t.Fatalf("css change event = (%q, %q), want (dev_reload, {\"kind\":\"css\"})", ev, data)
@@ -1010,9 +1019,7 @@ func TestWebEvents_DevModeLiveReload(t *testing.T) {
 
 	// Modify template -> expect dev_reload page event.
 	time.Sleep(25 * time.Millisecond)
-	if err := os.WriteFile(boardPath, []byte("<html>v2</html>\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeAtomic(boardPath, "<html>v2</html>\n")
 	ev, data = readEvent()
 	if ev != "dev_reload" || data != `{"kind":"page"}` {
 		t.Fatalf("template change event = (%q, %q), want (dev_reload, {\"kind\":\"page\"})", ev, data)

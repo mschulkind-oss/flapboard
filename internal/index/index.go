@@ -1639,12 +1639,14 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 		switch r {
 		case "needs_info_waiting":
 			return 0
-		case "targeted_comment":
+		case "targeted_comment", "targeted_ticket":
 			return 1
 		case "incoming_open":
 			return 2
-		default:
+		case "watched_new_ticket":
 			return 3
+		default:
+			return 4
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1748,6 +1750,20 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string)
 				since = last.CreatedAt
 			}
 			return makeItem("incoming_open", latestCID, latestActor, since), true
+		}
+	}
+
+	// 2b. Unacknowledged new cross-project ticket tagging @P in title/body or explicitly watching P.
+	if t.Project != p && reporterProj != p && t.CreatedAt.After(watermark) {
+		for _, m := range model.ExtractProjectMentions(t.Title + "\n" + t.Body) {
+			if m == p {
+				return makeItem("targeted_ticket", "", t.Reporter, t.CreatedAt), true
+			}
+		}
+		for _, w := range t.Watchers {
+			if wp := model.CanonicalProject(w); wp == p || strings.EqualFold(strings.TrimSpace(w), p) {
+				return makeItem("watched_new_ticket", "", t.Reporter, t.CreatedAt), true
+			}
 		}
 	}
 

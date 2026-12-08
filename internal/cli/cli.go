@@ -1311,50 +1311,6 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	// Persistent catch-up before opening SSE when --for is set.
-	if len(dutyProjs) > 0 {
-		aq := url.Values{}
-		for _, p := range dutyProjs {
-			aq.Add("for", p)
-		}
-		var resp struct {
-			Items []model.AttentionItem `json:"items"`
-		}
-		if err := c.doJSON(http.MethodGet, "/v1/attention?"+aq.Encode(), nil, "", &resp); err != nil {
-			return err
-		}
-		if len(resp.Items) > 0 {
-			for _, it := range resp.Items {
-				if *asJSON {
-					ev := map[string]any{
-						"type":              "attention.pending",
-						"for_project":       it.ForProject,
-						"reason":            it.Reason,
-						"ticket_id":         it.TicketID,
-						"display_id":        it.DisplayID,
-						"project":           it.Project,
-						"status":            it.Status,
-						"kind":              it.Kind,
-						"priority":          it.Priority,
-						"severity":          it.Severity,
-						"title":             it.Title,
-						"latest_comment_id": it.LatestCommentID,
-						"latest_actor":      it.LatestActor,
-						"waiting_since":     it.WaitingSince,
-					}
-					b, _ := json.Marshal(ev)
-					_, _ = fmt.Fprintln(stdout, string(b))
-				} else {
-					_, _ = fmt.Fprintf(stdout, "[attention:%s] %s %s (%s) — %s\n",
-						it.ForProject, it.Reason, it.DisplayID, it.Status, it.Title)
-				}
-			}
-			if *once {
-				return nil
-			}
-		}
-	}
-
 	q := url.Values{}
 	for _, v := range dutyProjs {
 		q.Add("for", v)
@@ -1385,6 +1341,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 
 	return watchStream(ctx, watchConfig{
 		client:         c,
+		forProjects:    dutyProjs,
 		query:          q,
 		excludeActors:  excludeActors,
 		since:          *since,
@@ -1397,6 +1354,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 
 type watchConfig struct {
 	client         *apiClient
+	forProjects    []string
 	query          url.Values
 	excludeActors  []string
 	since          string
@@ -1450,6 +1408,85 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 				return ctx.Err()
 			}
 			return nil
+		}
+
+		// Forced attention catch-up on every initial connect AND reconnect (e.g. after hub restart).
+		if len(cfg.forProjects) > 0 {
+			aq := url.Values{}
+			for _, p := range cfg.forProjects {
+				aq.Add("for", p)
+			}
+			attReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.client.baseURL+"/v1/attention?"+aq.Encode(), nil)
+			if err != nil {
+				return err
+			}
+			if cfg.client.token != "" {
+				attReq.Header.Set("Authorization", "Bearer "+cfg.client.token)
+			}
+			attResp, err := httpClient.Do(attReq)
+			if err != nil {
+				if ctx.Err() != nil {
+					if cfg.once && !printed {
+						return ctx.Err()
+					}
+					return nil
+				}
+				if !sleepBackoff() {
+					if cfg.once && !printed {
+						return ctx.Err()
+					}
+					return nil
+				}
+				continue
+			}
+			attBody, _ := io.ReadAll(attResp.Body)
+			_ = attResp.Body.Close()
+			if attResp.StatusCode >= 400 && attResp.StatusCode < 500 {
+				return fmt.Errorf("attention catch-up failed (%d): %s", attResp.StatusCode, strings.TrimSpace(string(attBody)))
+			}
+			if attResp.StatusCode != http.StatusOK {
+				if !sleepBackoff() {
+					if cfg.once && !printed {
+						return ctx.Err()
+					}
+					return nil
+				}
+				continue
+			}
+			var parsed struct {
+				Items []model.AttentionItem `json:"items"`
+			}
+			if err := json.Unmarshal(attBody, &parsed); err == nil && len(parsed.Items) > 0 {
+				for _, it := range parsed.Items {
+					if cfg.asJSON {
+						ev := map[string]any{
+							"type":              "attention.pending",
+							"for_project":       it.ForProject,
+							"reason":            it.Reason,
+							"ticket_id":         it.TicketID,
+							"display_id":        it.DisplayID,
+							"project":           it.Project,
+							"status":            it.Status,
+							"kind":              it.Kind,
+							"priority":          it.Priority,
+							"severity":          it.Severity,
+							"title":             it.Title,
+							"latest_comment_id": it.LatestCommentID,
+							"latest_actor":      it.LatestActor,
+							"waiting_since":     it.WaitingSince,
+						}
+						b, _ := json.Marshal(ev)
+						_, _ = fmt.Fprintln(stdout, string(b))
+					} else {
+						_, _ = fmt.Fprintf(stdout, "[attention:%s] %s %s (%s) — %s\n",
+							it.ForProject, it.Reason, it.DisplayID, it.Status, it.Title)
+					}
+					printed = true
+				}
+				if cfg.once {
+					return nil
+				}
+			}
 		}
 
 		reqQuery := make(url.Values, len(cfg.query)+1)
