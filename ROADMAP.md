@@ -24,6 +24,8 @@ Living roadmap for `flapboard` — the local-first, cross-workspace ticketing, b
    - Pulls both **GitHub Issues** and **Pull Requests** (`kind: pr`, branch/CI/review metadata) into Flapboard for unified triage.
    - **Zendesk-style internal vs. external visibility:** comments on GitHub-sourced tickets default to **internal-only**; external replies require explicit `--public` intent and pass through a **human-in-the-loop Web UI approval outbox** on the existing Flapboard server before posting to GitHub.
    - Local-only tickets never sync externally.
+5. **Cross-Project Topics & Shared-Resource Subscriptions**
+   - Support lightweight topic/channel fan-out (e.g., `flapboard watch --topic <name>` / `--label <name>` and/or project-level subscribed topics) so multiple workspaces sharing a repo or git branch receive shared-resource announcements automatically without manually filing N separate tickets.
 
 ## Later (Exploratory)
 
