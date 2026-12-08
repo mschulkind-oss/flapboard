@@ -3,16 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>flapboard — External Feedback</title>
+  <title>{{if .DevMode}}[DEV] {{else if .ReadOnly}}[RO] {{end}}{{if .Query}}“{{.Query}}” · {{end}}{{if .SelectedSource}}{{.SelectedSource}} · {{end}}External Shelf · Flapboard</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script>
     (function () {
-      var t = localStorage.getItem('flapboard-theme') || 'auto';
-      if (t === 'light' || t === 'dark') {
-        document.documentElement.setAttribute('data-theme', t);
-      } else {
-        document.documentElement.removeAttribute('data-theme');
-      }
+      try {
+        var m = localStorage.getItem("flapboard.theme") || "auto";
+        var eff = m === "auto" ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : m;
+        document.documentElement.setAttribute("data-theme", eff);
+        document.documentElement.setAttribute("data-theme-pref", m);
+      } catch (_) {}
     })();
   </script>
   <link rel="stylesheet" href="/static/style.css">
@@ -20,22 +20,30 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <a href="/" class="brand-link" aria-label="flapboard concourse">
-        <span class="brand-logo" aria-hidden="true">
-          <svg viewBox="0 0 32 32" width="24" height="24" fill="none">
-            <rect x="2" y="2" width="28" height="28" rx="6" fill="#171b22" stroke="#303846" stroke-width="1.5"/>
-            <path d="M2 16h28" stroke="#0c0f14" stroke-width="2"/>
-            <path d="M10.5 8.5h11.5v3.2h-7.8v3.1h6.6v3h-6.6v5.7h-3.7V8.5z" fill="#f5a623"/>
-          </svg>
-        </span>
-        <span class="brand-wordmark">FLAPBOARD</span>
+      <a href="/" class="logo" aria-label="Flapboard">
+        <svg class="brand-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="3" width="16" height="14" rx="3"/>
+          <path d="M4 11h16"/>
+          <path d="M12 3v8"/>
+          <circle cx="8.5" cy="14" r="1" fill="currentColor"/>
+          <circle cx="15.5" cy="14" r="1" fill="currentColor"/>
+          <path d="M8 17l-2.5 4M16 17l2.5 4M6.5 19.5h11"/>
+        </svg>
+        <span class="flap">F</span><span class="flap">L</span><span class="flap">A</span><span class="flap">P</span><span class="flap">B</span><span class="flap">O</span><span class="flap">A</span><span class="flap">R</span><span class="flap">D</span>
       </a>
-      <span class="subtitle">External Feedback Shelf · {{.Summary.OpenCount}} open across {{.Summary.SourceCount}} sources</span>
+      <span class="subtitle">
+        <a href="/">concourse</a> /
+        {{if .SelectedSource}}
+          <a href="/external">external</a> / <strong>{{.SelectedSource}}</strong>
+        {{else}}
+          <strong>external shelf</strong>
+        {{end}}
+      </span>
       {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
       {{if .ReadOnly}}<span class="badge ro-badge">READ-ONLY</span>{{end}}
     </div>
     <div class="topbar-right">
-      <a href="/" class="btn btn-clear">← Concourse</a>
+      <a href="/" class="btn btn-muted">← Concourse</a>
       <button type="button" id="theme-toggle" class="theme-btn" title="Switch theme (Auto / Light / Dark)">
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
         <span id="theme-label">AUTO</span>
@@ -46,13 +54,29 @@
   <div class="app-shell">
     <aside class="sidebar" aria-label="External Sources">
       <div class="sidebar-section">
-        <div class="sidebar-label">External Shelf</div>
-        <a href="/external" class="nav-item{{if eq .SelectedSource ""}} active{{end}}">
-          <span class="nav-name">All Sources</span>
-          <span class="nav-io">
-            <span class="io-pill{{if gt .Summary.OpenCount 0}} active{{end}}">{{.Summary.OpenCount}} open</span>
+        <div class="sidebar-label">Navigation</div>
+        <a href="/" class="nav-item">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M1.5 6h13M5.5 6v7.5"/></svg>
+            <span class="nav-name">← Concourse</span>
           </span>
         </a>
+        <a href="/external" class="nav-item{{if eq .SelectedSource ""}} active{{end}}">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M7.5 8.5l6-6"/></svg>
+            <span class="nav-name">All External</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-in{{if gt .Summary.OpenCount 0}} active{{end}}" title="{{.Summary.OpenCount}} open across {{.Summary.SourceCount}} external sources">{{.Summary.OpenCount}} open</span>
+          </span>
+        </a>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label-row">
+          <span class="sidebar-label">Sources ({{len .Sources}})</span>
+          <span class="sidebar-legend">open/total</span>
+        </div>
         {{range .Sources}}
         <a href="/external?source={{.Slug}}" class="nav-item{{if eq $.SelectedSource .Slug}} active{{end}}">
           <span class="nav-name-stack">
@@ -60,85 +84,97 @@
             <span class="nav-slug">{{.Slug}}</span>
           </span>
           <span class="nav-io">
-            <span class="io-pill{{if gt .OpenCount 0}} active{{end}}">{{.OpenCount}}/{{.TotalCount}}</span>
+            <span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open of {{.TotalCount}} total">{{.OpenCount}}/{{.TotalCount}}</span>
           </span>
         </a>
         {{else}}
-        <div class="sidebar-empty">No external sources logged yet.<br>File with <code>--external &lt;source&gt;</code>.</div>
+        <div class="empty" style="padding: 12px 8px; font-size: 12px;">
+          No external sources yet.<br>File with <code>--external &lt;source&gt;</code>.
+        </div>
         {{end}}
       </div>
     </aside>
 
-    <main class="main-col">
-      <section class="filters-bar">
-        <form method="GET" action="/external" class="filter-form">
+    <main class="main-canvas">
+      <div class="controls-bar">
+        <div class="status-tabs" role="tablist">
+          <a href="/external?{{if .SelectedSource}}source={{.SelectedSource}}&amp;{{end}}status=open{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "open"}} active{{end}}">Open <span class="tab-count">{{.Summary.OpenCount}}</span></a>
+          <a href="/external?{{if .SelectedSource}}source={{.SelectedSource}}&amp;{{end}}status=all{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "all"}} active{{end}}">All <span class="tab-count">{{.Summary.TotalCount}}</span></a>
+          {{range .Statuses}}
+          {{if ne . "open"}}
+          <a href="/external?{{if $.SelectedSource}}source={{$.SelectedSource}}&amp;{{end}}status={{.}}{{if $.Query}}&amp;q={{$.Query}}{{end}}" class="tab{{if eq $.SelectedStatus .}} active{{end}}">{{.}}</a>
+          {{end}}
+          {{end}}
+        </div>
+
+        <form class="filters" method="get" action="/external">
           {{if .SelectedSource}}<input type="hidden" name="source" value="{{.SelectedSource}}">{{end}}
-          <select name="status" aria-label="Status">
-            <option value="open"{{if eq .SelectedStatus "open"}} selected{{end}}>Open</option>
-            <option value="all"{{if eq .SelectedStatus "all"}} selected{{end}}>All statuses</option>
-            {{range .Statuses}}
-            <option value="{{.}}"{{if eq $.SelectedStatus .}} selected{{end}}>{{.}}</option>
-            {{end}}
-          </select>
-          <input type="search" name="q" value="{{.Query}}" placeholder="Search external feedback…" aria-label="Search external feedback">
-          <button type="submit" class="btn">Filter</button>
+          {{if .SelectedStatus}}<input type="hidden" name="status" value="{{.SelectedStatus}}">{{end}}
+          <input type="search" name="q" value="{{.Query}}" placeholder="Search external feedback (FTS5)..." class="search-input">
+          <button type="submit" class="btn">Search</button>
           {{if or .Query (ne .SelectedStatus "open")}}
-          <a href="/external{{if .SelectedSource}}?source={{.SelectedSource}}{{end}}" class="btn btn-clear">Reset</a>
+          <a href="/external{{if .SelectedSource}}?source={{.SelectedSource}}{{end}}" class="btn btn-muted">Clear</a>
           {{end}}
         </form>
-      </section>
+      </div>
 
-      <section class="board-section">
-        <div class="section-head">
-          <h2>{{if .SelectedSource}}{{.SelectedSource}}{{else}}All External Sources{{end}} ({{len .Tickets}})</h2>
-          <span class="muted">Accumulated friction &amp; repros for external tools, OSS, and unowned dependencies — isolated from the Concourse.</span>
+      <div class="section-header">
+        <h2>{{if .SelectedSource}}{{.SelectedSource}} — External Feedback{{else}}External Feedback Shelf{{end}}</h2>
+        <span class="section-count">{{len .Tickets}} matching · {{.Summary.SourceCount}} sources</span>
+      </div>
+
+      <section class="board">
+        <div class="board-head">
+          <span>ID / SOURCE</span>
+          <span>STATUS / META</span>
+          <span>FRICTION / REPRO</span>
+          <span class="head-right">ACTIVITY</span>
         </div>
-
         {{if .Tickets}}
-        <div class="board-wrap">
-          <table class="board">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>Status</th>
-                <th>Summary</th>
-                <th>Reported</th>
-              </tr>
-            </thead>
-            <tbody>
-              {{range .Tickets}}
-              <tr>
-                <td class="col-id">
-                  <a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.Ticket.ID}}</a>
-                  <span class="proj-tag">{{.Ticket.Project}}</span>
-                </td>
-                <td class="col-status">
-                  <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
-                  <span class="kind-chip">{{.Ticket.Kind}}</span>
-                </td>
-                <td class="col-title">
-                  <a href="/tickets/{{.DisplayID}}" class="title-link">{{.Ticket.Title}}</a>
-                  {{if .Snippet}}<div class="snippet">{{.Snippet}}</div>{{end}}
-                  {{if .Ticket.Labels}}
-                  <span class="inline-labels">{{range .Ticket.Labels}}<span class="label-chip">{{.}}</span>{{end}}</span>
-                  {{end}}
-                </td>
-                <td class="col-meta">
-                  <span class="actor-line">{{shortActor .Ticket.Reporter}}</span>
-                  <span class="meta-sep">·</span>
-                  <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
-                  {{if gt .CommentCount 0}}<span class="meta-sep">·</span><span class="comment-count" title="{{.CommentCount}} comments">{{.CommentCount}}c</span>{{end}}
-                </td>
-              </tr>
-              {{end}}
-            </tbody>
-          </table>
-        </div>
+          {{range .Tickets}}
+          <a class="board-row" href="/tickets/{{.DisplayID}}">
+            <span class="cell-id">
+              <span class="ticket-id">{{.Ticket.ID}}</span>
+              <span class="proj-pill">{{.Ticket.Project}}</span>
+            </span>
+            <span class="cell-meta-col">
+              <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+              <span class="cell-kind">
+                <span class="kind-chip">{{.Ticket.Kind}}</span>
+                {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
+                <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+                {{end}}
+                {{if .Ticket.Severity}}
+                <span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>
+                {{end}}
+              </span>
+            </span>
+            <span class="cell-title">
+              <span class="title-line">
+                <span class="title-text">{{.Ticket.Title}}</span>
+                {{if gt .CommentCount 0}}
+                <span class="comment-count" title="{{.CommentCount}} comments">💬 {{.CommentCount}}</span>
+                {{end}}
+                {{if .Ticket.Labels}}
+                <span class="labels inline-labels">
+                  {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+                </span>
+                {{end}}
+              </span>
+              {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
+            </span>
+            <span class="cell-activity">
+              <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
+              <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}">
+                {{shortActor .Ticket.Reporter}}
+              </span>
+            </span>
+          </a>
+          {{end}}
         {{else}}
-        <div class="empty-state">
-          <p>No external feedback matches this filter.</p>
-          <p class="muted">Log friction for an external tool or OSS component with <code>flapboard file --external &lt;source&gt; --kind bug --title "..." --as project:&lt;repo&gt;/agent</code>.</p>
-        </div>
+          <div class="empty">
+            No external feedback matches this filter. Log friction with <code>flapboard file --external &lt;source&gt; --kind bug --title "..." --as project:&lt;repo&gt;/agent</code>.
+          </div>
         {{end}}
       </section>
     </main>
@@ -146,26 +182,30 @@
 
   <script>
     (function () {
-      var btn = document.getElementById('theme-toggle');
-      var lbl = document.getElementById('theme-label');
-      var order = ['auto', 'light', 'dark'];
-      function apply(mode) {
-        if (mode === 'light' || mode === 'dark') {
-          document.documentElement.setAttribute('data-theme', mode);
-        } else {
-          document.documentElement.removeAttribute('data-theme');
-        }
-        if (lbl) lbl.textContent = mode.toUpperCase();
-        localStorage.setItem('flapboard-theme', mode);
+      const btn = document.getElementById("theme-toggle");
+      const lbl = document.getElementById("theme-label");
+      if (!btn || !lbl) return;
+      const KEY = "flapboard.theme";
+      const order = ["auto", "light", "dark"];
+      function apply(pref) {
+        const eff = pref === "auto"
+          ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+          : pref;
+        document.documentElement.setAttribute("data-theme", eff);
+        document.documentElement.setAttribute("data-theme-pref", pref);
+        lbl.textContent = pref.toUpperCase();
       }
-      apply(localStorage.getItem('flapboard-theme') || 'auto');
-      if (btn) {
-        btn.addEventListener('click', function () {
-          var cur = localStorage.getItem('flapboard-theme') || 'auto';
-          var next = order[(order.indexOf(cur) + 1) % order.length];
-          apply(next);
-        });
-      }
+      let cur = "auto";
+      try { cur = localStorage.getItem(KEY) || "auto"; } catch (_) {}
+      apply(cur);
+      btn.addEventListener("click", () => {
+        cur = order[(order.indexOf(cur) + 1) % order.length];
+        try { localStorage.setItem(KEY, cur); } catch (_) {}
+        apply(cur);
+      });
+      window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
+        if (cur === "auto") apply("auto");
+      });
     })();
   </script>
 </body>
