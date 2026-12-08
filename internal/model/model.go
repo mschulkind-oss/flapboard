@@ -115,7 +115,6 @@ type Ticket struct {
 	ProposedSeverity string            `yaml:"proposed_severity,omitempty" json:"proposed_severity,omitempty"`
 	Labels           []string          `yaml:"labels,omitempty" json:"labels"`
 	Reporter         string            `yaml:"reporter" json:"reporter"`
-	Assignee         string            `yaml:"assignee,omitempty" json:"assignee,omitempty"`
 	Watchers         []string          `yaml:"watchers,omitempty" json:"watchers,omitempty"`
 	AckedBy          map[string]string `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
 	Context          map[string]string `yaml:"context,omitempty" json:"context,omitempty"`

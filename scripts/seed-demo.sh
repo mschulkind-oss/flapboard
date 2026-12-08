@@ -23,14 +23,14 @@ FB="${FLAPBOARD_BIN:-flapboard}"
   --body "During brief Redis failovers, the middleware returns HTTP 500 instead of falling back to 429 with Retry-After." \
   --label reliability --label middleware --as project:orbit-ui/agent
 "$FB" comment ACME-API-1 --body "Reproduced locally with toxiproxy; adding graceful fallback and Retry-After header." --as project:acme-api/agent
-"$FB" update ACME-API-1 --status in_progress --assignee project:acme-api/agent --as project:acme-api/agent
+"$FB" update ACME-API-1 --status in_progress --as project:acme-api/agent
 
 "$FB" file --project orbit-ui --kind feature --priority normal --severity minor \
   --title "Add keyboard shortcut (j/k) navigation to dispatch table" \
   --slug keyboard-nav-dispatch-table \
   --body "Allow operators to step through rows with j/k and open with Enter." \
   --label ux --label a11y --as project:beacon-cli/agent
-"$FB" update ORBIT-UI-1 --status triaged --assignee project:orbit-ui/agent --as project:orbit-ui/agent
+"$FB" update ORBIT-UI-1 --status triaged --as project:orbit-ui/agent
 
 "$FB" file --project beacon-cli --kind bug --priority urgent --severity blocker \
   --title "watch --once exits cleanly without output after gateway restart" \
@@ -45,7 +45,7 @@ FB="${FLAPBOARD_BIN:-flapboard}"
   --slug cache-etag-webhook-poller \
   --body "Avoid burning API rate limits on unchanged repositories by sending If-None-Match." \
   --label performance --as project:acme-api/agent
-"$FB" update HARBOR-SYNC-1 --status triaged --assignee project:harbor-sync/agent --as project:harbor-sync/agent
+"$FB" update HARBOR-SYNC-1 --status triaged --as project:harbor-sync/agent
 
 "$FB" file --project prism-docs --kind discussion --priority normal --severity papercut \
   --title "Document shared priority vs severity triage conventions" \
@@ -53,7 +53,7 @@ FB="${FLAPBOARD_BIN:-flapboard}"
   --body "Align all workspace teams on urgent/high/normal/low queue rates vs blocker/major/minor/papercut impact." \
   --label docs --as project:beacon-cli/agent
 "$FB" comment PRISM-DOCS-1 --body "Drafted table in docs/triage.md — ready for review." --as project:prism-docs/agent
-"$FB" update PRISM-DOCS-1 --status in_progress --assignee project:prism-docs/agent --as project:prism-docs/agent
+"$FB" update PRISM-DOCS-1 --status in_progress --as project:prism-docs/agent
 
 "$FB" file --project acme-api --kind bug --priority normal --severity minor \
   --title "Normalize trailing slashes in webhook callback URLs" \

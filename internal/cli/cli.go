@@ -123,7 +123,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   show       Display a ticket and its branching comment threads (--thread <cid>)
   list       List tickets matching filters
   search     Full-text search across tickets and comments (FTS5)
-  update     Update ticket status, priority, assignee, labels, or title
+  update     Update ticket status, priority, severity, labels, or title
   move       Move a ticket to another adopted project
   attention  Show persistent unanswered tickets & replies waiting on your project(s) (--for)
   ack        Acknowledge a ticket's latest activity without posting a comment (--as)
@@ -492,7 +492,6 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
 	priority := fs.String("priority", "normal", "priority / queue rate (low|normal|high|urgent)")
 	severity := fs.String("severity", "", "optional impact severity (papercut|minor|major|blocker)")
-	assignee := fs.String("assignee", "", "assignee actor")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	asJSON := fs.Bool("json", false, "output JSON")
 	var labels, ctxPairs stringSlice
@@ -524,7 +523,6 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		"priority": *priority,
 		"severity": *severity,
 		"labels":   []string(labels),
-		"assignee": *assignee,
 		"context":  ctxMap,
 	}
 	var out map[string]any
@@ -699,9 +697,6 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	_, _ = fmt.Fprintf(stdout, "Title:    %s\n", detail.Title)
 	_, _ = fmt.Fprintf(stdout, "Project:  %s\n", detail.Project)
 	_, _ = fmt.Fprintf(stdout, "Reporter: %s\n", detail.Reporter)
-	if detail.Assignee != "" {
-		_, _ = fmt.Fprintf(stdout, "Assignee: %s\n", detail.Assignee)
-	}
 	if len(detail.Watchers) > 0 {
 		_, _ = fmt.Fprintf(stdout, "Watchers: %s\n", strings.Join(detail.Watchers, ", "))
 	}
@@ -752,7 +747,6 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	reporter := fs.String("reporter", "", "filter by reporter")
-	assignee := fs.String("assignee", "", "filter by assignee")
 	updatedSince := fs.String("updated-since", "", "RFC3339 timestamp")
 	limit := fs.Int("limit", 0, "max results")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -765,7 +759,7 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *assignee, *updatedSince, *limit)
+	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *updatedSince, *limit)
 	c, err := newClient(*baseURL, *token, "")
 	if err != nil {
 		return err
@@ -797,7 +791,6 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	reporter := fs.String("reporter", "", "filter by reporter")
-	assignee := fs.String("assignee", "", "filter by assignee")
 	updatedSince := fs.String("updated-since", "", "RFC3339 timestamp")
 	limit := fs.Int("limit", 0, "max results")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -813,7 +806,7 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 		query = strings.Join(fs.Args(), " ")
 	}
 
-	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *assignee, *updatedSince, *limit)
+	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *updatedSince, *limit)
 	q.Set("q", query)
 	c, err := newClient(*baseURL, *token, "")
 	if err != nil {
@@ -849,7 +842,6 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	status := fs.String("status", "", "new status")
 	priority := fs.String("priority", "", "new priority / queue rate (low|normal|high|urgent)")
 	severity := fs.String("severity", "", "new impact severity (papercut|minor|major|blocker)")
-	assignee := fs.String("assignee", "", "new assignee")
 	title := fs.String("title", "", "new title")
 	slug := fs.String("slug", "", "new short kebab-case slug (renames ticket display ID)")
 	body := fs.String("body", "", "new body")
@@ -879,9 +871,6 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	if *severity != "" {
 		payload["severity"] = *severity
-	}
-	if *assignee != "" {
-		payload["assignee"] = *assignee
 	}
 	if *title != "" {
 		payload["title"] = *title
@@ -1774,7 +1763,7 @@ func parseContextPairs(pairs []string) (map[string]string, error) {
 	return out, nil
 }
 
-func buildFilterQuery(projects, statuses, kinds, labels []string, reporter, assignee, updatedSince string, limit int) url.Values {
+func buildFilterQuery(projects, statuses, kinds, labels []string, reporter, updatedSince string, limit int) url.Values {
 	q := url.Values{}
 	for _, v := range projects {
 		q.Add("project", v)
@@ -1790,9 +1779,6 @@ func buildFilterQuery(projects, statuses, kinds, labels []string, reporter, assi
 	}
 	if reporter != "" {
 		q.Set("reporter", reporter)
-	}
-	if assignee != "" {
-		q.Set("assignee", assignee)
 	}
 	if updatedSince != "" {
 		q.Set("updated_since", updatedSince)

@@ -112,7 +112,7 @@ flapboard comment BEACON-CLI-1 --reply-to c1 --body "Can you share the stack tra
 flapboard comment resolve BEACON-CLI-1 c2
 flapboard comment reopen BEACON-CLI-1 c2
 flapboard show BEACON-CLI-1 --thread c1
-flapboard update BEACON-CLI-1 --status triaged --assignee maintainer
+flapboard update BEACON-CLI-1 --status triaged --priority high --as project:beacon-cli/agent
 flapboard watch --project beacon-cli --status open --json
 ```
 

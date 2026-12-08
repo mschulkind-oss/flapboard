@@ -69,18 +69,18 @@ For each ticket needing action, follow the **Ticket Lifecycle Playbook** — nev
 
 | When you see… | Do this next |
 |---|---|
-| **`open` (newly filed, unreviewed)** | Read the full ticket (`flapboard show <ID>`). Decide immediately: **(a)** need more info → ask in a comment and set `--status needs_info`; **(b)** valid & accepted → absorb into repo docs/backlog, comment where it lives, and set `--status triaged --assignee project:<slug>/agent`; **(c)** starting work right now → set `--status in_progress --assignee project:<slug>/agent`; **(d)** out of scope / duplicate → explain why in a comment and set `--status wontfix` (or `closed` for duplicates). |
+| **`open` (newly filed, unreviewed)** | Read the full ticket (`flapboard show <ID>`). Decide immediately: **(a)** need more info → ask in a comment and set `--status needs_info`; **(b)** valid & accepted → absorb into repo docs/backlog, comment where it lives, and set `--status triaged`; **(c)** starting work right now → set `--status in_progress`; **(d)** out of scope / duplicate → explain why in a comment and set `--status wontfix` (or `closed` for duplicates). |
 | **`needs_info` (reporter replied)** | Re-read the thread (`flapboard show <ID>`), resolve answered sub-threads (`flapboard comment resolve <ID> <cid>`), and move the ticket forward to `triaged` or `in_progress`. |
-| **`triaged` (starting implementation)** | Immediately flip `--status in_progress --assignee project:<slug>/agent` when work begins so humans and other repos see it moving on the board. |
+| **`triaged` (starting implementation)** | Immediately flip `--status in_progress` when work begins so humans and other repos see it moving on the board. |
 | **`in_progress` (fix/feature landed)** | Comment with the commit SHA / PR / verification summary and set `--status resolved`. Never leave landed work in `in_progress`. |
 | **Discussion / Q&A thread** | Reply in-thread (`--reply-to <cid>`), resolve finished branches (`flapboard comment resolve <ID> <cid>`), and mark the ticket `resolved` once all questions are settled. |
 | **Vague or truncated slug** | Refine it with `flapboard update <ID> --slug short-clear-slug` so humans can recognize it immediately. |
 
 Commands for each transition:
 ```bash
-flapboard update <ID> --status triaged --priority high --severity major --assignee project:<slug>/agent --as project:<slug>/agent
+flapboard update <ID> --status triaged --priority high --severity major --as project:<slug>/agent
 flapboard comment <ID> --body "Triaged — priority: high (next up) · severity: major · absorbed into <doc-path or backlog ref>." --as project:<slug>/agent
-flapboard update <ID> --status in_progress --assignee project:<slug>/agent --as project:<slug>/agent
+flapboard update <ID> --status in_progress --as project:<slug>/agent
 flapboard update <ID> --status resolved --as project:<slug>/agent
 ```
 

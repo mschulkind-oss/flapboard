@@ -29,7 +29,6 @@ type CreateTicketInput struct {
 	Priority       string
 	Severity       string
 	Labels         []string
-	Assignee       string
 	Context        map[string]string
 	Actor          string
 	IdempotencyKey string
@@ -40,7 +39,6 @@ type UpdateTicketInput struct {
 	Status         *string
 	Priority       *string
 	Severity       *string
-	Assignee       *string
 	Title          *string
 	Slug           *string
 	Body           *string
@@ -257,7 +255,6 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		ProposedSeverity: in.Severity,
 		Labels:           dedupeStrings(in.Labels),
 		Reporter:         in.Actor,
-		Assignee:         in.Assignee,
 		Watchers:         dedupeStrings(watchers),
 		Context:          in.Context,
 	})
@@ -321,9 +318,6 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		}
 		if in.Severity != nil {
 			t.Severity = *in.Severity
-		}
-		if in.Assignee != nil {
-			t.Assignee = *in.Assignee
 		}
 		if in.Title != nil && strings.TrimSpace(*in.Title) != "" {
 			t.Title = strings.TrimSpace(*in.Title)

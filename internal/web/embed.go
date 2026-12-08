@@ -270,12 +270,12 @@ type TicketPageData struct {
 
 // RenderedCommentNode pairs a comment tree node with its safely rendered Markdown HTML.
 type RenderedCommentNode struct {
-	Comment    model.Comment
-	BodyHTML   template.HTML
-	Children   []*RenderedCommentNode
-	Depth      int
-	IsAuthor   bool
-	IsAssignee bool
+	Comment  model.Comment
+	BodyHTML template.HTML
+	Children []*RenderedCommentNode
+	Depth    int
+	IsAuthor bool
+	IsOwner  bool
 }
 
 // Renderer serves the embedded (or disk-reloaded in --dev) read-only Web UI.
@@ -497,7 +497,7 @@ func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Co
 	}
 
 	reporter := strings.TrimSpace(t.Reporter)
-	assignee := strings.TrimSpace(t.Assignee)
+	ownerProj := strings.ToLower(strings.TrimSpace(t.Project))
 	var buildRendered func(nodes []*model.CommentNode) []*RenderedCommentNode
 	buildRendered = func(nodes []*model.CommentNode) []*RenderedCommentNode {
 		if len(nodes) == 0 {
@@ -507,12 +507,12 @@ func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Co
 		for _, n := range nodes {
 			author := strings.TrimSpace(n.Comment.Author)
 			out = append(out, &RenderedCommentNode{
-				Comment:    n.Comment,
-				BodyHTML:   r.RenderMarkdown(n.Comment.Body, lctx),
-				Children:   buildRendered(n.Children),
-				Depth:      n.Depth,
-				IsAuthor:   reporter != "" && strings.EqualFold(author, reporter),
-				IsAssignee: assignee != "" && strings.EqualFold(author, assignee),
+				Comment:  n.Comment,
+				BodyHTML: r.RenderMarkdown(n.Comment.Body, lctx),
+				Children: buildRendered(n.Children),
+				Depth:    n.Depth,
+				IsAuthor: reporter != "" && strings.EqualFold(author, reporter),
+				IsOwner:  ownerProj != "" && model.CanonicalProject(author) == ownerProj,
 			})
 		}
 		return out

@@ -177,10 +177,6 @@
             <dd><a href="/?project={{.Ticket.Project}}" class="auto-link">{{.Ticket.Project}}</a></dd>
             <dt>Reporter</dt>
             <dd>{{.Ticket.Reporter}}</dd>
-            {{if .Ticket.Assignee}}
-            <dt>Assignee</dt>
-            <dd>{{.Ticket.Assignee}}</dd>
-            {{end}}
             {{if .Ticket.Aliases}}
             <dt>Formerly</dt>
             <dd>{{range $i, $a := .Ticket.Aliases}}{{if $i}}, {{end}}<span class="alias-tag">{{$a}}</span>{{end}}</dd>
@@ -635,7 +631,7 @@
         <a href="#comment-{{.Comment.ID}}" class="comment-id">{{.Comment.ID}}</a>
         <strong>{{.Comment.Author}}</strong>
         {{if .IsAuthor}}<span class="role-badge role-author" title="Original poster (ticket reporter)">OP</span>{{end}}
-        {{if .IsAssignee}}<span class="role-badge role-assignee" title="Ticket assignee">Assignee</span>{{end}}
+        {{if .IsOwner}}<span class="role-badge role-owner" title="Project owner">Owner</span>{{end}}
         {{range .Comment.To}}<span class="role-badge" title="Targeted project attention">@{{.}}</span>{{end}}
         {{if .Comment.Resolved}}<span class="resolved-badge">RESOLVED{{if .Comment.ResolvedBy}} by {{.Comment.ResolvedBy}}{{end}}</span>{{end}}
       </div>

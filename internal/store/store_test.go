@@ -162,13 +162,13 @@ func TestMarkdownStoreLifecycle(t *testing.T) {
 
 	updated, err := st2.UpdateTicket(t1.DisplayID(), func(tk *model.Ticket) error {
 		tk.Status = "triaged"
-		tk.Assignee = "upstream/agent"
+		tk.Priority = "high"
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("UpdateTicket: %v", err)
 	}
-	if updated.Status != "triaged" || updated.Assignee != "upstream/agent" {
+	if updated.Status != "triaged" || updated.Priority != "high" {
 		t.Fatalf("unexpected updated ticket: %+v", updated)
 	}
 

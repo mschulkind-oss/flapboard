@@ -399,8 +399,8 @@
             </span>
             <span class="cell-activity">
               <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
-              <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}{{if .Ticket.Assignee}} · Assignee: {{.Ticket.Assignee}}{{end}}">
-                {{shortActor .Ticket.Reporter}}{{if .Ticket.Assignee}} → {{shortActor .Ticket.Assignee}}{{end}}
+              <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}">
+                {{shortActor .Ticket.Reporter}}
               </span>
             </span>
           </a>
@@ -461,8 +461,8 @@
           </span>
           <span class="cell-activity">
             <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="Cleared {{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
-            <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}{{if .Ticket.Assignee}} · Assignee: {{.Ticket.Assignee}}{{end}}">
-              {{shortActor .Ticket.Reporter}}{{if .Ticket.Assignee}} → {{shortActor .Ticket.Assignee}}{{end}}
+            <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}">
+              {{shortActor .Ticket.Reporter}}
             </span>
           </span>
         </a>
@@ -518,8 +518,8 @@
             </span>
             <span class="cell-activity">
               <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
-              <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}{{if .Ticket.Assignee}} · Assignee: {{.Ticket.Assignee}}{{end}}">
-                {{if .Ticket.Assignee}}→ {{shortActor .Ticket.Assignee}}{{else}}unassigned{{end}}
+              <span class="actor-line" title="Board: {{.Ticket.Project}}">
+                → {{.Ticket.Project}}
               </span>
             </span>
           </a>

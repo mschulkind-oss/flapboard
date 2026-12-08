@@ -859,7 +859,7 @@ a { color: inherit; text-decoration: none; }
   background: var(--amber-dim);
 }
 
-.role-assignee {
+.role-owner {
   color: var(--blue);
   border-color: rgba(93, 166, 245, 0.42);
   background: rgba(93, 166, 245, 0.14);

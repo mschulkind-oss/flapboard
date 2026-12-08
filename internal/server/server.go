@@ -386,7 +386,6 @@ type createTicketReq struct {
 	Priority string            `json:"priority"`
 	Severity string            `json:"severity"`
 	Labels   []string          `json:"labels"`
-	Assignee string            `json:"assignee"`
 	Context  map[string]string `json:"context"`
 }
 
@@ -418,7 +417,6 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		Priority:       req.Priority,
 		Severity:       req.Severity,
 		Labels:         req.Labels,
-		Assignee:       req.Assignee,
 		Context:        req.Context,
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
@@ -481,7 +479,6 @@ type updateTicketReq struct {
 	Status         *string  `json:"status"`
 	Priority       *string  `json:"priority"`
 	Severity       *string  `json:"severity"`
-	Assignee       *string  `json:"assignee"`
 	Title          *string  `json:"title"`
 	Slug           *string  `json:"slug"`
 	Body           *string  `json:"body"`
@@ -505,7 +502,6 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		Status:         req.Status,
 		Priority:       req.Priority,
 		Severity:       req.Severity,
-		Assignee:       req.Assignee,
 		Title:          req.Title,
 		Slug:           req.Slug,
 		Body:           req.Body,
@@ -1301,7 +1297,6 @@ func parseListFilter(r *http.Request, scopeProject string) (index.ListFilter, er
 		Kinds:    q["kind"],
 		Labels:   q["label"],
 		Reporter: strings.TrimSpace(q.Get("reporter")),
-		Assignee: strings.TrimSpace(q.Get("assignee")),
 	}
 	if scopeProject != "" {
 		f.Projects = []string{scopeProject}
@@ -1372,7 +1367,6 @@ func ticketResponse(t model.Ticket) map[string]any {
 		"priority":     t.Priority,
 		"labels":       labels,
 		"reporter":     t.Reporter,
-		"assignee":     t.Assignee,
 		"watchers":     watchers,
 		"context":      t.Context,
 		"external_ref": t.ExternalRef,

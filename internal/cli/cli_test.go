@@ -111,7 +111,7 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	runCLI("comment", "tillr-1", "--body", "Confirmed on Linux", "--as", "upstream/agent")
 
 	// 6. update using full slugged ID
-	upd := runCLI("update", displayID, "--status", "triaged", "--assignee", "upstream/agent", "--as", "upstream/agent")
+	upd := runCLI("update", displayID, "--status", "triaged", "--as", "upstream/agent")
 	if !strings.Contains(upd, "triaged") {
 		t.Fatalf("unexpected update output: %q", upd)
 	}

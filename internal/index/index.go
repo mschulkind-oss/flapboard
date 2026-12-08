@@ -29,7 +29,6 @@ type ListFilter struct {
 	Labels         []string
 	Reporter       string
 	ReporterPrefix string
-	Assignee       string
 	UpdatedSince   *time.Time
 	Limit          int
 }
@@ -216,7 +215,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "6"
+	const targetSchemaVersion = "7"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -264,7 +263,6 @@ func (idx *Index) initSchema() error {
 		proposed_severity TEXT NOT NULL DEFAULT '',
 		labels_json TEXT NOT NULL,
 		reporter TEXT NOT NULL,
-		assignee TEXT NOT NULL,
 		watchers_json TEXT NOT NULL DEFAULT '[]',
 		acked_by_json TEXT NOT NULL DEFAULT '{}',
 		context_json TEXT NOT NULL,
@@ -593,7 +591,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 	targetID := canonical
 	row := idx.db.QueryRow(`
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-		       labels_json, reporter, assignee, watchers_json, acked_by_json, context_json, external_ref_json,
+		       labels_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 		       created_at, updated_at
 		FROM tickets WHERE id = ?`, targetID)
 
@@ -606,7 +604,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 		}
 		row = idx.db.QueryRow(`
 			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-			       labels_json, reporter, assignee, watchers_json, acked_by_json, context_json, external_ref_json,
+			       labels_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 			       created_at, updated_at
 			FROM tickets WHERE id = ?`, resolvedID)
 		t, err = scanTicket(row)
@@ -665,7 +663,7 @@ func (idx *Index) ListTickets(f ListFilter) ([]model.Ticket, error) {
 	where, args := buildFilterSQL(f, "t")
 	q := `
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
-		       t.labels_json, t.reporter, t.assignee, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.labels_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at
 		FROM tickets t`
 	if where != "" {
@@ -722,7 +720,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	allArgs := append([]any{ftsQuery}, args...)
 	q := `
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
-		       t.labels_json, t.reporter, t.assignee, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.labels_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at,
 		       COALESCE(
 		           NULLIF(snippet(tickets_fts, 2, '[', ']', '...', 18), ''),
@@ -754,7 +752,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 		var rank float64
 		if err := rows.Scan(
 			&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
-			&labelsJSON, &t.Reporter, &t.Assignee, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
+			&labelsJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
 			&createdStr, &updatedStr, &snip, &rank,
 		); err != nil {
 			return nil, err
@@ -987,11 +985,11 @@ func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO tickets (
 			id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-			labels_json, reporter, assignee, watchers_json, acked_by_json, context_json, external_ref_json,
+			labels_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.Slug, string(aliasesJSON), t.Project, t.Kind, t.Title, t.Body, t.Status, t.Priority, t.ProposedPriority, t.Severity, t.ProposedSeverity,
-		string(labelsJSON), t.Reporter, t.Assignee, string(watchersJSON), string(ackedByJSON), string(ctxJSON), string(extJSON),
+		string(labelsJSON), t.Reporter, string(watchersJSON), string(ackedByJSON), string(ctxJSON), string(extJSON),
 		t.CreatedAt.UTC().Format(time.RFC3339), t.UpdatedAt.UTC().Format(time.RFC3339),
 	)
 	if err != nil {
@@ -1137,7 +1135,7 @@ func scanTicket(s scanner) (model.Ticket, error) {
 	var aliasesJSON, labelsJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr string
 	if err := s.Scan(
 		&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
-		&labelsJSON, &t.Reporter, &t.Assignee, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
+		&labelsJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
 		&createdStr, &updatedStr,
 	); err != nil {
 		return model.Ticket{}, err
@@ -1200,10 +1198,6 @@ func buildFilterSQL(f ListFilter, alias string) (string, []any) {
 	if f.ReporterPrefix != "" {
 		clauses = append(clauses, fmt.Sprintf("(LOWER(%s.reporter) = LOWER(?) OR LOWER(%s.reporter) LIKE LOWER(?))", alias, alias))
 		args = append(args, f.ReporterPrefix, f.ReporterPrefix+"/%")
-	}
-	if f.Assignee != "" {
-		clauses = append(clauses, fmt.Sprintf("%s.assignee = ?", alias))
-		args = append(args, f.Assignee)
 	}
 	if f.UpdatedSince != nil {
 		clauses = append(clauses, fmt.Sprintf("%s.updated_at >= ?", alias))
@@ -1583,7 +1577,7 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 
 	q := `
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-		       labels_json, reporter, assignee, watchers_json, acked_by_json, context_json, external_ref_json,
+		       labels_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 		       created_at, updated_at
 		FROM tickets`
 	if !includeResolved {
@@ -1664,7 +1658,6 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 
 func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string) (model.AttentionItem, bool) {
 	reporterProj := model.CanonicalProject(t.Reporter)
-	assigneeProj := model.CanonicalProject(t.Assignee)
 
 	// Compute P's watermark: max of (ticket creation if P filed it, P's own comments, P's ack).
 	var watermark time.Time
@@ -1672,7 +1665,7 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string)
 	if reporterProj == p {
 		watermark = t.CreatedAt
 	}
-	participated := t.Project == p || reporterProj == p || assigneeProj == p
+	participated := t.Project == p || reporterProj == p
 	for _, w := range t.Watchers {
 		if wp := model.CanonicalProject(w); wp == p || strings.EqualFold(strings.TrimSpace(w), p) {
 			participated = true
