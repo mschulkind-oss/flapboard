@@ -273,14 +273,15 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	httpSrv := &http.Server{
 		Addr:              cfg.BindAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	if *readOnly {
 		go watchStoreReadOnly(ctx, cfg.StoreDir, h, logger)
@@ -290,7 +291,9 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			_ = httpSrv.Close()
+		}
 	}()
 
 	_, _ = fmt.Fprintf(stdout, "flapboard listening on http://%s (store=%s, web_ui=%v, dev=%v)\n",

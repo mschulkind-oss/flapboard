@@ -5,7 +5,7 @@ setup:
     go mod download
 
 build:
-    go build -o flapboard ./cmd/flapboard
+    go build -trimpath -o flapboard ./cmd/flapboard
 
 # Install the host binary into $GOBIN/<name> (default flapboard; falls back to $GOPATH/bin).
 # Host-only: refuses inside a yolo-jail so an in-jail build never shadows the host/pack binary.
@@ -23,7 +23,7 @@ install name="flapboard":
         gobin="$(go env GOPATH)/bin"
     fi
     mkdir -p "$gobin"
-    go build -o "$gobin/{{name}}" ./cmd/flapboard
+    go build -trimpath -o "$gobin/{{name}}" ./cmd/flapboard
     echo "Installed $gobin/{{name}}"
 
 # Install the host binary, initialize config if missing, and install/restart the user systemd service.
@@ -52,14 +52,16 @@ deploy name="flapboard": (install name)
         bind_addr="${bind_addr/#:/127.0.0.1:}"
         health_url="http://${bind_addr}/v1/health"
         health_ok=0
-        for _ in $(seq 1 20); do
+        last_health=""
+        for _ in $(seq 1 40); do
             if health_json="$(curl -fsS "$health_url" 2>/dev/null)"; then
+                last_health="$health_json"
                 if command -v jq >/dev/null 2>&1; then
                     if printf '%s' "$health_json" | jq -e '.epoch | strings | length > 0' >/dev/null 2>&1; then
                         health_ok=1
                         break
                     fi
-                elif printf '%s' "$health_json" | rg -q '"epoch"\s*:\s*"[^"]+"'; then
+                elif printf '%s' "$health_json" | grep -Eq '"epoch"[[:space:]]*:[[:space:]]*"[^"]+"'; then
                     health_ok=1
                     break
                 fi
@@ -67,7 +69,8 @@ deploy name="flapboard": (install name)
             sleep 0.25
         done
         if [ "$health_ok" -ne 1 ]; then
-            echo "✗ {{name}}.service failed /v1/health verification at $health_url" >&2
+            echo "✗ {{name}}.service failed /v1/health verification at $health_url (last response: ${last_health:-none})" >&2
+            systemctl --user status "{{name}}.service" --no-pager -n 15 >&2 || true
             exit 1
         fi
         echo "Deployed and restarted {{name}}.service ($health_url)"
