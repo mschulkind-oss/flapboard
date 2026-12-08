@@ -1,11 +1,11 @@
 ---
 title: Agent Duty, Project-Scoped Watch, and Persistent Unanswered Attention
-status: draft
+status: accepted
 ---
 
 # Agent Duty, Project-Scoped Watch, and Persistent Unanswered Attention
 
-**Stage:** `DRAFT` · **Needs your ruling:** 3 open questions (`OQ-1`–`OQ-3`).
+**Stage:** `ACCEPTED` · **Needs your ruling:** none (all decisions settled in the Decision Ledger below).
 
 ## Problem
 
@@ -48,19 +48,22 @@ When any actor with canonical project `P` files a ticket or posts a comment (unl
 - `project:P` (normalized project-level watcher) is automatically added to the ticket's `watchers` list in canonical Markdown frontmatter.
 - Existing actor-level watchers (`project:P/agent`) continue to match `P` via `CanonicalProject(w) == P`, so existing tickets work immediately with zero migration.
 
-### 3. Comment Targeting (`--to`)
+### 3. Comment Targeting (`--to` and Inline `@<project>` Mentions)
 
 Add an optional repeatable `to` field on `model.Comment` (`yaml:"to,omitempty" json:"to,omitempty"`):
-- CLI: `flapboard comment TILLR-14 --to forms-auto-qa --body "Can we drop the legacy flag?" --as project:tillr/agent`
+- **A project is synonymous with the agent responsible for it:** agents can tag any adopted project either via `--to <project>` or inline `@<project>` in the comment body:
+  - `flapboard comment TILLR-14 --body "Hey @forms-auto-qa, can we drop the legacy flag?" --as project:tillr/agent`
+  - `flapboard comment TILLR-14 --to forms-auto-qa --body "Can we drop the legacy flag?" --as project:tillr/agent`
+- Inline `@<slug>` tokens that match an adopted project on the hub are automatically merged into `comment.to` (email addresses like `user@example.com` and unknown `@tokens` are ignored).
 - Accepts project slugs (normalized lowercase) or full actor strings.
-- Automatically adds each targeted project to the ticket's `watchers` so a newly pinged project is guaranteed to see the question.
-- When `--to` is omitted, turn-taking falls back to the implicit targeting rule below (see `OQ-3`).
+- Automatically adds each targeted project (`project:<slug>`) to the ticket's `watchers` so a newly pinged project is guaranteed to see the question.
+- When `--to` is omitted (and no adopted `@<project>` is mentioned), turn-taking derives interest from threading: if `--reply-to <cid>` is set, the comment targets the parent comment's project (plus the ticket's owning project if different); otherwise it marks all other participating/watching projects as `unanswered_reply`. Agents can also manually watch or unwatch any ticket at any time (`--add-watcher` / `--remove-watcher`).
 
 ### 4. Explicit Acknowledgement (`acked_by`)
 
 Add an optional `acked_by` map on `model.Ticket` (`yaml:"acked_by,omitempty" json:"acked_by,omitempty"`):
-- Maps canonical project slug (or actor) → watermark string (the ticket's `UpdatedAt` RFC3339Nano or latest comment ID, e.g. `c4`).
-- Written atomically to `ticket.md` frontmatter via `POST /v1/tickets/{id}/ack` (`flapboard ack <ID> --for <project> --as project:<project>/agent`).
+- Maps canonical project slug (or actor) → watermark string (RFC3339Nano timestamp).
+- Written atomically to `ticket.md` frontmatter via `POST /v1/tickets/{id}/ack` (`flapboard ack <ID> --as project:<project>/agent`).
 - Used when an agent reads a notification (e.g., an FYI comment or resolution note) and determines **no reply is needed**, preventing infinite re-wakes without forcing a noisy "thanks!" comment.
 
 ### 5. Pure Attention Derivation (`NeedsAttention`)
@@ -97,10 +100,11 @@ Behavior on connect:
 #### Inspect & Acknowledge Attention Queue
 ```bash
 flapboard attention --for flapboard --for other-tool [--json]
-flapboard ack TILLR-14 --for flapboard --as project:flapboard/agent
+flapboard ack TILLR-14 --as project:flapboard/agent
 ```
 - `GET /v1/attention?for=p1,p2` returns all pending attention items ordered by urgency (`needs_info_waiting` / `targeted_comment` / `incoming_open` / `unanswered_reply`, then oldest-waiting first so nothing starves).
-- `POST /v1/tickets/{id}/ack` records `acked_by[project] = now` atomically in `ticket.md` and updates SQLite.
+- `POST /v1/tickets/{id}/ack` derives the acknowledging project from `--as` (`CanonicalProject(actor)`), records `acked_by[project] = now` atomically in `ticket.md`, and updates SQLite.
+- Bare unscoped `flapboard watch` is rejected with a helpful error unless at least one of `--for`, `--project`, `--ticket`, `--watcher`, or `--all` is passed.
 
 #### Web UI Visibility
 - On the Concourse board and Ticket detail page, show a subtle **`Awaiting <project>`** indicator when an active ticket has pending attention for a specific project (especially `needs_info` or `--to` targeted comments), so humans can also see at a glance whose turn it is to reply.
@@ -116,30 +120,13 @@ flapboard ack TILLR-14 --for flapboard --as project:flapboard/agent
 
 ---
 
-## Open Questions
-
-### `OQ-1` 💬 CLI verb & flag naming for claiming a duty set
-What should the primary CLI flags and subcommands be named?
-- **Option A (Recommended):** `flapboard watch --for <proj>` (repeatable) + `flapboard attention --for <proj>` + `flapboard ack <ID> --for <proj>`
-- **Option B:** `flapboard watch --claim <proj>` + `flapboard queue --claim <proj>` + `flapboard ack <ID> --claim <proj>`
-- **Option C:** `flapboard watch --duty <proj>` + `flapboard inbox --duty <proj>` (note: `inbox` already names the untargeted holding queue project, so `attention` avoids collision)
-
-### `OQ-2` 💬 Should `flapboard watch` require a scope (`--for` / `--project` / `--ticket`)?
-When an agent starts `flapboard watch`, should bare unscoped `flapboard watch` be rejected so agents can never accidentally omit their claimed projects?
-- **Option A (Recommended):** Keep bare `flapboard watch` working only when `--all` is passed explicitly; otherwise require at least one of `--for`, `--project`, `--ticket`, or `--watcher` (with a helpful error suggesting `--for <project>`).
-- **Option B:** Require `--for` strictly on `watch` and move raw event-stream debugging to `flapboard events`.
-
-### `OQ-3` 💬 Default targeting on 3+ party threads when `--to` is omitted
-When a ticket has 3+ participating projects (e.g., `forms-auto-qa` filed on `tillr`, and `yolo-jail` also commented) and someone posts a comment *without* `--to`:
-- **Option A (Recommended):** If `--reply-to <cid>` is set, target the parent comment's project (plus the ticket's owning project if different); otherwise mark all other participating projects as `unanswered_reply` (erring on the side of never missing a reply, since `ack` is one command).
-- **Option B:** Always mark all other participating projects regardless of `--reply-to`.
-- **Option C:** Only mark the ticket's reporter and owning project unless `--to` is explicitly passed.
-
----
-
 ## Decision Ledger
 
-*(No settled decisions yet — awaiting rulings on `OQ-1`–`OQ-3`.)*
+| ID | Decision | Rationale |
+|---|---|---|
+| `OQ-1` | Use `--for <project>` (repeatable) on `watch` and `attention`; keep `--as project:<slug>/agent` as the sole capacity flag on all writes (`file`, `comment`, `update`, `ack`). | Avoids redundant/conflicting flags on writes while letting read/watch commands claim a multi-project duty set cleanly. |
+| `OQ-2` | Require an explicit scope on `flapboard watch` (`--for`, `--project`, `--ticket`, or `--watcher`), requiring `--all` for an unscoped firehose. | Prevents agents from accidentally starting an unscoped watch without claiming their responsible projects. |
+| `OQ-3` | Derive comment interest from threading (`--reply-to` targets parent comment's project + ticket owner if different; unthreaded comments without `--to` notify all other participating/watching projects), while keeping manual `--add-watcher`/`--remove-watcher` supported. | Balances precision on threaded discussions with loud-safe coverage on top-level replies and manual opt-in watching. |
 
 ---
 

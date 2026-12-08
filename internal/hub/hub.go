@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -55,6 +56,7 @@ type UpdateTicketInput struct {
 type AddCommentInput struct {
 	Body           string
 	ParentID       string
+	To             []string
 	NoWatch        bool
 	Actor          string
 	IdempotencyKey string
@@ -407,7 +409,48 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		}
 	}
 
-	updated, comment, err := h.store.AddCommentWithWatch(existing.ID, in.Actor, in.Body, in.ParentID, !in.NoWatch)
+	// Merge explicit --to targets with inline @<project> mentions that match adopted projects.
+	adoptedSet := make(map[string]bool)
+	if projs, perr := h.store.ListProjects(); perr == nil {
+		for _, p := range projs {
+			adoptedSet[p.Slug] = true
+		}
+	}
+	var targets []string
+	seenTarget := make(map[string]bool)
+	addTarget := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		norm := model.CanonicalProject(raw)
+		if norm == "" {
+			norm = strings.ToLower(raw)
+		}
+		if !seenTarget[norm] {
+			seenTarget[norm] = true
+			targets = append(targets, norm)
+		}
+	}
+	for _, t := range in.To {
+		addTarget(t)
+	}
+	for _, m := range model.ExtractProjectMentions(in.Body) {
+		if adoptedSet[m] {
+			addTarget(m)
+		}
+	}
+
+	var extraWatchers []string
+	for _, tgt := range targets {
+		if adoptedSet[tgt] {
+			extraWatchers = append(extraWatchers, "project:"+tgt)
+		} else {
+			extraWatchers = append(extraWatchers, tgt)
+		}
+	}
+
+	updated, comment, err := h.store.AddCommentWithOptions(existing.ID, in.Actor, in.Body, in.ParentID, targets, !in.NoWatch, extraWatchers)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, err
 	}
@@ -420,6 +463,9 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	}
 	if comment.ParentID != "" {
 		payload["parent_id"] = comment.ParentID
+	}
+	if len(comment.To) > 0 {
+		payload["to"] = comment.To
 	}
 
 	ev, err := h.index.AddCommentAndEvent(updated, comment, model.Event{
@@ -532,6 +578,74 @@ func (h *Hub) OutgoingCounts() (map[string][2]int, error) {
 // FlowStats returns station-concourse flow and health metrics (pass project="" for global, window="" for default "24h").
 func (h *Hub) FlowStats(project, window string) (index.FlowStats, error) {
 	return h.index.FlowStats(project, window)
+}
+
+// ListAttention returns the persistent project-keyed attention queue for forProjects.
+// Every slug in forProjects must be an adopted project (or "inbox") to prevent silent typos.
+func (h *Hub) ListAttention(forProjects []string, includeResolved bool) ([]model.AttentionItem, error) {
+	if len(forProjects) == 0 {
+		return nil, fmt.Errorf("at least one project is required")
+	}
+	var cleaned []string
+	for _, raw := range forProjects {
+		slug := strings.ToLower(strings.TrimSpace(raw))
+		if slug == "" {
+			continue
+		}
+		if slug != model.InboxProject {
+			if _, err := h.store.GetProject(slug); err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return nil, fmt.Errorf("%w: project %q is not adopted", store.ErrProjectNotAdopted, slug)
+				}
+				return nil, err
+			}
+		}
+		cleaned = append(cleaned, slug)
+	}
+	if len(cleaned) == 0 {
+		return nil, fmt.Errorf("at least one project is required")
+	}
+	return h.index.ListAttention(cleaned, includeResolved)
+}
+
+// AckTicket records a monotonic acknowledgement watermark for actor's canonical project on ticket id.
+func (h *Hub) AckTicket(id, actor, scopeProject string) (model.Ticket, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return model.Ticket{}, fmt.Errorf("actor is required")
+	}
+	existing, _, err := h.GetTicket(id, scopeProject)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	key := model.CanonicalProject(actor)
+	if key == "" {
+		key = actor
+	}
+	now := time.Now().UTC()
+	if existing.UpdatedAt.After(now) {
+		now = existing.UpdatedAt
+	}
+	updated, err := h.store.AckTicket(existing.ID, key, now)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+		Type:      "ticket.acked",
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     actor,
+		Watchers:  updated.Watchers,
+		Payload:   map[string]any{"acked_by": key},
+	}, "")
+	if err != nil {
+		return model.Ticket{}, fmt.Errorf("index ack after disk write (run reindex): %w", err)
+	}
+	h.bus.TryPub(ev, eventTopic)
+	return updated, nil
 }
 
 // SearchProjectSummaries filters project summaries by query across slug, name, description, repo, keywords, and metadata.

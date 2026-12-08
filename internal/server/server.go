@@ -193,6 +193,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PATCH /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/watchers", s.requireAuth(http.HandlerFunc(s.handleAddWatchers)))
 	s.mux.Handle("DELETE /v1/tickets/{id}/watchers", s.requireAuth(http.HandlerFunc(s.handleRemoveWatchers)))
+	s.mux.Handle("GET /v1/attention", s.requireAuth(http.HandlerFunc(s.handleAttention)))
+	s.mux.Handle("POST /v1/tickets/{id}/ack", s.requireAuth(http.HandlerFunc(s.handleAckTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
 	s.mux.Handle("PATCH /v1/tickets/{id}/comments/{cid}", s.requireAuth(http.HandlerFunc(s.handleUpdateComment)))
@@ -651,9 +653,10 @@ func (s *Server) handleMoveTicket(w http.ResponseWriter, r *http.Request) {
 }
 
 type addCommentReq struct {
-	Body     string `json:"body"`
-	ParentID string `json:"parent_id"`
-	NoWatch  bool   `json:"no_watch"`
+	Body     string   `json:"body"`
+	ParentID string   `json:"parent_id"`
+	To       []string `json:"to"`
+	NoWatch  bool     `json:"no_watch"`
 }
 
 func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
@@ -669,6 +672,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 	_, comment, replayed, err := s.hub.AddComment(r.PathValue("id"), hub.AddCommentInput{
 		Body:           req.Body,
 		ParentID:       req.ParentID,
+		To:             req.To,
 		NoWatch:        req.NoWatch,
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
@@ -723,6 +727,56 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, comment)
 }
 
+func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var forProjs []string
+	for _, raw := range q["for"] {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.ToLower(strings.TrimSpace(part)); p != "" {
+				forProjs = append(forProjs, p)
+			}
+		}
+	}
+	if scope := s.scopeProject(r); scope != "" {
+		forProjs = []string{scope}
+	}
+	if len(forProjs) == 0 {
+		writeError(w, http.StatusBadRequest, "missing_for", "at least one ?for=<project> parameter is required")
+		return
+	}
+	incResolved := q.Get("include_resolved") == "1" || strings.EqualFold(q.Get("include_resolved"), "true")
+	items, err := s.hub.ListAttention(forProjs, incResolved)
+	if errors.Is(err, store.ErrProjectNotAdopted) {
+		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "attention_failed", err.Error())
+		return
+	}
+	if items == nil {
+		items = []model.AttentionItem{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleAckTicket(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	updated, err := s.hub.AckTicket(r.PathValue("id"), actor, s.scopeProject(r))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ack_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ticketResponse(updated))
+}
+
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	f, err := parseListFilter(r, s.scopeProject(r))
 	if err != nil {
@@ -749,17 +803,31 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := r.URL.Query()
+	var forProjs []string
+	for _, raw := range q["for"] {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.ToLower(strings.TrimSpace(part)); p != "" {
+				forProjs = append(forProjs, p)
+			}
+		}
+	}
+	incSelf := q.Get("include_self") == "1" || strings.EqualFold(q.Get("include_self"), "true")
 	ef := index.EventFilter{
-		Projects: q["project"],
-		Watchers: q["watcher"],
-		Tickets:  q["ticket"],
-		Statuses: q["status"],
-		Kinds:    q["kind"],
-		Types:    q["type"],
+		ForProjects: forProjs,
+		IncludeSelf: incSelf,
+		Projects:    q["project"],
+		Watchers:    q["watcher"],
+		Tickets:     q["ticket"],
+		Statuses:    q["status"],
+		Kinds:       q["kind"],
+		Types:       q["type"],
 	}
 	if scope := s.scopeProject(r); scope != "" {
 		ef.ScopeProject = scope
 		ef.Projects = []string{scope}
+		if len(ef.ForProjects) > 0 {
+			ef.ForProjects = []string{scope}
+		}
 	}
 
 	sinceRaw := strings.TrimSpace(q.Get("since"))

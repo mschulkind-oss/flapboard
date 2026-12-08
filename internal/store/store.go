@@ -439,6 +439,12 @@ func (s *MarkdownStore) AddComment(ticketID, author, body, parentID string) (mod
 // AddCommentWithWatch appends a comment file under comments/, bumps ticket.UpdatedAt,
 // and optionally auto-adds author to ticket.Watchers in ticket.md.
 func (s *MarkdownStore) AddCommentWithWatch(ticketID, author, body, parentID string, autoWatch bool) (model.Ticket, model.Comment, error) {
+	return s.AddCommentWithOptions(ticketID, author, body, parentID, nil, autoWatch, nil)
+}
+
+// AddCommentWithOptions appends a comment with optional target projects/actors (To),
+// optional auto-watch of author, and additional watchers (e.g. targeted projects) in ticket.md.
+func (s *MarkdownStore) AddCommentWithOptions(ticketID, author, body, parentID string, to []string, autoWatch bool, extraWatchers []string) (model.Ticket, model.Comment, error) {
 	canonical, _, _, err := model.ParseTicketID(ticketID)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
@@ -493,6 +499,7 @@ func (s *MarkdownStore) AddCommentWithWatch(ticketID, author, body, parentID str
 		TicketID:  t.ID,
 		ParentID:  resolvedParent,
 		Author:    author,
+		To:        to,
 		Body:      body,
 		CreatedAt: now,
 	}
@@ -514,6 +521,12 @@ func (s *MarkdownStore) AddCommentWithWatch(ticketID, author, body, parentID str
 	if autoWatch && strings.TrimSpace(author) != "" && !slices.Contains(t.Watchers, author) {
 		t.Watchers = append(t.Watchers, author)
 	}
+	for _, w := range extraWatchers {
+		w = strings.TrimSpace(w)
+		if w != "" && !slices.Contains(t.Watchers, w) {
+			t.Watchers = append(t.Watchers, w)
+		}
+	}
 	tdata, err := marshalTicketMarkdown(t)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
@@ -523,6 +536,54 @@ func (s *MarkdownStore) AddCommentWithWatch(ticketID, author, body, parentID str
 	}
 
 	return t, c, nil
+}
+
+// AckTicket records a monotonic acknowledgement watermark for key (canonical project slug or actor)
+// in ticket.md without changing ticket.UpdatedAt (so other watchers are not falsely woken).
+func (s *MarkdownStore) AckTicket(id, key string, at time.Time) (model.Ticket, error) {
+	canonical, _, _, err := model.ParseTicketID(id)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return model.Ticket{}, fmt.Errorf("ack key is required")
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	watermark := at.UTC().Format(time.RFC3339Nano)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ticketDir, err := s.findTicketDirLocked(canonical)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	ticketPath := filepath.Join(ticketDir, "ticket.md")
+	t, _, err := readTicketDir(ticketDir)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	if t.AckedBy == nil {
+		t.AckedBy = make(map[string]string)
+	}
+	// Monotonic: never overwrite a newer watermark with an older one.
+	if prevRaw, ok := t.AckedBy[key]; ok {
+		if prevT, err := time.Parse(time.RFC3339Nano, prevRaw); err == nil && !at.After(prevT) {
+			return t, nil
+		}
+	}
+	t.AckedBy[key] = watermark
+	tdata, err := marshalTicketMarkdown(t)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	if err := writeFileAtomic(ticketPath, tdata, 0o644); err != nil {
+		return model.Ticket{}, err
+	}
+	return t, nil
 }
 
 // SetCommentResolved atomically marks a comment branch as resolved or reopened on disk.

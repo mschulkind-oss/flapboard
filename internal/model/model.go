@@ -117,6 +117,7 @@ type Ticket struct {
 	Reporter         string            `yaml:"reporter" json:"reporter"`
 	Assignee         string            `yaml:"assignee,omitempty" json:"assignee,omitempty"`
 	Watchers         []string          `yaml:"watchers,omitempty" json:"watchers,omitempty"`
+	AckedBy          map[string]string `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
 	Context          map[string]string `yaml:"context,omitempty" json:"context,omitempty"`
 	ExternalRef      *ExternalRef      `yaml:"external_ref,omitempty" json:"external_ref,omitempty"`
 	CreatedAt        time.Time         `yaml:"created_at" json:"created_at"`
@@ -137,6 +138,7 @@ type Comment struct {
 	TicketID   string     `yaml:"ticket_id" json:"ticket_id"`
 	ParentID   string     `yaml:"parent_id,omitempty" json:"parent_id,omitempty"`
 	Author     string     `yaml:"author" json:"author"`
+	To         []string   `yaml:"to,omitempty" json:"to,omitempty"`
 	Body       string     `yaml:"-" json:"body"`
 	Resolved   bool       `yaml:"resolved,omitempty" json:"resolved,omitempty"`
 	ResolvedBy string     `yaml:"resolved_by,omitempty" json:"resolved_by,omitempty"`
@@ -462,4 +464,66 @@ func FilterCommentSubtree(comments []Comment, rootID string) ([]Comment, bool) {
 		}
 	}
 	return out, true
+}
+
+// AttentionItem represents a single ticket needing attention from a specific project.
+type AttentionItem struct {
+	ForProject      string    `json:"for_project"`
+	Reason          string    `json:"reason"` // incoming_open | targeted_comment | needs_info_waiting | unanswered_reply
+	TicketID        string    `json:"ticket_id"`
+	DisplayID       string    `json:"display_id"`
+	Project         string    `json:"project"`
+	Status          string    `json:"status"`
+	Kind            string    `json:"kind"`
+	Priority        string    `json:"priority"`
+	Severity        string    `json:"severity,omitempty"`
+	Title           string    `json:"title"`
+	LatestCommentID string    `json:"latest_comment_id,omitempty"`
+	LatestActor     string    `json:"latest_actor,omitempty"`
+	WaitingSince    time.Time `json:"waiting_since"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// CanonicalProject extracts the lowercase project slug from a project-scoped actor
+// (e.g. "project:forms-auto-qa/agent" or "project:forms-auto-qa" -> "forms-auto-qa").
+// Returns "" for non-project actors (e.g. "human:matt").
+func CanonicalProject(actor string) string {
+	s := strings.TrimSpace(actor)
+	if len(s) <= len("project:") || !strings.EqualFold(s[:len("project:")], "project:") {
+		return ""
+	}
+	rest := s[len("project:"):]
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		rest = rest[:slash]
+	}
+	slug := strings.ToLower(strings.TrimSpace(rest))
+	if slug == "" {
+		return ""
+	}
+	return slug
+}
+
+var mentionRe = regexp.MustCompile(`(?:^|[\s(\[,:;])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,62})`)
+
+// ExtractProjectMentions scans text for inline @<slug> mentions (skipping email addresses
+// like user@example.com) and returns deduplicated lowercase slugs in order of appearance.
+func ExtractProjectMentions(body string) []string {
+	matches := mentionRe.FindAllStringSubmatch(body, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		slug := strings.ToLower(strings.TrimSpace(m[1]))
+		if slug == "" || seen[slug] {
+			continue
+		}
+		seen[slug] = true
+		out = append(out, slug)
+	}
+	return out
 }

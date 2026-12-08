@@ -474,3 +474,157 @@ func TestProjectAdoptAndUpdatePublishEvents(t *testing.T) {
 		t.Fatal("timed out waiting for project.updated event")
 	}
 }
+
+func TestAttentionDutyInlineMentionsAndReindex(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	for _, slug := range []string{"alpha", "beta", "gamma"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{
+			Slug:  slug,
+			Actor: "project:" + slug + "/agent",
+		}); err != nil {
+			t.Fatalf("AdoptProject(%s): %v", slug, err)
+		}
+	}
+
+	// 1. Alpha files a ticket on Beta -> Beta has incoming_open.
+	tk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "beta",
+		Kind:    "bug",
+		Title:   "Cross-project handshake fails",
+		Actor:   "project:alpha/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+
+	items, err := h.ListAttention([]string{"beta"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention(beta): %v", err)
+	}
+	if len(items) != 1 || items[0].Reason != "incoming_open" || items[0].TicketID != tk.ID {
+		t.Fatalf("beta attention = %+v, want 1 incoming_open for %s", items, tk.ID)
+	}
+
+	// 2. Beta triages to needs_info and tags @gamma inline + mentions unknown @not-adopted.
+	time.Sleep(1100 * time.Millisecond) // timestamps are truncated to 1s in MarkdownStore
+	status := "needs_info"
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{
+		Status: &status,
+		Actor:  "project:beta/agent",
+	}); err != nil {
+		t.Fatalf("UpdateTicket: %v", err)
+	}
+	updatedTk, c1, _, err := h.AddComment(tk.ID, AddCommentInput{
+		Body:  "Need logs from alpha; cc @gamma (ignore @not-adopted and user@example.com)",
+		Actor: "project:beta/agent",
+	})
+	if err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	if len(c1.To) != 1 || c1.To[0] != "gamma" {
+		t.Fatalf("comment.To = %v, want [gamma]", c1.To)
+	}
+	foundGammaWatch := false
+	for _, w := range updatedTk.Watchers {
+		if w == "project:gamma" {
+			foundGammaWatch = true
+		}
+	}
+	if !foundGammaWatch {
+		t.Fatalf("expected project:gamma auto-added to watchers, got %v", updatedTk.Watchers)
+	}
+
+	// Gamma should see targeted_comment; Alpha should see needs_info_waiting!
+	gammaItems, err := h.ListAttention([]string{"gamma"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention(gamma): %v", err)
+	}
+	if len(gammaItems) != 1 || gammaItems[0].Reason != "targeted_comment" || gammaItems[0].LatestCommentID != c1.ID {
+		t.Fatalf("gamma attention = %+v, want targeted_comment %s", gammaItems, c1.ID)
+	}
+	alphaItems, err := h.ListAttention([]string{"alpha"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention(alpha): %v", err)
+	}
+	if len(alphaItems) != 1 || alphaItems[0].Reason != "needs_info_waiting" {
+		t.Fatalf("alpha attention = %+v, want needs_info_waiting", alphaItems)
+	}
+
+	// 3. Reindex must preserve the exact attention queue from canonical Markdown!
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	gammaAfterReindex, err := h.ListAttention([]string{"gamma"}, false)
+	if err != nil || len(gammaAfterReindex) != 1 || gammaAfterReindex[0].Reason != "targeted_comment" {
+		t.Fatalf("gamma attention after reindex = %+v (err=%v)", gammaAfterReindex, err)
+	}
+
+	// 4. Gamma acks without commenting -> cleared for Gamma, still pending for Alpha.
+	if _, err := h.AckTicket(tk.ID, "project:gamma/agent", ""); err != nil {
+		t.Fatalf("AckTicket(gamma): %v", err)
+	}
+	gammaAfterAck, err := h.ListAttention([]string{"gamma"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention(gamma) after ack: %v", err)
+	}
+	if len(gammaAfterAck) != 0 {
+		t.Fatalf("expected gamma attention cleared after ack, got %+v", gammaAfterAck)
+	}
+
+	// 5. Subscribe with ForProjects: Gamma receives events on watched cross-project ticket,
+	//    but self-authored events from gamma are suppressed.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub, err := h.Subscribe(ctx, index.EventFilter{ForProjects: []string{"gamma"}}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Cancel()
+
+	// Self event from gamma should be suppressed.
+	if _, _, _, err := h.AddComment(tk.ID, AddCommentInput{
+		Body:  "Gamma self note",
+		Actor: "project:gamma/agent",
+	}); err != nil {
+		t.Fatalf("AddComment(gamma): %v", err)
+	}
+	select {
+	case ev := <-sub.Live:
+		t.Fatalf("expected self-authored event from gamma to be suppressed, got %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Event from beta on the watched ticket wakes gamma!
+	if _, _, _, err := h.AddComment(tk.ID, AddCommentInput{
+		Body:  "Beta follow-up",
+		Actor: "project:beta/agent",
+	}); err != nil {
+		t.Fatalf("AddComment(beta): %v", err)
+	}
+	select {
+	case ev := <-sub.Live:
+		if ev.Type != "comment.created" || ev.Actor != "project:beta/agent" {
+			t.Fatalf("unexpected event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for cross-project watched event for gamma")
+	}
+}

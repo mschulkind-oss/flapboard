@@ -145,3 +145,34 @@ func TestProjectSearchText(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalProject(t *testing.T) {
+	cases := map[string]string{
+		"project:forms-auto-qa/agent": "forms-auto-qa",
+		"project:Forms-Auto-QA":       "forms-auto-qa",
+		"PROJECT:tillr/worker":        "tillr",
+		"human:matt":                  "",
+		"agent":                       "",
+		"project:":                    "",
+		"project:/agent":              "",
+	}
+	for in, want := range cases {
+		if got := CanonicalProject(in); got != want {
+			t.Errorf("CanonicalProject(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestExtractProjectMentions(t *testing.T) {
+	body := "Hey @forms-auto-qa, cc (@Beacon-CLI) and @forms-auto-qa again; email matt@example.com should be ignored, plus @yolo_jail: check this."
+	got := ExtractProjectMentions(body)
+	want := []string{"forms-auto-qa", "beacon-cli", "yolo_jail"}
+	if len(got) != len(want) {
+		t.Fatalf("ExtractProjectMentions() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ExtractProjectMentions()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

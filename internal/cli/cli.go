@@ -78,6 +78,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdUpdate(rest, stdin, stdout, stderr)
 	case "move":
 		err = cmdMove(rest, stdout, stderr)
+	case "attention":
+		err = cmdAttention(rest, stdout, stderr)
+	case "ack":
+		err = cmdAck(rest, stdout, stderr)
 	case "watch":
 		err = cmdWatch(rest, stdout, stderr)
 	case "version", "--version", "-v":
@@ -115,13 +119,15 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   adopt      Register a new project with searchable metadata (optionally pulling from inbox)
   projects   List/search projects (or 'projects update <slug>' to enrich metadata)
   file       Create a new ticket
-  comment    Add a comment/reply (--reply-to), or 'comment resolve|reopen <ticket> <cid>'
+  comment    Add a comment/reply (--reply-to, --to, or inline @project), or 'comment resolve|reopen'
   show       Display a ticket and its branching comment threads (--thread <cid>)
   list       List tickets matching filters
   search     Full-text search across tickets and comments (FTS5)
   update     Update ticket status, priority, assignee, labels, or title
   move       Move a ticket to another adopted project
-  watch      Stream live SSE events matching filters
+  attention  Show persistent unanswered tickets & replies waiting on your project(s) (--for)
+  ack        Acknowledge a ticket's latest activity without posting a comment (--as)
+  watch      Catch up on pending attention (--for) and stream live SSE events
   version    Print version
 `)
 }
@@ -546,6 +552,8 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity")
 	replyTo := fs.String("reply-to", "", "parent comment ID to reply to (e.g. c1)")
+	var toTargets stringSlice
+	fs.Var(&toTargets, "to", "target project(s) for explicit attention (repeatable; inline @project tags in body also work)")
 	body := fs.String("body", "", "comment Markdown body")
 	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
 	noWatch := fs.Bool("no-watch", false, "do not auto-add actor to ticket watchers")
@@ -572,6 +580,9 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	payload := map[string]any{"body": bodyText}
 	if strings.TrimSpace(*replyTo) != "" {
 		payload["parent_id"] = strings.TrimSpace(*replyTo)
+	}
+	if len(toTargets) > 0 {
+		payload["to"] = []string(toTargets)
 	}
 	if *noWatch {
 		payload["no_watch"] = true
@@ -1156,15 +1167,129 @@ func cmdMove(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+func parseForProjects(flagVals []string) []string {
+	var raw []string
+	if len(flagVals) > 0 {
+		raw = flagVals
+	} else if env := strings.TrimSpace(os.Getenv("FLAPBOARD_FOR")); env != "" {
+		raw = []string{env}
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, v := range raw {
+		for _, part := range strings.Split(v, ",") {
+			p := strings.ToLower(strings.TrimSpace(part))
+			if p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func cmdAttention(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("attention", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	var forProjs stringSlice
+	fs.Var(&forProjs, "for", "responsible project slug (repeatable, or FLAPBOARD_FOR)")
+	includeResolved := fs.Bool("include-resolved", false, "include resolved/closed tickets")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	projs := parseForProjects(forProjs)
+	if len(projs) == 0 {
+		return errors.New("at least one --for <project> (or FLAPBOARD_FOR) is required")
+	}
+	c, err := newClient(*baseURL, *token, "")
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	for _, p := range projs {
+		q.Add("for", p)
+	}
+	if *includeResolved {
+		q.Set("include_resolved", "1")
+	}
+	var resp struct {
+		Items []model.AttentionItem `json:"items"`
+	}
+	if err := c.doJSON(http.MethodGet, "/v1/attention?"+q.Encode(), nil, "", &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, resp)
+	}
+	if len(resp.Items) == 0 {
+		_, _ = fmt.Fprintf(stdout, "no pending attention for %s\n", strings.Join(projs, ", "))
+		return nil
+	}
+	for _, it := range resp.Items {
+		cid := ""
+		if it.LatestCommentID != "" {
+			cid = " (" + it.LatestCommentID + ")"
+		}
+		actor := ""
+		if it.LatestActor != "" {
+			actor = " by " + it.LatestActor
+		}
+		_, _ = fmt.Fprintf(stdout, "[%s] %-18s %s  [%s/%s]  %s%s%s\n",
+			it.ForProject, it.Reason, it.DisplayID, it.Status, it.Priority, it.Title, cid, actor)
+	}
+	return nil
+}
+
+func cmdAck(args []string, stdout, stderr io.Writer) error {
+	id, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New("usage: flapboard ack <id> --as project:<slug>/agent")
+	}
+	fs := flag.NewFlagSet("ack", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (e.g. project:<slug>/agent)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if id == "" && fs.NArg() > 0 {
+		id = fs.Arg(0)
+	}
+	if id == "" {
+		return errors.New("ticket ID is required")
+	}
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+	var out map[string]any
+	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/ack", nil, "", &out); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintf(stdout, "acknowledged %v\n", out["display_id"])
+	return nil
+}
+
 func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'")
-	once := fs.Bool("once", false, "exit after first matching event")
+	once := fs.Bool("once", false, "exit after first matching event or pending attention item")
+	all := fs.Bool("all", false, "allow unscoped watch across all projects")
+	includeSelf := fs.Bool("include-self", false, "with --for, also emit events authored by your own duty projects")
 	asJSON := fs.Bool("json", false, "output NDJSON")
-	var projects, watchers, tickets, statuses, kinds, types, excludeActors stringSlice
+	var forProjs, projects, watchers, tickets, statuses, kinds, types, excludeActors stringSlice
+	fs.Var(&forProjs, "for", "responsible project slug (repeatable, or FLAPBOARD_FOR): catches up on pending attention first, then watches project + cross-project threads without self-echo")
 	fs.Var(&projects, "project", "project filter (repeatable)")
 	fs.Var(&watchers, "watcher", "watcher actor filter (repeatable; ORed with --project when both are given)")
 	fs.Var(&tickets, "ticket", "ticket ID filter (repeatable)")
@@ -1176,7 +1301,67 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	dutyProjs := parseForProjects(forProjs)
+	if !*all && len(dutyProjs) == 0 && len(projects) == 0 && len(watchers) == 0 && len(tickets) == 0 {
+		return errors.New("watch requires a scope: pass --for <project>, --project, --watcher, --ticket, or --all")
+	}
+
+	c, err := newClient(*baseURL, *token, "")
+	if err != nil {
+		return err
+	}
+
+	// Persistent catch-up before opening SSE when --for is set.
+	if len(dutyProjs) > 0 {
+		aq := url.Values{}
+		for _, p := range dutyProjs {
+			aq.Add("for", p)
+		}
+		var resp struct {
+			Items []model.AttentionItem `json:"items"`
+		}
+		if err := c.doJSON(http.MethodGet, "/v1/attention?"+aq.Encode(), nil, "", &resp); err != nil {
+			return err
+		}
+		if len(resp.Items) > 0 {
+			for _, it := range resp.Items {
+				if *asJSON {
+					ev := map[string]any{
+						"type":              "attention.pending",
+						"for_project":       it.ForProject,
+						"reason":            it.Reason,
+						"ticket_id":         it.TicketID,
+						"display_id":        it.DisplayID,
+						"project":           it.Project,
+						"status":            it.Status,
+						"kind":              it.Kind,
+						"priority":          it.Priority,
+						"severity":          it.Severity,
+						"title":             it.Title,
+						"latest_comment_id": it.LatestCommentID,
+						"latest_actor":      it.LatestActor,
+						"waiting_since":     it.WaitingSince,
+					}
+					b, _ := json.Marshal(ev)
+					_, _ = fmt.Fprintln(stdout, string(b))
+				} else {
+					_, _ = fmt.Fprintf(stdout, "[attention:%s] %s %s (%s) — %s\n",
+						it.ForProject, it.Reason, it.DisplayID, it.Status, it.Title)
+				}
+			}
+			if *once {
+				return nil
+			}
+		}
+	}
+
 	q := url.Values{}
+	for _, v := range dutyProjs {
+		q.Add("for", v)
+	}
+	if *includeSelf {
+		q.Set("include_self", "1")
+	}
 	for _, v := range projects {
 		q.Add("project", v)
 	}
@@ -1194,10 +1379,6 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	}
 	for _, v := range types {
 		q.Add("type", v)
-	}
-	c, err := newClient(*baseURL, *token, "")
-	if err != nil {
-		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

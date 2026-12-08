@@ -36,6 +36,8 @@ type ListFilter struct {
 
 // EventFilter narrows event replay and live pub/sub subscriptions.
 type EventFilter struct {
+	ForProjects  []string
+	IncludeSelf  bool
 	Projects     []string
 	Watchers     []string
 	ScopeProject string
@@ -50,8 +52,32 @@ func (f EventFilter) Matches(ev model.Event) bool {
 	if f.ScopeProject != "" && ev.Project != f.ScopeProject {
 		return false
 	}
-	if ev.Type == "store.reindexed" && len(f.Projects) == 0 && len(f.Watchers) == 0 {
+	if ev.Type == "store.reindexed" && len(f.ForProjects) == 0 && len(f.Projects) == 0 && len(f.Watchers) == 0 {
 		return true
+	}
+	if len(f.ForProjects) > 0 {
+		// Suppress self-authored events from any project in the duty set unless IncludeSelf is set.
+		if !f.IncludeSelf {
+			if actorProj := model.CanonicalProject(ev.Actor); actorProj != "" && slices.Contains(f.ForProjects, actorProj) {
+				return false
+			}
+		}
+		matched := slices.Contains(f.ForProjects, ev.Project)
+		if !matched {
+			for _, w := range ev.Watchers {
+				if wp := model.CanonicalProject(w); wp != "" && slices.Contains(f.ForProjects, wp) {
+					matched = true
+					break
+				}
+				if slices.Contains(f.ForProjects, strings.ToLower(strings.TrimSpace(w))) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return false
+		}
 	}
 	if len(f.Projects) > 0 && len(f.Watchers) > 0 {
 		if !slices.Contains(f.Projects, ev.Project) && !slicesIntersects(f.Watchers, ev.Watchers) {
@@ -190,7 +216,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "5"
+	const targetSchemaVersion = "6"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -240,6 +266,7 @@ func (idx *Index) initSchema() error {
 		reporter TEXT NOT NULL,
 		assignee TEXT NOT NULL,
 		watchers_json TEXT NOT NULL DEFAULT '[]',
+		acked_by_json TEXT NOT NULL DEFAULT '{}',
 		context_json TEXT NOT NULL,
 		external_ref_json TEXT NOT NULL,
 		created_at TEXT NOT NULL,
@@ -262,6 +289,7 @@ func (idx *Index) initSchema() error {
 		ticket_id TEXT NOT NULL,
 		parent_id TEXT NOT NULL DEFAULT '',
 		author TEXT NOT NULL,
+		to_json TEXT NOT NULL DEFAULT '[]',
 		body TEXT NOT NULL,
 		resolved INTEGER NOT NULL DEFAULT 0,
 		resolved_by TEXT NOT NULL DEFAULT '',
@@ -565,7 +593,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 	targetID := canonical
 	row := idx.db.QueryRow(`
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-		       labels_json, reporter, assignee, watchers_json, context_json, external_ref_json,
+		       labels_json, reporter, assignee, watchers_json, acked_by_json, context_json, external_ref_json,
 		       created_at, updated_at
 		FROM tickets WHERE id = ?`, targetID)
 
@@ -578,7 +606,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 		}
 		row = idx.db.QueryRow(`
 			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-			       labels_json, reporter, assignee, watchers_json, context_json, external_ref_json,
+			       labels_json, reporter, assignee, watchers_json, acked_by_json, context_json, external_ref_json,
 			       created_at, updated_at
 			FROM tickets WHERE id = ?`, resolvedID)
 		t, err = scanTicket(row)
@@ -605,16 +633,19 @@ func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) 
 	norm := model.NormalizeCommentID(commentID)
 	var c model.Comment
 	var resolvedInt int
-	var resolvedAtStr, ts string
+	var toJSON, resolvedAtStr, ts string
 	err := idx.db.QueryRow(`
-		SELECT id, ticket_id, parent_id, author, body, resolved, resolved_by, resolved_at, created_at
+		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
 		FROM comments WHERE ticket_id = ? AND id = ?`, ticketID, norm).
-		Scan(&c.ID, &c.TicketID, &c.ParentID, &c.Author, &c.Body, &resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts)
+		Scan(&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body, &resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Comment{}, store.ErrNotFound
 	}
 	if err != nil {
 		return model.Comment{}, err
+	}
+	if toJSON != "" && toJSON != "null" {
+		_ = json.Unmarshal([]byte(toJSON), &c.To)
 	}
 	c.Resolved = resolvedInt != 0
 	if resolvedAtStr != "" {
@@ -634,7 +665,7 @@ func (idx *Index) ListTickets(f ListFilter) ([]model.Ticket, error) {
 	where, args := buildFilterSQL(f, "t")
 	q := `
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
-		       t.labels_json, t.reporter, t.assignee, t.watchers_json, t.context_json, t.external_ref_json,
+		       t.labels_json, t.reporter, t.assignee, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at
 		FROM tickets t`
 	if where != "" {
@@ -691,7 +722,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	allArgs := append([]any{ftsQuery}, args...)
 	q := `
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
-		       t.labels_json, t.reporter, t.assignee, t.watchers_json, t.context_json, t.external_ref_json,
+		       t.labels_json, t.reporter, t.assignee, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at,
 		       COALESCE(
 		           NULLIF(snippet(tickets_fts, 2, '[', ']', '...', 18), ''),
@@ -719,16 +750,16 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	var out []model.SearchResult
 	for rows.Next() {
 		var t model.Ticket
-		var aliasesJSON, labelsJSON, watchersJSON, ctxJSON, extJSON, createdStr, updatedStr, snip string
+		var aliasesJSON, labelsJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr, snip string
 		var rank float64
 		if err := rows.Scan(
 			&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
-			&labelsJSON, &t.Reporter, &t.Assignee, &watchersJSON, &ctxJSON, &extJSON,
+			&labelsJSON, &t.Reporter, &t.Assignee, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
 			&createdStr, &updatedStr, &snip, &rank,
 		); err != nil {
 			return nil, err
 		}
-		hydrateTicketJSON(&t, aliasesJSON, labelsJSON, watchersJSON, ctxJSON, extJSON, createdStr, updatedStr)
+		hydrateTicketJSON(&t, aliasesJSON, labelsJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr)
 		if !hasAllLabels(t.Labels, f.Labels) {
 			continue
 		}
@@ -946,17 +977,21 @@ func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
 	aliasesJSON, _ := json.Marshal(nonNilSlice(t.Aliases))
 	labelsJSON, _ := json.Marshal(nonNilSlice(t.Labels))
 	watchersJSON, _ := json.Marshal(nonNilSlice(t.Watchers))
+	ackedByJSON, _ := json.Marshal(t.AckedBy)
+	if len(t.AckedBy) == 0 {
+		ackedByJSON = []byte("{}")
+	}
 	ctxJSON, _ := json.Marshal(t.Context)
 	extJSON, _ := json.Marshal(t.ExternalRef)
 
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO tickets (
 			id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-			labels_json, reporter, assignee, watchers_json, context_json, external_ref_json,
+			labels_json, reporter, assignee, watchers_json, acked_by_json, context_json, external_ref_json,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.Slug, string(aliasesJSON), t.Project, t.Kind, t.Title, t.Body, t.Status, t.Priority, t.ProposedPriority, t.Severity, t.ProposedSeverity,
-		string(labelsJSON), t.Reporter, t.Assignee, string(watchersJSON), string(ctxJSON), string(extJSON),
+		string(labelsJSON), t.Reporter, t.Assignee, string(watchersJSON), string(ackedByJSON), string(ctxJSON), string(extJSON),
 		t.CreatedAt.UTC().Format(time.RFC3339), t.UpdatedAt.UTC().Format(time.RFC3339),
 	)
 	if err != nil {
@@ -985,11 +1020,12 @@ func insertCommentTx(tx *sql.Tx, c model.Comment) error {
 	if c.ResolvedAt != nil && !c.ResolvedAt.IsZero() {
 		resolvedAtStr = c.ResolvedAt.UTC().Format(time.RFC3339)
 	}
+	toJSON, _ := json.Marshal(nonNilSlice(c.To))
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO comments (
-			id, ticket_id, parent_id, author, body, resolved, resolved_by, resolved_at, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ID, c.TicketID, c.ParentID, c.Author, c.Body, resolvedInt, c.ResolvedBy, resolvedAtStr,
+			id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, c.TicketID, c.ParentID, c.Author, string(toJSON), c.Body, resolvedInt, c.ResolvedBy, resolvedAtStr,
 		c.CreatedAt.UTC().Format(time.RFC3339),
 	)
 	return err
@@ -1045,7 +1081,7 @@ func recordIdempotencyTx(tx *sql.Tx, key, resType, resID string) error {
 
 func loadCommentsTx(tx *sql.Tx, ticketID string) ([]model.Comment, error) {
 	rows, err := tx.Query(`
-		SELECT id, ticket_id, parent_id, author, body, resolved, resolved_by, resolved_at, created_at
+		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
 		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
@@ -1056,7 +1092,7 @@ func loadCommentsTx(tx *sql.Tx, ticketID string) ([]model.Comment, error) {
 
 func loadCommentsDB(db *sql.DB, ticketID string) ([]model.Comment, error) {
 	rows, err := db.Query(`
-		SELECT id, ticket_id, parent_id, author, body, resolved, resolved_by, resolved_at, created_at
+		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
 		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
@@ -1070,12 +1106,15 @@ func scanComments(rows *sql.Rows) ([]model.Comment, error) {
 	for rows.Next() {
 		var c model.Comment
 		var resolvedInt int
-		var resolvedAtStr, ts string
+		var toJSON, resolvedAtStr, ts string
 		if err := rows.Scan(
-			&c.ID, &c.TicketID, &c.ParentID, &c.Author, &c.Body,
+			&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body,
 			&resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts,
 		); err != nil {
 			return nil, err
+		}
+		if toJSON != "" && toJSON != "null" {
+			_ = json.Unmarshal([]byte(toJSON), &c.To)
 		}
 		c.Resolved = resolvedInt != 0
 		if resolvedAtStr != "" {
@@ -1095,19 +1134,19 @@ type scanner interface {
 
 func scanTicket(s scanner) (model.Ticket, error) {
 	var t model.Ticket
-	var aliasesJSON, labelsJSON, watchersJSON, ctxJSON, extJSON, createdStr, updatedStr string
+	var aliasesJSON, labelsJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr string
 	if err := s.Scan(
 		&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
-		&labelsJSON, &t.Reporter, &t.Assignee, &watchersJSON, &ctxJSON, &extJSON,
+		&labelsJSON, &t.Reporter, &t.Assignee, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
 		&createdStr, &updatedStr,
 	); err != nil {
 		return model.Ticket{}, err
 	}
-	hydrateTicketJSON(&t, aliasesJSON, labelsJSON, watchersJSON, ctxJSON, extJSON, createdStr, updatedStr)
+	hydrateTicketJSON(&t, aliasesJSON, labelsJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr)
 	return t, nil
 }
 
-func hydrateTicketJSON(t *model.Ticket, aliasesJSON, labelsJSON, watchersJSON, ctxJSON, extJSON, createdStr, updatedStr string) {
+func hydrateTicketJSON(t *model.Ticket, aliasesJSON, labelsJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr string) {
 	if aliasesJSON != "" && aliasesJSON != "null" {
 		_ = json.Unmarshal([]byte(aliasesJSON), &t.Aliases)
 	}
@@ -1117,6 +1156,9 @@ func hydrateTicketJSON(t *model.Ticket, aliasesJSON, labelsJSON, watchersJSON, c
 	}
 	if watchersJSON != "" && watchersJSON != "null" {
 		_ = json.Unmarshal([]byte(watchersJSON), &t.Watchers)
+	}
+	if ackedByJSON != "" && ackedByJSON != "null" && ackedByJSON != "{}" {
+		_ = json.Unmarshal([]byte(ackedByJSON), &t.AckedBy)
 	}
 	if ctxJSON != "" && ctxJSON != "null" {
 		_ = json.Unmarshal([]byte(ctxJSON), &t.Context)
@@ -1517,4 +1559,243 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 		return fs.WaitingMost[i].Project < fs.WaitingMost[j].Project
 	})
 	return fs, nil
+}
+
+// ListAttention computes the persistent project-keyed attention queue for forProjects.
+// Every item is derived purely from canonical ticket & comment data so reindex is lossless.
+func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]model.AttentionItem, error) {
+	// Normalize and deduplicate requested duty projects.
+	seenProj := make(map[string]bool, len(forProjects))
+	projs := make([]string, 0, len(forProjects))
+	for _, p := range forProjects {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p != "" && !seenProj[p] {
+			seenProj[p] = true
+			projs = append(projs, p)
+		}
+	}
+	if len(projs) == 0 {
+		return nil, nil
+	}
+
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	q := `
+		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
+		       labels_json, reporter, assignee, watchers_json, acked_by_json, context_json, external_ref_json,
+		       created_at, updated_at
+		FROM tickets`
+	if !includeResolved {
+		q += ` WHERE status NOT IN ('resolved', 'closed', 'wontfix')`
+	}
+	rows, err := idx.db.Query(q)
+	if err != nil {
+		return nil, fmt.Errorf("list attention tickets: %w", err)
+	}
+	var tickets []model.Ticket
+	for rows.Next() {
+		t, err := scanTicket(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		tickets = append(tickets, t)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	// Load comments for candidate tickets in one query.
+	cRows, err := idx.db.Query(`
+		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
+		FROM comments ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list attention comments: %w", err)
+	}
+	allComments, err := scanComments(cRows)
+	_ = cRows.Close()
+	if err != nil {
+		return nil, err
+	}
+	commentsByTicket := make(map[string][]model.Comment)
+	for _, c := range allComments {
+		commentsByTicket[c.TicketID] = append(commentsByTicket[c.TicketID], c)
+	}
+
+	var out []model.AttentionItem
+	for _, t := range tickets {
+		comments := commentsByTicket[t.ID]
+		for _, p := range projs {
+			if item, ok := evaluateTicketAttention(t, comments, p); ok {
+				out = append(out, item)
+			}
+		}
+	}
+
+	reasonRank := func(r string) int {
+		switch r {
+		case "needs_info_waiting":
+			return 0
+		case "targeted_comment":
+			return 1
+		case "incoming_open":
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := reasonRank(out[i].Reason), reasonRank(out[j].Reason)
+		if ri != rj {
+			return ri < rj
+		}
+		if !out[i].WaitingSince.Equal(out[j].WaitingSince) {
+			return out[i].WaitingSince.Before(out[j].WaitingSince)
+		}
+		return out[i].TicketID < out[j].TicketID
+	})
+	return out, nil
+}
+
+func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string) (model.AttentionItem, bool) {
+	reporterProj := model.CanonicalProject(t.Reporter)
+	assigneeProj := model.CanonicalProject(t.Assignee)
+
+	// Compute P's watermark: max of (ticket creation if P filed it, P's own comments, P's ack).
+	var watermark time.Time
+	var ackTime time.Time
+	if reporterProj == p {
+		watermark = t.CreatedAt
+	}
+	participated := t.Project == p || reporterProj == p || assigneeProj == p
+	for _, w := range t.Watchers {
+		if wp := model.CanonicalProject(w); wp == p || strings.EqualFold(strings.TrimSpace(w), p) {
+			participated = true
+			break
+		}
+	}
+
+	byID := make(map[string]model.Comment, len(comments))
+	for _, c := range comments {
+		byID[c.ID] = c
+		if model.CanonicalProject(c.Author) == p {
+			participated = true
+			if c.CreatedAt.After(watermark) {
+				watermark = c.CreatedAt
+			}
+		}
+	}
+	if rawAck, ok := t.AckedBy[p]; ok && rawAck != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, rawAck); err == nil {
+			ackTime = parsed
+			if parsed.After(watermark) {
+				watermark = parsed
+			}
+		}
+	}
+
+	makeItem := func(reason string, latestCID, latestActor string, since time.Time) model.AttentionItem {
+		return model.AttentionItem{
+			ForProject:      p,
+			Reason:          reason,
+			TicketID:        t.ID,
+			DisplayID:       t.DisplayID(),
+			Project:         t.Project,
+			Status:          t.Status,
+			Kind:            t.Kind,
+			Priority:        t.Priority,
+			Severity:        t.Severity,
+			Title:           t.Title,
+			LatestCommentID: latestCID,
+			LatestActor:     latestActor,
+			WaitingSince:    since,
+			UpdatedAt:       t.UpdatedAt,
+		}
+	}
+
+	// 1. Explicitly targeted comment (--to or inline @project) after P's watermark.
+	var latestTargeted *model.Comment
+	for i := range comments {
+		c := &comments[i]
+		if c.Resolved || !c.CreatedAt.After(watermark) {
+			continue
+		}
+		if model.CanonicalProject(c.Author) == p {
+			continue
+		}
+		for _, target := range c.To {
+			if strings.EqualFold(target, p) || model.CanonicalProject(target) == p {
+				latestTargeted = c
+				break
+			}
+		}
+	}
+	if latestTargeted != nil {
+		return makeItem("targeted_comment", latestTargeted.ID, latestTargeted.Author, latestTargeted.CreatedAt), true
+	}
+
+	// 2. Incoming untriaged open ticket on P's own board (unless acked at/after UpdatedAt).
+	if t.Project == p && t.Status == "open" {
+		if ackTime.IsZero() || t.UpdatedAt.After(ackTime) {
+			latestCID, latestActor, since := "", t.Reporter, t.CreatedAt
+			if len(comments) > 0 {
+				last := comments[len(comments)-1]
+				latestCID = last.ID
+				latestActor = last.Author
+				since = last.CreatedAt
+			}
+			return makeItem("incoming_open", latestCID, latestActor, since), true
+		}
+	}
+
+	// 3. needs_info waiting on the original reporter project P.
+	if t.Status == "needs_info" && reporterProj == p && t.UpdatedAt.After(watermark) {
+		latestCID, latestActor, since := "", "", t.UpdatedAt
+		if len(comments) > 0 {
+			last := comments[len(comments)-1]
+			if model.CanonicalProject(last.Author) != p {
+				latestCID = last.ID
+				latestActor = last.Author
+				since = last.CreatedAt
+			}
+		}
+		return makeItem("needs_info_waiting", latestCID, latestActor, since), true
+	}
+
+	// 4. Unanswered reply in a conversation P participates in or watches.
+	if participated {
+		var latestReply *model.Comment
+		for i := range comments {
+			c := &comments[i]
+			if c.Resolved || !c.CreatedAt.After(watermark) {
+				continue
+			}
+			if model.CanonicalProject(c.Author) == p {
+				continue
+			}
+			// If the comment explicitly targets other projects (and not P), don't ping P.
+			if len(c.To) > 0 {
+				continue
+			}
+			// Derive interest from threading when parent_id is set (OQ-3).
+			if c.ParentID != "" {
+				parent, ok := byID[c.ParentID]
+				if ok {
+					parentProj := model.CanonicalProject(parent.Author)
+					if parentProj != p && t.Project != p {
+						continue
+					}
+				}
+			}
+			latestReply = c
+		}
+		if latestReply != nil {
+			return makeItem("unanswered_reply", latestReply.ID, latestReply.Author, latestReply.CreatedAt), true
+		}
+	}
+
+	return model.AttentionItem{}, false
 }

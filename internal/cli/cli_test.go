@@ -391,7 +391,7 @@ func TestWatchReconnectOnEOFOnceJSON(t *testing.T) {
 	defer ts.Close()
 
 	var stdout, stderr bytes.Buffer
-	rc := Run([]string{"watch", "--url", ts.URL, "--token", "tok", "--since", "ep1:5", "--once", "--json"}, strings.NewReader(""), &stdout, &stderr)
+	rc := Run([]string{"watch", "--all", "--url", ts.URL, "--token", "tok", "--since", "ep1:5", "--once", "--json"}, strings.NewReader(""), &stdout, &stderr)
 	if rc != 0 {
 		t.Fatalf("watch failed (%d): stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
 	}
@@ -546,7 +546,7 @@ func TestWatchExcludeActorOnce(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	rc := Run([]string{
-		"watch", "--url", ts.URL, "--token", "tok",
+		"watch", "--all", "--url", ts.URL, "--token", "tok",
 		"--exclude-actor", "project:consumer/agent",
 		"--exclude-actor", "other/bot",
 		"--once", "--json",
@@ -785,5 +785,91 @@ func TestCLIWatchersAndCrossProjectWatch(t *testing.T) {
 	}
 	if strings.Contains(got, `"actor":"project:proj-a/agent"`) {
 		t.Fatalf("self-echo should have been excluded, got %q", got)
+	}
+}
+
+func TestWatchRequiresScope(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	rc := Run([]string{"watch", "--url", "http://127.0.0.1:1", "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+	if rc == 0 {
+		t.Fatalf("expected bare watch to fail, got rc=0")
+	}
+	if !strings.Contains(stderr.String(), "--for") {
+		t.Fatalf("expected scope error mentioning --for, got %q", stderr.String())
+	}
+}
+
+func TestAttentionAckAndWatchForCatchUp(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var outBuf, errBuf bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) string {
+		t.Helper()
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		var o, e bytes.Buffer
+		if rc := Run(full, strings.NewReader(""), &o, &e); rc != 0 {
+			t.Fatalf("cli %v failed (%d): %s", args, rc, e.String())
+		}
+		return strings.TrimSpace(o.String())
+	}
+
+	runCLI("adopt", "proj-a", "--as", "project:proj-a/agent")
+	runCLI("adopt", "proj-b", "--as", "project:proj-b/agent")
+	runCLI("adopt", "proj-c", "--as", "project:proj-c/agent")
+
+	tid := runCLI("file", "--project", "proj-b", "--kind", "bug", "--title", "Needs review", "--as", "project:proj-a/agent")
+	time.Sleep(1100 * time.Millisecond)
+	runCLI("comment", tid, "--body", "Looping in @proj-c for a quick check", "--as", "project:proj-b/agent")
+
+	// proj-c should immediately see targeted_comment via `attention --for proj-c` and `watch --for proj-c --once --json`.
+	attOut := runCLI("attention", "--for", "proj-c")
+	if !strings.Contains(attOut, "targeted_comment") || !strings.Contains(attOut, tid) {
+		t.Fatalf("attention output = %q, want targeted_comment for %s", attOut, tid)
+	}
+
+	watchOut := runCLI("watch", "--for", "proj-c", "--once", "--json")
+	if !strings.Contains(watchOut, `"type":"attention.pending"`) || !strings.Contains(watchOut, `"reason":"targeted_comment"`) {
+		t.Fatalf("watch --for catch-up = %q, want attention.pending targeted_comment", watchOut)
+	}
+
+	// Ack as proj-c clears proj-c's attention queue.
+	runCLI("ack", tid, "--as", "project:proj-c/agent")
+	attAfter := runCLI("attention", "--for", "proj-c")
+	if !strings.Contains(attAfter, "no pending attention") {
+		t.Fatalf("expected cleared attention for proj-c after ack, got %q", attAfter)
 	}
 }
