@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -757,5 +758,100 @@ func TestExternalBoardTypeIsolationLifecycleAndReindex(t *testing.T) {
 	}
 	if esAfter.SourceCount != 1 || esAfter.OpenCount != 0 || esAfter.TotalCount != 1 {
 		t.Fatalf("ExternalSummary after reindex = %+v, want {1 0 1}", esAfter)
+	}
+}
+
+func TestAdoptPromotesExternalBoardToManaged(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	// 1. Another workspace files --external goldfish before goldfish adopts itself.
+	tk, _, err := h.CreateTicket(CreateTicketInput{
+		Project:   "goldfish",
+		BoardType: model.BoardTypeExternal,
+		Repo:      "https://github.com/mschulkind-oss/goldfish",
+		Kind:      "bug",
+		Title:     "Pre-adoption external bug",
+		Actor:     "project:other/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket external: %v", err)
+	}
+	if tk.ID != "GOLDFISH-1" {
+		t.Fatalf("id = %q, want GOLDFISH-1", tk.ID)
+	}
+
+	// Managed status is rejected while board is external.
+	triaged := "triaged"
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Status: &triaged, Actor: "project:goldfish/agent"}); err == nil {
+		t.Fatalf("expected triaged to be rejected on external board")
+	}
+
+	// 2. Owning workspace runs adopt -> promotes external board to managed in place.
+	promoted, _, err := h.AdoptProject(AdoptProjectInput{
+		Slug:        "goldfish",
+		DisplayName: "Goldfish",
+		Description: "Memory tool",
+		Repo:        "github.com/mschulkind-oss/goldfish",
+		Keywords:    []string{"memory"},
+		Metadata:    map[string]string{"feedback_style": "concise"},
+		Actor:       "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("AdoptProject promote: %v", err)
+	}
+	if promoted.EffectiveType() != model.BoardTypeManaged {
+		t.Fatalf("promoted type = %q, want managed", promoted.EffectiveType())
+	}
+	if promoted.DisplayName != "Goldfish" || promoted.Repo != "github.com/mschulkind-oss/goldfish" {
+		t.Fatalf("promoted metadata = %+v", promoted)
+	}
+
+	// 3. Existing ticket is preserved and now accepts managed statuses.
+	updated, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Status: &triaged, Actor: "project:goldfish/agent"})
+	if err != nil {
+		t.Fatalf("UpdateTicket(triaged) after promote: %v", err)
+	}
+	if updated.Status != "triaged" {
+		t.Fatalf("status = %q, want triaged", updated.Status)
+	}
+
+	// External Shelf count drops to 0.
+	es, err := h.ExternalSummary()
+	if err != nil {
+		t.Fatalf("ExternalSummary: %v", err)
+	}
+	if es.SourceCount != 0 || es.TotalCount != 0 {
+		t.Fatalf("ExternalSummary after promote = %+v, want empty", es)
+	}
+
+	// Reindex preserves promoted managed type.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	gotProj, err := st.GetProject("goldfish")
+	if err != nil || gotProj.EffectiveType() != model.BoardTypeManaged {
+		t.Fatalf("GetProject after reindex = %+v, err=%v", gotProj, err)
+	}
+
+	// 4. Adopting an already-managed project still fails with ErrProjectExists.
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "goldfish", Actor: "project:goldfish/agent"}); !errors.Is(err, store.ErrProjectExists) {
+		t.Fatalf("second adopt err = %v, want ErrProjectExists", err)
 	}
 }

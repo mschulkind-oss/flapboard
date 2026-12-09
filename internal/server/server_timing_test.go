@@ -214,7 +214,7 @@ func TestWebPerfLoggingVerboseAndSlow(t *testing.T) {
 		t.Fatalf("ticket comment rows = %v, want 1", recs[1]["rows"])
 	}
 
-	// 2. Verbose: false does not log web.perf when under 50ms threshold.
+	// 2. Verbose: false does not log web.perf when under slowThreshold.
 	var quietBuf syncBuffer
 	quietLogger := slog.New(slog.NewJSONHandler(&quietBuf, nil))
 	quietSrv, err := New(h, Options{
@@ -225,6 +225,8 @@ func TestWebPerfLoggingVerboseAndSlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("server.New quiet: %v", err)
 	}
+	// Use a generous threshold so parallel -race test load never causes a spurious slow log.
+	quietSrv.slowThreshold = 5 * time.Second
 	tsQuiet := httptest.NewServer(quietSrv.Handler())
 	defer tsQuiet.Close()
 

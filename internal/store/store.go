@@ -93,8 +93,44 @@ func (s *MarkdownStore) AdoptProject(p model.Project) (model.Project, error) {
 
 	projDir := filepath.Join(s.root, p.Slug)
 	projFile := filepath.Join(projDir, "project.yaml")
-	if _, err := os.Stat(projFile); err == nil {
-		return model.Project{}, fmt.Errorf("%w: %q", ErrProjectExists, p.Slug)
+	if raw, err := os.ReadFile(projFile); err == nil {
+		var existing model.Project
+		if uerr := yaml.Unmarshal(raw, &existing); uerr == nil &&
+			existing.EffectiveType() == model.BoardTypeExternal &&
+			p.EffectiveType() == model.BoardTypeManaged {
+			// Promote an auto-created external board to managed in place, preserving
+			// existing tickets/IDs, IDPrefix, and CreatedAt while merging newly supplied metadata.
+			existing.Type = model.BoardTypeManaged
+			if p.DisplayName != "" && p.DisplayName != p.Slug {
+				existing.DisplayName = p.DisplayName
+			} else if existing.DisplayName == "" {
+				existing.DisplayName = existing.Slug
+			}
+			if p.Description != "" {
+				existing.Description = p.Description
+			}
+			if p.Repo != "" {
+				existing.Repo = p.Repo
+			}
+			if len(p.Keywords) > 0 {
+				existing.Keywords = p.Keywords
+			}
+			if len(p.Metadata) > 0 {
+				if existing.Metadata == nil {
+					existing.Metadata = make(map[string]string, len(p.Metadata))
+				}
+				for k, v := range p.Metadata {
+					existing.Metadata[k] = v
+				}
+			}
+			if len(p.Kinds) > 0 {
+				existing.Kinds = p.Kinds
+			}
+			existing.UpdatedAt = time.Now().UTC().Truncate(time.Second)
+			p = existing
+		} else {
+			return model.Project{}, fmt.Errorf("%w: %q", ErrProjectExists, p.Slug)
+		}
 	}
 	if err := os.MkdirAll(projDir, 0o755); err != nil {
 		return model.Project{}, fmt.Errorf("create project dir: %w", err)
