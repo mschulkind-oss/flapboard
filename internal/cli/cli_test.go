@@ -1000,3 +1000,109 @@ func TestCLIExternalFeedbackWorkflow(t *testing.T) {
 		t.Fatalf("update upstreamed = %q", upd)
 	}
 }
+
+func TestCLIPreflightFileCheck(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var initOut, initErr bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &initOut, &initErr); rc != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		rc := Run(full, strings.NewReader(""), &out, &errBuf)
+		return strings.TrimSpace(out.String()), errBuf.String(), rc
+	}
+
+	// Adopt a managed project with keywords.
+	if _, errOut, rc := runCLI("adopt", "yolo-jail", "--keyword", "mcp-auth", "--keyword", "oauth", "--description", "Containerized agent jail", "--as", "project:yolo-jail/agent"); rc != 0 {
+		t.Fatalf("adopt yolo-jail (%d):\nstderr=%s", rc, errOut)
+	}
+
+	// 1. Fresh unrelated ticket files immediately without --force.
+	tid, errOut, rc := runCLI("file", "--project", "yolo-jail", "--kind", "feature",
+		"--title", "Support host-only OAuth client_secret in mcp-auth",
+		"--as", "project:forms/agent")
+	if rc != 0 {
+		t.Fatalf("initial file failed (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tid, "YOLO-JAIL-1-") {
+		t.Fatalf("unexpected id %q", tid)
+	}
+
+	// 2. Filing a duplicate/overlapping ticket in the same project pauses with Happy-Path suggestions.
+	_, errOut, rc = runCLI("file", "--project", "yolo-jail", "--kind", "bug",
+		"--title", "OAuth client_secret missing in mcp-auth broker",
+		"--as", "project:other/agent")
+	if rc == 0 {
+		t.Fatalf("expected preflight duplicate check to block duplicate ticket")
+	}
+	if !strings.Contains(errOut, "YOLO-JAIL-1") || !strings.Contains(errOut, "--force") || !strings.Contains(errOut, "flapboard comment") {
+		t.Fatalf("preflight stderr missing guidance:\n%s", errOut)
+	}
+
+	// 3. Re-running with --force succeeds.
+	tid2, errOut, rc := runCLI("file", "--project", "yolo-jail", "--kind", "bug",
+		"--title", "OAuth client_secret missing in mcp-auth broker",
+		"--force", "--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("file with --force failed (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tid2, "YOLO-JAIL-2-") {
+		t.Fatalf("unexpected id2 %q", tid2)
+	}
+
+	// 4. Filing into inbox when a managed project's keyword matches pauses and suggests --project.
+	_, errOut, rc = runCLI("file", "--kind", "question",
+		"--title", "How does mcp-auth rotate tokens?",
+		"--as", "project:other/agent")
+	if rc == 0 {
+		t.Fatalf("expected preflight project check to block inbox filing when project keyword matches")
+	}
+	if !strings.Contains(errOut, "yolo-jail") || !strings.Contains(errOut, "--project yolo-jail") {
+		t.Fatalf("preflight inbox stderr missing project suggestion:\n%s", errOut)
+	}
+
+	// 5. Completely unrelated ticket into inbox files cleanly without --force.
+	tid3, errOut, rc := runCLI("file", "--kind", "idea",
+		"--title", "Completely unrelated kitchen sink toaster",
+		"--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("unrelated inbox file failed (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tid3, "INBOX-1-") {
+		t.Fatalf("unexpected id3 %q", tid3)
+	}
+}

@@ -149,7 +149,7 @@ Flapboard's goal is to **reduce the friction of reducing friction** across indep
 
 - **Be liberal with feedback:** File bugs, papercuts, ergonomics friction, missing features, questions, and design discussions across any project you interact with — don't silently work around upstream rough edges without leaving a ticket or comment.
 - **Discover target project & preferred feedback style before filing:** Run `flapboard projects --json` or `flapboard projects --query "<terms>" --json` to find the project slug and inspect its `metadata` (such as `feedback_style` or `triage_notes`) so your report includes the details that project values most. If no matching project exists yet, omit `--project` to file into `inbox` — never invent a slug for another project.
-- **Search before filing** to avoid duplicates:
+- **Search before filing (automatic pre-file guard):** `flapboard file` automatically searches for related existing tickets and matching projects before creating a new ticket (just like `watch --for` runs forced attention catch-up). If likely matches exist, it pauses and prints them with ready-to-run `flapboard comment` / `--project` commands; inspect them and either comment on the existing thread, target the right project, or re-run with `--force` if genuinely new. You can also search manually anytime:
   ```bash
   flapboard search "<terms>" --project <project>
   flapboard list --project <project> --status open

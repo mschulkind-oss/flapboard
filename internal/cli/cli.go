@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -498,6 +499,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	priority := fs.String("priority", "normal", "priority / queue rate (low|normal|high|urgent)")
 	severity := fs.String("severity", "", "optional impact severity (papercut|minor|major|blocker)")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
+	force := fs.Bool("force", false, "skip automatic pre-file duplicate/project check")
 	asJSON := fs.Bool("json", false, "output JSON")
 	var labels, ctxPairs stringSlice
 	fs.Var(&labels, "label", "label (repeatable)")
@@ -523,6 +525,12 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 	targetProject := strings.TrimSpace(*project)
+	extSource := strings.TrimSpace(*external)
+	if !*force && strings.TrimSpace(*idemKey) == "" && strings.TrimSpace(*title) != "" {
+		if err := preflightFileCheck(c, targetProject, extSource, *title, stderr); err != nil {
+			return err
+		}
+	}
 	payload := map[string]any{
 		"project":  targetProject,
 		"kind":     *kind,
@@ -534,8 +542,8 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		"labels":   []string(labels),
 		"context":  ctxMap,
 	}
-	if ext := strings.TrimSpace(*external); ext != "" {
-		payload["project"] = ext
+	if extSource != "" {
+		payload["project"] = extSource
 		payload["board_type"] = model.BoardTypeExternal
 		if r := strings.TrimSpace(*repo); r != "" {
 			payload["repo"] = r
@@ -550,6 +558,161 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	_, _ = fmt.Fprintln(stdout, out["display_id"])
 	return nil
+}
+
+var preflightStopwords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "from": true,
+	"that": true, "this": true, "when": true, "into": true, "does": true,
+	"not": true, "should": true, "add": true, "fix": true, "bug": true,
+	"support": true, "update": true, "make": true, "use": true, "using": true,
+	"error": true, "fail": true, "fails": true, "issue": true, "need": true,
+	"allow": true, "after": true, "before": true, "without": true, "only": true,
+	"via": true, "new": true, "all": true, "are": true, "but": true, "can": true,
+	"has": true, "have": true, "its": true, "too": true, "per": true,
+}
+
+func extractSearchKeywords(text string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	fields := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_')
+	})
+	for _, tok := range fields {
+		tok = strings.Trim(tok, "-_")
+		if len(tok) < 3 || preflightStopwords[tok] || seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		out = append(out, tok)
+		if len(out) >= 6 {
+			break
+		}
+	}
+	return out
+}
+
+func countKeywordOverlap(title string, keywords []string) int {
+	lower := strings.ToLower(title)
+	hits := 0
+	for _, kw := range keywords {
+		if strings.Contains(lower, kw) {
+			hits++
+		}
+	}
+	return hits
+}
+
+func preflightFileCheck(c *apiClient, targetProject, extSource, title string, stderr io.Writer) error {
+	keywords := extractSearchKeywords(title)
+	if len(keywords) == 0 && extSource == "" {
+		return nil
+	}
+
+	var matchedTickets []model.SearchResult
+	if len(keywords) > 0 {
+		q := url.Values{}
+		q.Set("q", strings.Join(keywords, " OR "))
+		q.Set("limit", "10")
+		if targetProject != "" {
+			q.Set("project", targetProject)
+		} else if extSource != "" {
+			q.Set("type", model.BoardTypeExternal)
+		} else {
+			q.Set("type", model.BoardTypeManaged)
+		}
+		var searchResp struct {
+			Results []model.SearchResult `json:"results"`
+		}
+		if err := c.doJSON(http.MethodGet, "/v1/search?"+q.Encode(), nil, "", &searchResp); err == nil {
+			minOverlap := 2
+			if len(keywords) == 1 {
+				minOverlap = 1
+			}
+			for _, r := range searchResp.Results {
+				overlap := countKeywordOverlap(r.Ticket.Title+" "+r.Ticket.Slug, keywords)
+				if overlap < minOverlap {
+					continue
+				}
+				matchedTickets = append(matchedTickets, r)
+				if len(matchedTickets) >= 5 {
+					break
+				}
+			}
+		}
+	}
+
+	var matchedProjects []model.ProjectSummary
+	if targetProject == "" {
+		var projResp struct {
+			Projects []model.ProjectSummary `json:"projects"`
+		}
+		if err := c.doJSON(http.MethodGet, "/v1/projects", nil, "", &projResp); err == nil {
+			extLower := strings.ToLower(extSource)
+			for _, p := range projResp.Projects {
+				if p.Slug == model.InboxProject {
+					continue
+				}
+				// When filing --external <source>, don't flag the exact existing external board itself
+				// (existing tickets on it are already checked above).
+				if extLower != "" && p.Slug == extLower && p.EffectiveType() == model.BoardTypeExternal {
+					continue
+				}
+				haystack := strings.ToLower(p.Slug + " " + p.DisplayName + " " + strings.Join(p.Keywords, " "))
+				matched := false
+				if extLower != "" && (strings.Contains(haystack, extLower) || strings.Contains(extLower, p.Slug)) {
+					matched = true
+				}
+				if !matched && extLower == "" {
+					// Filing into inbox: check if any adopted managed project's slug or keywords appear in the title.
+					if p.EffectiveType() == model.BoardTypeManaged {
+						for _, kw := range keywords {
+							if p.Slug == kw || slices.Contains(p.Keywords, kw) {
+								matched = true
+								break
+							}
+						}
+					}
+				}
+				if matched {
+					matchedProjects = append(matchedProjects, p)
+					if len(matchedProjects) >= 5 {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	if len(matchedTickets) == 0 && len(matchedProjects) == 0 {
+		return nil
+	}
+
+	_, _ = fmt.Fprintln(stderr, "pre-file check found related existing tickets or projects:")
+	if len(matchedTickets) > 0 {
+		_, _ = fmt.Fprintln(stderr, "\nRelated tickets:")
+		for _, r := range matchedTickets {
+			_, _ = fmt.Fprintf(stderr, "  %-36s  [%-11s]  %s\n", r.DisplayID, r.Ticket.Status, r.Ticket.Title)
+		}
+	}
+	if len(matchedProjects) > 0 {
+		_, _ = fmt.Fprintln(stderr, "\nMatching projects:")
+		for _, p := range matchedProjects {
+			_, _ = fmt.Fprintf(stderr, "  %-24s  (%s)  %s\n", p.Slug, p.EffectiveType(), p.Description)
+		}
+	}
+	_, _ = fmt.Fprintln(stderr, "\nNext steps:")
+	if len(matchedTickets) > 0 {
+		_, _ = fmt.Fprintf(stderr, "  • Comment on an existing ticket instead:  flapboard comment %s --body \"...\" --as <actor>\n", matchedTickets[0].Ticket.ID)
+	}
+	if len(matchedProjects) > 0 && targetProject == "" {
+		if matchedProjects[0].EffectiveType() == model.BoardTypeManaged {
+			_, _ = fmt.Fprintf(stderr, "  • File directly into matching project:    flapboard file --project %s ...\n", matchedProjects[0].Slug)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "  • Reuse existing external source:         flapboard file --external %s ...\n", matchedProjects[0].Slug)
+		}
+	}
+	_, _ = fmt.Fprintln(stderr, "  • File a new ticket anyway:               re-run with --force")
+	return errors.New("pre-file check found related tickets or projects; inspect them or re-run with --force")
 }
 
 func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
