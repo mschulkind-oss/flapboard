@@ -855,3 +855,86 @@ func TestAdoptPromotesExternalBoardToManaged(t *testing.T) {
 		t.Fatalf("second adopt err = %v, want ErrProjectExists", err)
 	}
 }
+
+func TestListAttentionIncludesTargetedCommentOnResolvedTicket(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	for _, slug := range []string{"dotfiles", "forms-auto-review"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, Actor: "project:" + slug + "/agent"}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+
+	// 1. forms-auto-review files a ticket on dotfiles.
+	tk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "dotfiles",
+		Kind:    "feature",
+		Title:   "Support MCP form elicitation",
+		Actor:   "project:forms-auto-review/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+
+	// 2. dotfiles resolves the ticket.
+	resolved := "resolved"
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Status: &resolved, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("UpdateTicket resolved: %v", err)
+	}
+
+	// Unmentioned resolved ticket should NOT surface in attention when includeResolved=false.
+	items, err := h.ListAttention([]string{"forms-auto-review"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention before mention: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("expected 0 attention items on resolved ticket without mention, got %+v", items)
+	}
+
+	// 3. dotfiles posts a follow-up comment tagging @forms-auto-review on the resolved ticket.
+	time.Sleep(1100 * time.Millisecond)
+	if _, _, _, err := h.AddComment(tk.ID, AddCommentInput{
+		Body:  "Shipped follow-up patch — ready to test @forms-auto-review!",
+		Actor: "project:dotfiles/agent",
+	}); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+
+	// 4. forms-auto-review MUST see targeted_comment even though ticket is resolved.
+	items, err = h.ListAttention([]string{"forms-auto-review"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention after mention: %v", err)
+	}
+	if len(items) != 1 || items[0].TicketID != tk.ID || items[0].Reason != "targeted_comment" {
+		t.Fatalf("attention after @mention on resolved ticket = %+v, want 1 targeted_comment for %s", items, tk.ID)
+	}
+
+	// 5. After forms-auto-review acks the ticket, attention clears cleanly.
+	if _, err := h.AckTicket(tk.ID, "project:forms-auto-review/agent", ""); err != nil {
+		t.Fatalf("AckTicket: %v", err)
+	}
+	items, err = h.ListAttention([]string{"forms-auto-review"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention after ack: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("expected 0 attention items after ack, got %+v", items)
+	}
+}

@@ -1597,7 +1597,11 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 		       created_at, updated_at
 		FROM tickets`
 	if !includeResolved {
-		q += ` WHERE status NOT IN ('resolved', 'closed', 'wontfix', 'upstreamed', 'dismissed')`
+		q += ` WHERE status NOT IN ('resolved', 'closed', 'wontfix', 'upstreamed', 'dismissed')
+		          OR EXISTS (
+		              SELECT 1 FROM comments c
+		              WHERE c.ticket_id = tickets.id AND c.resolved = 0 AND c.to_json != '[]' AND c.to_json != ''
+		          )`
 	}
 	rows, err := idx.db.Query(q)
 	if err != nil {
@@ -1639,7 +1643,7 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 	for _, t := range tickets {
 		comments := commentsByTicket[t.ID]
 		for _, p := range projs {
-			if item, ok := evaluateTicketAttention(t, comments, p); ok {
+			if item, ok := evaluateTicketAttention(t, comments, p, includeResolved); ok {
 				out = append(out, item)
 			}
 		}
@@ -1672,7 +1676,16 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 	return out, nil
 }
 
-func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string) (model.AttentionItem, bool) {
+func isTerminalAttentionStatus(status string) bool {
+	switch status {
+	case "resolved", "closed", "wontfix", "upstreamed", "dismissed":
+		return true
+	default:
+		return false
+	}
+}
+
+func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string, includeResolved bool) (model.AttentionItem, bool) {
 	reporterProj := model.CanonicalProject(t.Reporter)
 
 	// Compute P's watermark: max of (ticket creation if P filed it, P's own comments, P's ack).
@@ -1746,6 +1759,12 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string)
 	}
 	if latestTargeted != nil {
 		return makeItem("targeted_comment", latestTargeted.ID, latestTargeted.Author, latestTargeted.CreatedAt), true
+	}
+
+	// For terminal tickets (resolved/closed/wontfix/etc.), only explicit unanswered
+	// @project / --to mentions surface unless includeResolved is explicitly requested.
+	if !includeResolved && isTerminalAttentionStatus(t.Status) {
+		return model.AttentionItem{}, false
 	}
 
 	// 2. Incoming untriaged open ticket on P's own board (unless acked at/after UpdatedAt).
