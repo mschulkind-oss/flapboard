@@ -186,6 +186,14 @@
             <dt>Updated</dt>
             <dd><time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time></dd>
           </dl>
+          {{if .Ticket.Topics}}
+          <div class="inspector-sub">
+            <div class="inspector-sub-label">Topics</div>
+            <div class="labels">
+              {{range .Ticket.Topics}}<a href="/?topic={{.}}" class="label topic-chip">#{{.}}</a>{{end}}
+            </div>
+          </div>
+          {{end}}
           {{if .Ticket.Labels}}
           <div class="inspector-sub">
             <div class="inspector-sub-label">Labels</div>

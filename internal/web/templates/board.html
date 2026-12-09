@@ -356,9 +356,10 @@
             <option value="{{.}}" {{if eq . $.SelectedKind}}selected{{end}}>{{.}}</option>
             {{end}}
           </select>
+          {{if .SelectedTopic}}<input type="hidden" name="topic" value="{{.SelectedTopic}}">{{end}}
           <button type="submit" class="btn">Search</button>
-          {{if or .Query .SelectedStatus .SelectedKind}}
-          <a href="/{{if .SelectedProj}}?project={{.SelectedProj}}{{end}}" class="btn btn-muted">Clear</a>
+          {{if or .Query .SelectedStatus .SelectedKind .SelectedTopic}}
+          <a href="/{{if .SelectedProj}}?project={{.SelectedProj}}{{end}}" class="btn btn-muted">Clear{{if .SelectedTopic}} (#{{.SelectedTopic}}){{end}}</a>
           {{end}}
         </form>
         </div>
@@ -402,8 +403,9 @@
                 {{if gt .CommentCount 0}}
                 <span class="comment-count" title="{{.CommentCount}} comments">💬 {{.CommentCount}}</span>
                 {{end}}
-                {{if .Ticket.Labels}}
+                {{if or .Ticket.Topics .Ticket.Labels}}
                 <span class="labels inline-labels">
+                  {{range .Ticket.Topics}}<span class="label topic-chip" title="Topic: #{{.}}">#{{.}}</span>{{end}}
                   {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
                 </span>
                 {{end}}

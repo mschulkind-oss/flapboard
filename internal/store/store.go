@@ -84,6 +84,13 @@ func (s *MarkdownStore) AdoptProject(p model.Project) (model.Project, error) {
 	if p.DisplayName == "" {
 		p.DisplayName = p.Slug
 	}
+	if len(p.Topics) > 0 {
+		normTopics, err := model.NormalizeTopics(p.Topics)
+		if err != nil {
+			return model.Project{}, err
+		}
+		p.Topics = normTopics
+	}
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = time.Now().UTC().Truncate(time.Second)
 	}
@@ -114,6 +121,9 @@ func (s *MarkdownStore) AdoptProject(p model.Project) (model.Project, error) {
 			}
 			if len(p.Keywords) > 0 {
 				existing.Keywords = p.Keywords
+			}
+			if len(p.Topics) > 0 {
+				existing.Topics = p.Topics
 			}
 			if len(p.Metadata) > 0 {
 				if existing.Metadata == nil {
@@ -170,6 +180,13 @@ func (s *MarkdownStore) UpdateProject(slug string, mutate func(p *model.Project)
 	p.IDPrefix = origPrefix
 	if strings.TrimSpace(p.DisplayName) == "" {
 		p.DisplayName = p.Slug
+	}
+	if len(p.Topics) > 0 {
+		normTopics, err := model.NormalizeTopics(p.Topics)
+		if err != nil {
+			return model.Project{}, err
+		}
+		p.Topics = normTopics
 	}
 	p.UpdatedAt = time.Now().UTC().Truncate(time.Second)
 

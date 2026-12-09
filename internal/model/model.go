@@ -103,6 +103,7 @@ type Project struct {
 	Kinds       []string          `yaml:"kinds,omitempty" json:"kinds,omitempty"`
 	Repo        string            `yaml:"repo,omitempty" json:"repo,omitempty"`
 	Keywords    []string          `yaml:"keywords,omitempty" json:"keywords,omitempty"`
+	Topics      []string          `yaml:"topics,omitempty" json:"topics,omitempty"`
 	Metadata    map[string]string `yaml:"metadata,omitempty" json:"metadata,omitempty"`
 	BuiltIn     bool              `yaml:"-" json:"built_in,omitempty"`
 	CreatedAt   time.Time         `yaml:"created_at" json:"created_at"`
@@ -211,6 +212,7 @@ type Ticket struct {
 	Severity         string            `yaml:"severity,omitempty" json:"severity,omitempty"`
 	ProposedSeverity string            `yaml:"proposed_severity,omitempty" json:"proposed_severity,omitempty"`
 	Labels           []string          `yaml:"labels,omitempty" json:"labels"`
+	Topics           []string          `yaml:"topics,omitempty" json:"topics,omitempty"`
 	Reporter         string            `yaml:"reporter" json:"reporter"`
 	Watchers         []string          `yaml:"watchers,omitempty" json:"watchers,omitempty"`
 	AckedBy          map[string]string `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
@@ -276,6 +278,7 @@ type Event struct {
 	Kind      string         `json:"kind,omitempty"`
 	Actor     string         `json:"actor"`
 	Watchers  []string       `json:"watchers,omitempty"`
+	Topics    []string       `json:"topics,omitempty"`
 	Timestamp time.Time      `json:"timestamp"`
 	Payload   map[string]any `json:"payload,omitempty"`
 }
@@ -622,6 +625,50 @@ func ExtractProjectMentions(body string) []string {
 		out = append(out, slug)
 	}
 	return out
+}
+
+var topicValidRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]{0,79}$`)
+
+// NormalizeTopic trims, lowercases, and strips a leading '#' from a topic name.
+func NormalizeTopic(raw string) string {
+	t := strings.ToLower(strings.TrimSpace(raw))
+	t = strings.TrimPrefix(t, "#")
+	t = strings.TrimSpace(t)
+	return t
+}
+
+// ValidateTopic checks that a normalized topic name is safe and non-empty.
+func ValidateTopic(raw string) (string, error) {
+	t := NormalizeTopic(raw)
+	if !topicValidRe.MatchString(t) {
+		return "", fmt.Errorf("invalid topic %q: must start with alphanumeric and contain only a-z, 0-9, '.', '_', '/', '-'", raw)
+	}
+	return t, nil
+}
+
+// NormalizeTopics validates, normalizes, and deduplicates a slice of topic names.
+func NormalizeTopics(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, r := range raw {
+		for _, part := range strings.Split(r, ",") {
+			if strings.TrimSpace(part) == "" {
+				continue
+			}
+			t, err := ValidateTopic(part)
+			if err != nil {
+				return nil, err
+			}
+			if !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	return out, nil
 }
 
 // NormalizeEscapedNewlines unescapes literal `\n` (and `\r\n`) sequences into real

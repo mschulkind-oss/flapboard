@@ -31,6 +31,7 @@ type CreateTicketInput struct {
 	Priority       string
 	Severity       string
 	Labels         []string
+	Topics         []string
 	Context        map[string]string
 	Actor          string
 	IdempotencyKey string
@@ -46,6 +47,8 @@ type UpdateTicketInput struct {
 	Body           *string
 	AddLabels      []string
 	RemoveLabels   []string
+	AddTopics      []string
+	RemoveTopics   []string
 	AddWatchers    []string
 	RemoveWatchers []string
 	Actor          string
@@ -80,6 +83,7 @@ type AdoptProjectInput struct {
 	Kinds          []string
 	Repo           string
 	Keywords       []string
+	Topics         []string
 	Metadata       map[string]string
 	FromInboxQuery string
 	Actor          string
@@ -87,12 +91,15 @@ type AdoptProjectInput struct {
 
 // UpdateProjectInput holds partial metadata updates for an adopted project.
 type UpdateProjectInput struct {
+	Type           *string
 	DisplayName    *string
 	Description    *string
 	Repo           *string
 	Kinds          []string
 	AddKeywords    []string
 	RemoveKeywords []string
+	AddTopics      []string
+	RemoveTopics   []string
 	SetMetadata    map[string]string
 	RemoveMetadata []string
 	Actor          string
@@ -276,6 +283,10 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		}
 	}
 
+	normTopics, err := model.NormalizeTopics(in.Topics)
+	if err != nil {
+		return model.Ticket{}, false, err
+	}
 	created, err := h.store.CreateTicket(model.Ticket{
 		Project:          in.Project,
 		Kind:             in.Kind,
@@ -288,6 +299,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Severity:         in.Severity,
 		ProposedSeverity: in.Severity,
 		Labels:           dedupeStrings(in.Labels),
+		Topics:           normTopics,
 		Reporter:         in.Actor,
 		Watchers:         dedupeStrings(watchers),
 		Context:          in.Context,
@@ -305,6 +317,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Kind:      created.Kind,
 		Actor:     in.Actor,
 		Watchers:  created.Watchers,
+		Topics:    created.Topics,
 		Payload: map[string]any{
 			"title":    created.Title,
 			"priority": created.Priority,
@@ -381,6 +394,30 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 			}
 			t.Labels = filtered
 		}
+		if len(in.AddTopics) > 0 {
+			addT, err := model.NormalizeTopics(in.AddTopics)
+			if err != nil {
+				return err
+			}
+			t.Topics = dedupeStrings(append(t.Topics, addT...))
+		}
+		if len(in.RemoveTopics) > 0 {
+			rmT, err := model.NormalizeTopics(in.RemoveTopics)
+			if err != nil {
+				return err
+			}
+			rm := map[string]bool{}
+			for _, topic := range rmT {
+				rm[topic] = true
+			}
+			var kept []string
+			for _, topic := range t.Topics {
+				if !rm[topic] {
+					kept = append(kept, topic)
+				}
+			}
+			t.Topics = kept
+		}
 		if len(in.AddWatchers) > 0 {
 			t.Watchers = dedupeStrings(append(t.Watchers, in.AddWatchers...))
 		}
@@ -422,6 +459,7 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		Kind:      updated.Kind,
 		Actor:     in.Actor,
 		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
 		Payload:   payload,
 	}, "")
 	if err != nil {
@@ -527,6 +565,7 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		Kind:      updated.Kind,
 		Actor:     in.Actor,
 		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
 		Payload:   payload,
 	}, in.IdempotencyKey)
 	if err != nil {
@@ -573,6 +612,7 @@ func (h *Hub) SetCommentResolved(ticketID, commentID string, in ResolveCommentIn
 		Kind:      updated.Kind,
 		Actor:     in.Actor,
 		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
 		Payload:   payload,
 	})
 	if err != nil {
@@ -694,6 +734,7 @@ func (h *Hub) AckTicket(id, actor, scopeProject string) (model.Ticket, error) {
 		Kind:      updated.Kind,
 		Actor:     actor,
 		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
 		Payload:   map[string]any{"acked_by": key},
 	}, "")
 	if err != nil {
@@ -746,6 +787,7 @@ func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket,
 		Kinds:       dedupeStrings(in.Kinds),
 		Repo:        strings.TrimSpace(in.Repo),
 		Keywords:    dedupeStrings(in.Keywords),
+		Topics:      in.Topics,
 		Metadata:    cleanMetadataMap(in.Metadata),
 	})
 	if err != nil {
@@ -793,6 +835,13 @@ func (h *Hub) UpdateProject(slug string, in UpdateProjectInput) (model.Project, 
 		return model.Project{}, store.ErrNotFound
 	}
 	updated, err := h.store.UpdateProject(slug, func(p *model.Project) error {
+		if in.Type != nil && strings.TrimSpace(*in.Type) != "" {
+			nextType := strings.ToLower(strings.TrimSpace(*in.Type))
+			if !model.IsValidBoardType(nextType) {
+				return fmt.Errorf("invalid board type %q", *in.Type)
+			}
+			p.Type = nextType
+		}
 		if in.DisplayName != nil {
 			p.DisplayName = strings.TrimSpace(*in.DisplayName)
 		}
@@ -820,6 +869,30 @@ func (h *Hub) UpdateProject(slug string, in UpdateProjectInput) (model.Project, 
 				}
 			}
 			p.Keywords = kept
+		}
+		if len(in.AddTopics) > 0 {
+			addT, err := model.NormalizeTopics(in.AddTopics)
+			if err != nil {
+				return err
+			}
+			p.Topics = dedupeStrings(append(p.Topics, addT...))
+		}
+		if len(in.RemoveTopics) > 0 {
+			rmT, err := model.NormalizeTopics(in.RemoveTopics)
+			if err != nil {
+				return err
+			}
+			rm := map[string]bool{}
+			for _, topic := range rmT {
+				rm[topic] = true
+			}
+			var kept []string
+			for _, topic := range p.Topics {
+				if !rm[topic] {
+					kept = append(kept, topic)
+				}
+			}
+			p.Topics = kept
 		}
 		if len(in.SetMetadata) > 0 {
 			if p.Metadata == nil {
@@ -908,6 +981,7 @@ func (h *Hub) MoveTicket(id string, in MoveTicketInput) (string, model.Ticket, e
 		Kind:      moved.Kind,
 		Actor:     in.Actor,
 		Watchers:  moved.Watchers,
+		Topics:    moved.Topics,
 		Payload: map[string]any{
 			"from_id":      oldID,
 			"to_id":        moved.ID,
@@ -963,6 +1037,11 @@ type Subscription struct {
 
 // Subscribe performs gapless catch-up: subscribes to pub/sub first, then queries SQLite events.
 func (h *Hub) Subscribe(ctx context.Context, f index.EventFilter, sinceEpoch string, sinceSeq int64, hasSince bool) (*Subscription, error) {
+	if len(f.ForProjects) > 0 {
+		if subTopics, err := h.index.SubscribedTopics(f.ForProjects); err == nil && len(subTopics) > 0 {
+			f.ForTopics = dedupeStrings(append(f.ForTopics, subTopics...))
+		}
+	}
 	rawCh := h.bus.Sub(eventTopic)
 	outCh := make(chan model.Event, 64)
 

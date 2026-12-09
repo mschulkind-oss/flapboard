@@ -300,6 +300,7 @@ type adoptProjectReq struct {
 	Kinds       []string          `json:"kinds"`
 	Repo        string            `json:"repo"`
 	Keywords    []string          `json:"keywords"`
+	Topics      []string          `json:"topics"`
 	Metadata    map[string]string `json:"metadata"`
 	FromInbox   string            `json:"from_inbox"`
 }
@@ -328,6 +329,7 @@ func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
 		Kinds:          req.Kinds,
 		Repo:           req.Repo,
 		Keywords:       req.Keywords,
+		Topics:         req.Topics,
 		Metadata:       req.Metadata,
 		FromInboxQuery: req.FromInbox,
 		Actor:          actor,
@@ -351,12 +353,15 @@ func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateProjectReq struct {
+	Type           *string           `json:"type"`
 	DisplayName    *string           `json:"display_name"`
 	Description    *string           `json:"description"`
 	Repo           *string           `json:"repo"`
 	Kinds          []string          `json:"kinds"`
 	AddKeywords    []string          `json:"add_keywords"`
 	RemoveKeywords []string          `json:"remove_keywords"`
+	AddTopics      []string          `json:"add_topics"`
+	RemoveTopics   []string          `json:"remove_topics"`
 	SetMetadata    map[string]string `json:"set_metadata"`
 	RemoveMetadata []string          `json:"remove_metadata"`
 }
@@ -372,12 +377,15 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := s.hub.UpdateProject(r.PathValue("slug"), hub.UpdateProjectInput{
+		Type:           req.Type,
 		DisplayName:    req.DisplayName,
 		Description:    req.Description,
 		Repo:           req.Repo,
 		Kinds:          req.Kinds,
 		AddKeywords:    req.AddKeywords,
 		RemoveKeywords: req.RemoveKeywords,
+		AddTopics:      req.AddTopics,
+		RemoveTopics:   req.RemoveTopics,
 		SetMetadata:    req.SetMetadata,
 		RemoveMetadata: req.RemoveMetadata,
 		Actor:          actor,
@@ -405,6 +413,7 @@ type createTicketReq struct {
 	Priority  string            `json:"priority"`
 	Severity  string            `json:"severity"`
 	Labels    []string          `json:"labels"`
+	Topics    []string          `json:"topics"`
 	Context   map[string]string `json:"context"`
 }
 
@@ -438,6 +447,7 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		Priority:       req.Priority,
 		Severity:       req.Severity,
 		Labels:         req.Labels,
+		Topics:         req.Topics,
 		Context:        req.Context,
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
@@ -505,6 +515,8 @@ type updateTicketReq struct {
 	Body           *string  `json:"body"`
 	AddLabels      []string `json:"add_labels"`
 	RemoveLabels   []string `json:"remove_labels"`
+	AddTopics      []string `json:"add_topics"`
+	RemoveTopics   []string `json:"remove_topics"`
 	AddWatchers    []string `json:"add_watchers"`
 	RemoveWatchers []string `json:"remove_watchers"`
 }
@@ -528,6 +540,8 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		Body:           req.Body,
 		AddLabels:      req.AddLabels,
 		RemoveLabels:   req.RemoveLabels,
+		AddTopics:      req.AddTopics,
+		RemoveTopics:   req.RemoveTopics,
 		AddWatchers:    req.AddWatchers,
 		RemoveWatchers: req.RemoveWatchers,
 		Actor:          actor,
@@ -828,12 +842,21 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var topics []string
+	for _, raw := range q["topic"] {
+		for _, part := range strings.Split(raw, ",") {
+			if t := model.NormalizeTopic(part); t != "" {
+				topics = append(topics, t)
+			}
+		}
+	}
 	incSelf := q.Get("include_self") == "1" || strings.EqualFold(q.Get("include_self"), "true")
 	ef := index.EventFilter{
 		ForProjects: forProjs,
 		IncludeSelf: incSelf,
 		Projects:    q["project"],
 		Watchers:    q["watcher"],
+		Topics:      topics,
 		Tickets:     q["ticket"],
 		Statuses:    q["status"],
 		Kinds:       q["kind"],
@@ -953,6 +976,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		status = "active"
 	}
 	kind := strings.TrimSpace(q.Get("kind"))
+	topic := model.NormalizeTopic(q.Get("topic"))
 	search := strings.TrimSpace(q.Get("q"))
 	window := index.NormalizeFlowWindow(q.Get("window"))
 
@@ -970,6 +994,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 	if kind != "" {
 		f.Kinds = []string{kind}
+	}
+	if topic != "" {
+		f.Topics = []string{topic}
 	}
 
 	tCounts := time.Now()
@@ -1117,6 +1144,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		SelectedProj:    proj,
 		SelectedStatus:  status,
 		SelectedKind:    kind,
+		SelectedTopic:   topic,
 		SelectedWindow:  window,
 		Query:           search,
 		Tickets:         rows,
@@ -1403,12 +1431,21 @@ func IsLoopbackAddr(bindAddr string) bool {
 
 func parseListFilter(r *http.Request, scopeProject string) (index.ListFilter, error) {
 	q := r.URL.Query()
+	var filterTopics []string
+	for _, raw := range q["topic"] {
+		for _, part := range strings.Split(raw, ",") {
+			if t := model.NormalizeTopic(part); t != "" {
+				filterTopics = append(filterTopics, t)
+			}
+		}
+	}
 	f := index.ListFilter{
 		Projects:    q["project"],
 		ProjectType: strings.ToLower(strings.TrimSpace(q.Get("type"))),
 		Statuses:    q["status"],
 		Kinds:       q["kind"],
 		Labels:      q["label"],
+		Topics:      filterTopics,
 		Reporter:    strings.TrimSpace(q.Get("reporter")),
 	}
 	if f.ProjectType != "" && !model.IsValidBoardType(f.ProjectType) {

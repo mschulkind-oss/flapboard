@@ -938,3 +938,106 @@ func TestListAttentionIncludesTargetedCommentOnResolvedTicket(t *testing.T) {
 		t.Fatalf("expected 0 attention items after ack, got %+v", items)
 	}
 }
+
+func TestCrossProjectTopicSubscriptionsFanOutAndReindex(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	// Two projects subscribe to the shared monorepo branch topic "forms/ms-dev"; a third does not.
+	if _, _, err := h.AdoptProject(AdoptProjectInput{
+		Slug:   "forms-qa",
+		Topics: []string{"#Forms/MS-Dev"},
+		Actor:  "project:forms-qa/agent",
+	}); err != nil {
+		t.Fatalf("adopt forms-qa: %v", err)
+	}
+	if _, _, err := h.AdoptProject(AdoptProjectInput{
+		Slug:   "forms-review",
+		Topics: []string{"forms/ms-dev"},
+		Actor:  "project:forms-review/agent",
+	}); err != nil {
+		t.Fatalf("adopt forms-review: %v", err)
+	}
+	if _, _, err := h.AdoptProject(AdoptProjectInput{
+		Slug:  "unrelated",
+		Actor: "project:unrelated/agent",
+	}); err != nil {
+		t.Fatalf("adopt unrelated: %v", err)
+	}
+
+	// Start a live ForProjects subscription for forms-review (no explicit --topic needed).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub, err := h.Subscribe(ctx, index.EventFilter{ForProjects: []string{"forms-review"}}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Cancel()
+
+	// forms-qa files a coordination ticket tagged with topic "forms/ms-dev".
+	tk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "forms-qa",
+		Kind:    "discussion",
+		Title:   "Untracking .tillr.toml on MS/dev",
+		Topics:  []string{"forms/ms-dev"},
+		Actor:   "project:forms-qa/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+
+	// Live SSE stream for forms-review receives the topic event!
+	select {
+	case ev := <-sub.Live:
+		if ev.TicketID != tk.ID || !slices.Contains(ev.Topics, "forms/ms-dev") {
+			t.Fatalf("unexpected live event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for subscribed topic event on forms-review")
+	}
+
+	// Persistent attention for forms-review surfaces topic_ticket; unrelated gets 0; author forms-qa gets 0.
+	items, err := h.ListAttention([]string{"forms-review"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention forms-review: %v", err)
+	}
+	if len(items) != 1 || items[0].TicketID != tk.ID || items[0].Reason != "topic_ticket" {
+		t.Fatalf("forms-review attention = %+v, want topic_ticket for %s", items, tk.ID)
+	}
+	if unItems, err := h.ListAttention([]string{"unrelated"}, false); err != nil || len(unItems) != 0 {
+		t.Fatalf("unrelated attention = %+v, err=%v, want empty", unItems, err)
+	}
+
+	// ListTickets --topic filters accurately and survives reindex.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	listed, err := h.ListTickets(index.ListFilter{Topics: []string{"forms/ms-dev"}})
+	if err != nil || len(listed) != 1 || listed[0].ID != tk.ID {
+		t.Fatalf("ListTickets(topic) after reindex = %+v, err=%v", listed, err)
+	}
+
+	// Acking clears topic_ticket attention for forms-review.
+	if _, err := h.AckTicket(tk.ID, "project:forms-review/agent", ""); err != nil {
+		t.Fatalf("AckTicket: %v", err)
+	}
+	if afterAck, err := h.ListAttention([]string{"forms-review"}, false); err != nil || len(afterAck) != 0 {
+		t.Fatalf("attention after ack = %+v, err=%v, want empty", afterAck, err)
+	}
+}

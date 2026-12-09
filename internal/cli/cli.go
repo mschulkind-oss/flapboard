@@ -501,8 +501,9 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	force := fs.Bool("force", false, "skip automatic pre-file duplicate/project check")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var labels, ctxPairs stringSlice
+	var labels, topics, ctxPairs stringSlice
 	fs.Var(&labels, "label", "label (repeatable)")
+	fs.Var(&topics, "topic", "cross-project topic/channel (repeatable)")
 	fs.Var(&ctxPairs, "context", "context key=val (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -540,6 +541,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		"priority": *priority,
 		"severity": *severity,
 		"labels":   []string(labels),
+		"topics":   []string(topics),
 		"context":  ctxMap,
 	}
 	if extSource != "" {
@@ -882,6 +884,9 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	if len(detail.Labels) > 0 {
 		_, _ = fmt.Fprintf(stdout, "Labels:   %s\n", strings.Join(detail.Labels, ", "))
 	}
+	if len(detail.Topics) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Topics:   %s\n", strings.Join(detail.Topics, ", "))
+	}
 	if detail.Body != "" {
 		_, _ = fmt.Fprintf(stdout, "\n%s\n", detail.Body)
 	}
@@ -930,16 +935,17 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 	updatedSince := fs.String("updated-since", "", "RFC3339 timestamp")
 	limit := fs.Int("limit", 0, "max results")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var projects, statuses, kinds, labels stringSlice
+	var projects, statuses, kinds, labels, topics stringSlice
 	fs.Var(&projects, "project", "project filter (repeatable)")
 	fs.Var(&statuses, "status", "status filter (repeatable)")
 	fs.Var(&kinds, "kind", "kind filter (repeatable)")
 	fs.Var(&labels, "label", "label filter (repeatable)")
+	fs.Var(&topics, "topic", "topic filter (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *boardType, *updatedSince, *limit)
+	q := buildFilterQuery(projects, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince, *limit)
 	c, err := newClient(*baseURL, *token, "")
 	if err != nil {
 		return err
@@ -975,11 +981,12 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 	updatedSince := fs.String("updated-since", "", "RFC3339 timestamp")
 	limit := fs.Int("limit", 0, "max results")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var projects, statuses, kinds, labels stringSlice
+	var projects, statuses, kinds, labels, topics stringSlice
 	fs.Var(&projects, "project", "project filter (repeatable)")
 	fs.Var(&statuses, "status", "status filter (repeatable)")
 	fs.Var(&kinds, "kind", "kind filter (repeatable)")
 	fs.Var(&labels, "label", "label filter (repeatable)")
+	fs.Var(&topics, "topic", "topic filter (repeatable)")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
@@ -987,7 +994,7 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 		query = strings.Join(fs.Args(), " ")
 	}
 
-	q := buildFilterQuery(projects, statuses, kinds, labels, *reporter, *boardType, *updatedSince, *limit)
+	q := buildFilterQuery(projects, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince, *limit)
 	q.Set("q", query)
 	c, err := newClient(*baseURL, *token, "")
 	if err != nil {
@@ -1028,9 +1035,11 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	body := fs.String("body", "", "new body")
 	bodyFile := fs.String("body-file", "", "read new body from file ('-' for stdin)")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var addLabels, rmLabels, addWatchers, rmWatchers stringSlice
+	var addLabels, rmLabels, addTopics, rmTopics, addWatchers, rmWatchers stringSlice
 	fs.Var(&addLabels, "add-label", "label to add (repeatable)")
 	fs.Var(&rmLabels, "remove-label", "label to remove (repeatable)")
+	fs.Var(&addTopics, "add-topic", "topic to add (repeatable)")
+	fs.Var(&rmTopics, "remove-topic", "topic to remove (repeatable)")
 	fs.Var(&addWatchers, "add-watcher", "watcher actor to add (repeatable)")
 	fs.Var(&rmWatchers, "remove-watcher", "watcher actor to remove (repeatable)")
 	if err := fs.Parse(flagArgs); err != nil {
@@ -1072,6 +1081,12 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(rmLabels) > 0 {
 		payload["remove_labels"] = []string(rmLabels)
 	}
+	if len(addTopics) > 0 {
+		payload["add_topics"] = []string(addTopics)
+	}
+	if len(rmTopics) > 0 {
+		payload["remove_topics"] = []string(rmTopics)
+	}
 	if len(addWatchers) > 0 {
 		payload["add_watchers"] = []string(addWatchers)
 	}
@@ -1110,9 +1125,10 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 	repo := fs.String("repo", "", "source repository URL or identifier")
 	fromInbox := fs.String("from-inbox", "", "FTS query to pull matching tickets from inbox")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var kinds, keywords, metaPairs stringSlice
+	var kinds, keywords, topics, metaPairs stringSlice
 	fs.Var(&kinds, "kind", "allowed ticket kind (repeatable)")
 	fs.Var(&keywords, "keyword", "searchable project keyword/topic (repeatable)")
+	fs.Var(&topics, "topic", "subscribe project to cross-project topic (repeatable)")
 	fs.Var(&metaPairs, "meta", "searchable key=value project metadata (repeatable)")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
@@ -1140,6 +1156,7 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 		"kinds":        []string(kinds),
 		"repo":         *repo,
 		"keywords":     []string(keywords),
+		"topics":       []string(topics),
 		"metadata":     metaMap,
 		"from_inbox":   *fromInbox,
 	}
@@ -1230,14 +1247,17 @@ func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	boardType := fs.String("type", "", "update board type (managed|external)")
 	displayName := fs.String("name", "", "updated display name")
 	description := fs.String("description", "", "updated description")
 	repo := fs.String("repo", "", "updated repository URL or identifier")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var kinds, addKeywords, removeKeywords, setMetaPairs, removeMeta stringSlice
+	var kinds, addKeywords, removeKeywords, addTopics, removeTopics, setMetaPairs, removeMeta stringSlice
 	fs.Var(&kinds, "kind", "replace allowed ticket kinds (repeatable)")
 	fs.Var(&addKeywords, "add-keyword", "add searchable keyword (repeatable)")
 	fs.Var(&removeKeywords, "remove-keyword", "remove searchable keyword (repeatable)")
+	fs.Var(&addTopics, "add-topic", "subscribe project to cross-project topic (repeatable)")
+	fs.Var(&removeTopics, "remove-topic", "unsubscribe project from topic (repeatable)")
 	fs.Var(&setMetaPairs, "meta", "set searchable key=value metadata (repeatable)")
 	fs.Var(&removeMeta, "remove-meta", "remove metadata key (repeatable)")
 	if err := fs.Parse(flagArgs); err != nil {
@@ -1253,6 +1273,8 @@ func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
 	payload := map[string]any{}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "type":
+			payload["type"] = *boardType
 		case "name":
 			payload["display_name"] = *displayName
 		case "description":
@@ -1268,6 +1290,12 @@ func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
 	}
 	if len(removeKeywords) > 0 {
 		payload["remove_keywords"] = []string(removeKeywords)
+	}
+	if len(addTopics) > 0 {
+		payload["add_topics"] = []string(addTopics)
+	}
+	if len(removeTopics) > 0 {
+		payload["remove_topics"] = []string(removeTopics)
 	}
 	if len(setMetaPairs) > 0 {
 		m, err := parseContextPairs(setMetaPairs)
@@ -1466,10 +1494,11 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	all := fs.Bool("all", false, "allow unscoped watch across all projects")
 	includeSelf := fs.Bool("include-self", false, "with --for, also emit events authored by your own duty projects")
 	asJSON := fs.Bool("json", false, "output NDJSON")
-	var forProjs, projects, watchers, tickets, statuses, kinds, types, excludeActors stringSlice
+	var forProjs, projects, watchers, topics, tickets, statuses, kinds, types, excludeActors stringSlice
 	fs.Var(&forProjs, "for", "responsible project slug (repeatable, or FLAPBOARD_FOR): catches up on pending attention first, then watches project + cross-project threads without self-echo")
 	fs.Var(&projects, "project", "project filter (repeatable)")
 	fs.Var(&watchers, "watcher", "watcher actor filter (repeatable; ORed with --project when both are given)")
+	fs.Var(&topics, "topic", "topic filter (repeatable)")
 	fs.Var(&tickets, "ticket", "ticket ID filter (repeatable)")
 	fs.Var(&statuses, "status", "status filter (repeatable)")
 	fs.Var(&kinds, "kind", "kind filter (repeatable)")
@@ -1480,8 +1509,8 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	}
 
 	dutyProjs := parseForProjects(forProjs)
-	if !*all && len(dutyProjs) == 0 && len(projects) == 0 && len(watchers) == 0 && len(tickets) == 0 {
-		return errors.New("watch requires a scope: pass --for <project>, --project, --watcher, --ticket, or --all")
+	if !*all && len(dutyProjs) == 0 && len(projects) == 0 && len(watchers) == 0 && len(topics) == 0 && len(tickets) == 0 {
+		return errors.New("watch requires a scope: pass --for <project>, --project, --watcher, --topic, --ticket, or --all")
 	}
 
 	c, err := newClient(*baseURL, *token, "")
@@ -1501,6 +1530,9 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	}
 	for _, v := range watchers {
 		q.Add("watcher", v)
+	}
+	for _, v := range topics {
+		q.Add("topic", v)
 	}
 	for _, v := range tickets {
 		q.Add("ticket", v)
@@ -1952,7 +1984,7 @@ func parseContextPairs(pairs []string) (map[string]string, error) {
 	return out, nil
 }
 
-func buildFilterQuery(projects, statuses, kinds, labels []string, reporter, boardType, updatedSince string, limit int) url.Values {
+func buildFilterQuery(projects, statuses, kinds, labels, topics []string, reporter, boardType, updatedSince string, limit int) url.Values {
 	q := url.Values{}
 	for _, v := range projects {
 		q.Add("project", v)
@@ -1965,6 +1997,9 @@ func buildFilterQuery(projects, statuses, kinds, labels []string, reporter, boar
 	}
 	for _, v := range labels {
 		q.Add("label", v)
+	}
+	for _, v := range topics {
+		q.Add("topic", v)
 	}
 	if reporter != "" {
 		q.Set("reporter", reporter)

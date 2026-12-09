@@ -234,6 +234,7 @@ type BoardData struct {
 	SelectedProj    string
 	SelectedStatus  string
 	SelectedKind    string
+	SelectedTopic   string
 	SelectedWindow  string
 	Query           string
 	Tickets         []BoardRow
