@@ -176,3 +176,49 @@ func TestExtractProjectMentions(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeEscapedNewlines(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "shell double-quoted markdown heading and list",
+			in:   `### Problem\nFirst paragraph.\n\n### Steps\n- one\n- two`,
+			want: "### Problem\nFirst paragraph.\n\n### Steps\n- one\n- two",
+		},
+		{
+			name: "preserves literal backslash-n inside inline backticks",
+			in:   "### Problem\\nUse `foo\\nbar` here.\\n\\nDone.",
+			want: "### Problem\nUse `foo\\nbar` here.\n\nDone.",
+		},
+		{
+			name: "leaves real multiline markdown untouched",
+			in:   "Line 1\nContains literal \\n on line 2.",
+			want: "Line 1\nContains literal \\n on line 2.",
+		},
+		{
+			name: "preserves escaped double backslash",
+			in:   `Path C:\\new\\name stays literal`,
+			want: `Path C:\\new\\name stays literal`,
+		},
+		{
+			name: "only backticked backslash-n stays unchanged",
+			in:   "Single line mentioning `\\n` only.",
+			want: "Single line mentioning `\\n` only.",
+		},
+		{
+			name: "handles crlf escapes",
+			in:   `Line 1\r\nLine 2`,
+			want: "Line 1\nLine 2",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeEscapedNewlines(tc.in); got != tc.want {
+				t.Fatalf("NormalizeEscapedNewlines(%q)\n got: %q\nwant: %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

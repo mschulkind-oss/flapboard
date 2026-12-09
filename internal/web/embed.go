@@ -431,6 +431,7 @@ func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, outgoing map[s
 // RenderMarkdown converts Markdown to safe HTML (goldmark omits raw HTML by default)
 // and auto-links Vantage/GitHub docs, commits, repos, and ticket IDs.
 func (r *Renderer) RenderMarkdown(src string, ctx LinkContext) template.HTML {
+	src = model.NormalizeEscapedNewlines(src)
 	var buf bytes.Buffer
 	if err := r.md.Convert([]byte(src), &buf); err != nil {
 		return template.HTML(template.HTMLEscapeString(src))

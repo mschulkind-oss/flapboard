@@ -1758,7 +1758,7 @@ func (c *apiClient) doJSON(method, path string, body any, idemKey string, out an
 
 func resolveBody(inline, filePath string, stdin io.Reader) (string, error) {
 	if filePath == "" {
-		return inline, nil
+		return model.NormalizeEscapedNewlines(inline), nil
 	}
 	if filePath == "-" {
 		b, err := io.ReadAll(io.LimitReader(stdin, model.MaxBodyBytes+1))

@@ -623,3 +623,61 @@ func ExtractProjectMentions(body string) []string {
 	}
 	return out
 }
+
+// NormalizeEscapedNewlines unescapes literal `\n` (and `\r\n`) sequences into real
+// newlines when text contains zero real newlines and has unescaped `\n` outside
+// Markdown inline backtick code spans. This rescues CLI callers that pass
+// double-quoted `--body "### Heading\nBody\n\n- item"` where the shell leaves
+// `\n` literal, without altering genuine multi-line Markdown or code spans.
+func NormalizeEscapedNewlines(s string) string {
+	if s == "" || strings.Contains(s, "\n") || !strings.Contains(s, `\n`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inBackticks := 0
+	changed := false
+	for i := 0; i < len(s); {
+		if s[i] == '`' {
+			j := i
+			for j < len(s) && s[j] == '`' {
+				j++
+			}
+			ticks := j - i
+			if inBackticks == 0 {
+				inBackticks = ticks
+			} else if ticks == inBackticks {
+				inBackticks = 0
+			}
+			b.WriteString(s[i:j])
+			i = j
+			continue
+		}
+		if inBackticks == 0 && s[i] == '\\' {
+			// Preserve escaped backslashes (e.g. `\\n` stays `\\n`).
+			if i+1 < len(s) && s[i+1] == '\\' {
+				b.WriteString(`\\`)
+				i += 2
+				continue
+			}
+			if i+3 < len(s) && s[i+1] == 'r' && s[i+2] == '\\' && s[i+3] == 'n' {
+				b.WriteByte('\n')
+				changed = true
+				i += 4
+				continue
+			}
+			if i+1 < len(s) && s[i+1] == 'n' {
+				b.WriteByte('\n')
+				changed = true
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
