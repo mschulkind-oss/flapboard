@@ -1,5 +1,32 @@
+name = "flapboard"
+description = "Proxy requests to Flapboard API"
+access = "call the Flapboard HTTP API"
+
+[[grants]]
+kind = "read"
+text = "read Flapboard data"
+requestable_by_default = true
+
+[settings.url]
+type = "string"
+scope = "user"
+description = "Upstream Flapboard URL"
+
+[settings.token_file]
+type = "string"
+scope = "user"
+description = "Host path to Flapboard bearer token"
+
+[settings.allowed_routes]
+type = "string_list"
+scope = "user"
+default = ["*"]
+
+[settings.allowed_methods]
+type = "string_list"
+scope = "user"
+default = ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"]
+
 [http_proxy]
+listen = "127.0.0.1:8311"
 caller_token = true
-allowed_methods = ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"]
-default_url = "http://127.0.0.1:8311"
-token_file = "~/.config/flapboard/token"

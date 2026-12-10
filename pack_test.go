@@ -40,41 +40,38 @@ func TestPackTOML(t *testing.T) {
 	}
 	var foundLoophole bool
 	for _, lp := range loopholes {
-		name, _ := lp["name"].(string)
-		lpPath, _ := lp["path"].(string)
-		if name == "flapboard" {
+		if _, hasPath := lp["path"]; hasPath {
+			t.Fatalf("pack.toml [[loophole]] must use \"from\", not \"path\"")
+		}
+		lpFrom, _ := lp["from"].(string)
+		if lpFrom == "loopholes/flapboard" {
 			foundLoophole = true
-			if lpPath != "loopholes/flapboard" {
-				t.Fatalf("pack.toml [[loophole]] path = %q, want %q", lpPath, "loopholes/flapboard")
-			}
-			manifest := filepath.Join(lpPath, "loophole.toml")
+			manifest := filepath.Join(lpFrom, "loophole.toml")
 			if _, err := os.Stat(manifest); err != nil {
 				t.Fatalf("loophole manifest %q missing: %v", manifest, err)
 			}
 		}
 	}
 	if !foundLoophole {
-		t.Fatalf("pack.toml [[loophole]] missing entry with name = %q", "flapboard")
+		t.Fatalf("pack.toml [[loophole]] missing entry with from = %q", "loopholes/flapboard")
 	}
 
 	envs, ok := doc.arrays["env"]
-	if !ok {
+	if !ok || len(envs) == 0 {
 		t.Fatalf("pack.toml missing [[env]]")
 	}
-	envServedBy := make(map[string]string)
-	for _, env := range envs {
-		name, _ := env["name"].(string)
-		servedBy, _ := env["served_by"].(string)
-		if name != "" {
-			envServedBy[name] = servedBy
-		}
+	if got, _ := envs[0]["served_by"].(string); got != "flapboard" {
+		t.Fatalf("pack.toml [[env]].served_by = %q, want %q", got, "flapboard")
 	}
-	for _, wantEnv := range []string{"FLAPBOARD_URL", "FLAPBOARD_TOKEN"} {
-		if got, exists := envServedBy[wantEnv]; !exists {
-			t.Fatalf("pack.toml [[env]] missing %q", wantEnv)
-		} else if got != "flapboard" {
-			t.Fatalf("pack.toml [[env]] %s served_by = %q, want %q", wantEnv, got, "flapboard")
-		}
+	envVars, ok := doc.tables["env.vars"]
+	if !ok {
+		t.Fatalf("pack.toml missing [env.vars] table")
+	}
+	if got, _ := envVars["FLAPBOARD_URL"].(string); got != "http://{listen}" {
+		t.Fatalf("pack.toml [env.vars].FLAPBOARD_URL = %q, want %q", got, "http://{listen}")
+	}
+	if got, _ := envVars["FLAPBOARD_TOKEN"].(string); got != "{caller_token}" {
+		t.Fatalf("pack.toml [env.vars].FLAPBOARD_TOKEN = %q, want %q", got, "{caller_token}")
 	}
 }
 
@@ -94,41 +91,47 @@ func TestFlapboardLoopholeTOML(t *testing.T) {
 		t.Fatalf("parse loopholes/flapboard/loophole.toml: %v", err)
 	}
 
-	hp, ok := doc.tables["http_proxy"]
-	if !ok {
-		t.Fatalf("loopholes/flapboard/loophole.toml missing [http_proxy] section")
+	if got, _ := doc.root["name"].(string); got != "flapboard" {
+		t.Fatalf("loophole.toml name = %q, want %q", got, "flapboard")
+	}
+	if grants, ok := doc.arrays["grants"]; !ok || len(grants) == 0 {
+		t.Fatalf("loophole.toml missing [[grants]]")
 	}
 
-	callerToken, ok := hp["caller_token"].(bool)
-	if !ok || !callerToken {
-		t.Fatalf("[http_proxy].caller_token = %#v, want true", hp["caller_token"])
+	for _, setting := range []string{"settings.url", "settings.token_file", "settings.allowed_routes", "settings.allowed_methods"} {
+		if _, ok := doc.tables[setting]; !ok {
+			t.Fatalf("loophole.toml missing [%s] section", setting)
+		}
 	}
 
 	wantMethods := []string{"GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"}
-	rawMethods, ok := hp["allowed_methods"].([]any)
+	rawMethods, ok := doc.tables["settings.allowed_methods"]["default"].([]any)
 	if !ok {
-		t.Fatalf("[http_proxy].allowed_methods = %#v, want string array", hp["allowed_methods"])
+		t.Fatalf("[settings.allowed_methods].default = %#v, want string array", doc.tables["settings.allowed_methods"]["default"])
 	}
 	gotMethods := make([]string, len(rawMethods))
 	for i, m := range rawMethods {
 		s, ok := m.(string)
 		if !ok {
-			t.Fatalf("[http_proxy].allowed_methods[%d] = %#v, want string", i, m)
+			t.Fatalf("[settings.allowed_methods].default[%d] = %#v, want string", i, m)
 		}
 		gotMethods[i] = s
 	}
 	if !slices.Equal(gotMethods, wantMethods) {
-		t.Fatalf("[http_proxy].allowed_methods = %v, want %v", gotMethods, wantMethods)
+		t.Fatalf("[settings.allowed_methods].default = %v, want %v", gotMethods, wantMethods)
 	}
 
-	if got, _ := hp["default_url"].(string); got != "http://127.0.0.1:8311" {
-		t.Fatalf("[http_proxy].default_url = %#v, want %q", hp["default_url"], "http://127.0.0.1:8311")
+	hp, ok := doc.tables["http_proxy"]
+	if !ok {
+		t.Fatalf("loopholes/flapboard/loophole.toml missing [http_proxy] section")
 	}
-
-	if got, _ := hp["token_file"].(string); got != "~/.config/flapboard/token" {
-		t.Fatalf("[http_proxy].token_file = %#v, want %q", hp["token_file"], "~/.config/flapboard/token")
+	if got, _ := hp["listen"].(string); got != "127.0.0.1:8311" {
+		t.Fatalf("[http_proxy].listen = %#v, want %q", hp["listen"], "127.0.0.1:8311")
 	}
-
+	callerToken, ok := hp["caller_token"].(bool)
+	if !ok || !callerToken {
+		t.Fatalf("[http_proxy].caller_token = %#v, want true", hp["caller_token"])
+	}
 	if _, hasHeaders := hp["headers"]; hasHeaders {
 		t.Fatalf("[http_proxy] must not define headers (cross-workspace ticketing must stay unrestricted)")
 	}

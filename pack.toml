@@ -12,13 +12,11 @@ build = 'GOMODCACHE="${GOMODCACHE:-${TMPDIR:-/tmp}/gomodcache}" GOCACHE="${GOCAC
 run = "bin/flapboard"
 
 [[loophole]]
-name = "flapboard"
-path = "loopholes/flapboard"
+from = "loopholes/flapboard"
 
 [[env]]
-name = "FLAPBOARD_URL"
 served_by = "flapboard"
 
-[[env]]
-name = "FLAPBOARD_TOKEN"
-served_by = "flapboard"
+[env.vars]
+FLAPBOARD_URL = "http://{listen}"
+FLAPBOARD_TOKEN = "{caller_token}"
