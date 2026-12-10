@@ -10,3 +10,15 @@ from = "."
 # Pass -trimpath so the compiled binary embeds no home/workspace paths.
 build = 'GOMODCACHE="${GOMODCACHE:-${TMPDIR:-/tmp}/gomodcache}" GOCACHE="${GOCACHE:-${TMPDIR:-/tmp}/gocache}" go build -trimpath -o bin/flapboard ./cmd/flapboard'
 run = "bin/flapboard"
+
+[[loophole]]
+name = "flapboard"
+path = "loopholes/flapboard"
+
+[[env]]
+name = "FLAPBOARD_URL"
+served_by = "flapboard"
+
+[[env]]
+name = "FLAPBOARD_TOKEN"
+served_by = "flapboard"

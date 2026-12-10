@@ -1,0 +1,5 @@
+[http_proxy]
+caller_token = true
+allowed_methods = ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"]
+default_url = "http://127.0.0.1:8311"
+token_file = "~/.config/flapboard/token"

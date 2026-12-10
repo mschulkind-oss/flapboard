@@ -86,7 +86,7 @@ To test uncommitted local edits in jails, point `yolo-jail` at your working chec
 path = "~/code/flapboard"
 ```
 
-*(Auth/transport currently uses `FLAPBOARD_URL` + `FLAPBOARD_TOKEN` / `FLAPBOARD_TOKEN_FILE`; see [`docs/yolo-jail-http-broker-request.md`](docs/yolo-jail-http-broker-request.md) for the planned `loopback-tls` loophole broker.)*
+The pack also ships a `yolo-jail` `[http_proxy]` loophole ([`loopholes/flapboard/loophole.toml`](loopholes/flapboard/loophole.toml)) wired into [`pack.toml`](pack.toml) to inject `FLAPBOARD_URL` and a per-jail `FLAPBOARD_TOKEN` (`caller_token = true`) without exposing `~/.config/flapboard/token` or injecting `X-Scope-Project` (so cross-workspace ticketing stays unrestricted). By default it proxies to `http://127.0.0.1:8311` with `~/.config/flapboard/token`.
 
 ### 3. Adopt projects, file, route, comment, and watch
 
