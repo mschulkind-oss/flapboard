@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	DefaultBindAddr = "127.0.0.1:8311"
+	DefaultBindAddr          = "127.0.0.1:8311"
+	DefaultWebAuthCookieName = "flapboard_web_token"
 )
 
 // Config holds the host daemon configuration (config.yaml).
@@ -31,6 +32,24 @@ type Config struct {
 	AllowProjects     []string                 `yaml:"allow_projects,omitempty"`
 	Tokens            []TokenEntry             `yaml:"tokens,omitempty"`
 	Projects          map[string]ProjectConfig `yaml:"projects,omitempty"`
+	WebAuth           WebAuthConfig            `yaml:"web_auth,omitempty"`
+}
+
+// WebAuthConfig configures optional read authentication for the embedded Web UI.
+// Disabled by default for backwards compatibility on loopback setups.
+type WebAuthConfig struct {
+	Enabled               bool     `yaml:"enabled,omitempty"`
+	CookieName            string   `yaml:"cookie_name,omitempty"`
+	TrustTailscaleHeader  bool     `yaml:"trust_tailscale_header,omitempty"`
+	TailscaleAllowedUsers []string `yaml:"tailscale_allowed_users,omitempty"`
+}
+
+// EffectiveCookieName returns the configured login cookie name or DefaultWebAuthCookieName.
+func (w WebAuthConfig) EffectiveCookieName() string {
+	if name := strings.TrimSpace(w.CookieName); name != "" {
+		return name
+	}
+	return DefaultWebAuthCookieName
 }
 
 // TokenEntry defines a named bearer token (inline or referenced from a 0600 file).
@@ -172,6 +191,16 @@ func Load(configPath string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", configPath, err)
 	}
 	cfg.ClientURL = strings.TrimSpace(cfg.ClientURL)
+	cfg.WebAuth.CookieName = strings.TrimSpace(cfg.WebAuth.CookieName)
+	if len(cfg.WebAuth.TailscaleAllowedUsers) > 0 {
+		cleaned := make([]string, 0, len(cfg.WebAuth.TailscaleAllowedUsers))
+		for _, u := range cfg.WebAuth.TailscaleAllowedUsers {
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		cfg.WebAuth.TailscaleAllowedUsers = cleaned
+	}
 	if cfg.BindAddr == "" {
 		cfg.BindAddr = cfg.EffectiveBindAddrs()[0]
 	}

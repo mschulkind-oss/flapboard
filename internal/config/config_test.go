@@ -136,3 +136,67 @@ db_path: flapboard.db
 		}
 	})
 }
+
+func TestWebAuthConfigLoadAndDefaults(t *testing.T) {
+	t.Run("default off when omitted", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		yamlBody := `bind_addr: 127.0.0.1:8311
+store_dir: store
+db_path: flapboard.db
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if loaded.WebAuth.Enabled {
+			t.Fatal("expected WebAuth.Enabled to default to false")
+		}
+		if loaded.WebAuth.TrustTailscaleHeader {
+			t.Fatal("expected WebAuth.TrustTailscaleHeader to default to false")
+		}
+		if got := loaded.WebAuth.EffectiveCookieName(); got != DefaultWebAuthCookieName {
+			t.Fatalf("EffectiveCookieName = %q, want %q", got, DefaultWebAuthCookieName)
+		}
+	})
+
+	t.Run("explicit web_auth options", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		yamlBody := `bind_addr: 127.0.0.1:8311
+store_dir: store
+db_path: flapboard.db
+web_auth:
+  enabled: true
+  cookie_name: " custom_cookie "
+  trust_tailscale_header: true
+  tailscale_allowed_users:
+    - " alice@example.com "
+    - ""
+    - "bob@github"
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !loaded.WebAuth.Enabled {
+			t.Fatal("expected WebAuth.Enabled = true")
+		}
+		if !loaded.WebAuth.TrustTailscaleHeader {
+			t.Fatal("expected WebAuth.TrustTailscaleHeader = true")
+		}
+		if got := loaded.WebAuth.EffectiveCookieName(); got != "custom_cookie" {
+			t.Fatalf("EffectiveCookieName = %q, want custom_cookie", got)
+		}
+		wantUsers := []string{"alice@example.com", "bob@github"}
+		if !reflect.DeepEqual(loaded.WebAuth.TailscaleAllowedUsers, wantUsers) {
+			t.Fatalf("TailscaleAllowedUsers = %v, want %v", loaded.WebAuth.TailscaleAllowedUsers, wantUsers)
+		}
+	})
+}

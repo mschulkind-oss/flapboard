@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1675,4 +1676,409 @@ func TestWebUISecurityHeaders(t *testing.T) {
 	if !strings.HasPrefix(line, ": connected") {
 		t.Errorf("GET /ui/events first line = %q, want prefix %q", line, ": connected")
 	}
+}
+
+func newTestServerWithWebAuth(t *testing.T, webAuth config.WebAuthConfig, readOnly bool) (*httptest.Server, string, *hub.Hub) {
+	t.Helper()
+	dir := t.TempDir()
+	token := "fb_test_secret_token"
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "test", Value: token}},
+		WebAuth:  webAuth,
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	srv, err := New(h, Options{
+		ReadOnly:          readOnly,
+		HeartbeatInterval: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, token, h
+}
+
+func seedWebAuthTicket(t *testing.T, ts *httptest.Server, token string) string {
+	t.Helper()
+	code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "project:alpha/agent", "", map[string]any{
+		"slug": "alpha",
+	})
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("adopt alpha status = %d", code)
+	}
+	code, raw := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:alpha/agent", "", map[string]any{
+		"project": "alpha",
+		"kind":    "bug",
+		"title":   "Web auth test ticket",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create ticket status = %d: %s", code, raw)
+	}
+	var created model.Ticket
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatalf("unmarshal ticket: %v", err)
+	}
+	return created.ID
+}
+
+func noRedirectClient(base *http.Client) *http.Client {
+	return &http.Client{
+		Transport: base.Transport,
+		Timeout:   base.Timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func TestWebAuthDefaultOffBackwardsCompatible(t *testing.T) {
+	ts, token, _ := newTestServerWithWebAuth(t, config.WebAuthConfig{}, false)
+	ticketID := seedWebAuthTicket(t, ts, token)
+	client := noRedirectClient(ts.Client())
+
+	for _, path := range []string{"/", "/tickets/" + ticketID, "/surveys", "/sidings", "/external"} {
+		resp, err := client.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200 when web_auth is off", path, resp.StatusCode)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/ui/events", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /ui/events: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /ui/events status = %d, want 200 when web_auth is off", resp.StatusCode)
+	}
+}
+
+func TestWebAuthRedirect401BearerAndCookieLogin(t *testing.T) {
+	ts, token, _ := newTestServerWithWebAuth(t, config.WebAuthConfig{
+		Enabled:    true,
+		CookieName: "fb_session",
+	}, true)
+
+	// Seed a ticket directly via hub since server is ReadOnly.
+	// Re-open or use non-readonly? Actually we can use a non-readonly server for seeding or test /tickets/INBOX-1.
+	// Wait: let's check with ReadOnly=true that POST /login still works, and use a ticket ID or non-readonly hub.
+	// Here let's test /tickets/ALPHA-1 on a non-readonly server and also test ReadOnly POST /login separately.
+	_ = ts
+	_ = token
+
+	tsRW, tokenRW, _ := newTestServerWithWebAuth(t, config.WebAuthConfig{
+		Enabled:    true,
+		CookieName: "fb_session",
+	}, false)
+	ticketID := seedWebAuthTicket(t, tsRW, tokenRW)
+	client := noRedirectClient(tsRW.Client())
+
+	protectedPages := []string{"/", "/tickets/" + ticketID, "/surveys", "/sidings", "/external"}
+	for _, path := range protectedPages {
+		resp, err := client.Get(tsRW.URL + path)
+		if err != nil {
+			t.Fatalf("unauthenticated GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("unauthenticated GET %s status = %d, want 302", path, resp.StatusCode)
+		}
+		loc := resp.Header.Get("Location")
+		if !strings.HasPrefix(loc, "/login?next=") {
+			t.Fatalf("unauthenticated GET %s Location = %q, want /login?next=...", path, loc)
+		}
+
+		// JSON Accept header yields 401 instead of redirect.
+		reqJSON, _ := http.NewRequest(http.MethodGet, tsRW.URL+path, nil)
+		reqJSON.Header.Set("Accept", "application/json")
+		respJSON, err := client.Do(reqJSON)
+		if err != nil {
+			t.Fatalf("unauthenticated JSON GET %s: %v", path, err)
+		}
+		_ = respJSON.Body.Close()
+		if respJSON.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated JSON GET %s status = %d, want 401", path, respJSON.StatusCode)
+		}
+	}
+
+	// /ui/events returns 401 when unauthenticated.
+	respSSE, err := client.Get(tsRW.URL + "/ui/events")
+	if err != nil {
+		t.Fatalf("unauthenticated GET /ui/events: %v", err)
+	}
+	_ = respSSE.Body.Close()
+	if respSSE.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /ui/events status = %d, want 401", respSSE.StatusCode)
+	}
+
+	// Tailscale-User-Login is ignored when trust_tailscale_header is false.
+	reqTS, _ := http.NewRequest(http.MethodGet, tsRW.URL+"/", nil)
+	reqTS.Header.Set("Tailscale-User-Login", "alice@example.com")
+	respTS, err := client.Do(reqTS)
+	if err != nil {
+		t.Fatalf("GET / with untrusted Tailscale header: %v", err)
+	}
+	_ = respTS.Body.Close()
+	if respTS.StatusCode != http.StatusFound {
+		t.Fatalf("GET / with untrusted Tailscale header status = %d, want 302", respTS.StatusCode)
+	}
+
+	// Static assets and GET /login remain accessible.
+	for _, pub := range []string{"/login", "/static/style.css", "/favicon.svg"} {
+		r, err := client.Get(tsRW.URL + pub)
+		if err != nil {
+			t.Fatalf("GET %s: %v", pub, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", pub, r.StatusCode)
+		}
+	}
+
+	// Bearer token grants access to all protected Web UI routes and /ui/events.
+	for _, path := range protectedPages {
+		req, _ := http.NewRequest(http.MethodGet, tsRW.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tokenRW)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("bearer GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("bearer GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+	}
+	ctxSSE, cancelSSE := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelSSE()
+	reqAuthSSE, _ := http.NewRequestWithContext(ctxSSE, http.MethodGet, tsRW.URL+"/ui/events", nil)
+	reqAuthSSE.Header.Set("Authorization", "Bearer "+tokenRW)
+	respAuthSSE, err := client.Do(reqAuthSSE)
+	if err != nil {
+		t.Fatalf("bearer GET /ui/events: %v", err)
+	}
+	_ = respAuthSSE.Body.Close()
+	if respAuthSSE.StatusCode != http.StatusOK {
+		t.Fatalf("bearer GET /ui/events status = %d, want 200", respAuthSSE.StatusCode)
+	}
+
+	// POST /login with wrong token returns 401.
+	badForm := url.Values{"token": {"wrong-token"}, "next": {"/surveys"}}
+	respBadLogin, err := client.PostForm(tsRW.URL+"/login", badForm)
+	if err != nil {
+		t.Fatalf("POST /login bad token: %v", err)
+	}
+	_ = respBadLogin.Body.Close()
+	if respBadLogin.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("POST /login bad token status = %d, want 401", respBadLogin.StatusCode)
+	}
+
+	// POST /login with valid token sets HttpOnly SameSite=Strict cookie and sanitizes open-redirect next.
+	evilForm := url.Values{"token": {tokenRW}, "next": {"//evil.example/phish"}}
+	respEvil, err := client.PostForm(tsRW.URL+"/login", evilForm)
+	if err != nil {
+		t.Fatalf("POST /login evil next: %v", err)
+	}
+	_ = respEvil.Body.Close()
+	if respEvil.StatusCode != http.StatusSeeOther || respEvil.Header.Get("Location") != "/" {
+		t.Fatalf("POST /login evil next = (%d, %q), want (303, /)", respEvil.StatusCode, respEvil.Header.Get("Location"))
+	}
+
+	goodForm := url.Values{"token": {tokenRW}, "next": {"/surveys"}}
+	respLogin, err := client.PostForm(tsRW.URL+"/login", goodForm)
+	if err != nil {
+		t.Fatalf("POST /login good token: %v", err)
+	}
+	_ = respLogin.Body.Close()
+	if respLogin.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /login status = %d, want 303", respLogin.StatusCode)
+	}
+	if gotLoc := respLogin.Header.Get("Location"); gotLoc != "/surveys" {
+		t.Fatalf("POST /login Location = %q, want /surveys", gotLoc)
+	}
+
+	var sessionCookie *http.Cookie
+	for _, c := range respLogin.Cookies() {
+		if c.Name == "fb_session" {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatal("expected fb_session cookie to be set")
+	}
+	if !sessionCookie.HttpOnly {
+		t.Error("expected session cookie HttpOnly=true")
+	}
+	if sessionCookie.SameSite != http.SameSiteStrictMode {
+		t.Errorf("expected session cookie SameSite=Strict, got %v", sessionCookie.SameSite)
+	}
+	if sessionCookie.Path != "/" {
+		t.Errorf("expected session cookie Path=/, got %q", sessionCookie.Path)
+	}
+
+	// Cookie grants access to protected pages and /ui/events.
+	for _, path := range protectedPages {
+		req, _ := http.NewRequest(http.MethodGet, tsRW.URL+path, nil)
+		req.AddCookie(sessionCookie)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("cookie GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("cookie GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+	}
+
+	ctxCookieSSE, cancelCookieSSE := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelCookieSSE()
+	reqCookieSSE, _ := http.NewRequestWithContext(ctxCookieSSE, http.MethodGet, tsRW.URL+"/ui/events", nil)
+	reqCookieSSE.AddCookie(sessionCookie)
+	respCookieSSE, err := client.Do(reqCookieSSE)
+	if err != nil {
+		t.Fatalf("cookie GET /ui/events: %v", err)
+	}
+	br := bufio.NewReader(respCookieSSE.Body)
+	line, err := br.ReadString('\n')
+	_ = respCookieSSE.Body.Close()
+	if err != nil || !strings.Contains(line, ": connected") {
+		t.Fatalf("cookie GET /ui/events first line = %q (err=%v), want : connected", line, err)
+	}
+
+	// POST /logout clears cookie.
+	reqLogout, _ := http.NewRequest(http.MethodPost, tsRW.URL+"/logout", nil)
+	reqLogout.AddCookie(sessionCookie)
+	respLogout, err := client.Do(reqLogout)
+	if err != nil {
+		t.Fatalf("POST /logout: %v", err)
+	}
+	_ = respLogout.Body.Close()
+	if respLogout.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /logout status = %d, want 303", respLogout.StatusCode)
+	}
+	var cleared *http.Cookie
+	for _, c := range respLogout.Cookies() {
+		if c.Name == "fb_session" {
+			cleared = c
+			break
+		}
+	}
+	if cleared == nil || cleared.MaxAge >= 0 {
+		t.Fatalf("expected cleared fb_session cookie with MaxAge < 0, got %+v", cleared)
+	}
+
+	// ReadOnly server still allows POST /login.
+	roClient := noRedirectClient(ts.Client())
+	respRO, err := roClient.PostForm(ts.URL+"/login", url.Values{"token": {token}, "next": {"/"}})
+	if err != nil {
+		t.Fatalf("ReadOnly POST /login: %v", err)
+	}
+	_ = respRO.Body.Close()
+	if respRO.StatusCode != http.StatusSeeOther {
+		t.Fatalf("ReadOnly POST /login status = %d, want 303", respRO.StatusCode)
+	}
+}
+
+func TestWebAuthTrustedTailscaleHeader(t *testing.T) {
+	t.Run("any non-empty Tailscale-User-Login when allowlist empty", func(t *testing.T) {
+		ts, token, _ := newTestServerWithWebAuth(t, config.WebAuthConfig{
+			Enabled:              true,
+			TrustTailscaleHeader: true,
+		}, false)
+		ticketID := seedWebAuthTicket(t, ts, token)
+		client := noRedirectClient(ts.Client())
+
+		// Missing header is rejected.
+		respNoHdr, err := client.Get(ts.URL + "/")
+		if err != nil {
+			t.Fatalf("GET / without header: %v", err)
+		}
+		_ = respNoHdr.Body.Close()
+		if respNoHdr.StatusCode != http.StatusFound {
+			t.Fatalf("GET / without header status = %d, want 302", respNoHdr.StatusCode)
+		}
+
+		// With Tailscale-User-Login header, Web UI routes and /ui/events succeed.
+		for _, path := range []string{"/", "/tickets/" + ticketID, "/surveys", "/sidings", "/external"} {
+			req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+			req.Header.Set("Tailscale-User-Login", "alice@example.com")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("Tailscale GET %s: %v", path, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("Tailscale GET %s status = %d, want 200", path, resp.StatusCode)
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		reqSSE, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/ui/events", nil)
+		reqSSE.Header.Set("Tailscale-User-Login", "alice@example.com")
+		respSSE, err := client.Do(reqSSE)
+		if err != nil {
+			t.Fatalf("Tailscale GET /ui/events: %v", err)
+		}
+		_ = respSSE.Body.Close()
+		if respSSE.StatusCode != http.StatusOK {
+			t.Fatalf("Tailscale GET /ui/events status = %d, want 200", respSSE.StatusCode)
+		}
+	})
+
+	t.Run("restricted by tailscale_allowed_users", func(t *testing.T) {
+		ts, _, _ := newTestServerWithWebAuth(t, config.WebAuthConfig{
+			Enabled:               true,
+			TrustTailscaleHeader:  true,
+			TailscaleAllowedUsers: []string{"alice@example.com"},
+		}, false)
+		client := noRedirectClient(ts.Client())
+
+		// Disallowed user is rejected.
+		reqBob, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+		reqBob.Header.Set("Tailscale-User-Login", "bob@example.com")
+		respBob, err := client.Do(reqBob)
+		if err != nil {
+			t.Fatalf("GET / bob: %v", err)
+		}
+		_ = respBob.Body.Close()
+		if respBob.StatusCode != http.StatusFound {
+			t.Fatalf("GET / bob status = %d, want 302", respBob.StatusCode)
+		}
+
+		// Allowed user (case-insensitive) succeeds.
+		reqAlice, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+		reqAlice.Header.Set("Tailscale-User-Login", "ALICE@example.com")
+		respAlice, err := client.Do(reqAlice)
+		if err != nil {
+			t.Fatalf("GET / alice: %v", err)
+		}
+		_ = respAlice.Body.Close()
+		if respAlice.StatusCode != http.StatusOK {
+			t.Fatalf("GET / alice status = %d, want 200", respAlice.StatusCode)
+		}
+	})
 }

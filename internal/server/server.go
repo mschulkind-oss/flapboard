@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -118,6 +120,10 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) readOnlyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if s.webAuthEnabled() && r.Method == http.MethodPost && (r.URL.Path == "/login" || r.URL.Path == "/logout") {
+				next.ServeHTTP(w, r)
+				return
+			}
 			writeError(w, http.StatusForbidden, "read_only", "server is running in read-only mode")
 			return
 		}
@@ -234,15 +240,23 @@ func (s *Server) registerRoutes() {
 		webRoute := func(pattern string, fn http.HandlerFunc) {
 			s.mux.Handle(pattern, webSecurityHeaders(fn))
 		}
-		webRoute("GET /{$}", s.handleWebBoard)
-		webRoute("GET /surveys", s.handleWebSurveys)
-		webRoute("GET /sidings", s.handleWebExternal)
-		webRoute("GET /external", s.handleWebExternal)
-		webRoute("GET /tickets/{id}", s.handleWebTicket)
+		protectedWebRoute := func(pattern string, fn http.HandlerFunc, isSSE bool) {
+			s.mux.Handle(pattern, webSecurityHeaders(s.requireWebAuth(fn, isSSE)))
+		}
+		protectedWebRoute("GET /{$}", s.handleWebBoard, false)
+		protectedWebRoute("GET /surveys", s.handleWebSurveys, false)
+		protectedWebRoute("GET /sidings", s.handleWebExternal, false)
+		protectedWebRoute("GET /external", s.handleWebExternal, false)
+		protectedWebRoute("GET /tickets/{id}", s.handleWebTicket, false)
 		webRoute("GET /static/style.css", s.handleWebCSS)
 		webRoute("GET /favicon.svg", s.handleWebFavicon)
 		webRoute("GET /static/favicon.svg", s.handleWebFavicon)
-		webRoute("GET /ui/events", s.handleWebEvents)
+		protectedWebRoute("GET /ui/events", s.handleWebEvents, true)
+		if s.webAuthEnabled() {
+			webRoute("GET /login", s.handleWebLoginGet)
+			webRoute("POST /login", s.handleWebLoginPost)
+			webRoute("POST /logout", s.handleWebLogout)
+		}
 	}
 }
 
@@ -272,6 +286,200 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) webAuthEnabled() bool {
+	if s.hub == nil {
+		return false
+	}
+	cfg := s.hub.Config()
+	return cfg != nil && cfg.WebAuth.Enabled
+}
+
+func (s *Server) webAuthCookieName() string {
+	if s.hub != nil {
+		if cfg := s.hub.Config(); cfg != nil {
+			return cfg.WebAuth.EffectiveCookieName()
+		}
+	}
+	return config.DefaultWebAuthCookieName
+}
+
+func (s *Server) isWebAuthenticated(r *http.Request) bool {
+	if !s.webAuthEnabled() {
+		return true
+	}
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if config.MatchToken(tok, s.tokens) {
+			return true
+		}
+	}
+	if c, err := r.Cookie(s.webAuthCookieName()); err == nil {
+		if config.MatchToken(strings.TrimSpace(c.Value), s.tokens) {
+			return true
+		}
+	}
+	cfg := s.hub.Config()
+	if cfg != nil && cfg.WebAuth.TrustTailscaleHeader {
+		if login := strings.TrimSpace(r.Header.Get("Tailscale-User-Login")); login != "" {
+			if len(cfg.WebAuth.TailscaleAllowedUsers) == 0 {
+				return true
+			}
+			for _, allowed := range cfg.WebAuth.TailscaleAllowedUsers {
+				if strings.EqualFold(login, strings.TrimSpace(allowed)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func prefersJSON(r *http.Request) bool {
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	return strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html")
+}
+
+func sanitizeNextPath(next string) string {
+	next = strings.TrimSpace(next)
+	if next == "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.HasPrefix(next, `/\`) {
+		return "/"
+	}
+	return next
+}
+
+func (s *Server) requireWebAuth(next http.Handler, isSSE bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.isWebAuthenticated(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isSSE || prefersJSON(r) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		nextPath := sanitizeNextPath(r.URL.RequestURI())
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(nextPath), http.StatusFound)
+	})
+}
+
+func (s *Server) handleWebLoginGet(w http.ResponseWriter, r *http.Request) {
+	nextPath := sanitizeNextPath(r.URL.Query().Get("next"))
+	if s.isWebAuthenticated(r) {
+		http.Redirect(w, r, nextPath, http.StatusFound)
+		return
+	}
+	s.renderWebLogin(w, http.StatusOK, nextPath, "")
+}
+
+func (s *Server) handleWebLoginPost(w http.ResponseWriter, r *http.Request) {
+	var token, nextPath string
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(ct, "application/json") {
+		var body struct {
+			Token string `json:"token"`
+			Next  string `json:"next"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", "invalid request body")
+			return
+		}
+		token = strings.TrimSpace(body.Token)
+		nextPath = sanitizeNextPath(body.Next)
+	} else {
+		if err := r.ParseForm(); err != nil {
+			s.renderWebLogin(w, http.StatusBadRequest, "/", "Invalid form submission.")
+			return
+		}
+		token = strings.TrimSpace(r.FormValue("token"))
+		nextPath = sanitizeNextPath(r.FormValue("next"))
+	}
+
+	if !config.MatchToken(token, s.tokens) {
+		if prefersJSON(r) || strings.Contains(ct, "application/json") {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer token")
+			return
+		}
+		s.renderWebLogin(w, http.StatusUnauthorized, nextPath, "Invalid token.")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.webAuthCookieName(),
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+	})
+	w.Header().Set("Cache-Control", "no-store")
+
+	if prefersJSON(r) || strings.Contains(ct, "application/json") {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+		return
+	}
+	http.Redirect(w, r, nextPath, http.StatusSeeOther)
+}
+
+func (s *Server) handleWebLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.webAuthCookieName(),
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) renderWebLogin(w http.ResponseWriter, status int, nextPath, errMsg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+
+	errBlock := ""
+	if errMsg != "" {
+		errBlock = `<p class="login-error" role="alert">` + html.EscapeString(errMsg) + `</p>`
+	}
+	_, _ = fmt.Fprintf(w, `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>flapboard — Sign in</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #111318; color: #e6e8ec; margin: 0; display: grid; place-items: center; min-height: 100vh; }
+  .login-card { background: #191d24; border: 1px solid #2b313c; border-radius: 8px; padding: 2rem; width: 100%%; max-width: 360px; box-sizing: border-box; }
+  h1 { margin: 0 0 0.5rem; font-size: 1.25rem; }
+  p.sub { margin: 0 0 1.25rem; color: #9aa3b2; font-size: 0.9rem; }
+  .login-error { background: #3b181d; border: 1px solid #7f2934; color: #ffb4bc; padding: 0.6rem 0.75rem; border-radius: 6px; font-size: 0.875rem; margin: 0 0 1rem; }
+  label { display: block; font-size: 0.85rem; color: #c5cbd6; margin-bottom: 0.4rem; }
+  input[type="password"] { width: 100%%; box-sizing: border-box; padding: 0.6rem 0.75rem; border-radius: 6px; border: 1px solid #353c49; background: #0f1216; color: #e6e8ec; font-size: 0.95rem; margin-bottom: 1rem; }
+  button { width: 100%%; padding: 0.65rem 1rem; border: 0; border-radius: 6px; background: #f59e0b; color: #111318; font-weight: 600; font-size: 0.95rem; cursor: pointer; }
+  button:hover { background: #fbbf24; }
+</style>
+</head>
+<body>
+  <main class="login-card">
+    <h1>flapboard</h1>
+    <p class="sub">Enter a bearer token to view the board.</p>
+    %s
+    <form method="post" action="/login">
+      <input type="hidden" name="next" value="%s">
+      <label for="token">Bearer token</label>
+      <input id="token" name="token" type="password" autocomplete="current-password" required autofocus>
+      <button type="submit">Sign in</button>
+    </form>
+  </main>
+</body>
+</html>
+`, errBlock, html.EscapeString(nextPath))
 }
 
 func (s *Server) scopeProject(r *http.Request) string {

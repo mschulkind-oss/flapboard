@@ -130,6 +130,24 @@ flapboard reindex   # Rebuild SQLite + FTS5 from canonical Markdown files
 flapboard doctor    # Verify config, store, token permissions, and SQLite/FTS5 health
 ```
 
+### 5. Optional Web UI read authentication (`web_auth`)
+
+By default, the embedded read-only Web UI requires no authentication so local loopback setups work out of the box. To require read authentication on Web UI routes (`/`, `/tickets/{id}`, `/surveys`, `/sidings`, `/external`, and `/ui/events`), enable `web_auth` in `~/.config/flapboard/config.yaml`:
+
+```yaml
+web_auth:
+  enabled: true
+  cookie_name: flapboard_web_token   # optional (default: flapboard_web_token)
+  trust_tailscale_header: false      # optional: trust Tailscale-User-Login from a Tailscale proxy
+  tailscale_allowed_users:           # optional allowlist when trust_tailscale_header is true
+    - alice@example.com
+```
+
+When `web_auth.enabled` is `true`, unauthenticated page requests redirect to `/login` (and `/ui/events` or JSON requests return `401 Unauthorized`). Two authentication modes are supported:
+
+- **Bearer token / login cookie:** Pass `Authorization: Bearer <token>` on requests, or submit a configured token at `/login` to receive an `HttpOnly`, `SameSite=Strict` login cookie (`POST /logout` clears it).
+- **Trusted Tailscale identity header:** When `trust_tailscale_header: true` is explicitly enabled (for example, behind Tailscale Serve), a non-empty `Tailscale-User-Login` header authenticates the request. If `tailscale_allowed_users` is non-empty, the header must match one of the listed users.
+
 ## Development
 
 ```bash
