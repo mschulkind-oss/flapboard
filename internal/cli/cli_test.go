@@ -1415,9 +1415,19 @@ func TestCLISurveyTargetingWakeScorecardAndWebUI(t *testing.T) {
 		t.Fatalf("gamma should still have survey_requested: %q", gammaAtt)
 	}
 
+	// Verify zero cross-wake storm: when gamma later responds, alpha must NOT be woken again!
+	time.Sleep(1100 * time.Millisecond)
+	if rc, _, e := runCLI("comment", "TILLR-1", "--body", "Gamma feedback here", "--as", "project:gamma/agent"); rc != 0 {
+		t.Fatalf("gamma comment failed: %s", e)
+	}
+	_, alphaAttAfterGamma, _ := runCLI("attention", "--for", "alpha")
+	if strings.Contains(alphaAttAfterGamma, "TILLR-1") {
+		t.Fatalf("survey respondent alpha was cross-woken by gamma's response: %q", alphaAttAfterGamma)
+	}
+
 	// flapboard show renders the Responded / Acked / Pending scorecard.
 	_, showOut, _ := runCLI("show", "TILLR-1")
-	for _, want := range []string{"1 responded · 1 acked · 1 pending", "Responded: alpha", "Acked:     beta", "Pending:   gamma"} {
+	for _, want := range []string{"2 responded · 1 acked · 0 pending", "Responded: alpha, gamma", "Acked:     beta"} {
 		if !strings.Contains(showOut, want) {
 			t.Fatalf("show missing %q:\n%s", want, showOut)
 		}
@@ -1431,7 +1441,7 @@ func TestCLISurveyTargetingWakeScorecardAndWebUI(t *testing.T) {
 	defer resp.Body.Close()
 	bodyBytes, _ := io.ReadAll(resp.Body)
 	html := string(bodyBytes)
-	for _, want := range []string{"Survey Scorecard", "Responded", "Acked (no feedback)", "Pending"} {
+	for _, want := range []string{"Survey Scorecard", "Responded", "Acked (no feedback)"} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("Web UI /tickets/TILLR-1 missing %q", want)
 		}

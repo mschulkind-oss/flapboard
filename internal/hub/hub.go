@@ -627,7 +627,15 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		}
 	}
 
-	updated, comment, err := h.store.AddCommentWithOptions(existing.ID, in.Actor, in.Body, in.ParentID, targets, !in.NoWatch, extraWatchers)
+	autoWatch := !in.NoWatch
+	if autoWatch && len(existing.Targets) > 0 {
+		actorProj := model.CanonicalProject(in.Actor)
+		if actorProj != "" && actorProj != existing.Project && slices.Contains(existing.Targets, actorProj) {
+			autoWatch = false
+		}
+	}
+
+	updated, comment, err := h.store.AddCommentWithOptions(existing.ID, in.Actor, in.Body, in.ParentID, targets, autoWatch, extraWatchers)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, err
 	}

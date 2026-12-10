@@ -1943,7 +1943,10 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 	}
 
 	// 4. Unanswered reply in a conversation P participates in or watches.
-	if participated {
+	// On targeted surveys, other respondents' answers must not cross-wake P
+	// (explicit --to/@P mentions still wake P via step 1).
+	isSurveyTarget := len(t.Targets) > 0 && slices.Contains(t.Targets, p) && t.Project != p && reporterProj != p
+	if participated && !isSurveyTarget {
 		var latestReply *model.Comment
 		for i := range comments {
 			c := &comments[i]
