@@ -1303,6 +1303,16 @@ func TestCLIErgonomicsUpdateCommentSlugStatusPreflightAndKindAlias(t *testing.T)
 		t.Fatalf("expected non-zero invalid status error, got rc=%d err=%q", rc, e)
 	}
 
+	// FLAPBOARD-26: --all lists every status; combining with --status is an error.
+	rc, listOut, e = runCLI("list", "--project", "waykeeper", "--all")
+	if rc != 0 || !strings.Contains(listOut, "WAYKEEPER-1") {
+		t.Fatalf("list --all failed: rc=%d out=%q err=%q", rc, listOut, e)
+	}
+	rc, _, e = runCLI("list", "--project", "waykeeper", "--all", "--status", "open")
+	if rc == 0 || !strings.Contains(e, "cannot combine --all with --status") {
+		t.Fatalf("expected --all/--status conflict error, got rc=%d err=%q", rc, e)
+	}
+
 	// FLAPBOARD-17: pre-file check does NOT block on resolved tickets (prints informational note only).
 	if rc, _, e := runCLI("update", "WAYKEEPER-1", "--status", "resolved", "--as", "project:waykeeper/agent"); rc != 0 {
 		t.Fatalf("resolve WAYKEEPER-1 failed: %s", e)

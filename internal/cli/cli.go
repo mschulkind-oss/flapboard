@@ -1283,8 +1283,12 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 	fs.Var(&kinds, "kind", "kind filter (repeatable)")
 	fs.Var(&labels, "label", "label filter (repeatable)")
 	fs.Var(&topics, "topic", "topic filter (repeatable)")
+	all := fs.Bool("all", false, "include tickets of all statuses (default behavior when --status is omitted)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *all && len(statuses) > 0 {
+		return errors.New("cannot combine --all with --status")
 	}
 
 	q := buildFilterQuery(projects, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince, *limit)
