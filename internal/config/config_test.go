@@ -313,3 +313,78 @@ db_path: flapboard.db
 		}
 	})
 }
+
+func TestScopedTokensConfig(t *testing.T) {
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "alpha.tok")
+	if err := os.WriteFile(tokFile, []byte("fb_alpha_file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlBody := `
+allow_projects:
+  - alpha
+  - beta
+tokens:
+  - name: admin
+    value: fb_admin
+  - name: alpha-jail
+    file: alpha.tok
+    project: ALPHA
+  - name: multi-jail
+    value: fb_multi
+    projects:
+      - " beta "
+      - alpha
+      - BETA
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	resolved, err := cfg.ResolveTokenScopes()
+	if err != nil {
+		t.Fatalf("ResolveTokenScopes: %v", err)
+	}
+	if len(resolved) != 3 {
+		t.Fatalf("len(resolved) = %d, want 3", len(resolved))
+	}
+
+	tok, ok := MatchTokenScope("fb_admin", resolved)
+	if !ok || len(tok.Projects) != 0 {
+		t.Fatalf("admin token = %+v (ok=%v), want unscoped", tok, ok)
+	}
+	tok, ok = MatchTokenScope("fb_alpha_file", resolved)
+	if !ok || !reflect.DeepEqual(tok.Projects, []string{"alpha"}) {
+		t.Fatalf("alpha token = %+v (ok=%v), want [alpha]", tok, ok)
+	}
+	tok, ok = MatchTokenScope("fb_multi", resolved)
+	if !ok || !reflect.DeepEqual(tok.Projects, []string{"beta", "alpha"}) {
+		t.Fatalf("multi token = %+v (ok=%v), want [beta alpha]", tok, ok)
+	}
+	if _, ok := MatchTokenScope("wrong", resolved); ok {
+		t.Fatal("unexpected match for invalid token")
+	}
+
+	t.Run("validation errors", func(t *testing.T) {
+		badSlug := &Config{Tokens: []TokenEntry{{Name: "bad", Value: "v", Project: "Not Valid!"}}}
+		if err := badSlug.ValidateTokens(); err == nil {
+			t.Error("expected error for invalid slug")
+		}
+		emptyProjects := &Config{Tokens: []TokenEntry{{Name: "empty", Value: "v", Projects: []string{"  "}}}}
+		if err := emptyProjects.ValidateTokens(); err == nil {
+			t.Error("expected error for whitespace-only projects")
+		}
+		disallowed := &Config{
+			AllowProjects: []string{"alpha"},
+			Tokens:        []TokenEntry{{Name: "other", Value: "v", Project: "beta"}},
+		}
+		if err := disallowed.ValidateTokens(); err == nil {
+			t.Error("expected error for project outside allow_projects")
+		}
+	})
+}

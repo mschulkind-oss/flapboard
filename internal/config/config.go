@@ -57,10 +57,62 @@ func (w WebAuthConfig) EffectiveCookieName() string {
 }
 
 // TokenEntry defines a named bearer token (inline or referenced from a 0600 file).
+// Project and Projects optionally bind the token to one or more project slugs;
+// tokens with neither are unscoped (legacy behavior).
 type TokenEntry struct {
-	Name  string `yaml:"name"`
-	File  string `yaml:"file,omitempty"`
-	Value string `yaml:"value,omitempty"`
+	Name     string   `yaml:"name"`
+	File     string   `yaml:"file,omitempty"`
+	Value    string   `yaml:"value,omitempty"`
+	Project  string   `yaml:"project,omitempty"`
+	Projects []string `yaml:"projects,omitempty"`
+}
+
+// Scoped reports whether the token entry sets project or projects.
+func (e TokenEntry) Scoped() bool {
+	return strings.TrimSpace(e.Project) != "" || len(e.Projects) > 0
+}
+
+// BoundProjects returns the token's normalized (lowercase, trimmed, deduplicated)
+// bound project slugs, or nil when the token is unscoped.
+func (e TokenEntry) BoundProjects() []string {
+	var out []string
+	for _, raw := range append([]string{e.Project}, e.Projects...) {
+		p := strings.ToLower(strings.TrimSpace(raw))
+		if p == "" || slices.Contains(out, p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// ResolvedToken is a resolved bearer token value with its optional bound project slugs (nil = unscoped).
+type ResolvedToken struct {
+	Name     string
+	Value    string
+	Projects []string
+}
+
+// ValidateTokens checks token entry scope fields (slug format and allow_projects membership).
+func (c *Config) ValidateTokens() error {
+	if c == nil {
+		return nil
+	}
+	for _, e := range c.Tokens {
+		if !e.Scoped() {
+			continue
+		}
+		bound := e.BoundProjects()
+		if len(bound) == 0 {
+			return fmt.Errorf("token %q: project/projects must contain at least one non-empty slug", e.Name)
+		}
+		for _, p := range bound {
+			if err := c.ValidateProject(p); err != nil {
+				return fmt.Errorf("token %q: %w", e.Name, err)
+			}
+		}
+	}
+	return nil
 }
 
 // ProjectConfig holds optional per-project overrides such as custom ticket kinds and link targets.
@@ -284,23 +336,58 @@ func (c *Config) ValidateProject(project string) error {
 
 // ResolveTokens loads all configured bearer token values (from inline values and files).
 func (c *Config) ResolveTokens() ([]string, error) {
-	var out []string
+	resolved, err := c.ResolveTokenScopes()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(resolved))
+	for _, t := range resolved {
+		out = append(out, t.Value)
+	}
+	return out, nil
+}
+
+// ResolveTokenScopes loads all configured bearer token values together with their bound projects.
+func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
+	if err := c.ValidateTokens(); err != nil {
+		return nil, err
+	}
+	var out []ResolvedToken
 	for _, entry := range c.Tokens {
+		bound := entry.BoundProjects()
 		if entry.Value != "" {
-			out = append(out, strings.TrimSpace(entry.Value))
+			if v := strings.TrimSpace(entry.Value); v != "" {
+				out = append(out, ResolvedToken{Name: entry.Name, Value: v, Projects: bound})
+			}
 		}
 		if entry.File != "" {
 			b, err := os.ReadFile(entry.File)
 			if err != nil {
 				return nil, fmt.Errorf("read token %q (%s): %w", entry.Name, entry.File, err)
 			}
-			v := strings.TrimSpace(string(b))
-			if v != "" {
-				out = append(out, v)
+			if v := strings.TrimSpace(string(b)); v != "" {
+				out = append(out, ResolvedToken{Name: entry.Name, Value: v, Projects: bound})
 			}
 		}
 	}
 	return out, nil
+}
+
+// MatchTokenScope performs constant-time comparison of candidate against tokens
+// (checking all entries) and returns the matching ResolvedToken.
+func MatchTokenScope(candidate string, tokens []ResolvedToken) (ResolvedToken, bool) {
+	var found ResolvedToken
+	ok := false
+	if candidate == "" {
+		return found, false
+	}
+	cb := []byte(candidate)
+	for _, t := range tokens {
+		if subtle.ConstantTimeCompare(cb, []byte(t.Value)) == 1 && !ok {
+			found, ok = t, true
+		}
+	}
+	return found, ok
 }
 
 // MatchToken performs constant-time comparison of candidate against validTokens.

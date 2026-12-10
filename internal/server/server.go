@@ -51,7 +51,8 @@ type Options struct {
 type Server struct {
 	hub            *hub.Hub
 	opts           Options
-	tokens         []string
+	tokens         []config.ResolvedToken
+	tokenValues    []string
 	hostAllowlist  *config.HostAllowlist
 	web            *web.Renderer
 	mux            *http.ServeMux
@@ -69,15 +70,20 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 	if opts.HeartbeatInterval <= 0 {
 		opts.HeartbeatInterval = 20 * time.Second
 	}
-	tokens, err := h.Config().ResolveTokens()
+	tokens, err := h.Config().ResolveTokenScopes()
 	if err != nil {
 		return nil, err
+	}
+	tokenValues := make([]string, 0, len(tokens))
+	for _, t := range tokens {
+		tokenValues = append(tokenValues, t.Value)
 	}
 
 	s := &Server{
 		hub:           h,
 		opts:          opts,
 		tokens:        tokens,
+		tokenValues:   tokenValues,
 		hostAllowlist: h.Config().BuildHostAllowlist(),
 		web:           web.NewRenderer(opts.DevMode, opts.DevWebDir, web.WithLinkConfig(opts.LinkConfig), web.WithReadOnly(opts.ReadOnly)),
 		mux:           http.NewServeMux(),
@@ -286,6 +292,15 @@ func webSecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+type ctxKey int
+
+const tokenScopeKey ctxKey = 1
+
+type tokenScope struct {
+	bound        []string
+	scopeProject string
+}
+
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -293,12 +308,69 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		if strings.HasPrefix(auth, "Bearer ") {
 			token = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 		}
-		if !config.MatchToken(token, s.tokens) {
+		tok, ok := config.MatchTokenScope(token, s.tokens)
+		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
 			return
 		}
+		if len(tok.Projects) > 0 {
+			ts, ok := s.enforceTokenScope(w, r, tok.Projects)
+			if !ok {
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), tokenScopeKey, ts))
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, bound []string) (tokenScope, bool) {
+	forbid := func(msg string) (tokenScope, bool) {
+		writeError(w, http.StatusForbidden, "project_out_of_scope", msg)
+		return tokenScope{}, false
+	}
+	boundMsg := fmt.Sprintf("token is bound to project(s): %s", strings.Join(bound, ", "))
+
+	if actor := strings.TrimSpace(r.Header.Get("X-Actor")); actor != "" {
+		actorProj := model.CanonicalProject(actor)
+		if actorProj == "" || !slices.Contains(bound, actorProj) {
+			return forbid(fmt.Sprintf("actor %q is outside token bound project(s): %s", actor, strings.Join(bound, ", ")))
+		}
+	} else if len(bound) == 1 {
+		r.Header.Set("X-Actor", "project:"+bound[0]+"/agent")
+	}
+
+	q := r.URL.Query()
+	for _, raw := range q["for"] {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.ToLower(strings.TrimSpace(part)); p != "" && !slices.Contains(bound, p) {
+				return forbid(boundMsg)
+			}
+		}
+	}
+	for _, raw := range q["project"] {
+		if p := strings.ToLower(strings.TrimSpace(raw)); p != "" && !slices.Contains(bound, p) {
+			return forbid(boundMsg)
+		}
+	}
+
+	effectiveScope := ""
+	if s.opts.TrustActorHeader {
+		if hdrScope := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Scope-Project"))); hdrScope != "" {
+			if !slices.Contains(bound, hdrScope) {
+				return forbid(boundMsg)
+			}
+			effectiveScope = hdrScope
+		}
+	}
+	if effectiveScope == "" && len(bound) == 1 {
+		effectiveScope = bound[0]
+	}
+
+	return tokenScope{
+		bound:        bound,
+		scopeProject: effectiveScope,
+	}, true
 }
 
 func (s *Server) webAuthEnabled() bool {
@@ -324,12 +396,12 @@ func (s *Server) isWebAuthenticated(r *http.Request) bool {
 	}
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
 		tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-		if config.MatchToken(tok, s.tokens) {
+		if config.MatchToken(tok, s.tokenValues) {
 			return true
 		}
 	}
 	if c, err := r.Cookie(s.webAuthCookieName()); err == nil {
-		if config.MatchToken(strings.TrimSpace(c.Value), s.tokens) {
+		if config.MatchToken(strings.TrimSpace(c.Value), s.tokenValues) {
 			return true
 		}
 	}
@@ -410,7 +482,7 @@ func (s *Server) handleWebLoginPost(w http.ResponseWriter, r *http.Request) {
 		nextPath = sanitizeNextPath(r.FormValue("next"))
 	}
 
-	if !config.MatchToken(token, s.tokens) {
+	if !config.MatchToken(token, s.tokenValues) {
 		if prefersJSON(r) || strings.Contains(ct, "application/json") {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer token")
 			return
@@ -496,10 +568,46 @@ func (s *Server) renderWebLogin(w http.ResponseWriter, status int, nextPath, err
 }
 
 func (s *Server) scopeProject(r *http.Request) string {
+	if ts, ok := r.Context().Value(tokenScopeKey).(tokenScope); ok && ts.scopeProject != "" {
+		return ts.scopeProject
+	}
 	if !s.opts.TrustActorHeader {
 		return ""
 	}
-	return strings.TrimSpace(r.Header.Get("X-Scope-Project"))
+	return strings.ToLower(strings.TrimSpace(r.Header.Get("X-Scope-Project")))
+}
+
+func (s *Server) boundProjects(r *http.Request) []string {
+	if ts, ok := r.Context().Value(tokenScopeKey).(tokenScope); ok && len(ts.bound) > 0 {
+		return ts.bound
+	}
+	if sp := s.scopeProject(r); sp != "" {
+		return []string{sp}
+	}
+	return nil
+}
+
+func (s *Server) checkTicketInScope(w http.ResponseWriter, r *http.Request, id string) (string, bool) {
+	if sp := s.scopeProject(r); sp != "" {
+		return sp, true
+	}
+	bound := s.boundProjects(r)
+	if len(bound) == 0 {
+		return "", true
+	}
+	t, _, err := s.hub.GetTicket(id, "")
+	if errors.Is(err, store.ErrNotFound) {
+		return "", true
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "get_failed", err.Error())
+		return "", false
+	}
+	if !slices.Contains(bound, t.Project) {
+		writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("ticket %q belongs to project %q, which is outside token bound project(s): %s", t.ID, t.Project, strings.Join(bound, ", ")))
+		return "", false
+	}
+	return t.Project, true
 }
 
 func (s *Server) requireActor(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -552,10 +660,10 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		}
 		summaries = filtered
 	}
-	if scope := s.scopeProject(r); scope != "" {
-		filtered := make([]model.ProjectSummary, 0, 1)
+	if bound := s.boundProjects(r); len(bound) > 0 {
+		filtered := make([]model.ProjectSummary, 0, len(bound))
 		for _, p := range summaries {
-			if p.Slug == scope {
+			if slices.Contains(bound, p.Slug) {
 				filtered = append(filtered, p)
 			}
 		}
@@ -591,8 +699,8 @@ func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if scope := s.scopeProject(r); scope != "" && req.Slug != scope {
-		writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("scoped to project %q", scope))
+	if bound := s.boundProjects(r); len(bound) > 0 && !slices.Contains(bound, strings.ToLower(strings.TrimSpace(req.Slug))) {
+		writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", req.Slug, strings.Join(bound, ", ")))
 		return
 	}
 
@@ -652,7 +760,12 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	updated, err := s.hub.UpdateProject(r.PathValue("slug"), hub.UpdateProjectInput{
+	slug := r.PathValue("slug")
+	if bound := s.boundProjects(r); len(bound) > 0 && !slices.Contains(bound, strings.ToLower(strings.TrimSpace(slug))) {
+		writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", slug, strings.Join(bound, ", ")))
+		return
+	}
+	updated, err := s.hub.UpdateProject(slug, hub.UpdateProjectInput{
 		Type:           req.Type,
 		DisplayName:    req.DisplayName,
 		Description:    req.Description,
@@ -707,11 +820,16 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if scope := s.scopeProject(r); scope != "" {
+	if bound := s.boundProjects(r); len(bound) > 0 {
 		if req.Project == "" {
-			req.Project = scope
-		} else if req.Project != scope {
-			writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("scoped to project %q", scope))
+			if len(bound) == 1 {
+				req.Project = bound[0]
+			} else {
+				writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project is required for token bound to projects: %s", strings.Join(bound, ", ")))
+				return
+			}
+		} else if !slices.Contains(bound, strings.ToLower(strings.TrimSpace(req.Project))) {
+			writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", req.Project, strings.Join(bound, ", ")))
 			return
 		}
 	}
@@ -757,6 +875,11 @@ func (s *Server) handleListTickets(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_filter", err.Error())
 		return
 	}
+	if len(f.Projects) == 0 {
+		if bound := s.boundProjects(r); len(bound) > 0 {
+			f.Projects = bound
+		}
+	}
 	tickets, err := s.hub.ListTickets(f)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "list_failed", err.Error())
@@ -771,7 +894,11 @@ func (s *Server) handleListTickets(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	t, comments, err := s.hub.GetTicket(id, s.scopeProject(r))
+	scope, ok := s.checkTicketInScope(w, r, id)
+	if !ok {
+		return
+	}
+	t, comments, err := s.hub.GetTicket(id, scope)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
 		return
@@ -821,6 +948,10 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
 		Status:          req.Status,
 		Priority:        req.Priority,
@@ -837,7 +968,7 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		AddDependsOn:    req.AddDependsOn,
 		RemoveDependsOn: req.RemoveDependsOn,
 		Actor:           actor,
-		ScopeProject:    s.scopeProject(r),
+		ScopeProject:    scope,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
@@ -884,10 +1015,14 @@ func (s *Server) handleAddWatchers(w http.ResponseWriter, r *http.Request) {
 	if len(watchers) == 0 {
 		watchers = []string{actor}
 	}
+	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
 		AddWatchers:  watchers,
 		Actor:        actor,
-		ScopeProject: s.scopeProject(r),
+		ScopeProject: scope,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
@@ -922,10 +1057,14 @@ func (s *Server) handleRemoveWatchers(w http.ResponseWriter, r *http.Request) {
 	if len(watchers) == 0 {
 		watchers = []string{actor}
 	}
+	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
 		RemoveWatchers: watchers,
 		Actor:          actor,
-		ScopeProject:   s.scopeProject(r),
+		ScopeProject:   scope,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
@@ -950,6 +1089,16 @@ func (s *Server) handleMoveTicket(w http.ResponseWriter, r *http.Request) {
 	var req moveTicketReq
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+32*1024)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if bound := s.boundProjects(r); len(bound) > 0 {
+		target := strings.ToLower(strings.TrimSpace(req.Project))
+		if target == "" || !slices.Contains(bound, target) {
+			writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("target project %q is outside token bound project(s): %s", req.Project, strings.Join(bound, ", ")))
+			return
+		}
+	}
+	if _, ok := s.checkTicketInScope(w, r, r.PathValue("id")); !ok {
 		return
 	}
 	oldID, moved, err := s.hub.MoveTicket(r.PathValue("id"), hub.MoveTicketInput{
@@ -992,6 +1141,10 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
 	_, comment, replayed, err := s.hub.AddComment(r.PathValue("id"), hub.AddCommentInput{
 		Body:           req.Body,
 		ParentID:       req.ParentID,
@@ -999,7 +1152,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		NoWatch:        req.NoWatch,
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
-		ScopeProject:   s.scopeProject(r),
+		ScopeProject:   scope,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
@@ -1034,10 +1187,14 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "resolved field is required")
 		return
 	}
+	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
 	_, comment, err := s.hub.SetCommentResolved(r.PathValue("id"), r.PathValue("cid"), hub.ResolveCommentInput{
 		Resolved:     *req.Resolved,
 		Actor:        actor,
-		ScopeProject: s.scopeProject(r),
+		ScopeProject: scope,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
@@ -1062,6 +1219,8 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	}
 	if scope := s.scopeProject(r); scope != "" {
 		forProjs = []string{scope}
+	} else if bound := s.boundProjects(r); len(bound) > 0 && len(forProjs) == 0 {
+		forProjs = bound
 	}
 	if len(forProjs) == 0 {
 		writeError(w, http.StatusBadRequest, "missing_for", "at least one ?for=<project> parameter is required")
@@ -1106,7 +1265,11 @@ func (s *Server) handleAckTicket(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	updated, err := s.hub.AckTicket(r.PathValue("id"), actor, s.scopeProject(r))
+	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	updated, err := s.hub.AckTicket(r.PathValue("id"), actor, scope)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
 		return
@@ -1123,6 +1286,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_filter", err.Error())
 		return
+	}
+	if len(f.Projects) == 0 {
+		if bound := s.boundProjects(r); len(bound) > 0 {
+			f.Projects = bound
+		}
 	}
 	q := r.URL.Query().Get("q")
 	results, err := s.hub.SearchTickets(q, f)
@@ -1177,6 +1345,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		ef.Projects = []string{scope}
 		if len(ef.ForProjects) > 0 {
 			ef.ForProjects = []string{scope}
+		}
+	} else if bound := s.boundProjects(r); len(bound) > 0 {
+		ef.ScopeProjects = bound
+		if len(ef.Projects) == 0 {
+			ef.Projects = bound
 		}
 	}
 

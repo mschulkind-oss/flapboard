@@ -2158,3 +2158,44 @@ func TestWatchInfersScopeFromActor(t *testing.T) {
 		}
 	})
 }
+
+func TestDoctorScopedTokens(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
+	dir := t.TempDir()
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+	if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	validYAML := "bind_addr: " + addr + "\nstore_dir: " + storeDir + "\ndb_path: " + dbPath + "\ntokens:\n  - name: alpha-jail\n    value: fb_alpha\n    project: alpha\n"
+	if err := os.WriteFile(cfgPath, []byte(validYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d, rc, _ := runDoctorJSON(t, "--config", cfgPath)
+	if rc != 0 || !d.OK {
+		t.Fatalf("doctor failed rc=%d doc=%+v", rc, d)
+	}
+	sc := checkByName(t, d, "token-scope")
+	if !sc.OK || !strings.Contains(sc.Detail, "alpha-jail bound to alpha") {
+		t.Fatalf("unexpected token-scope check: %+v", sc)
+	}
+
+	// Invalid project slug in scoped token fails tokens check cleanly.
+	badYAML := "bind_addr: " + addr + "\nstore_dir: " + storeDir + "\ndb_path: " + dbPath + "\ntokens:\n  - name: bad-jail\n    value: fb_bad\n    project: \"Bad Slug!\"\n"
+	if err := os.WriteFile(cfgPath, []byte(badYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, rc, _ = runDoctorJSON(t, "--config", cfgPath)
+	if rc == 0 || d.OK || checkByName(t, d, "tokens").OK {
+		t.Fatalf("expected tokens failure on invalid scoped token, rc=%d doc=%+v", rc, d)
+	}
+}

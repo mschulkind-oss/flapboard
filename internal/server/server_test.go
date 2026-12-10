@@ -2181,3 +2181,308 @@ func TestHostAllowlistHTTP(t *testing.T) {
 		}
 	}
 }
+
+func newScopedTestServer(t *testing.T, tokens []config.TokenEntry) (*httptest.Server, *hub.Hub) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   tokens,
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{DisableWebUI: true, HeartbeatInterval: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, h
+}
+
+func TestScopedTokenSingleProject(t *testing.T) {
+	const (
+		adminTok = "fb_admin_unscoped"
+		alphaTok = "fb_alpha_scoped"
+	)
+	ts, h := newScopedTestServer(t, []config.TokenEntry{
+		{Name: "admin", Value: adminTok},
+		{Name: "alpha-jail", Value: alphaTok, Project: "alpha"},
+	})
+	client := ts.Client()
+
+	// Unscoped admin token adopts alpha and beta and creates tickets in both.
+	for _, slug := range []string{"alpha", "beta"} {
+		code, body := doReq(t, client, "POST", ts.URL+"/v1/projects", adminTok, "human:admin", "", map[string]any{"slug": slug})
+		if code != http.StatusCreated {
+			t.Fatalf("adopt %s: status=%d body=%s", slug, code, body)
+		}
+	}
+	code, body := doReq(t, client, "POST", ts.URL+"/v1/tickets", adminTok, "human:admin", "", map[string]any{
+		"project": "beta",
+		"kind":    "bug",
+		"title":   "shared search keyword beta",
+		"targets": []string{"alpha", "beta"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("admin create beta ticket: status=%d body=%s", code, body)
+	}
+
+	// Single-project token defaults actor and project when omitted.
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaTok, "", "", map[string]any{
+		"kind":  "task",
+		"title": "shared search keyword alpha",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("alpha default create: status=%d body=%s", code, body)
+	}
+	created := decodeJSONMap(t, body)
+	if created["project"] != "alpha" {
+		t.Fatalf("created project = %v, want alpha", created["project"])
+	}
+	if created["reporter"] != "project:alpha/agent" {
+		t.Fatalf("created reporter = %v, want project:alpha/agent", created["reporter"])
+	}
+
+	// Cross-project or non-project X-Actor is rejected with 403.
+	for _, badActor := range []string{"project:beta/agent", "human:alice"} {
+		code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaTok, badActor, "", map[string]any{
+			"project": "alpha",
+			"kind":    "task",
+			"title":   "should fail",
+		})
+		if code != http.StatusForbidden {
+			t.Errorf("X-Actor=%q status=%d, want 403", badActor, code)
+		}
+	}
+
+	// Cross-project write / move / query are rejected.
+	code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaTok, "project:alpha/agent", "", map[string]any{
+		"project": "beta",
+		"kind":    "bug",
+		"title":   "cross project write",
+	})
+	if code != http.StatusForbidden {
+		t.Errorf("cross-project create status=%d, want 403", code)
+	}
+	code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets/ALPHA-1/move", alphaTok, "project:alpha/agent", "", map[string]any{
+		"project": "beta",
+	})
+	if code != http.StatusForbidden {
+		t.Errorf("cross-project move status=%d, want 403", code)
+	}
+	code, _ = doReq(t, client, "PATCH", ts.URL+"/v1/tickets/BETA-1", alphaTok, "project:alpha/agent", "", map[string]any{
+		"status": "triaged",
+	})
+	if code != http.StatusNotFound {
+		t.Errorf("cross-project patch status=%d, want 404", code)
+	}
+	code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets/BETA-1/comments", alphaTok, "project:alpha/agent", "", map[string]any{
+		"body": "nope",
+	})
+	if code != http.StatusNotFound {
+		t.Errorf("cross-project comment status=%d, want 404", code)
+	}
+
+	// List projects, tickets, and search are restricted to alpha.
+	code, body = doReq(t, client, "GET", ts.URL+"/v1/projects", alphaTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/projects: status=%d body=%s", code, body)
+	}
+	projs := decodeJSONMap(t, body)["projects"].([]any)
+	if len(projs) != 1 || projs[0].(map[string]any)["slug"] != "alpha" {
+		t.Fatalf("scoped projects = %v, want only alpha", projs)
+	}
+
+	code, body = doReq(t, client, "GET", ts.URL+"/v1/tickets", alphaTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/tickets: status=%d body=%s", code, body)
+	}
+	tickets := decodeJSONMap(t, body)["tickets"].([]any)
+	if len(tickets) != 1 || tickets[0].(map[string]any)["project"] != "alpha" {
+		t.Fatalf("scoped tickets = %v, want only alpha", tickets)
+	}
+
+	code, _ = doReq(t, client, "GET", ts.URL+"/v1/tickets?project=beta", alphaTok, "", "", nil)
+	if code != http.StatusForbidden {
+		t.Errorf("GET /v1/tickets?project=beta status=%d, want 403", code)
+	}
+
+	// Attention: omitted ?for defaults to alpha; ?for=beta is 403.
+	code, body = doReq(t, client, "GET", ts.URL+"/v1/attention", alphaTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/attention: status=%d body=%s", code, body)
+	}
+	code, _ = doReq(t, client, "GET", ts.URL+"/v1/attention?for=beta", alphaTok, "", "", nil)
+	if code != http.StatusForbidden {
+		t.Errorf("GET /v1/attention?for=beta status=%d, want 403", code)
+	}
+
+	// Watch / events: ?for=beta is 403; SSE replay only includes alpha events.
+	code, _ = doReq(t, client, "GET", ts.URL+"/v1/events?for=beta", alphaTok, "", "", nil)
+	if code != http.StatusForbidden {
+		t.Errorf("GET /v1/events?for=beta status=%d, want 403", code)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", ts.URL+"/v1/events?since="+h.Epoch()+":0&watcher=human:admin", nil)
+	req.Header.Set("Authorization", "Bearer "+alphaTok)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("SSE /v1/events: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE /v1/events status=%d, want 200", resp.StatusCode)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	seenAlpha := false
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "data: ") {
+			var ev model.Event
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err == nil {
+				if ev.Project != "alpha" {
+					t.Fatalf("SSE leaked non-alpha event: %+v", ev)
+				}
+				seenAlpha = true
+				break
+			}
+		}
+	}
+	if !seenAlpha {
+		t.Fatal("expected at least one alpha event from SSE replay")
+	}
+}
+
+func TestScopedTokenMultiProject(t *testing.T) {
+	const (
+		adminTok = "fb_admin_multi"
+		multiTok = "fb_multi_scoped"
+	)
+	ts, _ := newScopedTestServer(t, []config.TokenEntry{
+		{Name: "admin", Value: adminTok},
+		{Name: "ab-jail", Value: multiTok, Projects: []string{"alpha", "beta"}},
+	})
+	client := ts.Client()
+
+	for _, slug := range []string{"alpha", "beta", "gamma"} {
+		code, body := doReq(t, client, "POST", ts.URL+"/v1/projects", adminTok, "human:admin", "", map[string]any{"slug": slug})
+		if code != http.StatusCreated {
+			t.Fatalf("adopt %s: status=%d body=%s", slug, code, body)
+		}
+		code, body = doReq(t, client, "POST", ts.URL+"/v1/tickets", adminTok, "human:admin", "", map[string]any{
+			"project": slug,
+			"kind":    "bug",
+			"title":   "ticket in " + slug,
+		})
+		if code != http.StatusCreated {
+			t.Fatalf("create %s ticket: status=%d body=%s", slug, code, body)
+		}
+	}
+
+	// Read endpoints work without X-Actor and only return alpha + beta.
+	code, body := doReq(t, client, "GET", ts.URL+"/v1/tickets", multiTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/tickets: status=%d body=%s", code, body)
+	}
+	tickets := decodeJSONMap(t, body)["tickets"].([]any)
+	if len(tickets) != 2 {
+		t.Fatalf("len(tickets) = %d, want 2 (alpha + beta)", len(tickets))
+	}
+	for _, raw := range tickets {
+		if p := raw.(map[string]any)["project"]; p != "alpha" && p != "beta" {
+			t.Fatalf("unexpected project %v in multi-scoped list", p)
+		}
+	}
+
+	// Gamma queries and item access are forbidden.
+	code, _ = doReq(t, client, "GET", ts.URL+"/v1/tickets?project=gamma", multiTok, "", "", nil)
+	if code != http.StatusForbidden {
+		t.Errorf("GET /v1/tickets?project=gamma status=%d, want 403", code)
+	}
+	code, _ = doReq(t, client, "GET", ts.URL+"/v1/tickets/GAMMA-1", multiTok, "", "", nil)
+	if code != http.StatusForbidden {
+		t.Errorf("GET /v1/tickets/GAMMA-1 status=%d, want 403", code)
+	}
+	code, _ = doReq(t, client, "GET", ts.URL+"/v1/attention?for=gamma", multiTok, "", "", nil)
+	if code != http.StatusForbidden {
+		t.Errorf("GET /v1/attention?for=gamma status=%d, want 403", code)
+	}
+
+	// Write without X-Actor on multi-project token returns 400 missing_actor.
+	code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets", multiTok, "", "", map[string]any{
+		"project": "alpha",
+		"kind":    "task",
+		"title":   "missing actor",
+	})
+	if code != http.StatusBadRequest {
+		t.Errorf("multi-project write without X-Actor status=%d, want 400", code)
+	}
+
+	// Write without project on multi-project token cannot fall back to inbox (403).
+	code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets", multiTok, "project:alpha/agent", "", map[string]any{
+		"kind":  "task",
+		"title": "no project",
+	})
+	if code != http.StatusForbidden {
+		t.Errorf("multi-project write without project status=%d, want 403", code)
+	}
+
+	// Write with X-Actor in bound set and target in bound set succeeds.
+	code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets", multiTok, "project:alpha/agent", "", map[string]any{
+		"project": "beta",
+		"kind":    "task",
+		"title":   "cross-bound write",
+	})
+	if code != http.StatusCreated {
+		t.Errorf("multi-project write alpha->beta status=%d, want 201", code)
+	}
+
+	// Write with X-Actor outside bound set fails with 403.
+	code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets", multiTok, "project:gamma/agent", "", map[string]any{
+		"project": "alpha",
+		"kind":    "task",
+		"title":   "bad actor",
+	})
+	if code != http.StatusForbidden {
+		t.Errorf("multi-project write with gamma actor status=%d, want 403", code)
+	}
+
+	// Move between bound projects (alpha -> beta) succeeds; out-of-scope source or target fails with 403.
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/tickets/ALPHA-1/move", multiTok, "project:alpha/agent", "", map[string]any{
+		"project": "beta",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("multi-project move alpha->beta status=%d body=%s, want 200", code, body)
+	}
+	moved := decodeJSONMap(t, body)["ticket"].(map[string]any)
+	if moved["project"] != "beta" {
+		t.Errorf("moved ticket project = %v, want beta", moved["project"])
+	}
+	code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets/BETA-1/move", multiTok, "project:alpha/agent", "", map[string]any{
+		"project": "gamma",
+	})
+	if code != http.StatusForbidden {
+		t.Errorf("multi-project move beta->gamma status=%d, want 403", code)
+	}
+	code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets/GAMMA-1/move", multiTok, "project:alpha/agent", "", map[string]any{
+		"project": "alpha",
+	})
+	if code != http.StatusForbidden {
+		t.Errorf("multi-project move gamma->alpha status=%d, want 403", code)
+	}
+}

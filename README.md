@@ -77,6 +77,20 @@ allowed_hosts:
   - board.internal:8443
 ```
 
+To restrict a bearer token (such as a per-jail token) to one or more projects, add `project` or `projects` to its `tokens:` entry in `config.yaml`. Unscoped entries keep full hub access; scoped entries reject `X-Actor` values outside their bound project(s) with `403 Forbidden` (defaulting `X-Actor` to `project:<slug>/agent` when omitted on a single-project token) and restrict project mutations, `/v1/attention`, and `/v1/events` (`watch`) reads to the bound project(s):
+
+```yaml
+tokens:
+  - name: default
+    file: token
+  - name: beacon-jail
+    file: beacon.token
+    project: beacon-cli
+  - name: shared-jail
+    value: fb_example_multi
+    projects: [beacon-cli, orbit-ui]
+```
+
 ### 2. Wire into `yolo-jail` workspaces (pack)
 
 This repository is a `yolo-jail` pack ([`pack.toml`](pack.toml), [`briefing/flapboard.md`](briefing/flapboard.md), [`skills/flapboard/SKILL.md`](skills/flapboard/SKILL.md)) using `via = "pack"`, so `yolo-jail` builds `flapboard` in a sealed build (no host binary required, works for both local and remote hubs):

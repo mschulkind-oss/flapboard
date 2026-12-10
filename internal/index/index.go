@@ -37,22 +37,26 @@ type ListFilter struct {
 
 // EventFilter narrows event replay and live pub/sub subscriptions.
 type EventFilter struct {
-	ForProjects  []string
-	ForTopics    []string
-	IncludeSelf  bool
-	Projects     []string
-	Watchers     []string
-	Topics       []string
-	ScopeProject string
-	Tickets      []string
-	Statuses     []string
-	Kinds        []string
-	Types        []string
+	ForProjects   []string
+	ForTopics     []string
+	IncludeSelf   bool
+	Projects      []string
+	Watchers      []string
+	Topics        []string
+	ScopeProject  string
+	ScopeProjects []string
+	Tickets       []string
+	Statuses      []string
+	Kinds         []string
+	Types         []string
 }
 
 // Matches reports whether ev satisfies f.
 func (f EventFilter) Matches(ev model.Event) bool {
 	if f.ScopeProject != "" && ev.Project != f.ScopeProject {
+		return false
+	}
+	if len(f.ScopeProjects) > 0 && !slices.Contains(f.ScopeProjects, ev.Project) {
 		return false
 	}
 	if ev.Type == "store.reindexed" && len(f.ForProjects) == 0 && len(f.Projects) == 0 && len(f.Watchers) == 0 && len(f.Topics) == 0 {

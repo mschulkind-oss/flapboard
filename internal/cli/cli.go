@@ -660,6 +660,17 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 		err = errors.New("no bearer tokens configured")
 	}
 	check("tokens", err, fmt.Sprintf("%d configured", len(tokens)))
+	if err == nil {
+		for _, entry := range cfg.Tokens {
+			if entry.Scoped() {
+				name := entry.Name
+				if name == "" {
+					name = "(unnamed)"
+				}
+				check("token-scope", nil, fmt.Sprintf("%s bound to %s", name, strings.Join(entry.BoundProjects(), ", ")))
+			}
+		}
+	}
 	for _, entry := range cfg.Tokens {
 		if entry.File != "" {
 			if fi, serr := os.Stat(entry.File); serr == nil {
