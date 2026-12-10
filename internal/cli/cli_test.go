@@ -2338,3 +2338,63 @@ func TestSingularProjectHint(t *testing.T) {
 		}
 	}
 }
+
+func TestAttention404VersionSkewError(t *testing.T) {
+	t.Run("raw 404 reports actionable version-skew error", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		}))
+		defer ts.Close()
+
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"attention", "--for", "proj-c", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc == 0 {
+			t.Fatalf("expected non-zero exit code on 404, got 0 (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+		}
+		errText := stderr.String()
+		if strings.Contains(errText, "404 page not found") {
+			t.Fatalf("expected actionable version-skew error instead of raw 404 body, got %q", errText)
+		}
+		for _, want := range []string{"version skew", "upgrade", "--project", "--watcher", "--exclude-actor"} {
+			if !strings.Contains(errText, want) {
+				t.Errorf("stderr %q missing %q", errText, want)
+			}
+		}
+	})
+
+	t.Run("structured 404 project_not_adopted is preserved", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"project_not_adopted","error":"project \"proj-c\" is not adopted"}`))
+		}))
+		defer ts.Close()
+
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"attention", "--for", "proj-c", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc == 0 {
+			t.Fatalf("expected non-zero exit code, got 0")
+		}
+		errText := stderr.String()
+		if !strings.Contains(errText, "project_not_adopted (404)") {
+			t.Fatalf("expected structured project_not_adopted error, got %q", errText)
+		}
+	})
+
+	t.Run("non-404 error handling is unchanged", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("internal boom"))
+		}))
+		defer ts.Close()
+
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"attention", "--for", "proj-c", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc == 0 {
+			t.Fatalf("expected non-zero exit code, got 0")
+		}
+		if !strings.Contains(stderr.String(), "HTTP 500: internal boom") {
+			t.Fatalf("expected raw HTTP 500 error, got %q", stderr.String())
+		}
+	})
+}
