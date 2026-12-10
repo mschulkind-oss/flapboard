@@ -1447,3 +1447,74 @@ func TestCLISurveyTargetingWakeScorecardAndWebUI(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIUnwatchAndBroadcastDiscussionSuppression(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var out, errBuf bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &out, &errBuf); rc != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+	cfg, _ := config.Load(cfgPath)
+	tokens, _ := cfg.ResolveTokens()
+	st, _ := store.NewMarkdownStore(cfg.StoreDir)
+	idx, _ := index.Open(cfg.DBPath)
+	h, _ := hub.New(cfg, st, idx)
+	defer func() { _ = h.Close() }()
+	srv, _ := server.New(h, server.Options{DisableWebUI: true})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) (int, string, string) {
+		var o, e bytes.Buffer
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		rc := Run(full, strings.NewReader(""), &o, &e)
+		return rc, strings.TrimSpace(o.String()), strings.TrimSpace(e.String())
+	}
+
+	for _, slug := range []string{"tillr", "dotfiles", "alpha", "beta", "gamma"} {
+		if rc, _, e := runCLI("adopt", slug, "--as", "project:"+slug+"/agent"); rc != 0 {
+			t.Fatalf("adopt %s failed: %s", slug, e)
+		}
+	}
+
+	// File a broadcast discussion ticket paging 4 peer projects.
+	rc, tid, e := runCLI("file", "--project", "tillr", "--kind", "discussion",
+		"--title", "Fleet scout request",
+		"--body", "Paging @dotfiles @alpha @beta @gamma",
+		"--as", "project:tillr/agent")
+	if rc != 0 {
+		t.Fatalf("file broadcast discussion failed (%d): %s", rc, e)
+	}
+
+	// dotfiles responds once, then beta posts an unrelated peer comment later.
+	if rc, _, e := runCLI("comment", tid, "--body", "dotfiles scout report", "--as", "project:dotfiles/agent"); rc != 0 {
+		t.Fatalf("dotfiles comment failed: %s", e)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if rc, _, e := runCLI("comment", tid, "--body", "beta scout report", "--as", "project:beta/agent"); rc != 0 {
+		t.Fatalf("beta comment failed: %s", e)
+	}
+
+	// Broadcast discussion suppression: dotfiles must NOT get woken by beta's unrelated peer report.
+	_, dotAtt, _ := runCLI("attention", "--for", "dotfiles")
+	if strings.Contains(dotAtt, "TILLR-1") {
+		t.Fatalf("dotfiles was woken by unrelated peer reply on broadcast discussion: %q", dotAtt)
+	}
+
+	// Explicit unwatch removes all watcher variants and acks; explicit @dotfiles still wakes!
+	if rc, uOut, e := runCLI("unwatch", tid, "--as", "project:dotfiles/agent"); rc != 0 || !strings.Contains(uOut, "unwatched") {
+		t.Fatalf("unwatch failed: rc=%d out=%q err=%q", rc, uOut, e)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if rc, _, e := runCLI("comment", tid, "--body", "@dotfiles quick follow-up question", "--as", "project:tillr/agent"); rc != 0 {
+		t.Fatalf("targeted follow-up failed: %s", e)
+	}
+	_, dotAttAfterMention, _ := runCLI("attention", "--for", "dotfiles")
+	if !strings.Contains(dotAttAfterMention, "targeted_comment") {
+		t.Fatalf("explicit @dotfiles mention should still wake after unwatch: %q", dotAttAfterMention)
+	}
+}

@@ -85,6 +85,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdAttention(rest, stdout, stderr)
 	case "ack":
 		err = cmdAck(rest, stdout, stderr)
+	case "unwatch", "mute":
+		err = cmdUnwatch(rest, stdout, stderr)
 	case "watch":
 		err = cmdWatch(rest, stdout, stderr)
 	case "version", "--version", "-v":
@@ -1643,6 +1645,58 @@ func cmdAck(args []string, stdout, stderr io.Writer) error {
 		return writeIndentedJSON(stdout, out)
 	}
 	_, _ = fmt.Fprintf(stdout, "acknowledged %v\n", out["display_id"])
+	return nil
+}
+
+func cmdUnwatch(args []string, stdout, stderr io.Writer) error {
+	id, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New("usage: flapboard unwatch <id> [--as project:<slug>/agent]")
+	}
+	fs := flag.NewFlagSet("unwatch", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if id == "" && fs.NArg() > 0 {
+		id = fs.Arg(0)
+	}
+	if id == "" {
+		return errors.New("ticket ID is required")
+	}
+
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+	var remove []string
+	if strings.TrimSpace(c.actor) != "" {
+		remove = append(remove, strings.TrimSpace(c.actor))
+	}
+	if proj := model.CanonicalProject(c.actor); proj != "" {
+		remove = append(remove, "project:"+proj, "project:"+proj+"/agent", proj)
+	}
+	var out map[string]any
+	if len(remove) > 0 {
+		if err := c.doJSON(http.MethodPatch, "/v1/tickets/"+url.PathEscape(id), map[string]any{"remove_watchers": remove}, "", &out); err != nil {
+			return err
+		}
+	}
+	var ackOut map[string]any
+	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/ack", map[string]any{}, "", &ackOut); err != nil {
+		return err
+	}
+	if out == nil {
+		out = ackOut
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintf(stdout, "unwatched %v\n", out["display_id"])
 	return nil
 }
 

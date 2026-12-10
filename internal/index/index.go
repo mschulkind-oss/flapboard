@@ -1819,10 +1819,16 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 	}
 	topicMatched := len(subscribedTopics) > 0 && slicesIntersects(t.Topics, subscribedTopics)
 	participated := t.Project == p || reporterProj == p || topicMatched
+	watching := false
+	watcherProjs := make(map[string]bool)
 	for _, w := range t.Watchers {
-		if wp := model.CanonicalProject(w); wp == p || strings.EqualFold(strings.TrimSpace(w), p) {
+		wp := model.CanonicalProject(w)
+		if wp != "" {
+			watcherProjs[wp] = true
+		}
+		if wp == p || strings.EqualFold(strings.TrimSpace(w), p) {
 			participated = true
-			break
+			watching = true
 		}
 	}
 
@@ -1943,9 +1949,12 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 	}
 
 	// 4. Unanswered reply in a conversation P participates in or watches.
-	// On targeted surveys, other respondents' answers must not cross-wake P
-	// (explicit --to/@P mentions still wake P via step 1).
+	// On targeted surveys, other respondents' answers must not cross-wake P.
+	// On broadcast discussion threads (>=4 distinct project watchers) or threads P explicitly
+	// unwatched (not in Watchers and not board owner/reporter), ignore unrelated top-level peer
+	// replies — only direct threaded replies to P's comment (or explicit --to/@P in step 1) wake P.
 	isSurveyTarget := len(t.Targets) > 0 && slices.Contains(t.Targets, p) && t.Project != p && reporterProj != p
+	isBroadcastOrUnwatched := t.Project != p && reporterProj != p && ((t.Kind == "discussion" && len(watcherProjs) >= 4) || !watching)
 	if participated && !isSurveyTarget {
 		var latestReply *model.Comment
 		for i := range comments {
@@ -1960,8 +1969,16 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 			if len(c.To) > 0 {
 				continue
 			}
-			// Derive interest from threading when parent_id is set (OQ-3).
-			if c.ParentID != "" {
+			if isBroadcastOrUnwatched {
+				if c.ParentID == "" {
+					continue
+				}
+				parent, ok := byID[c.ParentID]
+				if !ok || model.CanonicalProject(parent.Author) != p {
+					continue
+				}
+			} else if c.ParentID != "" {
+				// Derive interest from threading when parent_id is set (OQ-3).
 				parent, ok := byID[c.ParentID]
 				if ok {
 					parentProj := model.CanonicalProject(parent.Author)
