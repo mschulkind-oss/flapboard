@@ -123,7 +123,7 @@ Host / admin commands:
   init       Initialize config, private Markdown store, and bearer token
   serve      Run the HTTP/SSE API server and embedded read-only Web UI
   reindex    Rebuild SQLite + FTS5 index from canonical Markdown files
-  doctor     Verify config, store, token permissions, and SQLite/FTS5 health
+  doctor     Verify config, store, token permissions, and SQLite/FTS5 health (or hub reachability with --client)
   seed-demo  Populate a store with a fictional demo dataset for local dev
 
 Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
@@ -542,28 +542,94 @@ func cmdSeedDemo(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+type doctorCheck struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail"`
+}
+
+// doctorMode is the pure mode-detection step: it picks "client" or "server".
+func doctorMode(forceClient, forceServer bool, flagURL, envURL string, cfg *config.Config) (string, error) {
+	switch {
+	case forceClient && forceServer:
+		return "", errors.New("--client and --server are mutually exclusive")
+	case forceServer:
+		return "server", nil
+	case forceClient:
+		return "client", nil
+	case strings.TrimSpace(flagURL) != "" || strings.TrimSpace(envURL) != "":
+		return "client", nil
+	case cfg != nil && strings.TrimSpace(cfg.ClientURL) != "" && strings.TrimSpace(cfg.StoreDir) == "":
+		return "client", nil
+	}
+	return "server", nil
+}
+
 func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to config.yaml")
+	forceClient := fs.Bool("client", false, "force remote hub client checks")
+	forceServer := fs.Bool("server", false, "force local hub server checks")
+	flagURL := fs.String("url", "", "remote hub URL (client mode)")
+	flagToken := fs.String("token", "", "bearer token (client mode)")
+	asJSON := fs.Bool("json", false, "output JSON check summary")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-
-	okAll := true
-	check := func(name string, err error, detail string) {
-		if err != nil {
-			okAll = false
-			_, _ = fmt.Fprintf(stdout, "✗ %-14s %v\n", name, err)
-			return
-		}
-		_, _ = fmt.Fprintf(stdout, "✓ %-14s %s\n", name, detail)
+	if *forceClient && *forceServer {
+		return errors.New("--client and --server are mutually exclusive")
 	}
 
-	cfg, err := config.Load(*cfgPath)
-	check("config", err, "loaded")
+	envURL := strings.TrimSpace(os.Getenv("FLAPBOARD_URL"))
+	cfg, cfgErr := config.Load(*cfgPath)
+	var cfgForMode *config.Config
+	if cfgErr == nil {
+		cfgForMode = cfg
+	}
+	mode, err := doctorMode(*forceClient, *forceServer, *flagURL, envURL, cfgForMode)
 	if err != nil {
-		return errors.New("doctor found issues")
+		return err
+	}
+
+	checks := []doctorCheck{}
+	okAll := true
+	check := func(name string, err error, detail string) {
+		c := doctorCheck{Name: name, OK: err == nil, Detail: detail}
+		if err != nil {
+			okAll = false
+			c.Detail = err.Error()
+		}
+		checks = append(checks, c)
+	}
+	finish := func() error {
+		if *asJSON {
+			if err := writeIndentedJSON(stdout, map[string]any{"ok": okAll, "mode": mode, "checks": checks}); err != nil {
+				return err
+			}
+		} else {
+			for _, c := range checks {
+				if c.OK {
+					_, _ = fmt.Fprintf(stdout, "✓ %-14s %s\n", c.Name, c.Detail)
+				} else {
+					_, _ = fmt.Fprintf(stdout, "✗ %-14s %s\n", c.Name, c.Detail)
+				}
+			}
+		}
+		if !okAll {
+			return errors.New("doctor found issues")
+		}
+		return nil
+	}
+
+	if mode == "client" {
+		doctorClientChecks(check, cfg, cfgErr, *cfgPath, *flagURL, *flagToken, envURL)
+		return finish()
+	}
+
+	check("config", cfgErr, "loaded")
+	if cfgErr != nil {
+		return finish()
 	}
 
 	// Check store directory.
@@ -611,10 +677,137 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 		check(label, bindErr, bindDetail)
 	}
 
-	if !okAll {
-		return errors.New("doctor found issues")
+	return finish()
+}
+
+func doctorClientChecks(check func(string, error, string), cfg *config.Config, cfgErr error, cfgPath, flagURL, flagToken, envURL string) {
+	// config
+	switch {
+	case cfgErr == nil:
+		check("config", nil, "loaded")
+	case cfgPath == "" && errors.Is(cfgErr, os.ErrNotExist):
+		check("config", nil, "default (not found)")
+		cfg = nil
+	default:
+		check("config", cfgErr, "")
+		cfg = nil
 	}
-	return nil
+
+	// client_url
+	baseURL := strings.TrimSpace(flagURL)
+	if baseURL == "" {
+		baseURL = envURL
+	}
+	if baseURL == "" && cfg != nil {
+		baseURL = strings.TrimSpace(cfg.ClientURL)
+	}
+	if baseURL == "" {
+		baseURL = "http://" + config.DefaultBindAddr
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	var urlErr error
+	if u, err := url.ParseRequestURI(baseURL); err != nil {
+		urlErr = fmt.Errorf("invalid client_url %q: %w", baseURL, err)
+	} else if u.Scheme == "" || u.Host == "" {
+		urlErr = fmt.Errorf("invalid client_url %q: missing scheme or host", baseURL)
+	}
+	check("client_url", urlErr, baseURL)
+
+	// token
+	token, source := strings.TrimSpace(flagToken), "from --token"
+	var tokErr error
+	if token == "" {
+		token, source = strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN")), "from FLAPBOARD_TOKEN"
+	}
+	if token == "" {
+		if tf := strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN_FILE")); tf != "" {
+			b, err := os.ReadFile(tf)
+			if err != nil {
+				tokErr = fmt.Errorf("read FLAPBOARD_TOKEN_FILE %s: %w", tf, err)
+			} else {
+				token, source = strings.TrimSpace(string(b)), "from FLAPBOARD_TOKEN_FILE"
+			}
+		}
+	}
+	if token == "" && tokErr == nil {
+		p := cfgPath
+		if p == "" {
+			p, _ = config.DefaultConfigPath()
+		}
+		if p != "" {
+			if b, err := os.ReadFile(filepath.Join(filepath.Dir(p), "token")); err == nil {
+				token, source = strings.TrimSpace(string(b)), "from token file"
+			}
+		}
+	}
+	if token == "" && tokErr == nil {
+		tokErr = errors.New("no bearer token available")
+	}
+	check("token", tokErr, source)
+
+	hc := &http.Client{Timeout: 5 * time.Second}
+	get := func(path, tok string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		return hc.Do(req)
+	}
+
+	// health
+	if urlErr != nil {
+		check("health", errors.New("skipped: client_url invalid"), "")
+	} else {
+		resp, err := get("/v1/health", "")
+		if err == nil {
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				err = fmt.Errorf("unexpected status %s", resp.Status)
+			} else {
+				var body map[string]any
+				if derr := json.NewDecoder(resp.Body).Decode(&body); derr != nil {
+					err = fmt.Errorf("invalid health JSON: %w", derr)
+				} else if epoch, ok := body["epoch"].(string); ok && epoch != "" {
+					check("health", nil, "200 OK (epoch="+epoch+")")
+					goto auth
+				} else {
+					check("health", nil, "200 OK")
+					goto auth
+				}
+			}
+		}
+		check("health", err, "")
+	}
+auth:
+	if urlErr != nil {
+		check("auth", errors.New("skipped: client_url invalid"), "")
+		return
+	}
+	if token == "" {
+		check("auth", errors.New("no bearer token available"), "")
+		return
+	}
+	resp, err := get("/v1/projects", token)
+	if err != nil {
+		check("auth", err, "")
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		check("auth", fmt.Errorf("unexpected status %s", resp.Status), "")
+		return
+	}
+	var body struct {
+		Projects []json.RawMessage `json:"projects"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		check("auth", fmt.Errorf("invalid projects JSON: %w", err), "")
+		return
+	}
+	check("auth", nil, fmt.Sprintf("ok (%d projects)", len(body.Projects)))
 }
 
 func checkBindAddr(bindAddr string) (string, error) {
@@ -1939,7 +2132,11 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 
 	dutyProjs := parseForProjects(forProjs)
 	if !*all && len(dutyProjs) == 0 && len(projects) == 0 && len(watchers) == 0 && len(topics) == 0 && len(tickets) == 0 {
-		return errors.New("watch requires a scope: pass --for <project>, --project, --watcher, --topic, --ticket, or --all")
+		inferred := model.CanonicalProject(os.Getenv("FLAPBOARD_ACTOR"))
+		if inferred == "" {
+			return errors.New("watch requires a scope: pass --for <project>, --project, --watcher, --topic, --ticket, or --all")
+		}
+		dutyProjs = []string{inferred}
 	}
 
 	c, err := newClient(*baseURL, *token, "")

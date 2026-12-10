@@ -29,6 +29,7 @@ import (
 )
 
 func TestCLIEndToEndWorkflow(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	storeDir := filepath.Join(dir, "store")
@@ -252,6 +253,7 @@ func initDoctorTestConfig(t *testing.T, bindAddr string) string {
 }
 
 func TestDoctorBindAddrFreePort(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
@@ -271,6 +273,7 @@ func TestDoctorBindAddrFreePort(t *testing.T) {
 }
 
 func TestDoctorBindAddrFlapboardRunning(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/health" {
 			w.Header().Set("Content-Type", "application/json")
@@ -293,6 +296,7 @@ func TestDoctorBindAddrFlapboardRunning(t *testing.T) {
 }
 
 func TestDoctorBindAddrForeignCollision(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
 	t.Run("foreign HTTP service without flapboard epoch", func(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
@@ -1634,6 +1638,7 @@ func TestValidateTrustActorAndWebUI(t *testing.T) {
 }
 
 func TestDoctorMultiBindAddrs(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
@@ -1903,4 +1908,253 @@ func TestWatchStoreReadOnly_FSNotifySync(t *testing.T) {
 	if gotTicket.Title != "Edited external ticket" {
 		t.Fatalf("title after edit = %q, want %q", gotTicket.Title, "Edited external ticket")
 	}
+}
+
+func doctorTestHub(t *testing.T, token string) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/health":
+			_, _ = w.Write([]byte(`{"status":"ok","epoch":"abc123","head_seq":0}`))
+		case "/v1/projects":
+			if r.Header.Get("Authorization") != "Bearer "+token {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"projects":[{"slug":"a"},{"slug":"b"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+type doctorJSON struct {
+	OK     bool          `json:"ok"`
+	Mode   string        `json:"mode"`
+	Checks []doctorCheck `json:"checks"`
+}
+
+func runDoctorJSON(t *testing.T, args ...string) (doctorJSON, int, string) {
+	t.Helper()
+	var out, errBuf bytes.Buffer
+	rc := Run(append([]string{"doctor", "--json"}, args...), strings.NewReader(""), &out, &errBuf)
+	var got doctorJSON
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("doctor --json output not JSON (%v): out=%q err=%q", err, out.String(), errBuf.String())
+	}
+	return got, rc, errBuf.String()
+}
+
+func checkByName(t *testing.T, d doctorJSON, name string) doctorCheck {
+	t.Helper()
+	for _, c := range d.Checks {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("check %q missing in %+v", name, d.Checks)
+	return doctorCheck{}
+}
+
+func TestDoctorClientModes(t *testing.T) {
+	ts := doctorTestHub(t, "good")
+	names := []string{"config", "client_url", "token", "health", "auth"}
+
+	assertAllOK := func(t *testing.T, d doctorJSON, rc int) {
+		t.Helper()
+		if rc != 0 || !d.OK || d.Mode != "client" || len(d.Checks) != len(names) {
+			t.Fatalf("expected ok client run, rc=%d doc=%+v", rc, d)
+		}
+		for i, n := range names {
+			if d.Checks[i].Name != n || !d.Checks[i].OK {
+				t.Fatalf("check %d = %+v, want ok %s", i, d.Checks[i], n)
+			}
+		}
+		if got := checkByName(t, d, "auth").Detail; got != "ok (2 projects)" {
+			t.Fatalf("auth detail = %q", got)
+		}
+		if got := checkByName(t, d, "health").Detail; got != "200 OK (epoch=abc123)" {
+			t.Fatalf("health detail = %q", got)
+		}
+	}
+	noDB := func(t *testing.T, dir string) {
+		t.Helper()
+		if _, err := os.Stat(filepath.Join(dir, "flapboard.db")); !os.IsNotExist(err) {
+			t.Fatalf("flapboard.db must not exist in %s (err=%v)", dir, err)
+		}
+	}
+
+	t.Run("client_url-only config", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		if err := os.WriteFile(cfgPath, []byte("client_url: "+ts.URL+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("FLAPBOARD_URL", "")
+		t.Setenv("FLAPBOARD_TOKEN", "good")
+		d, rc, _ := runDoctorJSON(t, "--config", cfgPath)
+		assertAllOK(t, d, rc)
+		noDB(t, dir)
+	})
+
+	t.Run("FLAPBOARD_URL with default config missing", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", dir)
+		t.Setenv("FLAPBOARD_URL", ts.URL)
+		t.Setenv("FLAPBOARD_TOKEN", "good")
+		d, rc, _ := runDoctorJSON(t)
+		assertAllOK(t, d, rc)
+		if got := checkByName(t, d, "config").Detail; got != "default (not found)" {
+			t.Fatalf("config detail = %q", got)
+		}
+		noDB(t, dir)
+	})
+
+	t.Run("--client with text output", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", dir)
+		t.Setenv("FLAPBOARD_URL", "")
+		var out, errBuf bytes.Buffer
+		rc := Run([]string{"doctor", "--client", "--url", ts.URL, "--token", "good"}, strings.NewReader(""), &out, &errBuf)
+		if rc != 0 {
+			t.Fatalf("rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+		}
+		for _, n := range names {
+			if !strings.Contains(out.String(), "✓ "+n) {
+				t.Fatalf("missing passing %s line:\n%s", n, out.String())
+			}
+		}
+		if strings.Contains(out.String(), "good") {
+			t.Fatalf("token leaked in output:\n%s", out.String())
+		}
+		noDB(t, dir)
+	})
+
+	t.Run("bad token fails auth", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		t.Setenv("FLAPBOARD_URL", "")
+		d, rc, _ := runDoctorJSON(t, "--client", "--url", ts.URL, "--token", "bad")
+		if rc == 0 || d.OK {
+			t.Fatalf("expected failure, rc=%d doc=%+v", rc, d)
+		}
+		if !checkByName(t, d, "health").OK || checkByName(t, d, "auth").OK {
+			t.Fatalf("expected health ok / auth failed: %+v", d.Checks)
+		}
+	})
+
+	t.Run("unreachable hub fails health", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		t.Setenv("FLAPBOARD_URL", "")
+		d, rc, _ := runDoctorJSON(t, "--client", "--url", "http://127.0.0.1:1", "--token", "x")
+		if rc == 0 || d.OK || checkByName(t, d, "health").OK {
+			t.Fatalf("expected health failure, rc=%d doc=%+v", rc, d)
+		}
+	})
+
+	t.Run("client and server conflict", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		rc := Run([]string{"doctor", "--client", "--server"}, strings.NewReader(""), &out, &errBuf)
+		if rc == 0 || !strings.Contains(errBuf.String(), "mutually exclusive") || out.Len() != 0 {
+			t.Fatalf("rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+		}
+	})
+}
+
+func TestDoctorServerModeJSONAndForce(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	cfgPath := initDoctorTestConfig(t, addr)
+
+	d, rc, _ := runDoctorJSON(t, "--config", cfgPath)
+	if rc != 0 || !d.OK || d.Mode != "server" {
+		t.Fatalf("rc=%d doc=%+v", rc, d)
+	}
+	checkByName(t, d, "store")
+
+	// A URL in the environment selects client mode unless --server is forced.
+	t.Setenv("FLAPBOARD_URL", "http://127.0.0.1:1")
+	d, _, _ = runDoctorJSON(t, "--config", cfgPath)
+	if d.Mode != "client" {
+		t.Fatalf("mode = %q, want client", d.Mode)
+	}
+	d, rc, _ = runDoctorJSON(t, "--config", cfgPath, "--server")
+	if rc != 0 || d.Mode != "server" {
+		t.Fatalf("rc=%d doc=%+v", rc, d)
+	}
+}
+
+func TestWatchInfersScopeFromActor(t *testing.T) {
+	var gotFor atomic.Value
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/attention" {
+			gotFor.Store(strings.Join(r.URL.Query()["for"], ","))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"for_project":"yolo-mac","reason":"incoming_open","ticket_id":"YOLO-MAC-1","display_id":"YOLO-MAC-1-x","project":"yolo-mac","status":"open","kind":"bug","priority":"high","title":"t"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+	t.Setenv("FLAPBOARD_FOR", "")
+
+	t.Run("project actor infers --for", func(t *testing.T) {
+		t.Setenv("FLAPBOARD_ACTOR", "project:yolo-mac/agent")
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"watch", "--url", ts.URL, "--token", "tok", "--once", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("rc=%d stderr=%q", rc, stderr.String())
+		}
+		if got, _ := gotFor.Load().(string); got != "yolo-mac" {
+			t.Fatalf("for = %q, want yolo-mac", got)
+		}
+	})
+
+	t.Run("explicit --for overrides actor", func(t *testing.T) {
+		t.Setenv("FLAPBOARD_ACTOR", "project:yolo-mac/agent")
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"watch", "--for", "other", "--url", ts.URL, "--token", "tok", "--once", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("rc=%d stderr=%q", rc, stderr.String())
+		}
+		if got, _ := gotFor.Load().(string); got != "other" {
+			t.Fatalf("for = %q, want other", got)
+		}
+	})
+
+	for _, actor := range []string{"", "human:matt"} {
+		t.Run("no scope for actor "+actor, func(t *testing.T) {
+			t.Setenv("FLAPBOARD_ACTOR", actor)
+			var stdout, stderr bytes.Buffer
+			rc := Run([]string{"watch", "--url", ts.URL, "--token", "tok", "--once"}, strings.NewReader(""), &stdout, &stderr)
+			if rc == 0 || !strings.Contains(stderr.String(), "watch requires a scope") {
+				t.Fatalf("rc=%d stderr=%q", rc, stderr.String())
+			}
+		})
+	}
+
+	t.Run("explicit --project does not inject duty scope", func(t *testing.T) {
+		t.Setenv("FLAPBOARD_ACTOR", "project:yolo-mac/agent")
+		gotFor.Store("unset")
+		var stdout, stderr bytes.Buffer
+		done := make(chan int, 1)
+		go func() {
+			done <- Run([]string{"watch", "--project", "p", "--url", ts.URL, "--token", "tok", "--once"}, strings.NewReader(""), &stdout, &stderr)
+		}()
+		select {
+		case <-done:
+		case <-time.After(300 * time.Millisecond):
+		}
+		if got, _ := gotFor.Load().(string); got != "unset" {
+			t.Fatalf("attention queried with for=%q despite explicit --project", got)
+		}
+	})
 }
