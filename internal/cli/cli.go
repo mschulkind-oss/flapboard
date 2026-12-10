@@ -2560,6 +2560,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	token := fs.String("token", "", "bearer token")
 	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'")
 	afterSeqRaw := fs.String("after-seq", "", "skip attention items and events at or below this cursor '<epoch>:<seq>' or '<seq>' (prevents parallel ack/update + re-arm bounce)")
+	skipPending := fs.Bool("skip-pending", false, "with --for, skip attention.pending catch-up and wait for live events only")
 	once := fs.Bool("once", false, "exit after first matching event or pending attention item")
 	all := fs.Bool("all", false, "allow unscoped watch across all projects")
 	includeSelf := fs.Bool("include-self", false, "with --for, also emit events authored by your own duty projects")
@@ -2580,6 +2581,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 
 	var afterEpoch string
 	var afterSeq int64
+	hasAfterSeq := false
 	if raw := strings.TrimSpace(*afterSeqRaw); raw != "" {
 		if i := strings.Index(raw, ":"); i >= 0 {
 			afterEpoch, raw = raw[:i], raw[i+1:]
@@ -2589,6 +2591,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("invalid --after-seq %q: want '<epoch>:<seq>' or '<seq>'", *afterSeqRaw)
 		}
 		afterSeq = n
+		hasAfterSeq = true
 	}
 
 	dutyProjs := parseForProjects(forProjs)
@@ -2637,7 +2640,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	defer stop()
 
 	effectiveSince := strings.TrimSpace(*since)
-	if effectiveSince == "" && afterSeq > 0 {
+	if effectiveSince == "" && (hasAfterSeq || afterSeq > 0) {
 		if afterEpoch != "" {
 			effectiveSince = fmt.Sprintf("%s:%d", afterEpoch, afterSeq)
 		} else {
@@ -2652,6 +2655,8 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		since:          effectiveSince,
 		afterSeq:       afterSeq,
 		afterEpoch:     afterEpoch,
+		hasAfterSeq:    hasAfterSeq,
+		skipPending:    *skipPending,
 		stderr:         stderr,
 		once:           *once,
 		asJSON:         *asJSON,
@@ -2668,6 +2673,8 @@ type watchConfig struct {
 	since          string
 	afterSeq       int64
 	afterEpoch     string // optional epoch half of an '<epoch>:<seq>' --after-seq cursor
+	hasAfterSeq    bool
+	skipPending    bool
 	stderr         io.Writer
 	once           bool
 	asJSON         bool
@@ -2721,13 +2728,14 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			return nil
 		}
 
-		// Forced attention catch-up on every initial connect AND reconnect (e.g. after hub restart).
-		if len(cfg.forProjects) > 0 {
+		// Forced attention catch-up on every initial connect AND reconnect (e.g. after hub restart),
+		// unless --skip-pending is set.
+		if len(cfg.forProjects) > 0 && !cfg.skipPending {
 			aq := url.Values{}
 			for _, p := range cfg.forProjects {
 				aq.Add("for", p)
 			}
-			if cfg.afterSeq > 0 {
+			if cfg.hasAfterSeq || cfg.afterSeq > 0 {
 				if cfg.afterEpoch != "" {
 					aq.Set("after_seq", fmt.Sprintf("%s:%d", cfg.afterEpoch, cfg.afterSeq))
 				} else {

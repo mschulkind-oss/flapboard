@@ -1472,6 +1472,155 @@ func TestCLIWatchAfterSeqPreventsBounce(t *testing.T) {
 	}
 }
 
+func TestCLIWatchSkipPendingAndAfterSeqZero(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var initOut, initErr bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &initOut, &initErr); rc != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
+		t.Fatalf("adopt tillr: %v", err)
+	}
+	tk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "tillr",
+		Kind:    "bug",
+		Title:   "Deferred seq zero ticket",
+		Actor:   "project:other/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	// Reindex clears the ephemeral events table so the pending ticket has latest_seq=0.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+
+	// 1. Default `attention --for tillr` still lists the seq:0 pending item.
+	var attOut, attErr bytes.Buffer
+	if rc := Run([]string{"attention", "--for", "tillr", "--json", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &attOut, &attErr); rc != 0 {
+		t.Fatalf("attention failed (%d): %s", rc, attErr.String())
+	}
+	if !strings.Contains(attOut.String(), tk.ID) {
+		t.Fatalf("expected attention --for to list %s, got %q", tk.ID, attOut.String())
+	}
+
+	// 2. Default `watch --for tillr --once --json` still emits attention.pending with seq:0.
+	var defOut, defErr bytes.Buffer
+	if rc := Run([]string{"watch", "--for", "tillr", "--once", "--json", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &defOut, &defErr); rc != 0 {
+		t.Fatalf("default watch failed (%d): %s", rc, defErr.String())
+	}
+	var defEv struct {
+		Type     string `json:"type"`
+		Seq      int64  `json:"seq"`
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(defOut.String())), &defEv); err != nil {
+		t.Fatalf("unmarshal default watch output %q: %v", defOut.String(), err)
+	}
+	if defEv.Type != "attention.pending" || defEv.Seq != 0 || defEv.TicketID != tk.ID {
+		t.Fatalf("unexpected default watch event: %+v", defEv)
+	}
+
+	// 3. `watch --for tillr --skip-pending --once --json` skips the seq:0 pending item and waits for live events.
+	var skipOut, skipErr bytes.Buffer
+	skipDone := make(chan int, 1)
+	go func() {
+		skipDone <- Run([]string{"watch", "--for", "tillr", "--skip-pending", "--once", "--json", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &skipOut, &skipErr)
+	}()
+	select {
+	case rc := <-skipDone:
+		t.Fatalf("watch --skip-pending exited prematurely (%d): out=%q err=%q", rc, skipOut.String(), skipErr.String())
+	case <-time.After(250 * time.Millisecond):
+	}
+	if _, _, _, err := h.AddComment(tk.ID, hub.AddCommentInput{
+		Body:  "Live comment while skip-pending is armed",
+		Actor: "project:other/agent",
+	}); err != nil {
+		t.Fatalf("AddComment (skip-pending): %v", err)
+	}
+	select {
+	case rc := <-skipDone:
+		if rc != 0 {
+			t.Fatalf("watch --skip-pending failed (%d): %s", rc, skipErr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for watch --skip-pending to wake on live comment")
+	}
+	if strings.Contains(skipOut.String(), `"type":"attention.pending"`) {
+		t.Fatalf("watch --skip-pending emitted attention.pending: %q", skipOut.String())
+	}
+	if !strings.Contains(skipOut.String(), `"type":"comment.created"`) {
+		t.Fatalf("expected comment.created wake on --skip-pending, got %q", skipOut.String())
+	}
+
+	// 4. Reindex again so pending item is back to seq:0, then verify `--after-seq 0` also skips seq:0 pending items and wakes on live events.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex 2: %v", err)
+	}
+	var afterOut, afterErr bytes.Buffer
+	afterDone := make(chan int, 1)
+	go func() {
+		afterDone <- Run([]string{"watch", "--for", "tillr", "--after-seq", "0", "--once", "--json", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &afterOut, &afterErr)
+	}()
+	select {
+	case rc := <-afterDone:
+		t.Fatalf("watch --after-seq 0 exited prematurely (%d): out=%q err=%q", rc, afterOut.String(), afterErr.String())
+	case <-time.After(250 * time.Millisecond):
+	}
+	if _, _, _, err := h.AddComment(tk.ID, hub.AddCommentInput{
+		Body:  "Live comment while after-seq 0 is armed",
+		Actor: "project:other/agent",
+	}); err != nil {
+		t.Fatalf("AddComment (after-seq 0): %v", err)
+	}
+	select {
+	case rc := <-afterDone:
+		if rc != 0 {
+			t.Fatalf("watch --after-seq 0 failed (%d): %s", rc, afterErr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for watch --after-seq 0 to wake on live comment")
+	}
+	if strings.Contains(afterOut.String(), `"type":"attention.pending"`) {
+		t.Fatalf("watch --after-seq 0 emitted attention.pending: %q", afterOut.String())
+	}
+	if !strings.Contains(afterOut.String(), `"type":"comment.created"`) {
+		t.Fatalf("expected comment.created wake on --after-seq 0, got %q", afterOut.String())
+	}
+}
+
 func TestCLIErgonomicsUpdateCommentSlugStatusPreflightAndKindAlias(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.yaml")

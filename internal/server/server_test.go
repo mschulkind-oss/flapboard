@@ -3684,3 +3684,60 @@ func TestTicketPageProjectMentionsAndHoverMetadata(t *testing.T) {
 		t.Error("code span or email was linkified")
 	}
 }
+
+func TestAttentionAfterSeqZeroFiltersZeroSeqItems(t *testing.T) {
+	ts, token, h := newTestServer(t, false)
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
+		t.Fatalf("adopt tillr: %v", err)
+	}
+	t1, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "tillr",
+		Kind:    "bug",
+		Title:   "Old reindexed ticket",
+		Actor:   "project:other/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket t1: %v", err)
+	}
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	t2, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "tillr",
+		Kind:    "bug",
+		Title:   "Fresh ticket after reindex",
+		Actor:   "project:other/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket t2: %v", err)
+	}
+
+	// Default /v1/attention without after_seq returns both t1 (latest_seq=0) and t2 (latest_seq>0).
+	code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/attention?for=tillr", token, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/attention status = %d: %s", code, body)
+	}
+	var res struct {
+		Items []model.AttentionItem `json:"items"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("unmarshal attention: %v", err)
+	}
+	if len(res.Items) != 2 {
+		t.Fatalf("default attention items = %d, want 2 (%+v)", len(res.Items), res.Items)
+	}
+
+	// Explicit ?after_seq=0 filters out t1 (latest_seq=0) while keeping t2 (latest_seq>0).
+	code, body = doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/attention?for=tillr&after_seq=0", token, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/attention?after_seq=0 status = %d: %s", code, body)
+	}
+	res.Items = nil
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("unmarshal attention after_seq=0: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].TicketID != t2.ID || res.Items[0].TicketID == t1.ID {
+		t.Fatalf("after_seq=0 items = %+v, want only %s", res.Items, t2.ID)
+	}
+}
