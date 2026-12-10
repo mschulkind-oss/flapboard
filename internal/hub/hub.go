@@ -531,12 +531,26 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		return model.Ticket{}, err
 	}
 
+	watchersOnly := in.Status == nil &&
+		in.Priority == nil &&
+		in.Severity == nil &&
+		in.Title == nil &&
+		in.Slug == nil &&
+		in.Body == nil &&
+		len(in.AddLabels) == 0 &&
+		len(in.RemoveLabels) == 0 &&
+		len(in.AddTopics) == 0 &&
+		len(in.RemoveTopics) == 0 &&
+		(len(in.AddWatchers) > 0 || len(in.RemoveWatchers) > 0)
+
 	evType := "ticket.updated"
 	payload := map[string]any{"title": updated.Title}
 	if updated.Status != oldStatus {
 		evType = "ticket.status_changed"
 		payload["from"] = oldStatus
 		payload["to"] = updated.Status
+	} else if watchersOnly {
+		evType = "ticket.watchers_changed"
 	}
 
 	ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{

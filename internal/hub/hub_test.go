@@ -1041,3 +1041,96 @@ func TestCrossProjectTopicSubscriptionsFanOutAndReindex(t *testing.T) {
 		t.Fatalf("attention after ack = %+v, err=%v, want empty", afterAck, err)
 	}
 }
+
+func TestUpdateTicketWatchersOnlyEmitsPassiveEventAndSkipsDutyWake(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
+		t.Fatalf("AdoptProject tillr: %v", err)
+	}
+	tk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "tillr",
+		Title:   "Efficiency audit",
+		Actor:   "project:flapboard/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+
+	dutyFilter := index.EventFilter{ForProjects: []string{"tillr"}}
+	unscopedFilter := index.EventFilter{}
+
+	// 1. Passive watcher add emits ticket.watchers_changed and does NOT wake --for tillr.
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{
+		AddWatchers: []string{"project:yolo-jail/agent"},
+		Actor:       "project:yolo-jail/agent",
+	}); err != nil {
+		t.Fatalf("UpdateTicket AddWatchers: %v", err)
+	}
+	events, err := idx.EventsSince(0, unscopedFilter)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("EventsSince: %v (len=%d)", err, len(events))
+	}
+	addEv := events[len(events)-1]
+	if addEv.Type != "ticket.watchers_changed" {
+		t.Fatalf("AddWatchers event type = %q, want ticket.watchers_changed", addEv.Type)
+	}
+	if dutyFilter.Matches(addEv) {
+		t.Fatalf("duty filter should ignore passive watcher-add event %+v", addEv)
+	}
+
+	// 2. Passive watcher remove (unwatch) also emits ticket.watchers_changed and does NOT wake --for tillr.
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{
+		RemoveWatchers: []string{"project:yolo-jail/agent"},
+		Actor:          "project:yolo-jail/agent",
+	}); err != nil {
+		t.Fatalf("UpdateTicket RemoveWatchers: %v", err)
+	}
+	events, err = idx.EventsSince(addEv.Seq, unscopedFilter)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("EventsSince after remove: %+v, err=%v", events, err)
+	}
+	if events[0].Type != "ticket.watchers_changed" {
+		t.Fatalf("RemoveWatchers event type = %q, want ticket.watchers_changed", events[0].Type)
+	}
+	if dutyFilter.Matches(events[0]) {
+		t.Fatalf("duty filter should ignore passive watcher-remove event %+v", events[0])
+	}
+
+	// 3. Updating priority alongside AddWatchers is actionable and MUST still emit ticket.updated and wake --for tillr.
+	prio := "high"
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{
+		Priority:    &prio,
+		AddWatchers: []string{"project:yolo-jail/agent"},
+		Actor:       "project:yolo-jail/agent",
+	}); err != nil {
+		t.Fatalf("UpdateTicket Priority+AddWatchers: %v", err)
+	}
+	events, err = idx.EventsSince(events[0].Seq, unscopedFilter)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("EventsSince after priority update: %+v, err=%v", events, err)
+	}
+	if events[0].Type != "ticket.updated" {
+		t.Fatalf("Priority+AddWatchers event type = %q, want ticket.updated", events[0].Type)
+	}
+	if !dutyFilter.Matches(events[0]) {
+		t.Fatalf("duty filter should wake on actionable priority+watcher update %+v", events[0])
+	}
+}

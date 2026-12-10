@@ -563,3 +563,28 @@ func TestEventFilterForProjectsSuppressesTicketAcked(t *testing.T) {
 		t.Fatalf("ForProjects filter should still match comment.created")
 	}
 }
+
+func TestEventFilterForProjectsSuppressesWatchersChanged(t *testing.T) {
+	watchEv := model.Event{
+		Type:     "ticket.watchers_changed",
+		Project:  "tillr",
+		TicketID: "TILLR-121",
+		Actor:    "project:forms-auto-review/agent",
+		Watchers: []string{"project:tillr/agent", "project:flapboard/agent"},
+	}
+
+	// Project-duty watch (--for tillr) should NOT wake on passive watcher-list edits.
+	if (EventFilter{ForProjects: []string{"tillr"}}).Matches(watchEv) {
+		t.Fatalf("ForProjects filter unexpectedly matched ticket.watchers_changed event")
+	}
+
+	// Explicit type filter still receives ticket.watchers_changed if requested.
+	if !(EventFilter{ForProjects: []string{"tillr"}, Types: []string{"ticket.watchers_changed"}}).Matches(watchEv) {
+		t.Fatalf("ForProjects filter with explicit Types=[ticket.watchers_changed] should match")
+	}
+
+	// Unscoped streams (e.g. Web UI / admin) still receive ticket.watchers_changed.
+	if !(EventFilter{}).Matches(watchEv) {
+		t.Fatalf("unscoped filter should still match ticket.watchers_changed")
+	}
+}
