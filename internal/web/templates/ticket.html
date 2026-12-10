@@ -209,7 +209,7 @@
             <dt>Project</dt>
             <dd><a href="/?project={{.Ticket.Project}}" class="auto-link">{{.Ticket.Project}}</a></dd>
             <dt>Reporter</dt>
-            <dd>{{.Ticket.Reporter}}</dd>
+            <dd><span class="inspector-actor" title="{{.Ticket.Reporter}}">{{shortActor .Ticket.Reporter}}</span></dd>
             {{if .Ticket.Aliases}}
             <dt>Formerly</dt>
             <dd>{{range $i, $a := .Ticket.Aliases}}{{if $i}}, {{end}}<span class="alias-tag">{{$a}}</span>{{end}}</dd>
@@ -239,7 +239,7 @@
           <div class="inspector-sub">
             <div class="inspector-sub-label">Watchers</div>
             <div class="labels">
-              {{range .Ticket.Watchers}}<span class="label">{{.}}</span>{{end}}
+              {{range .Ticket.Watchers}}<span class="label" title="{{.}}">{{shortActor .}}</span>{{end}}
             </div>
           </div>
           {{end}}

@@ -99,3 +99,50 @@ func TestRenderer_TicketInspectorProposedVsAccepted(t *testing.T) {
 		t.Errorf("expected (accepted) cue on triaged ticket")
 	}
 }
+
+func TestRenderer_TicketInspectorShortActorWithHoverTitle(t *testing.T) {
+	r := NewRenderer(false, "")
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+
+	tk := model.Ticket{
+		ID:        "FLAPBOARD-42",
+		Slug:      "inspector-actor-hover",
+		Project:   "flapboard",
+		Kind:      "task",
+		Title:     "Shortened actor names in inspector",
+		Status:    "open",
+		Priority:  "normal",
+		Reporter:  "project:tillr/agent",
+		Watchers:  []string{"project:vantage/agent", "alice"},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	var buf bytes.Buffer
+	if err := r.RenderTicket(&buf, tk, nil, nil, nil); err != nil {
+		t.Fatalf("RenderTicket: %v", err)
+	}
+	html := buf.String()
+
+	inspectorStart := strings.Index(html, `<aside class="detail-inspector"`)
+	if inspectorStart < 0 {
+		t.Fatal("missing .detail-inspector")
+	}
+	inspector := html[inspectorStart:]
+
+	// Reporter should render shortened actor name with full actor in title attribute.
+	wantReporter := `<span class="inspector-actor" title="project:tillr/agent">tillr</span>`
+	if !strings.Contains(inspector, wantReporter) {
+		t.Errorf("inspector missing shortened reporter with title hover %q\ngot:\n%s", wantReporter, inspector)
+	}
+
+	// Watchers should also render shortened actor names with full actor in title attribute.
+	for _, wantWatcher := range []string{
+		`<span class="label" title="project:vantage/agent">vantage</span>`,
+		`<span class="label" title="alice">alice</span>`,
+	} {
+		if !strings.Contains(inspector, wantWatcher) {
+			t.Errorf("inspector missing shortened watcher %q", wantWatcher)
+		}
+	}
+}

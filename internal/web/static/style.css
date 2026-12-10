@@ -1685,6 +1685,7 @@ a { color: inherit; text-decoration: none; }
   border: 1px solid var(--border);
   background: var(--chip-bg);
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .sev-blocker { color: var(--red); border-color: rgba(232, 111, 111, 0.45); background: rgba(232, 111, 111, 0.14); }
@@ -1765,6 +1766,7 @@ a { color: inherit; text-decoration: none; }
   padding: 0.16rem 0.46rem;
   border-radius: 4px;
   border: 1px solid var(--border);
+  white-space: nowrap;
 }
 
 .status-open { background: rgba(56, 193, 114, 0.14); color: var(--green); border-color: rgba(56, 193, 114, 0.35); }
@@ -1789,6 +1791,7 @@ a { color: inherit; text-decoration: none; }
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 0.1rem 0.42rem;
+  white-space: nowrap;
 }
 
 .prio-high, .prio-urgent { color: var(--red); border-color: rgba(232, 111, 111, 0.4); background: rgba(232, 111, 111, 0.12); }
@@ -1879,7 +1882,7 @@ a { color: inherit; text-decoration: none; }
 /* Ticket Detail 2-Column Fluid Layout */
 .detail-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-columns: minmax(0, 1fr) 352px;
   gap: 1.25rem;
   align-items: start;
 }
@@ -1936,8 +1939,9 @@ a { color: inherit; text-decoration: none; }
 
 .inspector-dl {
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 0.42rem 0.85rem;
+  grid-template-columns: 82px minmax(0, 1fr);
+  gap: 0.45rem 0.65rem;
+  align-items: baseline;
   margin: 0;
   font-size: 0.82rem;
 }
@@ -1945,14 +1949,36 @@ a { color: inherit; text-decoration: none; }
 .inspector-dl dt {
   color: var(--muted);
   font-family: var(--mono);
-  font-size: 0.76rem;
+  font-size: 0.74rem;
+  white-space: nowrap;
 }
 
 .inspector-dl dd {
   margin: 0;
-  word-break: break-word;
+  min-width: 0;
+  overflow-wrap: break-word;
   font-family: var(--mono);
   font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.inspector-dl .pill,
+.inspector-dl .kind-chip,
+.inspector-dl .priority-chip,
+.inspector-dl .sev-chip,
+.inspector-dl .rel-time,
+.inspector-dl .alias-tag,
+.inspector-dl .muted {
+  white-space: nowrap;
+}
+
+.inspector-actor {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
 }
 
 .inspector-sub {
