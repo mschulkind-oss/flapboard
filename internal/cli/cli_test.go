@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1536,5 +1537,207 @@ func TestRootHelpListsAllSubcommands(t *testing.T) {
 		if !strings.Contains(help, "\n  "+cmd+" ") {
 			t.Errorf("root --help missing subcommand %q\nhelp:\n%s", cmd, help)
 		}
+	}
+}
+
+func TestServeMultiBindAndShutdown(t *testing.T) {
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen 1: %v", err)
+	}
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = ln1.Close()
+		t.Fatalf("listen 2: %v", err)
+	}
+	addr1 := ln1.Addr().String()
+	addr2 := ln2.Addr().String()
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- serveListeners(ctx, []net.Listener{ln1, ln2}, handler)
+	}()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	for _, addr := range []string{addr1, addr2} {
+		resp, err := client.Get("http://" + addr + "/v1/health")
+		if err != nil {
+			t.Fatalf("GET http://%s/v1/health: %v", addr, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET http://%s/v1/health status = %d, want 200", addr, resp.StatusCode)
+		}
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("serveListeners returned error on shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for serveListeners shutdown")
+	}
+}
+
+func TestValidateTrustActorAndWebUI(t *testing.T) {
+	if err := validateTrustActorBindAddrs(true, []string{"127.0.0.1:8311", "[::1]:8311"}); err != nil {
+		t.Fatalf("expected loopback-only bind addrs to pass trust-actor-header: %v", err)
+	}
+	if err := validateTrustActorBindAddrs(true, []string{"127.0.0.1:8311", "100.64.0.1:8311"}); err == nil {
+		t.Fatal("expected CGNAT address to be rejected by --trust-actor-header")
+	}
+	if err := validateTrustActorBindAddrs(true, []string{"0.0.0.0:8311"}); err == nil {
+		t.Fatal("expected 0.0.0.0 to be rejected by --trust-actor-header")
+	}
+	if err := validateTrustActorBindAddrs(false, []string{"100.64.0.1:8311"}); err != nil {
+		t.Fatalf("unexpected error when trust-actor-header is false: %v", err)
+	}
+
+	if shouldDisableWebUI([]string{"127.0.0.1:8311", "100.64.0.1:8311"}, false, false, false) {
+		t.Fatal("expected Web UI enabled for loopback + Tailscale CGNAT addresses")
+	}
+	if !shouldDisableWebUI([]string{"127.0.0.1:8311", "100.64.0.1:8311"}, true, false, false) {
+		t.Fatal("expected Web UI disabled when --disable-web-ui is set")
+	}
+	if !shouldDisableWebUI([]string{"127.0.0.1:8311", "0.0.0.0:8311"}, false, false, false) {
+		t.Fatal("expected Web UI disabled when any address is non-trusted")
+	}
+	if shouldDisableWebUI([]string{"0.0.0.0:8311"}, false, false, true) {
+		t.Fatal("expected Web UI enabled when --read-only is set")
+	}
+}
+
+func TestDoctorMultiBindAddrs(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	freeAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","epoch":"epoch-multi","head_seq":0,"store_mode":"local"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer healthySrv.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+	if _, _, _, err := config.Init(cfgPath, storeDir, dbPath, freeAddr); err != nil {
+		t.Fatalf("config.Init: %v", err)
+	}
+	multiYAML := fmt.Sprintf(`bind_addrs:
+  - %s
+  - %s
+store_dir: %s
+db_path: %s
+tokens:
+  - name: default
+    file: token
+`, freeAddr, healthySrv.Listener.Addr().String(), storeDir, dbPath)
+	if err := os.WriteFile(cfgPath, []byte(multiYAML), 0o600); err != nil {
+		t.Fatalf("write multi config: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"doctor", "--config", cfgPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("doctor multi-bind failed (%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "bind_addr[0]") || !strings.Contains(out.String(), "bind_addr[1]") {
+		t.Fatalf("expected bind_addr[0] and bind_addr[1] in doctor output, got:\n%s", out.String())
+	}
+
+	foreignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer foreignSrv.Close()
+	badYAML := fmt.Sprintf(`bind_addrs:
+  - %s
+  - %s
+store_dir: %s
+db_path: %s
+tokens:
+  - name: default
+    file: token
+`, freeAddr, foreignSrv.Listener.Addr().String(), storeDir, dbPath)
+	if err := os.WriteFile(cfgPath, []byte(badYAML), 0o600); err != nil {
+		t.Fatalf("write bad multi config: %v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"doctor", "--config", cfgPath}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("expected doctor to fail on collision in second bind_addr, got:\n%s", out.String())
+	}
+}
+
+func TestNewClientURLResolution(t *testing.T) {
+	xdgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	t.Setenv("FLAPBOARD_URL", "")
+	t.Setenv("FLAPBOARD_TOKEN", "fb_test_tok")
+
+	// 1. Missing config.yaml -> default 127.0.0.1:8311.
+	c, err := newClient("", "", "")
+	if err != nil {
+		t.Fatalf("newClient default: %v", err)
+	}
+	if c.baseURL != "http://127.0.0.1:8311" {
+		t.Fatalf("default baseURL = %q, want http://127.0.0.1:8311", c.baseURL)
+	}
+
+	// 2. config.yaml client_url fallback.
+	cfgDir := filepath.Join(xdgDir, "flapboard")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	cfgYAML := "bind_addr: 127.0.0.1:8311\nclient_url: http://100.64.0.5:8311/\nstore_dir: store\ndb_path: flapboard.db\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+	c, err = newClient("", "", "")
+	if err != nil {
+		t.Fatalf("newClient config client_url: %v", err)
+	}
+	if c.baseURL != "http://100.64.0.5:8311" {
+		t.Fatalf("config client_url baseURL = %q, want http://100.64.0.5:8311", c.baseURL)
+	}
+
+	// 3. FLAPBOARD_URL overrides config.yaml client_url.
+	t.Setenv("FLAPBOARD_URL", "http://100.64.0.9:8311/")
+	c, err = newClient("", "", "")
+	if err != nil {
+		t.Fatalf("newClient FLAPBOARD_URL: %v", err)
+	}
+	if c.baseURL != "http://100.64.0.9:8311" {
+		t.Fatalf("FLAPBOARD_URL baseURL = %q, want http://100.64.0.9:8311", c.baseURL)
+	}
+
+	// 4. Explicit --url overrides FLAPBOARD_URL and config.yaml client_url.
+	c, err = newClient("http://127.0.0.1:9999/", "", "")
+	if err != nil {
+		t.Fatalf("newClient --url: %v", err)
+	}
+	if c.baseURL != "http://127.0.0.1:9999" {
+		t.Fatalf("--url baseURL = %q, want http://127.0.0.1:9999", c.baseURL)
 	}
 }

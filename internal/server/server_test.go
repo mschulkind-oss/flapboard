@@ -1172,3 +1172,40 @@ func TestWebExternalShelfIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestIsTailscaleCGNATAddrAndTrustedLocalAddr(t *testing.T) {
+	cases := []struct {
+		addr         string
+		wantLoopback bool
+		wantCGNAT    bool
+		wantTrusted  bool
+	}{
+		{"127.0.0.1:8311", true, false, true},
+		{"[::1]:8311", true, false, true},
+		{"localhost:8311", true, false, true},
+		{"100.64.0.0:8311", false, true, true},
+		{"100.64.0.1:8311", false, true, true},
+		{"100.100.100.100:8311", false, true, true},
+		{"100.127.255.255:8311", false, true, true},
+		{"100.63.255.255:8311", false, false, false},
+		{"100.128.0.0:8311", false, false, false},
+		{"0.0.0.0:8311", false, false, false},
+		{"192.168.1.10:8311", false, false, false},
+		{"10.0.0.1:8311", false, false, false},
+		{"[::]:8311", false, false, false},
+		{"100.64.0.1", false, false, false},
+		{"not-an-addr", false, false, false},
+	}
+
+	for _, tc := range cases {
+		if got := IsLoopbackAddr(tc.addr); got != tc.wantLoopback {
+			t.Errorf("IsLoopbackAddr(%q) = %v, want %v", tc.addr, got, tc.wantLoopback)
+		}
+		if got := IsTailscaleCGNATAddr(tc.addr); got != tc.wantCGNAT {
+			t.Errorf("IsTailscaleCGNATAddr(%q) = %v, want %v", tc.addr, got, tc.wantCGNAT)
+		}
+		if got := IsTrustedLocalAddr(tc.addr); got != tc.wantTrusted {
+			t.Errorf("IsTrustedLocalAddr(%q) = %v, want %v", tc.addr, got, tc.wantTrusted)
+		}
+	}
+}

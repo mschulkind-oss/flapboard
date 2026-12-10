@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -77,4 +78,61 @@ func TestPerProjectKinds(t *testing.T) {
 	if err := cfg.ValidateKind("home", "bug"); err == nil {
 		t.Error("expected bug to be rejected when custom kinds are set")
 	}
+}
+
+func TestEffectiveBindAddrsAndClientURL(t *testing.T) {
+	t.Run("nil and empty fallback", func(t *testing.T) {
+		var nilCfg *Config
+		if got := nilCfg.EffectiveBindAddrs(); !reflect.DeepEqual(got, []string{DefaultBindAddr}) {
+			t.Fatalf("nil EffectiveBindAddrs = %v, want [%s]", got, DefaultBindAddr)
+		}
+		empty := &Config{}
+		if got := empty.EffectiveBindAddrs(); !reflect.DeepEqual(got, []string{DefaultBindAddr}) {
+			t.Fatalf("empty EffectiveBindAddrs = %v, want [%s]", got, DefaultBindAddr)
+		}
+		whitespace := &Config{BindAddrs: []string{"  ", ""}, BindAddr: "127.0.0.1:9001"}
+		if got := whitespace.EffectiveBindAddrs(); !reflect.DeepEqual(got, []string{"127.0.0.1:9001"}) {
+			t.Fatalf("whitespace BindAddrs EffectiveBindAddrs = %v, want [127.0.0.1:9001]", got)
+		}
+	})
+
+	t.Run("trimmed and deduplicated bind_addrs", func(t *testing.T) {
+		cfg := &Config{
+			BindAddr:  "127.0.0.1:9000",
+			BindAddrs: []string{" 127.0.0.1:8311 ", "100.64.0.1:8311", "127.0.0.1:8311", ""},
+		}
+		want := []string{"127.0.0.1:8311", "100.64.0.1:8311"}
+		if got := cfg.EffectiveBindAddrs(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("EffectiveBindAddrs = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("load yaml with bind_addrs and client_url", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		yamlBody := `bind_addrs:
+  - 127.0.0.1:8311
+  - 100.64.10.20:8311
+client_url: " http://100.64.10.20:8311 "
+store_dir: store
+db_path: flapboard.db
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		wantAddrs := []string{"127.0.0.1:8311", "100.64.10.20:8311"}
+		if got := loaded.EffectiveBindAddrs(); !reflect.DeepEqual(got, wantAddrs) {
+			t.Fatalf("EffectiveBindAddrs = %v, want %v", got, wantAddrs)
+		}
+		if loaded.BindAddr != "127.0.0.1:8311" {
+			t.Fatalf("BindAddr alias = %q, want 127.0.0.1:8311", loaded.BindAddr)
+		}
+		if loaded.ClientURL != "http://100.64.10.20:8311" {
+			t.Fatalf("ClientURL = %q, want http://100.64.10.20:8311", loaded.ClientURL)
+		}
+	})
 }

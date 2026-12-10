@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -211,8 +212,12 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var bindAddrs []string
 	if *bindOverride != "" {
 		cfg.BindAddr = *bindOverride
+		bindAddrs = []string{*bindOverride}
+	} else {
+		bindAddrs = cfg.EffectiveBindAddrs()
 	}
 	if *storeDirOverride != "" {
 		cfg.StoreDir = *storeDirOverride
@@ -221,8 +226,8 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		cfg.DBPath = *dbPathOverride
 	}
 
-	if *trustActor && !server.IsLoopbackAddr(cfg.BindAddr) {
-		return fmt.Errorf("--trust-actor-header requires a loopback bind address (got %q)", cfg.BindAddr)
+	if err := validateTrustActorBindAddrs(*trustActor, bindAddrs); err != nil {
+		return err
 	}
 
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
@@ -240,8 +245,8 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	}
 	defer func() { _ = h.Close() }()
 
-	// Disable unauthenticated read-only Web UI when binding beyond loopback unless --dev or --read-only is set.
-	webDisabled := *disableWebUI || (!server.IsLoopbackAddr(cfg.BindAddr) && !*devMode && !*readOnly)
+	// Disable unauthenticated read-only Web UI when binding beyond loopback/Tailscale CGNAT unless --dev or --read-only is set.
+	webDisabled := shouldDisableWebUI(bindAddrs, *disableWebUI, *devMode, *readOnly)
 	isVerbose := *verbose || os.Getenv("FLAPBOARD_VERBOSE") == "1" || strings.EqualFold(os.Getenv("FLAPBOARD_VERBOSE"), "true")
 
 	vURL := strings.TrimSpace(*vantageURL)
@@ -280,37 +285,112 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	listeners := make([]net.Listener, 0, len(bindAddrs))
+	for _, addr := range bindAddrs {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			for _, prev := range listeners {
+				_ = prev.Close()
+			}
+			return fmt.Errorf("listen %s: %w", addr, err)
+		}
+		listeners = append(listeners, ln)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
-	httpSrv := &http.Server{
-		Addr:              cfg.BindAddr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-	}
 
 	if *readOnly {
 		go watchStoreReadOnly(ctx, cfg.StoreDir, h, logger)
 	}
 
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(shutCtx); err != nil {
-			_ = httpSrv.Close()
-		}
-	}()
+	for _, ln := range listeners {
+		_, _ = fmt.Fprintf(stdout, "flapboard listening on http://%s (store=%s, web_ui=%v, dev=%v)\n",
+			ln.Addr().String(), cfg.StoreDir, !webDisabled, *devMode)
+	}
 
-	_, _ = fmt.Fprintf(stdout, "flapboard listening on http://%s (store=%s, web_ui=%v, dev=%v)\n",
-		cfg.BindAddr, cfg.StoreDir, !webDisabled, *devMode)
+	return serveListeners(ctx, listeners, srv.Handler())
+}
 
-	err = httpSrv.ListenAndServe()
-	if errors.Is(err, http.ErrServerClosed) {
+func validateTrustActorBindAddrs(trustActor bool, bindAddrs []string) error {
+	if !trustActor {
 		return nil
 	}
-	return err
+	for _, addr := range bindAddrs {
+		if !server.IsLoopbackAddr(addr) {
+			return fmt.Errorf("--trust-actor-header requires a loopback bind address (got %q)", addr)
+		}
+	}
+	return nil
+}
+
+func shouldDisableWebUI(bindAddrs []string, disableFlag, devMode, readOnly bool) bool {
+	if disableFlag {
+		return true
+	}
+	if devMode || readOnly {
+		return false
+	}
+	for _, addr := range bindAddrs {
+		if !server.IsTrustedLocalAddr(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func serveListeners(ctx context.Context, listeners []net.Listener, handler http.Handler) error {
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
+	servers := make([]*http.Server, len(listeners))
+	for i, ln := range listeners {
+		servers[i] = &http.Server{
+			Addr:              ln.Addr().String(),
+			Handler:           handler,
+			ReadHeaderTimeout: 10 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return runCtx },
+		}
+	}
+
+	go func() {
+		<-runCtx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var shutWG sync.WaitGroup
+		for _, s := range servers {
+			shutWG.Add(1)
+			go func(srv *http.Server) {
+				defer shutWG.Done()
+				if err := srv.Shutdown(shutCtx); err != nil {
+					_ = srv.Close()
+				}
+			}(s)
+		}
+		shutWG.Wait()
+	}()
+
+	errCh := make(chan error, len(servers))
+	var wg sync.WaitGroup
+	for i, ln := range listeners {
+		wg.Add(1)
+		go func(srv *http.Server, l net.Listener) {
+			defer wg.Done()
+			if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				select {
+				case errCh <- err:
+				default:
+				}
+				runCancel()
+			}
+		}(servers[i], ln)
+	}
+	wg.Wait()
+	close(errCh)
+	if err, ok := <-errCh; ok {
+		return err
+	}
+	return nil
 }
 
 func cmdReindex(args []string, stdout, stderr io.Writer) error {
@@ -431,9 +511,16 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 		check("sqlite+fts5", ftsErr, fmt.Sprintf("%s (tickets=%d, epoch=%s)", cfg.DBPath, n, idx.Epoch()))
 	}
 
-	// Check bind_addr availability or running flapboard health.
-	bindDetail, bindErr := checkBindAddr(cfg.BindAddr)
-	check("bind_addr", bindErr, bindDetail)
+	// Check bind address availability or running flapboard health.
+	bindAddrs := cfg.EffectiveBindAddrs()
+	for i, addr := range bindAddrs {
+		bindDetail, bindErr := checkBindAddr(addr)
+		label := "bind_addr"
+		if len(bindAddrs) > 1 {
+			label = fmt.Sprintf("bind_addr[%d]", i)
+		}
+		check(label, bindErr, bindDetail)
+	}
 
 	if !okAll {
 		return errors.New("doctor found issues")
@@ -2090,8 +2177,16 @@ type apiClient struct {
 }
 
 func newClient(baseURL, token, actor string) (*apiClient, error) {
+	baseURL = strings.TrimSpace(baseURL)
 	if baseURL == "" {
 		baseURL = strings.TrimSpace(os.Getenv("FLAPBOARD_URL"))
+	}
+	if baseURL == "" {
+		if cfgPath, err := config.DefaultConfigPath(); err == nil {
+			if cfg, err := config.Load(cfgPath); err == nil {
+				baseURL = strings.TrimSpace(cfg.ClientURL)
+			}
+		}
 	}
 	if baseURL == "" {
 		baseURL = "http://" + config.DefaultBindAddr

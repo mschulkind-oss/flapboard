@@ -1452,6 +1452,14 @@ func (s *Server) handleWebEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var tailscaleCGNATNet = func() *net.IPNet {
+	_, ipNet, err := net.ParseCIDR("100.64.0.0/10")
+	if err != nil {
+		panic(err)
+	}
+	return ipNet
+}()
+
 // IsLoopbackAddr reports whether bindAddr binds strictly to loopback (127.0.0.1, ::1, localhost).
 func IsLoopbackAddr(bindAddr string) bool {
 	host, _, err := net.SplitHostPort(bindAddr)
@@ -1463,6 +1471,25 @@ func IsLoopbackAddr(bindAddr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// IsTailscaleCGNATAddr reports whether addr binds to a Tailscale CGNAT IPv4 address (100.64.0.0/10, RFC 6598).
+func IsTailscaleCGNATAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	return ip4 != nil && tailscaleCGNATNet.Contains(ip4)
+}
+
+// IsTrustedLocalAddr reports whether addr is a loopback or Tailscale CGNAT address.
+func IsTrustedLocalAddr(addr string) bool {
+	return IsLoopbackAddr(addr) || IsTailscaleCGNATAddr(addr)
 }
 
 func parseListFilter(r *http.Request, scopeProject string) (index.ListFilter, error) {

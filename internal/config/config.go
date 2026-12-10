@@ -22,6 +22,8 @@ const (
 // Config holds the host daemon configuration (config.yaml).
 type Config struct {
 	BindAddr          string                   `yaml:"bind_addr"`
+	BindAddrs         []string                 `yaml:"bind_addrs,omitempty"`
+	ClientURL         string                   `yaml:"client_url,omitempty"`
 	StoreDir          string                   `yaml:"store_dir"`
 	DBPath            string                   `yaml:"db_path"`
 	VantageURL        string                   `yaml:"vantage_url,omitempty"`
@@ -169,8 +171,9 @@ func Load(configPath string) (*Config, error) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", configPath, err)
 	}
+	cfg.ClientURL = strings.TrimSpace(cfg.ClientURL)
 	if cfg.BindAddr == "" {
-		cfg.BindAddr = DefaultBindAddr
+		cfg.BindAddr = cfg.EffectiveBindAddrs()[0]
 	}
 	cfgDir := filepath.Dir(configPath)
 	if cfg.StoreDir != "" && !filepath.IsAbs(cfg.StoreDir) {
@@ -185,6 +188,35 @@ func Load(configPath string) (*Config, error) {
 		}
 	}
 	return &cfg, nil
+}
+
+// EffectiveBindAddrs returns the configured bind addresses in priority order:
+// non-empty BindAddrs (trimmed and deduplicated), else BindAddr, else DefaultBindAddr.
+func (c *Config) EffectiveBindAddrs() []string {
+	if c != nil && len(c.BindAddrs) > 0 {
+		seen := make(map[string]struct{}, len(c.BindAddrs))
+		out := make([]string, 0, len(c.BindAddrs))
+		for _, raw := range c.BindAddrs {
+			addr := strings.TrimSpace(raw)
+			if addr == "" {
+				continue
+			}
+			if _, ok := seen[addr]; ok {
+				continue
+			}
+			seen[addr] = struct{}{}
+			out = append(out, addr)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if c != nil {
+		if addr := strings.TrimSpace(c.BindAddr); addr != "" {
+			return []string{addr}
+		}
+	}
+	return []string{DefaultBindAddr}
 }
 
 // AllowedKinds returns the allowed ticket kinds for project (custom override or DefaultKinds).
