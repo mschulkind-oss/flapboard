@@ -6,21 +6,21 @@ owner: mschulkind
 
 # Opt-In Two-Way GitHub Issues & Pull Requests Sync
 
-**Status:** 2026-12-10. Nothing built. Evidence verified at `fcbafaa`.
+**Status:** 2026-12-10. Phase 1 built (`f57a80f`, `187ab4e`, `08a7edf`); Phase 2 designed, not yet built. Evidence verified at `c9d46de`.
 
 > **In short.** Flapboard adds opt-in, host-side GitHub Issues and Pull Requests sync so internal agent triage and external contributor threads share one board while preventing accidental public posts.
 
-**Why it matters.** External Issues and PRs currently live outside Flapboard. Unifying them into opted-in projects lets agents triage incoming work through existing watch and duty workflows without holding GitHub write credentials.
+**Why it matters.** External Issues and PRs currently live outside Flapboard. Unifying them into opted-in projects lets agents triage incoming work and draft public replies through existing watch and duty workflows without holding GitHub write credentials.
 
-**The shape.** Per-project opt-in config in `project.yaml`, internal-by-default comment visibility, an ephemeral SQLite schema bump (`"11"` → `"12"`), an injectable `gh` CLI inbound poller (`internal/sync/github/`), and explicit CLI/Web UI `[EXTERNAL]` and `[INTERNAL]`/`[PUBLIC]` guardrails.
+**The shape.** Per-project opt-in config in `project.yaml`, internal-by-default comment visibility, an ephemeral SQLite schema bump (`"11"` → `"12"`), an injectable `gh` CLI inbound poller and outbound publisher (`internal/sync/github/`), explicit CLI/Web UI `[EXTERNAL]` and `[INTERNAL]`/`[PUBLIC]` guardrails, and a human-in-the-loop Web UI approval outbox for `--public` replies.
 
-**Cost.** Bumping `targetSchemaVersion` triggers a one-time rebuild of the ephemeral SQLite database (`flapboard.db`) on first open after upgrade, with zero canonical Markdown data loss.
+**Cost.** Bumping `targetSchemaVersion` triggers a one-time rebuild of the ephemeral SQLite database (`flapboard.db`) on first open after upgrade, with zero canonical Markdown data loss. Phase 2 adds loopback Web UI POST routes for outbox approval and rejection (disabled under `--read-only` and `--disable-web-ui`).
 
-**Start at [§2](#2-data-model-and-configuration)** for canonical Markdown and SQLite changes, and [§3](#3-inbound-poller-architecture) for the host-side `gh` poller.
+**Start at [§2](#2-data-model-and-configuration)** for canonical Markdown and SQLite changes, [§3](#3-inbound-poller-architecture) for the host-side `gh` poller, and [§5](#5-phase-2-outbound---public-comment-outbox-approval-gate-and-gh-publishing) for the Phase 2 approval outbox and `gh` publisher.
 
-**Needs your ruling:** None (every decision in [§6](#6-decision-ledger) is a settled designer or operator-request decision that the owner may overturn).
+**Needs your ruling:** None (every decision in [§7](#7-decision-ledger) is a settled designer or operator-request decision that the owner may overturn).
 
-**Reads with:** [`founding.md`](./founding.md) (canonical Markdown / ephemeral SQLite split), [`agent-attention-and-duty.md`](./agent-attention-and-duty.md) (duty catch-up and watch semantics), [`user-stories-first-time-and-boards.md`](./user-stories-first-time-and-boards.md) (Concourse Web UI).
+**Reads with:** [`github-sync-plan.md`](./github-sync-plan.md) (companion Phase 2 build plan), [`founding.md`](./founding.md) (canonical Markdown / ephemeral SQLite split), [`agent-attention-and-duty.md`](./agent-attention-and-duty.md) (duty catch-up and watch semantics), [`user-stories-first-time-and-boards.md`](./user-stories-first-time-and-boards.md) (Concourse Web UI).
 
 ---
 
@@ -181,11 +181,102 @@ Package `internal/sync/github` defines a `Syncer` backed by an injectable `Runne
 
 ---
 
-## 5. Phased Rollout
+## 5. Phase 2: Outbound `--public` Comment Outbox, Approval Gate, and `gh` Publishing
 
-1. **Phase 1 (this scope) — Inbound Sync and Internal Triage:** Implements [§2](#2-data-model-and-configuration)–[§4](#4-safety-and-ux-guardrails) with offline unit tests covering config parsing, store/index round-trip, mocked `gh` inbound Issue and PR sync, and comment deduplication. Done looks like `flapboard serve` syncing mocked/live GitHub Issues and PRs into opted-in projects, `flapboard show` rendering `[EXTERNAL: github <key>]` and `[INTERNAL]`/`[PUBLIC]` prefixes, and the Web UI rendering GitHub badges with tinted internal notes.
-2. **Phase 2 — Outbox and Human-in-the-Loop Publishing:** `flapboard comment --public` drafting (rejected on non-GitHub tickets), Web UI Outbox approval queue (`Approve & Post`, `Edit & Post`, `Reject`), and host-side `gh` publishing with `approved_by` tracking.
-3. **Phase 3 — PR Review Actions and State Sync:** Optional human-approved label, close/reopen, and PR review submission (`APPROVE` / `REQUEST_CHANGES`).
+*(From operator request, refined as designer decision — owner may overturn.)*
+
+Phase 2 enables agents and operators to draft outbound replies on GitHub-sourced tickets while preserving the core safety invariant: local tickets never publish externally, comments default to `internal`, and public replies require explicit human approval in the host Web UI before `gh` writes to GitHub.
+
+### 5.1 CLI and API `--public` Visibility Guardrails
+
+- **HTTP API (`POST /v1/tickets/{id}/comments`):**
+  - Accepts an optional `visibility` JSON field (`"internal"` or `"public"`). Omitting `visibility` or passing `""` always resolves to `"internal"` so older CLI binaries remain backwards-compatible.
+  - Any value other than `""`, `"internal"`, or `"public"` returns HTTP `400 Bad Request`.
+  - When `visibility == "public"` on any ticket where `external_ref.adapter != "github"` (local tickets or non-GitHub external refs), the hub rejects the write with HTTP `400 Bad Request` before touching disk.
+  - When `visibility == "public"` on a GitHub-sourced ticket (`external_ref.adapter == "github"`):
+    - If the project's `sync.github.require_human_approval` is `true` (the default when omitted or when `sync.github` is unset), the hub persists the comment in canonical Markdown with `visibility: public` and `external_state: pending_approval`, updates SQLite + FTS5, emits a `comment.created` event, and returns HTTP `201 Created`.
+    - If `sync.github.require_human_approval` is explicitly `false` and the hub has a configured GitHub publisher, the hub persists the comment as `pending_approval` first and immediately invokes the publisher; on success it transitions the comment to `external_state: published` (recording `external_id` and `external_url`), and on publisher failure it transitions the comment to `external_state: failed` and returns an error so the draft is preserved in the outbox rather than lost.
+- **CLI (`flapboard comment`):**
+  - Adds a `--public` boolean flag. When omitted, `visibility` is not sent (server defaults to `"internal"`). When passed, the CLI sends `"visibility": "public"`.
+  - On non-`--json` output, when the created comment returns `external_state == "pending_approval"`, the CLI prints an explicit notice stating that the comment is queued for human approval in the Flapboard Web UI (`/outbox`).
+
+**Rejected alternatives:**
+
+- *Allowing `--public` on local tickets as a no-op or warning:* rejected because silently accepting `--public` on a non-GitHub ticket hides caller mistakes and blurs the boundary between local-only and externally synced work.
+- *Publishing directly from the CLI process using a workspace `gh` binary:* rejected because jailed workspaces do not hold GitHub write credentials ([§1](#1-problem-goals-and-core-invariants)); all outbound GitHub writes must execute in the host daemon.
+
+### 5.2 Host `gh` Publisher and Deduplication
+
+Package `internal/sync/github` adds an outbound `PublishComment` method (and a narrow `CommentPublisher` interface consumed by `Hub` / `Server`) backed by the same injectable `Runner` interface used by the inbound poller ([§3.1](#31-injectable-gh-runner)):
+
+- **Target parsing:** Parses `external_ref.key` (`"owner/repo#<number>"`) and validates `owner/repo` and positive integer `<number>` before invoking `gh`. Rejects empty or whitespace-only comment bodies.
+- **Command dispatch:**
+  - For `external_ref.kind == "pr"`: invokes `gh pr comment <number> --repo <owner/repo> --body <body>`.
+  - For `external_ref.kind == "issue"` (or empty fallback): invokes `gh issue comment <number> --repo <owner/repo> --body <body>`.
+- **Result extraction:** Captures the comment permalink printed by `gh` on stdout as `external_url` (trimmed). Extracts the numeric comment ID from the `#issuecomment-<id>` URL fragment as `external_id` so the next inbound poll cycle ([§3.3](#33-inbound-issue-pr-and-comment-mapping)) deduplicates the published comment by `external_id` without creating a duplicate local comment.
+- **No automatic retries:** Because `gh issue/pr comment` is not idempotent, a failed publish is never retried automatically; it transitions to `external_state: failed` so a human can inspect and explicitly retry or convert to internal.
+
+**Rejected alternatives:**
+
+- *Automatically retrying failed `gh` publish calls with backoff:* rejected because a timeout after GitHub accepts the POST would post duplicate public comments on an external issue or PR.
+- *Calling a second `gh api` lookup to fetch `external_id` after `gh issue/pr comment`:* rejected because `gh issue/pr comment` already returns the `#issuecomment-<id>` permalink on stdout, avoiding a second network round-trip and extra mock surface.
+
+### 5.3 Outbox State Machine, Concurrency, and Failure Paths
+
+Every outbound public comment follows a strict state machine persisted in canonical Markdown before updating SQLite and publishing SSE events:
+
+| State (`visibility` / `external_state`) | Allowed Transitions | Trigger |
+| :--- | :--- | :--- |
+| `public` / `pending_approval` | `public` / `published`; `public` / `failed`; `internal` / `rejected` | Human clicks Approve/Edit & Post, publish fails, or human clicks Reject |
+| `public` / `failed` | `public` / `published`; `internal` / `rejected` | Human retries Approve/Edit & Post or converts to internal via Reject |
+| `public` / `published` | Terminal (no further outbox transitions) | Published to GitHub with `external_id`, `external_url`, `approved_by` |
+| `internal` / `rejected` | Terminal (remains a normal internal comment) | Preserves full body as internal note; never published to GitHub |
+
+- **One-writer and concurrency guard:** `Hub` maintains an in-flight lock keyed by `<ticketID>/<commentID>` during outbound approval. If a second approve or reject request arrives for the same comment while a `gh` publish is in flight, it fails immediately with `409 Conflict` rather than risking a double-post. Approving or rejecting a comment that is already `published`, `rejected`, or `internal` also returns `409 Conflict`.
+- **Approve & Post / Edit & Post ordering:**
+  1. Validate the ticket is GitHub-sourced, the comment is in `pending_approval` (or `failed`), and acquire the per-comment in-flight lock.
+  2. If an edited `body` is provided, validate it is non-empty and within `model.MaxBodyBytes`.
+  3. Execute the host `gh` publisher with a bounded timeout (default `30s`).
+  4. On `gh` error: atomically write the comment (retaining any edited body) with `external_state: failed` to canonical Markdown, update SQLite + FTS5, emit an event, release the lock, and return an error (`502 Bad Gateway` or redirect with error feedback).
+  5. On `gh` success: atomically write the final `body`, `visibility: public`, `external_state: published`, `external_id`, `external_url`, and `approved_by` (from `X-Actor` when present, defaulting to `"human"` for direct loopback Web UI approvals) to canonical Markdown, update SQLite + FTS5 via `UpdateCommentAndEvent`, emit a `comment.published` event, and release the lock.
+- **Reject (Convert to Internal) ordering:** Atomically rewrites the comment in canonical Markdown to `visibility: internal`, `external_state: rejected` (preserving the full body so no agent drafting work is lost), updates SQLite + FTS5 via `UpdateCommentAndEvent`, and emits a `comment.rejected` event.
+
+**Rejected alternatives:**
+
+- *Deleting the comment file on Reject:* rejected because agent drafts often contain useful triage context; converting to `visibility: internal` with `external_state: rejected` preserves the work safely inside Flapboard.
+- *Updating canonical Markdown to `published` before calling `gh`:* rejected because a `gh` failure would leave canonical Markdown falsely claiming the comment is live on GitHub.
+
+### 5.4 Web UI Outbox and `--read-only` Enforcement
+
+All Web UI outbox routes are registered inside the existing `!s.opts.DisableWebUI` guard (which disables the Web UI on non-loopback binds unless `--dev` or `--read-only`):
+
+- **`GET /outbox` (`internal/web/templates/outbox.html`):** Lists all comments with `visibility == "public"` and `external_state` in `("pending_approval", "failed")`, ordered oldest-first (FIFO). Each card shows:
+  - Ticket display ID (linking to `/tickets/{id}`), project, and target GitHub `owner/repo#<number>` (with Issue/PR badge and external link).
+  - Comment author, relative timestamp, current state badge (`PENDING APPROVAL` or `FAILED`), and rendered Markdown preview.
+  - Three form actions:
+    - **Approve & Post** → `POST /ui/outbox/{ticket}/{cid}/approve`
+    - **Edit & Post** → inline/expandable textarea prefilled with raw Markdown `body`, submitting to `POST /ui/outbox/{ticket}/{cid}/approve`
+    - **Reject (Convert to Internal)** → `POST /ui/outbox/{ticket}/{cid}/reject`
+- **Board and ticket visibility:**
+  - `GET /` (`board.html`) displays a prominent **Pending External Outbox** banner/nav badge showing the pending count and linking to `/outbox` whenever at least one comment awaits approval.
+  - `GET /tickets/{id}` (`ticket.html`) renders an inline Pending External Outbox action bar on any `pending_approval` (or `failed`) comment on that ticket, offering the same Approve & Post, Edit & Post, and Reject forms.
+- **Post-action redirects:** Successful `POST /ui/outbox/{ticket}/{cid}/approve` and `POST /ui/outbox/{ticket}/{cid}/reject` redirect (`303 See Other`) back to `/outbox` (or a safe relative `redirect` form field such as `/tickets/{id}` when submitted from the ticket page).
+- **`--read-only` enforcement:**
+  - `readOnlyMiddleware` refuses all non-GET/HEAD/OPTIONS requests (including both `/ui/outbox/...` POST routes) with HTTP `403 Forbidden` (`read_only`).
+  - Templates receive `ReadOnly` from `Server` and render Approve & Post, Edit & Post, and Reject controls with `disabled` attributes and a clear read-only notice so operators never mistake a read-only preview for an active publishing console.
+
+**Rejected alternatives:**
+
+- *Exposing approval only on `/tickets/{id}` with no central `/outbox` queue:* rejected because operators triaging multiple GitHub repositories need one consolidated queue to clear pending outbound replies without opening each ticket individually.
+- *Hiding the outbox completely under `--read-only`:* rejected because read-only previews should still let operators inspect pending drafts while clearly disabling mutating actions.
+
+---
+
+## 6. Phased Rollout
+
+1. **Phase 1 (Built — `f57a80f`, `187ab4e`, `08a7edf`) — Inbound Sync and Internal Triage:** Implements [§2](#2-data-model-and-configuration)–[§4](#4-safety-and-ux-guardrails) with offline unit tests covering config parsing, store/index round-trip, mocked `gh` inbound Issue and PR sync, and comment deduplication.
+2. **Phase 2 (Next — this design update, planned in [`github-sync-plan.md`](./github-sync-plan.md)) — Outbox and Human-in-the-Loop Publishing:** Implements [§5](#5-phase-2-outbound---public-comment-outbox-approval-gate-and-gh-publishing): `flapboard comment --public` drafting (rejected on non-GitHub tickets), Web UI Outbox approval queue (`Approve & Post`, `Edit & Post`, `Reject` disabled under `--read-only`), and host-side `gh` publishing with `external_id`/`external_url`/`approved_by` persistence and unit tests. Done looks like `flapboard comment <gh-ticket> --public` queuing a `pending_approval` comment (and erroring on local tickets), `/outbox` and `/tickets/{id}` displaying the pending draft with Approve/Edit/Reject controls disabled under `--read-only`, and approving invoking the injectable `gh` runner and recording `published` metadata in canonical Markdown.
+3. **Phase 3 (Future) — PR Review Actions and State Sync:** Optional human-approved label, close/reopen, and PR review submission (`APPROVE` / `REQUEST_CHANGES`).
 
 **Rejected alternatives:**
 
@@ -193,17 +284,21 @@ Package `internal/sync/github` defines a `Syncer` backed by an injectable `Runne
 
 ---
 
-## 6. Decision Ledger
+## 7. Decision Ledger
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| D-GS1 | Configure GitHub sync opt-in per project under `sync.github` in `project.yaml` (`enabled`, `repo`, `issues`, `pull_requests`, `poll_interval`, `require_human_approval`); rejected auto-enabling from `project.repo` and rejected host-only `config.yaml` placement. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2.1](#21-per-project-opt-in-configuration) | No |
-| D-GS2 | Extend `model.ExternalRef` with `Kind` (`issue` \| `pr`, alongside existing `URL`) and `model.Comment` with `Visibility` (default `"internal"`), `ExternalState`, `ExternalID`, `ExternalURL`, and `ApprovedBy`; rejected defaulting to public visibility and rejected SQLite-only storage. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2.2](#22-externalref-and-comment-visibility-fields) | No |
-| D-GS3 | Automatically permit `kind: pr` in `(*Hub).allowedKindsFor` when GitHub PR sync is enabled for a project; rejected adding `"pr"` to global `model.DefaultKinds` and rejected requiring manual `kinds:` edits. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2.3](#23-automatic-kind-pr-permission) | No |
-| D-GS4 | Persist new comment fields in canonical Markdown frontmatter with `omitempty` via `marshalCommentMarkdown` / `readCommentMarkdown`; rejected emitting empty keys on local comments and rejected a separate `external_comments/` directory. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2.4](#24-canonical-markdown-persistence) | No |
-| D-GS5 | Add explicit comment visibility/external columns and `projects.sync_json` in `(*Index).initSchema` and bump `targetSchemaVersion` from `"11"` to `"12"` for clean ephemeral rebuild; rejected incremental `ALTER TABLE` migrations and rejected untyped JSON blobs without a version bump. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2.5](#25-ephemeral-sqlite-schema-bump) | No |
-| D-GS6 | Implement `internal/sync/github.Syncer` over an injectable `Runner` interface defaulting to `exec.CommandContext(ctx, "gh", ...)`; rejected direct GitHub HTTP token management, rejected unmocked `exec.CommandContext` calls, and rejected inbound webhooks. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§3.1](#31-injectable-gh-runner) | No |
-| D-GS7 | Wire the poller loop into `cmdServe` (skipped under `--read-only`) with `If-None-Match` / `ETag` caching, serialized per-project cycles, and log-and-retry error handling; rejected unconditional polling and rejected overlapping per-project poll goroutines. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§3.2](#32-poller-lifecycle-etag-caching-and-concurrency) | No |
-| D-GS8 | Match inbound Issues/PRs by `external_ref.adapter` + `external_ref.key`, map PR metadata into ticket `Context`, and deduplicate external comments by `external_id`; rejected body/timestamp deduplication and rejected overwriting local triage status on poll. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§3.3](#33-inbound-issue-pr-and-comment-mapping) | No |
-| D-GS9 | Display `[EXTERNAL: github <key>]` banners and `[INTERNAL]`/`[PUBLIC]` prefixes in `cmdShow`, plus GitHub badges and Zendesk-style tinted internal notes in `board.html` and `ticket.html`; rejected color-only cues and rejected hiding internal notes from `show`. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§4](#4-safety-and-ux-guardrails) | No |
-| D-GS10 | Ship inbound sync and guardrails in Phase 1 ahead of Phase 2 outbox publishing and Phase 3 PR review/state sync; rejected bundling outbound GitHub writes into Phase 1. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§5](#5-phased-rollout) | No |
+| D-GS1 | Configure GitHub sync opt-in per project under `sync.github` in `project.yaml` (`enabled`, `repo`, `issues`, `pull_requests`, `poll_interval`, `require_human_approval`); rejected auto-enabling from `project.repo` and rejected host-only `config.yaml` placement. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2.1](#21-per-project-opt-in-configuration) | Yes |
+| D-GS2 | Extend `model.ExternalRef` with `Kind` (`issue` \| `pr`, alongside existing `URL`) and `model.Comment` with `Visibility` (default `"internal"`), `ExternalState`, `ExternalID`, `ExternalURL`, and `ApprovedBy`; rejected defaulting to public visibility and rejected SQLite-only storage. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2.2](#22-externalref-and-comment-visibility-fields) | Yes |
+| D-GS3 | Automatically permit `kind: pr` in `(*Hub).allowedKindsFor` when GitHub PR sync is enabled for a project; rejected adding `"pr"` to global `model.DefaultKinds` and rejected requiring manual `kinds:` edits. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2.3](#23-automatic-kind-pr-permission) | Yes |
+| D-GS4 | Persist new comment fields in canonical Markdown frontmatter with `omitempty` via `marshalCommentMarkdown` / `readCommentMarkdown`; rejected emitting empty keys on local comments and rejected a separate `external_comments/` directory. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2.4](#24-canonical-markdown-persistence) | Yes |
+| D-GS5 | Add explicit comment visibility/external columns and `projects.sync_json` in `(*Index).initSchema` and bump `targetSchemaVersion` from `"11"` to `"12"` for clean ephemeral rebuild; rejected incremental `ALTER TABLE` migrations and rejected untyped JSON blobs without a version bump. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2.5](#25-ephemeral-sqlite-schema-bump) | Yes |
+| D-GS6 | Implement `internal/sync/github.Syncer` over an injectable `Runner` interface defaulting to `exec.CommandContext(ctx, "gh", ...)`; rejected direct GitHub HTTP token management, rejected unmocked `exec.CommandContext` calls, and rejected inbound webhooks. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§3.1](#31-injectable-gh-runner) | Yes |
+| D-GS7 | Wire the poller loop into `cmdServe` (skipped under `--read-only`) with `If-None-Match` / `ETag` caching, serialized per-project cycles, and log-and-retry error handling; rejected unconditional polling and rejected overlapping per-project poll goroutines. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§3.2](#32-poller-lifecycle-etag-caching-and-concurrency) | Yes |
+| D-GS8 | Match inbound Issues/PRs by `external_ref.adapter` + `external_ref.key`, map PR metadata into ticket `Context`, and deduplicate external comments by `external_id`; rejected body/timestamp deduplication and rejected overwriting local triage status on poll. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§3.3](#33-inbound-issue-pr-and-comment-mapping) | Yes |
+| D-GS9 | Display `[EXTERNAL: github <key>]` banners and `[INTERNAL]`/`[PUBLIC]` prefixes in `cmdShow`, plus GitHub badges and Zendesk-style tinted internal notes in `board.html` and `ticket.html`; rejected color-only cues and rejected hiding internal notes from `show`. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§4](#4-safety-and-ux-guardrails) | Yes |
+| D-GS10 | Ship inbound sync and guardrails in Phase 1 ahead of Phase 2 outbox publishing and Phase 3 PR review/state sync; rejected bundling outbound GitHub writes into Phase 1. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§6](#6-phased-rollout) | Partial (Phase 1) |
+| D-GS11 | Add `--public` to `flapboard comment` and `visibility` (`internal` \| `public`, default `internal`) to `POST /v1/tickets/{id}/comments`, rejecting `visibility == "public"` with HTTP 400 on tickets where `external_ref.adapter != "github"` and queuing `external_state: pending_approval` when `require_human_approval` is true; rejected no-op `--public` on local tickets and rejected CLI-side `gh` publishing. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§5.1](#51-cli-and-api---public-visibility-guardrails) | No |
+| D-GS12 | Publish approved comments via the host's injectable `github.Runner` using `gh issue comment` / `gh pr comment`, parsing `external_url` and `#issuecomment-<id>` as `external_id` with zero automatic retries; rejected automatic retries and rejected a second `gh api` lookup. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§5.2](#52-host-gh-publisher-and-deduplication) | No |
+| D-GS13 | Guard outbound comment approval with a per-comment in-flight lock (`409 Conflict` on concurrent or already-settled actions), write `published` or `failed` to canonical Markdown only after `gh` returns, and convert rejected drafts to `visibility: internal`, `external_state: rejected` without deleting content; rejected deleting drafts on reject and rejected marking `published` before `gh` succeeds. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§5.3](#53-outbox-state-machine-concurrency-and-failure-paths) | No |
+| D-GS14 | Serve `GET /outbox` plus pending outbox banners/inline panels on `/` and `/tickets/{id}` with `POST /ui/outbox/{ticket}/{cid}/approve` (optional edited `body`) and `POST /ui/outbox/{ticket}/{cid}/reject`, enforcing `403` and disabled UI controls under `--read-only`; rejected ticket-only approval with no central queue and rejected hiding the outbox completely in `--read-only` mode. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§5.4](#54-web-ui-outbox-and---read-only-enforcement) | No |

@@ -1,0 +1,18 @@
+---
+title: "Roadmap — flapboard"
+status: accepted
+tags: [roadmap, flapboard]
+summary: "Milestone-ordered design and build queue for flapboard, routing active designs and companion build plans."
+---
+
+# Roadmap — flapboard
+
+This roadmap orders active design documents and companion build plans by milestone for `flapboard`. For the high-level product overview and shipped baseline, see [`ROADMAP.md`](../../ROADMAP.md).
+
+## Milestone: GitHub Sync Phase 2 — Outbound Outbox and Approval Gate
+
+1. [Opt-In Two-Way GitHub Issues & Pull Requests Sync — Phase 2: `--public` Comment Outbox, Web UI Approve/Reject Gate, and `gh` Publish](../design/github-sync.md) ([build plan](../design/github-sync-plan.md)) — adds `flapboard comment --public` guardrails (queuing `pending_approval` on GitHub-sourced tickets and rejecting local tickets with HTTP `400`), the host Web UI Pending External Outbox (`GET /outbox`, `/` banner, `/tickets/{id}` inline actions, disabled under `--read-only`), and host-side `gh issue/pr comment` publishing via the injectable runner with canonical Markdown persistence and offline unit tests.
+
+## Milestone: Agent Attention and Duty
+
+2. [Agent Duty, Project-Scoped Watch & Persistent Unanswered Attention](../design/agent-attention-and-duty.md) — persistent catch-up of unanswered replies and explicit `--to` / `flapboard ack` workflows for project-scoped `flapboard watch`.
