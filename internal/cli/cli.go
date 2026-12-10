@@ -325,12 +325,24 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	return serveListeners(ctx, listeners, srv.Handler())
 }
 
-// startGitHubSync launches the inbound GitHub poller. The host daemon is the only sync
-// writer, so it never starts under --read-only. It reports whether the poller was started.
+// startGitHubSync wires the outbound GitHub comment publisher and launches the
+// inbound GitHub poller. The host daemon is the only sync writer, so neither is
+// enabled under --read-only. It reports whether sync was started.
 func startGitHubSync(ctx context.Context, h *hub.Hub, readOnly bool, runner githubsync.Runner, stderr io.Writer) bool {
 	if readOnly {
 		return false
 	}
+	pub := &githubsync.Publisher{Runner: runner}
+	h.SetCommentPublisher(hub.PublishCommentFunc(func(ctx context.Context, ref model.ExternalRef, body string) (hub.ExternalPublishResult, error) {
+		res, err := pub.PublishComment(ctx, ref, body)
+		if err != nil {
+			return hub.ExternalPublishResult{}, err
+		}
+		return hub.ExternalPublishResult{
+			ExternalID:  res.ExternalID,
+			ExternalURL: res.ExternalURL,
+		}, nil
+	}))
 	syncer := githubsync.New(h, log.New(stderr, "", log.LstdFlags))
 	syncer.Runner = runner
 	go syncer.Run(ctx)
@@ -1175,6 +1187,7 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	body := fs.String("body", "", "comment Markdown body")
 	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
 	noWatch := fs.Bool("no-watch", false, "do not auto-add actor to ticket watchers")
+	public := fs.Bool("public", false, "queue a public reply on a GitHub-sourced ticket (requires Web UI approval)")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(flagArgs); err != nil {
@@ -1205,6 +1218,9 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if *noWatch {
 		payload["no_watch"] = true
 	}
+	if *public {
+		payload["visibility"] = model.VisibilityPublic
+	}
 	var out model.Comment
 	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/comments", payload, *idemKey, &out); err != nil {
 		return err
@@ -1216,6 +1232,9 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		_, _ = fmt.Fprintf(stdout, "comment %s added to %s (reply to %s)\n", out.ID, out.TicketID, out.ParentID)
 	} else {
 		_, _ = fmt.Fprintf(stdout, "comment %s added to %s\n", out.ID, out.TicketID)
+	}
+	if out.ExternalState == model.ExternalStatePendingApproval {
+		_, _ = fmt.Fprintf(stdout, "queued for human approval in the Flapboard Web UI (/outbox)\n")
 	}
 	return nil
 }

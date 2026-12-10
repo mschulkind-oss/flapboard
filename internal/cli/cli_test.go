@@ -26,6 +26,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/server"
 	"github.com/mschulkind-oss/flapboard/internal/store"
+	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 )
 
 func TestCLIEndToEndWorkflow(t *testing.T) {
@@ -2397,4 +2398,223 @@ func TestAttention404VersionSkewError(t *testing.T) {
 			t.Fatalf("expected raw HTTP 500 error, got %q", stderr.String())
 		}
 	})
+}
+
+func TestCLICommentPublicFlagAndGuardrails(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "db"),
+		Tokens:   []config.TokenEntry{{Name: "t", Value: "tok"}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		_ = idx.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "proj", DisplayName: "proj"}); err != nil {
+		t.Fatal(err)
+	}
+	ghTicket, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "proj",
+		Actor:   "github-sync",
+		Title:   "External issue",
+		Ref:     model.ExternalRef{Adapter: "github", Key: "o/r#42", Kind: "issue", URL: "https://github.com/o/r/issues/42"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localTicket, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "proj",
+		Kind:    "bug",
+		Title:   "Local bug",
+		Actor:   "project:proj/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var capturedPayloads []map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments") {
+			raw, _ := io.ReadAll(r.Body)
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err == nil {
+				mu.Lock()
+				capturedPayloads = append(capturedPayloads, m)
+				mu.Unlock()
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	runCLI := func(args ...string) (int, string, string) {
+		var o, e bytes.Buffer
+		full := append(args, "--url", ts.URL, "--token", "tok")
+		rc := Run(full, strings.NewReader(""), &o, &e)
+		return rc, strings.TrimSpace(o.String()), strings.TrimSpace(e.String())
+	}
+
+	// 1. Default `flapboard comment` on a GitHub-sourced ticket omits visibility and stays internal.
+	rc, out, errOut := runCLI("comment", ghTicket.ID, "--body", "internal triage note", "--as", "project:proj/agent")
+	if rc != 0 {
+		t.Fatalf("default comment failed (%d): %s", rc, errOut)
+	}
+	if strings.Contains(out, "/outbox") {
+		t.Fatalf("default internal comment should not print /outbox notice, got %q", out)
+	}
+	mu.Lock()
+	firstPayload := capturedPayloads[0]
+	mu.Unlock()
+	if _, hasVis := firstPayload["visibility"]; hasVis {
+		t.Fatalf("default comment should not send visibility field, got %v", firstPayload)
+	}
+	_, comments, err := h.GetTicket(ghTicket.ID, "")
+	if err != nil || len(comments) != 1 {
+		t.Fatalf("GetTicket comments = %v, err = %v", comments, err)
+	}
+	if comments[0].EffectiveVisibility() != model.VisibilityInternal || comments[0].ExternalState != "" {
+		t.Fatalf("default comment visibility/state = (%q, %q), want (internal, \"\")", comments[0].EffectiveVisibility(), comments[0].ExternalState)
+	}
+
+	// 2. `flapboard comment --public` on a GitHub-sourced ticket sends visibility=public,
+	//    queues pending_approval, and prints the Web UI /outbox approval notice.
+	rc, out, errOut = runCLI("comment", ghTicket.ID, "--public", "--body", "public reply draft", "--as", "project:proj/agent")
+	if rc != 0 {
+		t.Fatalf("comment --public failed (%d): %s", rc, errOut)
+	}
+	if !strings.Contains(out, "/outbox") {
+		t.Fatalf("expected /outbox approval notice in stdout, got %q", out)
+	}
+	mu.Lock()
+	secondPayload := capturedPayloads[1]
+	mu.Unlock()
+	if secondPayload["visibility"] != model.VisibilityPublic {
+		t.Fatalf("expected visibility=%q in payload, got %v", model.VisibilityPublic, secondPayload["visibility"])
+	}
+	_, comments, err = h.GetTicket(ghTicket.ID, "")
+	if err != nil || len(comments) != 2 {
+		t.Fatalf("GetTicket comments = %v, err = %v", comments, err)
+	}
+	if comments[1].Visibility != model.VisibilityPublic || comments[1].ExternalState != model.ExternalStatePendingApproval {
+		t.Fatalf("public comment visibility/state = (%q, %q), want (public, pending_approval)", comments[1].Visibility, comments[1].ExternalState)
+	}
+
+	// 3. `flapboard comment --public` on a local ticket fails with HTTP 400 clearly surfaced on stderr.
+	rc, _, errOut = runCLI("comment", localTicket.ID, "--public", "--body", "should fail", "--as", "project:proj/agent")
+	if rc == 0 {
+		t.Fatalf("expected non-zero exit code for --public on local ticket")
+	}
+	if !strings.Contains(errOut, "400") || !strings.Contains(errOut, "GitHub-sourced") {
+		t.Fatalf("expected HTTP 400 local ticket error on stderr, got %q", errOut)
+	}
+	_, localComments, err := h.GetTicket(localTicket.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(localComments) != 0 {
+		t.Fatalf("expected 0 comments on local ticket after rejected --public, got %d", len(localComments))
+	}
+}
+
+type mockPublishRunner struct {
+	mu    sync.Mutex
+	calls [][]string
+	out   []byte
+	err   error
+}
+
+func (m *mockPublishRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	m.mu.Lock()
+	m.calls = append(m.calls, append([]string(nil), args...))
+	m.mu.Unlock()
+	return m.out, m.err
+}
+
+func TestStartGitHubSyncWiresCommentPublisher(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "db")}
+	st, _ := store.NewMarkdownStore(cfg.StoreDir)
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		_ = idx.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "proj", DisplayName: "proj"}); err != nil {
+		t.Fatal(err)
+	}
+	tk, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "proj",
+		Actor:   "github-sync",
+		Title:   "External issue",
+		Ref:     model.ExternalRef{Adapter: "github", Key: "o/r#7", Kind: "issue", URL: "https://github.com/o/r/issues/7"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, c, _, err := h.AddComment(tk.ID, hub.AddCommentInput{
+		Actor:      "project:proj/agent",
+		Body:       "Ready to post",
+		Visibility: model.VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Under --read-only, publisher must NOT be wired.
+	ro := &mockPublishRunner{out: []byte("https://github.com/o/r/issues/7#issuecomment-12345\n")}
+	if startGitHubSync(ctx, h, true, ro, &bytes.Buffer{}) {
+		t.Fatal("startGitHubSync returned true under --read-only")
+	}
+	if _, _, err := h.ApproveOutboxComment(ctx, tk.ID, c.ID, hub.ApproveOutboxCommentInput{Actor: "human"}); err == nil {
+		t.Fatal("expected ApproveOutboxComment to fail when publisher is not wired under --read-only")
+	}
+
+	// In read-write mode, startGitHubSync wires the publisher using the supplied runner.
+	rw := &mockPublishRunner{out: []byte("https://github.com/o/r/issues/7#issuecomment-12345\n")}
+	if !startGitHubSync(ctx, h, false, rw, &bytes.Buffer{}) {
+		t.Fatal("startGitHubSync returned false in read-write mode")
+	}
+	// Verify ExecRunner satisfies githubsync.Runner at compile time (matches cmdServe wiring).
+	var _ githubsync.Runner = githubsync.ExecRunner{}
+
+	_, published, err := h.ApproveOutboxComment(ctx, tk.ID, c.ID, hub.ApproveOutboxCommentInput{Actor: "human"})
+	if err != nil {
+		t.Fatalf("ApproveOutboxComment failed: %v", err)
+	}
+	if published.ExternalState != model.ExternalStatePublished || published.ExternalID != "12345" {
+		t.Fatalf("published comment = %+v, want published with ExternalID 12345", published)
+	}
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	if len(rw.calls) == 0 {
+		t.Fatal("expected mock runner to be invoked by wired publisher")
+	}
 }
