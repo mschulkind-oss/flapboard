@@ -1235,3 +1235,82 @@ func TestCLIWatchAfterSeqPreventsBounce(t *testing.T) {
 		t.Fatalf("expected comment.created wake, got %q", secondOut.String())
 	}
 }
+
+func TestCLIErgonomicsUpdateCommentSlugStatusPreflightAndKindAlias(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var out, errBuf bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &out, &errBuf); rc != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+	cfg, _ := config.Load(cfgPath)
+	tokens, _ := cfg.ResolveTokens()
+	st, _ := store.NewMarkdownStore(cfg.StoreDir)
+	idx, _ := index.Open(cfg.DBPath)
+	h, _ := hub.New(cfg, st, idx)
+	defer func() { _ = h.Close() }()
+	srv, _ := server.New(h, server.Options{DisableWebUI: true})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) (int, string, string) {
+		var o, e bytes.Buffer
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		rc := Run(full, strings.NewReader(""), &o, &e)
+		return rc, strings.TrimSpace(o.String()), strings.TrimSpace(e.String())
+	}
+
+	if rc, _, e := runCLI("adopt", "waykeeper", "--as", "project:waykeeper/agent"); rc != 0 {
+		t.Fatalf("adopt failed: %s", e)
+	}
+
+	// FLAPBOARD-15 + FLAPBOARD-17: explicit long slug preserved without truncation AND --kind feedback aliases to idea.
+	rc, tid, e := runCLI("file", "--project", "waykeeper", "--kind", "feedback", "--title", "Speed up pick open and pick close", "--slug", "speed-up-pick-open-and-pick-close", "--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("file with --kind feedback + explicit slug failed (%d): %s", rc, e)
+	}
+	if tid != "WAYKEEPER-1-speed-up-pick-open-and-pick-close" {
+		t.Fatalf("explicit slug was truncated: got %q", tid)
+	}
+
+	// FLAPBOARD-14: flapboard update --status triaged --comment "..." posts comment + updates in one command.
+	rc, updOut, e := runCLI("update", "WAYKEEPER-1", "--status", "triaged", "--comment", "Triaged inline in one command", "--as", "project:waykeeper/agent")
+	if rc != 0 {
+		t.Fatalf("update --comment failed (%d): %s", rc, e)
+	}
+	if !strings.Contains(updOut, "WAYKEEPER-1-speed-up-pick-open-and-pick-close -> triaged") {
+		t.Fatalf("unexpected update output: %q", updOut)
+	}
+	_, showOut, _ := runCLI("show", "WAYKEEPER-1")
+	if !strings.Contains(showOut, "Triaged inline in one command") {
+		t.Fatalf("inline comment missing from show output: %q", showOut)
+	}
+
+	// FLAPBOARD-16: comma-separated --status works AND invalid --status returns non-zero error.
+	rc, listOut, e := runCLI("list", "--project", "waykeeper", "--status", "open,triaged,in_progress")
+	if rc != 0 || !strings.Contains(listOut, "WAYKEEPER-1") {
+		t.Fatalf("comma-separated --status failed: rc=%d out=%q err=%q", rc, listOut, e)
+	}
+	rc, _, e = runCLI("list", "--project", "waykeeper", "--status", "not_a_real_status")
+	if rc == 0 || !strings.Contains(e, "invalid status") {
+		t.Fatalf("expected non-zero invalid status error, got rc=%d err=%q", rc, e)
+	}
+
+	// FLAPBOARD-17: pre-file check does NOT block on resolved tickets (prints informational note only).
+	if rc, _, e := runCLI("update", "WAYKEEPER-1", "--status", "resolved", "--as", "project:waykeeper/agent"); rc != 0 {
+		t.Fatalf("resolve WAYKEEPER-1 failed: %s", e)
+	}
+	rc, tid2, e := runCLI("file", "--project", "waykeeper", "--kind", "bug", "--title", "Speed up pick open regression", "--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("pre-file check blocked on resolved ticket! rc=%d err=%q", rc, e)
+	}
+	if !strings.HasPrefix(tid2, "WAYKEEPER-2-") {
+		t.Fatalf("unexpected tid2 %q", tid2)
+	}
+	if !strings.Contains(e, "not blocking") {
+		t.Fatalf("expected non-blocking resolved note on stderr, got %q", e)
+	}
+}

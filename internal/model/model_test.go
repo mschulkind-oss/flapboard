@@ -50,9 +50,9 @@ func TestSlugify(t *testing.T) {
 		want string
 	}{
 		{"SSE reconnect drops buffered events!", "sse-reconnect-drops-buffered-events"},
-		{"A very long title with way more than five words in it", "a-very-long-title-with"},
+		{"A very long title with way more than five words in it", "a-very-long-title"},
 		{"   ", "ticket"},
-		{"Fix: `go:embed` path on Linux/macOS", "fix-go-embed-path-on"},
+		{"Fix: `go:embed` path on Linux/macOS", "fix-go-embed-path"},
 	}
 
 	for _, tc := range tests {
@@ -68,6 +68,16 @@ func TestSlugifyForProjectAndWordBoundaries(t *testing.T) {
 	}
 	if got := Slugify("very longwordthatexceedsboundary anotherword"); got != "very-longwordthatexceedsboundary" {
 		t.Errorf("Slugify word boundary = %q, want %q", got, "very-longwordthatexceedsboundary")
+	}
+	if got := SlugifyExplicit("speed-up-pick-open-and-pick-close"); got != "speed-up-pick-open-and-pick-close" {
+		t.Errorf("SlugifyExplicit preserved = %q, want speed-up-pick-open-and-pick-close", got)
+	}
+	if got := SlugifyExplicit("mise-shims-exposed-without-global-versions"); got != "mise-shims-exposed-without-global-versions" {
+		t.Errorf("SlugifyExplicit preserved = %q, want mise-shims-exposed-without-global-versions", got)
+	}
+	// When an explicit slug exceeds the 64-char cap, trailing stopwords like "and" are trimmed cleanly.
+	if got := SlugifyExplicit("one-two-three-four-five-six-seven-eight-nine-and-ten-eleven-twelve"); strings.HasSuffix(got, "-and") {
+		t.Errorf("SlugifyExplicit left dangling stopword: %q", got)
 	}
 }
 

@@ -241,6 +241,10 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if in.Kind == "" {
 		in.Kind = allowedKinds[0]
 	}
+	// Accept "feedback" as a friendly alias for "idea" when not explicitly configured as its own kind.
+	if in.Kind == "feedback" && !slices.Contains(allowedKinds, "feedback") && slices.Contains(allowedKinds, "idea") {
+		in.Kind = "idea"
+	}
 	if !slices.Contains(allowedKinds, in.Kind) {
 		return model.Ticket{}, false, fmt.Errorf("invalid kind %q for project %q (allowed: %s)", in.Kind, in.Project, strings.Join(allowedKinds, ", "))
 	}

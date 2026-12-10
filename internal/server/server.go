@@ -1468,10 +1468,23 @@ func parseListFilter(r *http.Request, scopeProject string) (index.ListFilter, er
 			}
 		}
 	}
+	var filterStatuses []string
+	for _, raw := range q["status"] {
+		for _, part := range strings.Split(raw, ",") {
+			st := strings.ToLower(strings.TrimSpace(part))
+			if st == "" || st == "all" {
+				continue
+			}
+			if !model.IsKnownStatus(st) {
+				return index.ListFilter{}, fmt.Errorf("invalid status %q (allowed: %s)", st, strings.Join(model.AllKnownStatuses(), ", "))
+			}
+			filterStatuses = append(filterStatuses, st)
+		}
+	}
 	f := index.ListFilter{
 		Projects:    q["project"],
 		ProjectType: strings.ToLower(strings.TrimSpace(q.Get("type"))),
-		Statuses:    q["status"],
+		Statuses:    filterStatuses,
 		Kinds:       q["kind"],
 		Labels:      q["label"],
 		Topics:      filterTopics,

@@ -563,6 +563,14 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := c.doJSON(http.MethodPost, "/v1/tickets", payload, *idemKey, &out); err != nil {
 		return err
 	}
+	if !*asJSON && strings.TrimSpace(*slug) != "" {
+		if returnedSlug, _ := out["slug"].(string); returnedSlug != "" {
+			wantNorm := strings.Trim(strings.ToLower(strings.TrimSpace(*slug)), "-")
+			if returnedSlug != wantNorm {
+				_, _ = fmt.Fprintf(stderr, "note: explicit --slug %q was normalized to %q\n", *slug, returnedSlug)
+			}
+		}
+	}
 	if *asJSON {
 		return writeIndentedJSON(stdout, out)
 	}
@@ -619,6 +627,7 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 	}
 
 	var matchedTickets []model.SearchResult
+	var resolvedTickets []model.SearchResult
 	if len(keywords) > 0 {
 		q := url.Values{}
 		q.Set("q", strings.Join(keywords, " OR "))
@@ -641,6 +650,12 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 			for _, r := range searchResp.Results {
 				overlap := countKeywordOverlap(r.Ticket.Title+" "+r.Ticket.Slug, keywords)
 				if overlap < minOverlap {
+					continue
+				}
+				if model.IsTerminalStatus(r.Ticket.Status) {
+					if len(resolvedTickets) < 3 {
+						resolvedTickets = append(resolvedTickets, r)
+					}
 					continue
 				}
 				matchedTickets = append(matchedTickets, r)
@@ -694,6 +709,12 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 	}
 
 	if len(matchedTickets) == 0 && len(matchedProjects) == 0 {
+		if len(resolvedTickets) > 0 {
+			_, _ = fmt.Fprintln(stderr, "note: related resolved/closed tickets (not blocking):")
+			for _, r := range resolvedTickets {
+				_, _ = fmt.Fprintf(stderr, "  %-36s  [%-11s]  %s\n", r.DisplayID, r.Ticket.Status, r.Ticket.Title)
+			}
+		}
 		return nil
 	}
 
@@ -1042,6 +1063,8 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	slug := fs.String("slug", "", "new short kebab-case slug (renames ticket display ID)")
 	body := fs.String("body", "", "new body")
 	bodyFile := fs.String("body-file", "", "read new body from file ('-' for stdin)")
+	comment := fs.String("comment", "", "optional comment to post alongside this update")
+	commentFile := fs.String("comment-file", "", "read optional comment from file ('-' for stdin)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	var addLabels, rmLabels, addTopics, rmTopics, addWatchers, rmWatchers stringSlice
 	fs.Var(&addLabels, "add-label", "label to add (repeatable)")
@@ -1102,13 +1125,32 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		payload["remove_watchers"] = []string(rmWatchers)
 	}
 
+	commentText, err := resolveBody(*comment, *commentFile, stdin)
+	if err != nil {
+		return err
+	}
+
 	c, err := newClient(*baseURL, *token, *actor)
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(commentText) != "" {
+		var commentOut map[string]any
+		if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/comments", map[string]any{"body": commentText}, "", &commentOut); err != nil {
+			return err
+		}
+	}
 	var out map[string]any
 	if err := c.doJSON(http.MethodPatch, "/v1/tickets/"+url.PathEscape(id), payload, "", &out); err != nil {
 		return err
+	}
+	if !*asJSON && strings.TrimSpace(*slug) != "" {
+		if returnedSlug, _ := out["slug"].(string); returnedSlug != "" {
+			wantNorm := strings.Trim(strings.ToLower(strings.TrimSpace(*slug)), "-")
+			if returnedSlug != wantNorm {
+				_, _ = fmt.Fprintf(stderr, "note: explicit --slug %q was normalized to %q\n", *slug, returnedSlug)
+			}
+		}
 	}
 	if *asJSON {
 		return writeIndentedJSON(stdout, out)
@@ -2009,7 +2051,11 @@ func buildFilterQuery(projects, statuses, kinds, labels, topics []string, report
 		q.Add("project", v)
 	}
 	for _, v := range statuses {
-		q.Add("status", v)
+		for _, part := range strings.Split(v, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				q.Add("status", s)
+			}
+		}
 	}
 	for _, v := range kinds {
 		q.Add("kind", v)

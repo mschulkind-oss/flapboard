@@ -354,10 +354,20 @@ func ParseTicketID(raw string) (canonical string, prefix string, num int, err er
 	return fmt.Sprintf("%s-%d", prefix, n), prefix, n, nil
 }
 
-// Slugify derives a compact kebab-case slug from a ticket title (max ~5 words / 36 chars).
-// Slugify turns a title or custom slug into a lowercase kebab-case slug,
-// trimming cleanly on word boundaries instead of cutting words in half.
-func Slugify(title string) string {
+// SlugifyExplicit turns a caller-supplied explicit --slug into a clean lowercase
+// kebab-case slug with a generous cap (up to 10 words / 64 chars) and trims
+// trailing stopwords if truncation occurs so phrases don't dangle mid-clause.
+func SlugifyExplicit(raw string) string {
+	return slugifyWithLimits(raw, 10, 64)
+}
+
+var slugTrailingStopwords = map[string]bool{
+	"a": true, "an": true, "and": true, "for": true, "from": true,
+	"in": true, "of": true, "on": true, "or": true, "the": true,
+	"to": true, "with": true,
+}
+
+func slugifyWithLimits(title string, maxWords, maxChars int) string {
 	s := strings.ToLower(strings.TrimSpace(title))
 	s = nonAlnumRe.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-")
@@ -367,31 +377,44 @@ func Slugify(title string) string {
 	parts := strings.Split(s, "-")
 	var kept []string
 	totalLen := 0
+	truncated := false
 	for _, p := range parts {
 		if p == "" {
 			continue
 		}
-		if len(kept) >= maxSlugWords {
+		if len(kept) >= maxWords {
+			truncated = true
 			break
 		}
 		addLen := len(p)
 		if len(kept) > 0 {
 			addLen++ // hyphen
 		}
-		if totalLen+addLen > maxSlugChars {
+		if totalLen+addLen > maxChars {
 			if len(kept) == 0 {
-				kept = append(kept, p[:maxSlugChars])
+				kept = append(kept, p[:maxChars])
 			}
+			truncated = true
 			break
 		}
 		kept = append(kept, p)
 		totalLen += addLen
+	}
+	if truncated {
+		for len(kept) > 1 && slugTrailingStopwords[kept[len(kept)-1]] {
+			kept = kept[:len(kept)-1]
+		}
 	}
 	out := strings.TrimRight(strings.Join(kept, "-"), "-")
 	if out == "" {
 		return "ticket"
 	}
 	return out
+}
+
+// Slugify derives a compact kebab-case slug from a ticket title (max ~5 words / 36 chars).
+func Slugify(title string) string {
+	return slugifyWithLimits(title, maxSlugWords, maxSlugChars)
 }
 
 // SlugifyForProject generates a clean slug from title while stripping a redundant
@@ -409,9 +432,39 @@ func SlugifyForProject(title, project string) string {
 	return Slugify(s)
 }
 
-// IsValidStatus reports whether s is a valid v1 ticket status.
+// IsValidStatus reports whether s is a valid v1 managed ticket status.
 func IsValidStatus(s string) bool {
 	return slices.Contains(ValidStatuses, s)
+}
+
+// AllKnownStatuses returns the union of all statuses across every registered board type.
+func AllKnownStatuses() []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, bt := range builtinBoardTypes {
+		for _, s := range bt.Statuses {
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// IsKnownStatus reports whether s is a valid status on any registered board type.
+func IsKnownStatus(s string) bool {
+	return slices.Contains(AllKnownStatuses(), s)
+}
+
+// IsTerminalStatus reports whether s is a terminal status on any registered board type.
+func IsTerminalStatus(s string) bool {
+	for _, bt := range builtinBoardTypes {
+		if slices.Contains(bt.TerminalStatuses, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsValidPriority reports whether p is a valid v1 ticket priority.
