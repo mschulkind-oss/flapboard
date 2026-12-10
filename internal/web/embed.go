@@ -766,24 +766,9 @@ func (r *Renderer) ReadFavicon() ([]byte, error) {
 	return embeddedFS.ReadFile("static/favicon.svg")
 }
 
-// DevSnapshot returns lightweight mtime+size signatures for CSS and HTML/SVG assets under devDir.
-func (r *Renderer) DevSnapshot() (cssSig, pageSig string) {
-	statSig := func(parts ...string) string {
-		fi, err := os.Stat(filepath.Join(append([]string{r.devDir}, parts...)...))
-		if err != nil {
-			return ""
-		}
-		return fmt.Sprintf("%d:%d", fi.ModTime().UnixNano(), fi.Size())
-	}
-	cssSig = statSig("static", "style.css")
-	pageSig = strings.Join([]string{
-		statSig("templates", "board.html"),
-		statSig("templates", "ticket.html"),
-		statSig("templates", "surveys.html"),
-		statSig("templates", "external.html"),
-		statSig("static", "favicon.svg"),
-	}, "|")
-	return cssSig, pageSig
+// DevDir returns the filesystem directory used for templates and static assets in dev mode.
+func (r *Renderer) DevDir() string {
+	return r.devDir
 }
 
 func (r *Renderer) loadTemplate(name string) (*template.Template, error) {

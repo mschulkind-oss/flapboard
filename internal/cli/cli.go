@@ -23,6 +23,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/demo"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
@@ -288,6 +289,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = srv.Close() }()
 
 	listeners := make([]net.Listener, 0, len(bindAddrs))
 	for _, addr := range bindAddrs {
@@ -2478,54 +2480,110 @@ func writeIndentedJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
+const readOnlyDebounceDelay = 150 * time.Millisecond
+
 func watchStoreReadOnly(ctx context.Context, storeDir string, h *hub.Hub, logger *slog.Logger) {
-	last := storeFingerprint(storeDir)
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			cur := storeFingerprint(storeDir)
-			if cur == last {
-				continue
-			}
-			last = cur
-			count, err := h.NotifyExternalChange()
-			if err != nil {
-				logger.Warn("read-only store sync failed", "err", err)
-				continue
-			}
-			logger.Info("read-only store synced", "tickets", count)
+	done, err := startWatchStoreReadOnly(ctx, storeDir, h, logger, readOnlyDebounceDelay)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("read-only store watcher init failed", "err", err)
 		}
+		return
 	}
+	<-done
 }
 
-func storeFingerprint(root string) string {
-	var count int
-	var totalSize int64
-	var maxMod int64
-	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if strings.HasPrefix(d.Name(), ".") && d.Name() != "." {
-				return filepath.SkipDir
+func startWatchStoreReadOnly(ctx context.Context, storeDir string, h *hub.Hub, logger *slog.Logger, debounceDelay time.Duration) (<-chan struct{}, error) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, err
+	}
+	addWatchRecursive(watcher, storeDir, logger)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = watcher.Close() }()
+
+		var debounce *time.Timer
+		var debounceC <-chan time.Time
+
+		for {
+			select {
+			case <-ctx.Done():
+				if debounce != nil {
+					debounce.Stop()
+				}
+				return
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				if logger != nil {
+					logger.Warn("read-only store watcher error", "err", err)
+				}
+			case ev, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
+				if ev.Has(fsnotify.Create) {
+					if fi, err := os.Stat(ev.Name); err == nil && fi.IsDir() {
+						if !strings.HasPrefix(filepath.Base(ev.Name), ".") {
+							addWatchRecursive(watcher, ev.Name, logger)
+						}
+					}
+				}
+				if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) == 0 {
+					continue
+				}
+				if strings.HasPrefix(filepath.Base(ev.Name), ".") {
+					continue
+				}
+				if debounce == nil {
+					debounce = time.NewTimer(debounceDelay)
+					debounceC = debounce.C
+				} else {
+					if !debounce.Stop() {
+						select {
+						case <-debounce.C:
+						default:
+						}
+					}
+					debounce.Reset(debounceDelay)
+				}
+			case <-debounceC:
+				debounceC = nil
+				debounce = nil
+				count, err := h.NotifyExternalChange()
+				if err != nil {
+					if logger != nil {
+						logger.Warn("read-only store sync failed", "err", err)
+					}
+					continue
+				}
+				if logger != nil {
+					logger.Info("read-only store synced", "tickets", count)
+				}
 			}
-			return nil
 		}
-		info, err := d.Info()
+	}()
+	return done, nil
+}
+
+func addWatchRecursive(watcher *fsnotify.Watcher, root string, logger *slog.Logger) {
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		count++
-		totalSize += info.Size()
-		if mt := info.ModTime().UnixNano(); mt > maxMod {
-			maxMod = mt
+		if !d.IsDir() {
+			return nil
+		}
+		if path != root && strings.HasPrefix(d.Name(), ".") {
+			return filepath.SkipDir
+		}
+		if err := watcher.Add(path); err != nil && logger != nil {
+			logger.Warn("read-only store watch add failed", "dir", path, "err", err)
 		}
 		return nil
 	})
-	return fmt.Sprintf("%d:%d:%d", count, totalSize, maxMod)
 }

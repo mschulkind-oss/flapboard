@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/server"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
@@ -1763,5 +1765,132 @@ func TestCLISeedDemo(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Reindexed") {
 		t.Fatalf("unexpected reindex output: %q", out.String())
+	}
+}
+
+func TestWatchStoreReadOnly_FSNotifySync(t *testing.T) {
+	dir := t.TempDir()
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+	cfg := &config.Config{
+		StoreDir: storeDir,
+		DBPath:   dbPath,
+		Tokens:   []config.TokenEntry{{Name: "test", Value: "fb_ro_test"}},
+	}
+
+	st, err := store.NewMarkdownStore(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	done, err := startWatchStoreReadOnly(ctx, storeDir, h, logger, 30*time.Millisecond)
+	if err != nil {
+		t.Fatalf("startWatchStoreReadOnly: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	sub, err := h.Subscribe(ctx, index.EventFilter{}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Cancel()
+
+	waitReindex := func(step string) {
+		t.Helper()
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case ev, ok := <-sub.Live:
+				if !ok {
+					t.Fatalf("%s: subscription closed", step)
+				}
+				if ev.Type == "store.reindexed" {
+					return
+				}
+			case <-timer.C:
+				t.Fatalf("%s: timed out waiting for store.reindexed", step)
+			}
+		}
+	}
+
+	// Simulate an external writer sharing the same store directory.
+	extStore, err := store.NewMarkdownStore(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Adopt a new project externally (creates new project directory + project.yaml).
+	if _, err := extStore.AdoptProject(model.Project{Slug: "acme", DisplayName: "Acme"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	waitReindex("adopt project")
+
+	// 2. File a new ticket externally (creates new ticket directory + ticket.md).
+	created, err := extStore.CreateTicket(model.Ticket{
+		Project: "acme",
+		Kind:    "bug",
+		Title:   "First external ticket",
+		Body:    "Initial body",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	waitReindex("create ticket")
+
+	gotTicket, _, err := h.GetTicket(created.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket after create: %v", err)
+	}
+	if gotTicket.Title != "First external ticket" {
+		t.Fatalf("title = %q, want %q", gotTicket.Title, "First external ticket")
+	}
+
+	// 3. Add a comment externally (creates new comments/ subdirectory + comment .md file).
+	if _, _, err := extStore.AddComment(created.ID, "commenter", "External comment", ""); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	waitReindex("add comment")
+
+	_, comments, err := h.GetTicket(created.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket after comment: %v", err)
+	}
+	if len(comments) != 1 || comments[0].Body != "External comment" {
+		t.Fatalf("comments = %+v, want 1 comment with body %q", comments, "External comment")
+	}
+
+	// 4. Edit ticket.md externally.
+	ticketMDPath := filepath.Join(storeDir, "acme", created.DisplayID(), "ticket.md")
+	raw, err := os.ReadFile(ticketMDPath)
+	if err != nil {
+		t.Fatalf("ReadFile ticket.md: %v", err)
+	}
+	edited := strings.Replace(string(raw), "First external ticket", "Edited external ticket", 1)
+	if err := os.WriteFile(ticketMDPath, []byte(edited), 0o644); err != nil {
+		t.Fatalf("WriteFile ticket.md: %v", err)
+	}
+	waitReindex("edit ticket")
+
+	gotTicket, _, err = h.GetTicket(created.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket after edit: %v", err)
+	}
+	if gotTicket.Title != "Edited external ticket" {
+		t.Fatalf("title after edit = %q, want %q", gotTicket.Title, "Edited external ticket")
 	}
 }

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -11,11 +12,16 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/cskr/pubsub/v2"
+	"github.com/fsnotify/fsnotify"
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
@@ -33,30 +39,32 @@ type Options struct {
 	ReadOnly          bool
 	LinkConfig        web.LinkConfig
 	HeartbeatInterval time.Duration
-	DevPollInterval   time.Duration
-	Logger            *slog.Logger
-	Verbose           bool
+	// Deprecated: dev live-reload now uses fsnotify; kept for backwards compatibility.
+	DevPollInterval time.Duration
+	Logger          *slog.Logger
+	Verbose         bool
 }
 
 // Server exposes the flapboard HTTP/SSE API and embedded read-only Web UI.
 type Server struct {
-	hub           *hub.Hub
-	opts          Options
-	tokens        []string
-	web           *web.Renderer
-	mux           *http.ServeMux
-	logger        *slog.Logger
-	slowThreshold time.Duration
-	bootID        string
+	hub            *hub.Hub
+	opts           Options
+	tokens         []string
+	web            *web.Renderer
+	mux            *http.ServeMux
+	logger         *slog.Logger
+	slowThreshold  time.Duration
+	bootID         string
+	devBus         *pubsub.PubSub[string, string]
+	devWatchCancel context.CancelFunc
+	devWatchDone   chan struct{}
+	closeOnce      sync.Once
 }
 
 // New constructs a Server bound to h.
 func New(h *hub.Hub, opts Options) (*Server, error) {
 	if opts.HeartbeatInterval <= 0 {
 		opts.HeartbeatInterval = 20 * time.Second
-	}
-	if opts.DevPollInterval <= 0 {
-		opts.DevPollInterval = 250 * time.Millisecond
 	}
 	tokens, err := h.Config().ResolveTokens()
 	if err != nil {
@@ -73,8 +81,26 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 		slowThreshold: 50 * time.Millisecond,
 		bootID:        fmt.Sprintf("%d", time.Now().UnixNano()),
 	}
+	if opts.DevMode {
+		s.devBus = pubsub.New[string, string](16)
+		s.startDevWatcher()
+	}
 	s.registerRoutes()
 	return s, nil
+}
+
+// Close stops background watchers owned by the Server (such as --dev asset watching).
+func (s *Server) Close() error {
+	s.closeOnce.Do(func() {
+		if s.devWatchCancel != nil {
+			s.devWatchCancel()
+			<-s.devWatchDone
+		}
+		if s.devBus != nil {
+			s.devBus.Shutdown()
+		}
+	})
+	return nil
 }
 
 // Handler returns the root http.Handler (wrapped with read-only guard and structured logging when configured).
@@ -1621,13 +1647,10 @@ func (s *Server) handleWebEvents(w http.ResponseWriter, r *http.Request) {
 	ticker := time.NewTicker(s.opts.HeartbeatInterval)
 	defer ticker.Stop()
 
-	var devC <-chan time.Time
-	var cssSig, pageSig string
-	if s.opts.DevMode {
-		cssSig, pageSig = s.web.DevSnapshot()
-		devTicker := time.NewTicker(s.opts.DevPollInterval)
-		defer devTicker.Stop()
-		devC = devTicker.C
+	var devCh chan string
+	if s.devBus != nil {
+		devCh = s.devBus.Sub(devReloadTopic)
+		defer s.devBus.Unsub(devCh, devReloadTopic)
 	}
 
 	for {
@@ -1637,18 +1660,12 @@ func (s *Server) handleWebEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
-		case <-devC:
-			newCSS, newPage := s.web.DevSnapshot()
-			if newPage != pageSig {
-				pageSig = newPage
-				cssSig = newCSS
-				_, _ = fmt.Fprint(w, "event: dev_reload\ndata: {\"kind\":\"page\"}\n\n")
-				flusher.Flush()
-			} else if newCSS != cssSig {
-				cssSig = newCSS
-				_, _ = fmt.Fprint(w, "event: dev_reload\ndata: {\"kind\":\"css\"}\n\n")
-				flusher.Flush()
+		case kind, open := <-devCh:
+			if !open {
+				return
 			}
+			_, _ = fmt.Fprintf(w, "event: dev_reload\ndata: {\"kind\":%q}\n\n", kind)
+			flusher.Flush()
 		case ev, open := <-sub.Live:
 			if !open {
 				return
@@ -1661,6 +1678,118 @@ func (s *Server) handleWebEvents(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, "event: change\ndata: %s\n\n", payload)
 			flusher.Flush()
 		}
+	}
+}
+
+const (
+	devReloadTopic   = "dev_reload"
+	devDebounceDelay = 25 * time.Millisecond
+)
+
+func (s *Server) startDevWatcher() {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("dev asset watcher init failed", "err", err)
+		}
+		return
+	}
+	devDir := s.web.DevDir()
+	watched := 0
+	for _, sub := range []string{"templates", "static"} {
+		dir := filepath.Join(devDir, sub)
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			if err := watcher.Add(dir); err != nil {
+				if s.logger != nil {
+					s.logger.Warn("dev asset watch add failed", "dir", dir, "err", err)
+				}
+			} else {
+				watched++
+			}
+		}
+	}
+	if watched == 0 {
+		_ = watcher.Close()
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.devWatchCancel = cancel
+	s.devWatchDone = done
+
+	go func() {
+		defer close(done)
+		defer func() { _ = watcher.Close() }()
+
+		var debounce *time.Timer
+		var debounceC <-chan time.Time
+		var pendingKind string
+
+		for {
+			select {
+			case <-ctx.Done():
+				if debounce != nil {
+					debounce.Stop()
+				}
+				return
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				if s.logger != nil {
+					s.logger.Warn("dev asset watcher error", "err", err)
+				}
+			case ev, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
+				if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) == 0 {
+					continue
+				}
+				kind := devAssetKind(ev.Name)
+				if kind == "" {
+					continue
+				}
+				if pendingKind != "page" {
+					pendingKind = kind
+				}
+				if debounce == nil {
+					debounce = time.NewTimer(devDebounceDelay)
+					debounceC = debounce.C
+				} else {
+					if !debounce.Stop() {
+						select {
+						case <-debounce.C:
+						default:
+						}
+					}
+					debounce.Reset(devDebounceDelay)
+				}
+			case <-debounceC:
+				debounceC = nil
+				debounce = nil
+				if pendingKind != "" {
+					s.devBus.TryPub(pendingKind, devReloadTopic)
+					pendingKind = ""
+				}
+			}
+		}
+	}()
+}
+
+func devAssetKind(name string) string {
+	base := filepath.Base(name)
+	if strings.HasPrefix(base, ".") {
+		return ""
+	}
+	switch strings.ToLower(filepath.Ext(base)) {
+	case ".css":
+		return "css"
+	case ".html", ".svg":
+		return "page"
+	default:
+		return ""
 	}
 }
 

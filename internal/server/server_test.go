@@ -682,6 +682,7 @@ func TestWebCSSETagAndCacheControl(t *testing.T) {
 		if err != nil {
 			t.Fatalf("server.New: %v", err)
 		}
+		t.Cleanup(func() { _ = srv.Close() })
 		ts := httptest.NewServer(srv.Handler())
 		t.Cleanup(ts.Close)
 		return ts
@@ -960,13 +961,13 @@ func TestWebEvents_DevModeLiveReload(t *testing.T) {
 	t.Cleanup(func() { _ = h.Close() })
 
 	srv, err := New(h, Options{
-		DevMode:         true,
-		DevWebDir:       devDir,
-		DevPollInterval: 15 * time.Millisecond,
+		DevMode:   true,
+		DevWebDir: devDir,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = srv.Close() })
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
