@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1420,5 +1421,404 @@ func TestTicketDependenciesAndUnblockWake(t *testing.T) {
 	depsOnAfter, _, err := h.DependencySummaries(dep.ID)
 	if err != nil || len(depsOnAfter) != 2 {
 		t.Fatalf("DependencySummaries after reindex = %+v, err=%v", depsOnAfter, err)
+	}
+}
+
+func setupOutboxTestHub(t *testing.T, requireApproval *bool) (*Hub, model.Ticket, model.Ticket) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	if _, _, err := h.AdoptProject(AdoptProjectInput{
+		Slug:  "ghproj",
+		Actor: "human",
+	}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	if _, err := st.UpdateProject("ghproj", func(p *model.Project) error {
+		p.Sync = &model.ProjectSyncConfig{
+			GitHub: &model.GitHubSyncConfig{
+				Enabled:              true,
+				Repo:                 "o/r",
+				Issues:               true,
+				PullRequests:         true,
+				RequireHumanApproval: requireApproval,
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+
+	localTk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "ghproj",
+		Kind:    "bug",
+		Title:   "Local ticket",
+		Body:    "local body",
+		Actor:   "agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket local: %v", err)
+	}
+
+	ghTk, _, _, err := h.UpsertExternalTicket(ExternalTicketInput{
+		Project: "ghproj",
+		Actor:   "github-sync",
+		Kind:    "bug",
+		Title:   "GitHub issue",
+		Body:    "gh body",
+		Ref: model.ExternalRef{
+			Adapter: "github",
+			Key:     "o/r#42",
+			Kind:    "issue",
+			URL:     "https://github.com/o/r/issues/42",
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket: %v", err)
+	}
+
+	return h, localTk, ghTk
+}
+
+func TestAddCommentVisibilityGuardrailsAndAutoPublish(t *testing.T) {
+	h, localTk, ghTk := setupOutboxTestHub(t, nil) // RequireHumanApproval nil => default true
+
+	// Invalid visibility rejected before touching disk.
+	if _, _, _, err := h.AddComment(ghTk.ID, AddCommentInput{
+		Body:       "bad vis",
+		Visibility: "secret",
+		Actor:      "agent",
+	}); err == nil {
+		t.Fatalf("expected error for invalid visibility")
+	}
+
+	// Public visibility rejected on local (non-GitHub) tickets.
+	if _, _, _, err := h.AddComment(localTk.ID, AddCommentInput{
+		Body:       "should fail",
+		Visibility: model.VisibilityPublic,
+		Actor:      "agent",
+	}); err == nil {
+		t.Fatalf("expected error for --public on local ticket")
+	}
+
+	// Default ("" or "internal") on GitHub ticket stays internal with no external_state.
+	_, cInt, _, err := h.AddComment(ghTk.ID, AddCommentInput{
+		Body:  "internal triage note",
+		Actor: "agent",
+	})
+	if err != nil {
+		t.Fatalf("AddComment internal: %v", err)
+	}
+	if cInt.EffectiveVisibility() != model.VisibilityInternal || cInt.ExternalState != "" {
+		t.Fatalf("internal comment = %+v", cInt)
+	}
+
+	// Public on GitHub ticket with default require_human_approval queues pending_approval.
+	_, cPub, _, err := h.AddComment(ghTk.ID, AddCommentInput{
+		Body:       "public draft",
+		Visibility: model.VisibilityPublic,
+		Actor:      "agent",
+	})
+	if err != nil {
+		t.Fatalf("AddComment public: %v", err)
+	}
+	if cPub.Visibility != model.VisibilityPublic || cPub.ExternalState != model.ExternalStatePendingApproval {
+		t.Fatalf("public queued comment = %+v, want public/pending_approval", cPub)
+	}
+
+	outbox, err := h.ListOutboxComments("")
+	if err != nil || len(outbox) != 1 || outbox[0].ID != cPub.ID {
+		t.Fatalf("ListOutboxComments = %+v, err=%v", outbox, err)
+	}
+
+	// require_human_approval: false with configured publisher publishes immediately.
+	f := false
+	hAuto, _, ghAuto := setupOutboxTestHub(t, &f)
+	var called int
+	hAuto.SetCommentPublisher(PublishCommentFunc(func(ctx context.Context, ref model.ExternalRef, body string) (ExternalPublishResult, error) {
+		called++
+		if ref.Key != "o/r#42" || body != "auto reply" {
+			t.Fatalf("unexpected publish args: ref=%+v body=%q", ref, body)
+		}
+		return ExternalPublishResult{
+			ExternalID:  "555",
+			ExternalURL: "https://github.com/o/r/issues/42#issuecomment-555",
+		}, nil
+	}))
+
+	_, cAuto, _, err := hAuto.AddComment(ghAuto.ID, AddCommentInput{
+		Body:       "auto reply",
+		Visibility: model.VisibilityPublic,
+		Actor:      "agent",
+	})
+	if err != nil {
+		t.Fatalf("AddComment auto-publish: %v", err)
+	}
+	if called != 1 || cAuto.ExternalState != model.ExternalStatePublished || cAuto.ExternalID != "555" {
+		t.Fatalf("auto-published comment = %+v, called=%d", cAuto, called)
+	}
+
+	// require_human_approval: false when publisher fails transitions to failed and preserves draft.
+	hAuto.SetCommentPublisher(PublishCommentFunc(func(ctx context.Context, ref model.ExternalRef, body string) (ExternalPublishResult, error) {
+		return ExternalPublishResult{}, errors.New("gh network down")
+	}))
+	_, cFail, _, err := hAuto.AddComment(ghAuto.ID, AddCommentInput{
+		Body:       "auto fail reply",
+		Visibility: model.VisibilityPublic,
+		Actor:      "agent",
+	})
+	if err == nil {
+		t.Fatalf("expected error when auto-publish fails")
+	}
+	if cFail.Visibility != model.VisibilityPublic || cFail.ExternalState != model.ExternalStateFailed {
+		t.Fatalf("failed auto-publish comment = %+v, want public/failed", cFail)
+	}
+}
+
+func TestOutboxApproveEditRejectAndFailureTransitions(t *testing.T) {
+	h, _, ghTk := setupOutboxTestHub(t, nil)
+
+	_, c1, _, err := h.AddComment(ghTk.ID, AddCommentInput{
+		Body:       "draft one",
+		Visibility: model.VisibilityPublic,
+		Actor:      "agent",
+	})
+	if err != nil {
+		t.Fatalf("AddComment c1: %v", err)
+	}
+	_, c2, _, err := h.AddComment(ghTk.ID, AddCommentInput{
+		Body:       "draft two",
+		Visibility: model.VisibilityPublic,
+		Actor:      "agent",
+	})
+	if err != nil {
+		t.Fatalf("AddComment c2: %v", err)
+	}
+
+	// 1. Publisher failure records failed state (and retains edited body) in Markdown & SQLite.
+	h.SetCommentPublisher(PublishCommentFunc(func(ctx context.Context, ref model.ExternalRef, body string) (ExternalPublishResult, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatalf("expected publish context to carry 30s deadline")
+		}
+		return ExternalPublishResult{}, errors.New("gh exit 1")
+	}))
+	edited := "edited draft one"
+	_, failedC1, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, c1.ID, ApproveOutboxCommentInput{
+		Body:  &edited,
+		Actor: "alice",
+	})
+	if err == nil {
+		t.Fatalf("expected error on gh failure")
+	}
+	if failedC1.ExternalState != model.ExternalStateFailed || failedC1.Body != edited {
+		t.Fatalf("failed comment = %+v, want failed with edited body", failedC1)
+	}
+
+	// Empty edited body is rejected without calling publisher.
+	empty := "   "
+	if _, _, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, c1.ID, ApproveOutboxCommentInput{
+		Body:  &empty,
+		Actor: "alice",
+	}); err == nil {
+		t.Fatalf("expected error for empty edited body")
+	}
+
+	// 2. Retry failed comment with working publisher -> published with external_id, external_url, approved_by.
+	h.SetCommentPublisher(PublishCommentFunc(func(ctx context.Context, ref model.ExternalRef, body string) (ExternalPublishResult, error) {
+		if body != edited {
+			t.Fatalf("published body = %q, want %q", body, edited)
+		}
+		return ExternalPublishResult{
+			ExternalID:  "9001",
+			ExternalURL: "https://github.com/o/r/issues/42#issuecomment-9001",
+		}, nil
+	}))
+	_, pubC1, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, c1.ID, ApproveOutboxCommentInput{
+		Actor: "alice",
+	})
+	if err != nil {
+		t.Fatalf("ApproveOutboxComment retry: %v", err)
+	}
+	if pubC1.ExternalState != model.ExternalStatePublished || pubC1.ExternalID != "9001" || pubC1.ExternalURL != "https://github.com/o/r/issues/42#issuecomment-9001" || pubC1.ApprovedBy != "alice" {
+		t.Fatalf("published comment = %+v", pubC1)
+	}
+
+	// Re-approving or rejecting an already-published comment returns ErrOutboxConflict.
+	if _, _, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, c1.ID, ApproveOutboxCommentInput{Actor: "alice"}); !errors.Is(err, ErrOutboxConflict) {
+		t.Fatalf("re-approve err = %v, want ErrOutboxConflict", err)
+	}
+	if _, _, err := h.RejectOutboxComment(ghTk.ID, c1.ID, RejectOutboxCommentInput{Actor: "alice"}); !errors.Is(err, ErrOutboxConflict) {
+		t.Fatalf("reject published err = %v, want ErrOutboxConflict", err)
+	}
+
+	// 3. Reject c2 -> visibility: internal, external_state: rejected, content preserved.
+	_, rejC2, err := h.RejectOutboxComment(ghTk.ID, c2.ID, RejectOutboxCommentInput{Actor: "bob"})
+	if err != nil {
+		t.Fatalf("RejectOutboxComment: %v", err)
+	}
+	if rejC2.Visibility != model.VisibilityInternal || rejC2.ExternalState != model.ExternalStateRejected || rejC2.Body != "draft two" {
+		t.Fatalf("rejected comment = %+v", rejC2)
+	}
+
+	// Re-rejecting or approving a rejected comment returns ErrOutboxConflict.
+	if _, _, err := h.RejectOutboxComment(ghTk.ID, c2.ID, RejectOutboxCommentInput{Actor: "bob"}); !errors.Is(err, ErrOutboxConflict) {
+		t.Fatalf("re-reject err = %v, want ErrOutboxConflict", err)
+	}
+	if _, _, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, c2.ID, ApproveOutboxCommentInput{Actor: "bob"}); !errors.Is(err, ErrOutboxConflict) {
+		t.Fatalf("approve rejected err = %v, want ErrOutboxConflict", err)
+	}
+
+	// Verify canonical Markdown persistence survives full Reindex.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	_, comments, err := h.GetTicket(ghTk.ID, "")
+	if err != nil || len(comments) != 2 {
+		t.Fatalf("GetTicket after reindex: comments=%+v err=%v", comments, err)
+	}
+	if comments[0].ExternalState != model.ExternalStatePublished || comments[0].ExternalID != "9001" || comments[0].ApprovedBy != "alice" || comments[0].Body != edited {
+		t.Fatalf("reindexed c1 = %+v", comments[0])
+	}
+	if comments[1].Visibility != model.VisibilityInternal || comments[1].ExternalState != model.ExternalStateRejected || comments[1].Body != "draft two" {
+		t.Fatalf("reindexed c2 = %+v", comments[1])
+	}
+}
+
+func TestOutboxConcurrentDoubleApproveConflict(t *testing.T) {
+	h, _, ghTk := setupOutboxTestHub(t, nil)
+
+	_, c1, _, err := h.AddComment(ghTk.ID, AddCommentInput{
+		Body:       "concurrent draft",
+		Visibility: model.VisibilityPublic,
+		Actor:      "agent",
+	})
+	if err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var pubCalls int
+	var mu sync.Mutex
+	h.SetCommentPublisher(PublishCommentFunc(func(ctx context.Context, ref model.ExternalRef, body string) (ExternalPublishResult, error) {
+		mu.Lock()
+		pubCalls++
+		mu.Unlock()
+		close(started)
+		<-release
+		return ExternalPublishResult{
+			ExternalID:  "777",
+			ExternalURL: "https://github.com/o/r/issues/42#issuecomment-777",
+		}, nil
+	}))
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, _, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, c1.ID, ApproveOutboxCommentInput{Actor: "alice"})
+		errCh1 <- err
+	}()
+
+	<-started
+
+	// Second approve while first is in flight must fail immediately with ErrOutboxConflict.
+	if _, _, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, c1.ID, ApproveOutboxCommentInput{Actor: "bob"}); !errors.Is(err, ErrOutboxConflict) {
+		t.Fatalf("concurrent approve err = %v, want ErrOutboxConflict", err)
+	}
+	// Concurrent reject while approve is in flight must also fail with ErrOutboxConflict.
+	if _, _, err := h.RejectOutboxComment(ghTk.ID, c1.ID, RejectOutboxCommentInput{Actor: "bob"}); !errors.Is(err, ErrOutboxConflict) {
+		t.Fatalf("concurrent reject err = %v, want ErrOutboxConflict", err)
+	}
+
+	close(release)
+	if err := <-errCh1; err != nil {
+		t.Fatalf("first approve err = %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if pubCalls != 1 {
+		t.Fatalf("publisher calls = %d, want 1", pubCalls)
+	}
+}
+
+func TestAddCommentAutoPublishAcquiresOutboxLock(t *testing.T) {
+	f := false
+	h, _, ghTk := setupOutboxTestHub(t, &f)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var pubCalls int
+	var mu sync.Mutex
+	h.SetCommentPublisher(PublishCommentFunc(func(ctx context.Context, ref model.ExternalRef, body string) (ExternalPublishResult, error) {
+		mu.Lock()
+		pubCalls++
+		mu.Unlock()
+		close(started)
+		<-release
+		return ExternalPublishResult{
+			ExternalID:  "888",
+			ExternalURL: "https://github.com/o/r/issues/42#issuecomment-888",
+		}, nil
+	}))
+
+	type addRes struct {
+		comment model.Comment
+		err     error
+	}
+	resCh := make(chan addRes, 1)
+	go func() {
+		_, c, _, err := h.AddComment(ghTk.ID, AddCommentInput{
+			Body:       "auto publish draft",
+			Visibility: model.VisibilityPublic,
+			Actor:      "agent",
+		})
+		resCh <- addRes{comment: c, err: err}
+	}()
+
+	<-started
+
+	// The comment was persisted as pending_approval before publishing; find its ID.
+	outbox, err := h.ListOutboxComments("")
+	if err != nil || len(outbox) != 1 {
+		t.Fatalf("ListOutboxComments while auto-publish in flight = %+v, err=%v", outbox, err)
+	}
+	cid := outbox[0].ID
+
+	// Concurrent approve and reject must fail immediately with ErrOutboxConflict.
+	if _, _, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, cid, ApproveOutboxCommentInput{Actor: "alice"}); !errors.Is(err, ErrOutboxConflict) {
+		t.Fatalf("concurrent approve during auto-publish err = %v, want ErrOutboxConflict", err)
+	}
+	if _, _, err := h.RejectOutboxComment(ghTk.ID, cid, RejectOutboxCommentInput{Actor: "alice"}); !errors.Is(err, ErrOutboxConflict) {
+		t.Fatalf("concurrent reject during auto-publish err = %v, want ErrOutboxConflict", err)
+	}
+
+	close(release)
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("AddComment auto-publish err = %v", res.err)
+	}
+	if res.comment.ExternalState != model.ExternalStatePublished || res.comment.ExternalID != "888" {
+		t.Fatalf("auto-published comment = %+v", res.comment)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if pubCalls != 1 {
+		t.Fatalf("publisher calls = %d, want 1", pubCalls)
 	}
 }

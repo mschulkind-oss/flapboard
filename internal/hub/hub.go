@@ -17,7 +17,32 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
-const eventTopic = "events"
+const (
+	eventTopic           = "events"
+	outboxPublishTimeout = 30 * time.Second
+)
+
+// ErrOutboxConflict is returned when an outbox comment is already settled or has an action in flight.
+var ErrOutboxConflict = errors.New("outbox comment is already settled or in flight")
+
+// ExternalPublishResult holds the external ID and permalink returned by an outbound comment publisher.
+type ExternalPublishResult struct {
+	ExternalID  string
+	ExternalURL string
+}
+
+// CommentPublisher publishes an approved outbound comment to an external tracker (e.g. GitHub).
+type CommentPublisher interface {
+	PublishComment(ctx context.Context, ref model.ExternalRef, body string) (ExternalPublishResult, error)
+}
+
+// PublishCommentFunc adapts a function to CommentPublisher.
+type PublishCommentFunc func(ctx context.Context, ref model.ExternalRef, body string) (ExternalPublishResult, error)
+
+// PublishComment implements CommentPublisher.
+func (f PublishCommentFunc) PublishComment(ctx context.Context, ref model.ExternalRef, body string) (ExternalPublishResult, error) {
+	return f(ctx, ref, body)
+}
 
 // CreateTicketInput holds parameters for filing a new ticket.
 type CreateTicketInput struct {
@@ -67,9 +92,23 @@ type AddCommentInput struct {
 	ParentID       string
 	To             []string
 	NoWatch        bool
+	Visibility     string // "" or "internal" (default), or "public" (GitHub-sourced tickets only)
 	Actor          string
 	IdempotencyKey string
 	ScopeProject   string
+}
+
+// ApproveOutboxCommentInput holds parameters for approving (and optionally editing) an outbox comment.
+type ApproveOutboxCommentInput struct {
+	Body         *string // optional edited Markdown body; nil keeps existing body
+	Actor        string  // defaults to "human" when empty
+	ScopeProject string
+}
+
+// RejectOutboxCommentInput holds parameters for rejecting an outbox comment (converting it to internal).
+type RejectOutboxCommentInput struct {
+	Actor        string // defaults to "human" when empty
+	ScopeProject string
 }
 
 // ResolveCommentInput holds parameters for resolving or reopening a comment branch.
@@ -121,12 +160,48 @@ type MoveTicketInput struct {
 
 // Hub coordinates canonical Markdown storage, ephemeral SQLite indexing, and live pub/sub.
 type Hub struct {
-	cfg    *config.Config
-	store  *store.MarkdownStore
-	index  *index.Index
-	bus    *pubsub.PubSub[string, model.Event]
-	busMu  sync.Mutex
-	closed bool
+	cfg            *config.Config
+	store          *store.MarkdownStore
+	index          *index.Index
+	bus            *pubsub.PubSub[string, model.Event]
+	busMu          sync.Mutex
+	closed         bool
+	pubMu          sync.RWMutex
+	publisher      CommentPublisher
+	outboxMu       sync.Mutex
+	outboxInFlight map[string]bool
+}
+
+// SetCommentPublisher configures the outbound external comment publisher (e.g. GitHub `gh`).
+func (h *Hub) SetCommentPublisher(p CommentPublisher) {
+	h.pubMu.Lock()
+	defer h.pubMu.Unlock()
+	h.publisher = p
+}
+
+func (h *Hub) commentPublisher() CommentPublisher {
+	h.pubMu.RLock()
+	defer h.pubMu.RUnlock()
+	return h.publisher
+}
+
+func (h *Hub) tryAcquireOutboxLock(key string) bool {
+	h.outboxMu.Lock()
+	defer h.outboxMu.Unlock()
+	if h.outboxInFlight == nil {
+		h.outboxInFlight = make(map[string]bool)
+	}
+	if h.outboxInFlight[key] {
+		return false
+	}
+	h.outboxInFlight[key] = true
+	return true
+}
+
+func (h *Hub) releaseOutboxLock(key string) {
+	h.outboxMu.Lock()
+	delete(h.outboxInFlight, key)
+	h.outboxMu.Unlock()
 }
 
 // New creates a Hub and automatically populates an empty SQLite index from canonical Markdown files.
@@ -729,6 +804,13 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	if strings.TrimSpace(in.Body) == "" {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("comment body is required")
 	}
+	vis := strings.TrimSpace(in.Visibility)
+	if vis == "" {
+		vis = model.VisibilityInternal
+	}
+	if vis != model.VisibilityInternal && vis != model.VisibilityPublic {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("invalid visibility %q (must be %q or %q)", in.Visibility, model.VisibilityInternal, model.VisibilityPublic)
+	}
 
 	existing, existingComments, err := h.GetTicket(id, in.ScopeProject)
 	if err != nil {
@@ -746,6 +828,10 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 				return existing, c, true, nil
 			}
 		}
+	}
+
+	if vis == model.VisibilityPublic && !existing.IsGitHub() {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("public comments are only supported on GitHub-sourced tickets")
 	}
 
 	// Merge explicit --to targets with inline @<project> mentions that match adopted projects.
@@ -798,7 +884,10 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	}
 
 	tmpl := model.Comment{Author: in.Actor, Body: in.Body, ParentID: in.ParentID, To: targets}
-	if existing.IsGitHub() {
+	if vis == model.VisibilityPublic {
+		tmpl.Visibility = model.VisibilityPublic
+		tmpl.ExternalState = model.ExternalStatePendingApproval
+	} else if existing.IsGitHub() || in.Visibility != "" {
 		// Never leak triage notes to a public tracker: GitHub-sourced tickets default to internal.
 		tmpl.Visibility = model.VisibilityInternal
 	}
@@ -819,6 +908,12 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	if len(comment.To) > 0 {
 		payload["to"] = comment.To
 	}
+	if comment.Visibility != "" {
+		payload["visibility"] = comment.Visibility
+	}
+	if comment.ExternalState != "" {
+		payload["external_state"] = comment.ExternalState
+	}
 
 	ev, err := h.index.AddCommentAndEvent(updated, comment, model.Event{
 		Type:      "comment.created",
@@ -837,7 +932,257 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	}
 
 	h.bus.TryPub(ev, eventTopic)
+
+	if vis == model.VisibilityPublic && !h.requireHumanApproval(updated.Project) {
+		if pub := h.commentPublisher(); pub != nil {
+			lockKey := updated.ID + "/" + comment.ID
+			if !h.tryAcquireOutboxLock(lockKey) {
+				return updated, comment, false, fmt.Errorf("%w: %s is already in flight", ErrOutboxConflict, lockKey)
+			}
+			defer h.releaseOutboxLock(lockKey)
+
+			// Re-read after acquiring the lock in case a concurrent approve/reject settled it
+			// in the window between publishing comment.created and acquiring the lock.
+			latest, err := h.index.GetComment(updated.ID, comment.ID)
+			if err != nil {
+				return updated, comment, false, err
+			}
+			if !isOutboxActionable(latest) {
+				return updated, latest, false, fmt.Errorf("%w: comment %s is %s/%s", ErrOutboxConflict, lockKey, latest.EffectiveVisibility(), latest.ExternalState)
+			}
+
+			updated, comment, err = h.publishOutboxComment(context.Background(), updated, latest, latest.Body, "", pub)
+			if err != nil {
+				return updated, comment, false, err
+			}
+		}
+	}
+
 	return updated, comment, false, nil
+}
+
+func (h *Hub) requireHumanApproval(project string) bool {
+	proj, err := h.store.GetProject(project)
+	if err != nil || proj.Sync == nil || proj.Sync.GitHub == nil {
+		return true
+	}
+	return proj.Sync.GitHub.EffectiveRequireHumanApproval()
+}
+
+// ListOutboxComments returns pending_approval and failed public comments ordered oldest-first.
+func (h *Hub) ListOutboxComments(scopeProject string) ([]model.Comment, error) {
+	return h.index.ListOutboxComments(scopeProject)
+}
+
+// ApproveOutboxComment publishes a pending or failed public comment via the configured publisher
+// (optionally updating its body) and records published or failed state in canonical Markdown first.
+func (h *Hub) ApproveOutboxComment(ctx context.Context, ticketID, commentID string, in ApproveOutboxCommentInput) (model.Ticket, model.Comment, error) {
+	existing, _, err := h.GetTicket(ticketID, in.ScopeProject)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if !existing.IsGitHub() || existing.ExternalRef == nil {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("ticket %s is not GitHub-sourced", existing.ID)
+	}
+	comment, err := h.index.GetComment(existing.ID, commentID)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	lockKey := existing.ID + "/" + comment.ID
+	if !h.tryAcquireOutboxLock(lockKey) {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: %s is already in flight", ErrOutboxConflict, lockKey)
+	}
+	defer h.releaseOutboxLock(lockKey)
+
+	// Re-read after acquiring the lock to avoid racing with a just-finished transition.
+	comment, err = h.index.GetComment(existing.ID, comment.ID)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if !isOutboxActionable(comment) {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: comment %s is %s/%s", ErrOutboxConflict, lockKey, comment.EffectiveVisibility(), comment.ExternalState)
+	}
+
+	finalBody := comment.Body
+	if in.Body != nil {
+		if strings.TrimSpace(*in.Body) == "" {
+			return model.Ticket{}, model.Comment{}, errors.New("comment body cannot be empty")
+		}
+		if len(*in.Body) > model.MaxBodyBytes {
+			return model.Ticket{}, model.Comment{}, fmt.Errorf("comment body exceeds %d bytes", model.MaxBodyBytes)
+		}
+		finalBody = *in.Body
+	}
+
+	pub := h.commentPublisher()
+	if pub == nil {
+		return model.Ticket{}, model.Comment{}, errors.New("outbound comment publisher is not configured")
+	}
+	actor := strings.TrimSpace(in.Actor)
+	if actor == "" {
+		actor = "human"
+	}
+
+	return h.publishOutboxComment(ctx, existing, comment, finalBody, actor, pub)
+}
+
+func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, comment model.Comment, finalBody, approvedBy string, pub CommentPublisher) (model.Ticket, model.Comment, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pubCtx, cancel := context.WithTimeout(ctx, outboxPublishTimeout)
+	defer cancel()
+
+	res, pubErr := pub.PublishComment(pubCtx, *ticket.ExternalRef, finalBody)
+	if pubErr != nil {
+		updated, updatedComment, uerr := h.store.UpdateComment(ticket.ID, comment.ID, func(c *model.Comment) error {
+			c.Body = finalBody
+			c.Visibility = model.VisibilityPublic
+			c.ExternalState = model.ExternalStateFailed
+			return nil
+		})
+		if uerr != nil {
+			return model.Ticket{}, model.Comment{}, fmt.Errorf("publish failed (%v) and failed to record state: %w", pubErr, uerr)
+		}
+		actor := approvedBy
+		if actor == "" {
+			actor = comment.Author
+		}
+		ev, ierr := h.index.UpdateCommentAndEvent(updated, updatedComment, model.Event{
+			Type:      "comment.publish_failed",
+			Project:   updated.Project,
+			TicketID:  updated.ID,
+			DisplayID: updated.DisplayID(),
+			Status:    updated.Status,
+			Kind:      updated.Kind,
+			Actor:     actor,
+			Watchers:  updated.Watchers,
+			Topics:    updated.Topics,
+			Payload: map[string]any{
+				"comment_id":     updatedComment.ID,
+				"external_state": updatedComment.ExternalState,
+				"error":          pubErr.Error(),
+			},
+		})
+		if ierr != nil {
+			return updated, updatedComment, fmt.Errorf("index comment after disk write (run reindex): %w", ierr)
+		}
+		h.bus.TryPub(ev, eventTopic)
+		return updated, updatedComment, fmt.Errorf("publish comment: %w", pubErr)
+	}
+
+	updated, updatedComment, uerr := h.store.UpdateComment(ticket.ID, comment.ID, func(c *model.Comment) error {
+		c.Body = finalBody
+		c.Visibility = model.VisibilityPublic
+		c.ExternalState = model.ExternalStatePublished
+		c.ExternalID = res.ExternalID
+		c.ExternalURL = res.ExternalURL
+		if approvedBy != "" {
+			c.ApprovedBy = approvedBy
+		}
+		return nil
+	})
+	if uerr != nil {
+		return model.Ticket{}, model.Comment{}, uerr
+	}
+	actor := approvedBy
+	if actor == "" {
+		actor = comment.Author
+	}
+	ev, ierr := h.index.UpdateCommentAndEvent(updated, updatedComment, model.Event{
+		Type:      "comment.published",
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     actor,
+		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
+		Payload: map[string]any{
+			"comment_id":     updatedComment.ID,
+			"external_state": updatedComment.ExternalState,
+			"external_id":    updatedComment.ExternalID,
+			"external_url":   updatedComment.ExternalURL,
+			"approved_by":    updatedComment.ApprovedBy,
+		},
+	})
+	if ierr != nil {
+		return updated, updatedComment, fmt.Errorf("index comment after disk write (run reindex): %w", ierr)
+	}
+	h.bus.TryPub(ev, eventTopic)
+	return updated, updatedComment, nil
+}
+
+// RejectOutboxComment converts a pending or failed public comment to visibility: internal,
+// external_state: rejected without deleting its content.
+func (h *Hub) RejectOutboxComment(ticketID, commentID string, in RejectOutboxCommentInput) (model.Ticket, model.Comment, error) {
+	existing, _, err := h.GetTicket(ticketID, in.ScopeProject)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	comment, err := h.index.GetComment(existing.ID, commentID)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	lockKey := existing.ID + "/" + comment.ID
+	if !h.tryAcquireOutboxLock(lockKey) {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: %s is already in flight", ErrOutboxConflict, lockKey)
+	}
+	defer h.releaseOutboxLock(lockKey)
+
+	comment, err = h.index.GetComment(existing.ID, comment.ID)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if !isOutboxActionable(comment) {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: comment %s is %s/%s", ErrOutboxConflict, lockKey, comment.EffectiveVisibility(), comment.ExternalState)
+	}
+
+	actor := strings.TrimSpace(in.Actor)
+	if actor == "" {
+		actor = "human"
+	}
+
+	updated, updatedComment, err := h.store.UpdateComment(existing.ID, comment.ID, func(c *model.Comment) error {
+		c.Visibility = model.VisibilityInternal
+		c.ExternalState = model.ExternalStateRejected
+		return nil
+	})
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	ev, err := h.index.UpdateCommentAndEvent(updated, updatedComment, model.Event{
+		Type:      "comment.rejected",
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     actor,
+		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
+		Payload: map[string]any{
+			"comment_id":     updatedComment.ID,
+			"visibility":     updatedComment.Visibility,
+			"external_state": updatedComment.ExternalState,
+		},
+	})
+	if err != nil {
+		return updated, updatedComment, fmt.Errorf("index comment after disk write (run reindex): %w", err)
+	}
+	h.bus.TryPub(ev, eventTopic)
+	return updated, updatedComment, nil
+}
+
+func isOutboxActionable(c model.Comment) bool {
+	if c.EffectiveVisibility() != model.VisibilityPublic {
+		return false
+	}
+	return c.ExternalState == model.ExternalStatePendingApproval || c.ExternalState == model.ExternalStateFailed
 }
 
 // SetCommentResolved resolves or reopens a comment branch on disk, updates SQLite, and publishes an event.
