@@ -3121,3 +3121,167 @@ func TestCLIWatchAfterSeqEpochCursorAndReset(t *testing.T) {
 		t.Fatal("expected invalid --after-seq to fail")
 	}
 }
+
+func TestShowVariadic(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	tickets := map[string]model.TicketDetail{
+		"TILLR-1": {
+			Ticket: model.Ticket{
+				ID:       "TILLR-1",
+				Project:  "tillr",
+				Kind:     "bug",
+				Status:   "open",
+				Priority: "high",
+				Title:    "First bug",
+				Reporter: "project:tillr/agent",
+				Body:     "Body one",
+			},
+			DisplayID: "TILLR-1-first-bug",
+			Comments: []model.Comment{
+				{
+					ID:        "c1",
+					TicketID:  "TILLR-1",
+					Author:    "project:tillr/agent",
+					Body:      "Comment one",
+					CreatedAt: now,
+				},
+			},
+		},
+		"TILLR-2": {
+			Ticket: model.Ticket{
+				ID:       "TILLR-2",
+				Project:  "tillr",
+				Kind:     "feature",
+				Status:   "triaged",
+				Priority: "normal",
+				Title:    "Second feature",
+				Reporter: "project:flapboard/agent",
+				Body:     "Body two",
+			},
+			DisplayID: "TILLR-2-second-feature",
+		},
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/v1/tickets/") {
+			http.NotFound(w, r)
+			return
+		}
+		id := strings.TrimPrefix(r.URL.Path, "/v1/tickets/")
+		detail, ok := tickets[id]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"ticket not found"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(detail)
+	}))
+	defer ts.Close()
+
+	runShow := func(args ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		full := append([]string{"show"}, args...)
+		full = append(full, "--url", ts.URL, "--token", "tok")
+		rc := Run(full, strings.NewReader(""), &stdout, &stderr)
+		return rc, stdout.String(), stderr.String()
+	}
+
+	t.Run("single ID human output preserves format without separator", func(t *testing.T) {
+		rc, out, errOut := runShow("TILLR-1")
+		if rc != 0 {
+			t.Fatalf("rc=%d stderr=%s", rc, errOut)
+		}
+		if !strings.Contains(out, "TILLR-1-first-bug [OPEN | bug | high]") ||
+			!strings.Contains(out, "Body one") ||
+			!strings.Contains(out, "Comment one") {
+			t.Fatalf("unexpected single human output:\n%s", out)
+		}
+		if strings.Contains(out, "========================================") {
+			t.Fatalf("single human output should not contain multi-ticket separator:\n%s", out)
+		}
+	})
+
+	t.Run("single ID json preserves single object shape", func(t *testing.T) {
+		for _, args := range [][]string{{"TILLR-1", "--json"}, {"--json", "TILLR-1"}} {
+			rc, out, errOut := runShow(args...)
+			if rc != 0 {
+				t.Fatalf("args=%v rc=%d stderr=%s", args, rc, errOut)
+			}
+			trimmed := strings.TrimSpace(out)
+			if !strings.HasPrefix(trimmed, "{") {
+				t.Fatalf("args=%v expected JSON object, got:\n%s", args, out)
+			}
+			var got model.TicketDetail
+			if err := json.Unmarshal([]byte(out), &got); err != nil {
+				t.Fatalf("args=%v unmarshal single object: %v\n%s", args, err, out)
+			}
+			if got.ID != "TILLR-1" || len(got.Comments) != 1 {
+				t.Fatalf("args=%v unexpected detail: %+v", args, got)
+			}
+		}
+	})
+
+	t.Run("multi ID human output renders all tickets with separator and trailing flags", func(t *testing.T) {
+		rc, out, errOut := runShow("TILLR-1", "TILLR-2", "--comments=false")
+		if rc != 0 {
+			t.Fatalf("rc=%d stderr=%s", rc, errOut)
+		}
+		if !strings.Contains(out, "TILLR-1-first-bug [OPEN | bug | high]") ||
+			!strings.Contains(out, "TILLR-2-second-feature [TRIAGED | feature | normal]") ||
+			!strings.Contains(out, "\n========================================\n\n") {
+			t.Fatalf("unexpected multi human output:\n%s", out)
+		}
+		if strings.Contains(out, "Comment one") {
+			t.Fatalf("expected --comments=false to suppress comments in multi-ID mode:\n%s", out)
+		}
+	})
+
+	t.Run("multi ID json emits JSON array with flags before or after IDs", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"TILLR-1", "TILLR-2", "--json"},
+			{"--json", "TILLR-1", "TILLR-2"},
+			{"TILLR-1", "--json", "TILLR-2"},
+		} {
+			rc, out, errOut := runShow(args...)
+			if rc != 0 {
+				t.Fatalf("args=%v rc=%d stderr=%s", args, rc, errOut)
+			}
+			trimmed := strings.TrimSpace(out)
+			if !strings.HasPrefix(trimmed, "[") {
+				t.Fatalf("args=%v expected JSON array, got:\n%s", args, out)
+			}
+			var got []model.TicketDetail
+			if err := json.Unmarshal([]byte(out), &got); err != nil {
+				t.Fatalf("args=%v unmarshal array: %v\n%s", args, err, out)
+			}
+			if len(got) != 2 || got[0].ID != "TILLR-1" || got[1].ID != "TILLR-2" {
+				t.Fatalf("args=%v unexpected details: %+v", args, got)
+			}
+		}
+	})
+
+	t.Run("error cases", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if rc := Run([]string{"show"}, strings.NewReader(""), &stdout, &stderr); rc == 0 {
+			t.Fatalf("expected non-zero exit for bare `show`")
+		}
+		if !strings.Contains(stderr.String(), "usage: flapboard show <id> [<id>...]") {
+			t.Fatalf("unexpected bare show stderr: %q", stderr.String())
+		}
+
+		rc, out, errOut := runShow("--json")
+		if rc == 0 || !strings.Contains(errOut, "ticket ID is required") {
+			t.Fatalf("expected ticket ID required error, rc=%d out=%q err=%q", rc, out, errOut)
+		}
+
+		rc, out, errOut = runShow("TILLR-1", "TILLR-999", "--json")
+		if rc == 0 {
+			t.Fatalf("expected failure when one ticket is missing, out=%q", out)
+		}
+		if out != "" || !strings.Contains(errOut, "not found") {
+			t.Fatalf("expected empty stdout and not found error, out=%q err=%q", out, errOut)
+		}
+	})
+}

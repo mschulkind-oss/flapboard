@@ -145,7 +145,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   feedback   File feedback for Flapboard into flapboard-feedback siding
   survey     Create a targeted feedback survey (--to, --to-topic, --to-all)
   comment    Add a comment/reply (--reply-to, --to, or inline @project), or 'comment resolve|reopen'
-  show       Display a ticket and its branching comment threads (--thread <cid>)
+  show       Display one or more tickets and their branching comment threads (--thread <cid>)
   list       List tickets matching filters
   search     Full-text search across tickets and comments (FTS5)
   update     Update ticket status, priority, severity, labels, or title
@@ -1618,9 +1618,8 @@ func cmdCommentResolve(resolve bool, args []string, stdout, stderr io.Writer) er
 }
 
 func cmdShow(args []string, stdout, stderr io.Writer) error {
-	id, flagArgs, err := extractLeadingPositional(args)
-	if err != nil {
-		return errors.New("usage: flapboard show <id>")
+	if len(args) == 0 {
+		return errors.New("usage: flapboard show <id> [<id>...]")
 	}
 	fs := flag.NewFlagSet("show", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -1629,13 +1628,11 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	showComments := fs.Bool("comments", true, "include comments")
 	threadID := fs.String("thread", "", "show only the comment subtree rooted at <comment-id>")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(flagArgs); err != nil {
+	ids, err := parseVariadicFlags(fs, args)
+	if err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
+	if len(ids) == 0 {
 		return errors.New("ticket ID is required")
 	}
 
@@ -1643,23 +1640,41 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	var detail model.TicketDetail
-	if err := c.doJSON(http.MethodGet, "/v1/tickets/"+url.PathEscape(id), nil, "", &detail); err != nil {
-		return err
-	}
-	if strings.TrimSpace(*threadID) != "" {
-		sub, ok := model.FilterCommentSubtree(detail.Comments, *threadID)
-		if !ok {
-			return fmt.Errorf("comment %q not found on %s", *threadID, detail.ID)
+	details := make([]model.TicketDetail, 0, len(ids))
+	for _, id := range ids {
+		var detail model.TicketDetail
+		if err := c.doJSON(http.MethodGet, "/v1/tickets/"+url.PathEscape(id), nil, "", &detail); err != nil {
+			return err
 		}
-		detail.Comments = sub
-	}
-	if !*showComments {
-		detail.Comments = nil
+		if strings.TrimSpace(*threadID) != "" {
+			sub, ok := model.FilterCommentSubtree(detail.Comments, *threadID)
+			if !ok {
+				return fmt.Errorf("comment %q not found on %s", *threadID, detail.ID)
+			}
+			detail.Comments = sub
+		}
+		if !*showComments {
+			detail.Comments = nil
+		}
+		details = append(details, detail)
 	}
 	if *asJSON {
-		return writeIndentedJSON(stdout, detail)
+		if len(details) == 1 {
+			return writeIndentedJSON(stdout, details[0])
+		}
+		return writeIndentedJSON(stdout, details)
 	}
+
+	for i, detail := range details {
+		if i > 0 {
+			_, _ = fmt.Fprint(stdout, "\n========================================\n\n")
+		}
+		renderTicketDetail(stdout, detail, *showComments)
+	}
+	return nil
+}
+
+func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComments bool) {
 
 	_, _ = fmt.Fprintf(stdout, "%s [%s | %s | %s]\n", detail.DisplayID, strings.ToUpper(detail.Status), detail.Kind, detail.Priority)
 	if banner := externalBanner(detail.ExternalRef); banner != "" {
@@ -1709,7 +1724,7 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	if detail.Body != "" {
 		_, _ = fmt.Fprintf(stdout, "\n%s\n", detail.Body)
 	}
-	if *showComments && len(detail.Comments) > 0 {
+	if showComments && len(detail.Comments) > 0 {
 		_, _ = fmt.Fprintf(stdout, "\n--- Discussion (%d) ---\n", len(detail.Comments))
 		external := detail.IsGitHub()
 		var renderNodes func(nodes []*model.CommentNode)
@@ -1745,7 +1760,6 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 		}
 		renderNodes(model.BuildCommentTree(detail.Comments))
 	}
-	return nil
 }
 
 // externalBanner returns the "[EXTERNAL: github owner/repo#N]" banner for externally-sourced tickets.
@@ -3154,6 +3168,30 @@ func extractLeadingPositional(args []string) (string, []string, error) {
 		return args[0], args[1:], nil
 	}
 	return "", args, nil
+}
+
+// parseVariadicFlags parses flags from args even when interspersed with or
+// following positional arguments, returning the positional arguments in order.
+func parseVariadicFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positionals []string
+	remaining := args
+	for len(remaining) > 0 {
+		if err := fs.Parse(remaining); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		rest := fs.Args()
+		consumed := len(remaining) - len(rest)
+		if consumed > 0 && remaining[consumed-1] == "--" {
+			positionals = append(positionals, rest...)
+			break
+		}
+		positionals = append(positionals, rest[0])
+		remaining = rest[1:]
+	}
+	return positionals, nil
 }
 
 func writeIndentedJSON(w io.Writer, v any) error {
