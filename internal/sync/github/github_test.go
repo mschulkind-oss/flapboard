@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -467,5 +468,158 @@ func TestCIStatusRefreshesWhenPullsListing304(t *testing.T) {
 	}
 	if tk := get(); tk.Context["ci_status"] != "success" || tk.Context["review_decision"] != "approved" {
 		t.Fatalf("context after 304 cycle = %v", tk.Context)
+	}
+}
+
+type recordRunner struct {
+	calls [][]string
+	out   []byte
+	err   error
+}
+
+func (r *recordRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string(nil), args...))
+	return r.out, r.err
+}
+
+func TestPublishCommentDispatchAndParsing(t *testing.T) {
+	cases := []struct {
+		name     string
+		ref      model.ExternalRef
+		body     string
+		ghOut    string
+		wantArgs []string
+		wantID   string
+		wantURL  string
+	}{
+		{
+			name:     "issue",
+			ref:      model.ExternalRef{Adapter: "github", Kind: "issue", Key: "owner/repo#42"},
+			body:     "Looks like a bug.",
+			ghOut:    "https://github.com/owner/repo/issues/42#issuecomment-987654321\n",
+			wantArgs: []string{"issue", "comment", "42", "--repo", "owner/repo", "--body", "Looks like a bug."},
+			wantID:   "987654321",
+			wantURL:  "https://github.com/owner/repo/issues/42#issuecomment-987654321",
+		},
+		{
+			name:     "empty kind defaults to issue",
+			ref:      model.ExternalRef{Adapter: "github", Key: "owner/repo#7"},
+			body:     "Hello",
+			ghOut:    "https://github.com/owner/repo/issues/7#issuecomment-101\n",
+			wantArgs: []string{"issue", "comment", "7", "--repo", "owner/repo", "--body", "Hello"},
+			wantID:   "101",
+			wantURL:  "https://github.com/owner/repo/issues/7#issuecomment-101",
+		},
+		{
+			name:     "pr",
+			ref:      model.ExternalRef{Adapter: "github", Kind: "pr", Key: "my-org/my.repo#19"},
+			body:     "LGTM!",
+			ghOut:    "Notice: something\nhttps://github.com/my-org/my.repo/pull/19#issuecomment-555000\n",
+			wantArgs: []string{"pr", "comment", "19", "--repo", "my-org/my.repo", "--body", "LGTM!"},
+			wantID:   "555000",
+			wantURL:  "https://github.com/my-org/my.repo/pull/19#issuecomment-555000",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recordRunner{out: []byte(tc.ghOut)}
+			p := &Publisher{Runner: r}
+			res, err := p.PublishComment(context.Background(), tc.ref, tc.body)
+			if err != nil {
+				t.Fatalf("PublishComment error: %v", err)
+			}
+			if len(r.calls) != 1 || !slices.Equal(r.calls[0], tc.wantArgs) {
+				t.Fatalf("calls = %v, want [%v]", r.calls, tc.wantArgs)
+			}
+			if res.ExternalID != tc.wantID || res.ExternalURL != tc.wantURL {
+				t.Fatalf("got %+v, want id=%q url=%q", res, tc.wantID, tc.wantURL)
+			}
+		})
+	}
+}
+
+func TestPublishCommentSyncerDelegation(t *testing.T) {
+	r := &recordRunner{out: []byte("https://github.com/o/r/pull/3#issuecomment-42\n")}
+	s := &Syncer{Runner: r}
+	res, err := s.PublishComment(context.Background(), model.ExternalRef{Adapter: "github", Kind: "pr", Key: "o/r#3"}, "hi")
+	if err != nil {
+		t.Fatalf("Syncer.PublishComment error: %v", err)
+	}
+	if res.ExternalID != "42" || res.ExternalURL != "https://github.com/o/r/pull/3#issuecomment-42" {
+		t.Fatalf("got %+v", res)
+	}
+}
+
+func TestPublishCommentValidationErrorsDoNotInvokeRunner(t *testing.T) {
+	cases := []struct {
+		name string
+		ref  model.ExternalRef
+		body string
+	}{
+		{name: "empty body", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#1"}, body: ""},
+		{name: "whitespace body", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#1"}, body: "  \n\t "},
+		{name: "empty key", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: ""}, body: "ok"},
+		{name: "missing number", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r"}, body: "ok"},
+		{name: "trailing hash", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#"}, body: "ok"},
+		{name: "zero number", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#0"}, body: "ok"},
+		{name: "negative number", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#-1"}, body: "ok"},
+		{name: "plus sign number", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#+1"}, body: "ok"},
+		{name: "leading zero number", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#01"}, body: "ok"},
+		{name: "non-numeric", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#abc"}, body: "ok"},
+		{name: "extra hash", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#1#2"}, body: "ok"},
+		{name: "missing owner", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "repo#1"}, body: "ok"},
+		{name: "nested slash", ref: model.ExternalRef{Adapter: "github", Kind: "issue", Key: "a/b/c#1"}, body: "ok"},
+		{name: "wrong adapter", ref: model.ExternalRef{Adapter: "jira", Kind: "issue", Key: "o/r#1"}, body: "ok"},
+		{name: "unsupported kind", ref: model.ExternalRef{Adapter: "github", Kind: "epic", Key: "o/r#1"}, body: "ok"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recordRunner{out: []byte("https://github.com/o/r/issues/1#issuecomment-1\n")}
+			p := &Publisher{Runner: r}
+			if _, err := p.PublishComment(context.Background(), tc.ref, tc.body); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if len(r.calls) != 0 {
+				t.Fatalf("runner invoked %d times on validation failure: %v", len(r.calls), r.calls)
+			}
+		})
+	}
+
+	if _, err := (&Publisher{}).PublishComment(context.Background(), model.ExternalRef{Key: "o/r#1"}, "ok"); err == nil {
+		t.Fatal("expected error for nil Runner")
+	}
+}
+
+func TestPublishCommentOutputParsingErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		ghOut string
+	}{
+		{name: "empty output", ghOut: "  \n"},
+		{name: "not a url", ghOut: "comment created\n"},
+		{name: "missing fragment", ghOut: "https://github.com/o/r/issues/1\n"},
+		{name: "wrong fragment", ghOut: "https://github.com/o/r/issues/1#discussion_r123\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recordRunner{out: []byte(tc.ghOut)}
+			p := &Publisher{Runner: r}
+			if _, err := p.PublishComment(context.Background(), model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#1"}, "hi"); err == nil {
+				t.Fatalf("expected parse error for %q", tc.ghOut)
+			}
+		})
+	}
+}
+
+func TestPublishCommentErrorPropagatedWithoutRetry(t *testing.T) {
+	ghErr := errors.New("gh issue comment 1 --repo o/r: exit status 1: HTTP 403 Forbidden")
+	r := &recordRunner{err: ghErr}
+	p := &Publisher{Runner: r}
+	_, err := p.PublishComment(context.Background(), model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#1"}, "hi")
+	if !errors.Is(err, ghErr) {
+		t.Fatalf("got err = %v, want errors.Is(..., ghErr)", err)
+	}
+	if len(r.calls) != 1 {
+		t.Fatalf("calls = %d, want 1 (must never automatically retry)", len(r.calls))
 	}
 }

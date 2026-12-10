@@ -1,5 +1,6 @@
 // Package github polls GitHub Issues, Pull Requests and their comments through the host's
-// authenticated `gh` CLI and mirrors them into opted-in Flapboard projects (inbound only).
+// authenticated `gh` CLI, mirrors them into opted-in Flapboard projects, and publishes
+// approved outbound comments back to GitHub.
 package github
 
 import (
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -671,4 +673,94 @@ func contains(xs []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// PublishResult holds the permalink and numeric comment ID returned by `gh issue/pr comment`.
+type PublishResult struct {
+	ExternalID  string
+	ExternalURL string
+}
+
+// Publisher posts outbound comments to GitHub Issues and Pull Requests via `gh`.
+type Publisher struct {
+	Runner Runner
+}
+
+// NewPublisher returns a Publisher using the real `gh` binary.
+func NewPublisher() *Publisher {
+	return &Publisher{Runner: ExecRunner{}}
+}
+
+// PublishComment delegates to a Publisher backed by s.Runner.
+func (s *Syncer) PublishComment(ctx context.Context, ref model.ExternalRef, body string) (PublishResult, error) {
+	return (&Publisher{Runner: s.Runner}).PublishComment(ctx, ref, body)
+}
+
+var issueCommentRe = regexp.MustCompile(`^issuecomment-(\d+)$`)
+
+// PublishComment posts body to the GitHub issue or pull request identified by ref.
+// It validates ref and body before invoking `gh`, never retries failed `gh` calls,
+// and parses the returned permalink as ExternalURL and its #issuecomment-<id> fragment
+// as ExternalID for inbound poll deduplication.
+func (p *Publisher) PublishComment(ctx context.Context, ref model.ExternalRef, body string) (PublishResult, error) {
+	if p == nil || p.Runner == nil {
+		return PublishResult{}, errors.New("github publisher: runner is nil")
+	}
+	if strings.TrimSpace(body) == "" {
+		return PublishResult{}, errors.New("comment body cannot be empty")
+	}
+	if ref.Adapter != "" && ref.Adapter != Adapter {
+		return PublishResult{}, fmt.Errorf("unsupported external_ref adapter %q", ref.Adapter)
+	}
+	repo, numStr, ok := strings.Cut(ref.Key, "#")
+	if !ok || !repoRe.MatchString(repo) {
+		return PublishResult{}, fmt.Errorf("invalid github external_ref key %q (want owner/repo#<number>)", ref.Key)
+	}
+	num, err := strconv.Atoi(numStr)
+	if err != nil || num <= 0 || strconv.Itoa(num) != numStr {
+		return PublishResult{}, fmt.Errorf("invalid github external_ref key %q (want owner/repo#<number>)", ref.Key)
+	}
+	var subcmd string
+	switch ref.Kind {
+	case "pr":
+		subcmd = "pr"
+	case "issue", "":
+		subcmd = "issue"
+	default:
+		return PublishResult{}, fmt.Errorf("unsupported github external_ref kind %q", ref.Kind)
+	}
+	out, err := p.Runner.Run(ctx, subcmd, "comment", numStr, "--repo", repo, "--body", body)
+	if err != nil {
+		return PublishResult{}, fmt.Errorf("gh %s comment %s: %w", subcmd, ref.Key, err)
+	}
+	return parseCommentPermalink(out)
+}
+
+func parseCommentPermalink(out []byte) (PublishResult, error) {
+	raw := strings.TrimSpace(string(out))
+	if raw == "" {
+		return PublishResult{}, errors.New("gh comment returned empty output")
+	}
+	var permalink string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "https://") || strings.HasPrefix(line, "http://") {
+			permalink = line
+		}
+	}
+	if permalink == "" {
+		return PublishResult{}, fmt.Errorf("unexpected gh comment output %q: missing permalink URL", raw)
+	}
+	u, err := url.Parse(permalink)
+	if err != nil || u.Host == "" {
+		return PublishResult{}, fmt.Errorf("invalid gh comment permalink %q", permalink)
+	}
+	m := issueCommentRe.FindStringSubmatch(u.Fragment)
+	if m == nil {
+		return PublishResult{}, fmt.Errorf("gh comment permalink %q missing #issuecomment-<id> fragment", permalink)
+	}
+	return PublishResult{
+		ExternalID:  m[1],
+		ExternalURL: permalink,
+	}, nil
 }
