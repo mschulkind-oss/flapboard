@@ -414,18 +414,21 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 }
 
 type createTicketReq struct {
-	Project   string            `json:"project"`
-	BoardType string            `json:"board_type"`
-	Repo      string            `json:"repo"`
-	Kind      string            `json:"kind"`
-	Title     string            `json:"title"`
-	Slug      string            `json:"slug"`
-	Body      string            `json:"body"`
-	Priority  string            `json:"priority"`
-	Severity  string            `json:"severity"`
-	Labels    []string          `json:"labels"`
-	Topics    []string          `json:"topics"`
-	Context   map[string]string `json:"context"`
+	Project      string            `json:"project"`
+	BoardType    string            `json:"board_type"`
+	Repo         string            `json:"repo"`
+	Kind         string            `json:"kind"`
+	Title        string            `json:"title"`
+	Slug         string            `json:"slug"`
+	Body         string            `json:"body"`
+	Priority     string            `json:"priority"`
+	Severity     string            `json:"severity"`
+	Labels       []string          `json:"labels"`
+	Topics       []string          `json:"topics"`
+	Targets      []string          `json:"targets"`
+	TargetTopics []string          `json:"target_topics"`
+	TargetAll    bool              `json:"target_all"`
+	Context      map[string]string `json:"context"`
 }
 
 func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
@@ -459,6 +462,9 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		Severity:       req.Severity,
 		Labels:         req.Labels,
 		Topics:         req.Topics,
+		Targets:        req.Targets,
+		TargetTopics:   req.TargetTopics,
+		TargetAll:      req.TargetAll,
 		Context:        req.Context,
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
@@ -511,9 +517,10 @@ func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 		comments = []model.Comment{}
 	}
 	writeJSON(w, http.StatusOK, model.TicketDetail{
-		Ticket:    t,
-		DisplayID: t.DisplayID(),
-		Comments:  comments,
+		Ticket:       t,
+		DisplayID:    t.DisplayID(),
+		Comments:     comments,
+		SurveyStatus: model.ComputeSurveyStatus(t, comments),
 	})
 }
 
@@ -1549,7 +1556,7 @@ func ticketResponse(t model.Ticket) map[string]any {
 	if watchers == nil {
 		watchers = []string{}
 	}
-	return map[string]any{
+	resp := map[string]any{
 		"id":           t.ID,
 		"slug":         t.Slug,
 		"aliases":      aliases,
@@ -1568,6 +1575,13 @@ func ticketResponse(t model.Ticket) map[string]any {
 		"created_at":   t.CreatedAt,
 		"updated_at":   t.UpdatedAt,
 	}
+	if len(t.Topics) > 0 {
+		resp["topics"] = t.Topics
+	}
+	if len(t.Targets) > 0 {
+		resp["targets"] = t.Targets
+	}
+	return resp
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

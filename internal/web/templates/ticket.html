@@ -117,6 +117,39 @@
           </div>
         </article>
 
+        {{if .SurveyStatus}}
+        <section class="card survey-scorecard" aria-label="Survey responses">
+          <div class="survey-scorecard-head">
+            <h2>Survey Scorecard</h2>
+            <span class="survey-tally">
+              <strong>{{len .SurveyStatus.Responded}}</strong> responded ·
+              <strong>{{len .SurveyStatus.Acked}}</strong> acked ·
+              <strong>{{len .SurveyStatus.Pending}}</strong> pending
+            </span>
+          </div>
+          <div class="survey-buckets">
+            {{if .SurveyStatus.Responded}}
+            <div class="survey-bucket">
+              <span class="survey-bucket-label survey-responded">Responded</span>
+              <span class="survey-chips">{{range .SurveyStatus.Responded}}<a href="/?project={{.}}" class="chip chip-responded">{{.}}</a>{{end}}</span>
+            </div>
+            {{end}}
+            {{if .SurveyStatus.Acked}}
+            <div class="survey-bucket">
+              <span class="survey-bucket-label survey-acked">Acked (no feedback)</span>
+              <span class="survey-chips">{{range .SurveyStatus.Acked}}<a href="/?project={{.}}" class="chip chip-acked">{{.}}</a>{{end}}</span>
+            </div>
+            {{end}}
+            {{if .SurveyStatus.Pending}}
+            <div class="survey-bucket">
+              <span class="survey-bucket-label survey-pending">Pending</span>
+              <span class="survey-chips">{{range .SurveyStatus.Pending}}<a href="/?project={{.}}" class="chip chip-pending">{{.}}</a>{{end}}</span>
+            </div>
+            {{end}}
+          </div>
+        </section>
+        {{end}}
+
         <section class="comments">
           <h2>Discussion ({{.CommentCount}})</h2>
           {{if .CommentTree}}

@@ -67,6 +67,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdProjects(rest, stdout, stderr)
 	case "file":
 		err = cmdFile(rest, stdin, stdout, stderr)
+	case "survey":
+		err = cmdSurvey(rest, stdin, stdout, stderr)
 	case "comment":
 		err = cmdComment(rest, stdin, stdout, stderr)
 	case "show":
@@ -810,6 +812,103 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	return nil
 }
 
+func cmdSurvey(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("survey", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	project := fs.String("project", "", "host project board for the survey (defaults to project extracted from --as)")
+	kind := fs.String("kind", "discussion", "ticket kind (default: discussion)")
+	title := fs.String("title", "", "survey title (required)")
+	slug := fs.String("slug", "", "custom short kebab-case slug")
+	body := fs.String("body", "", "survey prompt body")
+	bodyFile := fs.String("body-file", "", "read survey body from file ('-' for stdin)")
+	priority := fs.String("priority", "normal", "priority: low|normal|high|urgent")
+	toAll := fs.Bool("to-all", false, "target all adopted managed Concourse projects (excluding sender)")
+	idemKey := fs.String("idempotency-key", "", "idempotency key")
+	asJSON := fs.Bool("json", false, "output JSON (includes ticket ID and resolved targets)")
+	var targets, targetTopics, labels, topics stringSlice
+	fs.Var(&targets, "to", "target project slug (repeatable or comma-separated)")
+	fs.Var(&targetTopics, "to-topic", "target all adopted projects subscribed to this topic (repeatable)")
+	fs.Var(&labels, "label", "ticket label (repeatable)")
+	fs.Var(&topics, "topic", "ticket topic (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*title) == "" {
+		return errors.New("--title is required")
+	}
+	if len(targets) == 0 && len(targetTopics) == 0 && !*toAll {
+		return errors.New("at least one recipient selector is required: --to <project>, --to-topic <topic>, or --to-all")
+	}
+
+	bodyText, err := resolveBody(*body, *bodyFile, stdin)
+	if err != nil {
+		return err
+	}
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+
+	hostProject := strings.TrimSpace(*project)
+	if hostProject == "" {
+		hostProject = model.CanonicalProject(c.actor)
+	}
+	if hostProject == "" {
+		return errors.New("--project is required when --as does not specify a project actor")
+	}
+
+	payload := map[string]any{
+		"project":  hostProject,
+		"kind":     *kind,
+		"title":    *title,
+		"body":     bodyText,
+		"priority": *priority,
+	}
+	if strings.TrimSpace(*slug) != "" {
+		payload["slug"] = strings.TrimSpace(*slug)
+	}
+	if len(targets) > 0 {
+		payload["targets"] = []string(targets)
+	}
+	if len(targetTopics) > 0 {
+		payload["target_topics"] = []string(targetTopics)
+	}
+	if *toAll {
+		payload["target_all"] = true
+	}
+	if len(labels) > 0 {
+		payload["labels"] = []string(labels)
+	}
+	if len(topics) > 0 {
+		payload["topics"] = []string(topics)
+	}
+
+	var out map[string]any
+	if err := c.doJSON(http.MethodPost, "/v1/tickets", payload, *idemKey, &out); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	var resolved []string
+	if rawTargets, ok := out["targets"].([]any); ok {
+		for _, v := range rawTargets {
+			if s, ok := v.(string); ok {
+				resolved = append(resolved, s)
+			}
+		}
+	}
+	if len(resolved) > 0 {
+		_, _ = fmt.Fprintf(stdout, "%s (targets: %s)\n", out["display_id"], strings.Join(resolved, ", "))
+	} else {
+		_, _ = fmt.Fprintf(stdout, "%s (no matching targets)\n", out["display_id"])
+	}
+	return nil
+}
+
 func cmdCommentResolve(resolve bool, args []string, stdout, stderr io.Writer) error {
 	verb := "reopen"
 	if resolve {
@@ -915,6 +1014,19 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	}
 	if len(detail.Topics) > 0 {
 		_, _ = fmt.Fprintf(stdout, "Topics:   %s\n", strings.Join(detail.Topics, ", "))
+	}
+	if detail.SurveyStatus != nil {
+		ss := detail.SurveyStatus
+		_, _ = fmt.Fprintf(stdout, "Survey:   %d responded · %d acked · %d pending\n", len(ss.Responded), len(ss.Acked), len(ss.Pending))
+		if len(ss.Responded) > 0 {
+			_, _ = fmt.Fprintf(stdout, "  Responded: %s\n", strings.Join(ss.Responded, ", "))
+		}
+		if len(ss.Acked) > 0 {
+			_, _ = fmt.Fprintf(stdout, "  Acked:     %s\n", strings.Join(ss.Acked, ", "))
+		}
+		if len(ss.Pending) > 0 {
+			_, _ = fmt.Fprintf(stdout, "  Pending:   %s\n", strings.Join(ss.Pending, ", "))
+		}
 	}
 	if detail.Body != "" {
 		_, _ = fmt.Fprintf(stdout, "\n%s\n", detail.Body)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1312,5 +1313,127 @@ func TestCLIErgonomicsUpdateCommentSlugStatusPreflightAndKindAlias(t *testing.T)
 	}
 	if !strings.Contains(e, "not blocking") {
 		t.Fatalf("expected non-blocking resolved note on stderr, got %q", e)
+	}
+}
+
+func TestCLISurveyTargetingWakeScorecardAndWebUI(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var out, errBuf bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &out, &errBuf); rc != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+	cfg, _ := config.Load(cfgPath)
+	tokens, _ := cfg.ResolveTokens()
+	st, _ := store.NewMarkdownStore(cfg.StoreDir)
+	idx, _ := index.Open(cfg.DBPath)
+	h, _ := hub.New(cfg, st, idx)
+	defer func() { _ = h.Close() }()
+	srv, _ := server.New(h, server.Options{})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) (int, string, string) {
+		var o, e bytes.Buffer
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		rc := Run(full, strings.NewReader(""), &o, &e)
+		return rc, strings.TrimSpace(o.String()), strings.TrimSpace(e.String())
+	}
+
+	// Adopt maintainer (tillr), two topic consumers (alpha, beta), and one unrelated project (gamma).
+	for _, cmd := range [][]string{
+		{"adopt", "tillr", "--as", "project:tillr/agent"},
+		{"adopt", "alpha", "--topic", "tool:tillr", "--as", "project:alpha/agent"},
+		{"adopt", "beta", "--topic", "tool:tillr", "--as", "project:beta/agent"},
+		{"adopt", "gamma", "--as", "project:gamma/agent"},
+	} {
+		if rc, _, e := runCLI(cmd...); rc != 0 {
+			t.Fatalf("adopt %v failed: %s", cmd, e)
+		}
+	}
+
+	// Launch survey targeting --to-topic tool:tillr + explicit --to gamma with --json output.
+	rc, jsonOut, e := runCLI("survey",
+		"--to-topic", "tool:tillr",
+		"--to", "gamma",
+		"--title", "Feedback on warm pooling release",
+		"--slug", "warm-pooling-release-survey",
+		"--body", "What feedback do you have on performance or UX?",
+		"--as", "project:tillr/agent",
+		"--json",
+	)
+	if rc != 0 {
+		t.Fatalf("survey failed (%d): %s", rc, e)
+	}
+	var created struct {
+		ID        string   `json:"id"`
+		DisplayID string   `json:"display_id"`
+		Targets   []string `json:"targets"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &created); err != nil {
+		t.Fatalf("unmarshal survey json: %v (%s)", err, jsonOut)
+	}
+	if created.DisplayID != "TILLR-1-warm-pooling-release-survey" {
+		t.Fatalf("unexpected display_id: %q", created.DisplayID)
+	}
+	if strings.Join(created.Targets, ",") != "alpha,beta,gamma" {
+		t.Fatalf("resolved targets = %v, want [alpha beta gamma]", created.Targets)
+	}
+
+	// Targeted projects see survey_requested in attention; sender (tillr) does NOT get self-pinged.
+	_, alphaAtt, _ := runCLI("attention", "--for", "alpha")
+	if !strings.Contains(alphaAtt, "survey_requested") || !strings.Contains(alphaAtt, "TILLR-1") {
+		t.Fatalf("alpha attention missing survey_requested: %q", alphaAtt)
+	}
+	_, tillrAtt, _ := runCLI("attention", "--for", "tillr")
+	if strings.Contains(tillrAtt, "TILLR-1") {
+		t.Fatalf("sender tillr should not get self-pinged on its own survey: %q", tillrAtt)
+	}
+
+	// alpha replies (Responded), beta acks (Acked / no feedback), gamma stays Pending.
+	if rc, _, e := runCLI("comment", "TILLR-1", "--body", "Warm pooling cut latency in half!", "--as", "project:alpha/agent"); rc != 0 {
+		t.Fatalf("alpha comment failed: %s", e)
+	}
+	if rc, _, e := runCLI("ack", "TILLR-1", "--as", "project:beta/agent"); rc != 0 {
+		t.Fatalf("beta ack failed: %s", e)
+	}
+
+	// Both alpha and beta attention queues are now clear for TILLR-1; gamma still pending.
+	_, alphaAtt2, _ := runCLI("attention", "--for", "alpha")
+	if strings.Contains(alphaAtt2, "TILLR-1") {
+		t.Fatalf("alpha attention not cleared after responding: %q", alphaAtt2)
+	}
+	_, betaAtt2, _ := runCLI("attention", "--for", "beta")
+	if strings.Contains(betaAtt2, "TILLR-1") {
+		t.Fatalf("beta attention not cleared after acking: %q", betaAtt2)
+	}
+	_, gammaAtt, _ := runCLI("attention", "--for", "gamma")
+	if !strings.Contains(gammaAtt, "survey_requested") {
+		t.Fatalf("gamma should still have survey_requested: %q", gammaAtt)
+	}
+
+	// flapboard show renders the Responded / Acked / Pending scorecard.
+	_, showOut, _ := runCLI("show", "TILLR-1")
+	for _, want := range []string{"1 responded · 1 acked · 1 pending", "Responded: alpha", "Acked:     beta", "Pending:   gamma"} {
+		if !strings.Contains(showOut, want) {
+			t.Fatalf("show missing %q:\n%s", want, showOut)
+		}
+	}
+
+	// Web UI ticket page renders the Survey Scorecard.
+	resp, err := http.Get(ts.URL + "/tickets/TILLR-1")
+	if err != nil {
+		t.Fatalf("GET /tickets/TILLR-1: %v", err)
+	}
+	defer resp.Body.Close()
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	html := string(bodyBytes)
+	for _, want := range []string{"Survey Scorecard", "Responded", "Acked (no feedback)", "Pending"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("Web UI /tickets/TILLR-1 missing %q", want)
+		}
 	}
 }

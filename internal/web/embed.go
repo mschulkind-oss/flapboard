@@ -277,6 +277,7 @@ type TicketPageData struct {
 	DisplayID    string
 	BodyHTML     template.HTML
 	ContextItems []ContextItem
+	SurveyStatus *model.SurveyStatus
 	CommentCount int
 	CommentTree  []*RenderedCommentNode
 	DevMode      bool
@@ -551,6 +552,7 @@ func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Co
 		DisplayID:    t.DisplayID(),
 		BodyHTML:     r.RenderMarkdown(t.Body, lctx),
 		ContextItems: contextItems,
+		SurveyStatus: model.ComputeSurveyStatus(t, comments),
 		CommentCount: len(comments),
 		CommentTree:  buildRendered(model.BuildCommentTree(comments)),
 		DevMode:      r.devMode,

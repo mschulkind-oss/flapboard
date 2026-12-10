@@ -32,6 +32,9 @@ type CreateTicketInput struct {
 	Severity       string
 	Labels         []string
 	Topics         []string
+	Targets        []string // explicit survey/feedback target project slugs
+	TargetTopics   []string // expand targets to all adopted managed projects subscribed to any of these topics
+	TargetAll      bool     // expand targets to all adopted managed Concourse projects (excluding sender)
 	Context        map[string]string
 	Actor          string
 	IdempotencyKey string
@@ -291,6 +294,10 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
+	resolvedTargets, err := h.resolveSurveyTargets(in.Targets, in.TargetTopics, in.TargetAll, in.Actor)
+	if err != nil {
+		return model.Ticket{}, false, err
+	}
 	created, err := h.store.CreateTicket(model.Ticket{
 		Project:          in.Project,
 		Kind:             in.Kind,
@@ -304,6 +311,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		ProposedSeverity: in.Severity,
 		Labels:           dedupeStrings(in.Labels),
 		Topics:           normTopics,
+		Targets:          resolvedTargets,
 		Reporter:         in.Actor,
 		Watchers:         dedupeStrings(watchers),
 		Context:          in.Context,
@@ -322,6 +330,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Actor:     in.Actor,
 		Watchers:  created.Watchers,
 		Topics:    created.Topics,
+		Targets:   created.Targets,
 		Payload: map[string]any{
 			"title":    created.Title,
 			"priority": created.Priority,
@@ -333,6 +342,82 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 
 	h.bus.TryPub(ev, eventTopic)
 	return created, false, nil
+}
+
+// resolveSurveyTargets expands explicit --to targets, --to-topic subscriptions,
+// and --to-all (all adopted managed Concourse projects) into a deterministic,
+// deduplicated list of adopted project slugs (excluding inbox and the sender's project).
+func (h *Hub) resolveSurveyTargets(explicit, targetTopics []string, targetAll bool, actor string) ([]string, error) {
+	if len(explicit) == 0 && len(targetTopics) == 0 && !targetAll {
+		return nil, nil
+	}
+	projs, err := h.store.ListProjects()
+	if err != nil {
+		return nil, err
+	}
+	adopted := make(map[string]model.Project, len(projs))
+	for _, p := range projs {
+		adopted[p.Slug] = p
+	}
+	senderProj := model.CanonicalProject(actor)
+	selected := make(map[string]bool)
+
+	for _, raw := range explicit {
+		for _, part := range strings.Split(raw, ",") {
+			slug := strings.ToLower(strings.TrimSpace(part))
+			if slug == "" {
+				continue
+			}
+			if cp := model.CanonicalProject(slug); cp != "" {
+				slug = cp
+			}
+			if _, ok := adopted[slug]; !ok {
+				return nil, fmt.Errorf("target project %q is not adopted", slug)
+			}
+			if slug == model.InboxProject || slug == senderProj {
+				continue
+			}
+			selected[slug] = true
+		}
+	}
+
+	if len(targetTopics) > 0 {
+		normTopics, err := model.NormalizeTopics(targetTopics)
+		if err != nil {
+			return nil, err
+		}
+		topicSet := make(map[string]bool, len(normTopics))
+		for _, t := range normTopics {
+			topicSet[t] = true
+		}
+		for _, p := range projs {
+			if p.Slug == model.InboxProject || p.Slug == senderProj || p.EffectiveType() != model.BoardTypeManaged {
+				continue
+			}
+			for _, pt := range p.Topics {
+				if topicSet[pt] {
+					selected[p.Slug] = true
+					break
+				}
+			}
+		}
+	}
+
+	if targetAll {
+		for _, p := range projs {
+			if p.Slug == model.InboxProject || p.Slug == senderProj || p.EffectiveType() != model.BoardTypeManaged {
+				continue
+			}
+			selected[p.Slug] = true
+		}
+	}
+
+	out := make([]string, 0, len(selected))
+	for slug := range selected {
+		out = append(out, slug)
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // UpdateTicket mutates canonical Markdown first, updates SQLite + FTS5, and publishes an event.

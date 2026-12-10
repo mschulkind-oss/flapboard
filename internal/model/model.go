@@ -224,6 +224,7 @@ type Ticket struct {
 	ProposedSeverity string            `yaml:"proposed_severity,omitempty" json:"proposed_severity,omitempty"`
 	Labels           []string          `yaml:"labels,omitempty" json:"labels"`
 	Topics           []string          `yaml:"topics,omitempty" json:"topics,omitempty"`
+	Targets          []string          `yaml:"targets,omitempty" json:"targets,omitempty"`
 	Reporter         string            `yaml:"reporter" json:"reporter"`
 	Watchers         []string          `yaml:"watchers,omitempty" json:"watchers,omitempty"`
 	AckedBy          map[string]string `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
@@ -262,11 +263,60 @@ type CommentNode struct {
 	Depth    int
 }
 
+// SurveyStatus summarizes per-target responses on a targeted feedback survey ticket.
+type SurveyStatus struct {
+	Responded []string `json:"responded"`
+	Acked     []string `json:"acked"`
+	Pending   []string `json:"pending"`
+}
+
+// ComputeSurveyStatus computes the Responded / Acked / Pending breakdown for a ticket with Targets.
+// Returns nil if t has no Targets.
+func ComputeSurveyStatus(t Ticket, comments []Comment) *SurveyStatus {
+	if len(t.Targets) == 0 {
+		return nil
+	}
+	respondedSet := make(map[string]bool)
+	for _, c := range comments {
+		if cp := CanonicalProject(c.Author); cp != "" {
+			respondedSet[cp] = true
+		}
+	}
+	out := &SurveyStatus{
+		Responded: []string{},
+		Acked:     []string{},
+		Pending:   []string{},
+	}
+	for _, target := range t.Targets {
+		p := strings.ToLower(strings.TrimSpace(target))
+		if p == "" {
+			continue
+		}
+		if respondedSet[p] {
+			out.Responded = append(out.Responded, p)
+			continue
+		}
+		acked := false
+		if rawAck, ok := t.AckedBy[p]; ok && rawAck != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, rawAck); err == nil && !parsed.Before(t.CreatedAt) {
+				acked = true
+			}
+		}
+		if acked {
+			out.Acked = append(out.Acked, p)
+		} else {
+			out.Pending = append(out.Pending, p)
+		}
+	}
+	return out
+}
+
 // TicketDetail bundles a ticket with its chronological comments.
 type TicketDetail struct {
 	Ticket
-	DisplayID string    `json:"display_id"`
-	Comments  []Comment `json:"comments"`
+	DisplayID    string        `json:"display_id"`
+	Comments     []Comment     `json:"comments"`
+	SurveyStatus *SurveyStatus `json:"survey_status,omitempty"`
 }
 
 // SearchResult is a ranked FTS5 match returned by search.
@@ -290,6 +340,7 @@ type Event struct {
 	Actor     string         `json:"actor"`
 	Watchers  []string       `json:"watchers,omitempty"`
 	Topics    []string       `json:"topics,omitempty"`
+	Targets   []string       `json:"targets,omitempty"`
 	Timestamp time.Time      `json:"timestamp"`
 	Payload   map[string]any `json:"payload,omitempty"`
 }
@@ -692,7 +743,7 @@ func ExtractProjectMentions(body string) []string {
 	return out
 }
 
-var topicValidRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]{0,79}$`)
+var topicValidRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,79}$`)
 
 // NormalizeTopic trims, lowercases, and strips a leading '#' from a topic name.
 func NormalizeTopic(raw string) string {
@@ -706,7 +757,7 @@ func NormalizeTopic(raw string) string {
 func ValidateTopic(raw string) (string, error) {
 	t := NormalizeTopic(raw)
 	if !topicValidRe.MatchString(t) {
-		return "", fmt.Errorf("invalid topic %q: must start with alphanumeric and contain only a-z, 0-9, '.', '_', '/', '-'", raw)
+		return "", fmt.Errorf("invalid topic %q: must start with alphanumeric and contain only a-z, 0-9, '.', '_', ':', '/', '-'", raw)
 	}
 	return t, nil
 }
