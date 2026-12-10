@@ -35,9 +35,18 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	storeDir := filepath.Join(dir, "store")
 	dbPath := filepath.Join(dir, "flapboard.db")
 
+	// Pick an ephemeral free port so doctor's bind_addr check does not collide
+	// with a live flapboard instance or proxy listening on default :8311.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	bindAddr := ln.Addr().String()
+	_ = ln.Close()
+
 	// 1. flapboard init
 	var out, errBuf bytes.Buffer
-	code := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &out, &errBuf)
+	code := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath, "--bind", bindAddr}, strings.NewReader(""), &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("init failed (%d): %s", code, errBuf.String())
 	}
