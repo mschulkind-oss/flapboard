@@ -124,6 +124,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   adopt      Register a new project with searchable metadata (optionally pulling from inbox)
   projects   List/search projects (or 'projects update <slug>' to enrich metadata)
   file       Create a new ticket
+  survey     Create a targeted feedback survey (--to, --to-topic, --to-all)
   comment    Add a comment/reply (--reply-to, --to, or inline @project), or 'comment resolve|reopen'
   show       Display a ticket and its branching comment threads (--thread <cid>)
   list       List tickets matching filters
@@ -132,6 +133,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   move       Move a ticket to another adopted project
   attention  Show persistent unanswered tickets & replies waiting on your project(s) (--for)
   ack        Acknowledge a ticket's latest activity without posting a comment (--as)
+  unwatch    Remove your project from a ticket's watchers and ack (alias: mute)
   watch      Catch up on pending attention (--for) and stream live SSE events
   version    Print version
 `)

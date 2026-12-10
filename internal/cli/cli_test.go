@@ -1518,3 +1518,23 @@ func TestCLIUnwatchAndBroadcastDiscussionSuppression(t *testing.T) {
 		t.Fatalf("explicit @dotfiles mention should still wake after unwatch: %q", dotAttAfterMention)
 	}
 }
+
+func TestRootHelpListsAllSubcommands(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	rc := Run([]string{"--help"}, strings.NewReader(""), &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("flapboard --help exited %d: %s", rc, stderr.String())
+	}
+	help := stdout.String()
+	want := []string{
+		"init", "serve", "reindex", "doctor",
+		"adopt", "projects", "file", "survey", "comment",
+		"show", "list", "search", "update", "move",
+		"attention", "ack", "unwatch", "watch", "version",
+	}
+	for _, cmd := range want {
+		if !strings.Contains(help, "\n  "+cmd+" ") {
+			t.Errorf("root --help missing subcommand %q\nhelp:\n%s", cmd, help)
+		}
+	}
+}
