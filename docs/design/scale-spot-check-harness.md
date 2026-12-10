@@ -45,7 +45,7 @@ A **spot-check harness** *(coined here)* is an opt-in Go test suite run on deman
 *(From operator request, refined as designer decision — owner may overturn.)*
 
 - **Environment gate:** `TestScaleSpotCheck` in `internal/server` checks `FLAPBOARD_SCALE`. When unset or empty, the test calls `t.Skip(...)` immediately so `go test ./...` and `just check-ci` incur zero runtime cost.
-- **Accepted values:** `10k`, `100k`, `1m` (case-insensitive, trimmed). Any unrecognized non-empty value fails the test with a clear usage message listing valid tiers rather than silently falling back to `10k`.
+- **Accepted values:** `10k`, `100k`, `1m` (case-insensitive, trimmed). Any unrecognized non-empty value fails the test with a clear usage message listing valid tiers rather than silently falling back to `10k`. Extract tier parsing into a pure helper (e.g., `parseScaleTier(raw string)`) covered by an unconditional unit test (`TestParseScaleTier`) so unset/skip, valid-tier, and invalid-tier paths are always exercised in `go test`.
 - **Justfile recipe:** Add `scale-check tier="10k":` to `Justfile` running `FLAPBOARD_SCALE={{tier}} go test -v -count=1 ./internal/server -run TestScaleSpotCheck` (with a generous `-timeout`, e.g., `30m`, so the `1m` tier does not hit Go's default 10-minute test timeout).
 
 **Rejected alternatives:**
@@ -81,7 +81,7 @@ Each tier run also executes four focused subtests targeting orthogonal scaling a
 1. **Deep comment threads:** A single hot ticket with 1,000+ branching comments (`parent_id` chains and sibling fan-out), measuring `Index.GetTicket`, `model.BuildCommentTree`, and `GET /tickets/<ID>`.
 2. **Project and survey fan-out:** 100 adopted projects and active 50-target surveys ([`surveys-ux.md`](./surveys-ux.md)), measuring `Index.ListProjectSummaries`, `GET /surveys`, and `model.ComputeSurveyStatus`.
 3. **SSE / `EventFilter` fan-out:** 100 concurrent `index.EventFilter.Matches` evaluations across 10,000 synthetic `model.Event` records (exercising project, watcher, topic, and target filters without lock contention).
-4. **Markdown reindex tier:** 1,000–5,000 on-disk Markdown ticket files timed end-to-end through `(*MarkdownStore).LoadAll()` (`internal/store/store.go:849`; referred to as `store.ReadAll` in the operator request) and `(*Index).Rebuild(...)` (`internal/index/index.go:387`).
+4. **Markdown reindex tier:** 1,000–5,000 on-disk Markdown ticket files timed end-to-end through `(*MarkdownStore).LoadAll()` (`internal/store/store.go`; referred to as `store.ReadAll` in the operator request) and `(*Index).Rebuild(...)` (`internal/index/index.go`).
 
 ---
 
@@ -93,7 +93,7 @@ Inspection of `internal/index/index.go` and `internal/server/server.go` at `77ef
 
 ### 4.1 `Index.ListAttention` Full-Table Scans
 
-In `internal/index/index.go:1657`, `ListAttention` filters `tickets` to non-terminal candidates (plus tickets with unresolved targeted comments), but then executes three **unscoped** full-table queries across the entire database:
+In `internal/index/index.go`, `(*Index).ListAttention` filters `tickets` to non-terminal candidates (plus tickets with unresolved targeted comments), but then executes three **unscoped** full-table queries across the entire database:
 
 - `SELECT ... FROM comments ORDER BY created_at ASC, id ASC` (loads every comment for every resolved ticket),
 - `SELECT ticket_id, MAX(seq) FROM events WHERE ticket_id != '' GROUP BY ticket_id`, and
@@ -108,7 +108,7 @@ In `internal/index/index.go:1657`, `ListAttention` filters `tickets` to non-term
 
 ### 4.2 `Index.FlowStats` Go-Side Full-Table Scan
 
-In `internal/index/index.go:1495`, `FlowStats` selects `project, status, priority, kind, reporter, created_at, updated_at` for every row in `tickets` (filtering only by `project` or non-external board type), streams all `N` rows into Go, and parses RFC3339 timestamps for every row to compute status totals, active counters, waiting-on-other-lines tallies, and time-window buckets (`6h`, `24h`, `7d`).
+In `internal/index/index.go`, `(*Index).FlowStats` selects `project, status, priority, kind, reporter, created_at, updated_at` for every row in `tickets` (filtering only by `project` or non-external board type), streams all `N` rows into Go, and parses RFC3339 timestamps for every row to compute status totals, active counters, waiting-on-other-lines tallies, and time-window buckets (`6h`, `24h`, `7d`).
 
 **Decision:** Push status, priority, kind, inbox, and cross-project waiting counts into SQL `GROUP BY` / conditional `SUM(...)` aggregations, and scan `created_at` / `updated_at` timestamps only for rows falling inside `[windowStart, windowEnd)` using range predicates (`>= windowStart AND < windowEnd`). Preserve exact `FlowStats` field values and bucket boundaries.
 
@@ -119,7 +119,7 @@ In `internal/index/index.go:1495`, `FlowStats` selects `project, status, priorit
 
 ### 4.3 `handleWebBoard` Unscoped `CommentCounts()`
 
-In `internal/server/server.go:1043`, `handleWebBoard` caps rendered board rows (`Limit: 200`, plus 12 recently cleared and up to 200 filed-by rows), but calls `s.hub.CommentCounts()` **before** fetching those rows. `CommentCounts()` groups the entire `comments` table across all 1M tickets into a Go map even though at most ~412 ticket IDs are rendered.
+In `internal/server/server.go`, `(*Server).handleWebBoard` caps rendered board rows (`Limit: 200`, plus 12 recently cleared and up to 200 filed-by rows), but calls `s.hub.CommentCounts()` **before** fetching those rows. `CommentCounts()` groups the entire `comments` table across all 1M tickets into a Go map even though at most ~412 ticket IDs are rendered.
 
 **Decision:** Fetch the displayed ticket rows first, collect their distinct ticket IDs, and query comment counts only for those IDs via a scoped helper (e.g., `CommentCountsForTickets(ids []string)` using `WHERE ticket_id IN (...)` in SQLite-safe chunks, returning an empty map when `ids` is empty). Keep existing `CommentCounts()` intact if any other caller relies on it.
 
@@ -130,7 +130,7 @@ In `internal/server/server.go:1043`, `handleWebBoard` caps rendered board rows (
 
 ### 4.4 `handleWebSurveys` `Server-Timing` Instrumentation
 
-In `internal/server/server.go:1473`, `handleWebSurveys` does not emit `Server-Timing` headers (`db;dur=...`, `render;dur=...`), whereas `handleWebBoard` and `handleWebTicket` do. Without `Server-Timing`, the scale spot-check harness cannot separate SQLite/survey-status work from HTML template rendering on `GET /surveys`.
+In `internal/server/server.go`, `(*Server).handleWebSurveys` does not emit `Server-Timing` headers (`db;dur=...`, `render;dur=...`), whereas `(*Server).handleWebBoard` and `(*Server).handleWebTicket` do. Without `Server-Timing`, the scale spot-check harness cannot separate SQLite/survey-status work from HTML template rendering on `GET /surveys`.
 
 **Decision:** Instrument `handleWebSurveys` to measure database/status computation (`db;dur`) and template rendering (`render;dur`) and emit the standard `Server-Timing` header matching `handleWebBoard` and `handleWebTicket`.
 
@@ -141,22 +141,43 @@ In `internal/server/server.go:1473`, `handleWebSurveys` does not emit `Server-Ti
 
 ### 4.5 Ephemeral SQLite Schema Version Bump
 
-Adding secondary indexes in `Index.initSchema()` (`internal/index/index.go:227`) — for example, covering or range-scan indexes supporting `FlowStats` window scans on `tickets(created_at)` / `tickets(status, updated_at)` or `ListAttention` candidate lookups — changes the ephemeral DDL.
+Adding secondary indexes in `(*Index).initSchema()` (`internal/index/index.go`) — for example, covering or range-scan indexes supporting `FlowStats` window scans on `tickets(created_at)` / `tickets(status, updated_at)` or `ListAttention` candidate lookups — changes the ephemeral DDL.
 
-**Decision:** Bump `targetSchemaVersion` in `Index.initSchema()` from `"11"` to `"12"` whenever new indexes are added. Because `flapboard.db` is strictly ephemeral ([`founding.md`](./founding.md)), older and newer binaries detect the version mismatch on open and safely rebuild the index from canonical Markdown (or via `flapboard reindex`) with zero canonical data loss.
+**Decision:** Bump `targetSchemaVersion` in `(*Index).initSchema()` from `"11"` to `"12"` whenever new indexes are added. Because `flapboard.db` is strictly ephemeral ([`founding.md`](./founding.md)), older and newer binaries detect the version mismatch on open and safely rebuild the index from canonical Markdown (or via `flapboard reindex`) with zero canonical data loss.
 
 **Rejected alternatives:**
 
 - *Adding `CREATE INDEX IF NOT EXISTS` statements without bumping `targetSchemaVersion`:* rejected because databases opened by mixed binary versions during a rolling upgrade would carry the same `schema_version` (`"11"`) with different index sets, making `doctor` diagnostics and rollout verification ambiguous.
 - *Writing incremental `ALTER TABLE` / versioned SQL migration steps:* rejected because flapboard's SQLite index is intentionally ephemeral and rebuildable; maintaining permanent migration chains adds failure modes and dead code for state that has no independent durability requirement.
 
+### 4.6 Observable `O(N)` Cliff Bar (10k vs. 100k Spot-Check)
+
+*(Designer decision — owner may overturn.)*
+
+To make the operator request's requirement to fix any glaring `O(N)` cliffs objectively testable from the `10k` and `100k` summary tables — without turning `just check-ci` into a flaky timing gate ([§1 Non-Goals](#non-goals)) — a **glaring `O(N)` cliff** is defined for the on-demand `10k` vs. `100k` spot-check comparison as any volume-tier read/query/HTTP probe in [§3.1](#31-batched-direct-sqlite-seeding-10k--100k--1m-tiers) (`GET /`, `GET /?project=<p>`, `GET /?q=<term>`, `GET /tickets/<ID>`, `GET /surveys`, `Index.ListAttention`, `Index.FlowStats`, `Index.DependencySummaries`, `Index.DependentTickets`, `Index.SearchTickets`) that violates either bound:
+
+- **Absolute median ceiling at `100k`:** median wall latency `<= 250 ms`.
+- **10x-corpus scaling ratio (`100k / 10k`):** whenever `100k` median wall latency is `>= 50 ms`, the ratio of `100k` median wall latency to `10k` median wall latency is `<= 5.0x` (sub-50 ms probes are exempt from the ratio check so sub-millisecond B-tree depth noise does not trigger false positives).
+
+Corpus seeding and on-disk Markdown reindexing (`(*MarkdownStore).LoadAll` + `(*Index).Rebuild`) scale inherently `O(N)` with their own input size and are excluded from this query-cliff bar. Any volume-tier probe exceeding either bound during the `10k`/`100k` verification run must be fixed (beyond [§4.1](#41-indexlistattention-full-table-scans)–[§4.4](#44-handlewebsurveys-server-timing-instrumentation)) before the work is complete.
+
+**Rejected alternatives:**
+
+- *Leaving "glaring `O(N)` cliff" undefined and relying on implementer judgment:* rejected because a reviewer or automated verifier cannot determine pass/fail from the printed summary tables.
+- *Enforcing a strict ratio (e.g., `<= 2x`) on all probes including sub-millisecond lookups:* rejected because a jump from `0.2 ms` to `0.6 ms` across 10x rows is normal SQLite B-tree/cache behavior rather than a linear-scan cliff.
+
 ---
 
 ## 5. Verification Expectations
 
 - `just check-ci` stays green and fast, with `TestScaleSpotCheck` cleanly skipped when `FLAPBOARD_SCALE` is unset.
+- **Hermetic harness verification commands** (pinning `FLAPBOARD_SCALE` explicitly so results never depend on the caller's environment):
+  - Skip path: `FLAPBOARD_SCALE= go test -race -timeout 120s ./internal/server -run TestScaleSpotCheck` (must skip cleanly and exit 0).
+  - Tier parsing and invalid-value path: `go test -race -timeout 120s ./internal/server -run TestParseScaleTier` (must verify unset/empty -> skip, `10k`/`100k`/`1m` case-insensitively with whitespace -> valid tier, and unrecognized non-empty values -> clear error listing valid tiers).
+  - Active `10k` harness run (volume seeding, summary table, and all four non-volume subtests): `FLAPBOARD_SCALE=10k go test -v -count=1 -timeout 120s ./internal/server -run TestScaleSpotCheck`.
+  - Justfile recipe: `just --dry-run scale-check 10k` (verifies recipe syntax and interpolated command) and `just scale-check 10k` (end-to-end invocation).
 - Targeted unit tests verify behavioral parity of the optimized `ListAttention`, `FlowStats`, scoped comment counts, and `handleWebSurveys` `Server-Timing` header (including degenerate cases: empty candidate sets, empty ticket ID slices, zero-comment tickets, and external boards excluded from global `FlowStats`).
-- Running `just scale-check 10k` (and on-demand `100k` / `1m`) prints the complete summary table covering all volume-tier endpoints, index methods, and non-volume dimensions.
+- Comparing `FLAPBOARD_SCALE=10k` and `FLAPBOARD_SCALE=100k` summary tables confirms every volume-tier read/query/HTTP probe in [§3.1](#31-batched-direct-sqlite-seeding-10k--100k--1m-tiers) meets the observable `O(N)` cliff bar in [§4.6](#46-observable-on-cliff-bar-10k-vs-100k-spot-check) (`100k` median `<= 250 ms`, and `100k / 10k` ratio `<= 5.0x` whenever `100k` median `>= 50 ms`).
 
 ---
 
@@ -165,6 +186,7 @@ Adding secondary indexes in `Index.initSchema()` (`internal/index/index.go:227`)
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
 | D-1 | Seed 10k/100k/1M volume tiers directly into ephemeral SQLite in batched transactions while benchmarking on-disk Markdown reindex (`(*MarkdownStore).LoadAll` + `(*Index).Rebuild`) separately at 1,000–5,000 files; rejected seeding 100k–1M on-disk directories (inode/fsync dominates runtime) and rejected omitting Markdown reindex coverage. *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§3](#3-seeding-architecture-and-measured-dimensions) | No |
-| D-2 | Gate `TestScaleSpotCheck` via `FLAPBOARD_SCALE=10k\|100k\|1m` (skipping when unset, failing on invalid values) and expose `just scale-check tier="10k"`; rejected running 10k in default `go test ./...` (slows CI and flakes) and rejected a Go build tag (drops `go vet`/`staticcheck` coverage). *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2](#2-opt-in-invocation-and-tier-gating) | No |
+| D-2 | Gate `TestScaleSpotCheck` via `FLAPBOARD_SCALE=10k\|100k\|1m` (skipping when unset, failing on invalid values, with an unconditional `TestParseScaleTier` unit test) and expose `just scale-check tier="10k"`; rejected running 10k in default `go test ./...` (slows CI and flakes) and rejected a Go build tag (drops `go vet`/`staticcheck` coverage). *(From operator request, refined as designer decision — owner may overturn)* | 2026-12-10 | [§2](#2-opt-in-invocation-and-tier-gating), [§5](#5-verification-expectations) | No |
 | D-3 | Scope `Index.ListAttention` comment/event/blocker queries to candidate ticket IDs (rejected materialized attention cache and unscoped scans), aggregate `Index.FlowStats` in SQL with window-filtered timestamp scans (rejected write-path rollup tables and TTL-cached Go scans), scope `handleWebBoard` comment counts to displayed rows (rejected denormalized `comment_count` column and global in-memory count map), and always emit `Server-Timing` on `handleWebSurveys` (rejected client-only timing and env-gated headers). *(Designer decision — owner may overturn)* | 2026-12-10 | [§4](#4-identified-on-cliffs-and-required-fixes) | No |
-| D-4 | Bump `targetSchemaVersion` from `"11"` to `"12"` in `Index.initSchema()` for any new secondary indexes so ephemeral SQLite rebuilds cleanly on open; rejected unversioned `CREATE INDEX IF NOT EXISTS` (ambiguous schema metadata across skewed binaries) and rejected incremental SQL migration scripts (unnecessary for a strictly ephemeral index). *(Designer decision — owner may overturn)* | 2026-12-10 | [§4.5](#45-ephemeral-sqlite-schema-version-bump) | No |
+| D-4 | Bump `targetSchemaVersion` from `"11"` to `"12"` in `(*Index).initSchema()` for any new secondary indexes so ephemeral SQLite rebuilds cleanly on open; rejected unversioned `CREATE INDEX IF NOT EXISTS` (ambiguous schema metadata across skewed binaries) and rejected incremental SQL migration scripts (unnecessary for a strictly ephemeral index). *(Designer decision — owner may overturn)* | 2026-12-10 | [§4.5](#45-ephemeral-sqlite-schema-version-bump) | No |
+| D-5 | Define an observable `O(N)` cliff bar for the on-demand `10k` vs. `100k` spot-check comparison: every volume-tier read/query/HTTP probe in [§3.1](#31-batched-direct-sqlite-seeding-10k--100k--1m-tiers) must achieve `100k` median wall latency `<= 250 ms` and a `100k / 10k` median ratio `<= 5.0x` whenever `100k` median `>= 50 ms` (seeding and Markdown reindex excluded); rejected leaving "glaring" subjective (untestable) and rejected an unfloored ratio check (false positives on sub-millisecond B-tree lookups). *(Designer decision — owner may overturn)* | 2026-12-10 | [§4.6](#46-observable-on-cliff-bar-10k-vs-100k-spot-check) | No |
