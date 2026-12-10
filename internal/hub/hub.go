@@ -298,13 +298,17 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
+	status := "open"
+	if len(resolvedTargets) > 0 {
+		status = "in_progress"
+	}
 	created, err := h.store.CreateTicket(model.Ticket{
 		Project:          in.Project,
 		Kind:             in.Kind,
 		Title:            strings.TrimSpace(in.Title),
 		Slug:             strings.TrimSpace(in.Slug),
 		Body:             in.Body,
-		Status:           "open",
+		Status:           status,
 		Priority:         in.Priority,
 		ProposedPriority: in.Priority,
 		Severity:         in.Severity,
@@ -1236,6 +1240,26 @@ func (h *Hub) Subscribe(ctx context.Context, f index.EventFilter, sinceEpoch str
 		Live:           outCh,
 		Cancel:         cancel,
 	}, nil
+}
+
+// ListCommentsForTickets batch-loads chronological comments for the given ticket IDs.
+func (h *Hub) ListCommentsForTickets(ticketIDs []string) (map[string][]model.Comment, error) {
+	return h.index.ListCommentsForTickets(ticketIDs)
+}
+
+// ActiveSurveyCount returns the number of active targeted surveys on managed boards.
+func (h *Hub) ActiveSurveyCount() (int, error) {
+	return h.index.ActiveSurveyCount()
+}
+
+// ListSurveys returns targeted survey tickets optionally filtered by status.
+func (h *Hub) ListSurveys(statuses []string, limit int) ([]model.Ticket, error) {
+	return h.index.ListSurveys(statuses, limit)
+}
+
+// ListSurveyFollowups returns tickets whose context.survey references surveyID (or any of its aliases).
+func (h *Hub) ListSurveyFollowups(surveyID string) ([]model.Ticket, error) {
+	return h.index.ListSurveyFollowups(surveyID)
 }
 
 func dedupeStrings(in []string) []string {

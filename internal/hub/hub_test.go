@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1132,5 +1133,100 @@ func TestUpdateTicketWatchersOnlyEmitsPassiveEventAndSkipsDutyWake(t *testing.T)
 	}
 	if !dutyFilter.Matches(events[0]) {
 		t.Fatalf("duty filter should wake on actionable priority+watcher update %+v", events[0])
+	}
+}
+
+func TestSurveyDefaultStatusAndFollowups(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer idx.Close()
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("New hub: %v", err)
+	}
+	defer h.Close()
+
+	for _, slug := range []string{"goldfish", "tillr", "yolo"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, Actor: "human:matt"}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+
+	// Targeted survey defaults to in_progress.
+	survey, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "goldfish",
+		Kind:    "discussion",
+		Title:   "Batch CLI survey",
+		Targets: []string{"tillr", "yolo"},
+		Actor:   "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket survey: %v", err)
+	}
+	if survey.Status != "in_progress" {
+		t.Fatalf("survey.Status = %q, want in_progress", survey.Status)
+	}
+
+	// Ordinary untargeted ticket still defaults to open.
+	plain, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "goldfish",
+		Kind:    "bug",
+		Title:   "Ordinary bug",
+		Actor:   "project:tillr/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket plain: %v", err)
+	}
+	if plain.Status != "open" {
+		t.Fatalf("plain.Status = %q, want open", plain.Status)
+	}
+
+	// Follow-up tickets referencing context.survey (exact ID, lowercase/slugged) are returned by ListSurveyFollowups.
+	f1, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "tillr",
+		Kind:    "task",
+		Title:   "Follow-up 1",
+		Context: map[string]string{"survey": survey.ID},
+		Actor:   "project:tillr/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket f1: %v", err)
+	}
+	f2, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "yolo",
+		Kind:    "feature",
+		Title:   "Follow-up 2",
+		Context: map[string]string{"survey": strings.ToLower(survey.DisplayID())},
+		Actor:   "project:yolo/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket f2: %v", err)
+	}
+
+	followups, err := h.ListSurveyFollowups(survey.ID)
+	if err != nil {
+		t.Fatalf("ListSurveyFollowups: %v", err)
+	}
+	if len(followups) != 2 {
+		t.Fatalf("len(followups) = %d, want 2 (%+v)", len(followups), followups)
+	}
+	gotIDs := map[string]bool{followups[0].ID: true, followups[1].ID: true}
+	if !gotIDs[f1.ID] || !gotIDs[f2.ID] {
+		t.Fatalf("followups = %+v, want %s and %s", followups, f1.ID, f2.ID)
+	}
+
+	if cnt, err := h.ActiveSurveyCount(); err != nil || cnt != 1 {
+		t.Fatalf("ActiveSurveyCount = %d, err=%v, want 1", cnt, err)
 	}
 }

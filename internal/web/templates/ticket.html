@@ -64,6 +64,15 @@
             <span class="io-pill io-in{{if gt .Sidebar.AllOpenCount 0}} active{{end}}">{{.Sidebar.AllOpenCount}} open</span>
           </span>
         </a>
+        <a href="/surveys" class="nav-item{{if .Sidebar.SurveysActive}} active{{end}}">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 4h10M3 8h7M3 12h5"/><circle cx="12.5" cy="10.5" r="2"/></svg>
+            <span class="nav-name">Surveys</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}" title="{{.Sidebar.ActiveSurveyCount}} active fleet surveys">{{.Sidebar.ActiveSurveyCount}} active</span>
+          </span>
+        </a>
         {{if .Sidebar.InboxItem}}
         <a href="/?project=inbox" class="nav-item nav-inbox{{if eq .Ticket.Project "inbox"}} active{{end}}">
           <span class="nav-name-row">
@@ -104,6 +113,10 @@
             <div class="detail-id-row">
               <span class="ticket-id">{{.Ticket.ID}}</span>
               <span class="ticket-slug">{{.Ticket.Slug}}</span>
+              {{if .SurveyStatus}}<span class="survey-pill">SURVEY</span>{{end}}
+              {{if .FromSurvey}}
+              <a href="/tickets/{{.FromSurvey.DisplayID}}" class="from-survey-pill" title="From Survey {{.FromSurvey.ID}}: {{.FromSurvey.Title}}">From Survey · {{.FromSurvey.ID}}</a>
+              {{end}}
             </div>
             <h1>{{.Ticket.Title}}</h1>
           </div>
@@ -127,11 +140,16 @@
               <strong>{{len .SurveyStatus.Pending}}</strong> pending
             </span>
           </div>
+          <div class="survey-progress-bar" role="progressbar" aria-valuenow="{{.SurveyProgress.RespondedPct}}" aria-valuemin="0" aria-valuemax="100" title="{{len .SurveyStatus.Responded}} responded · {{len .SurveyStatus.Acked}} acked · {{len .SurveyStatus.Pending}} pending">
+            {{if gt .SurveyProgress.RespondedPct 0}}<span class="sp-seg sp-responded" style="width:{{.SurveyProgress.RespondedPct}}%"></span>{{end}}
+            {{if gt .SurveyProgress.AckedPct 0}}<span class="sp-seg sp-acked" style="width:{{.SurveyProgress.AckedPct}}%"></span>{{end}}
+            {{if gt .SurveyProgress.PendingPct 0}}<span class="sp-seg sp-pending" style="width:{{.SurveyProgress.PendingPct}}%"></span>{{end}}
+          </div>
           <div class="survey-buckets">
-            {{if .SurveyStatus.Responded}}
+            {{if .SurveyRespondedChips}}
             <div class="survey-bucket">
               <span class="survey-bucket-label survey-responded">Responded</span>
-              <span class="survey-chips">{{range .SurveyStatus.Responded}}<a href="/?project={{.}}" class="chip chip-responded">{{.}}</a>{{end}}</span>
+              <span class="survey-chips">{{range .SurveyRespondedChips}}{{if .CommentID}}<a href="#{{.CommentID}}" class="chip chip-responded" title="Jump to {{.Project}}'s response (#{{.CommentID}})">{{.Project}}</a>{{else}}<a href="/?project={{.Project}}" class="chip chip-responded">{{.Project}}</a>{{end}}{{end}}</span>
             </div>
             {{end}}
             {{if .SurveyStatus.Acked}}
@@ -245,10 +263,33 @@
           {{end}}
         </div>
 
-        {{if .ContextItems}}
+        {{if .SurveyFollowups}}
+        <div class="inspector-card">
+          <h3>Follow-up Tickets ({{len .SurveyFollowups}})</h3>
+          <ul class="followup-list">
+            {{range .SurveyFollowups}}
+            <li>
+              <a href="/tickets/{{.DisplayID}}" class="followup-link">
+                <span class="followup-head">
+                  <span class="ticket-id">{{.Ticket.ID}}</span>
+                  <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+                </span>
+                <span class="followup-title">{{.Ticket.Title}}</span>
+              </a>
+            </li>
+            {{end}}
+          </ul>
+        </div>
+        {{end}}
+
+        {{if or .ContextItems .FromSurvey}}
         <div class="inspector-card">
           <h3>Context &amp; Links</h3>
           <dl class="inspector-dl">
+            {{if .FromSurvey}}
+            <dt>From Survey</dt>
+            <dd><a href="/tickets/{{.FromSurvey.DisplayID}}" class="from-survey-pill">{{.FromSurvey.ID}} · {{.FromSurvey.Title}}</a></dd>
+            {{end}}
             {{range .ContextItems}}
             <dt>{{.Key}}</dt>
             <dd class="context-val">{{.ValueHTML}}</dd>
@@ -669,7 +710,7 @@
   <div class="comment">
     <div class="comment-head">
       <div class="comment-meta">
-        <a href="#comment-{{.Comment.ID}}" class="comment-id">{{.Comment.ID}}</a>
+        <a href="#comment-{{.Comment.ID}}" id="{{.Comment.ID}}" class="comment-id">{{.Comment.ID}}</a>
         <strong>{{.Comment.Author}}</strong>
         {{if .IsAuthor}}<span class="role-badge role-author" title="Original poster (ticket reporter)">OP</span>{{end}}
         {{if .IsOwner}}<span class="role-badge role-owner" title="Project owner">Owner</span>{{end}}

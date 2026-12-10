@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{if .DevMode}}[DEV] {{else if .ReadOnly}}[RO] {{end}}Surveys · Flapboard</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script>
+    (function () {
+      try {
+        var m = localStorage.getItem("flapboard.theme") || "auto";
+        var eff = m === "auto" ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : m;
+        document.documentElement.setAttribute("data-theme", eff);
+        document.documentElement.setAttribute("data-theme-pref", m);
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <a href="/" class="logo" aria-label="Flapboard">
+        <svg class="brand-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="3" width="16" height="14" rx="3"/>
+          <path d="M4 11h16"/>
+          <path d="M12 3v8"/>
+          <circle cx="8.5" cy="14" r="1" fill="currentColor"/>
+          <circle cx="15.5" cy="14" r="1" fill="currentColor"/>
+          <path d="M8 17l-2.5 4M16 17l2.5 4M6.5 19.5h11"/>
+        </svg>
+        <span class="flap">F</span><span class="flap">L</span><span class="flap">A</span><span class="flap">P</span><span class="flap">B</span><span class="flap">O</span><span class="flap">A</span><span class="flap">R</span><span class="flap">D</span>
+      </a>
+      <span class="subtitle">
+        <a href="/">concourse</a> / <strong>surveys</strong>
+      </span>
+      {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
+      {{if .ReadOnly}}<span class="badge ro-badge">READ-ONLY</span>{{end}}
+    </div>
+    <div class="topbar-right">
+      <button type="button" id="theme-toggle" class="theme-btn" title="Switch theme (Auto / Light / Dark)">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
+        <span id="theme-label">AUTO</span>
+      </button>
+      <span class="link-mode-badge{{if .Sidebar.VantageActive}} vantage-on{{end}}" title="Document link target">
+        {{if .Sidebar.VantageActive}}Docs: Vantage{{else}}Docs: GitHub{{end}}
+      </span>
+      <div class="live-indicator" title="Live SSE updates">
+        <span class="dot" id="live-dot"></span>
+        <span id="live-label">LIVE</span>
+      </div>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Station Lines">
+      <div class="sidebar-section">
+        <div class="sidebar-label">Concourse</div>
+        <a href="/" class="nav-item">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M1.5 6h13M5.5 6v7.5"/></svg>
+            <span class="nav-name">All Lines</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-in{{if gt .Sidebar.AllOpenCount 0}} active{{end}}" title="Active open tickets across all lines">{{.Sidebar.AllOpenCount}} open</span>
+          </span>
+        </a>
+        <a href="/surveys" class="nav-item active">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 4h10M3 8h7M3 12h5"/><circle cx="12.5" cy="10.5" r="2"/></svg>
+            <span class="nav-name">Surveys</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}" title="{{.Sidebar.ActiveSurveyCount}} active fleet surveys">{{.Sidebar.ActiveSurveyCount}} active</span>
+          </span>
+        </a>
+        {{if .Sidebar.InboxItem}}
+        <a href="/?project=inbox" class="nav-item nav-inbox">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 10h3.2l1.3 2h3l1.3-2H14M3 3h10l1 7v3.5H2V10l1-7z"/></svg>
+            <span class="nav-name">Inbox <span class="nav-hint">siding</span></span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-inbox{{if gt .Sidebar.InboxItem.OpenCount 0}} active{{end}}" title="Untriaged tickets waiting in inbox">{{.Sidebar.InboxItem.OpenCount}}</span>
+          </span>
+        </a>
+        {{end}}
+      </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label-row">
+          <span class="sidebar-label">Lines ({{len .Sidebar.AdoptedProjects}})</span>
+          <span class="sidebar-legend" title="Incoming open for project / Outgoing open filed by project">↓in · ↑out</span>
+        </div>
+        {{range .Sidebar.AdoptedProjects}}
+        <a href="/?project={{.Slug}}" class="nav-item">
+          <span class="nav-name-stack">
+            <span class="nav-name">{{.DisplayName}}</span>
+            <span class="nav-slug">{{.Slug}}</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open incoming for {{.Slug}}">↓{{.OpenCount}}</span>
+            <span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}" title="{{.OutgoingOpenCount}} open outgoing filed by {{.Slug}}">↑{{.OutgoingOpenCount}}</span>
+          </span>
+        </a>
+        {{end}}
+      </div>
+    </aside>
+
+    <main class="main-canvas">
+      <section class="band band-dispatch" aria-label="Fleet Surveys">
+        <div class="band-head">
+          <h1 class="band-title">Fleet Surveys</h1>
+          <span class="band-meta">{{.ActiveCount}} active · {{.CompletedCount}} completed · {{.AllCount}} total</span>
+        </div>
+
+        <div class="toolbar">
+          <div class="status-tabs" role="tablist">
+            <a href="/surveys?status=active" class="tab{{if eq .SelectedStatus "active"}} active{{end}}">Active <span class="tab-count">{{.ActiveCount}}</span></a>
+            <a href="/surveys?status=completed" class="tab{{if eq .SelectedStatus "completed"}} active{{end}}">Completed <span class="tab-count">{{.CompletedCount}}</span></a>
+            <a href="/surveys?status=all" class="tab{{if eq .SelectedStatus "all"}} active{{end}}">All <span class="tab-count">{{.AllCount}}</span></a>
+          </div>
+        </div>
+
+        {{if .Surveys}}
+        <div class="surveys-list">
+          {{range .Surveys}}
+          <article class="card survey-card">
+            <div class="survey-card-head">
+              <div class="survey-card-id">
+                <span class="survey-pill">SURVEY</span>
+                <a href="/tickets/{{.DisplayID}}" class="survey-card-link">{{.DisplayID}}</a>
+                <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+              </div>
+              <div class="survey-card-meta">
+                <span>Sponsored by <a href="/?project={{.Ticket.Project}}" class="proj-pill">{{.Ticket.Project}}</a></span>
+                <span>·</span>
+                <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
+              </div>
+            </div>
+
+            <h2 class="survey-card-title">
+              <a href="/tickets/{{.DisplayID}}">{{.Ticket.Title}}</a>
+            </h2>
+
+            <div class="survey-progress-row">
+              <div class="survey-progress-bar" role="progressbar" aria-valuenow="{{.Progress.RespondedPct}}" aria-valuemin="0" aria-valuemax="100" title="{{.Progress.RespondedCount}} responded · {{.Progress.AckedCount}} acked · {{.Progress.PendingCount}} pending">
+                {{if gt .Progress.RespondedPct 0}}<span class="sp-seg sp-responded" style="width:{{.Progress.RespondedPct}}%"></span>{{end}}
+                {{if gt .Progress.AckedPct 0}}<span class="sp-seg sp-acked" style="width:{{.Progress.AckedPct}}%"></span>{{end}}
+                {{if gt .Progress.PendingPct 0}}<span class="sp-seg sp-pending" style="width:{{.Progress.PendingPct}}%"></span>{{end}}
+              </div>
+              <span class="survey-tally tabular-nums">
+                <strong>{{.Progress.RespondedCount}}/{{.Progress.TotalTargets}}</strong> responded ·
+                <strong>{{.Progress.AckedCount}}</strong> acked ·
+                <strong>{{.Progress.PendingCount}}</strong> pending
+              </span>
+            </div>
+
+            {{if .SurveyStatus}}
+            {{$item := .}}
+            <div class="survey-card-targets">
+              {{if .CollapseTargets}}
+              <div class="survey-chips">
+                {{range .PreviewTargets}}
+                <a href="/?project={{.}}" class="chip chip-target">{{.}}</a>
+                {{end}}
+              </div>
+              <details class="survey-targets-details">
+                <summary>Show all {{.Progress.TotalTargets}} targets (+{{.RemainingTargets}} more)</summary>
+                <div class="survey-chips survey-chips-expanded">
+                  {{range .SurveyStatus.Responded}}<a href="/tickets/{{$item.DisplayID}}" class="chip chip-responded" title="Responded">{{.}}</a>{{end}}
+                  {{range .SurveyStatus.Acked}}<a href="/?project={{.}}" class="chip chip-acked" title="Acked (no feedback)">{{.}}</a>{{end}}
+                  {{range .SurveyStatus.Pending}}<a href="/?project={{.}}" class="chip chip-pending" title="Awaiting response">{{.}}</a>{{end}}
+                </div>
+              </details>
+              {{else}}
+              <div class="survey-chips">
+                {{range .SurveyStatus.Responded}}<a href="/tickets/{{$item.DisplayID}}" class="chip chip-responded" title="Responded">{{.}}</a>{{end}}
+                {{range .SurveyStatus.Acked}}<a href="/?project={{.}}" class="chip chip-acked" title="Acked (no feedback)">{{.}}</a>{{end}}
+                {{range .SurveyStatus.Pending}}<a href="/?project={{.}}" class="chip chip-pending" title="Awaiting response">{{.}}</a>{{end}}
+              </div>
+              {{end}}
+            </div>
+            {{end}}
+          </article>
+          {{end}}
+        </div>
+        {{else}}
+        <div class="empty surveys-empty">
+          <p>No {{if ne .SelectedStatus "all"}}{{.SelectedStatus}} {{end}}surveys found.</p>
+          <p class="muted">Launch a targeted fleet survey with: <code>flapboard survey --to-all --title "..."</code></p>
+        </div>
+        {{end}}
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var btn = document.getElementById("theme-toggle");
+      var lbl = document.getElementById("theme-label");
+      var modes = ["auto", "light", "dark"];
+      function applyTheme(m) {
+        var eff = m === "auto" ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : m;
+        document.documentElement.setAttribute("data-theme", eff);
+        document.documentElement.setAttribute("data-theme-pref", m);
+        if (lbl) lbl.textContent = m.toUpperCase();
+      }
+      applyTheme(localStorage.getItem("flapboard.theme") || "auto");
+      if (btn) {
+        btn.addEventListener("click", function () {
+          var cur = localStorage.getItem("flapboard.theme") || "auto";
+          var next = modes[(modes.indexOf(cur) + 1) % modes.length];
+          localStorage.setItem("flapboard.theme", next);
+          applyTheme(next);
+        });
+      }
+
+      if (!window.EventSource) return;
+      var dot = document.getElementById("live-dot");
+      var liveLbl = document.getElementById("live-label");
+      var es = new EventSource("/ui/events");
+      es.onopen = function () {
+        if (dot) dot.classList.add("connected");
+        if (liveLbl) liveLbl.textContent = "LIVE";
+      };
+      es.onerror = function () {
+        if (dot) dot.classList.remove("connected");
+        if (liveLbl) liveLbl.textContent = "RECONNECTING";
+      };
+      es.addEventListener("change", function () {
+        window.location.reload();
+      });
+    })();
+  </script>
+</body>
+</html>

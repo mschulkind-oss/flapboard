@@ -18,6 +18,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
@@ -1207,5 +1208,176 @@ func TestIsTailscaleCGNATAddrAndTrustedLocalAddr(t *testing.T) {
 		if got := IsTrustedLocalAddr(tc.addr); got != tc.wantTrusted {
 			t.Errorf("IsTrustedLocalAddr(%q) = %v, want %v", tc.addr, got, tc.wantTrusted)
 		}
+	}
+}
+
+func TestWebSurveysUXAndFollowups(t *testing.T) {
+	ts, token, h := newTestServer(t, false)
+
+	for _, slug := range []string{"goldfish", "tillr", "yolo", "vantage"} {
+		code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "human:matt", "", map[string]any{
+			"slug": slug,
+		})
+		if code != http.StatusCreated {
+			t.Fatalf("adopt %s status = %d", slug, code)
+		}
+	}
+
+	// 1. Creating a targeted survey via API defaults status to in_progress.
+	code, surveyBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:goldfish/agent", "", map[string]any{
+		"project": "goldfish",
+		"kind":    "discussion",
+		"title":   "Batch CLI UX survey",
+		"targets": []string{"tillr", "yolo", "vantage"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create survey status = %d, want 201 (%s)", code, string(surveyBody))
+	}
+	var surveyTk model.Ticket
+	if err := json.Unmarshal(surveyBody, &surveyTk); err != nil {
+		t.Fatalf("unmarshal survey: %v", err)
+	}
+	if surveyTk.Status != "in_progress" {
+		t.Fatalf("surveyTk.Status = %q, want in_progress", surveyTk.Status)
+	}
+
+	// Legacy open survey (e.g., created before default changed) must also stay out of Incoming (open).
+	legacyTk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "goldfish",
+		Kind:    "discussion",
+		Title:   "Legacy open survey",
+		Targets: []string{"tillr"},
+		Actor:   "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("create legacy survey: %v", err)
+	}
+	openStatus := "open"
+	if _, err := h.UpdateTicket(legacyTk.ID, hub.UpdateTicketInput{
+		Status: &openStatus,
+		Actor:  "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("UpdateTicket legacy open: %v", err)
+	}
+
+	// Add response comment from tillr (c1) and ack from yolo; vantage stays pending.
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+surveyTk.ID+"/comments", token, "project:tillr/agent", "", map[string]any{
+		"body": "Batch mode works great.",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("add comment status = %d", code)
+	}
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+surveyTk.ID+"/ack", token, "project:yolo/agent", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("ack status = %d", code)
+	}
+
+	// Create a follow-up ticket referencing the survey.
+	code, fBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:tillr/agent", "", map[string]any{
+		"project": "tillr",
+		"kind":    "feature",
+		"title":   "Support --json on survey",
+		"context": map[string]string{"survey": surveyTk.ID},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create followup status = %d", code)
+	}
+	var followupTk model.Ticket
+	if err := json.Unmarshal(fBody, &followupTk); err != nil {
+		t.Fatalf("unmarshal followup: %v", err)
+	}
+
+	getHTML := func(path string) string {
+		t.Helper()
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+
+	// 2. Outbound surveys do NOT appear in Incoming (status=open) Dispatch Board on / or /?project=goldfish.
+	for _, path := range []string{"/?status=open", "/?project=goldfish&status=open"} {
+		openHTML := getHTML(path)
+		boardStart := strings.Index(openHTML, `<section class="board">`)
+		if boardStart < 0 {
+			t.Fatalf("%s missing <section class=\"board\">", path)
+		}
+		boardEnd := strings.Index(openHTML[boardStart:], `</section>`)
+		boardSlice := openHTML[boardStart : boardStart+boardEnd]
+		if strings.Contains(boardSlice, "Batch CLI UX survey") || strings.Contains(boardSlice, "Legacy open survey") {
+			t.Errorf("%s leaked outbound survey into Incoming (open) Dispatch Board", path)
+		}
+	}
+
+	// 3. / renders sidebar Surveys link, Active Surveys strip, and SURVEY 1/3 badge.
+	homeHTML := getHTML("/")
+	for _, want := range []string{
+		`href="/surveys"`,
+		`2 active`,
+		`Active Surveys (2)`,
+		`Batch CLI UX survey`,
+		`SURVEY <span class="survey-frac">1/3</span>`,
+	} {
+		if !strings.Contains(homeHTML, want) {
+			t.Errorf("GET / missing %q", want)
+		}
+	}
+
+	// 4. Per-project Active Surveys strip states.
+	if gHTML := getHTML("/?project=goldfish"); !strings.Contains(gHTML, "Sponsored · 1/3 responded") {
+		t.Errorf("GET /?project=goldfish missing sponsor state")
+	}
+	if tHTML := getHTML("/?project=tillr"); !strings.Contains(tHTML, "Responded") {
+		t.Errorf("GET /?project=tillr missing Responded state")
+	}
+	if yHTML := getHTML("/?project=yolo"); !strings.Contains(yHTML, "Acked") {
+		t.Errorf("GET /?project=yolo missing Acked state")
+	}
+	if vHTML := getHTML("/?project=vantage"); !strings.Contains(vHTML, "Awaiting response") {
+		t.Errorf("GET /?project=vantage missing Awaiting response state")
+	}
+
+	// 5. GET /surveys renders active/completed/all with segmented bar and tabular counts.
+	surveysHTML := getHTML("/surveys")
+	for _, want := range []string{
+		`Fleet Surveys`,
+		`survey-progress-bar`,
+		`<strong>1/3</strong> responded`,
+		`<strong>1</strong> acked`,
+		`<strong>1</strong> pending`,
+		`Batch CLI UX survey`,
+	} {
+		if !strings.Contains(surveysHTML, want) {
+			t.Errorf("GET /surveys missing %q", want)
+		}
+	}
+	if completedHTML := getHTML("/surveys?status=completed"); strings.Contains(completedHTML, "Batch CLI UX survey") {
+		t.Errorf("GET /surveys?status=completed should not include active survey")
+	}
+
+	// 6. ticket.html for survey: SURVEY pill, segmented bar, #c1 jump-link, Follow-up Tickets.
+	surveyDetailHTML := getHTML("/tickets/" + surveyTk.ID)
+	for _, want := range []string{
+		`class="survey-pill">SURVEY</span>`,
+		`class="survey-progress-bar"`,
+		`href="#c1"`,
+		`Follow-up Tickets (1)`,
+		followupTk.ID,
+	} {
+		if !strings.Contains(surveyDetailHTML, want) {
+			t.Errorf("GET /tickets/%s missing %q", surveyTk.ID, want)
+		}
+	}
+
+	// 7. ticket.html for follow-up: From Survey back-link pill.
+	followupDetailHTML := getHTML("/tickets/" + followupTk.ID)
+	if !strings.Contains(followupDetailHTML, "From Survey · "+surveyTk.ID) {
+		t.Errorf("GET /tickets/%s missing From Survey pill", followupTk.ID)
 	}
 }

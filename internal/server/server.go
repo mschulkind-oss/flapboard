@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -205,6 +206,7 @@ func (s *Server) registerRoutes() {
 	// Embedded read-only Web UI (enabled by default).
 	if !s.opts.DisableWebUI {
 		s.mux.HandleFunc("GET /{$}", s.handleWebBoard)
+		s.mux.HandleFunc("GET /surveys", s.handleWebSurveys)
 		s.mux.HandleFunc("GET /sidings", s.handleWebExternal)
 		s.mux.HandleFunc("GET /external", s.handleWebExternal)
 		s.mux.HandleFunc("GET /tickets/{id}", s.handleWebTicket)
@@ -1077,6 +1079,16 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), code)
 		return
 	}
+	if status == "open" {
+		filtered := make([]web.BoardRow, 0, len(rows))
+		for _, row := range rows {
+			if len(row.Ticket.Targets) > 0 {
+				continue
+			}
+			filtered = append(filtered, row)
+		}
+		rows = filtered
+	}
 
 	var recentlyCleared []web.BoardRow
 	if status == "active" {
@@ -1108,6 +1120,82 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 	dbListDur := time.Since(tList)
 
+	// Enrich survey rows with response counts and build the Active Surveys strip.
+	activeSurveyTickets, _ := s.hub.ListSurveys([]string{"open", "triaged", "in_progress", "needs_info"}, 50)
+	surveyTicketIDs := make([]string, 0, len(activeSurveyTickets))
+	seenSurveyID := make(map[string]bool)
+	addSurveyID := func(tk model.Ticket) {
+		if len(tk.Targets) > 0 && !seenSurveyID[tk.ID] {
+			seenSurveyID[tk.ID] = true
+			surveyTicketIDs = append(surveyTicketIDs, tk.ID)
+		}
+	}
+	for _, tk := range activeSurveyTickets {
+		addSurveyID(tk)
+	}
+	for _, row := range rows {
+		addSurveyID(row.Ticket)
+	}
+	for _, row := range recentlyCleared {
+		addSurveyID(row.Ticket)
+	}
+	for _, row := range filedByRows {
+		addSurveyID(row.Ticket)
+	}
+	surveyComments, _ := s.hub.ListCommentsForTickets(surveyTicketIDs)
+	enrichSurveyRows := func(list []web.BoardRow) {
+		for i := range list {
+			if len(list[i].Ticket.Targets) == 0 {
+				continue
+			}
+			ss := model.ComputeSurveyStatus(list[i].Ticket, surveyComments[list[i].Ticket.ID])
+			if ss != nil {
+				list[i].SurveyResponded = len(ss.Responded)
+				list[i].SurveyTotal = len(list[i].Ticket.Targets)
+			}
+		}
+	}
+	enrichSurveyRows(rows)
+	enrichSurveyRows(recentlyCleared)
+	enrichSurveyRows(filedByRows)
+
+	var activeSurveys []web.ActiveSurveyStripItem
+	projLower := strings.ToLower(proj)
+	for _, tk := range activeSurveyTickets {
+		isSponsor := projLower != "" && strings.EqualFold(tk.Project, projLower)
+		isTarget := projLower != "" && slices.Contains(tk.Targets, projLower)
+		if projLower != "" && !isSponsor && !isTarget {
+			continue
+		}
+		ss := model.ComputeSurveyStatus(tk, surveyComments[tk.ID])
+		prog := web.BuildSurveyProgress(ss)
+		item := web.ActiveSurveyStripItem{
+			Ticket:    tk,
+			DisplayID: tk.DisplayID(),
+			Progress:  prog,
+			IsSponsor: isSponsor,
+		}
+		if projLower != "" {
+			if isSponsor {
+				item.TargetState = fmt.Sprintf("Sponsored · %d/%d responded", prog.RespondedCount, prog.TotalTargets)
+				item.TargetStateClass = "state-sponsored"
+			} else if ss != nil {
+				switch {
+				case slices.Contains(ss.Responded, projLower):
+					item.TargetState = "Responded"
+					item.TargetStateClass = "state-responded"
+				case slices.Contains(ss.Acked, projLower):
+					item.TargetState = "Acked"
+					item.TargetStateClass = "state-acked"
+				default:
+					item.TargetState = "Awaiting response"
+					item.TargetStateClass = "state-pending"
+				}
+			}
+		}
+		activeSurveys = append(activeSurveys, item)
+	}
+
 	tickerRows := make([]web.BoardRow, 0, len(rows)+len(filedByRows))
 	tickerRows = append(tickerRows, rows...)
 	tickerRows = append(tickerRows, filedByRows...)
@@ -1121,6 +1209,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sidebar, bySlug := s.web.BuildSidebar(managedSummaries, outgoingCounts, proj)
+	sidebar.ActiveSurveyCount = len(activeSurveyTickets)
 	extSummary, _ := s.hub.ExternalSummary()
 	projects, _ := s.hub.ListProjects()
 	kinds := s.hub.AllowedKinds(proj)
@@ -1183,6 +1272,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		SelectedTopic:   topic,
 		SelectedWindow:  window,
 		Query:           search,
+		ActiveSurveys:   activeSurveys,
 		Tickets:         rows,
 		RecentlyCleared: recentlyCleared,
 		FiledByTickets:  filedByRows,
@@ -1266,15 +1356,17 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bt, _ := model.LookupBoardType(model.BoardTypeExternal)
+	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
 	var buf bytes.Buffer
 	if err := s.web.RenderExternal(&buf, web.ExternalData{
-		Sources:        sources,
-		SelectedSource: source,
-		SelectedStatus: status,
-		Query:          search,
-		Statuses:       bt.Statuses,
-		Tickets:        rows,
-		Summary:        extSummary,
+		Sources:           sources,
+		SelectedSource:    source,
+		SelectedStatus:    status,
+		Query:             search,
+		Statuses:          bt.Statuses,
+		Tickets:           rows,
+		Summary:           extSummary,
+		ActiveSurveyCount: activeSurveyCount,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1304,13 +1396,28 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 
 	tCounts := time.Now()
 	outgoingCounts, _ := s.hub.OutgoingCounts()
+	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
+	var followups []model.Ticket
+	if len(t.Targets) > 0 {
+		followups, _ = s.hub.ListSurveyFollowups(t.ID)
+	}
+	var fromSurvey *model.Ticket
+	if surveyRef := strings.TrimSpace(t.Context["survey"]); surveyRef != "" {
+		if st, _, gerr := s.hub.GetTicket(surveyRef, ""); gerr == nil {
+			fromSurvey = &st
+		}
+	}
 	dbCountsDur := time.Since(tCounts)
 
 	var dbFlowDur time.Duration
 
 	tRender := time.Now()
 	var buf bytes.Buffer
-	if err := s.web.RenderTicket(&buf, t, comments, summaries, outgoingCounts); err != nil {
+	if err := s.web.RenderTicketDetail(&buf, t, comments, summaries, outgoingCounts, web.TicketRenderOptions{
+		ActiveSurveyCount: activeSurveyCount,
+		Followups:         followups,
+		FromSurvey:        fromSurvey,
+	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -1322,6 +1429,99 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, totalDur))
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
+	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	switch status {
+	case "active", "completed", "all":
+	default:
+		status = "active"
+	}
+
+	allSurveys, err := s.hub.ListSurveys(nil, 200)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	var activeCount, completedCount int
+	var filtered []model.Ticket
+	for _, tk := range allSurveys {
+		isTerminal := tk.Status == "resolved" || tk.Status == "closed"
+		if isTerminal {
+			completedCount++
+		} else {
+			activeCount++
+		}
+		switch status {
+		case "active":
+			if !isTerminal {
+				filtered = append(filtered, tk)
+			}
+		case "completed":
+			if isTerminal {
+				filtered = append(filtered, tk)
+			}
+		case "all":
+			filtered = append(filtered, tk)
+		}
+	}
+
+	surveyIDs := make([]string, len(filtered))
+	for i, tk := range filtered {
+		surveyIDs[i] = tk.ID
+	}
+	commentsByTicket, _ := s.hub.ListCommentsForTickets(surveyIDs)
+
+	items := make([]web.SurveyListItem, 0, len(filtered))
+	for _, tk := range filtered {
+		ss := model.ComputeSurveyStatus(tk, commentsByTicket[tk.ID])
+		prog := web.BuildSurveyProgress(ss)
+		preview := tk.Targets
+		collapse := len(tk.Targets) > 12
+		remaining := 0
+		if collapse {
+			preview = tk.Targets[:8]
+			remaining = len(tk.Targets) - 8
+		}
+		items = append(items, web.SurveyListItem{
+			Ticket:           tk,
+			DisplayID:        tk.DisplayID(),
+			SurveyStatus:     ss,
+			Progress:         prog,
+			PreviewTargets:   preview,
+			CollapseTargets:  collapse,
+			RemainingTargets: remaining,
+		})
+	}
+
+	allSummaries, _ := s.hub.ListProjectSummaries()
+	managedSummaries := make([]model.ProjectSummary, 0, len(allSummaries))
+	for _, ps := range allSummaries {
+		if ps.EffectiveType() != model.BoardTypeExternal {
+			managedSummaries = append(managedSummaries, ps)
+		}
+	}
+	outgoingCounts, _ := s.hub.OutgoingCounts()
+	sidebar, _ := s.web.BuildSidebar(managedSummaries, outgoingCounts, "")
+	sidebar.SurveysActive = true
+	sidebar.ActiveSurveyCount = activeCount
+
+	var buf bytes.Buffer
+	if err := s.web.RenderSurveys(&buf, web.SurveysData{
+		Sidebar:        sidebar,
+		SelectedStatus: status,
+		ActiveCount:    activeCount,
+		CompletedCount: completedCount,
+		AllCount:       len(allSurveys),
+		Surveys:        items,
+	}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(buf.Bytes())
 }
 

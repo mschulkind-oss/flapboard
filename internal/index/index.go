@@ -2034,3 +2034,168 @@ func (idx *Index) ExternalSummary() (model.ExternalSummary, error) {
 	sum.TotalCount = extTotal + inboxTotal
 	return sum, err
 }
+
+// ListCommentsForTickets batch-loads chronological comments for the given ticket IDs.
+func (idx *Index) ListCommentsForTickets(ticketIDs []string) (map[string][]model.Comment, error) {
+	out := make(map[string][]model.Comment)
+	if len(ticketIDs) == 0 {
+		return out, nil
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	placeholders := make([]string, len(ticketIDs))
+	args := make([]any, len(ticketIDs))
+	for i, id := range ticketIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	query := fmt.Sprintf(`
+		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
+		FROM comments
+		WHERE ticket_id IN (%s)
+		ORDER BY created_at ASC, id ASC`, strings.Join(placeholders, ","))
+	rows, err := idx.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	comments, err := scanComments(rows)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range comments {
+		out[c.TicketID] = append(out[c.TicketID], c)
+	}
+	return out, nil
+}
+
+// ActiveSurveyCount returns the number of active targeted surveys on managed boards.
+func (idx *Index) ActiveSurveyCount() (int, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	var count int
+	err := idx.db.QueryRow(`
+		SELECT COUNT(*)
+		FROM tickets t
+		WHERE t.targets_json != '[]' AND t.targets_json != ''
+		  AND t.status IN ('open', 'triaged', 'in_progress', 'needs_info')
+		  AND COALESCE((SELECT p.type FROM projects p WHERE p.slug = t.project), 'managed') != ?`,
+		model.BoardTypeExternal,
+	).Scan(&count)
+	return count, err
+}
+
+// ListSurveys returns targeted survey tickets (len(Targets) > 0) optionally filtered by status.
+func (idx *Index) ListSurveys(statuses []string, limit int) ([]model.Ticket, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	var where []string
+	var args []any
+	where = append(where, `t.targets_json != '[]' AND t.targets_json != ''`)
+	where = append(where, `COALESCE((SELECT p.type FROM projects p WHERE p.slug = t.project), 'managed') != ?`)
+	args = append(args, model.BoardTypeExternal)
+	if len(statuses) > 0 {
+		ph := make([]string, len(statuses))
+		for i, st := range statuses {
+			ph[i] = "?"
+			args = append(args, st)
+		}
+		where = append(where, "t.status IN ("+strings.Join(ph, ",")+")")
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	args = append(args, limit)
+	query := fmt.Sprintf(`
+		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
+		       t.labels_json, t.topics_json, t.targets_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.created_at, t.updated_at
+		FROM tickets t
+		WHERE %s
+		ORDER BY t.updated_at DESC, t.id DESC
+		LIMIT ?`, strings.Join(where, " AND "))
+
+	rows, err := idx.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []model.Ticket
+	for rows.Next() {
+		tk, err := scanTicket(rows)
+		if err != nil {
+			return nil, err
+		}
+		if len(tk.Targets) > 0 {
+			out = append(out, tk)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ListSurveyFollowups returns tickets whose context.survey references surveyID (or any of its aliases).
+func (idx *Index) ListSurveyFollowups(surveyID string) ([]model.Ticket, error) {
+	surveyID = strings.TrimSpace(surveyID)
+	if surveyID == "" {
+		return nil, nil
+	}
+	matchIDs := make(map[string]bool)
+	if canonical, _, _, err := model.ParseTicketID(surveyID); err == nil {
+		matchIDs[canonical] = true
+	} else {
+		matchIDs[strings.ToUpper(surveyID)] = true
+	}
+	if surveyTk, _, err := idx.GetTicket(surveyID); err == nil {
+		matchIDs[strings.ToUpper(surveyTk.ID)] = true
+		for _, a := range surveyTk.Aliases {
+			if canonical, _, _, perr := model.ParseTicketID(a); perr == nil {
+				matchIDs[canonical] = true
+			} else {
+				matchIDs[strings.ToUpper(strings.TrimSpace(a))] = true
+			}
+		}
+	}
+
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	rows, err := idx.db.Query(`
+		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
+		       t.labels_json, t.topics_json, t.targets_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.created_at, t.updated_at
+		FROM tickets t
+		WHERE json_extract(t.context_json, '$.survey') IS NOT NULL
+		  AND json_extract(t.context_json, '$.survey') != ''
+		ORDER BY t.created_at DESC, t.id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []model.Ticket
+	for rows.Next() {
+		tk, err := scanTicket(rows)
+		if err != nil {
+			return nil, err
+		}
+		if matchIDs[strings.ToUpper(tk.ID)] {
+			continue
+		}
+		ref := strings.TrimSpace(tk.Context["survey"])
+		if ref == "" {
+			continue
+		}
+		refKey := strings.ToUpper(ref)
+		if canonical, _, _, err := model.ParseTicketID(ref); err == nil {
+			refKey = canonical
+		}
+		if matchIDs[refKey] {
+			out = append(out, tk)
+		}
+	}
+	return out, rows.Err()
+}

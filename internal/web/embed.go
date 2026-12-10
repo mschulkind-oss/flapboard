@@ -58,12 +58,14 @@ type ContextItem struct {
 
 // SidebarData feeds the persistent left project navigation rail on board and ticket pages.
 type SidebarData struct {
-	InboxItem       *ProjectNavItem
-	AdoptedProjects []ProjectNavItem
-	AllOpenCount    int
-	AllTotalCount   int
-	SelectedProj    string
-	VantageActive   bool
+	InboxItem         *ProjectNavItem
+	AdoptedProjects   []ProjectNavItem
+	AllOpenCount      int
+	AllTotalCount     int
+	ActiveSurveyCount int
+	SurveysActive     bool
+	SelectedProj      string
+	VantageActive     bool
 }
 
 // SparkPoint is a single serialized coordinate for interactive hover scrubbing on a sparkline.
@@ -237,6 +239,7 @@ type BoardData struct {
 	SelectedTopic   string
 	SelectedWindow  string
 	Query           string
+	ActiveSurveys   []ActiveSurveyStripItem
 	Tickets         []BoardRow
 	RecentlyCleared []BoardRow
 	FiledByTickets  []BoardRow
@@ -250,38 +253,157 @@ type BoardData struct {
 
 // ExternalData is the template model for GET /external (walled-off external feedback shelf).
 type ExternalData struct {
-	Sources        []model.ProjectSummary
-	SelectedSource string
+	Sources           []model.ProjectSummary
+	SelectedSource    string
+	SelectedStatus    string
+	Query             string
+	Statuses          []string
+	Tickets           []BoardRow
+	Summary           model.ExternalSummary
+	ActiveSurveyCount int
+	DevMode           bool
+	ReadOnly          bool
+}
+
+// SurveyProgress holds precomputed segmented bar counts and percentages.
+type SurveyProgress struct {
+	RespondedCount int
+	AckedCount     int
+	PendingCount   int
+	TotalTargets   int
+	RespondedPct   int
+	AckedPct       int
+	PendingPct     int
+}
+
+// BuildSurveyProgress computes segmented progress percentages summing to 100%.
+func BuildSurveyProgress(ss *model.SurveyStatus) SurveyProgress {
+	if ss == nil {
+		return SurveyProgress{}
+	}
+	r := len(ss.Responded)
+	a := len(ss.Acked)
+	p := len(ss.Pending)
+	total := r + a + p
+	sp := SurveyProgress{
+		RespondedCount: r,
+		AckedCount:     a,
+		PendingCount:   p,
+		TotalTargets:   total,
+	}
+	if total == 0 {
+		return sp
+	}
+	sp.RespondedPct = (r * 100) / total
+	if r > 0 && sp.RespondedPct == 0 {
+		sp.RespondedPct = 1
+	}
+	sp.AckedPct = (a * 100) / total
+	if a > 0 && sp.AckedPct == 0 {
+		sp.AckedPct = 1
+	}
+	if sp.RespondedPct+sp.AckedPct > 100 {
+		sp.AckedPct = 100 - sp.RespondedPct
+	}
+	if p > 0 {
+		sp.PendingPct = 100 - sp.RespondedPct - sp.AckedPct
+		if sp.PendingPct < 0 {
+			sp.PendingPct = 0
+		}
+	} else if a > 0 {
+		sp.AckedPct = 100 - sp.RespondedPct
+	} else if r > 0 {
+		sp.RespondedPct = 100
+	}
+	return sp
+}
+
+// ActiveSurveyStripItem represents one survey in the compact Active Surveys strip on /.
+type ActiveSurveyStripItem struct {
+	Ticket           model.Ticket
+	DisplayID        string
+	Progress         SurveyProgress
+	IsSponsor        bool
+	TargetState      string
+	TargetStateClass string
+}
+
+// SurveyListItem represents one survey card on GET /surveys.
+type SurveyListItem struct {
+	Ticket           model.Ticket
+	DisplayID        string
+	SurveyStatus     *model.SurveyStatus
+	Progress         SurveyProgress
+	PreviewTargets   []string
+	CollapseTargets  bool
+	RemainingTargets int
+}
+
+// SurveysData is the template model for GET /surveys.
+type SurveysData struct {
+	Sidebar        SidebarData
 	SelectedStatus string
-	Query          string
-	Statuses       []string
-	Tickets        []BoardRow
-	Summary        model.ExternalSummary
+	ActiveCount    int
+	CompletedCount int
+	AllCount       int
+	Surveys        []SurveyListItem
 	DevMode        bool
 	ReadOnly       bool
 }
 
 // BoardRow represents a single row on the split-flap board.
 type BoardRow struct {
-	Ticket       model.Ticket
-	DisplayID    string
-	Snippet      string
-	CommentCount int
+	Ticket          model.Ticket
+	DisplayID       string
+	Snippet         string
+	CommentCount    int
+	SurveyResponded int
+	SurveyTotal     int
+}
+
+// SurveyChip represents a responded target chip with an optional #cN jump-link anchor.
+type SurveyChip struct {
+	Project   string
+	CommentID string
+}
+
+// SurveyFollowupItem represents a follow-up ticket linked via context.survey.
+type SurveyFollowupItem struct {
+	Ticket    model.Ticket
+	DisplayID string
+}
+
+// FromSurveyRef represents the originating survey linked from a follow-up ticket.
+type FromSurveyRef struct {
+	ID        string
+	DisplayID string
+	Title     string
+}
+
+// TicketRenderOptions supplies optional cross-ticket survey metadata to RenderTicketDetail.
+type TicketRenderOptions struct {
+	ActiveSurveyCount int
+	Followups         []model.Ticket
+	FromSurvey        *model.Ticket
 }
 
 // TicketPageData is the template model for GET /tickets/{id}.
 type TicketPageData struct {
-	Sidebar      SidebarData
-	ProjectInfo  *ProjectNavItem
-	Ticket       model.Ticket
-	DisplayID    string
-	BodyHTML     template.HTML
-	ContextItems []ContextItem
-	SurveyStatus *model.SurveyStatus
-	CommentCount int
-	CommentTree  []*RenderedCommentNode
-	DevMode      bool
-	ReadOnly     bool
+	Sidebar              SidebarData
+	ProjectInfo          *ProjectNavItem
+	Ticket               model.Ticket
+	DisplayID            string
+	BodyHTML             template.HTML
+	ContextItems         []ContextItem
+	SurveyStatus         *model.SurveyStatus
+	SurveyProgress       SurveyProgress
+	SurveyRespondedChips []SurveyChip
+	SurveyFollowups      []SurveyFollowupItem
+	FromSurvey           *FromSurveyRef
+	CommentCount         int
+	CommentTree          []*RenderedCommentNode
+	DevMode              bool
+	ReadOnly             bool
 }
 
 // RenderedCommentNode pairs a comment tree node with its safely rendered Markdown HTML.
@@ -346,9 +468,11 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 		opt(r)
 	}
 	if !r.devMode {
-		r.tmpls = make(map[string]*template.Template, 2)
+		r.tmpls = make(map[string]*template.Template, 4)
 		_, _ = r.loadTemplate("board.html")
 		_, _ = r.loadTemplate("ticket.html")
+		_, _ = r.loadTemplate("surveys.html")
+		_, _ = r.loadTemplate("external.html")
 	}
 	return r
 }
@@ -462,13 +586,30 @@ func (r *Renderer) RenderExternal(w io.Writer, data ExternalData) error {
 	return tmpl.Execute(w, data)
 }
 
+// RenderSurveys renders the Concourse /surveys directory page.
+func (r *Renderer) RenderSurveys(w io.Writer, data SurveysData) error {
+	tmpl, err := r.loadTemplate("surveys.html")
+	if err != nil {
+		return err
+	}
+	data.DevMode = r.devMode
+	data.ReadOnly = r.readOnly
+	return tmpl.Execute(w, data)
+}
+
 // RenderTicket renders a single ticket detail page.
 func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Comment, summaries []model.ProjectSummary, outgoing map[string][2]int) error {
+	return r.RenderTicketDetail(w, t, comments, summaries, outgoing, TicketRenderOptions{})
+}
+
+// RenderTicketDetail renders a single ticket detail page with optional survey follow-up and back-link metadata.
+func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []model.Comment, summaries []model.ProjectSummary, outgoing map[string][2]int, opts TicketRenderOptions) error {
 	tmpl, err := r.loadTemplate("ticket.html")
 	if err != nil {
 		return err
 	}
 	sb, bySlug := r.BuildSidebar(summaries, outgoing, t.Project)
+	sb.ActiveSurveyCount = opts.ActiveSurveyCount
 	projInfo := bySlug[t.Project]
 
 	var repo string
@@ -545,18 +686,57 @@ func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Co
 		return out
 	}
 
+	ss := model.ComputeSurveyStatus(t, comments)
+	var respondedChips []SurveyChip
+	if ss != nil {
+		firstCommentByProj := make(map[string]string)
+		for _, c := range comments {
+			if cp := model.CanonicalProject(c.Author); cp != "" && firstCommentByProj[cp] == "" {
+				firstCommentByProj[cp] = c.ID
+			}
+		}
+		respondedChips = make([]SurveyChip, 0, len(ss.Responded))
+		for _, p := range ss.Responded {
+			respondedChips = append(respondedChips, SurveyChip{
+				Project:   p,
+				CommentID: firstCommentByProj[p],
+			})
+		}
+	}
+
+	var followupItems []SurveyFollowupItem
+	for _, f := range opts.Followups {
+		followupItems = append(followupItems, SurveyFollowupItem{
+			Ticket:    f,
+			DisplayID: f.DisplayID(),
+		})
+	}
+
+	var fromSurvey *FromSurveyRef
+	if opts.FromSurvey != nil {
+		fromSurvey = &FromSurveyRef{
+			ID:        opts.FromSurvey.ID,
+			DisplayID: opts.FromSurvey.DisplayID(),
+			Title:     opts.FromSurvey.Title,
+		}
+	}
+
 	return tmpl.Execute(w, TicketPageData{
-		Sidebar:      sb,
-		ProjectInfo:  projInfo,
-		Ticket:       t,
-		DisplayID:    t.DisplayID(),
-		BodyHTML:     r.RenderMarkdown(t.Body, lctx),
-		ContextItems: contextItems,
-		SurveyStatus: model.ComputeSurveyStatus(t, comments),
-		CommentCount: len(comments),
-		CommentTree:  buildRendered(model.BuildCommentTree(comments)),
-		DevMode:      r.devMode,
-		ReadOnly:     r.readOnly,
+		Sidebar:              sb,
+		ProjectInfo:          projInfo,
+		Ticket:               t,
+		DisplayID:            t.DisplayID(),
+		BodyHTML:             r.RenderMarkdown(t.Body, lctx),
+		ContextItems:         contextItems,
+		SurveyStatus:         ss,
+		SurveyProgress:       BuildSurveyProgress(ss),
+		SurveyRespondedChips: respondedChips,
+		SurveyFollowups:      followupItems,
+		FromSurvey:           fromSurvey,
+		CommentCount:         len(comments),
+		CommentTree:          buildRendered(model.BuildCommentTree(comments)),
+		DevMode:              r.devMode,
+		ReadOnly:             r.readOnly,
 	})
 }
 
@@ -593,6 +773,8 @@ func (r *Renderer) DevSnapshot() (cssSig, pageSig string) {
 	pageSig = strings.Join([]string{
 		statSig("templates", "board.html"),
 		statSig("templates", "ticket.html"),
+		statSig("templates", "surveys.html"),
+		statSig("templates", "external.html"),
 		statSig("static", "favicon.svg"),
 	}, "|")
 	return cssSig, pageSig

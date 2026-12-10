@@ -61,6 +61,15 @@
             <span class="nav-name">← Concourse</span>
           </span>
         </a>
+        <a href="/surveys" class="nav-item">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 4h10M3 8h7M3 12h5"/><circle cx="12.5" cy="10.5" r="2"/></svg>
+            <span class="nav-name">Surveys</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-survey{{if gt .ActiveSurveyCount 0}} active{{end}}" title="{{.ActiveSurveyCount}} active fleet surveys">{{.ActiveSurveyCount}} active</span>
+          </span>
+        </a>
         <a href="/sidings" class="nav-item{{if eq .SelectedSource ""}} active{{end}}">
           <span class="nav-name-row">
             <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M7.5 8.5l6-6"/></svg>

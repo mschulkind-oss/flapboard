@@ -207,3 +207,139 @@ func TestRenderer_FaviconAndTitles(t *testing.T) {
 		t.Error("ticket.html missing favicon link")
 	}
 }
+
+func TestRenderSurveysAndTicketScorecard(t *testing.T) {
+	r := NewRenderer(false, "")
+
+	// 1. BuildSurveyProgress edge cases.
+	if p := BuildSurveyProgress(nil); p.TotalTargets != 0 {
+		t.Fatalf("nil progress = %+v", p)
+	}
+	pSmall := BuildSurveyProgress(&model.SurveyStatus{
+		Responded: []string{"a"},
+		Acked:     []string{"b"},
+		Pending:   make([]string, 198),
+	})
+	if pSmall.RespondedPct != 1 || pSmall.AckedPct != 1 || pSmall.PendingPct != 98 {
+		t.Fatalf("small pct = %+v, want 1/1/98", pSmall)
+	}
+
+	// 2. RenderSurveys empty state.
+	var emptyBuf bytes.Buffer
+	if err := r.RenderSurveys(&emptyBuf, SurveysData{
+		Sidebar:        SidebarData{SurveysActive: true},
+		SelectedStatus: "active",
+	}); err != nil {
+		t.Fatalf("RenderSurveys empty: %v", err)
+	}
+	if !strings.Contains(emptyBuf.String(), "flapboard survey --to-all") {
+		t.Fatalf("expected survey empty state hint")
+	}
+
+	// 3. RenderSurveys with >12 targets uses collapsible <details>.
+	targets := make([]string, 15)
+	for i := range targets {
+		targets[i] = "proj-" + string(rune('a'+i))
+	}
+	ss := &model.SurveyStatus{
+		Responded: targets[:3],
+		Acked:     targets[3:5],
+		Pending:   targets[5:],
+	}
+	var listBuf bytes.Buffer
+	if err := r.RenderSurveys(&listBuf, SurveysData{
+		Sidebar:        SidebarData{SurveysActive: true, ActiveSurveyCount: 1},
+		SelectedStatus: "active",
+		ActiveCount:    1,
+		AllCount:       1,
+		Surveys: []SurveyListItem{
+			{
+				Ticket: model.Ticket{
+					ID:      "GOLD-3",
+					Slug:    "batch-cli-survey",
+					Project: "goldfish",
+					Title:   "Batch CLI survey",
+					Status:  "in_progress",
+					Targets: targets,
+				},
+				DisplayID:        "GOLD-3-batch-cli-survey",
+				SurveyStatus:     ss,
+				Progress:         BuildSurveyProgress(ss),
+				PreviewTargets:   targets[:8],
+				CollapseTargets:  true,
+				RemainingTargets: 7,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RenderSurveys list: %v", err)
+	}
+	html := listBuf.String()
+	for _, want := range []string{
+		`class="survey-pill">SURVEY</span>`,
+		`survey-progress-bar`,
+		`sp-responded`,
+		`sp-acked`,
+		`sp-pending`,
+		`3/15`,
+		`<details class="survey-targets-details">`,
+		`Show all 15 targets (+7 more)`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("surveys.html missing %q", want)
+		}
+	}
+
+	// 4. RenderTicketDetail with Responded #cN jump-link, segmented bar, Followups, and FromSurvey.
+	var tkBuf bytes.Buffer
+	surveyTk := model.Ticket{
+		ID:      "GOLD-3",
+		Slug:    "batch-cli-survey",
+		Project: "goldfish",
+		Kind:    "discussion",
+		Title:   "Batch CLI survey",
+		Status:  "in_progress",
+		Targets: []string{"tillr", "yolo"},
+	}
+	comments := []model.Comment{
+		{ID: "c1", TicketID: "GOLD-3", Author: "project:tillr/agent", Body: "Works well."},
+	}
+	followupTk := model.Ticket{
+		ID:      "TILLR-9",
+		Slug:    "add-batch-flag",
+		Project: "tillr",
+		Kind:    "feature",
+		Title:   "Add batch flag",
+		Status:  "open",
+		Context: map[string]string{"survey": "GOLD-3"},
+	}
+	if err := r.RenderTicketDetail(&tkBuf, surveyTk, comments, nil, nil, TicketRenderOptions{
+		ActiveSurveyCount: 1,
+		Followups:         []model.Ticket{followupTk},
+	}); err != nil {
+		t.Fatalf("RenderTicketDetail survey: %v", err)
+	}
+	tkHTML := tkBuf.String()
+	for _, want := range []string{
+		`class="survey-pill">SURVEY</span>`,
+		`class="survey-progress-bar"`,
+		`href="#c1"`,
+		`Jump to tillr`,
+		`response (#c1)`,
+		`Follow-up Tickets (1)`,
+		`TILLR-9`,
+	} {
+		if !strings.Contains(tkHTML, want) {
+			t.Errorf("ticket.html survey missing %q", want)
+		}
+	}
+
+	var fBuf bytes.Buffer
+	if err := r.RenderTicketDetail(&fBuf, followupTk, nil, nil, nil, TicketRenderOptions{
+		FromSurvey: &surveyTk,
+	}); err != nil {
+		t.Fatalf("RenderTicketDetail followup: %v", err)
+	}
+	if !strings.Contains(fBuf.String(), `From Survey · GOLD-3`) {
+		t.Errorf("ticket.html followup missing From Survey pill")
+	}
+}
