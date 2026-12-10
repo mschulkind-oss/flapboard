@@ -193,3 +193,7 @@ release version:
     git tag -a "$tag" -m "Release $tag"
     git push origin "$tag"
     echo "Tagged and pushed $tag"
+
+# Opt-in scale spot-check (tier: 10k, 100k, or 1m); see docs/design/scale-spot-check-harness.md.
+scale-check tier="10k":
+    FLAPBOARD_SCALE={{tier}} go test -v -count=1 -timeout 30m ./internal/server -run TestScaleSpotCheck
