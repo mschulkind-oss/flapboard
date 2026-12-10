@@ -1477,3 +1477,202 @@ func TestTicketDependenciesAPIAndWebUI(t *testing.T) {
 		t.Fatalf("DependsOnRefs after remove = %+v, want empty", depDetail.DependsOnRefs)
 	}
 }
+
+func assertWebSecurityHeaders(t *testing.T, h http.Header, route string) {
+	t.Helper()
+	csp := h.Get("Content-Security-Policy")
+	if csp != defaultWebCSP {
+		t.Errorf("%s: Content-Security-Policy = %q, want %q", route, csp, defaultWebCSP)
+	}
+	for _, directive := range []string{
+		"default-src 'self'",
+		"script-src 'self' 'unsafe-inline'",
+		"style-src 'self' 'unsafe-inline'",
+		"img-src 'self' data:",
+		"connect-src 'self'",
+		"frame-ancestors 'none'",
+	} {
+		if !strings.Contains(csp, directive) {
+			t.Errorf("%s: Content-Security-Policy %q missing directive %q", route, csp, directive)
+		}
+	}
+	if got := h.Get("X-Frame-Options"); got != "DENY" {
+		t.Errorf("%s: X-Frame-Options = %q, want %q", route, got, "DENY")
+	}
+	if got := h.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("%s: X-Content-Type-Options = %q, want %q", route, got, "nosniff")
+	}
+	if got := h.Get("Referrer-Policy"); got != "no-referrer" {
+		t.Errorf("%s: Referrer-Policy = %q, want %q", route, got, "no-referrer")
+	}
+}
+
+func TestWebSecurityHeadersMiddleware(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	called := false
+	h := webSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	h.ServeHTTP(rec, req)
+
+	if !called {
+		t.Fatal("wrapped handler was not called")
+	}
+	assertWebSecurityHeaders(t, rec.Header(), "middleware")
+}
+
+func TestWebUISecurityHeaders(t *testing.T) {
+	dir := t.TempDir()
+	const token = "fb_sec_headers_test"
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "test", Value: token}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	srv, err := New(h, Options{HeartbeatInterval: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	client := ts.Client()
+
+	code, _ := doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", token, "project:websec/agent", "", map[string]any{
+		"slug": "websec",
+		"name": "Web Security",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("adopt project status = %d, want 201", code)
+	}
+
+	code, body := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", token, "project:websec/agent", "", map[string]any{
+		"project": "websec",
+		"kind":    "task",
+		"title":   "Verify Web UI security headers",
+		"body":    "Check inline scripts, styles, sparklines, and SSE.",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create ticket status = %d, want 201 (%s)", code, body)
+	}
+	var tk model.Ticket
+	if err := json.Unmarshal(body, &tk); err != nil {
+		t.Fatalf("unmarshal ticket: %v", err)
+	}
+
+	htmlRoutes := []struct {
+		path    string
+		contain string
+	}{
+		{"/", "<svg"},
+		{"/surveys", "<script>"},
+		{"/sidings", "<script>"},
+		{"/external", "<script>"},
+		{"/tickets/" + tk.ID, tk.Title},
+	}
+	for _, tc := range htmlRoutes {
+		resp, err := client.Get(ts.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", tc.path, resp.StatusCode)
+		}
+		if !strings.Contains(string(b), tc.contain) {
+			t.Errorf("GET %s body missing %q", tc.path, tc.contain)
+		}
+		assertWebSecurityHeaders(t, resp.Header, tc.path)
+	}
+
+	staticRoutes := []struct {
+		path        string
+		contentType string
+	}{
+		{"/static/style.css", "text/css"},
+		{"/favicon.svg", "image/svg+xml"},
+		{"/static/favicon.svg", "image/svg+xml"},
+	}
+	var cssETag string
+	for _, tc := range staticRoutes {
+		resp, err := client.Get(ts.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || len(b) == 0 {
+			t.Fatalf("GET %s status=%d len=%d", tc.path, resp.StatusCode, len(b))
+		}
+		if !strings.Contains(resp.Header.Get("Content-Type"), tc.contentType) {
+			t.Errorf("GET %s Content-Type = %q, want %q", tc.path, resp.Header.Get("Content-Type"), tc.contentType)
+		}
+		assertWebSecurityHeaders(t, resp.Header, tc.path)
+		if tc.path == "/static/style.css" {
+			cssETag = resp.Header.Get("ETag")
+		}
+	}
+
+	// 304 Not Modified on static assets also carries security headers.
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/static/style.css", nil)
+	req304.Header.Set("If-None-Match", cssETag)
+	resp304, err := client.Do(req304)
+	if err != nil {
+		t.Fatalf("GET /static/style.css 304: %v", err)
+	}
+	_ = resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("GET /static/style.css 304 status = %d, want 304", resp304.StatusCode)
+	}
+	assertWebSecurityHeaders(t, resp304.Header, "/static/style.css (304)")
+
+	// /ui/events SSE stream carries security headers and streams events.
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer sseCancel()
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/ui/events", nil)
+	if err != nil {
+		t.Fatalf("NewRequest /ui/events: %v", err)
+	}
+	sseResp, err := client.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /ui/events: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /ui/events status = %d, want 200", sseResp.StatusCode)
+	}
+	if !strings.Contains(sseResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Errorf("GET /ui/events Content-Type = %q, want text/event-stream", sseResp.Header.Get("Content-Type"))
+	}
+	assertWebSecurityHeaders(t, sseResp.Header, "/ui/events")
+
+	reader := bufio.NewReader(sseResp.Body)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading /ui/events stream: %v", err)
+	}
+	if !strings.HasPrefix(line, ": connected") {
+		t.Errorf("GET /ui/events first line = %q, want prefix %q", line, ": connected")
+	}
+}

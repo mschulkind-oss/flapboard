@@ -231,16 +231,32 @@ func (s *Server) registerRoutes() {
 
 	// Embedded read-only Web UI (enabled by default).
 	if !s.opts.DisableWebUI {
-		s.mux.HandleFunc("GET /{$}", s.handleWebBoard)
-		s.mux.HandleFunc("GET /surveys", s.handleWebSurveys)
-		s.mux.HandleFunc("GET /sidings", s.handleWebExternal)
-		s.mux.HandleFunc("GET /external", s.handleWebExternal)
-		s.mux.HandleFunc("GET /tickets/{id}", s.handleWebTicket)
-		s.mux.HandleFunc("GET /static/style.css", s.handleWebCSS)
-		s.mux.HandleFunc("GET /favicon.svg", s.handleWebFavicon)
-		s.mux.HandleFunc("GET /static/favicon.svg", s.handleWebFavicon)
-		s.mux.HandleFunc("GET /ui/events", s.handleWebEvents)
+		webRoute := func(pattern string, fn http.HandlerFunc) {
+			s.mux.Handle(pattern, webSecurityHeaders(fn))
+		}
+		webRoute("GET /{$}", s.handleWebBoard)
+		webRoute("GET /surveys", s.handleWebSurveys)
+		webRoute("GET /sidings", s.handleWebExternal)
+		webRoute("GET /external", s.handleWebExternal)
+		webRoute("GET /tickets/{id}", s.handleWebTicket)
+		webRoute("GET /static/style.css", s.handleWebCSS)
+		webRoute("GET /favicon.svg", s.handleWebFavicon)
+		webRoute("GET /static/favicon.svg", s.handleWebFavicon)
+		webRoute("GET /ui/events", s.handleWebEvents)
 	}
+}
+
+const defaultWebCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+
+func webSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", defaultWebCSP)
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {

@@ -62,6 +62,13 @@ systemctl --user enable --now flapboard
 
 Open `http://127.0.0.1:8311/` in a browser for the read-only split-flap board.
 
+Web UI responses (`/`, `/surveys`, `/sidings`, `/external`, `/tickets/{id}`, static assets, and `/ui/events`) include default security headers:
+
+- `Content-Security-Policy`: `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`
+- `X-Frame-Options: DENY`
+- `X-Content-Type-Options: nosniff`
+- `Referrer-Policy: no-referrer`
+
 ### 2. Wire into `yolo-jail` workspaces (pack)
 
 This repository is a `yolo-jail` pack ([`pack.toml`](pack.toml), [`briefing/flapboard.md`](briefing/flapboard.md), [`skills/flapboard/SKILL.md`](skills/flapboard/SKILL.md)) using `via = "pack"`, so `yolo-jail` builds `flapboard` in a sealed build (no host binary required, works for both local and remote hubs):
