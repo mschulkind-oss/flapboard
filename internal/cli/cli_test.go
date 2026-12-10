@@ -1116,3 +1116,122 @@ func TestCLIPreflightFileCheck(t *testing.T) {
 		t.Fatalf("unexpected id3 %q", tid3)
 	}
 }
+
+func TestCLIWatchAfterSeqPreventsBounce(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var initOut, initErr bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &initOut, &initErr); rc != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
+		t.Fatalf("adopt tillr: %v", err)
+	}
+	tk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "tillr",
+		Kind:    "bug",
+		Title:   "Bounce test ticket",
+		Actor:   "project:other/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+
+	// Initial watch --for tillr --once --json emits attention.pending with seq > 0.
+	var firstOut, firstErr bytes.Buffer
+	if rc := Run([]string{"watch", "--for", "tillr", "--once", "--json", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &firstOut, &firstErr); rc != 0 {
+		t.Fatalf("first watch failed (%d): %s", rc, firstErr.String())
+	}
+	var firstEv struct {
+		Type     string `json:"type"`
+		Seq      int64  `json:"seq"`
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(firstOut.String())), &firstEv); err != nil {
+		t.Fatalf("unmarshal first watch output %q: %v", firstOut.String(), err)
+	}
+	if firstEv.Type != "attention.pending" || firstEv.Seq <= 0 || firstEv.TicketID != tk.ID {
+		t.Fatalf("unexpected first watch event: %+v", firstEv)
+	}
+
+	// Re-arming with --after-seq <firstEv.Seq> WITHOUT acking yet must NOT bounce on TILLR-1;
+	// instead it waits for the next event (a comment at seq > firstEv.Seq).
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := newClient(ts.URL, tokens[0], "")
+	if err != nil {
+		t.Fatalf("newClient: %v", err)
+	}
+	q := url.Values{}
+	q.Add("for", "tillr")
+	var secondOut bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- watchStream(ctx, watchConfig{
+			client:      c,
+			forProjects: []string{"tillr"},
+			query:       q,
+			since:       fmt.Sprintf("%d", firstEv.Seq),
+			afterSeq:    firstEv.Seq,
+			once:        true,
+			asJSON:      true,
+		}, &secondOut)
+	}()
+
+	// Give watchStream a moment to complete attention catch-up and attach SSE; it must still be waiting.
+	select {
+	case err := <-done:
+		t.Fatalf("watch --after-seq %d bounced prematurely (err=%v, out=%q)", firstEv.Seq, err, secondOut.String())
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Now post a new comment from another project -> watch wakes immediately on comment.created!
+	if _, _, _, err := h.AddComment(tk.ID, hub.AddCommentInput{
+		Body:  "Follow-up comment",
+		Actor: "project:other/agent",
+	}); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("second watch returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for watch --after-seq to wake on comment")
+	}
+	if !strings.Contains(secondOut.String(), `"type":"comment.created"`) {
+		t.Fatalf("expected comment.created wake, got %q", secondOut.String())
+	}
+}

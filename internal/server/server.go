@@ -787,6 +787,15 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	incResolved := q.Get("include_resolved") == "1" || strings.EqualFold(q.Get("include_resolved"), "true")
+	var afterSeq int64
+	if rawAfter := strings.TrimSpace(q.Get("after_seq")); rawAfter != "" {
+		n, err := strconv.ParseInt(rawAfter, 10, 64)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_after_seq", fmt.Sprintf("invalid after_seq %q", rawAfter))
+			return
+		}
+		afterSeq = n
+	}
 	items, err := s.hub.ListAttention(forProjs, incResolved)
 	if errors.Is(err, store.ErrProjectNotAdopted) {
 		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
@@ -795,6 +804,15 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "attention_failed", err.Error())
 		return
+	}
+	if afterSeq > 0 {
+		filtered := make([]model.AttentionItem, 0, len(items))
+		for _, it := range items {
+			if it.LatestSeq > afterSeq {
+				filtered = append(filtered, it)
+			}
+		}
+		items = filtered
 	}
 	if items == nil {
 		items = []model.AttentionItem{}

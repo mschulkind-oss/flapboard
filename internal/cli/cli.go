@@ -1498,6 +1498,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'")
+	afterSeq := fs.Int64("after-seq", 0, "skip attention items and events at or below this event seq (prevents parallel ack/update + re-arm bounce)")
 	once := fs.Bool("once", false, "exit after first matching event or pending attention item")
 	all := fs.Bool("all", false, "allow unscoped watch across all projects")
 	includeSelf := fs.Bool("include-self", false, "with --for, also emit events authored by your own duty projects")
@@ -1557,12 +1558,17 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	effectiveSince := strings.TrimSpace(*since)
+	if effectiveSince == "" && *afterSeq > 0 {
+		effectiveSince = fmt.Sprintf("%d", *afterSeq)
+	}
 	return watchStream(ctx, watchConfig{
 		client:         c,
 		forProjects:    dutyProjs,
 		query:          q,
 		excludeActors:  excludeActors,
-		since:          *since,
+		since:          effectiveSince,
+		afterSeq:       *afterSeq,
 		once:           *once,
 		asJSON:         *asJSON,
 		initialBackoff: 250 * time.Millisecond,
@@ -1576,6 +1582,7 @@ type watchConfig struct {
 	query          url.Values
 	excludeActors  []string
 	since          string
+	afterSeq       int64
 	once           bool
 	asJSON         bool
 	initialBackoff time.Duration
@@ -1634,6 +1641,9 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			for _, p := range cfg.forProjects {
 				aq.Add("for", p)
 			}
+			if cfg.afterSeq > 0 {
+				aq.Set("after_seq", fmt.Sprintf("%d", cfg.afterSeq))
+			}
 			attReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.client.baseURL+"/v1/attention?"+aq.Encode(), nil)
 			if err != nil {
 				return err
@@ -1679,6 +1689,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 					if cfg.asJSON {
 						ev := map[string]any{
 							"type":              "attention.pending",
+							"seq":               it.LatestSeq,
 							"for_project":       it.ForProject,
 							"reason":            it.Reason,
 							"ticket_id":         it.TicketID,

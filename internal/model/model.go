@@ -590,6 +590,7 @@ type AttentionItem struct {
 	Title           string    `json:"title"`
 	LatestCommentID string    `json:"latest_comment_id,omitempty"`
 	LatestActor     string    `json:"latest_actor,omitempty"`
+	LatestSeq       int64     `json:"latest_seq,omitempty"`
 	WaitingSince    time.Time `json:"waiting_since"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }

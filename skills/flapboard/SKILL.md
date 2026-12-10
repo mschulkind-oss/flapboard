@@ -197,9 +197,9 @@ Flapboard's goal is to **reduce the friction of reducing friction** across indep
   flapboard update <ID> --add-watcher project:<other>/agent --as project:<repo>/agent
   flapboard update <ID> --remove-watcher project:<repo>/agent --as project:<repo>/agent
   ```
-- **Watch live updates** (persistent catch-up + SSE; bare unscoped `watch` is rejected unless `--for`, `--project`, `--watcher`, `--ticket`, or `--all` is passed):
+- **Watch live updates** (persistent catch-up + SSE; bare unscoped `watch` is rejected unless `--for`, `--project`, `--watcher`, `--topic`, `--ticket`, or `--all` is passed; pass `--after-seq <seq>` from the event you just woke on when re-arming in parallel with `ack`/`update` to avoid bounce):
   ```bash
-  flapboard watch --for <slug> [--for <tool2>...] --once --json
+  flapboard watch --for <slug> [--for <tool2>...] [--after-seq <seq>] --once --json
   flapboard watch --project <project> --status open --json
   flapboard watch --ticket <ID> --once --json
   ```

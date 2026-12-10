@@ -1692,11 +1692,26 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 		_ = pRows.Close()
 	}
 
+	// Load latest event seq per ticket so callers can filter with after_seq.
+	latestSeqByTicket := make(map[string]int64)
+	sRows, err := idx.db.Query(`SELECT ticket_id, MAX(seq) FROM events WHERE ticket_id != '' GROUP BY ticket_id`)
+	if err == nil {
+		for sRows.Next() {
+			var tid string
+			var maxSeq int64
+			if err := sRows.Scan(&tid, &maxSeq); err == nil {
+				latestSeqByTicket[tid] = maxSeq
+			}
+		}
+		_ = sRows.Close()
+	}
+
 	var out []model.AttentionItem
 	for _, t := range tickets {
 		comments := commentsByTicket[t.ID]
 		for _, p := range projs {
 			if item, ok := evaluateTicketAttention(t, comments, p, topicsByProject[p], includeResolved); ok {
+				item.LatestSeq = latestSeqByTicket[t.ID]
 				out = append(out, item)
 			}
 		}
