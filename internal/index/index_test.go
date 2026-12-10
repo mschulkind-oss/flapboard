@@ -201,7 +201,8 @@ func TestCoveringIndexesAndQueryPlans(t *testing.T) {
 	wantIndexes := []string{
 		"idx_tickets_proj_status_updated",
 		"idx_tickets_updated",
-		"idx_comments_ticket",
+		"idx_comments_ticket_id",
+		"idx_events_ticket_seq",
 	}
 	for _, name := range wantIndexes {
 		var found string
