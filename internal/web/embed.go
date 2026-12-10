@@ -380,11 +380,13 @@ type FromSurveyRef struct {
 	Title     string
 }
 
-// TicketRenderOptions supplies optional cross-ticket survey metadata to RenderTicketDetail.
+// TicketRenderOptions supplies optional cross-ticket survey and dependency metadata to RenderTicketDetail.
 type TicketRenderOptions struct {
 	ActiveSurveyCount int
 	Followups         []model.Ticket
 	FromSurvey        *model.Ticket
+	DependsOnRefs     []model.DependencyRef
+	BlocksRefs        []model.DependencyRef
 }
 
 // TicketPageData is the template model for GET /tickets/{id}.
@@ -400,6 +402,8 @@ type TicketPageData struct {
 	SurveyRespondedChips []SurveyChip
 	SurveyFollowups      []SurveyFollowupItem
 	FromSurvey           *FromSurveyRef
+	DependsOnRefs        []model.DependencyRef
+	BlocksRefs           []model.DependencyRef
 	CommentCount         int
 	CommentTree          []*RenderedCommentNode
 	DevMode              bool
@@ -733,6 +737,8 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		SurveyRespondedChips: respondedChips,
 		SurveyFollowups:      followupItems,
 		FromSurvey:           fromSurvey,
+		DependsOnRefs:        opts.DependsOnRefs,
+		BlocksRefs:           opts.BlocksRefs,
 		CommentCount:         len(comments),
 		CommentTree:          buildRendered(model.BuildCommentTree(comments)),
 		DevMode:              r.devMode,

@@ -682,9 +682,11 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	force := fs.Bool("force", false, "skip automatic pre-file duplicate/project check")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var labels, topics, ctxPairs stringSlice
+	var labels, topics, dependsOn, ctxPairs stringSlice
 	fs.Var(&labels, "label", "label (repeatable)")
 	fs.Var(&topics, "topic", "cross-project topic/channel (repeatable)")
+	fs.Var(&dependsOn, "depends-on", "blocker ticket ID this ticket depends on (repeatable)")
+	fs.Var(&dependsOn, "blocked-by", "alias for --depends-on (repeatable)")
 	fs.Var(&ctxPairs, "context", "context key=val (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -731,6 +733,9 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		"labels":   []string(labels),
 		"topics":   []string(topics),
 		"context":  ctxMap,
+	}
+	if len(dependsOn) > 0 {
+		payload["depends_on"] = []string(dependsOn)
 	}
 	if extSource != "" {
 		payload["project"] = extSource
@@ -1193,6 +1198,22 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	if len(detail.Topics) > 0 {
 		_, _ = fmt.Fprintf(stdout, "Topics:   %s\n", strings.Join(detail.Topics, ", "))
 	}
+	if len(detail.DependsOnRefs) > 0 {
+		parts := make([]string, 0, len(detail.DependsOnRefs))
+		for _, ref := range detail.DependsOnRefs {
+			parts = append(parts, fmt.Sprintf("%s [%s]", ref.DisplayID, ref.Status))
+		}
+		_, _ = fmt.Fprintf(stdout, "Depends:  %s\n", strings.Join(parts, ", "))
+	} else if len(detail.DependsOn) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Depends:  %s\n", strings.Join(detail.DependsOn, ", "))
+	}
+	if len(detail.BlocksRefs) > 0 {
+		parts := make([]string, 0, len(detail.BlocksRefs))
+		for _, ref := range detail.BlocksRefs {
+			parts = append(parts, fmt.Sprintf("%s [%s]", ref.DisplayID, ref.Status))
+		}
+		_, _ = fmt.Fprintf(stdout, "Blocks:   %s\n", strings.Join(parts, ", "))
+	}
 	if detail.SurveyStatus != nil {
 		ss := detail.SurveyStatus
 		_, _ = fmt.Fprintf(stdout, "Survey:   %d responded · %d acked · %d pending\n", len(ss.Responded), len(ss.Acked), len(ss.Pending))
@@ -1356,13 +1377,16 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	comment := fs.String("comment", "", "optional comment to post alongside this update")
 	commentFile := fs.String("comment-file", "", "read optional comment from file ('-' for stdin)")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var addLabels, rmLabels, addTopics, rmTopics, addWatchers, rmWatchers stringSlice
+	var addLabels, rmLabels, addTopics, rmTopics, addWatchers, rmWatchers, addDeps, rmDeps stringSlice
 	fs.Var(&addLabels, "add-label", "label to add (repeatable)")
 	fs.Var(&rmLabels, "remove-label", "label to remove (repeatable)")
 	fs.Var(&addTopics, "add-topic", "topic to add (repeatable)")
 	fs.Var(&rmTopics, "remove-topic", "topic to remove (repeatable)")
 	fs.Var(&addWatchers, "add-watcher", "watcher actor to add (repeatable)")
 	fs.Var(&rmWatchers, "remove-watcher", "watcher actor to remove (repeatable)")
+	fs.Var(&addDeps, "depends-on", "blocker ticket ID to add (repeatable)")
+	fs.Var(&addDeps, "blocked-by", "alias for --depends-on (repeatable)")
+	fs.Var(&rmDeps, "remove-depends-on", "blocker ticket ID to remove (repeatable)")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
@@ -1413,6 +1437,12 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	if len(rmWatchers) > 0 {
 		payload["remove_watchers"] = []string(rmWatchers)
+	}
+	if len(addDeps) > 0 {
+		payload["add_depends_on"] = []string(addDeps)
+	}
+	if len(rmDeps) > 0 {
+		payload["remove_depends_on"] = []string(rmDeps)
 	}
 
 	commentText, err := resolveBody(*comment, *commentFile, stdin)

@@ -1381,3 +1381,98 @@ func TestWebSurveysUXAndFollowups(t *testing.T) {
 		t.Errorf("GET /tickets/%s missing From Survey pill", followupTk.ID)
 	}
 }
+
+func TestTicketDependenciesAPIAndWebUI(t *testing.T) {
+	ts, token, _ := newTestServer(t, false)
+
+	for _, slug := range []string{"sysadmin", "dotfiles"} {
+		code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "human:matt", "", map[string]any{
+			"slug": slug,
+		})
+		if code != http.StatusCreated {
+			t.Fatalf("adopt %s status = %d", slug, code)
+		}
+	}
+
+	code, bBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:dotfiles/agent", "", map[string]any{
+		"project": "sysadmin",
+		"kind":    "task",
+		"title":   "Provision tunnel",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create blocker status = %d (%s)", code, string(bBody))
+	}
+	var blocker model.Ticket
+	_ = json.Unmarshal(bBody, &blocker)
+
+	code, dBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:dotfiles/agent", "", map[string]any{
+		"project":    "dotfiles",
+		"kind":       "task",
+		"title":      "Use tunnel in client",
+		"depends_on": []string{blocker.ID},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create dependent status = %d (%s)", code, string(dBody))
+	}
+	var dep model.Ticket
+	_ = json.Unmarshal(dBody, &dep)
+
+	// GET /v1/tickets/{id} returns depends_on_refs and blocks_refs.
+	code, detailBody := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/tickets/"+dep.ID, token, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET dep status = %d", code)
+	}
+	var depDetail model.TicketDetail
+	_ = json.Unmarshal(detailBody, &depDetail)
+	if len(depDetail.DependsOnRefs) != 1 || depDetail.DependsOnRefs[0].ID != blocker.ID {
+		t.Fatalf("DependsOnRefs = %+v, want [%s]", depDetail.DependsOnRefs, blocker.ID)
+	}
+
+	code, blkDetailBody := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/tickets/"+blocker.ID, token, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET blocker status = %d", code)
+	}
+	var blkDetail model.TicketDetail
+	_ = json.Unmarshal(blkDetailBody, &blkDetail)
+	if len(blkDetail.BlocksRefs) != 1 || blkDetail.BlocksRefs[0].ID != dep.ID {
+		t.Fatalf("BlocksRefs = %+v, want [%s]", blkDetail.BlocksRefs, dep.ID)
+	}
+
+	// Web UI renders Depends on and Blocks inspector cards.
+	resp, err := ts.Client().Get(ts.URL + "/tickets/" + dep.ID)
+	if err != nil {
+		t.Fatalf("GET /tickets/%s: %v", dep.ID, err)
+	}
+	depHTML, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(depHTML), "Depends on (1)") || !strings.Contains(string(depHTML), blocker.ID) {
+		t.Errorf("GET /tickets/%s missing Depends on card for %s", dep.ID, blocker.ID)
+	}
+
+	resp, err = ts.Client().Get(ts.URL + "/tickets/" + blocker.ID)
+	if err != nil {
+		t.Fatalf("GET /tickets/%s: %v", blocker.ID, err)
+	}
+	blkHTML, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(blkHTML), "Blocks (1)") || !strings.Contains(string(blkHTML), dep.ID) {
+		t.Errorf("GET /tickets/%s missing Blocks card for %s", blocker.ID, dep.ID)
+	}
+
+	// PATCH remove_depends_on clears the dependency link.
+	code, _ = doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+dep.ID, token, "project:dotfiles/agent", "", map[string]any{
+		"remove_depends_on": []string{blocker.ID},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH remove_depends_on status = %d", code)
+	}
+	code, detailBody = doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/tickets/"+dep.ID, token, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET dep after remove status = %d", code)
+	}
+	depDetail = model.TicketDetail{}
+	_ = json.Unmarshal(detailBody, &depDetail)
+	if len(depDetail.DependsOnRefs) != 0 {
+		t.Fatalf("DependsOnRefs after remove = %+v, want empty", depDetail.DependsOnRefs)
+	}
+}

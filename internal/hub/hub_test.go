@@ -1230,3 +1230,195 @@ func TestSurveyDefaultStatusAndFollowups(t *testing.T) {
 		t.Fatalf("ActiveSurveyCount = %d, err=%v, want 1", cnt, err)
 	}
 }
+
+func TestTicketDependenciesAndUnblockWake(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	for _, slug := range []string{"sysadmin", "dotfiles"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, Actor: "project:" + slug + "/agent"}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+
+	b1, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "sysadmin",
+		Kind:    "task",
+		Title:   "Install host proxy",
+		Actor:   "project:dotfiles/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket b1: %v", err)
+	}
+	b2, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "sysadmin",
+		Kind:    "task",
+		Title:   "Open firewall port",
+		Actor:   "project:dotfiles/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket b2: %v", err)
+	}
+
+	// Unknown dependency is rejected.
+	if _, _, err := h.CreateTicket(CreateTicketInput{
+		Project:   "dotfiles",
+		Kind:      "task",
+		Title:     "Bad dep",
+		DependsOn: []string{"SYSADMIN-999"},
+		Actor:     "project:dotfiles/agent",
+	}); err == nil {
+		t.Fatalf("expected error for unknown dependency ticket")
+	}
+
+	// Dependent ticket accepts both slugged DisplayID and canonical ID.
+	dep, _, err := h.CreateTicket(CreateTicketInput{
+		Project:   "dotfiles",
+		Kind:      "task",
+		Title:     "Enable remote sync",
+		DependsOn: []string{b1.DisplayID(), b2.ID},
+		Actor:     "project:dotfiles/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket dep: %v", err)
+	}
+	if len(dep.DependsOn) != 2 || dep.DependsOn[0] != b1.ID || dep.DependsOn[1] != b2.ID {
+		t.Fatalf("dep.DependsOn = %v, want [%s %s]", dep.DependsOn, b1.ID, b2.ID)
+	}
+
+	// Self-dependency is rejected.
+	if _, err := h.UpdateTicket(dep.ID, UpdateTicketInput{
+		AddDependsOn: []string{dep.ID},
+		Actor:        "project:dotfiles/agent",
+	}); err == nil {
+		t.Fatalf("expected error for self-dependency")
+	}
+
+	// DependencySummaries returns forward & reverse links.
+	depsOn, blocks, err := h.DependencySummaries(dep.ID)
+	if err != nil || len(depsOn) != 2 || len(blocks) != 0 {
+		t.Fatalf("DependencySummaries(dep) = (%+v, %+v, %v)", depsOn, blocks, err)
+	}
+	_, b1Blocks, err := h.DependencySummaries(b1.ID)
+	if err != nil || len(b1Blocks) != 1 || b1Blocks[0].ID != dep.ID {
+		t.Fatalf("DependencySummaries(b1) blocks = %+v, err=%v", b1Blocks, err)
+	}
+
+	// Move dep to triaged and ack so initial open doesn't mask dependency attention.
+	triaged := "triaged"
+	if _, err := h.UpdateTicket(dep.ID, UpdateTicketInput{Status: &triaged, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("triage dep: %v", err)
+	}
+	if _, err := h.AckTicket(dep.ID, "project:dotfiles/agent", ""); err != nil {
+		t.Fatalf("ack dep: %v", err)
+	}
+
+	// Subscribe to duty stream for dotfiles.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub, err := h.Subscribe(ctx, index.EventFilter{ForProjects: []string{"dotfiles"}}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Cancel()
+	evCh := sub.Live
+
+	// Sleep 1s so blocker resolution timestamp is strictly after dep's ack watermark (RFC3339 seconds).
+	time.Sleep(1100 * time.Millisecond)
+
+	// Resolving b1 wakes dotfiles with ticket.dependency_resolved (all_resolved=false).
+	resolved := "resolved"
+	if _, err := h.UpdateTicket(b1.ID, UpdateTicketInput{Status: &resolved, Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("resolve b1: %v", err)
+	}
+
+	var gotDepEv model.Event
+	deadline := time.After(2 * time.Second)
+	for gotDepEv.Type != "ticket.dependency_resolved" {
+		select {
+		case ev := <-evCh:
+			if ev.TicketID == dep.ID {
+				gotDepEv = ev
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for ticket.dependency_resolved on %s", dep.ID)
+		}
+	}
+	if gotDepEv.Payload["blocker_id"] != b1.ID || gotDepEv.Payload["all_resolved"] != false {
+		t.Fatalf("unexpected dependency_resolved payload: %+v", gotDepEv.Payload)
+	}
+
+	// Persistent attention reports dependency_resolved for dotfiles.
+	att, err := h.ListAttention([]string{"dotfiles"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention: %v", err)
+	}
+	foundDepAtt := false
+	for _, a := range att {
+		if a.TicketID == dep.ID && a.Reason == "dependency_resolved" {
+			foundDepAtt = true
+		}
+	}
+	if !foundDepAtt {
+		t.Fatalf("expected dependency_resolved attention for %s, got %+v", dep.ID, att)
+	}
+
+	// Resolving b2 wakes dotfiles with ticket.all_dependencies_resolved (all_resolved=true).
+	if _, err := h.UpdateTicket(b2.ID, UpdateTicketInput{Status: &resolved, Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("resolve b2: %v", err)
+	}
+	var gotAllEv model.Event
+	deadline = time.After(2 * time.Second)
+	for gotAllEv.Type != "ticket.all_dependencies_resolved" {
+		select {
+		case ev := <-evCh:
+			if ev.TicketID == dep.ID {
+				gotAllEv = ev
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for ticket.all_dependencies_resolved on %s", dep.ID)
+		}
+	}
+	if gotAllEv.Payload["all_resolved"] != true {
+		t.Fatalf("unexpected all_dependencies_resolved payload: %+v", gotAllEv.Payload)
+	}
+
+	att, err = h.ListAttention([]string{"dotfiles"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention after all resolved: %v", err)
+	}
+	foundAllAtt := false
+	for _, a := range att {
+		if a.TicketID == dep.ID && a.Reason == "all_dependencies_resolved" {
+			foundAllAtt = true
+		}
+	}
+	if !foundAllAtt {
+		t.Fatalf("expected all_dependencies_resolved attention for %s, got %+v", dep.ID, att)
+	}
+
+	// Reindex preserves ticket_dependencies cleanly.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	depsOnAfter, _, err := h.DependencySummaries(dep.ID)
+	if err != nil || len(depsOnAfter) != 2 {
+		t.Fatalf("DependencySummaries after reindex = %+v, err=%v", depsOnAfter, err)
+	}
+}

@@ -263,6 +263,44 @@
           {{end}}
         </div>
 
+        {{if .DependsOnRefs}}
+        <div class="inspector-card">
+          <h3>Depends on ({{len .DependsOnRefs}})</h3>
+          <ul class="followup-list">
+            {{range .DependsOnRefs}}
+            <li>
+              <a href="/tickets/{{.DisplayID}}" class="followup-link">
+                <span class="followup-head">
+                  <span class="ticket-id">{{.ID}}</span>
+                  <span class="pill {{statusClass .Status}}">{{upper .Status}}</span>
+                </span>
+                <span class="followup-title">{{.Title}}</span>
+              </a>
+            </li>
+            {{end}}
+          </ul>
+        </div>
+        {{end}}
+
+        {{if .BlocksRefs}}
+        <div class="inspector-card">
+          <h3>Blocks ({{len .BlocksRefs}})</h3>
+          <ul class="followup-list">
+            {{range .BlocksRefs}}
+            <li>
+              <a href="/tickets/{{.DisplayID}}" class="followup-link">
+                <span class="followup-head">
+                  <span class="ticket-id">{{.ID}}</span>
+                  <span class="pill {{statusClass .Status}}">{{upper .Status}}</span>
+                </span>
+                <span class="followup-title">{{.Title}}</span>
+              </a>
+            </li>
+            {{end}}
+          </ul>
+        </div>
+        {{end}}
+
         {{if .SurveyFollowups}}
         <div class="inspector-card">
           <h3>Follow-up Tickets ({{len .SurveyFollowups}})</h3>

@@ -225,6 +225,7 @@ type Ticket struct {
 	Labels           []string          `yaml:"labels,omitempty" json:"labels"`
 	Topics           []string          `yaml:"topics,omitempty" json:"topics,omitempty"`
 	Targets          []string          `yaml:"targets,omitempty" json:"targets,omitempty"`
+	DependsOn        []string          `yaml:"depends_on,omitempty" json:"depends_on,omitempty"`
 	Reporter         string            `yaml:"reporter" json:"reporter"`
 	Watchers         []string          `yaml:"watchers,omitempty" json:"watchers,omitempty"`
 	AckedBy          map[string]string `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
@@ -311,12 +312,23 @@ func ComputeSurveyStatus(t Ticket, comments []Comment) *SurveyStatus {
 	return out
 }
 
+// DependencyRef summarizes a linked blocker or dependent ticket with its live status.
+type DependencyRef struct {
+	ID        string `json:"id"`
+	DisplayID string `json:"display_id"`
+	Project   string `json:"project"`
+	Status    string `json:"status"`
+	Title     string `json:"title"`
+}
+
 // TicketDetail bundles a ticket with its chronological comments.
 type TicketDetail struct {
 	Ticket
-	DisplayID    string        `json:"display_id"`
-	Comments     []Comment     `json:"comments"`
-	SurveyStatus *SurveyStatus `json:"survey_status,omitempty"`
+	DisplayID     string          `json:"display_id"`
+	Comments      []Comment       `json:"comments"`
+	SurveyStatus  *SurveyStatus   `json:"survey_status,omitempty"`
+	DependsOnRefs []DependencyRef `json:"depends_on_refs,omitempty"`
+	BlocksRefs    []DependencyRef `json:"blocks_refs,omitempty"`
 }
 
 // SearchResult is a ranked FTS5 match returned by search.

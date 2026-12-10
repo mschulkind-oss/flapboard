@@ -430,6 +430,7 @@ type createTicketReq struct {
 	Targets      []string          `json:"targets"`
 	TargetTopics []string          `json:"target_topics"`
 	TargetAll    bool              `json:"target_all"`
+	DependsOn    []string          `json:"depends_on"`
 	Context      map[string]string `json:"context"`
 }
 
@@ -467,6 +468,7 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		Targets:        req.Targets,
 		TargetTopics:   req.TargetTopics,
 		TargetAll:      req.TargetAll,
+		DependsOn:      req.DependsOn,
 		Context:        req.Context,
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
@@ -518,27 +520,32 @@ func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 	if comments == nil {
 		comments = []model.Comment{}
 	}
+	dependsOnRefs, blocksRefs, _ := s.hub.DependencySummaries(t.ID)
 	writeJSON(w, http.StatusOK, model.TicketDetail{
-		Ticket:       t,
-		DisplayID:    t.DisplayID(),
-		Comments:     comments,
-		SurveyStatus: model.ComputeSurveyStatus(t, comments),
+		Ticket:        t,
+		DisplayID:     t.DisplayID(),
+		Comments:      comments,
+		SurveyStatus:  model.ComputeSurveyStatus(t, comments),
+		DependsOnRefs: dependsOnRefs,
+		BlocksRefs:    blocksRefs,
 	})
 }
 
 type updateTicketReq struct {
-	Status         *string  `json:"status"`
-	Priority       *string  `json:"priority"`
-	Severity       *string  `json:"severity"`
-	Title          *string  `json:"title"`
-	Slug           *string  `json:"slug"`
-	Body           *string  `json:"body"`
-	AddLabels      []string `json:"add_labels"`
-	RemoveLabels   []string `json:"remove_labels"`
-	AddTopics      []string `json:"add_topics"`
-	RemoveTopics   []string `json:"remove_topics"`
-	AddWatchers    []string `json:"add_watchers"`
-	RemoveWatchers []string `json:"remove_watchers"`
+	Status          *string  `json:"status"`
+	Priority        *string  `json:"priority"`
+	Severity        *string  `json:"severity"`
+	Title           *string  `json:"title"`
+	Slug            *string  `json:"slug"`
+	Body            *string  `json:"body"`
+	AddLabels       []string `json:"add_labels"`
+	RemoveLabels    []string `json:"remove_labels"`
+	AddTopics       []string `json:"add_topics"`
+	RemoveTopics    []string `json:"remove_topics"`
+	AddWatchers     []string `json:"add_watchers"`
+	RemoveWatchers  []string `json:"remove_watchers"`
+	AddDependsOn    []string `json:"add_depends_on"`
+	RemoveDependsOn []string `json:"remove_depends_on"`
 }
 
 func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
@@ -552,20 +559,22 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
-		Status:         req.Status,
-		Priority:       req.Priority,
-		Severity:       req.Severity,
-		Title:          req.Title,
-		Slug:           req.Slug,
-		Body:           req.Body,
-		AddLabels:      req.AddLabels,
-		RemoveLabels:   req.RemoveLabels,
-		AddTopics:      req.AddTopics,
-		RemoveTopics:   req.RemoveTopics,
-		AddWatchers:    req.AddWatchers,
-		RemoveWatchers: req.RemoveWatchers,
-		Actor:          actor,
-		ScopeProject:   s.scopeProject(r),
+		Status:          req.Status,
+		Priority:        req.Priority,
+		Severity:        req.Severity,
+		Title:           req.Title,
+		Slug:            req.Slug,
+		Body:            req.Body,
+		AddLabels:       req.AddLabels,
+		RemoveLabels:    req.RemoveLabels,
+		AddTopics:       req.AddTopics,
+		RemoveTopics:    req.RemoveTopics,
+		AddWatchers:     req.AddWatchers,
+		RemoveWatchers:  req.RemoveWatchers,
+		AddDependsOn:    req.AddDependsOn,
+		RemoveDependsOn: req.RemoveDependsOn,
+		Actor:           actor,
+		ScopeProject:    s.scopeProject(r),
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
@@ -1407,6 +1416,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 			fromSurvey = &st
 		}
 	}
+	dependsOnRefs, blocksRefs, _ := s.hub.DependencySummaries(t.ID)
 	dbCountsDur := time.Since(tCounts)
 
 	var dbFlowDur time.Duration
@@ -1417,6 +1427,8 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		ActiveSurveyCount: activeSurveyCount,
 		Followups:         followups,
 		FromSurvey:        fromSurvey,
+		DependsOnRefs:     dependsOnRefs,
+		BlocksRefs:        blocksRefs,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

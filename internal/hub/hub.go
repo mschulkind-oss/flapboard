@@ -35,6 +35,7 @@ type CreateTicketInput struct {
 	Targets        []string // explicit survey/feedback target project slugs
 	TargetTopics   []string // expand targets to all adopted managed projects subscribed to any of these topics
 	TargetAll      bool     // expand targets to all adopted managed Concourse projects (excluding sender)
+	DependsOn      []string // canonical or slugged blocker ticket IDs
 	Context        map[string]string
 	Actor          string
 	IdempotencyKey string
@@ -42,20 +43,22 @@ type CreateTicketInput struct {
 
 // UpdateTicketInput holds partial update fields for a ticket.
 type UpdateTicketInput struct {
-	Status         *string
-	Priority       *string
-	Severity       *string
-	Title          *string
-	Slug           *string
-	Body           *string
-	AddLabels      []string
-	RemoveLabels   []string
-	AddTopics      []string
-	RemoveTopics   []string
-	AddWatchers    []string
-	RemoveWatchers []string
-	Actor          string
-	ScopeProject   string
+	Status          *string
+	Priority        *string
+	Severity        *string
+	Title           *string
+	Slug            *string
+	Body            *string
+	AddLabels       []string
+	RemoveLabels    []string
+	AddTopics       []string
+	RemoveTopics    []string
+	AddWatchers     []string
+	RemoveWatchers  []string
+	AddDependsOn    []string
+	RemoveDependsOn []string
+	Actor           string
+	ScopeProject    string
 }
 
 // AddCommentInput holds parameters for appending a comment (optionally replying to a parent comment).
@@ -298,6 +301,10 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
+	resolvedDeps, err := h.resolveDependencyIDs("", in.DependsOn)
+	if err != nil {
+		return model.Ticket{}, false, err
+	}
 	status := "open"
 	if len(resolvedTargets) > 0 {
 		status = "in_progress"
@@ -316,6 +323,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Labels:           dedupeStrings(in.Labels),
 		Topics:           normTopics,
 		Targets:          resolvedTargets,
+		DependsOn:        resolvedDeps,
 		Reporter:         in.Actor,
 		Watchers:         dedupeStrings(watchers),
 		Context:          in.Context,
@@ -444,11 +452,37 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 	if err != nil {
 		return model.Ticket{}, err
 	}
-	if in.Status != nil {
-		btype := model.BoardTypeManaged
-		if proj, perr := h.store.GetProject(existing.Project); perr == nil {
-			btype = proj.EffectiveType()
+	var addDeps, removeDeps []string
+	if len(in.AddDependsOn) > 0 {
+		var derr error
+		addDeps, derr = h.resolveDependencyIDs(existing.ID, in.AddDependsOn)
+		if derr != nil {
+			return model.Ticket{}, derr
 		}
+	}
+	if len(in.RemoveDependsOn) > 0 {
+		for _, raw := range in.RemoveDependsOn {
+			for _, part := range strings.Split(raw, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				if depTk, _, gerr := h.index.GetTicket(part); gerr == nil {
+					removeDeps = append(removeDeps, depTk.ID)
+				} else if canonical, _, _, perr := model.ParseTicketID(part); perr == nil {
+					removeDeps = append(removeDeps, canonical)
+				} else {
+					removeDeps = append(removeDeps, strings.ToUpper(part))
+				}
+			}
+		}
+	}
+
+	btype := model.BoardTypeManaged
+	if proj, perr := h.store.GetProject(existing.Project); perr == nil {
+		btype = proj.EffectiveType()
+	}
+	if in.Status != nil {
 		if !model.IsValidStatusForType(btype, *in.Status) {
 			bt, _ := model.LookupBoardType(btype)
 			return model.Ticket{}, fmt.Errorf("invalid status %q for %s board (allowed: %s)", *in.Status, btype, strings.Join(bt.Statuses, ", "))
@@ -529,6 +563,18 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 			}
 			t.Watchers = filtered
 		}
+		if len(addDeps) > 0 {
+			t.DependsOn = dedupeStrings(append(t.DependsOn, addDeps...))
+		}
+		if len(removeDeps) > 0 {
+			var filtered []string
+			for _, d := range t.DependsOn {
+				if !slices.Contains(removeDeps, d) {
+					filtered = append(filtered, d)
+				}
+			}
+			t.DependsOn = filtered
+		}
 		return nil
 	})
 	if err != nil {
@@ -545,6 +591,8 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		len(in.RemoveLabels) == 0 &&
 		len(in.AddTopics) == 0 &&
 		len(in.RemoveTopics) == 0 &&
+		len(in.AddDependsOn) == 0 &&
+		len(in.RemoveDependsOn) == 0 &&
 		(len(in.AddWatchers) > 0 || len(in.RemoveWatchers) > 0)
 
 	evType := "ticket.updated"
@@ -574,7 +622,103 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 	}
 
 	h.bus.TryPub(ev, eventTopic)
+
+	// When a blocker ticket transitions to a terminal status, wake downstream dependent
+	// tickets' owning projects without requiring them to watch the blocker's noisy thread.
+	if updated.Status != oldStatus && model.IsTerminalStatusForType(btype, updated.Status) && !model.IsTerminalStatusForType(btype, oldStatus) {
+		h.notifyDependentsUnblocked(updated, in.Actor)
+	}
+
 	return updated, nil
+}
+
+// DependencySummaries returns resolved upstream blockers and downstream dependents for ticketID.
+func (h *Hub) DependencySummaries(ticketID string) ([]model.DependencyRef, []model.DependencyRef, error) {
+	return h.index.DependencySummaries(ticketID)
+}
+
+func (h *Hub) resolveDependencyIDs(selfID string, raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			tk, _, err := h.index.GetTicket(part)
+			if err != nil {
+				return nil, fmt.Errorf("dependency ticket %q not found", part)
+			}
+			if selfID != "" && tk.ID == selfID {
+				return nil, fmt.Errorf("ticket %s cannot depend on itself", selfID)
+			}
+			if !seen[tk.ID] {
+				seen[tk.ID] = true
+				out = append(out, tk.ID)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (h *Hub) notifyDependentsUnblocked(blocker model.Ticket, actor string) {
+	deps, err := h.index.DependentTickets(blocker.ID)
+	if err != nil || len(deps) == 0 {
+		return
+	}
+	for _, dep := range deps {
+		depBType := model.BoardTypeManaged
+		if proj, perr := h.store.GetProject(dep.Project); perr == nil {
+			depBType = proj.EffectiveType()
+		}
+		if model.IsTerminalStatusForType(depBType, dep.Status) {
+			continue
+		}
+		allResolved := true
+		for _, reqID := range dep.DependsOn {
+			reqTk, _, gerr := h.index.GetTicket(reqID)
+			if gerr != nil {
+				allResolved = false
+				break
+			}
+			reqBType := model.BoardTypeManaged
+			if proj, perr := h.store.GetProject(reqTk.Project); perr == nil {
+				reqBType = proj.EffectiveType()
+			}
+			if !model.IsTerminalStatusForType(reqBType, reqTk.Status) {
+				allResolved = false
+				break
+			}
+		}
+		evType := "ticket.dependency_resolved"
+		if allResolved {
+			evType = "ticket.all_dependencies_resolved"
+		}
+		depEv, aerr := h.index.AppendEvent(model.Event{
+			Type:      evType,
+			Project:   dep.Project,
+			TicketID:  dep.ID,
+			DisplayID: dep.DisplayID(),
+			Status:    dep.Status,
+			Kind:      dep.Kind,
+			Actor:     actor,
+			Watchers:  dep.Watchers,
+			Topics:    dep.Topics,
+			Payload: map[string]any{
+				"blocker_id":         blocker.ID,
+				"blocker_display_id": blocker.DisplayID(),
+				"blocker_status":     blocker.Status,
+				"all_resolved":       allResolved,
+			},
+		})
+		if aerr == nil {
+			h.bus.TryPub(depEv, eventTopic)
+		}
+	}
 }
 
 // AddComment appends a comment to canonical Markdown first, updates SQLite + FTS5, and publishes an event.
