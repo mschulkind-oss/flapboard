@@ -2199,3 +2199,133 @@ func TestDoctorScopedTokens(t *testing.T) {
 		t.Fatalf("expected tokens failure on invalid scoped token, rc=%d doc=%+v", rc, d)
 	}
 }
+
+func TestProjectsShow(t *testing.T) {
+	created := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	updated := time.Date(2026, 12, 2, 12, 30, 0, 0, time.UTC)
+	payload := struct {
+		Projects []model.ProjectSummary `json:"projects"`
+	}{
+		Projects: []model.ProjectSummary{
+			{
+				Project: model.Project{
+					Slug:        "polyclav",
+					Type:        "managed",
+					DisplayName: "PolyClav",
+					Description: "Polyphonic synth",
+					IDPrefix:    "PC",
+					Kinds:       []string{"bug", "feature"},
+					Repo:        "https://example.com/polyclav",
+					Keywords:    []string{"synth", "audio"},
+					Topics:      []string{"midi", "usb"},
+					Metadata:    map[string]string{"lang": "rust", "arch": "arm64"},
+					Sync: &model.ProjectSyncConfig{
+						GitHub: &model.GitHubSyncConfig{
+							Enabled:      true,
+							Issues:       true,
+							PullRequests: false,
+						},
+					},
+					CreatedAt: created,
+					UpdatedAt: updated,
+				},
+				OpenCount:  3,
+				TotalCount: 7,
+			},
+		},
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/projects" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(payload)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	t.Run("text output", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"projects", "show", "polyclav", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("rc=%d stderr=%q", rc, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"polyclav (managed | prefix PC)",
+			"Name:        PolyClav",
+			"Description: Polyphonic synth",
+			"Repo:        https://example.com/polyclav",
+			"Tickets:     3 open / 7 total",
+			"Kinds:       bug, feature",
+			"Keywords:    synth, audio",
+			"Topics:      midi, usb",
+			"Metadata:    arch=arm64, lang=rust",
+			"GitHub Sync: enabled=true repo=https://example.com/polyclav issues=true prs=false",
+			"Created:     2026-12-01T10:00:00Z",
+			"Updated:     2026-12-02T12:30:00Z",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("text output missing %q\ngot:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("json output", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"projects", "show", "polyclav", "--json", "--url", ts.URL, "--token", "tok"},
+			{"projects", "show", "--json", "--url", ts.URL, "--token", "tok", "polyclav"},
+		} {
+			var stdout, stderr bytes.Buffer
+			rc := Run(args, strings.NewReader(""), &stdout, &stderr)
+			if rc != 0 {
+				t.Fatalf("args=%v rc=%d stderr=%q", args, rc, stderr.String())
+			}
+			var got model.ProjectSummary
+			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+				t.Fatalf("unmarshal json: %v\nraw:\n%s", err, stdout.String())
+			}
+			if got.Slug != "polyclav" || got.DisplayName != "PolyClav" || got.OpenCount != 3 || got.TotalCount != 7 {
+				t.Fatalf("unexpected decoded project: %+v", got)
+			}
+			if got.Metadata["lang"] != "rust" || len(got.Keywords) != 2 {
+				t.Fatalf("unexpected metadata/keywords: %+v", got)
+			}
+		}
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"projects", "show", "missing", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 1 || !strings.Contains(stderr.String(), `project "missing" not found`) {
+			t.Fatalf("rc=%d stderr=%q", rc, stderr.String())
+		}
+	})
+
+	t.Run("missing slug", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"projects", "show"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 1 || !strings.Contains(stderr.String(), "usage: flapboard projects show <slug>") {
+			t.Fatalf("rc=%d stderr=%q", rc, stderr.String())
+		}
+	})
+}
+
+func TestSingularProjectHint(t *testing.T) {
+	for _, args := range [][]string{
+		{"project"},
+		{"project", "show", "tillr"},
+		{"project", "--json"},
+	} {
+		var stdout, stderr bytes.Buffer
+		rc := Run(args, strings.NewReader(""), &stdout, &stderr)
+		if rc != 2 {
+			t.Fatalf("args=%v rc=%d, want 2", args, rc)
+		}
+		errOut := stderr.String()
+		if !strings.Contains(errOut, `unknown command "project"`) || !strings.Contains(errOut, `did you mean "flapboard projects"?`) {
+			t.Fatalf("args=%v unexpected stderr:\n%s", args, errOut)
+		}
+	}
+}

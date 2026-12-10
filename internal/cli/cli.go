@@ -102,6 +102,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "help", "--help", "-h":
 		printUsage(stdout)
 		return 0
+	case "project":
+		_, _ = fmt.Fprintf(stderr, "unknown command %q — did you mean \"flapboard projects\"?\n\n", cmd)
+		printUsage(stderr)
+		return 2
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
 		printUsage(stderr)
@@ -130,7 +134,7 @@ Host / admin commands:
 
 Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   adopt      Register a new project with searchable metadata (optionally pulling from inbox)
-  projects   List/search projects (or 'projects update <slug>' to enrich metadata)
+  projects   List/search projects ('projects show <slug>', 'projects update <slug>')
   file       Create a new ticket
   survey     Create a targeted feedback survey (--to, --to-topic, --to-all)
   comment    Add a comment/reply (--reply-to, --to, or inline @project), or 'comment resolve|reopen'
@@ -1816,6 +1820,9 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdProjects(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "show" {
+		return cmdProjectShow(args[1:], stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "update" {
 		return cmdProjectUpdate(args[1:], stdout, stderr)
 	}
@@ -1866,6 +1873,100 @@ func cmdProjects(args []string, stdout, stderr io.Writer) error {
 			p.Slug, p.EffectiveType(), p.EffectivePrefix(), p.OpenCount, p.TotalCount, strings.Join(p.Keywords, ","), p.Description)
 	}
 	return tw.Flush()
+}
+
+func cmdProjectShow(args []string, stdout, stderr io.Writer) error {
+	slug, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New("usage: flapboard projects show <slug>")
+	}
+	fs := flag.NewFlagSet("projects show", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if slug == "" && fs.NArg() > 0 {
+		slug = fs.Arg(0)
+	}
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		return errors.New("project slug is required")
+	}
+
+	c, err := newClient(*baseURL, *token, "")
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Projects []model.ProjectSummary `json:"projects"`
+	}
+	if err := c.doJSON(http.MethodGet, "/v1/projects", nil, "", &resp); err != nil {
+		return err
+	}
+	var found *model.ProjectSummary
+	for i := range resp.Projects {
+		if strings.EqualFold(resp.Projects[i].Slug, slug) {
+			found = &resp.Projects[i]
+			break
+		}
+	}
+	if found == nil {
+		return fmt.Errorf("project %q not found", slug)
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, found)
+	}
+
+	_, _ = fmt.Fprintf(stdout, "%s (%s | prefix %s)\n", found.Slug, found.EffectiveType(), found.EffectivePrefix())
+	if found.DisplayName != "" {
+		_, _ = fmt.Fprintf(stdout, "Name:        %s\n", found.DisplayName)
+	}
+	if found.Description != "" {
+		_, _ = fmt.Fprintf(stdout, "Description: %s\n", found.Description)
+	}
+	if found.Repo != "" {
+		_, _ = fmt.Fprintf(stdout, "Repo:        %s\n", found.Repo)
+	}
+	_, _ = fmt.Fprintf(stdout, "Tickets:     %d open / %d total\n", found.OpenCount, found.TotalCount)
+	if len(found.Kinds) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Kinds:       %s\n", strings.Join(found.Kinds, ", "))
+	}
+	if len(found.Keywords) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Keywords:    %s\n", strings.Join(found.Keywords, ", "))
+	}
+	if len(found.Topics) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Topics:      %s\n", strings.Join(found.Topics, ", "))
+	}
+	if len(found.Metadata) > 0 {
+		keys := make([]string, 0, len(found.Metadata))
+		for k := range found.Metadata {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		pairs := make([]string, 0, len(keys))
+		for _, k := range keys {
+			pairs = append(pairs, fmt.Sprintf("%s=%s", k, found.Metadata[k]))
+		}
+		_, _ = fmt.Fprintf(stdout, "Metadata:    %s\n", strings.Join(pairs, ", "))
+	}
+	if found.Sync != nil && found.Sync.GitHub != nil {
+		gh := found.Sync.GitHub
+		_, _ = fmt.Fprintf(stdout, "GitHub Sync: enabled=%v repo=%s issues=%v prs=%v\n",
+			gh.Enabled, gh.EffectiveRepo(found.Repo), gh.Issues, gh.PullRequests)
+	}
+	if found.BuiltIn {
+		_, _ = fmt.Fprintf(stdout, "Built-in:    true\n")
+	}
+	if !found.CreatedAt.IsZero() {
+		_, _ = fmt.Fprintf(stdout, "Created:     %s\n", found.CreatedAt.UTC().Format(time.RFC3339))
+	}
+	if !found.UpdatedAt.IsZero() {
+		_, _ = fmt.Fprintf(stdout, "Updated:     %s\n", found.UpdatedAt.UTC().Format(time.RFC3339))
+	}
+	return nil
 }
 
 func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {

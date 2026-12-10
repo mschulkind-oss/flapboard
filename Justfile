@@ -160,6 +160,9 @@ check: format lint test
 
 check-ci: lint-ci test
 
+check-fast: lint-ci
+    go test -short -race ./...
+
 format:
     go fmt ./...
 

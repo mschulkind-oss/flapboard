@@ -181,6 +181,9 @@ func seedLargeHub(tb testing.TB) (*Server, model.Ticket) {
 // TestWebScale1000Tickets verifies HTTP 200, Server-Timing headers, and scaleLatencyBudget
 // (<250ms under !race; <1500ms under -race) across key Web UI routes on a 20-project, 1,000-ticket, 3,000-comment hub.
 func TestWebScale1000Tickets(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 1,000-ticket scale test in -short mode")
+	}
 	srv, sampleTicket := seedLargeHub(t)
 	handler := srv.Handler()
 
