@@ -734,6 +734,96 @@ func (s *MarkdownStore) SetCommentResolved(ticketID, commentID, actor string, re
 	return t, target, nil
 }
 
+// UpdateComment atomically mutates a comment's fields and body on disk under the store mutex
+// (via temp file + rename) and bumps ticket.UpdatedAt.
+func (s *MarkdownStore) UpdateComment(ticketID, commentID string, mutate func(c *model.Comment) error) (model.Ticket, model.Comment, error) {
+	canonical, _, _, err := model.ParseTicketID(ticketID)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	wantID := model.NormalizeCommentID(commentID)
+	if wantID == "" {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: comment ID is required", ErrNotFound)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ticketDir, err := s.findTicketDirLocked(canonical)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	ticketPath := filepath.Join(ticketDir, "ticket.md")
+	t, err := readTicketMarkdown(ticketPath)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	commentsDir := filepath.Join(ticketDir, "comments")
+	entries, err := os.ReadDir(commentsDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: comment %q on %s", ErrNotFound, commentID, t.ID)
+		}
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	var targetPath string
+	var target model.Comment
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		cPath := filepath.Join(commentsDir, e.Name())
+		c, err := readCommentMarkdown(cPath)
+		if err != nil {
+			return model.Ticket{}, model.Comment{}, err
+		}
+		if c.ID == wantID || model.NormalizeCommentID(c.ID) == wantID {
+			targetPath = cPath
+			target = c
+			break
+		}
+	}
+	if targetPath == "" {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: comment %q on %s", ErrNotFound, commentID, t.ID)
+	}
+
+	origID, origTicketID, origCreatedAt := target.ID, target.TicketID, target.CreatedAt
+	if err := mutate(&target); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	target.ID = origID
+	target.TicketID = origTicketID
+	target.CreatedAt = origCreatedAt
+
+	if strings.TrimSpace(target.Body) == "" {
+		return model.Ticket{}, model.Comment{}, errors.New("comment body is required")
+	}
+	if len(target.Body) > model.MaxBodyBytes {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("comment body exceeds %d bytes", model.MaxBodyBytes)
+	}
+
+	cdata, err := marshalCommentMarkdown(target)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if err := writeFileAtomic(targetPath, cdata, 0o644); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	t.UpdatedAt = time.Now().UTC().Truncate(time.Second)
+	tdata, err := marshalTicketMarkdown(t)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if err := writeFileAtomic(ticketPath, tdata, 0o644); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	return t, target, nil
+}
+
 // SetTicketTimestamps atomically updates CreatedAt and UpdatedAt on an existing ticket.md.
 func (s *MarkdownStore) SetTicketTimestamps(id string, createdAt, updatedAt time.Time) error {
 	canonical, _, _, err := model.ParseTicketID(id)

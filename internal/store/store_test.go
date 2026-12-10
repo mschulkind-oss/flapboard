@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
@@ -302,5 +303,107 @@ func TestCommentExternalFieldsAndProjectSyncPersist(t *testing.T) {
 	g := re.Sync.GitHub
 	if g == nil || !g.Enabled || g.Repo != "o/r" || g.PollInterval != "30s" || g.RequireHumanApproval == nil || *g.RequireHumanApproval || p.Sync == nil {
 		t.Fatalf("project sync round-trip = %+v", g)
+	}
+}
+
+func TestUpdateCommentOutboxRoundTrip(t *testing.T) {
+	st, err := NewMarkdownStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "proj"}); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTicket(model.Ticket{
+		Project: "proj", Kind: "bug", Title: "Outbox", Reporter: "x",
+		ExternalRef: &model.ExternalRef{Adapter: "github", Key: "o/r#10", Kind: "issue"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldUpdated := tk.UpdatedAt.Add(-time.Minute)
+	if err := st.SetTicketTimestamps(tk.ID, tk.CreatedAt, oldUpdated); err != nil {
+		t.Fatal(err)
+	}
+
+	_, c1, err := st.AddCommentRecord(tk.ID, model.Comment{
+		Author:        "agent",
+		Body:          "draft reply",
+		Visibility:    model.VisibilityPublic,
+		ExternalState: model.ExternalStatePendingApproval,
+	}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reset ticket UpdatedAt back so we verify UpdateComment bumps it.
+	if err := st.SetTicketTimestamps(tk.ID, tk.CreatedAt, oldUpdated); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rejecting empty body must fail without modifying disk.
+	if _, _, err := st.UpdateComment(tk.ID, c1.ID, func(c *model.Comment) error {
+		c.Body = "   "
+		return nil
+	}); err == nil {
+		t.Fatal("expected error for empty comment body")
+	}
+
+	// Approve & edit transition.
+	updatedTicket, updatedComment, err := st.UpdateComment(tk.ID, c1.ID, func(c *model.Comment) error {
+		c.Body = "edited public reply"
+		c.Visibility = model.VisibilityPublic
+		c.ExternalState = model.ExternalStatePublished
+		c.ExternalID = "98765"
+		c.ExternalURL = "https://github.com/o/r/issues/10#issuecomment-98765"
+		c.ApprovedBy = "alice"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateComment: %v", err)
+	}
+	if !updatedTicket.UpdatedAt.After(oldUpdated) {
+		t.Fatalf("expected UpdatedAt > %v, got %v", oldUpdated, updatedTicket.UpdatedAt)
+	}
+	if updatedComment.Body != "edited public reply" ||
+		updatedComment.Visibility != model.VisibilityPublic ||
+		updatedComment.ExternalState != model.ExternalStatePublished ||
+		updatedComment.ExternalID != "98765" ||
+		updatedComment.ExternalURL != "https://github.com/o/r/issues/10#issuecomment-98765" ||
+		updatedComment.ApprovedBy != "alice" {
+		t.Fatalf("unexpected updated comment: %+v", updatedComment)
+	}
+
+	// Verify canonical Markdown round-trip from disk.
+	_, comments, err := st.GetTicket(tk.ID)
+	if err != nil || len(comments) != 1 {
+		t.Fatalf("GetTicket: %v len=%d", err, len(comments))
+	}
+	got := comments[0]
+	if got.Body != "edited public reply" ||
+		got.Visibility != model.VisibilityPublic ||
+		got.ExternalState != model.ExternalStatePublished ||
+		got.ExternalID != "98765" ||
+		got.ExternalURL != "https://github.com/o/r/issues/10#issuecomment-98765" ||
+		got.ApprovedBy != "alice" {
+		t.Fatalf("disk round-trip mismatch: %+v", got)
+	}
+
+	// Reject transition preserves body and marks visibility internal + external_state rejected.
+	if _, _, err := st.UpdateComment(tk.ID, c1.ID, func(c *model.Comment) error {
+		c.Visibility = model.VisibilityInternal
+		c.ExternalState = model.ExternalStateRejected
+		c.ExternalID = ""
+		c.ExternalURL = ""
+		c.ApprovedBy = ""
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateComment reject: %v", err)
+	}
+	_, comments, err = st.GetTicket(tk.ID)
+	if err != nil || len(comments) != 1 {
+		t.Fatalf("GetTicket after reject: %v len=%d", err, len(comments))
+	}
+	if comments[0].Visibility != model.VisibilityInternal || comments[0].ExternalState != model.ExternalStateRejected || comments[0].Body != "edited public reply" {
+		t.Fatalf("rejected round-trip mismatch: %+v", comments[0])
 	}
 }

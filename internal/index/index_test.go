@@ -874,3 +874,173 @@ func TestListAttentionPrefilterKeepsRelatedTickets(t *testing.T) {
 		}
 	}
 }
+
+func TestOutboxCommentsUpdateOrderAndReindexRecovery(t *testing.T) {
+	st, err := store.NewMarkdownStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	for _, slug := range []string{"alpha", "beta"} {
+		if _, err := st.AdoptProject(model.Project{Slug: slug}); err != nil {
+			t.Fatalf("AdoptProject(%s): %v", slug, err)
+		}
+	}
+	tkAlpha, err := st.CreateTicket(model.Ticket{
+		Project: "alpha", Kind: "bug", Title: "Alpha issue", Reporter: "r",
+		ExternalRef: &model.ExternalRef{Adapter: "github", Key: "o/a#1", Kind: "issue"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tkBeta, err := st.CreateTicket(model.Ticket{
+		Project: "beta", Kind: "pr", Title: "Beta PR", Reporter: "r",
+		ExternalRef: &model.ExternalRef{Adapter: "github", Key: "o/b#2", Kind: "pr"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	for _, slug := range []string{"alpha", "beta"} {
+		p, err := st.GetProject(slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := idx.UpsertProject(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := idx.UpsertTicketAndEvent(tkAlpha, model.Event{Type: "ticket.created", Project: "alpha", TicketID: tkAlpha.ID}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.UpsertTicketAndEvent(tkBeta, model.Event{Type: "ticket.created", Project: "beta", TicketID: tkBeta.ID}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Now().UTC().Truncate(time.Second)
+	addComment := func(tk model.Ticket, body, vis, state string, ts time.Time) model.Comment {
+		_, c, err := st.AddCommentRecord(tk.ID, model.Comment{
+			Author: "agent", Body: body, Visibility: vis, ExternalState: state,
+		}, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetCommentTimestamps(tk.ID, c.ID, ts, nil); err != nil {
+			t.Fatal(err)
+		}
+		c.CreatedAt = ts
+		if _, err := idx.AddCommentAndEvent(tk, c, model.Event{Type: "comment.created", Project: tk.Project, TicketID: tk.ID}, ""); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	// Older pending_approval on beta, newer failed on alpha, plus internal/published/rejected excluded.
+	cBetaPending := addComment(tkBeta, "beta pending oldest", model.VisibilityPublic, model.ExternalStatePendingApproval, t0.Add(-3*time.Minute))
+	_ = addComment(tkAlpha, "internal note", model.VisibilityInternal, "", t0.Add(-2*time.Minute))
+	cAlphaFailed := addComment(tkAlpha, "alpha failed originalword", model.VisibilityPublic, model.ExternalStateFailed, t0.Add(-1*time.Minute))
+	_ = addComment(tkAlpha, "already published", model.VisibilityPublic, model.ExternalStatePublished, t0)
+	_ = addComment(tkBeta, "rejected draft", model.VisibilityInternal, model.ExternalStateRejected, t0.Add(time.Minute))
+
+	outbox, err := idx.ListOutboxComments("")
+	if err != nil {
+		t.Fatalf("ListOutboxComments: %v", err)
+	}
+	if len(outbox) != 2 {
+		t.Fatalf("outbox len = %d, want 2: %+v", len(outbox), outbox)
+	}
+	if outbox[0].TicketID != tkBeta.ID || outbox[0].ID != cBetaPending.ID {
+		t.Fatalf("outbox[0] = %s/%s, want %s/%s", outbox[0].TicketID, outbox[0].ID, tkBeta.ID, cBetaPending.ID)
+	}
+	if outbox[1].TicketID != tkAlpha.ID || outbox[1].ID != cAlphaFailed.ID {
+		t.Fatalf("outbox[1] = %s/%s, want %s/%s", outbox[1].TicketID, outbox[1].ID, tkAlpha.ID, cAlphaFailed.ID)
+	}
+
+	scoped, err := idx.ListOutboxComments("alpha")
+	if err != nil {
+		t.Fatalf("ListOutboxComments(alpha): %v", err)
+	}
+	if len(scoped) != 1 || scoped[0].ID != cAlphaFailed.ID || scoped[0].TicketID != tkAlpha.ID {
+		t.Fatalf("scoped outbox = %+v", scoped)
+	}
+
+	// UpdateCommentAndEvent updates body, visibility/external fields, and FTS5.
+	tkAlphaUpdated, cAlphaPublished, err := st.UpdateComment(tkAlpha.ID, cAlphaFailed.ID, func(c *model.Comment) error {
+		c.Body = "alpha published replacementword"
+		c.Visibility = model.VisibilityPublic
+		c.ExternalState = model.ExternalStatePublished
+		c.ExternalID = "444"
+		c.ExternalURL = "https://github.com/o/a/issues/1#issuecomment-444"
+		c.ApprovedBy = "human"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("store.UpdateComment: %v", err)
+	}
+	if _, err := idx.UpdateCommentAndEvent(tkAlphaUpdated, cAlphaPublished, model.Event{Type: "comment.published", Project: "alpha", TicketID: tkAlpha.ID}); err != nil {
+		t.Fatalf("UpdateCommentAndEvent: %v", err)
+	}
+
+	if hits, err := idx.SearchTickets("replacementword", ListFilter{}); err != nil || len(hits) != 1 || hits[0].Ticket.ID != tkAlpha.ID {
+		t.Fatalf("FTS5 search for replacementword = %+v err=%v", hits, err)
+	}
+	if hits, err := idx.SearchTickets("originalword", ListFilter{}); err != nil || len(hits) != 0 {
+		t.Fatalf("FTS5 search for stale originalword = %+v err=%v", hits, err)
+	}
+
+	gotAlpha, err := idx.GetComment(tkAlpha.ID, cAlphaFailed.ID)
+	if err != nil {
+		t.Fatalf("GetComment: %v", err)
+	}
+	if gotAlpha.ExternalState != model.ExternalStatePublished || gotAlpha.ExternalID != "444" || gotAlpha.ExternalURL != "https://github.com/o/a/issues/1#issuecomment-444" || gotAlpha.ApprovedBy != "human" {
+		t.Fatalf("GetComment after update = %+v", gotAlpha)
+	}
+
+	// Outbox now only has beta's pending_approval comment.
+	outbox, err = idx.ListOutboxComments("")
+	if err != nil || len(outbox) != 1 || outbox[0].ID != cBetaPending.ID {
+		t.Fatalf("outbox after publish = %+v err=%v", outbox, err)
+	}
+
+	// Reindex into a fresh ephemeral SQLite DB from canonical Markdown and verify recovery.
+	idx2, err := Open(filepath.Join(t.TempDir(), "rebuilt.db"))
+	if err != nil {
+		t.Fatalf("Open rebuilt: %v", err)
+	}
+	defer func() { _ = idx2.Close() }()
+
+	projects, err := st.ListProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundles, err := st.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := idx2.Rebuild(projects, bundles); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+
+	rebuiltAlpha, err := idx2.GetComment(tkAlpha.ID, cAlphaFailed.ID)
+	if err != nil {
+		t.Fatalf("rebuilt GetComment: %v", err)
+	}
+	if rebuiltAlpha.Body != "alpha published replacementword" ||
+		rebuiltAlpha.Visibility != model.VisibilityPublic ||
+		rebuiltAlpha.ExternalState != model.ExternalStatePublished ||
+		rebuiltAlpha.ExternalID != "444" ||
+		rebuiltAlpha.ExternalURL != "https://github.com/o/a/issues/1#issuecomment-444" ||
+		rebuiltAlpha.ApprovedBy != "human" {
+		t.Fatalf("rebuilt comment mismatch = %+v", rebuiltAlpha)
+	}
+
+	rebuiltOutbox, err := idx2.ListOutboxComments("")
+	if err != nil || len(rebuiltOutbox) != 1 || rebuiltOutbox[0].TicketID != tkBeta.ID || rebuiltOutbox[0].ID != cBetaPending.ID {
+		t.Fatalf("rebuilt outbox = %+v err=%v", rebuiltOutbox, err)
+	}
+}

@@ -324,6 +324,14 @@ const (
 	VisibilityPublic   = "public"
 )
 
+// Comment external state values.
+const (
+	ExternalStatePendingApproval = "pending_approval"
+	ExternalStatePublished       = "published"
+	ExternalStateRejected        = "rejected"
+	ExternalStateFailed          = "failed"
+)
+
 // EffectiveVisibility returns "internal" when Visibility is empty.
 func (c Comment) EffectiveVisibility() string {
 	if c.Visibility == "" {

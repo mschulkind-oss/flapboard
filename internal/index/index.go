@@ -713,7 +713,8 @@ func (idx *Index) AddCommentAndEvent(t model.Ticket, c model.Comment, ev model.E
 	return ev, nil
 }
 
-// UpdateCommentAndEvent updates a comment (e.g. resolved state) + ticket updated_at and appends an event.
+// UpdateCommentAndEvent updates a comment (e.g. resolved state, outbox state, or body) + ticket updated_at,
+// refreshes FTS5, and appends an event.
 func (idx *Index) UpdateCommentAndEvent(t model.Ticket, c model.Comment, ev model.Event) (model.Event, error) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -728,6 +729,13 @@ func (idx *Index) UpdateCommentAndEvent(t model.Ticket, c model.Comment, ev mode
 		return model.Event{}, err
 	}
 	if err := insertCommentTx(tx, c); err != nil {
+		return model.Event{}, err
+	}
+	comments, err := loadCommentsTx(tx, t.ID)
+	if err != nil {
+		return model.Event{}, err
+	}
+	if err := rebuildFTSTx(tx, t, comments); err != nil {
 		return model.Event{}, err
 	}
 	ev.Epoch = idx.epoch
@@ -2479,6 +2487,38 @@ func (idx *Index) ListCommentsForTickets(ticketIDs []string) (map[string][]model
 		out[c.TicketID] = append(out[c.TicketID], c)
 	}
 	return out, nil
+}
+
+// ListOutboxComments returns public comments in pending_approval or failed state ordered oldest-first.
+// When scopeProject is non-empty, results are restricted to tickets in that project.
+func (idx *Index) ListOutboxComments(scopeProject string) ([]model.Comment, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	query := `
+		SELECT c.id, c.ticket_id, c.parent_id, c.author, c.to_json, c.body,
+		       c.resolved, c.resolved_by, c.resolved_at, c.created_at,
+		       c.visibility, c.external_state, c.external_id, c.external_url, c.approved_by
+		FROM comments c
+		JOIN tickets t ON t.id = c.ticket_id
+		WHERE c.visibility = ? AND c.external_state IN (?, ?)`
+	args := []any{
+		model.VisibilityPublic,
+		model.ExternalStatePendingApproval,
+		model.ExternalStateFailed,
+	}
+	if scopeProject != "" {
+		query += ` AND t.project = ?`
+		args = append(args, scopeProject)
+	}
+	query += ` ORDER BY c.created_at ASC, c.ticket_id ASC, c.id ASC`
+
+	rows, err := idx.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanComments(rows)
 }
 
 // ActiveSurveyCount returns the number of active targeted surveys on managed boards.
