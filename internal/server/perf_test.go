@@ -53,8 +53,9 @@ func seedLargeHub(tb testing.TB) (*Server, model.Ticket) {
 
 	dir := tb.TempDir()
 	cfg := &config.Config{
-		StoreDir: filepath.Join(dir, "store"),
-		DBPath:   filepath.Join(dir, "flapboard.db"),
+		StoreDir:     filepath.Join(dir, "store"),
+		DBPath:       filepath.Join(dir, "flapboard.db"),
+		AllowedHosts: []string{"example.com"},
 	}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
 	if err != nil {

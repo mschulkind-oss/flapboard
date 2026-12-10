@@ -69,6 +69,14 @@ Web UI responses (`/`, `/surveys`, `/sidings`, `/external`, `/tickets/{id}`, sta
 - `X-Content-Type-Options: nosniff`
 - `Referrer-Policy: no-referrer`
 
+To prevent DNS rebinding, `flapboard serve` enforces a `Host` header allowlist by default: it permits loopback (`localhost`, `127.0.0.1`, `[::1]`), hosts derived from `bind_addr`/`bind_addrs` and `client_url`, and any additional entries in `allowed_hosts` in `config.yaml`, rejecting unexpected `Host` headers with `403 Forbidden`. When serving behind a reverse proxy or custom hostname (such as Tailscale MagicDNS), add those hostnames (or `host:port` values) to `allowed_hosts`:
+
+```yaml
+allowed_hosts:
+  - flapboard.tailnet.ts.net
+  - board.internal:8443
+```
+
 ### 2. Wire into `yolo-jail` workspaces (pack)
 
 This repository is a `yolo-jail` pack ([`pack.toml`](pack.toml), [`briefing/flapboard.md`](briefing/flapboard.md), [`skills/flapboard/SKILL.md`](skills/flapboard/SKILL.md)) using `via = "pack"`, so `yolo-jail` builds `flapboard` in a sealed build (no host binary required, works for both local and remote hubs):

@@ -266,7 +266,9 @@ func TestWebSurveysServerTimingHeader(t *testing.T) {
 		t.Fatalf("server.New: %v", err)
 	}
 	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/surveys", nil))
+	req := httptest.NewRequest(http.MethodGet, "/surveys", nil)
+	req.Host = "127.0.0.1"
+	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /surveys status = %d, want 200", rec.Code)
 	}

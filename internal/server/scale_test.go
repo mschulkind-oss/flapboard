@@ -220,7 +220,11 @@ func scaleGet(h http.Handler, path string) (string, int) {
 func newScaleHub(t *testing.T) (*hub.Hub, *index.Index, string, *store.MarkdownStore) {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
+	cfg := &config.Config{
+		StoreDir:     filepath.Join(dir, "store"),
+		DBPath:       filepath.Join(dir, "flapboard.db"),
+		AllowedHosts: []string{"example.com"},
+	}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)

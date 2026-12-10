@@ -52,6 +52,7 @@ type Server struct {
 	hub            *hub.Hub
 	opts           Options
 	tokens         []string
+	hostAllowlist  *config.HostAllowlist
 	web            *web.Renderer
 	mux            *http.ServeMux
 	logger         *slog.Logger
@@ -77,6 +78,7 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 		hub:           h,
 		opts:          opts,
 		tokens:        tokens,
+		hostAllowlist: h.Config().BuildHostAllowlist(),
 		web:           web.NewRenderer(opts.DevMode, opts.DevWebDir, web.WithLinkConfig(opts.LinkConfig), web.WithReadOnly(opts.ReadOnly)),
 		mux:           http.NewServeMux(),
 		logger:        opts.Logger,
@@ -105,16 +107,27 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// Handler returns the root http.Handler (wrapped with read-only guard and structured logging when configured).
+// Handler returns the root http.Handler (wrapped with Host allowlist, read-only guard, and structured logging when configured).
 func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
 	if s.opts.ReadOnly {
 		h = s.readOnlyMiddleware(h)
 	}
+	h = s.hostAllowlistMiddleware(h)
 	if s.logger != nil {
 		h = s.loggingMiddleware(h)
 	}
 	return h
+}
+
+func (s *Server) hostAllowlistMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.hostAllowlist.IsAllowed(r.Host) {
+			writeError(w, http.StatusForbidden, "forbidden_host", "host header not allowed")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) readOnlyMiddleware(next http.Handler) http.Handler {

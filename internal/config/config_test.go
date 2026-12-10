@@ -200,3 +200,116 @@ web_auth:
 		}
 	})
 }
+
+func TestHostAllowlist(t *testing.T) {
+	t.Run("nil config allows loopback only", func(t *testing.T) {
+		var nilCfg *Config
+		al := nilCfg.BuildHostAllowlist()
+
+		allowed := []string{
+			"localhost",
+			"localhost:8311",
+			"LOCALHOST:8311",
+			"127.0.0.1",
+			"127.0.0.1:54321",
+			"[::1]",
+			"[::1]:8311",
+		}
+		for _, h := range allowed {
+			if !al.IsAllowed(h) {
+				t.Errorf("IsAllowed(%q) = false, want true", h)
+			}
+		}
+
+		rejected := []string{
+			"",
+			" ",
+			" localhost",
+			"evil.com",
+			"evil.com:8311",
+			"localhost.evil.com",
+			"127.0.0.1.evil.com:8311",
+			"127.0.0.1:",
+			"127.0.0.1:notaport",
+			"127.0.0.1:+8311",
+			"127.0.0.1:0",
+			"127.0.0.1:65536",
+			"evil.com/@localhost",
+			"[::1",
+			"::1",
+			"0.0.0.0",
+		}
+		for _, h := range rejected {
+			if al.IsAllowed(h) {
+				t.Errorf("IsAllowed(%q) = true, want false", h)
+			}
+		}
+	})
+
+	t.Run("bind_addrs client_url and yaml allowed_hosts", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		yamlBody := `bind_addrs:
+  - 127.0.0.1:8311
+  - 100.64.10.20:8311
+  - "[fd7a:115c:a1e0::1]:8311"
+  - 0.0.0.0:8311
+  - ":8311"
+  - "[::]:8311"
+client_url: "https://flapboard.tail123.ts.net:8443"
+allowed_hosts:
+  - " board.internal "
+  - "proxy.internal:8443"
+  - "[fd7a::2]:8311"
+  - "fd7a::3"
+store_dir: store
+db_path: flapboard.db
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		al := loaded.BuildHostAllowlist()
+
+		allowed := []string{
+			"localhost:8311",
+			"127.0.0.1:8311",
+			"[::1]:8311",
+			"100.64.10.20",
+			"100.64.10.20:8311",
+			"[fd7a:115c:a1e0::1]",
+			"[fd7a:115c:a1e0::1]:8311",
+			"flapboard.tail123.ts.net",
+			"flapboard.tail123.ts.net:8443",
+			"board.internal",
+			"Board.Internal:9000",
+			"proxy.internal:8443",
+			"[fd7a::2]:8311",
+			"[fd7a::3]",
+			"[fd7a::3]:8311",
+		}
+		for _, h := range allowed {
+			if !al.IsAllowed(h) {
+				t.Errorf("IsAllowed(%q) = false, want true", h)
+			}
+		}
+
+		rejected := []string{
+			"0.0.0.0:8311",
+			"[::]:8311",
+			"proxy.internal",
+			"proxy.internal:9999",
+			"[fd7a::2]",
+			"[fd7a::2]:9999",
+			"evil.com",
+		}
+		for _, h := range rejected {
+			if al.IsAllowed(h) {
+				t.Errorf("IsAllowed(%q) = true, want false", h)
+			}
+		}
+	})
+}

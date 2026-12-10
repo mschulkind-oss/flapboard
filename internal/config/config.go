@@ -5,9 +5,12 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -30,6 +33,7 @@ type Config struct {
 	VantageURL        string                   `yaml:"vantage_url,omitempty"`
 	VantageDocPattern string                   `yaml:"vantage_doc_pattern,omitempty"`
 	AllowProjects     []string                 `yaml:"allow_projects,omitempty"`
+	AllowedHosts      []string                 `yaml:"allowed_hosts,omitempty"`
 	Tokens            []TokenEntry             `yaml:"tokens,omitempty"`
 	Projects          map[string]ProjectConfig `yaml:"projects,omitempty"`
 	WebAuth           WebAuthConfig            `yaml:"web_auth,omitempty"`
@@ -311,4 +315,177 @@ func MatchToken(candidate string, validTokens []string) bool {
 		}
 	}
 	return false
+}
+
+// HostAllowlist validates HTTP Host headers against loopback, configured bind/client hosts,
+// and optional config.yaml allowed_hosts entries to prevent DNS rebinding.
+type HostAllowlist struct {
+	hosts     map[string]struct{}
+	hostPorts map[string]struct{}
+}
+
+// BuildHostAllowlist compiles the Host header allowlist for c (safe on nil Config).
+func (c *Config) BuildHostAllowlist() *HostAllowlist {
+	al := &HostAllowlist{
+		hosts: map[string]struct{}{
+			"localhost": {},
+			"127.0.0.1": {},
+			"::1":       {},
+		},
+		hostPorts: make(map[string]struct{}),
+	}
+	if c == nil {
+		return al
+	}
+
+	addBindAddr := func(addr string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		if h, _, err := net.SplitHostPort(addr); err == nil {
+			al.addHost(h)
+			return
+		}
+		al.addHost(strings.TrimSuffix(strings.TrimPrefix(addr, "["), "]"))
+	}
+
+	for _, addr := range c.EffectiveBindAddrs() {
+		addBindAddr(addr)
+	}
+	addBindAddr(c.BindAddr)
+
+	if uStr := strings.TrimSpace(c.ClientURL); uStr != "" {
+		if u, err := url.Parse(uStr); err == nil && u.Hostname() != "" {
+			al.addHost(u.Hostname())
+		}
+	}
+
+	for _, raw := range c.AllowedHosts {
+		al.addEntry(raw)
+	}
+	return al
+}
+
+func (al *HostAllowlist) addHost(raw string) {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	if h == "" {
+		return
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsUnspecified() {
+		return
+	}
+	al.hosts[h] = struct{}{}
+}
+
+func (al *HostAllowlist) addEntry(raw string) {
+	entry := strings.TrimSpace(raw)
+	if entry == "" {
+		return
+	}
+	if strings.HasPrefix(entry, "[") {
+		end := strings.IndexByte(entry, ']')
+		if end <= 1 {
+			return
+		}
+		if end == len(entry)-1 {
+			al.addHost(entry[1:end])
+			return
+		}
+		h, p, err := net.SplitHostPort(entry)
+		if err == nil && h != "" && isValidPort(p) {
+			if ip := net.ParseIP(h); ip != nil && ip.IsUnspecified() {
+				return
+			}
+			al.hostPorts[net.JoinHostPort(strings.ToLower(h), p)] = struct{}{}
+		}
+		return
+	}
+	if ip := net.ParseIP(entry); ip != nil {
+		al.addHost(entry)
+		return
+	}
+	if strings.Contains(entry, ":") {
+		h, p, err := net.SplitHostPort(entry)
+		if err == nil && h != "" && isValidPort(p) {
+			if ip := net.ParseIP(h); ip != nil && ip.IsUnspecified() {
+				return
+			}
+			al.hostPorts[net.JoinHostPort(strings.ToLower(h), p)] = struct{}{}
+		}
+		return
+	}
+	al.addHost(entry)
+}
+
+// IsAllowed reports whether the HTTP Host header value is permitted by the allowlist.
+func (al *HostAllowlist) IsAllowed(rawHost string) bool {
+	if al == nil {
+		return false
+	}
+	hostname, port, ok := ParseHTTPHost(rawHost)
+	if !ok {
+		return false
+	}
+	if _, exists := al.hosts[hostname]; exists {
+		return true
+	}
+	if port != "" {
+		if _, exists := al.hostPorts[net.JoinHostPort(hostname, port)]; exists {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseHTTPHost validates and splits an HTTP Host header into lowercase hostname and optional port.
+func ParseHTTPHost(rawHost string) (hostname string, port string, ok bool) {
+	if rawHost == "" || strings.TrimSpace(rawHost) != rawHost {
+		return "", "", false
+	}
+	if strings.ContainsAny(rawHost, " \t\r\n/\\@?#") {
+		return "", "", false
+	}
+	if strings.HasPrefix(rawHost, "[") {
+		end := strings.IndexByte(rawHost, ']')
+		if end <= 1 {
+			return "", "", false
+		}
+		if end == len(rawHost)-1 {
+			h := rawHost[1:end]
+			if net.ParseIP(h) == nil {
+				return "", "", false
+			}
+			return strings.ToLower(h), "", true
+		}
+		if rawHost[end+1] != ':' {
+			return "", "", false
+		}
+		h, p, err := net.SplitHostPort(rawHost)
+		if err != nil || h == "" || !isValidPort(p) || net.ParseIP(h) == nil {
+			return "", "", false
+		}
+		return strings.ToLower(h), p, true
+	}
+	if strings.Contains(rawHost, ":") {
+		h, p, err := net.SplitHostPort(rawHost)
+		if err != nil || h == "" || !isValidPort(p) {
+			return "", "", false
+		}
+		return strings.ToLower(h), p, true
+	}
+	return strings.ToLower(rawHost), "", true
+}
+
+func isValidPort(p string) bool {
+	if len(p) == 0 || len(p) > 5 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535
 }

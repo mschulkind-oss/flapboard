@@ -2082,3 +2082,102 @@ func TestWebAuthTrustedTailscaleHeader(t *testing.T) {
 		}
 	})
 }
+
+func TestHostAllowlistHTTP(t *testing.T) {
+	dir := t.TempDir()
+	token := "fb_test_host_allowlist"
+	cfg := &config.Config{
+		BindAddr:     "127.0.0.1:8311",
+		BindAddrs:    []string{"127.0.0.1:8311", "100.64.10.20:8311"},
+		ClientURL:    "https://flapboard.tail123.ts.net",
+		AllowedHosts: []string{"board.internal", "proxy.internal:8443"},
+		StoreDir:     filepath.Join(dir, "store"),
+		DBPath:       filepath.Join(dir, "flapboard.db"),
+		Tokens:       []config.TokenEntry{{Name: "test", Value: token}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	srv, err := New(h, Options{HeartbeatInterval: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	sendWithHost := func(path, host, bearer string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Host = host
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do(%s, Host=%q): %v", path, host, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(body)
+	}
+
+	allowedHosts := []string{
+		"localhost:8311",
+		"127.0.0.1:8311",
+		"[::1]:8311",
+		"100.64.10.20:8311",
+		"flapboard.tail123.ts.net",
+		"board.internal",
+		"board.internal:8080",
+		"proxy.internal:8443",
+	}
+	for _, host := range allowedHosts {
+		if code, body := sendWithHost("/v1/health", host, ""); code != http.StatusOK {
+			t.Errorf("GET /v1/health Host=%q status=%d body=%s, want 200", host, code, body)
+		}
+		if code, body := sendWithHost("/", host, ""); code != http.StatusOK {
+			t.Errorf("GET / Host=%q status=%d body=%s, want 200", host, code, body)
+		}
+		if code, body := sendWithHost("/v1/tickets", host, token); code != http.StatusOK {
+			t.Errorf("GET /v1/tickets Host=%q status=%d body=%s, want 200", host, code, body)
+		}
+	}
+
+	rejectedHosts := []string{
+		"evil.com",
+		"evil.com:8311",
+		"localhost.evil.com",
+		"proxy.internal",
+		"proxy.internal:9999",
+		"example.com",
+	}
+	for _, host := range rejectedHosts {
+		for _, path := range []string{"/v1/health", "/", "/v1/tickets"} {
+			bearer := ""
+			if path == "/v1/tickets" {
+				bearer = token
+			}
+			code, body := sendWithHost(path, host, bearer)
+			if code != http.StatusForbidden {
+				t.Errorf("GET %s Host=%q status=%d body=%s, want 403", path, host, code, body)
+			}
+			if !strings.Contains(body, "forbidden_host") {
+				t.Errorf("GET %s Host=%q body=%q missing forbidden_host", path, host, body)
+			}
+		}
+	}
+}
