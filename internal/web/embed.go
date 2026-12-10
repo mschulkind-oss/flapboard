@@ -418,6 +418,9 @@ type RenderedCommentNode struct {
 	Depth    int
 	IsAuthor bool
 	IsOwner  bool
+	// External is true when the ticket is sourced from an external tracker, so the
+	// template shows explicit internal/public visibility labels.
+	External bool
 }
 
 // Renderer serves the embedded (or disk-reloaded in --dev) read-only Web UI.
@@ -679,6 +682,7 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		for _, n := range nodes {
 			author := strings.TrimSpace(n.Comment.Author)
 			out = append(out, &RenderedCommentNode{
+				External: t.ExternalRef != nil && t.ExternalRef.Adapter != "",
 				Comment:  n.Comment,
 				BodyHTML: r.RenderMarkdown(n.Comment.Body, lctx),
 				Children: buildRendered(n.Children),

@@ -113,6 +113,7 @@
             <div class="detail-id-row">
               <span class="ticket-id">{{.Ticket.ID}}</span>
               <span class="ticket-slug">{{.Ticket.Slug}}</span>
+              {{if .Ticket.ExternalBadge}}{{if .Ticket.ExternalRef.URL}}<a class="external-badge" href="{{.Ticket.ExternalRef.URL}}" rel="noopener noreferrer" title="{{.Ticket.ExternalRef.Key}}">{{.Ticket.ExternalBadge}}</a>{{else}}<span class="external-badge" title="{{.Ticket.ExternalRef.Key}}">{{.Ticket.ExternalBadge}}</span>{{end}}{{end}}
               {{if .SurveyStatus}}<span class="survey-pill">SURVEY</span>{{end}}
               {{if .FromSurvey}}
               <a href="/tickets/{{.FromSurvey.DisplayID}}" class="from-survey-pill" title="From Survey {{.FromSurvey.ID}}: {{.FromSurvey.Title}}">From Survey · {{.FromSurvey.ID}}</a>
@@ -745,11 +746,12 @@
 </html>
 {{define "commentNode"}}
 <div class="comment-thread{{if .Comment.Resolved}} comment-resolved{{end}}" id="comment-{{.Comment.ID}}">
-  <div class="comment">
+  <div class="comment{{if .External}}{{if eq .Comment.EffectiveVisibility "internal"}} comment-internal{{else}} comment-public{{end}}{{end}}">
     <div class="comment-head">
       <div class="comment-meta">
         <a href="#comment-{{.Comment.ID}}" id="{{.Comment.ID}}" class="comment-id">{{.Comment.ID}}</a>
         <strong>{{.Comment.Author}}</strong>
+        {{if .External}}{{if eq .Comment.EffectiveVisibility "internal"}}<span class="visibility-badge visibility-internal" title="Internal note — not visible on GitHub">Internal note</span>{{else}}<span class="visibility-badge visibility-public" title="Public GitHub comment">Public{{if .Comment.ExternalState}} · {{.Comment.ExternalState}}{{end}}</span>{{end}}{{end}}
         {{if .IsAuthor}}<span class="role-badge role-author" title="Original poster (ticket reporter)">OP</span>{{end}}
         {{if .IsOwner}}<span class="role-badge role-owner" title="Project owner">Owner</span>{{end}}
         {{range .Comment.To}}<span class="role-badge" title="Targeted project attention">@{{.}}</span>{{end}}

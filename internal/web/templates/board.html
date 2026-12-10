@@ -431,7 +431,7 @@
             <span class="cell-meta-col">
               <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
               <span class="cell-kind">
-                <span class="kind-chip">{{.Ticket.Kind}}</span>
+                <span class="kind-chip">{{.Ticket.Kind}}</span>{{if .Ticket.ExternalBadge}}<span class="external-badge" title="{{.Ticket.ExternalRef.Key}}">{{.Ticket.ExternalBadge}}</span>{{end}}
                 {{if gt .SurveyTotal 0}}
                 <span class="survey-pill" title="Survey: {{.SurveyResponded}}/{{.SurveyTotal}} responded">SURVEY <span class="survey-frac">{{.SurveyResponded}}/{{.SurveyTotal}}</span></span>
                 {{end}}
@@ -498,7 +498,7 @@
           <span class="cell-meta-col">
             <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
             <span class="cell-kind">
-              <span class="kind-chip">{{.Ticket.Kind}}</span>
+              <span class="kind-chip">{{.Ticket.Kind}}</span>{{if .Ticket.ExternalBadge}}<span class="external-badge" title="{{.Ticket.ExternalRef.Key}}">{{.Ticket.ExternalBadge}}</span>{{end}}
               {{if gt .SurveyTotal 0}}
               <span class="survey-pill" title="Survey: {{.SurveyResponded}}/{{.SurveyTotal}} responded">SURVEY <span class="survey-frac">{{.SurveyResponded}}/{{.SurveyTotal}}</span></span>
               {{end}}
@@ -557,7 +557,7 @@
             <span class="cell-meta-col">
               <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
               <span class="cell-kind">
-                <span class="kind-chip">{{.Ticket.Kind}}</span>
+                <span class="kind-chip">{{.Ticket.Kind}}</span>{{if .Ticket.ExternalBadge}}<span class="external-badge" title="{{.Ticket.ExternalRef.Key}}">{{.Ticket.ExternalBadge}}</span>{{end}}
                 {{if gt .SurveyTotal 0}}
                 <span class="survey-pill" title="Survey: {{.SurveyResponded}}/{{.SurveyTotal}} responded">SURVEY <span class="survey-frac">{{.SurveyResponded}}/{{.SurveyTotal}}</span></span>
                 {{end}}

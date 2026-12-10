@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/server"
 	"github.com/mschulkind-oss/flapboard/internal/store"
+	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
@@ -309,6 +311,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	if *readOnly {
 		go watchStoreReadOnly(ctx, cfg.StoreDir, h, logger)
 	}
+	startGitHubSync(ctx, h, *readOnly, githubsync.ExecRunner{}, stderr)
 
 	for _, ln := range listeners {
 		_, _ = fmt.Fprintf(stdout, "flapboard listening on http://%s (store=%s, web_ui=%v, dev=%v)\n",
@@ -316,6 +319,18 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	}
 
 	return serveListeners(ctx, listeners, srv.Handler())
+}
+
+// startGitHubSync launches the inbound GitHub poller. The host daemon is the only sync
+// writer, so it never starts under --read-only. It reports whether the poller was started.
+func startGitHubSync(ctx context.Context, h *hub.Hub, readOnly bool, runner githubsync.Runner, stderr io.Writer) bool {
+	if readOnly {
+		return false
+	}
+	syncer := githubsync.New(h, log.New(stderr, "", log.LstdFlags))
+	syncer.Runner = runner
+	go syncer.Run(ctx)
+	return true
 }
 
 func validateTrustActorBindAddrs(trustActor bool, bindAddrs []string) error {
@@ -1381,6 +1396,9 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	}
 
 	_, _ = fmt.Fprintf(stdout, "%s [%s | %s | %s]\n", detail.DisplayID, strings.ToUpper(detail.Status), detail.Kind, detail.Priority)
+	if banner := externalBanner(detail.ExternalRef); banner != "" {
+		_, _ = fmt.Fprintln(stdout, banner)
+	}
 	_, _ = fmt.Fprintf(stdout, "Title:    %s\n", detail.Title)
 	_, _ = fmt.Fprintf(stdout, "Project:  %s\n", detail.Project)
 	_, _ = fmt.Fprintf(stdout, "Reporter: %s\n", detail.Reporter)
@@ -1427,6 +1445,7 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	}
 	if *showComments && len(detail.Comments) > 0 {
 		_, _ = fmt.Fprintf(stdout, "\n--- Discussion (%d) ---\n", len(detail.Comments))
+		external := detail.IsGitHub()
 		var renderNodes func(nodes []*model.CommentNode)
 		renderNodes = func(nodes []*model.CommentNode) {
 			for _, n := range nodes {
@@ -1444,6 +1463,9 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 						badge = " [RESOLVED]"
 					}
 				}
+				if vis := commentVisibilityBadge(cm, external); vis != "" {
+					badge = " " + vis + badge
+				}
 				_, _ = fmt.Fprintf(stdout, "\n%s[%s] %s (%s)%s:\n", prefix, cm.ID, cm.Author, cm.CreatedAt.UTC().Format(time.RFC3339), badge)
 				bodyIndent := indent + "  "
 				if n.Depth == 0 {
@@ -1458,6 +1480,35 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 		renderNodes(model.BuildCommentTree(detail.Comments))
 	}
 	return nil
+}
+
+// externalBanner returns the "[EXTERNAL: github owner/repo#N]" banner for externally-sourced tickets.
+func externalBanner(ref *model.ExternalRef) string {
+	if ref == nil || ref.Adapter == "" {
+		return ""
+	}
+	b := fmt.Sprintf("[EXTERNAL: %s %s]", ref.Adapter, ref.Key)
+	if ref.Kind != "" {
+		b += " (" + ref.Kind + ")"
+	}
+	if ref.URL != "" {
+		b += " " + ref.URL
+	}
+	return b
+}
+
+// commentVisibilityBadge returns [INTERNAL] / [PUBLIC · STATE] for comments on external tickets.
+func commentVisibilityBadge(c model.Comment, external bool) string {
+	if !external {
+		return ""
+	}
+	if c.EffectiveVisibility() != model.VisibilityPublic {
+		return "[INTERNAL]"
+	}
+	if c.ExternalState != "" {
+		return "[PUBLIC · " + strings.ToUpper(strings.ReplaceAll(c.ExternalState, "_", " ")) + "]"
+	}
+	return "[PUBLIC]"
 }
 
 func cmdList(args []string, stdout, stderr io.Writer) error {
