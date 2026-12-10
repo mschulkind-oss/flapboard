@@ -70,8 +70,8 @@ func TestPackTOML(t *testing.T) {
 	if got, _ := envVars["FLAPBOARD_URL"].(string); got != "http://{listen}" {
 		t.Fatalf("pack.toml [env.vars].FLAPBOARD_URL = %q, want %q", got, "http://{listen}")
 	}
-	if got, _ := envVars["FLAPBOARD_TOKEN"].(string); got != "{caller_token}" {
-		t.Fatalf("pack.toml [env.vars].FLAPBOARD_TOKEN = %q, want %q", got, "{caller_token}")
+	if _, hasToken := envVars["FLAPBOARD_TOKEN"]; hasToken {
+		t.Fatalf("pack.toml [env.vars] must not set FLAPBOARD_TOKEN (host http_proxy injects bearer auth without entering jail)")
 	}
 }
 
@@ -129,8 +129,8 @@ func TestFlapboardLoopholeTOML(t *testing.T) {
 		t.Fatalf("[http_proxy].listen = %#v, want %q", hp["listen"], "127.0.0.1:8311")
 	}
 	callerToken, ok := hp["caller_token"].(bool)
-	if !ok || !callerToken {
-		t.Fatalf("[http_proxy].caller_token = %#v, want true", hp["caller_token"])
+	if !ok || callerToken {
+		t.Fatalf("[http_proxy].caller_token = %#v, want false", hp["caller_token"])
 	}
 	if _, hasHeaders := hp["headers"]; hasHeaders {
 		t.Fatalf("[http_proxy] must not define headers (cross-workspace ticketing must stay unrestricted)")
