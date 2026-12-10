@@ -258,3 +258,17 @@ func TestWebPerfLoggingVerboseAndSlow(t *testing.T) {
 	assertWebPerfFields(t, slowRecs[0], "/")
 	assertWebPerfFields(t, slowRecs[1], "/tickets/{id}")
 }
+
+func TestWebSurveysServerTimingHeader(t *testing.T) {
+	h, _ := newPerfTestHub(t)
+	srv, err := New(h, Options{HeartbeatInterval: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/surveys", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /surveys status = %d, want 200", rec.Code)
+	}
+	assertServerTimingHeader(t, rec.Header().Get("Server-Timing"))
+}

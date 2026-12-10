@@ -597,8 +597,8 @@ func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "12" {
-		t.Fatalf("schema_version = %q err=%v, want 12", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "13" {
+		t.Fatalf("schema_version = %q err=%v, want 13", ver, err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	tk := model.Ticket{
@@ -645,5 +645,232 @@ func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
 	defer func() { _ = idx2.Close() }()
 	if _, err := idx2.FindTicketByExternalRef("github", "o/r#5"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("v11 reset should drop rows, err = %v", err)
+	}
+}
+
+func TestCommentCountsForTicketsScoped(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer idx.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := idx.UpsertProject(model.Project{Slug: "tillr", DisplayName: "Tillr", IDPrefix: "TILLR", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+	mk := func(n int) model.Ticket {
+		return model.Ticket{ID: model.FormatTicketID("tillr", n), Slug: "t", Project: "tillr", Kind: "bug", Status: "open", Title: "t", Priority: "normal", Reporter: "r", CreatedAt: now, UpdatedAt: now}
+	}
+	for n := 1; n <= 3; n++ {
+		tk := mk(n)
+		ev := model.Event{Type: "ticket.created", Project: "tillr", TicketID: tk.ID, Actor: "r"}
+		if _, err := idx.UpsertTicketAndEvent(tk, ev, ""); err != nil {
+			t.Fatalf("UpsertTicketAndEvent: %v", err)
+		}
+	}
+	tk1 := mk(1)
+	for _, cid := range []string{"c1", "c2"} {
+		c := model.Comment{ID: cid, TicketID: tk1.ID, Author: "a", Body: "b", CreatedAt: now}
+		if _, err := idx.AddCommentAndEvent(tk1, c, model.Event{Type: "comment.added", Project: "tillr", TicketID: tk1.ID, Actor: "a"}, ""); err != nil {
+			t.Fatalf("AddCommentAndEvent: %v", err)
+		}
+	}
+	if got, err := idx.CommentCountsForTickets(nil); err != nil || len(got) != 0 {
+		t.Fatalf("empty ids = %v, %v; want empty map", got, err)
+	}
+	got, err := idx.CommentCountsForTickets([]string{"TILLR-1", "TILLR-2"})
+	if err != nil {
+		t.Fatalf("CommentCountsForTickets: %v", err)
+	}
+	if got["TILLR-1"] != 2 || len(got) != 1 {
+		t.Fatalf("counts = %v, want only TILLR-1:2 (zero-comment tickets absent)", got)
+	}
+	// More IDs than one SQL chunk must still work.
+	many := make([]string, 0, sqlInChunk*2+1)
+	for i := 0; i < sqlInChunk*2; i++ {
+		many = append(many, "NONE-"+strings.Repeat("x", 1)+string(rune('a'+i%26)))
+	}
+	many = append(many, "TILLR-1")
+	if got, err := idx.CommentCountsForTickets(many); err != nil || got["TILLR-1"] != 2 {
+		t.Fatalf("chunked counts = %v, %v", got, err)
+	}
+	// Attention with no candidates (all duty projects have none) must not error.
+	if _, err := idx.ListAttention([]string{"nobody"}, false); err != nil {
+		t.Fatalf("ListAttention: %v", err)
+	}
+}
+
+func TestFlowStatsExcludesExternalBoardsInGlobalView(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer idx.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, p := range []model.Project{
+		{Slug: "tillr", DisplayName: "Tillr", IDPrefix: "TILLR", CreatedAt: now, UpdatedAt: now},
+		{Slug: "podman", Type: model.BoardTypeExternal, DisplayName: "Podman", IDPrefix: "PODMAN", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := idx.UpsertProject(p); err != nil {
+			t.Fatalf("UpsertProject: %v", err)
+		}
+	}
+	for i, proj := range []string{"tillr", "podman", "podman"} {
+		tk := model.Ticket{ID: model.FormatTicketID(proj, i+1), Slug: "t", Project: proj, Kind: "bug", Status: "open", Title: "t", Priority: "high", Reporter: "project:tillr/agent", CreatedAt: now, UpdatedAt: now}
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: proj, TicketID: tk.ID, Actor: "r"}, ""); err != nil {
+			t.Fatalf("UpsertTicketAndEvent: %v", err)
+		}
+	}
+	global, err := idx.FlowStats("", "24h")
+	if err != nil {
+		t.Fatalf("FlowStats: %v", err)
+	}
+	if global.Total != 1 || global.Open != 1 || global.BugOpen != 1 || global.HighUrgent != 1 || global.CreatedInWindow != 1 {
+		t.Fatalf("global stats = %+v, want only the managed ticket", global)
+	}
+	if len(global.WaitingMost) != 0 {
+		t.Fatalf("WaitingMost = %v, want none (same-project reporter)", global.WaitingMost)
+	}
+	ext, err := idx.FlowStats("podman", "24h")
+	if err != nil {
+		t.Fatalf("FlowStats: %v", err)
+	}
+	if ext.Total != 2 || len(ext.WaitingMost) != 1 || ext.WaitingMost[0].Project != "tillr" || ext.WaitingMost[0].OpenWaiting != 2 {
+		t.Fatalf("podman stats = %+v", ext)
+	}
+}
+
+func TestCachedAggregatesInvalidateOnWrite(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer idx.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := idx.UpsertProject(model.Project{Slug: "tillr", DisplayName: "Tillr", IDPrefix: "TILLR", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+	put := func(n int, status string) {
+		tk := model.Ticket{ID: model.FormatTicketID("tillr", n), Slug: "t", Project: "tillr", Kind: "bug", Status: status, Title: "t", Priority: "normal", Reporter: "project:other/agent", CreatedAt: now, UpdatedAt: now}
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "tillr", TicketID: tk.ID, Actor: "r"}, ""); err != nil {
+			t.Fatalf("UpsertTicketAndEvent: %v", err)
+		}
+	}
+	summary := func() (open, total int) {
+		sums, err := idx.ListProjectSummaries()
+		if err != nil {
+			t.Fatalf("ListProjectSummaries: %v", err)
+		}
+		for _, s := range sums {
+			if s.Slug == "tillr" {
+				return s.OpenCount, s.TotalCount
+			}
+		}
+		t.Fatal("tillr summary missing")
+		return
+	}
+	if o, n := summary(); o != 0 || n != 0 {
+		t.Fatalf("empty summary = %d/%d", o, n)
+	}
+	put(1, "open")
+	if o, n := summary(); o != 1 || n != 1 {
+		t.Fatalf("after first write summary = %d/%d, want 1/1 (stale cache)", o, n)
+	}
+	put(1, "resolved") // status change on the same ticket
+	put(2, "open")
+	if o, n := summary(); o != 1 || n != 2 {
+		t.Fatalf("after status change summary = %d/%d, want 1/2", o, n)
+	}
+	out, err := idx.OutgoingCounts()
+	if err != nil {
+		t.Fatalf("OutgoingCounts: %v", err)
+	}
+	if got := out["other"]; got != [2]int{1, 2} {
+		t.Fatalf("OutgoingCounts[other] = %v, want [1 2]", got)
+	}
+	put(3, "open")
+	if out, _ = idx.OutgoingCounts(); out["other"] != [2]int{2, 3} {
+		t.Fatalf("OutgoingCounts after write = %v, want [2 3]", out["other"])
+	}
+	slugs, err := idx.ListProjects()
+	if err != nil || len(slugs) != 2 || slugs[0] != model.InboxProject || slugs[1] != "tillr" {
+		t.Fatalf("ListProjects = %v, %v", slugs, err)
+	}
+}
+
+func TestListTicketsMultiStatusLimitMergesByUpdatedAt(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer idx.Close()
+	base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	if err := idx.UpsertProject(model.Project{Slug: "tillr", DisplayName: "Tillr", IDPrefix: "TILLR", CreatedAt: base, UpdatedAt: base}); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+	statuses := []string{"open", "resolved", "triaged", "closed", "open"}
+	for i, st := range statuses {
+		ts := base.Add(time.Duration(i) * time.Minute)
+		tk := model.Ticket{ID: model.FormatTicketID("tillr", i+1), Slug: "t", Project: "tillr", Kind: "bug", Status: st, Title: "t", Priority: "normal", Reporter: "u", CreatedAt: ts, UpdatedAt: ts}
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "tillr", TicketID: tk.ID, Actor: "r"}, ""); err != nil {
+			t.Fatalf("UpsertTicketAndEvent: %v", err)
+		}
+	}
+	got, err := idx.ListTickets(ListFilter{Statuses: []string{"open", "triaged", "resolved", "open"}, Limit: 3})
+	if err != nil {
+		t.Fatalf("ListTickets: %v", err)
+	}
+	var ids []string
+	for _, tk := range got {
+		ids = append(ids, tk.ID)
+	}
+	want := []string{model.FormatTicketID("tillr", 5), model.FormatTicketID("tillr", 3), model.FormatTicketID("tillr", 2)}
+	if len(ids) != 3 || ids[0] != want[0] || ids[1] != want[1] || ids[2] != want[2] {
+		t.Fatalf("ids = %v, want %v", ids, want)
+	}
+}
+
+func TestListAttentionPrefilterKeepsRelatedTickets(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer idx.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, slug := range []string{"alpha", "beta", "gamma"} {
+		if err := idx.UpsertProject(model.Project{Slug: slug, DisplayName: slug, IDPrefix: model.ProjectPrefix(slug), CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatalf("UpsertProject: %v", err)
+		}
+	}
+	put := func(tk model.Ticket) {
+		tk.Slug, tk.Kind, tk.Priority, tk.CreatedAt, tk.UpdatedAt = "t", "bug", "normal", now, now
+		if tk.Status == "needs_info" {
+			tk.UpdatedAt = now.Add(time.Minute) // after the reporter's creation watermark
+		}
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: tk.Project, TicketID: tk.ID, Actor: "r"}, ""); err != nil {
+			t.Fatalf("UpsertTicketAndEvent: %v", err)
+		}
+	}
+	put(model.Ticket{ID: "BETA-1", Project: "beta", Status: "open", Title: "own board", Reporter: "project:gamma/agent"})              // beta's own incoming
+	put(model.Ticket{ID: "GAMMA-1", Project: "gamma", Status: "open", Title: "ping @beta please", Reporter: "project:gamma/agent"})    // mention
+	put(model.Ticket{ID: "GAMMA-2", Project: "gamma", Status: "open", Title: "unrelated", Reporter: "project:gamma/agent"})            // unrelated
+	put(model.Ticket{ID: "ALPHA-1", Project: "alpha", Status: "needs_info", Title: "waiting on beta", Reporter: "project:beta/agent"}) // needs_info reporter
+	put(model.Ticket{ID: "GAMMA-3", Project: "gamma", Status: "resolved", Title: "done", Reporter: "project:gamma/agent"})             // terminal
+	items, err := idx.ListAttention([]string{"beta"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention: %v", err)
+	}
+	got := map[string]string{}
+	for _, it := range items {
+		got[it.TicketID] = it.Reason
+	}
+	want := map[string]string{"BETA-1": "incoming_open", "GAMMA-1": "targeted_ticket", "ALPHA-1": "needs_info_waiting"}
+	if len(got) != len(want) {
+		t.Fatalf("attention = %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("attention = %v, want %v", got, want)
+		}
 	}
 }

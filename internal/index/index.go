@@ -143,6 +143,103 @@ type Index struct {
 	db    *sql.DB
 	mu    sync.RWMutex
 	epoch string
+
+	aggMu    sync.Mutex
+	aggStamp string
+	aggTotal []countRow // (project, status) ticket counts
+	aggRep   []countRow // (project, normalized project reporter, status) ticket counts
+}
+
+// countRow is one GROUP BY result row for the cached ticket aggregates.
+type countRow struct {
+	project  string
+	reporter string
+	status   string
+	n        int
+}
+
+// aggStampLocked identifies the current database content: total_changes() advances on
+// every write through this connection and data_version on writes from any other, so a
+// cached aggregate keyed on it can never be stale. Caller holds aggMu.
+func (idx *Index) aggStampLocked() (string, error) {
+	var changes, version int64
+	if err := idx.db.QueryRow(`SELECT total_changes()`).Scan(&changes); err != nil {
+		return "", err
+	}
+	if err := idx.db.QueryRow(`PRAGMA data_version`).Scan(&version); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d/%d", changes, version), nil
+}
+
+// statusCounts returns ticket counts per (project, status). The full-corpus scan runs
+// once per database change; repeated reads (board, surveys, flow stats) share the result.
+func (idx *Index) statusCounts() ([]countRow, error) {
+	idx.aggMu.Lock()
+	defer idx.aggMu.Unlock()
+	stamp, err := idx.aggStampLocked()
+	if err != nil {
+		return nil, err
+	}
+	if idx.aggTotal != nil && idx.aggStamp == stamp {
+		return idx.aggTotal, nil
+	}
+	rows, err := idx.db.Query(`SELECT project, status, COUNT(*) FROM tickets GROUP BY project, status`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []countRow{}
+	for rows.Next() {
+		var r countRow
+		if err := rows.Scan(&r.project, &r.status, &r.n); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	idx.aggTotal = out
+	idx.aggRep = nil
+	idx.aggStamp = stamp
+	return out, nil
+}
+
+// reporterCounts returns ticket counts per (project, lower-cased trimmed reporter, status)
+// for tickets filed by a project: reporter. Cached like statusCounts.
+func (idx *Index) reporterCounts() ([]countRow, error) {
+	idx.aggMu.Lock()
+	defer idx.aggMu.Unlock()
+	stamp, err := idx.aggStampLocked()
+	if err != nil {
+		return nil, err
+	}
+	if idx.aggRep != nil && idx.aggStamp == stamp {
+		return idx.aggRep, nil
+	}
+	rows, err := idx.db.Query(`SELECT project, LOWER(TRIM(reporter)), status, COUNT(*) FROM tickets WHERE LOWER(TRIM(reporter)) >= 'project:' AND LOWER(TRIM(reporter)) < 'project;' GROUP BY project, LOWER(TRIM(reporter)), status`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []countRow{}
+	for rows.Next() {
+		var r countRow
+		if err := rows.Scan(&r.project, &r.reporter, &r.status, &r.n); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if idx.aggStamp != stamp {
+		idx.aggTotal = nil
+	}
+	idx.aggRep = out
+	idx.aggStamp = stamp
+	return out, nil
 }
 
 // Open initializes or opens the SQLite index at dbPath.
@@ -163,6 +260,9 @@ func Open(dbPath string) (*Index, error) {
 		PRAGMA journal_mode=WAL;
 		PRAGMA busy_timeout=5000;
 		PRAGMA foreign_keys=ON;
+		-- 64 MiB page cache: the default (~2 MiB) re-reads pages from the OS on every
+		-- large scan, which dominates board/flow-stats latency at 100k+ tickets.
+		PRAGMA cache_size=-65536;
 	`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("configure sqlite pragmas: %w", err)
@@ -234,7 +334,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "12"
+	const targetSchemaVersion = "13"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -299,6 +399,17 @@ func (idx *Index) initSchema() error {
 	-- Covering indexes for board listings, flow/summary counts, and comment counts.
 	CREATE INDEX IF NOT EXISTS idx_tickets_proj_status_updated ON tickets(project, status, updated_at DESC, id DESC);
 	CREATE INDEX IF NOT EXISTS idx_tickets_updated ON tickets(updated_at DESC, id DESC);
+	-- Range/candidate scans: FlowStats windows and ListAttention active-ticket lookups.
+	-- Narrow (project, status) index: per-project/status counts scan far fewer pages than the wide listing index.
+	CREATE INDEX IF NOT EXISTS idx_tickets_proj_status ON tickets(project, status);
+	CREATE INDEX IF NOT EXISTS idx_tickets_active ON tickets(project, priority, kind) WHERE status IN ('open','triaged','in_progress','needs_info');
+	-- Covering index over every column ListAttention's candidate prefilter reads, so scanning the
+	-- (small) active set never touches wide ticket rows.
+	CREATE INDEX IF NOT EXISTS idx_tickets_attention_cand ON tickets(project, reporter, targets_json, watchers_json, title, body, topics_json, id) WHERE status IN ('open','triaged','in_progress','needs_info');
+	CREATE INDEX IF NOT EXISTS idx_tickets_created ON tickets(created_at);
+	CREATE INDEX IF NOT EXISTS idx_tickets_surveys ON tickets(updated_at DESC, id DESC) WHERE targets_json != '[]' AND targets_json != '';
+	CREATE INDEX IF NOT EXISTS idx_tickets_reporter_norm ON tickets(LOWER(TRIM(reporter)), project, status);
+	CREATE INDEX IF NOT EXISTS idx_tickets_status_updated ON tickets(status, updated_at DESC, id DESC);
 
 	CREATE TABLE IF NOT EXISTS ticket_aliases (
 		alias TEXT PRIMARY KEY,
@@ -326,6 +437,8 @@ func (idx *Index) initSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_comments_ticket_id ON comments(ticket_id, created_at ASC);
 	CREATE INDEX IF NOT EXISTS idx_comments_external_id ON comments(ticket_id, external_id) WHERE external_id != '';
+	CREATE INDEX IF NOT EXISTS idx_comments_author ON comments(LOWER(TRIM(author)), ticket_id);
+	CREATE INDEX IF NOT EXISTS idx_comments_open_targeted ON comments(ticket_id) WHERE resolved = 0 AND to_json != '[]' AND to_json != '';
 
 	CREATE VIRTUAL TABLE IF NOT EXISTS tickets_fts USING fts5(
 		ticket_id UNINDEXED,
@@ -728,6 +841,40 @@ func (idx *Index) ListTickets(f ListFilter) ([]model.Ticket, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
+	// A multi-status IN list with a LIMIT makes SQLite sort every matching row
+	// (O(N) when most tickets are terminal). Query each status through the
+	// (status, updated_at DESC, id DESC) index with its own LIMIT and merge.
+	if f.Limit > 0 && len(f.Statuses) > 1 && len(f.Labels) == 0 && len(f.Topics) == 0 {
+		var merged []model.Ticket
+		seen := map[string]bool{}
+		for _, st := range f.Statuses {
+			if seen[st] {
+				continue
+			}
+			seen[st] = true
+			sub := f
+			sub.Statuses = []string{st}
+			part, err := idx.listTicketsLocked(sub)
+			if err != nil {
+				return nil, err
+			}
+			merged = append(merged, part...)
+		}
+		sort.SliceStable(merged, func(i, j int) bool {
+			if !merged[i].UpdatedAt.Equal(merged[j].UpdatedAt) {
+				return merged[i].UpdatedAt.After(merged[j].UpdatedAt)
+			}
+			return merged[i].ID > merged[j].ID
+		})
+		if len(merged) > f.Limit {
+			merged = merged[:f.Limit]
+		}
+		return merged, nil
+	}
+	return idx.listTicketsLocked(f)
+}
+
+func (idx *Index) listTicketsLocked(f ListFilter) ([]model.Ticket, error) {
 	where, args := buildFilterSQL(f, "t")
 	q := `
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
@@ -895,15 +1042,24 @@ func (idx *Index) EventsSince(since int64, f EventFilter) ([]model.Event, error)
 
 // ListProjects returns sorted distinct project slugs (adopted projects + inbox).
 func (idx *Index) ListProjects() ([]string, error) {
-	summaries, err := idx.ListProjectSummaries()
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	// Slugs only: avoid the per-project ticket-count aggregation ListProjectSummaries runs.
+	rows, err := idx.db.Query(`SELECT slug FROM projects ORDER BY slug ASC`)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(summaries))
-	for _, s := range summaries {
-		out = append(out, s.Slug)
+	defer func() { _ = rows.Close() }()
+	out := []string{model.InboxProject}
+	for rows.Next() {
+		var slug string
+		if err := rows.Scan(&slug); err != nil {
+			return nil, err
+		}
+		out = append(out, slug)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // ListProjectSummaries returns the built-in inbox plus all adopted projects with live open/total counts.
@@ -912,25 +1068,18 @@ func (idx *Index) ListProjectSummaries() ([]model.ProjectSummary, error) {
 	defer idx.mu.RUnlock()
 
 	counts := map[string][2]int{}
-	cRows, err := idx.db.Query(`
-		SELECT project,
-		       SUM(CASE WHEN status NOT IN ('resolved', 'closed', 'wontfix') THEN 1 ELSE 0 END),
-		       COUNT(*)
-		FROM tickets
-		GROUP BY project`)
+	sc, err := idx.statusCounts()
 	if err != nil {
 		return nil, err
 	}
-	for cRows.Next() {
-		var p string
-		var openCnt, totalCnt int
-		if err := cRows.Scan(&p, &openCnt, &totalCnt); err != nil {
-			_ = cRows.Close()
-			return nil, err
+	for _, r := range sc {
+		c := counts[r.project]
+		if r.status != "resolved" && r.status != "closed" && r.status != "wontfix" {
+			c[0] += r.n
 		}
-		counts[p] = [2]int{openCnt, totalCnt}
+		c[1] += r.n
+		counts[r.project] = c
 	}
-	_ = cRows.Close()
 
 	rows, err := idx.db.Query(`
 		SELECT slug, type, display_name, description, id_prefix, kinds_json, repo, keywords_json, topics_json, metadata_json, created_at, updated_at
@@ -1382,21 +1531,74 @@ func (idx *Index) CommentCounts() (map[string]int, error) {
 	return out, rows.Err()
 }
 
+// sqlInChunk bounds the number of bound parameters per IN (...) batch (SQLite-safe).
+const sqlInChunk = 900
+
+func chunkStrings(ids []string, n int) [][]string {
+	var out [][]string
+	for len(ids) > 0 {
+		k := n
+		if len(ids) < k {
+			k = len(ids)
+		}
+		out = append(out, ids[:k])
+		ids = ids[k:]
+	}
+	return out
+}
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+func stringArgs(ids []string) []any {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return args
+}
+
+// CommentCountsForTickets returns ticket_id -> comment count for the given ticket IDs only.
+// Tickets without comments are absent from the map; an empty ids slice yields an empty map.
+func (idx *Index) CommentCountsForTickets(ids []string) (map[string]int, error) {
+	out := make(map[string]int)
+	for _, chunk := range chunkStrings(ids, sqlInChunk) {
+		rows, err := idx.db.Query(`SELECT ticket_id, COUNT(*) FROM comments WHERE ticket_id IN (`+placeholders(len(chunk))+`) GROUP BY ticket_id`, stringArgs(chunk)...)
+		if err != nil {
+			return nil, fmt.Errorf("comment counts for tickets: %w", err)
+		}
+		for rows.Next() {
+			var tid string
+			var n int
+			if err := rows.Scan(&tid, &n); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[tid] = n
+		}
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // OutgoingCounts returns map[reporterProjectSlug][2]int{openCount, totalCount}
 // for tickets filed by "project:<slug>" or "project:<slug>/..." against other projects.
 func (idx *Index) OutgoingCounts() (map[string][2]int, error) {
-	rows, err := idx.db.Query(`SELECT project, reporter, status FROM tickets`)
+	crows, err := idx.reporterCounts()
 	if err != nil {
 		return nil, fmt.Errorf("outgoing counts: %w", err)
 	}
-	defer rows.Close()
 	out := make(map[string][2]int)
-	for rows.Next() {
-		var proj, reporter, status string
-		if err := rows.Scan(&proj, &reporter, &status); err != nil {
-			return nil, err
-		}
-		low := strings.ToLower(strings.TrimSpace(reporter))
+	for _, cr := range crows {
+		proj, low, status, n := cr.project, cr.reporter, cr.status, cr.n
 		if !strings.HasPrefix(low, "project:") {
 			continue
 		}
@@ -1408,14 +1610,14 @@ func (idx *Index) OutgoingCounts() (map[string][2]int, error) {
 			continue
 		}
 		counts := out[src]
-		counts[1]++
+		counts[1] += n
 		switch status {
 		case "open", "triaged", "in_progress", "needs_info":
-			counts[0]++
+			counts[0] += n
 		}
 		out[src] = counts
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // formatFTS5Query safely quotes unquoted tokens containing FTS5 special characters
@@ -1559,22 +1761,17 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 		CreatedBuckets: make([]int, numBuckets),
 		ClearedBuckets: make([]int, numBuckets),
 	}
-	query := `SELECT project, status, priority, kind, reporter, created_at, updated_at FROM tickets`
-	var args []any
+	var scopeSQL string
+	var scopeArgs []any
 	if project != "" {
-		query += ` WHERE project = ?`
-		args = append(args, project)
+		scopeSQL = `project = ?`
+		scopeArgs = append(scopeArgs, project)
 	} else {
 		// Global Concourse flow stats exclude external boards so third-party friction
 		// never pollutes owned-project metrics or "Waiting on Other Lines".
-		query += ` WHERE COALESCE((SELECT p.type FROM projects p WHERE p.slug = tickets.project), 'managed') != ?`
-		args = append(args, model.BoardTypeExternal)
+		scopeSQL = `project NOT IN (SELECT p.slug FROM projects p WHERE p.type = ?)`
+		scopeArgs = append(scopeArgs, model.BoardTypeExternal)
 	}
-	rows, err := idx.db.Query(query, args...)
-	if err != nil {
-		return fs, fmt.Errorf("flow stats: %w", err)
-	}
-	defer rows.Close()
 
 	now := time.Now().UTC()
 	var windowEnd time.Time
@@ -1590,92 +1787,136 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 		fs.BucketTimes[i] = windowStart.Add(time.Duration(i) * bucketDur)
 	}
 
-	waitByProj := make(map[string]*ProjectWaitStat)
-	for rows.Next() {
-		var proj, status, priority, kind, reporter, createdRaw, updatedRaw string
-		if err := rows.Scan(&proj, &status, &priority, &kind, &reporter, &createdRaw, &updatedRaw); err != nil {
-			return fs, err
+	// Status totals from a covering-index GROUP BY.
+	// Status totals come from the cached (project, status) aggregate; scope is applied in
+	// Go over the small per-project result (external boards excluded from the global view).
+	externals := map[string]bool{}
+	if project == "" {
+		eRows, err := idx.db.Query(`SELECT slug FROM projects WHERE type = ?`, model.BoardTypeExternal)
+		if err != nil {
+			return fs, fmt.Errorf("flow stats externals: %w", err)
 		}
-		fs.Total++
-		active := false
-		cleared := false
+		for eRows.Next() {
+			var slug string
+			if err := eRows.Scan(&slug); err == nil {
+				externals[slug] = true
+			}
+		}
+		_ = eRows.Close()
+	}
+	inScope := func(proj string) bool {
+		if project != "" {
+			return proj == project
+		}
+		return !externals[proj]
+	}
+	counts, err := idx.statusCounts()
+	if err != nil {
+		return fs, fmt.Errorf("flow stats: %w", err)
+	}
+	for _, cr := range counts {
+		if !inScope(cr.project) {
+			continue
+		}
+		status, n := cr.status, cr.n
+		fs.Total += n
 		switch status {
 		case "open":
-			fs.Open++
-			active = true
+			fs.Open += n
 		case "triaged":
-			fs.Triaged++
-			active = true
+			fs.Triaged += n
 		case "in_progress":
-			fs.InProgress++
-			active = true
+			fs.InProgress += n
 		case "needs_info":
-			fs.NeedsInfo++
-			active = true
+			fs.NeedsInfo += n
 		case "resolved", "upstreamed":
-			fs.Resolved++
-			cleared = true
+			fs.Resolved += n
 		case "closed":
-			fs.Closed++
-			cleared = true
+			fs.Closed += n
 		case "wontfix", "dismissed":
-			fs.Wontfix++
-		}
-		if createdAt, err := time.Parse(time.RFC3339, createdRaw); err == nil {
-			createdUTC := createdAt.UTC()
-			if !createdUTC.Before(windowStart) && createdUTC.Before(windowEnd) {
-				bIdx := int(createdUTC.Sub(windowStart) / bucketDur)
-				if bIdx >= 0 && bIdx < numBuckets {
-					fs.CreatedBuckets[bIdx]++
-					fs.CreatedInWindow++
-				}
-			}
-		}
-		if cleared {
-			if updatedAt, err := time.Parse(time.RFC3339, updatedRaw); err == nil {
-				updatedUTC := updatedAt.UTC()
-				if !updatedUTC.Before(windowStart) && updatedUTC.Before(windowEnd) {
-					bIdx := int(updatedUTC.Sub(windowStart) / bucketDur)
-					if bIdx >= 0 && bIdx < numBuckets {
-						fs.ClearedBuckets[bIdx]++
-						fs.ClearedInWindow++
-					}
-				}
-			}
-		}
-		if active {
-			if proj == model.InboxProject {
-				fs.InboxOpen++
-			}
-			if priority == "high" || priority == "urgent" {
-				fs.HighUrgent++
-			}
-			if kind == "bug" {
-				fs.BugOpen++
-			}
-		}
-
-		low := strings.ToLower(strings.TrimSpace(reporter))
-		if strings.HasPrefix(low, "project:") {
-			src := strings.TrimPrefix(low, "project:")
-			if slash := strings.IndexByte(src, '/'); slash >= 0 {
-				src = src[:slash]
-			}
-			if src != "" && src != strings.ToLower(proj) {
-				st := waitByProj[src]
-				if st == nil {
-					st = &ProjectWaitStat{Project: src}
-					waitByProj[src] = st
-				}
-				st.TotalFiled++
-				if active {
-					st.OpenWaiting++
-				}
-			}
+			fs.Wontfix += n
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return fs, err
+
+	// Inbox / high-urgent / bug tallies only touch active rows (status index).
+	err = idx.db.QueryRow(`SELECT
+			COALESCE(SUM(CASE WHEN project = ? THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN priority IN ('high','urgent') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN kind = 'bug' THEN 1 ELSE 0 END), 0)
+		FROM tickets WHERE status IN ('open','triaged','in_progress','needs_info') AND `+scopeSQL,
+		append([]any{model.InboxProject}, scopeArgs...)...).Scan(&fs.InboxOpen, &fs.HighUrgent, &fs.BugOpen)
+	if err != nil {
+		return fs, fmt.Errorf("flow stats active: %w", err)
+	}
+
+	// Window-bounded timestamp scans (created_at / updated_at are UTC RFC3339 text, so
+	// lexical comparison matches chronological order).
+	startStr := windowStart.Format(time.RFC3339)
+	endStr := windowEnd.Format(time.RFC3339)
+	bucketize := func(raw string, buckets []int, total *int) {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return
+		}
+		u := t.UTC()
+		if u.Before(windowStart) || !u.Before(windowEnd) {
+			return
+		}
+		if b := int(u.Sub(windowStart) / bucketDur); b >= 0 && b < numBuckets {
+			buckets[b]++
+			*total++
+		}
+	}
+	cRows, err := idx.db.Query(`SELECT created_at FROM tickets WHERE `+scopeSQL+` AND created_at >= ? AND created_at < ?`, append(append([]any{}, scopeArgs...), startStr, endStr)...)
+	if err != nil {
+		return fs, fmt.Errorf("flow stats created window: %w", err)
+	}
+	for cRows.Next() {
+		var raw string
+		if err := cRows.Scan(&raw); err == nil {
+			bucketize(raw, fs.CreatedBuckets, &fs.CreatedInWindow)
+		}
+	}
+	_ = cRows.Close()
+	uRows, err := idx.db.Query(`SELECT updated_at FROM tickets WHERE `+scopeSQL+` AND status IN ('resolved','upstreamed','closed') AND updated_at >= ? AND updated_at < ?`, append(append([]any{}, scopeArgs...), startStr, endStr)...)
+	if err != nil {
+		return fs, fmt.Errorf("flow stats cleared window: %w", err)
+	}
+	for uRows.Next() {
+		var raw string
+		if err := uRows.Scan(&raw); err == nil {
+			bucketize(raw, fs.ClearedBuckets, &fs.ClearedInWindow)
+		}
+	}
+	_ = uRows.Close()
+
+	// Cross-project "waiting on other lines" tallies: only project-reported tickets.
+	waitByProj := make(map[string]*ProjectWaitStat)
+	wCounts, err := idx.reporterCounts()
+	if err != nil {
+		return fs, fmt.Errorf("flow stats waiting: %w", err)
+	}
+	for _, cr := range wCounts {
+		proj, reporter, status, n := cr.project, cr.reporter, cr.status, cr.n
+		if !inScope(proj) {
+			continue
+		}
+		active := status == "open" || status == "triaged" || status == "in_progress" || status == "needs_info"
+		src := strings.TrimPrefix(reporter, "project:")
+		if slash := strings.IndexByte(src, '/'); slash >= 0 {
+			src = src[:slash]
+		}
+		if src != "" && src != strings.ToLower(proj) {
+			st := waitByProj[src]
+			if st == nil {
+				st = &ProjectWaitStat{Project: src}
+				waitByProj[src] = st
+			}
+			st.TotalFiled += n
+			if active {
+				st.OpenWaiting += n
+			}
+		}
 	}
 
 	for _, st := range waitByProj {
@@ -1690,6 +1931,11 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 		return fs.WaitingMost[i].Project < fs.WaitingMost[j].Project
 	})
 	return fs, nil
+}
+
+// likeEscape escapes LIKE wildcards in v for use with ESCAPE '\'.
+func likeEscape(v string) string {
+	return strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(v)
 }
 
 // ListAttention computes the persistent project-keyed attention queue for forProjects.
@@ -1712,19 +1958,59 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
+	// Load subscribed topics per project for cross-project topic fan-out.
+	topicsByProject := make(map[string][]string, len(projs))
+	pRows, err := idx.db.Query(`SELECT slug, topics_json FROM projects`)
+	if err == nil {
+		for pRows.Next() {
+			var slug, tj string
+			if err := pRows.Scan(&slug, &tj); err == nil && tj != "" && tj != "[]" && tj != "null" {
+				var ts []string
+				if json.Unmarshal([]byte(tj), &ts) == nil && len(ts) > 0 {
+					topicsByProject[strings.ToLower(slug)] = ts
+				}
+			}
+		}
+		_ = pRows.Close()
+	}
+
 	q := `
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 		       labels_json, topics_json, targets_json, depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 		       created_at, updated_at
 		FROM tickets`
+	var qargs []any
 	if !includeResolved {
-		q += ` WHERE status NOT IN ('resolved', 'closed', 'wontfix', 'upstreamed', 'dismissed')
-		          OR EXISTS (
-		              SELECT 1 FROM comments c
-		              WHERE c.ticket_id = tickets.id AND c.resolved = 0 AND c.to_json != '[]' AND c.to_json != ''
-		          )`
+		// Active tickets are narrowed in SQL to those that can possibly relate to a
+		// requested duty project (the same relations evaluateTicketAttention checks), so a
+		// large active corpus is not hydrated and evaluated wholesale. Resolved tickets
+		// qualify only through unresolved targeted comments (partial index).
+		var rel []string
+		for _, p := range projs {
+			like := "%" + likeEscape(p) + "%"
+			rel = append(rel,
+				`LOWER(project) = ?`,
+				`LOWER(reporter) LIKE ? ESCAPE '\'`,
+				`LOWER(targets_json) LIKE ? ESCAPE '\'`,
+				`LOWER(watchers_json) LIKE ? ESCAPE '\'`,
+				`LOWER(title) LIKE ? ESCAPE '\'`,
+				`LOWER(body) LIKE ? ESCAPE '\'`,
+				`id IN (SELECT ticket_id FROM comments WHERE LOWER(TRIM(author)) >= ? AND LOWER(TRIM(author)) < ?)`)
+			qargs = append(qargs, p, like, like, like,
+				"%@"+likeEscape(p)+"%", "%@"+likeEscape(p)+"%",
+				"project:"+p, "project:"+p+"\U0010ffff")
+			if len(topicsByProject[p]) > 0 {
+				rel = append(rel, `(topics_json != '[]' AND topics_json != '' AND topics_json != 'null')`)
+			}
+		}
+		q += ` WHERE id IN (
+		          SELECT id FROM tickets WHERE status IN ('open','triaged','in_progress','needs_info') AND (` + strings.Join(rel, " OR ") + `)
+		          UNION
+		          SELECT c.ticket_id FROM comments c
+		          WHERE c.resolved = 0 AND c.to_json != '[]' AND c.to_json != ''
+		      )`
 	}
-	rows, err := idx.db.Query(q)
+	rows, err := idx.db.Query(q, qargs...)
 	if err != nil {
 		return nil, fmt.Errorf("list attention tickets: %w", err)
 	}
@@ -1743,44 +2029,38 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 	}
 	_ = rows.Close()
 
-	// Load comments for candidate tickets in one query.
-	cRows, err := idx.db.Query(`
-		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
-		       visibility, external_state, external_id, external_url, approved_by
-		FROM comments ORDER BY created_at ASC, id ASC`)
-	if err != nil {
-		return nil, fmt.Errorf("list attention comments: %w", err)
+	candidateIDs := make([]string, len(tickets))
+	for i, t := range tickets {
+		candidateIDs[i] = t.ID
 	}
-	allComments, err := scanComments(cRows)
-	_ = cRows.Close()
-	if err != nil {
-		return nil, err
-	}
+
+	// Load comments only for candidate tickets.
 	commentsByTicket := make(map[string][]model.Comment)
-	for _, c := range allComments {
-		commentsByTicket[c.TicketID] = append(commentsByTicket[c.TicketID], c)
-	}
-
-	// Load subscribed topics per project for cross-project topic fan-out.
-	topicsByProject := make(map[string][]string, len(projs))
-	pRows, err := idx.db.Query(`SELECT slug, topics_json FROM projects`)
-	if err == nil {
-		for pRows.Next() {
-			var slug, tj string
-			if err := pRows.Scan(&slug, &tj); err == nil && tj != "" && tj != "[]" && tj != "null" {
-				var ts []string
-				if json.Unmarshal([]byte(tj), &ts) == nil && len(ts) > 0 {
-					topicsByProject[strings.ToLower(slug)] = ts
-				}
-			}
+	for _, chunk := range chunkStrings(candidateIDs, sqlInChunk) {
+		cRows, err := idx.db.Query(`
+			SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
+			       visibility, external_state, external_id, external_url, approved_by
+			FROM comments WHERE ticket_id IN (`+placeholders(len(chunk))+`) ORDER BY created_at ASC, id ASC`, stringArgs(chunk)...)
+		if err != nil {
+			return nil, fmt.Errorf("list attention comments: %w", err)
 		}
-		_ = pRows.Close()
+		cs, err := scanComments(cRows)
+		_ = cRows.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cs {
+			commentsByTicket[c.TicketID] = append(commentsByTicket[c.TicketID], c)
+		}
 	}
 
-	// Load latest event seq per ticket so callers can filter with after_seq.
+	// Load latest event seq per candidate ticket so callers can filter with after_seq.
 	latestSeqByTicket := make(map[string]int64)
-	sRows, err := idx.db.Query(`SELECT ticket_id, MAX(seq) FROM events WHERE ticket_id != '' GROUP BY ticket_id`)
-	if err == nil {
+	for _, chunk := range chunkStrings(candidateIDs, sqlInChunk) {
+		sRows, err := idx.db.Query(`SELECT ticket_id, MAX(seq) FROM events WHERE ticket_id IN (`+placeholders(len(chunk))+`) GROUP BY ticket_id`, stringArgs(chunk)...)
+		if err != nil {
+			continue
+		}
 		for sRows.Next() {
 			var tid string
 			var maxSeq int64
@@ -1791,12 +2071,17 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 		_ = sRows.Close()
 	}
 
-	// Load dependency blocker status/updated_at map for dependency_resolved attention checks.
+	// Load dependency blocker status/updated_at for candidate tickets' blockers only.
 	blockerInfo := make(map[string]blockerStatus)
-	if bRows, berr := idx.db.Query(`
-		SELECT DISTINCT b.id, b.status, b.updated_at
-		FROM ticket_dependencies d
-		JOIN tickets b ON b.id = d.depends_on_id`); berr == nil {
+	for _, chunk := range chunkStrings(candidateIDs, sqlInChunk) {
+		bRows, berr := idx.db.Query(`
+			SELECT DISTINCT b.id, b.status, b.updated_at
+			FROM ticket_dependencies d
+			JOIN tickets b ON b.id = d.depends_on_id
+			WHERE d.ticket_id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
+		if berr != nil {
+			continue
+		}
 		for bRows.Next() {
 			var bid, bstatus, bts string
 			if err := bRows.Scan(&bid, &bstatus, &bts); err == nil {

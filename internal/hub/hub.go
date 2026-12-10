@@ -924,6 +924,11 @@ func (h *Hub) CommentCounts() (map[string]int, error) {
 	return h.index.CommentCounts()
 }
 
+// CommentCountsForTickets returns comment counts for only the given ticket IDs.
+func (h *Hub) CommentCountsForTickets(ids []string) (map[string]int, error) {
+	return h.index.CommentCountsForTickets(ids)
+}
+
 // OutgoingCounts returns map[projectSlug][2]int{openCount, totalCount} for tickets filed by each project elsewhere.
 func (h *Hub) OutgoingCounts() (map[string][2]int, error) {
 	return h.index.OutgoingCounts()

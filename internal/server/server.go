@@ -1089,7 +1089,6 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tCounts := time.Now()
-	commentCounts, _ := s.hub.CommentCounts()
 	outgoingCounts, _ := s.hub.OutgoingCounts()
 	dbCountsDur := time.Since(tCounts)
 
@@ -1102,12 +1101,12 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, item := range res {
 				out = append(out, web.BoardRow{
-					Ticket:       item.Ticket,
-					DisplayID:    item.DisplayID,
-					Snippet:      item.Snippet,
-					CommentCount: commentCounts[item.Ticket.ID],
+					Ticket:    item.Ticket,
+					DisplayID: item.DisplayID,
+					Snippet:   item.Snippet,
 				})
 			}
+			s.fillCommentCounts(out)
 			return out, http.StatusOK, nil
 		}
 		tickets, err := s.hub.ListTickets(filter)
@@ -1116,11 +1115,11 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, tk := range tickets {
 			out = append(out, web.BoardRow{
-				Ticket:       tk,
-				DisplayID:    tk.DisplayID(),
-				CommentCount: commentCounts[tk.ID],
+				Ticket:    tk,
+				DisplayID: tk.DisplayID(),
 			})
 		}
+		s.fillCommentCounts(out)
 		return out, http.StatusOK, nil
 	}
 
@@ -1346,6 +1345,26 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(buf.Bytes())
 }
 
+// fillCommentCounts sets CommentCount on rows using a comment-count query scoped to
+// only the displayed ticket IDs (never the whole comments table).
+func (s *Server) fillCommentCounts(rows []web.BoardRow) {
+	if len(rows) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(rows))
+	seen := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if !seen[row.Ticket.ID] {
+			seen[row.Ticket.ID] = true
+			ids = append(ids, row.Ticket.ID)
+		}
+	}
+	counts, _ := s.hub.CommentCountsForTickets(ids)
+	for i := range rows {
+		rows[i].CommentCount = counts[rows[i].Ticket.ID]
+	}
+}
+
 func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	source := strings.ToLower(strings.TrimSpace(q.Get("source")))
@@ -1363,7 +1382,6 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	extSummary, _ := s.hub.ExternalSummary()
-	commentCounts, _ := s.hub.CommentCounts()
 
 	f := index.ListFilter{
 		ProjectType: model.BoardTypeExternal,
@@ -1385,10 +1403,9 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, item := range res {
 			rows = append(rows, web.BoardRow{
-				Ticket:       item.Ticket,
-				DisplayID:    item.DisplayID,
-				Snippet:      item.Snippet,
-				CommentCount: commentCounts[item.Ticket.ID],
+				Ticket:    item.Ticket,
+				DisplayID: item.DisplayID,
+				Snippet:   item.Snippet,
 			})
 		}
 	} else {
@@ -1399,13 +1416,13 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, tk := range tickets {
 			rows = append(rows, web.BoardRow{
-				Ticket:       tk,
-				DisplayID:    tk.DisplayID(),
-				CommentCount: commentCounts[tk.ID],
+				Ticket:    tk,
+				DisplayID: tk.DisplayID(),
 			})
 		}
 	}
 
+	s.fillCommentCounts(rows)
 	bt, _ := model.LookupBoardType(model.BoardTypeExternal)
 	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
 	var buf bytes.Buffer
@@ -1494,6 +1511,8 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 		status = "active"
 	}
 
+	totalStart := time.Now()
+	tDB := time.Now()
 	allSurveys, err := s.hub.ListSurveys(nil, 200)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1563,6 +1582,9 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 	sidebar.SurveysActive = true
 	sidebar.ActiveSurveyCount = activeCount
 
+	dbDur := time.Since(tDB)
+
+	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderSurveys(&buf, web.SurveysData{
 		Sidebar:        sidebar,
@@ -1575,7 +1597,9 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	renderDur := time.Since(tRender)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, time.Since(totalStart)))
 	_, _ = w.Write(buf.Bytes())
 }
 
