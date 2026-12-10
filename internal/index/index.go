@@ -234,7 +234,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "11"
+	const targetSchemaVersion = "12"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -266,6 +266,7 @@ func (idx *Index) initSchema() error {
 		keywords_json TEXT NOT NULL DEFAULT '[]',
 		topics_json TEXT NOT NULL DEFAULT '[]',
 		metadata_json TEXT NOT NULL DEFAULT '{}',
+		sync_json TEXT NOT NULL DEFAULT '{}',
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL DEFAULT ''
 	);
@@ -316,9 +317,15 @@ func (idx *Index) initSchema() error {
 		resolved_by TEXT NOT NULL DEFAULT '',
 		resolved_at TEXT NOT NULL DEFAULT '',
 		created_at TEXT NOT NULL,
+		visibility TEXT NOT NULL DEFAULT 'internal',
+		external_state TEXT NOT NULL DEFAULT '',
+		external_id TEXT NOT NULL DEFAULT '',
+		external_url TEXT NOT NULL DEFAULT '',
+		approved_by TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (ticket_id, id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_comments_ticket_id ON comments(ticket_id, created_at ASC);
+	CREATE INDEX IF NOT EXISTS idx_comments_external_id ON comments(ticket_id, external_id) WHERE external_id != '';
 
 	CREATE VIRTUAL TABLE IF NOT EXISTS tickets_fts USING fts5(
 		ticket_id UNINDEXED,
@@ -662,6 +669,26 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 	return t, comments, nil
 }
 
+// FindTicketByExternalRef returns the ticket whose external_ref matches adapter and key.
+// It returns store.ErrNotFound when none matches.
+func (idx *Index) FindTicketByExternalRef(adapter, key string) (model.Ticket, error) {
+	idx.mu.RLock()
+	var id string
+	err := idx.db.QueryRow(`
+		SELECT id FROM tickets
+		WHERE json_extract(external_ref_json, '$.adapter') = ? AND json_extract(external_ref_json, '$.key') = ?
+		ORDER BY id LIMIT 1`, adapter, key).Scan(&id)
+	idx.mu.RUnlock()
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Ticket{}, store.ErrNotFound
+	}
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	t, _, err := idx.GetTicket(id)
+	return t, err
+}
+
 // GetComment fetches a single comment on ticketID by its comment ID.
 func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) {
 	idx.mu.RLock()
@@ -672,9 +699,11 @@ func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) 
 	var resolvedInt int
 	var toJSON, resolvedAtStr, ts string
 	err := idx.db.QueryRow(`
-		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
+		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
+		       visibility, external_state, external_id, external_url, approved_by
 		FROM comments WHERE ticket_id = ? AND id = ?`, ticketID, norm).
-		Scan(&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body, &resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts)
+		Scan(&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body, &resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts,
+			&c.Visibility, &c.ExternalState, &c.ExternalID, &c.ExternalURL, &c.ApprovedBy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Comment{}, store.ErrNotFound
 	}
@@ -1010,6 +1039,12 @@ func upsertProjectTx(tx *sql.Tx, p model.Project) error {
 	if len(p.Metadata) == 0 {
 		metadataJSON = []byte("{}")
 	}
+	syncJSON := "{}"
+	if p.Sync != nil {
+		if b, err := json.Marshal(p.Sync); err == nil {
+			syncJSON = string(b)
+		}
+	}
 	updatedStr := ""
 	if !p.UpdatedAt.IsZero() {
 		updatedStr = p.UpdatedAt.UTC().Format(time.RFC3339)
@@ -1017,10 +1052,10 @@ func upsertProjectTx(tx *sql.Tx, p model.Project) error {
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO projects (
 			slug, type, display_name, description, id_prefix, kinds_json,
-			repo, keywords_json, topics_json, metadata_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			repo, keywords_json, topics_json, metadata_json, sync_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.Slug, p.EffectiveType(), p.EffectiveDisplayName(), p.Description, p.EffectivePrefix(), string(kindsJSON),
-		p.Repo, string(keywordsJSON), string(topicsJSON), string(metadataJSON),
+		p.Repo, string(keywordsJSON), string(topicsJSON), string(metadataJSON), syncJSON,
 		p.CreatedAt.UTC().Format(time.RFC3339), updatedStr,
 	)
 	return err
@@ -1091,10 +1126,12 @@ func insertCommentTx(tx *sql.Tx, c model.Comment) error {
 	toJSON, _ := json.Marshal(nonNilSlice(c.To))
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO comments (
-			id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
+			visibility, external_state, external_id, external_url, approved_by
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.TicketID, c.ParentID, c.Author, string(toJSON), c.Body, resolvedInt, c.ResolvedBy, resolvedAtStr,
 		c.CreatedAt.UTC().Format(time.RFC3339),
+		c.EffectiveVisibility(), c.ExternalState, c.ExternalID, c.ExternalURL, c.ApprovedBy,
 	)
 	return err
 }
@@ -1151,7 +1188,8 @@ func recordIdempotencyTx(tx *sql.Tx, key, resType, resID string) error {
 
 func loadCommentsTx(tx *sql.Tx, ticketID string) ([]model.Comment, error) {
 	rows, err := tx.Query(`
-		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
+		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
+		       visibility, external_state, external_id, external_url, approved_by
 		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
@@ -1162,7 +1200,8 @@ func loadCommentsTx(tx *sql.Tx, ticketID string) ([]model.Comment, error) {
 
 func loadCommentsDB(db *sql.DB, ticketID string) ([]model.Comment, error) {
 	rows, err := db.Query(`
-		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
+		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
+		       visibility, external_state, external_id, external_url, approved_by
 		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
@@ -1180,6 +1219,7 @@ func scanComments(rows *sql.Rows) ([]model.Comment, error) {
 		if err := rows.Scan(
 			&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body,
 			&resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts,
+			&c.Visibility, &c.ExternalState, &c.ExternalID, &c.ExternalURL, &c.ApprovedBy,
 		); err != nil {
 			return nil, err
 		}
@@ -1705,7 +1745,8 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 
 	// Load comments for candidate tickets in one query.
 	cRows, err := idx.db.Query(`
-		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
+		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
+		       visibility, external_state, external_id, external_url, approved_by
 		FROM comments ORDER BY created_at ASC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list attention comments: %w", err)
@@ -2131,7 +2172,8 @@ func (idx *Index) ListCommentsForTickets(ticketIDs []string) (map[string][]model
 		args[i] = id
 	}
 	query := fmt.Sprintf(`
-		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at
+		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
+		       visibility, external_state, external_id, external_url, approved_by
 		FROM comments
 		WHERE ticket_id IN (%s)
 		ORDER BY created_at ASC, id ASC`, strings.Join(placeholders, ","))

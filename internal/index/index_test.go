@@ -1,6 +1,7 @@
 package index
 
 import (
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -586,5 +587,63 @@ func TestEventFilterForProjectsSuppressesWatchersChanged(t *testing.T) {
 	// Unscoped streams (e.g. Web UI / admin) still receive ticket.watchers_changed.
 	if !(EventFilter{}).Matches(watchEv) {
 		t.Fatalf("unscoped filter should still match ticket.watchers_changed")
+	}
+}
+
+func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "flapboard.db")
+	idx, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ver string
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "12" {
+		t.Fatalf("schema_version = %q err=%v, want 12", ver, err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	tk := model.Ticket{
+		ID: "P-1", Slug: "x", Project: "p", Kind: "pr", Title: "T", Status: "open", Priority: "normal", Reporter: "r",
+		ExternalRef: &model.ExternalRef{Adapter: "github", Key: "o/r#5", Kind: "pr"}, CreatedAt: now, UpdatedAt: now,
+	}
+	c := model.Comment{ID: "c1", TicketID: "P-1", Author: "a", Body: "b", CreatedAt: now,
+		Visibility: "public", ExternalState: "published", ExternalID: "77", ExternalURL: "u", ApprovedBy: "h"}
+	plain := model.Comment{ID: "c2", TicketID: "P-1", Author: "a", Body: "n", CreatedAt: now}
+	if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "p", TicketID: "P-1"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, cm := range []model.Comment{c, plain} {
+		if _, err := idx.AddCommentAndEvent(tk, cm, model.Event{Type: "comment.created", Project: "p", TicketID: "P-1"}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := idx.GetComment("P-1", "c1")
+	if err != nil || got.Visibility != "public" || got.ExternalState != "published" || got.ExternalID != "77" || got.ExternalURL != "u" || got.ApprovedBy != "h" {
+		t.Fatalf("GetComment = %+v err=%v", got, err)
+	}
+	if g2, _ := idx.GetComment("P-1", "c2"); g2.Visibility != "internal" {
+		t.Fatalf("default visibility = %q", g2.Visibility)
+	}
+	found, err := idx.FindTicketByExternalRef("github", "o/r#5")
+	if err != nil || found.ID != "P-1" || found.ExternalRef.Kind != "pr" {
+		t.Fatalf("FindTicketByExternalRef = %+v err=%v", found, err)
+	}
+	if _, err := idx.FindTicketByExternalRef("github", "o/r#6"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing ref err = %v", err)
+	}
+	_ = idx.Close()
+
+	// Reopening a database left at schema version 11 recreates the ephemeral schema.
+	raw, _ := Open(dbPath)
+	if _, err := raw.db.Exec(`UPDATE meta SET value='11' WHERE key='schema_version'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+	idx2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen at v11: %v", err)
+	}
+	defer func() { _ = idx2.Close() }()
+	if _, err := idx2.FindTicketByExternalRef("github", "o/r#5"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("v11 reset should drop rows, err = %v", err)
 	}
 }

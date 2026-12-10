@@ -797,7 +797,12 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		}
 	}
 
-	updated, comment, err := h.store.AddCommentWithOptions(existing.ID, in.Actor, in.Body, in.ParentID, targets, autoWatch, extraWatchers)
+	tmpl := model.Comment{Author: in.Actor, Body: in.Body, ParentID: in.ParentID, To: targets}
+	if existing.IsGitHub() {
+		// Never leak triage notes to a public tracker: GitHub-sourced tickets default to internal.
+		tmpl.Visibility = model.VisibilityInternal
+	}
+	updated, comment, err := h.store.AddCommentRecord(existing.ID, tmpl, autoWatch, extraWatchers)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, err
 	}
@@ -1017,10 +1022,14 @@ func (h *Hub) AllowedKinds(project string) []string {
 }
 
 func (h *Hub) allowedKindsFor(p model.Project) []string {
+	kinds := h.cfg.AllowedKinds(p.Slug)
 	if len(p.Kinds) > 0 {
-		return p.Kinds
+		kinds = p.Kinds
 	}
-	return h.cfg.AllowedKinds(p.Slug)
+	if p.GitHubSyncEnabled() && p.Sync.GitHub.PullRequests && !slices.Contains(kinds, "pr") {
+		kinds = append(append([]string{}, kinds...), "pr")
+	}
+	return kinds
 }
 
 // AdoptProject registers a new project on disk and in SQLite, optionally pulling matching

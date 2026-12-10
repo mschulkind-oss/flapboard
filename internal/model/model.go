@@ -110,19 +110,71 @@ func IsTerminalStatusForType(boardType, status string) bool {
 
 // Project is the canonical metadata stored in <store>/<slug>/project.yaml.
 type Project struct {
-	Slug        string            `yaml:"slug" json:"slug"`
-	Type        string            `yaml:"type,omitempty" json:"type,omitempty"`
-	DisplayName string            `yaml:"display_name,omitempty" json:"display_name,omitempty"`
-	Description string            `yaml:"description,omitempty" json:"description,omitempty"`
-	IDPrefix    string            `yaml:"id_prefix,omitempty" json:"id_prefix,omitempty"`
-	Kinds       []string          `yaml:"kinds,omitempty" json:"kinds,omitempty"`
-	Repo        string            `yaml:"repo,omitempty" json:"repo,omitempty"`
-	Keywords    []string          `yaml:"keywords,omitempty" json:"keywords,omitempty"`
-	Topics      []string          `yaml:"topics,omitempty" json:"topics,omitempty"`
-	Metadata    map[string]string `yaml:"metadata,omitempty" json:"metadata,omitempty"`
-	BuiltIn     bool              `yaml:"-" json:"built_in,omitempty"`
-	CreatedAt   time.Time         `yaml:"created_at" json:"created_at"`
-	UpdatedAt   time.Time         `yaml:"updated_at,omitempty" json:"updated_at,omitempty"`
+	Slug        string             `yaml:"slug" json:"slug"`
+	Type        string             `yaml:"type,omitempty" json:"type,omitempty"`
+	DisplayName string             `yaml:"display_name,omitempty" json:"display_name,omitempty"`
+	Description string             `yaml:"description,omitempty" json:"description,omitempty"`
+	IDPrefix    string             `yaml:"id_prefix,omitempty" json:"id_prefix,omitempty"`
+	Kinds       []string           `yaml:"kinds,omitempty" json:"kinds,omitempty"`
+	Repo        string             `yaml:"repo,omitempty" json:"repo,omitempty"`
+	Keywords    []string           `yaml:"keywords,omitempty" json:"keywords,omitempty"`
+	Topics      []string           `yaml:"topics,omitempty" json:"topics,omitempty"`
+	Metadata    map[string]string  `yaml:"metadata,omitempty" json:"metadata,omitempty"`
+	Sync        *ProjectSyncConfig `yaml:"sync,omitempty" json:"sync,omitempty"`
+	BuiltIn     bool               `yaml:"-" json:"built_in,omitempty"`
+	CreatedAt   time.Time          `yaml:"created_at" json:"created_at"`
+	UpdatedAt   time.Time          `yaml:"updated_at,omitempty" json:"updated_at,omitempty"`
+}
+
+// ProjectSyncConfig holds opt-in external tracker sync settings for a project.
+type ProjectSyncConfig struct {
+	GitHub *GitHubSyncConfig `yaml:"github,omitempty" json:"github,omitempty"`
+}
+
+// GitHubSyncConfig configures opt-in GitHub Issues and Pull Requests sync.
+type GitHubSyncConfig struct {
+	Enabled              bool   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Repo                 string `yaml:"repo,omitempty" json:"repo,omitempty"`
+	Issues               bool   `yaml:"issues,omitempty" json:"issues,omitempty"`
+	PullRequests         bool   `yaml:"pull_requests,omitempty" json:"pull_requests,omitempty"`
+	PollInterval         string `yaml:"poll_interval,omitempty" json:"poll_interval,omitempty"`
+	RequireHumanApproval *bool  `yaml:"require_human_approval,omitempty" json:"require_human_approval,omitempty"`
+}
+
+// DefaultGitHubPollInterval is used when sync.github.poll_interval is empty.
+const DefaultGitHubPollInterval = 60 * time.Second
+
+// GitHubSyncEnabled reports whether GitHub sync is opted in for the project.
+func (p Project) GitHubSyncEnabled() bool {
+	return p.Sync != nil && p.Sync.GitHub != nil && p.Sync.GitHub.Enabled
+}
+
+// EffectiveRepo returns the configured GitHub repo, falling back to the project repo.
+func (c GitHubSyncConfig) EffectiveRepo(projectRepo string) string {
+	if r := strings.TrimSpace(c.Repo); r != "" {
+		return r
+	}
+	return strings.TrimSpace(projectRepo)
+}
+
+// EffectivePollInterval parses PollInterval (default 60s); it errors on invalid or non-positive values.
+func (c GitHubSyncConfig) EffectivePollInterval() (time.Duration, error) {
+	if strings.TrimSpace(c.PollInterval) == "" {
+		return DefaultGitHubPollInterval, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(c.PollInterval))
+	if err != nil {
+		return 0, fmt.Errorf("invalid poll_interval %q: %w", c.PollInterval, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("poll_interval %q must be positive", c.PollInterval)
+	}
+	return d, nil
+}
+
+// EffectiveRequireHumanApproval defaults to true when omitted.
+func (c GitHubSyncConfig) EffectiveRequireHumanApproval() bool {
+	return c.RequireHumanApproval == nil || *c.RequireHumanApproval
 }
 
 // EffectivePrefix returns IDPrefix if set, otherwise ProjectPrefix(Slug).
@@ -202,6 +254,7 @@ var ValidSeverities = []string{"papercut", "minor", "major", "blocker"}
 // ExternalRef links a ticket to an external issue tracker (GitHub, Forgejo, Jira).
 type ExternalRef struct {
 	Adapter  string `yaml:"adapter,omitempty" json:"adapter,omitempty"`
+	Kind     string `yaml:"kind,omitempty" json:"kind,omitempty"` // "issue" or "pr"
 	Key      string `yaml:"key,omitempty" json:"key,omitempty"`
 	URL      string `yaml:"url,omitempty" json:"url,omitempty"`
 	ETag     string `yaml:"etag,omitempty" json:"etag,omitempty"`
@@ -255,6 +308,49 @@ type Comment struct {
 	ResolvedBy string     `yaml:"resolved_by,omitempty" json:"resolved_by,omitempty"`
 	ResolvedAt *time.Time `yaml:"resolved_at,omitempty" json:"resolved_at,omitempty"`
 	CreatedAt  time.Time  `yaml:"created_at" json:"created_at"`
+
+	// Visibility is "internal" (default when empty) or "public".
+	Visibility string `yaml:"visibility,omitempty" json:"visibility,omitempty"`
+	// ExternalState is "", "pending_approval", "published", "rejected", or "failed".
+	ExternalState string `yaml:"external_state,omitempty" json:"external_state,omitempty"`
+	ExternalID    string `yaml:"external_id,omitempty" json:"external_id,omitempty"`
+	ExternalURL   string `yaml:"external_url,omitempty" json:"external_url,omitempty"`
+	ApprovedBy    string `yaml:"approved_by,omitempty" json:"approved_by,omitempty"`
+}
+
+// Comment visibility values.
+const (
+	VisibilityInternal = "internal"
+	VisibilityPublic   = "public"
+)
+
+// EffectiveVisibility returns "internal" when Visibility is empty.
+func (c Comment) EffectiveVisibility() string {
+	if c.Visibility == "" {
+		return VisibilityInternal
+	}
+	return c.Visibility
+}
+
+// IsGitHub reports whether the ticket is backed by a GitHub issue or PR.
+func (t Ticket) IsGitHub() bool {
+	return t.ExternalRef != nil && t.ExternalRef.Adapter == "github"
+}
+
+// ExternalBadge returns a short label such as "GITHUB #42" or "GITHUB PR #43" for externally
+// sourced tickets, or "" for local tickets.
+func (t Ticket) ExternalBadge() string {
+	if t.ExternalRef == nil || t.ExternalRef.Adapter == "" {
+		return ""
+	}
+	label := strings.ToUpper(t.ExternalRef.Adapter)
+	if t.ExternalRef.Kind == "pr" {
+		label += " PR"
+	}
+	if i := strings.LastIndex(t.ExternalRef.Key, "#"); i >= 0 {
+		label += " #" + t.ExternalRef.Key[i+1:]
+	}
+	return label
 }
 
 // CommentNode represents a comment in an arbitrary-depth branching discussion tree.

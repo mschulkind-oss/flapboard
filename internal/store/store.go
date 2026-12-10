@@ -502,6 +502,13 @@ func (s *MarkdownStore) AddCommentWithWatch(ticketID, author, body, parentID str
 // AddCommentWithOptions appends a comment with optional target projects/actors (To),
 // optional auto-watch of author, and additional watchers (e.g. targeted projects) in ticket.md.
 func (s *MarkdownStore) AddCommentWithOptions(ticketID, author, body, parentID string, to []string, autoWatch bool, extraWatchers []string) (model.Ticket, model.Comment, error) {
+	return s.AddCommentRecord(ticketID, model.Comment{Author: author, Body: body, ParentID: parentID, To: to}, autoWatch, extraWatchers)
+}
+
+// AddCommentRecord appends a comment built from tmpl (Author, Body, ParentID, To, and the
+// visibility/external fields; ID, TicketID are allocated, CreatedAt defaults to now).
+func (s *MarkdownStore) AddCommentRecord(ticketID string, tmpl model.Comment, autoWatch bool, extraWatchers []string) (model.Ticket, model.Comment, error) {
+	author, body, parentID := tmpl.Author, tmpl.Body, tmpl.ParentID
 	canonical, _, _, err := model.ParseTicketID(ticketID)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
@@ -551,14 +558,13 @@ func (s *MarkdownStore) AddCommentWithOptions(ticketID, author, body, parentID s
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	c := model.Comment{
-		ID:        fmt.Sprintf("c%d", maxSeq+1),
-		TicketID:  t.ID,
-		ParentID:  resolvedParent,
-		Author:    author,
-		To:        to,
-		Body:      body,
-		CreatedAt: now,
+	c := tmpl
+	c.ID = fmt.Sprintf("c%d", maxSeq+1)
+	c.TicketID = t.ID
+	c.ParentID = resolvedParent
+	c.CreatedAt = now
+	if !tmpl.CreatedAt.IsZero() {
+		c.CreatedAt = tmpl.CreatedAt.UTC().Truncate(time.Second)
 	}
 
 	commentsDir := filepath.Join(ticketDir, "comments")

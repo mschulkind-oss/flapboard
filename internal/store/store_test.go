@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
@@ -230,5 +231,76 @@ func TestCustomAndUpdatableSlug(t *testing.T) {
 	}
 	if got.DisplayID() != "FLAPBOARD-1-fts5-quoted-queries" {
 		t.Fatalf("DisplayID = %q, want FLAPBOARD-1-fts5-quoted-queries", got.DisplayID())
+	}
+}
+
+func TestCommentExternalFieldsAndProjectSyncPersist(t *testing.T) {
+	st, err := NewMarkdownStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "proj"}); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTicket(model.Ticket{
+		Project: "proj", Kind: "pr", Title: "PR", Reporter: "x",
+		ExternalRef: &model.ExternalRef{Adapter: "github", Key: "o/r#1", Kind: "pr"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An ordinary comment must not write empty external keys.
+	_, plain, err := st.AddComment(tk.ID, "a", "hello", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.Visibility != "" {
+		t.Fatalf("plain visibility = %q", plain.Visibility)
+	}
+	if _, _, err := st.AddCommentRecord(tk.ID, model.Comment{
+		Author: "github:al", Body: "pub", Visibility: "public", ExternalState: "published",
+		ExternalID: "9", ExternalURL: "https://g/9", ApprovedBy: "human",
+	}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, comments, err := st.GetTicket(tk.ID)
+	if err != nil || len(comments) != 2 {
+		t.Fatalf("GetTicket: %v %d", err, len(comments))
+	}
+	if got.ExternalRef.Kind != "pr" {
+		t.Fatalf("external_ref.kind lost: %+v", got.ExternalRef)
+	}
+	var pub model.Comment
+	for _, c := range comments {
+		if c.ExternalID == "9" {
+			pub = c
+		}
+	}
+	if pub.Visibility != "public" || pub.ExternalState != "published" || pub.ExternalURL != "https://g/9" || pub.ApprovedBy != "human" {
+		t.Fatalf("round-trip = %+v", pub)
+	}
+	entries, _ := os.ReadDir(filepath.Join(st.Root(), "proj", got.DisplayID(), "comments"))
+	for _, e := range entries {
+		b, _ := os.ReadFile(filepath.Join(st.Root(), "proj", got.DisplayID(), "comments", e.Name()))
+		if strings.Contains(string(b), "hello") && (strings.Contains(string(b), "visibility") || strings.Contains(string(b), "external_")) {
+			t.Fatalf("plain comment file has noisy keys:\n%s", b)
+		}
+	}
+
+	p, err := st.UpdateProject("proj", func(p *model.Project) error {
+		f := false
+		p.Sync = &model.ProjectSyncConfig{GitHub: &model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PullRequests: true, PollInterval: "30s", RequireHumanApproval: &f}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re, err := st.GetProject("proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := re.Sync.GitHub
+	if g == nil || !g.Enabled || g.Repo != "o/r" || g.PollInterval != "30s" || g.RequireHumanApproval == nil || *g.RequireHumanApproval || p.Sync == nil {
+		t.Fatalf("project sync round-trip = %+v", g)
 	}
 }

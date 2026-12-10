@@ -1,0 +1,152 @@
+package hub
+
+import (
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+func newSyncHub(t *testing.T, prs bool) *Hub {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "proj", DisplayName: "proj"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateProject("proj", func(p *model.Project) error {
+		p.Sync = &model.ProjectSyncConfig{GitHub: &model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PullRequests: prs}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestAllowedKindsPRRequiresPullRequestSync(t *testing.T) {
+	if k := newSyncHub(t, false).AllowedKinds("proj"); slices.Contains(k, "pr") {
+		t.Fatalf("pr allowed without pull_requests: %v", k)
+	}
+	k := newSyncHub(t, true).AllowedKinds("proj")
+	if !slices.Contains(k, "pr") || k[0] != "bug" {
+		t.Fatalf("kinds = %v, want pr appended with default first", k)
+	}
+}
+
+func TestUpsertExternalTicketIdempotentAndKeepsLocalState(t *testing.T) {
+	h := newSyncHub(t, true)
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	in := ExternalTicketInput{
+		Project: "proj", Actor: "github-sync", Kind: "pr", Title: "Add thing", Body: "b",
+		Ref:       model.ExternalRef{Adapter: "github", Key: "o/r#43", Kind: "pr", URL: "u"},
+		Context:   map[string]string{"pr_head": "feat"},
+		Status:    "resolved",
+		CreatedAt: created,
+	}
+	tk, isNew, changed, err := h.UpsertExternalTicket(in)
+	if err != nil || !isNew || !changed {
+		t.Fatalf("first upsert: %+v new=%v changed=%v err=%v", tk, isNew, changed, err)
+	}
+	if tk.Kind != "pr" || tk.Status != "resolved" || !tk.CreatedAt.Equal(created) || tk.ExternalRef.Kind != "pr" {
+		t.Fatalf("created ticket = %+v", tk)
+	}
+
+	// Local triage: reopen locally; poll must not clobber status, title or notes.
+	st := "in_progress"
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Actor: "a/agent", Status: &st}); err != nil {
+		t.Fatal(err)
+	}
+	again, isNew, changed, err := h.UpsertExternalTicket(in)
+	if err != nil || isNew || changed {
+		t.Fatalf("repeat upsert: new=%v changed=%v err=%v", isNew, changed, err)
+	}
+	if again.ID != tk.ID || again.Status != "in_progress" {
+		t.Fatalf("repeat = %+v", again)
+	}
+
+	in.Title = "Renamed upstream"
+	in.Context = map[string]string{"pr_head": "feat2"}
+	upd, isNew, changed, err := h.UpsertExternalTicket(in)
+	if err != nil || isNew || !changed {
+		t.Fatalf("context change: new=%v changed=%v err=%v", isNew, changed, err)
+	}
+	if upd.Context["pr_head"] != "feat2" || upd.Title != "Add thing" || upd.Status != "in_progress" {
+		t.Fatalf("updated = %+v", upd)
+	}
+	list, _ := h.ListTickets(index.ListFilter{Projects: []string{"proj"}})
+	if len(list) != 1 {
+		t.Fatalf("tickets = %d, want 1", len(list))
+	}
+}
+
+func TestUpsertExternalTicketRejectsPRWhenDisabled(t *testing.T) {
+	h := newSyncHub(t, false)
+	_, _, _, err := h.UpsertExternalTicket(ExternalTicketInput{
+		Project: "proj", Actor: "github-sync", Kind: "pr", Title: "x",
+		Ref: model.ExternalRef{Adapter: "github", Key: "o/r#1"},
+	})
+	if err == nil {
+		t.Fatal("expected invalid kind error")
+	}
+}
+
+func TestImportExternalCommentDedupAndDefaultInternal(t *testing.T) {
+	h := newSyncHub(t, true)
+	tk, _, _, err := h.UpsertExternalTicket(ExternalTicketInput{
+		Project: "proj", Actor: "github-sync", Title: "Bug",
+		Ref: model.ExternalRef{Adapter: "github", Key: "o/r#1", Kind: "issue"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ci := ExternalCommentInput{Actor: "github-sync", Author: "github:octo", Body: "LGTM", ExternalID: "99", ExternalURL: "https://x/99"}
+	c, created, err := h.ImportExternalComment(tk.ID, ci)
+	if err != nil || !created {
+		t.Fatalf("import: %+v created=%v err=%v", c, created, err)
+	}
+	if c.Visibility != "public" || c.ExternalState != "published" || c.ExternalID != "99" {
+		t.Fatalf("imported = %+v", c)
+	}
+	c2, created, err := h.ImportExternalComment(tk.ID, ci)
+	if err != nil || created || c2.ID != c.ID {
+		t.Fatalf("duplicate import: %+v created=%v err=%v", c2, created, err)
+	}
+	// Identical short body with a different external id is a distinct comment.
+	ci.ExternalID = "100"
+	if _, created, err := h.ImportExternalComment(tk.ID, ci); err != nil || !created {
+		t.Fatalf("second LGTM: created=%v err=%v", created, err)
+	}
+
+	_, local, _, err := h.AddComment(tk.ID, AddCommentInput{Actor: "proj/agent", Body: "triage note"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local.Visibility != "internal" || local.EffectiveVisibility() != "internal" {
+		t.Fatalf("local comment on GitHub ticket visibility = %q", local.Visibility)
+	}
+	_, comments, err := h.GetTicket(tk.ID, "")
+	if err != nil || len(comments) != 3 {
+		t.Fatalf("comments = %d err=%v", len(comments), err)
+	}
+	if comments[0].ExternalURL != "https://x/99" {
+		t.Fatalf("external_url lost via index: %+v", comments[0])
+	}
+}

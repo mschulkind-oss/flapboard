@@ -1,0 +1,252 @@
+package hub
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+// ExternalTicketInput describes an inbound ticket mirrored from an external tracker.
+type ExternalTicketInput struct {
+	Project   string
+	Actor     string
+	Ref       model.ExternalRef
+	Kind      string
+	Title     string
+	Body      string
+	Labels    []string
+	Context   map[string]string
+	Status    string // target status applied on creation only (e.g. "closed", "resolved")
+	CreatedAt time.Time
+}
+
+// UpsertExternalTicket creates a ticket for an external issue/PR, or refreshes the
+// external_ref and context of the existing match. Matching is by adapter+key. Existing
+// tickets keep their local status, title, body, labels and notes. It reports created=true
+// for a new ticket and changed=true when anything was written.
+func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, bool, error) {
+	if strings.TrimSpace(in.Actor) == "" {
+		return model.Ticket{}, false, false, fmt.Errorf("actor is required")
+	}
+	if in.Ref.Adapter == "" || in.Ref.Key == "" {
+		return model.Ticket{}, false, false, fmt.Errorf("external ref adapter and key are required")
+	}
+	existing, err := h.index.FindTicketByExternalRef(in.Ref.Adapter, in.Ref.Key)
+	if err == nil {
+		return h.refreshExternalTicket(existing, in)
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return model.Ticket{}, false, false, err
+	}
+
+	if strings.TrimSpace(in.Title) == "" {
+		return model.Ticket{}, false, false, fmt.Errorf("title is required")
+	}
+	if err := h.cfg.ValidateProject(in.Project); err != nil {
+		return model.Ticket{}, false, false, err
+	}
+	proj, err := h.store.GetProject(in.Project)
+	if err != nil {
+		return model.Ticket{}, false, false, err
+	}
+	allowed := h.allowedKindsFor(proj)
+	kind := in.Kind
+	if kind == "" {
+		kind = allowed[0]
+	}
+	if !contains(allowed, kind) {
+		return model.Ticket{}, false, false, fmt.Errorf("invalid kind %q for project %q (allowed: %s)", kind, in.Project, strings.Join(allowed, ", "))
+	}
+	status := "open"
+	if in.Status != "" {
+		if !model.IsValidStatusForType(proj.EffectiveType(), in.Status) {
+			return model.Ticket{}, false, false, fmt.Errorf("invalid status %q for project %q", in.Status, in.Project)
+		}
+		status = in.Status
+	}
+	ref := in.Ref
+	t := model.Ticket{
+		Project:          in.Project,
+		Kind:             kind,
+		Title:            strings.TrimSpace(in.Title),
+		Body:             in.Body,
+		Status:           status,
+		Priority:         "normal",
+		ProposedPriority: "normal",
+		Labels:           dedupeStrings(in.Labels),
+		Reporter:         in.Actor,
+		Watchers:         []string{in.Actor},
+		Context:          in.Context,
+		ExternalRef:      &ref,
+		CreatedAt:        in.CreatedAt.UTC().Truncate(time.Second),
+	}
+	created, err := h.store.CreateTicket(t)
+	if err != nil {
+		return model.Ticket{}, false, false, err
+	}
+	ev, err := h.index.UpsertTicketAndEvent(created, model.Event{
+		Type:      "ticket.created",
+		Project:   created.Project,
+		TicketID:  created.ID,
+		DisplayID: created.DisplayID(),
+		Status:    created.Status,
+		Kind:      created.Kind,
+		Actor:     in.Actor,
+		Watchers:  created.Watchers,
+		Payload: map[string]any{
+			"title":        created.Title,
+			"priority":     created.Priority,
+			"external_key": ref.Key,
+		},
+	}, "")
+	if err != nil {
+		return model.Ticket{}, false, false, fmt.Errorf("index ticket after disk write (run reindex): %w", err)
+	}
+	h.bus.TryPub(ev, eventTopic)
+	return created, true, true, nil
+}
+
+func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInput) (model.Ticket, bool, bool, error) {
+	newRef := in.Ref
+	if newRef.Kind == "" && existing.ExternalRef != nil {
+		newRef.Kind = existing.ExternalRef.Kind
+	}
+	// SyncedAt changes on every poll; compare everything else to avoid noisy rewrites.
+	same := existing.ExternalRef != nil
+	if same {
+		a, b := *existing.ExternalRef, newRef
+		a.SyncedAt, b.SyncedAt = "", ""
+		same = a == b
+	}
+	mergedCtx := map[string]string{}
+	for k, v := range existing.Context {
+		mergedCtx[k] = v
+	}
+	for k, v := range in.Context {
+		mergedCtx[k] = v
+	}
+	if same && (len(mergedCtx) == len(existing.Context)) && reflect.DeepEqual(nonNil(existing.Context), mergedCtx) {
+		return existing, false, false, nil
+	}
+	oldStatus := existing.Status
+	updated, err := h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
+		r := newRef
+		t.ExternalRef = &r
+		if len(mergedCtx) > 0 {
+			t.Context = mergedCtx
+		}
+		return nil
+	})
+	if err != nil {
+		return model.Ticket{}, false, false, err
+	}
+	ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+		Type:      "ticket.updated",
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     in.Actor,
+		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
+		Payload:   map[string]any{"title": updated.Title, "external_key": newRef.Key, "status": oldStatus},
+	}, "")
+	if err != nil {
+		return model.Ticket{}, false, false, fmt.Errorf("index update after disk write (run reindex): %w", err)
+	}
+	h.bus.TryPub(ev, eventTopic)
+	return updated, false, true, nil
+}
+
+// ExternalCommentInput describes an inbound comment mirrored from an external tracker.
+type ExternalCommentInput struct {
+	Actor       string
+	Author      string
+	Body        string
+	ExternalID  string
+	ExternalURL string
+	CreatedAt   time.Time
+}
+
+// ImportExternalComment adds an inbound public, published comment to ticketID, deduplicated
+// by ExternalID so repeated polls are idempotent. It reports created=false for a duplicate.
+func (h *Hub) ImportExternalComment(ticketID string, in ExternalCommentInput) (model.Comment, bool, error) {
+	if strings.TrimSpace(in.Actor) == "" {
+		return model.Comment{}, false, fmt.Errorf("actor is required")
+	}
+	if strings.TrimSpace(in.ExternalID) == "" {
+		return model.Comment{}, false, fmt.Errorf("external id is required")
+	}
+	if strings.TrimSpace(in.Body) == "" {
+		return model.Comment{}, false, fmt.Errorf("comment body is required")
+	}
+	existing, comments, err := h.GetTicket(ticketID, "")
+	if err != nil {
+		return model.Comment{}, false, err
+	}
+	for _, c := range comments {
+		if c.ExternalID == in.ExternalID {
+			return c, false, nil
+		}
+	}
+	author := strings.TrimSpace(in.Author)
+	if author == "" {
+		author = in.Actor
+	}
+	updated, comment, err := h.store.AddCommentRecord(existing.ID, model.Comment{
+		Author:        author,
+		Body:          in.Body,
+		CreatedAt:     in.CreatedAt,
+		Visibility:    model.VisibilityPublic,
+		ExternalState: "published",
+		ExternalID:    in.ExternalID,
+		ExternalURL:   in.ExternalURL,
+	}, false, nil)
+	if err != nil {
+		return model.Comment{}, false, err
+	}
+	all := append(append([]model.Comment{}, comments...), comment)
+	ev, err := h.index.AddCommentAndEvent(updated, comment, model.Event{
+		Type:      "comment.created",
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     in.Actor,
+		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
+		Payload: map[string]any{
+			"comment_id":  comment.ID,
+			"root_id":     model.CommentRootID(all, comment.ID),
+			"external_id": in.ExternalID,
+		},
+	}, "")
+	if err != nil {
+		return model.Comment{}, false, fmt.Errorf("index comment after disk write (run reindex): %w", err)
+	}
+	h.bus.TryPub(ev, eventTopic)
+	return comment, true, nil
+}
+
+func contains(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func nonNil(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
