@@ -3,6 +3,7 @@ package index
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1116,5 +1117,161 @@ func TestSearchTicketsWeightsTitleAboveBodyAndComments(t *testing.T) {
 	}
 	if res[0].ID != "TILLR-13" {
 		t.Fatalf("SearchTickets[0] = %s (%q, rank=%f), want TILLR-13 (title match) to rank first ahead of body-only hits", res[0].ID, res[0].Title, res[0].Rank)
+	}
+}
+
+func TestWALPragmasConfigured(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "flapboard.db")
+	idx, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	var journalMode string
+	if err := idx.db.QueryRow(`PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+
+	var busyTimeout int
+	if err := idx.db.QueryRow(`PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout != defaultBusyTimeoutMs {
+		t.Fatalf("busy_timeout = %d, want %d", busyTimeout, defaultBusyTimeoutMs)
+	}
+
+	var journalSizeLimit int64
+	if err := idx.db.QueryRow(`PRAGMA journal_size_limit`).Scan(&journalSizeLimit); err != nil {
+		t.Fatalf("PRAGMA journal_size_limit: %v", err)
+	}
+	if journalSizeLimit != defaultJournalSizeLimit {
+		t.Fatalf("journal_size_limit = %d, want %d", journalSizeLimit, defaultJournalSizeLimit)
+	}
+
+	// Ensure in-memory databases still open cleanly with the same pragmas.
+	memIdx, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:): %v", err)
+	}
+	_ = memIdx.Close()
+}
+
+func TestPeriodicWALTruncateCheckpoint(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "flapboard.db")
+	idx, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	walPath := dbPath + "-wal"
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := idx.UpsertProject(model.Project{
+		Slug:        "tillr",
+		DisplayName: "Tillr",
+		IDPrefix:    "TILLR",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+
+	// UpsertProject counted as write #1; perform writes up to checkpointInterval-1
+	// and confirm the WAL has accumulated frames before the periodic checkpoint.
+	for i := 2; i < defaultWALCheckpointWrites; i++ {
+		tk := model.Ticket{
+			ID:        model.FormatTicketID("tillr", i),
+			Slug:      fmt.Sprintf("ticket-%d", i),
+			Project:   "tillr",
+			Kind:      "bug",
+			Title:     fmt.Sprintf("Ticket %d", i),
+			Status:    "open",
+			Priority:  "normal",
+			Reporter:  "tester",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{
+			Type:     "ticket.created",
+			Project:  "tillr",
+			TicketID: tk.ID,
+			Actor:    "tester",
+		}, ""); err != nil {
+			t.Fatalf("UpsertTicketAndEvent(%d): %v", i, err)
+		}
+	}
+
+	info, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat wal before checkpoint: %v", err)
+	}
+	if info.Size() == 0 {
+		t.Fatalf("expected non-empty WAL before periodic checkpoint")
+	}
+
+	// The Nth write triggers PRAGMA wal_checkpoint(TRUNCATE) and truncates the WAL to 0.
+	lastID := model.FormatTicketID("tillr", defaultWALCheckpointWrites)
+	if _, err := idx.UpsertTicketAndEvent(model.Ticket{
+		ID:        lastID,
+		Slug:      "ticket-last",
+		Project:   "tillr",
+		Kind:      "bug",
+		Title:     "Ticket last",
+		Status:    "open",
+		Priority:  "normal",
+		Reporter:  "tester",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}, model.Event{
+		Type:     "ticket.created",
+		Project:  "tillr",
+		TicketID: lastID,
+		Actor:    "tester",
+	}, ""); err != nil {
+		t.Fatalf("UpsertTicketAndEvent(last): %v", err)
+	}
+
+	info, err = os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat wal after periodic checkpoint: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("WAL size after periodic TRUNCATE checkpoint = %d, want 0", info.Size())
+	}
+
+	// Write again so WAL grows, then verify explicit Checkpoint() also truncates to 0.
+	extraID := model.FormatTicketID("tillr", defaultWALCheckpointWrites+1)
+	if _, err := idx.UpsertTicketAndEvent(model.Ticket{
+		ID:        extraID,
+		Slug:      "ticket-extra",
+		Project:   "tillr",
+		Kind:      "bug",
+		Title:     "Ticket extra",
+		Status:    "open",
+		Priority:  "normal",
+		Reporter:  "tester",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}, model.Event{
+		Type:     "ticket.created",
+		Project:  "tillr",
+		TicketID: extraID,
+		Actor:    "tester",
+	}, ""); err != nil {
+		t.Fatalf("UpsertTicketAndEvent(extra): %v", err)
+	}
+	if err := idx.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	info, err = os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat wal after explicit Checkpoint: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("WAL size after explicit Checkpoint = %d, want 0", info.Size())
 	}
 }

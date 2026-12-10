@@ -148,11 +148,20 @@ type Index struct {
 	mu    sync.RWMutex
 	epoch string
 
+	writesSinceCheckpoint int
+	checkpointInterval    int
+
 	aggMu    sync.Mutex
 	aggStamp string
 	aggTotal []countRow // (project, status) ticket counts
 	aggRep   []countRow // (project, normalized project reporter, status) ticket counts
 }
+
+const (
+	defaultBusyTimeoutMs       = 5000
+	defaultJournalSizeLimit    = 16 * 1024 * 1024 // 16 MiB
+	defaultWALCheckpointWrites = 64
+)
 
 // countRow is one GROUP BY result row for the cached ticket aggregates.
 type countRow struct {
@@ -260,24 +269,61 @@ func Open(dbPath string) (*Index, error) {
 	// Single connection keeps SQLite writes serialized and avoids SQLITE_BUSY under -race.
 	db.SetMaxOpenConns(1)
 
-	if _, err := db.Exec(`
+	if _, err := db.Exec(fmt.Sprintf(`
 		PRAGMA journal_mode=WAL;
-		PRAGMA busy_timeout=5000;
+		PRAGMA busy_timeout=%d;
+		PRAGMA journal_size_limit=%d;
 		PRAGMA foreign_keys=ON;
 		-- 64 MiB page cache: the default (~2 MiB) re-reads pages from the OS on every
 		-- large scan, which dominates board/flow-stats latency at 100k+ tickets.
 		PRAGMA cache_size=-65536;
-	`); err != nil {
+	`, defaultBusyTimeoutMs, defaultJournalSizeLimit)); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("configure sqlite pragmas: %w", err)
 	}
 
-	idx := &Index{db: db}
+	idx := &Index{
+		db:                 db,
+		checkpointInterval: defaultWALCheckpointWrites,
+	}
 	if err := idx.initSchema(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return idx, nil
+}
+
+// Checkpoint runs PRAGMA wal_checkpoint(TRUNCATE) to flush WAL frames into the main
+// database file and truncate the WAL back to zero bytes.
+func (idx *Index) Checkpoint() error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	return idx.checkpointWALLocked()
+}
+
+func (idx *Index) checkpointWALLocked() error {
+	var busy, logFrames, checkpointed int
+	if err := idx.db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return err
+	}
+	idx.writesSinceCheckpoint = 0
+	return nil
+}
+
+// maybeCheckpointLocked runs a TRUNCATE checkpoint after checkpointInterval writes
+// so the WAL cannot grow unbounded over long-lived daemon runs.
+func (idx *Index) maybeCheckpointLocked() {
+	idx.writesSinceCheckpoint++
+	interval := idx.checkpointInterval
+	if interval <= 0 {
+		interval = defaultWALCheckpointWrites
+	}
+	if idx.writesSinceCheckpoint >= interval {
+		if err := idx.checkpointWALLocked(); err != nil {
+			// Reset even on error/busy so we do not stall every subsequent write.
+			idx.writesSinceCheckpoint = 0
+		}
+	}
 }
 
 // Close closes the underlying SQLite connection.
@@ -562,6 +608,7 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		return "", 0, err
 	}
 	idx.epoch = newEpoch
+	_ = idx.checkpointWALLocked()
 	return newEpoch, len(bundles), nil
 }
 
@@ -578,7 +625,11 @@ func (idx *Index) UpsertProject(p model.Project) error {
 	if err := upsertProjectTx(tx, p); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	idx.maybeCheckpointLocked()
+	return nil
 }
 
 // MoveTicketAndEvent removes oldID's rows, indexes the moved ticket + comments + aliases, and appends an event.
@@ -631,6 +682,7 @@ func (idx *Index) MoveTicketAndEvent(oldID string, moved model.Ticket, comments 
 	if err := tx.Commit(); err != nil {
 		return model.Event{}, err
 	}
+	idx.maybeCheckpointLocked()
 	return ev, nil
 }
 
@@ -669,6 +721,7 @@ func (idx *Index) UpsertTicketAndEvent(t model.Ticket, ev model.Event, idempoten
 	if err := tx.Commit(); err != nil {
 		return model.Event{}, err
 	}
+	idx.maybeCheckpointLocked()
 	return ev, nil
 }
 
@@ -710,6 +763,7 @@ func (idx *Index) AddCommentAndEvent(t model.Ticket, c model.Comment, ev model.E
 	if err := tx.Commit(); err != nil {
 		return model.Event{}, err
 	}
+	idx.maybeCheckpointLocked()
 	return ev, nil
 }
 
@@ -746,6 +800,7 @@ func (idx *Index) UpdateCommentAndEvent(t model.Ticket, c model.Comment, ev mode
 	if err := tx.Commit(); err != nil {
 		return model.Event{}, err
 	}
+	idx.maybeCheckpointLocked()
 	return ev, nil
 }
 
@@ -2774,5 +2829,6 @@ func (idx *Index) AppendEvent(ev model.Event) (model.Event, error) {
 	if err := tx.Commit(); err != nil {
 		return model.Event{}, err
 	}
+	idx.maybeCheckpointLocked()
 	return ev, nil
 }
