@@ -1,0 +1,471 @@
+package github
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+// fakeRunner answers `gh api` calls from a map keyed by endpoint path (first page) and
+// records every call's args.
+type fakeRunner struct {
+	mu    sync.Mutex
+	calls [][]string
+	resp  map[string]func(args []string) ([]byte, error)
+}
+
+func (f *fakeRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, args)
+	f.mu.Unlock()
+	path := args[len(args)-1]
+	best := ""
+	for prefix := range f.resp {
+		if strings.HasPrefix(path, prefix) && len(prefix) > len(best) {
+			best = prefix
+		}
+	}
+	if best != "" {
+		return f.resp[best](args)
+	}
+	return nil, fmt.Errorf("unexpected gh call %v", args)
+}
+
+func (f *fakeRunner) callsTo(prefix string) [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out [][]string
+	for _, c := range f.calls {
+		if strings.HasPrefix(c[len(c)-1], prefix) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func ok(etag, link, body string) []byte {
+	h := "HTTP/2.0 200 OK\r\nEtag: " + etag + "\r\n"
+	if link != "" {
+		h += "Link: " + link + "\r\n"
+	}
+	return []byte(h + "\r\n" + body)
+}
+
+func hasHeader(args []string, want string) bool {
+	for i, a := range args {
+		if a == "-H" && i+1 < len(args) && args[i+1] == want {
+			return true
+		}
+	}
+	return false
+}
+
+func newHub(t *testing.T, gh model.GitHubSyncConfig, repo string) (*hub.Hub, model.Project) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "proj", DisplayName: "proj", Repo: repo}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := st.UpdateProject("proj", func(p *model.Project) error {
+		p.Sync = &model.ProjectSyncConfig{GitHub: &gh}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, p
+}
+
+const issuesJSON = `[
+ {"number":1,"title":"Crash","body":"boom","state":"open","html_url":"https://github.com/o/r/issues/1","user":{"login":"alice"},"labels":[{"name":"bug"}],"created_at":"2026-01-01T00:00:00Z"},
+ {"number":2,"title":"Old","body":"","state":"closed","html_url":"https://github.com/o/r/issues/2","user":{"login":"bob"},"labels":[],"created_at":"2026-01-01T00:00:00Z"},
+ {"number":3,"title":"A PR via issues","state":"open","html_url":"https://github.com/o/r/pull/3","user":{"login":"c"},"pull_request":{"url":"x"},"created_at":"2026-01-01T00:00:00Z"}
+]`
+
+const pullsJSON = `[
+ {"number":3,"title":"Add thing","body":"pr","state":"open","draft":true,"merged_at":null,"html_url":"https://github.com/o/r/pull/3","user":{"login":"c"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"feat","sha":"abc"},"base":{"ref":"main"}},
+ {"number":4,"title":"Merged","state":"closed","merged_at":"2026-01-02T00:00:00Z","html_url":"https://github.com/o/r/pull/4","user":{"login":"d"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"h"},"base":{"ref":"main"}}
+]`
+
+const commentsJSON = `[
+ {"id":101,"body":"me too","html_url":"https://github.com/o/r/issues/1#issuecomment-101","issue_url":"https://api.github.com/repos/o/r/issues/1","user":{"login":"carol"},"created_at":"2026-01-03T00:00:00Z"},
+ {"id":102,"body":"nice PR","html_url":"https://github.com/o/r/pull/3#issuecomment-102","issue_url":"https://api.github.com/repos/o/r/issues/3","user":{"login":"erin"},"created_at":"2026-01-03T00:00:00Z"},
+ {"id":103,"body":"orphan","html_url":"u","issue_url":"https://api.github.com/repos/o/r/issues/99","user":{"login":"z"},"created_at":"2026-01-03T00:00:00Z"}
+]`
+
+func fullRunner() *fakeRunner {
+	return &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/issues/comments": func(a []string) ([]byte, error) {
+			if hasHeader(a, `If-None-Match: "c1"`) {
+				return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), errors.New("exit status 1: gh: HTTP 304")
+			}
+			return ok(`"c1"`, "", commentsJSON), nil
+		},
+		"repos/o/r/issues?": func(a []string) ([]byte, error) {
+			if hasHeader(a, `If-None-Match: "i1"`) {
+				return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), errors.New("exit status 1")
+			}
+			return ok(`"i1"`, "", issuesJSON), nil
+		},
+		"repos/o/r/commits/abc/check-runs": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `{"check_runs":[{"status":"completed","conclusion":"success"},{"status":"completed","conclusion":"failure"}]}`), nil
+		},
+		"repos/o/r/commits/abc/status": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `{"state":"success","total_count":1}`), nil
+		},
+		"repos/o/r/pulls/3/reviews": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `[{"state":"CHANGES_REQUESTED","user":{"login":"r1"}},{"state":"APPROVED","user":{"login":"r2"}},{"state":"COMMENTED","user":{"login":"r3"}}]`), nil
+		},
+		"repos/o/r/pulls?": func(a []string) ([]byte, error) {
+			if hasHeader(a, `If-None-Match: "p1"`) {
+				return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), errors.New("exit status 1")
+			}
+			return ok(`"p1"`, "", pullsJSON), nil
+		},
+	}}
+}
+
+func TestSyncProjectImportsIssuesPRsAndComments(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PullRequests: true}, "")
+	r := fullRunner()
+	s := &Syncer{Hub: h, Runner: r}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	get := func(key string) model.Ticket {
+		t.Helper()
+		tk, err := h.Index().FindTicketByExternalRef("github", key)
+		if err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		return tk
+	}
+	i1, i2, p3, p4 := get("o/r#1"), get("o/r#2"), get("o/r#3"), get("o/r#4")
+	if i1.Kind != "bug" || i1.Status != "open" || i1.ExternalRef.Kind != "issue" || i1.Context["author"] != "alice" {
+		t.Fatalf("issue 1 = %+v", i1)
+	}
+	if i2.Kind != "discussion" || i2.Status != "closed" {
+		t.Fatalf("closed issue 2 = %+v", i2)
+	}
+	if p3.Kind != "pr" || p3.ExternalRef.Kind != "pr" || p3.Context["pr_head"] != "feat" || p3.Context["pr_base"] != "main" || p3.Context["pr_draft"] != "true" || p3.Context["ci_status"] != "failure" || p3.Context["review_decision"] != "changes_requested" {
+		t.Fatalf("pr 3 = %+v", p3)
+	}
+	if p4.Kind != "pr" || p4.Status != "resolved" {
+		t.Fatalf("merged pr 4 = %+v", p4)
+	}
+	all, _ := h.ListTickets(index.ListFilter{Projects: []string{"proj"}})
+	if len(all) != 4 {
+		t.Fatalf("tickets = %d, want 4 (PR from issues endpoint must not duplicate)", len(all))
+	}
+	_, c1, _ := h.GetTicket(i1.ID, "")
+	if len(c1) != 1 || c1[0].Author != "github:carol" || c1[0].Visibility != "public" || c1[0].ExternalState != "published" || c1[0].ExternalID != "101" {
+		t.Fatalf("issue comments = %+v", c1)
+	}
+	_, c3, _ := h.GetTicket(p3.ID, "")
+	if len(c3) != 1 || c3[0].ExternalID != "102" {
+		t.Fatalf("pr comments = %+v", c3)
+	}
+
+	// Second cycle: conditional requests, 304s, no duplicates.
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"repos/o/r/issues?", "repos/o/r/pulls?"} {
+		calls := r.callsTo(prefix)
+		if len(calls) != 2 || hasHeader(calls[0], "If-None-Match: ") || !strings.Contains(strings.Join(calls[1], " "), "If-None-Match: \"") {
+			t.Fatalf("%s calls = %v", prefix, calls)
+		}
+	}
+	cc := r.callsTo("repos/o/r/issues/comments")
+	if len(cc) != 2 || !strings.Contains(cc[1][len(cc[1])-1], "&since=") {
+		t.Fatalf("comment calls = %v", cc)
+	}
+	_, c1, _ = h.GetTicket(i1.ID, "")
+	if len(c1) != 1 {
+		t.Fatalf("duplicate comment after repoll: %d", len(c1))
+	}
+}
+
+func TestSyncProjectRespectsIssuesPRsToggles(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true}, "")
+	r := fullRunner()
+	if err := (&Syncer{Hub: h, Runner: r}).SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.callsTo("repos/o/r/pulls")) != 0 {
+		t.Fatal("pulls polled with pull_requests disabled")
+	}
+	all, _ := h.ListTickets(index.ListFilter{Projects: []string{"proj"}})
+	if len(all) != 2 {
+		t.Fatalf("tickets = %d, want 2 issues only", len(all))
+	}
+}
+
+func TestRepoFallsBackToProjectRepo(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Issues: true}, "o/r")
+	r := fullRunner()
+	if err := (&Syncer{Hub: h, Runner: r}).SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.callsTo("repos/o/r/issues?")) != 1 {
+		t.Fatalf("calls = %v", r.calls)
+	}
+}
+
+func TestPaginationAndErrorKeepsETag(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true}, "")
+	page2Fail := true
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/issues/comments": func([]string) ([]byte, error) { return ok(`"c"`, "", "[]"), nil },
+		"repos/o/r/issues?": func(a []string) ([]byte, error) {
+			path := a[len(a)-1]
+			if strings.Contains(path, "&page=2") {
+				if page2Fail {
+					return nil, errors.New("boom")
+				}
+				return ok(`"x"`, "", `[{"number":2,"title":"Two","state":"open","html_url":"u2","user":{"login":"b"},"created_at":"2026-01-01T00:00:00Z"}]`), nil
+			}
+			if hasHeader(a, `If-None-Match: "pg"`) {
+				return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), errors.New("exit status 1")
+			}
+			return ok(`"pg"`, `<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=2>; rel="last"`,
+				`[{"number":1,"title":"One","state":"open","html_url":"u1","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z"}]`), nil
+		},
+	}}
+	s := &Syncer{Hub: h, Runner: r}
+	if err := s.SyncProject(context.Background(), p); err == nil {
+		t.Fatal("expected page 2 error")
+	}
+	// ETag must not have advanced, so the retry re-reads page 1 unconditionally.
+	page2Fail = false
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	calls := r.callsTo("repos/o/r/issues?")
+	if hasHeader(calls[len(calls)-2], `If-None-Match: "pg"`) {
+		t.Fatalf("etag advanced after failed cycle: %v", calls)
+	}
+	all, _ := h.ListTickets(index.ListFilter{Projects: []string{"proj"}})
+	if len(all) != 2 {
+		t.Fatalf("tickets = %d, want 2 across pages", len(all))
+	}
+}
+
+func TestValidateSkipsMisconfiguredProjects(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  model.GitHubSyncConfig
+		repo string
+	}{
+		{"no repo", model.GitHubSyncConfig{Enabled: true, Issues: true}, ""},
+		{"bad repo", model.GitHubSyncConfig{Enabled: true, Repo: "nope", Issues: true}, ""},
+		{"bad interval", model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PollInterval: "soon"}, ""},
+		{"zero interval", model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PollInterval: "0s"}, ""},
+		{"nothing enabled", model.GitHubSyncConfig{Enabled: true, Repo: "o/r"}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, p := newHub(t, tc.cfg, tc.repo)
+			r := fullRunner()
+			s := &Syncer{Hub: h, Runner: r}
+			if err := s.SyncProject(context.Background(), p); err == nil {
+				t.Fatal("expected validation error")
+			}
+			if len(r.calls) != 0 {
+				t.Fatalf("gh called for misconfigured project: %v", r.calls)
+			}
+		})
+	}
+}
+
+func TestRunPollsEnabledProjectsAndStopsOnCancel(t *testing.T) {
+	h, _ := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PollInterval: "1h"}, "")
+	// A second, broken project must not block the first.
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "bad", DisplayName: "bad"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Store().UpdateProject("bad", func(p *model.Project) error {
+		p.Sync = &model.ProjectSyncConfig{GitHub: &model.GitHubSyncConfig{Enabled: true, Issues: true}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := fullRunner()
+	s := &Syncer{Hub: h, Runner: r, Tick: 5 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.Run(ctx); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := h.Index().FindTicketByExternalRef("github", "o/r#1"); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // several ticks; poll_interval=1h means no re-poll
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop on cancel")
+	}
+	if n := len(r.callsTo("repos/o/r/issues?")); n != 1 {
+		t.Fatalf("issues polled %d times, want 1 (poll_interval honored)", n)
+	}
+}
+
+func TestParseResponse(t *testing.T) {
+	r, err := parseResponse(ok(`W/"abc"`, `<u>; rel="next"`, `[1]`))
+	if err != nil || r.status != 200 || r.etag != `W/"abc"` || !r.hasNext || string(r.body) != "[1]" {
+		t.Fatalf("parse = %+v err=%v", r, err)
+	}
+	if _, err := parseResponse([]byte("garbage")); err == nil {
+		t.Fatal("expected error for missing status line")
+	}
+}
+
+func issueItem(n int) string {
+	return fmt.Sprintf(`{"number":%d,"title":"T%d","state":"open","html_url":"u%d","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z"}`, n, n, n)
+}
+
+// With more than 100 issues, a new item must still be imported: it moves to page 1 and changes
+// that ETag, while an unchanged repo costs one 304 request.
+func TestMultiPageETagDoesNotMissNewItems(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true}, "")
+	etag := `"v1"`
+	var page1, page2 []string
+	for i := 150; i > 50; i-- { // 100 items on page 1
+		page1 = append(page1, issueItem(i))
+	}
+	for i := 50; i > 0; i-- {
+		page2 = append(page2, issueItem(i))
+	}
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/issues/comments": func([]string) ([]byte, error) { return ok(`"c"`, "", "[]"), nil },
+		"repos/o/r/issues?": func(a []string) ([]byte, error) {
+			path := a[len(a)-1]
+			if !strings.Contains(path, "sort=updated&direction=desc") {
+				t.Errorf("must list newest-updated first: %s", path)
+			}
+			if strings.Contains(path, "&page=2") {
+				return ok(`"p2"`, "", "["+strings.Join(page2, ",")+"]"), nil
+			}
+			if hasHeader(a, "If-None-Match: "+etag) {
+				return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), errors.New("exit status 1")
+			}
+			return ok(etag, `<https://api.github.com/x?page=2>; rel="next"`, "["+strings.Join(page1, ",")+"]"), nil
+		},
+	}}
+	s := &Syncer{Hub: h, Runner: r}
+	count := func() int {
+		all, _ := h.ListTickets(index.ListFilter{Projects: []string{"proj"}, Limit: 1000})
+		return len(all)
+	}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 150 {
+		t.Fatalf("tickets = %d, want 150", count())
+	}
+	before := len(r.callsTo("repos/o/r/issues?"))
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(r.callsTo("repos/o/r/issues?")) - before; got != 1 {
+		t.Fatalf("unchanged repo made %d issue requests, want 1 (304)", got)
+	}
+	// A new issue appears at the top: page 1 ETag changes, so everything is re-walked.
+	etag = `"v2"`
+	page1 = append([]string{issueItem(151)}, page1[:99]...)
+	page2 = append([]string{issueItem(52)}, page2...)
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 151 {
+		t.Fatalf("tickets = %d, want 151 after new issue", count())
+	}
+}
+
+// CI and review state change without touching the PR listing's ETag, so they must be
+// re-checked on a 304 for the pulls page.
+func TestCIStatusRefreshesWhenPullsListing304(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", PullRequests: true}, "")
+	var mu sync.Mutex
+	state, review := "pending", "[]"
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/issues/comments": func([]string) ([]byte, error) { return ok(`"c"`, "", "[]"), nil },
+		"repos/o/r/pulls?": func(a []string) ([]byte, error) {
+			if hasHeader(a, `If-None-Match: "p1"`) {
+				return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), errors.New("exit status 1")
+			}
+			return ok(`"p1"`, "", pullsJSON), nil
+		},
+		"repos/o/r/commits/abc/check-runs": func([]string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if state == "pending" {
+				return ok(`"x"`, "", `{"check_runs":[{"status":"in_progress"}]}`), nil
+			}
+			return ok(`"x"`, "", `{"check_runs":[{"status":"completed","conclusion":"success"}]}`), nil
+		},
+		"repos/o/r/commits/abc/status": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `{"state":"pending","total_count":0}`), nil
+		},
+		"repos/o/r/pulls/3/reviews": func([]string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return ok(`"x"`, "", review), nil
+		},
+	}}
+	s := &Syncer{Hub: h, Runner: r}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	get := func() model.Ticket {
+		tk, err := h.Index().FindTicketByExternalRef("github", "o/r#3")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	if tk := get(); tk.Context["ci_status"] != "pending" || tk.Context["review_decision"] != "review_required" {
+		t.Fatalf("first cycle context = %v", tk.Context)
+	}
+	mu.Lock()
+	state, review = "done", `[{"state":"APPROVED","user":{"login":"r"}}]`
+	mu.Unlock()
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(r.callsTo("repos/o/r/pulls?")); n != 2 {
+		t.Fatalf("pulls calls = %d, want 2 (second a conditional 304)", n)
+	}
+	if tk := get(); tk.Context["ci_status"] != "success" || tk.Context["review_decision"] != "approved" {
+		t.Fatalf("context after 304 cycle = %v", tk.Context)
+	}
+}

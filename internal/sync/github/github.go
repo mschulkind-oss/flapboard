@@ -1,0 +1,674 @@
+// Package github polls GitHub Issues, Pull Requests and their comments through the host's
+// authenticated `gh` CLI and mirrors them into opted-in Flapboard projects (inbound only).
+package github
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+)
+
+// Adapter is the external_ref.adapter value for GitHub-sourced tickets.
+const Adapter = "github"
+
+// DefaultActor attributes inbound sync writes.
+const DefaultActor = "github-sync"
+
+// Runner executes `gh` with args and returns stdout. Tests inject a fake.
+type Runner interface {
+	Run(ctx context.Context, args ...string) ([]byte, error)
+}
+
+// ExecRunner runs the real `gh` binary.
+type ExecRunner struct{}
+
+// Run implements Runner. On failure the returned error includes stderr, and stdout is
+// still returned because `gh api -i` prints headers for 304 responses before exiting non-zero.
+func (ExecRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "gh", args...)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return out.Bytes(), fmt.Errorf("gh %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+	}
+	return out.Bytes(), nil
+}
+
+// Syncer polls GitHub for opted-in projects.
+type Syncer struct {
+	Hub    *hub.Hub
+	Runner Runner
+	Logger *log.Logger
+	Actor  string
+	// Tick is how often Run re-evaluates which projects are due (default 1s).
+	Tick time.Duration
+	Now  func() time.Time
+
+	mu       sync.Mutex
+	projects map[string]*projectState
+}
+
+type projectState struct {
+	mu    sync.Mutex
+	etags map[string]string // endpoint -> last ETag of page 1
+	since string            // RFC3339 watermark for the comments endpoint
+	// openPRs are the open pull requests seen on the last walked pulls listing. CI and review
+	// state change without touching the PR's updated_at, so they are re-checked even when the
+	// listing answers 304.
+	openPRs map[int]ghPull
+	nextAt  time.Time
+}
+
+// New returns a Syncer using the real gh binary.
+func New(h *hub.Hub, logger *log.Logger) *Syncer {
+	return &Syncer{Hub: h, Runner: ExecRunner{}, Logger: logger}
+}
+
+func (s *Syncer) logf(format string, args ...any) {
+	if s.Logger != nil {
+		s.Logger.Printf("github-sync: "+format, args...)
+	}
+}
+
+func (s *Syncer) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Syncer) actor() string {
+	if s.Actor != "" {
+		return s.Actor
+	}
+	return DefaultActor
+}
+
+func (s *Syncer) state(slug string) *projectState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.projects == nil {
+		s.projects = map[string]*projectState{}
+	}
+	st := s.projects[slug]
+	if st == nil {
+		st = &projectState{etags: map[string]string{}}
+		s.projects[slug] = st
+	}
+	return st
+}
+
+// Run polls until ctx is cancelled. Each tick it reloads project.yaml so new opt-ins take
+// effect without a restart; projects run sequentially in this one goroutine, so cycles for a
+// project never overlap. Misconfigured projects are logged and skipped.
+func (s *Syncer) Run(ctx context.Context) {
+	tick := s.Tick
+	if tick <= 0 {
+		tick = time.Second
+	}
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	warned := map[string]string{}
+	for {
+		s.runDue(ctx, warned)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
+	projects, err := s.Hub.Store().ListProjects()
+	if err != nil {
+		s.logf("list projects: %v", err)
+		return
+	}
+	for _, p := range projects {
+		if ctx.Err() != nil {
+			return
+		}
+		if !p.GitHubSyncEnabled() {
+			continue
+		}
+		interval, err := validate(p)
+		if err != nil {
+			if warned[p.Slug] != err.Error() {
+				warned[p.Slug] = err.Error()
+				s.logf("skipping project %s: %v", p.Slug, err)
+			}
+			continue
+		}
+		delete(warned, p.Slug)
+		st := s.state(p.Slug)
+		if s.now().Before(st.nextAt) {
+			continue
+		}
+		if err := s.SyncProject(ctx, p); err != nil && ctx.Err() == nil {
+			s.logf("project %s: %v (will retry in %s)", p.Slug, err, interval)
+		}
+		st.nextAt = s.now().Add(interval)
+	}
+}
+
+func validate(p model.Project) (time.Duration, error) {
+	cfg := p.Sync.GitHub
+	repo := cfg.EffectiveRepo(p.Repo)
+	if repo == "" {
+		return 0, errors.New("no sync.github.repo or project repo")
+	}
+	if !repoRe.MatchString(repo) {
+		return 0, fmt.Errorf("invalid repo %q (want owner/name)", repo)
+	}
+	interval, err := cfg.EffectivePollInterval()
+	if err != nil {
+		return 0, err
+	}
+	if !cfg.Issues && !cfg.PullRequests {
+		return 0, errors.New("both issues and pull_requests are disabled")
+	}
+	return interval, nil
+}
+
+var repoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+type ghUser struct {
+	Login string `json:"login"`
+}
+
+type ghLabel struct {
+	Name string `json:"name"`
+}
+
+type ghIssue struct {
+	Number      int             `json:"number"`
+	Title       string          `json:"title"`
+	Body        string          `json:"body"`
+	State       string          `json:"state"`
+	HTMLURL     string          `json:"html_url"`
+	User        ghUser          `json:"user"`
+	Labels      []ghLabel       `json:"labels"`
+	CreatedAt   time.Time       `json:"created_at"`
+	PullRequest json.RawMessage `json:"pull_request"`
+}
+
+type ghPull struct {
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	State     string    `json:"state"`
+	HTMLURL   string    `json:"html_url"`
+	Draft     bool      `json:"draft"`
+	MergedAt  *string   `json:"merged_at"`
+	User      ghUser    `json:"user"`
+	Labels    []ghLabel `json:"labels"`
+	CreatedAt time.Time `json:"created_at"`
+	Head      struct {
+		Ref string `json:"ref"`
+		SHA string `json:"sha"`
+	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
+}
+
+type ghComment struct {
+	ID        int64     `json:"id"`
+	Body      string    `json:"body"`
+	HTMLURL   string    `json:"html_url"`
+	IssueURL  string    `json:"issue_url"`
+	User      ghUser    `json:"user"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// SyncProject runs one poll cycle for p. Cycles for the same project are serialized.
+func (s *Syncer) SyncProject(ctx context.Context, p model.Project) error {
+	if !p.GitHubSyncEnabled() {
+		return fmt.Errorf("project %s: github sync not enabled", p.Slug)
+	}
+	if _, err := validate(p); err != nil {
+		return fmt.Errorf("project %s: %w", p.Slug, err)
+	}
+	cfg := p.Sync.GitHub
+	repo := cfg.EffectiveRepo(p.Repo)
+	st := s.state(p.Slug)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	started := s.now().UTC()
+	var errs []error
+	if cfg.Issues {
+		if err := s.syncIssues(ctx, p, repo, st); err != nil {
+			errs = append(errs, fmt.Errorf("issues: %w", err))
+		}
+	}
+	if cfg.PullRequests {
+		if err := s.syncPulls(ctx, p, repo, st); err != nil {
+			errs = append(errs, fmt.Errorf("pull requests: %w", err))
+		}
+	}
+	if len(errs) == 0 {
+		if err := s.syncComments(ctx, p, repo, st, started); err != nil {
+			errs = append(errs, fmt.Errorf("comments: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Syncer) syncIssues(ctx context.Context, p model.Project, repo string, st *projectState) error {
+	_, err := s.pages(ctx, st, fmt.Sprintf("repos/%s/issues?state=all&per_page=100&sort=updated&direction=desc", repo), true, func(body []byte) error {
+		var items []ghIssue
+		if err := json.Unmarshal(body, &items); err != nil {
+			return fmt.Errorf("decode issues: %w", err)
+		}
+		for _, it := range items {
+			if len(it.PullRequest) > 0 && string(it.PullRequest) != "null" {
+				continue // the issues endpoint also lists PRs; those come from /pulls
+			}
+			status := ""
+			if it.State == "closed" {
+				status = "closed"
+			}
+			labels := labelNames(it.Labels)
+			if err := s.upsert(p, repo, "issue", it.Number, it.HTMLURL, it.Title, it.Body, labels, status, it.CreatedAt, map[string]string{
+				"author": it.User.Login,
+				"labels": strings.Join(labels, ","),
+			}, issueKind(labels)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return err
+}
+
+func (s *Syncer) syncPulls(ctx context.Context, p model.Project, repo string, st *projectState) error {
+	seen := map[int]ghPull{}
+	notModified, err := s.pages(ctx, st, fmt.Sprintf("repos/%s/pulls?state=all&per_page=100&sort=updated&direction=desc", repo), true, func(body []byte) error {
+		var items []ghPull
+		if err := json.Unmarshal(body, &items); err != nil {
+			return fmt.Errorf("decode pulls: %w", err)
+		}
+		for _, it := range items {
+			if err := s.upsertPull(ctx, p, repo, it); err != nil {
+				return err
+			}
+			if pullStatus(it) == "" {
+				seen[it.Number] = it
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !notModified {
+		st.openPRs = seen
+		return nil
+	}
+	// 304: the listing is unchanged, but CI and reviews are not part of it. Re-check them.
+	var errs []error
+	for _, it := range st.openPRs {
+		if err := s.upsertPull(ctx, p, repo, it); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func pullStatus(it ghPull) string {
+	switch {
+	case it.MergedAt != nil && *it.MergedAt != "":
+		return "resolved"
+	case it.State == "closed":
+		return "closed"
+	}
+	return ""
+}
+
+func (s *Syncer) upsertPull(ctx context.Context, p model.Project, repo string, it ghPull) error {
+	status := pullStatus(it)
+	labels := labelNames(it.Labels)
+	cx := map[string]string{
+		"author":   it.User.Login,
+		"labels":   strings.Join(labels, ","),
+		"pr_head":  it.Head.Ref,
+		"pr_base":  it.Base.Ref,
+		"pr_draft": strconv.FormatBool(it.Draft),
+	}
+	if status == "" { // CI and reviews only matter while the PR is open
+		s.prChecks(ctx, repo, it, cx)
+	}
+	return s.upsert(p, repo, "pr", it.Number, it.HTMLURL, it.Title, it.Body, labels, status, it.CreatedAt, cx, "pr")
+}
+
+// prChecks fills ci_status and review_decision for an open PR. Lookup failures are logged
+// and leave the keys unset (so a previously stored value is not clobbered by a guess).
+func (s *Syncer) prChecks(ctx context.Context, repo string, it ghPull, cx map[string]string) {
+	if it.Head.SHA != "" {
+		if v, err := s.ciStatus(ctx, repo, it.Head.SHA); err != nil {
+			s.logf("%s#%d ci status: %v", repo, it.Number, err)
+		} else {
+			cx["ci_status"] = v
+		}
+	}
+	if v, err := s.reviewDecision(ctx, repo, it.Number); err != nil {
+		s.logf("%s#%d reviews: %v", repo, it.Number, err)
+	} else {
+		cx["review_decision"] = v
+	}
+}
+
+func (s *Syncer) getJSON(ctx context.Context, path string, v any) error {
+	out, err := s.Runner.Run(ctx, "api", "-i", "--method", "GET", path)
+	if err != nil {
+		return err
+	}
+	resp, err := parseResponse(out)
+	if err != nil {
+		return err
+	}
+	if resp.status < 200 || resp.status > 299 {
+		return fmt.Errorf("GET %s: HTTP %d", path, resp.status)
+	}
+	return json.Unmarshal(resp.body, v)
+}
+
+// ciStatus combines check runs and legacy commit statuses into one of
+// failure | pending | success | none.
+func (s *Syncer) ciStatus(ctx context.Context, repo, sha string) (string, error) {
+	var runs struct {
+		CheckRuns []struct {
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+		} `json:"check_runs"`
+	}
+	if err := s.getJSON(ctx, fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", repo, sha), &runs); err != nil {
+		return "", err
+	}
+	var status struct {
+		State      string `json:"state"`
+		TotalCount int    `json:"total_count"`
+	}
+	if err := s.getJSON(ctx, fmt.Sprintf("repos/%s/commits/%s/status", repo, sha), &status); err != nil {
+		return "", err
+	}
+	failed, pending, passed := false, false, false
+	for _, r := range runs.CheckRuns {
+		if r.Status != "completed" {
+			pending = true
+			continue
+		}
+		switch r.Conclusion {
+		case "success", "neutral", "skipped":
+			passed = true
+		default:
+			failed = true
+		}
+	}
+	if status.TotalCount > 0 {
+		switch status.State {
+		case "failure", "error":
+			failed = true
+		case "pending":
+			pending = true
+		case "success":
+			passed = true
+		}
+	}
+	switch {
+	case failed:
+		return "failure", nil
+	case pending:
+		return "pending", nil
+	case passed:
+		return "success", nil
+	}
+	return "none", nil
+}
+
+// reviewDecision reduces each reviewer's latest decisive review to approved |
+// changes_requested | review_required.
+func (s *Syncer) reviewDecision(ctx context.Context, repo string, number int) (string, error) {
+	var reviews []struct {
+		State string `json:"state"`
+		User  ghUser `json:"user"`
+	}
+	if err := s.getJSON(ctx, fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", repo, number), &reviews); err != nil {
+		return "", err
+	}
+	latest := map[string]string{}
+	for _, r := range reviews { // chronological
+		switch r.State {
+		case "APPROVED", "CHANGES_REQUESTED":
+			latest[r.User.Login] = r.State
+		case "DISMISSED":
+			delete(latest, r.User.Login)
+		}
+	}
+	approved := false
+	for _, st := range latest {
+		if st == "CHANGES_REQUESTED" {
+			return "changes_requested", nil
+		}
+		approved = true
+	}
+	if approved {
+		return "approved", nil
+	}
+	return "review_required", nil
+}
+
+func (s *Syncer) upsert(p model.Project, repo, refKind string, number int, url, title, body string, labels []string, status string, created time.Time, ctxMap map[string]string, kind string) error {
+	if kind != "" && !contains(s.Hub.AllowedKinds(p.Slug), kind) {
+		kind = "" // fall back to the project's default kind
+	}
+	if title == "" {
+		title = fmt.Sprintf("%s#%d", repo, number)
+	}
+	_, _, _, err := s.Hub.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: p.Slug,
+		Actor:   s.actor(),
+		Ref: model.ExternalRef{
+			Adapter:  Adapter,
+			Key:      fmt.Sprintf("%s#%d", repo, number),
+			URL:      url,
+			Kind:     refKind,
+			SyncedAt: s.now().UTC().Format(time.RFC3339),
+		},
+		Kind:      kind,
+		Title:     title,
+		Body:      body,
+		Labels:    labels,
+		Context:   ctxMap,
+		Status:    status,
+		CreatedAt: created,
+	})
+	if err != nil {
+		return fmt.Errorf("%s#%d: %w", repo, number, err)
+	}
+	return nil
+}
+
+var issueNumRe = regexp.MustCompile(`/(\d+)$`)
+
+func (s *Syncer) syncComments(ctx context.Context, p model.Project, repo string, st *projectState, started time.Time) error {
+	path := fmt.Sprintf("repos/%s/issues/comments?per_page=100&sort=created&direction=asc", repo)
+	if st.since != "" {
+		path += "&since=" + st.since
+	}
+	_, err := s.pages(ctx, st, path, false, func(body []byte) error {
+		var items []ghComment
+		if err := json.Unmarshal(body, &items); err != nil {
+			return fmt.Errorf("decode comments: %w", err)
+		}
+		for _, c := range items {
+			m := issueNumRe.FindStringSubmatch(c.IssueURL)
+			if m == nil || strings.TrimSpace(c.Body) == "" {
+				continue
+			}
+			t, err := s.Hub.Index().FindTicketByExternalRef(Adapter, repo+"#"+m[1])
+			if err != nil {
+				continue // ticket not mirrored (e.g. PRs disabled); skip
+			}
+			if _, _, err := s.Hub.ImportExternalComment(t.ID, hub.ExternalCommentInput{
+				Actor:       s.actor(),
+				Author:      "github:" + c.User.Login,
+				Body:        c.Body,
+				ExternalID:  strconv.FormatInt(c.ID, 10),
+				ExternalURL: c.HTMLURL,
+				CreatedAt:   c.CreatedAt,
+			}); err != nil {
+				return fmt.Errorf("comment %d: %w", c.ID, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// Overlap by a minute so slightly-late comments are not missed; dedup is by external_id.
+	st.since = started.Add(-time.Minute).Format(time.RFC3339)
+	return nil
+}
+
+// pages fetches path and follows Link rel="next". When conditional, page 1 sends
+// If-None-Match with the cached ETag and a 304 ends the walk at zero quota cost. That is only
+// sound because callers list newest-updated first: any new or changed item moves to page 1 and
+// changes its ETag, so a 304 on page 1 proves nothing past it changed either. Never use it
+// with an ascending sort, where new items land on the last page.
+func (s *Syncer) pages(ctx context.Context, st *projectState, path string, conditional bool, handle func([]byte) error) (bool, error) {
+	etagKey := path
+	if i := strings.Index(path, "&since="); i >= 0 {
+		etagKey = path[:i] // the watermark moves; the endpoint identity does not
+	}
+	page := 1
+	pending := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		args := []string{"api", "-i", "--method", "GET"}
+		p := path
+		if page > 1 {
+			p = fmt.Sprintf("%s&page=%d", path, page)
+		} else if et := st.etags[etagKey]; conditional && et != "" {
+			args = append(args, "-H", "If-None-Match: "+et)
+		}
+		args = append(args, p)
+		out, err := s.Runner.Run(ctx, args...)
+		resp, perr := parseResponse(out)
+		if perr == nil && resp.status == 304 {
+			return page == 1, nil
+		}
+		if err != nil {
+			if perr != nil && strings.Contains(err.Error(), "304") {
+				return page == 1, nil
+			}
+			return false, err // keep the cached ETag; retry next tick
+		}
+		if perr != nil {
+			return false, perr
+		}
+		if resp.status < 200 || resp.status > 299 {
+			return false, fmt.Errorf("GET %s: HTTP %d", p, resp.status)
+		}
+		if err := handle(resp.body); err != nil {
+			return false, err // ETag not advanced, so the next cycle reprocesses
+		}
+		if page == 1 && conditional && resp.etag != "" {
+			pending = resp.etag
+		}
+		if !resp.hasNext {
+			// Advance the cache only after every page was handled, so a failure retries all.
+			if pending != "" {
+				st.etags[etagKey] = pending
+			}
+			return false, nil
+		}
+		page++
+	}
+}
+
+type response struct {
+	status  int
+	etag    string
+	hasNext bool
+	body    []byte
+}
+
+var nextRe = regexp.MustCompile(`<[^>]*>;\s*rel="next"`)
+
+// parseResponse splits `gh api -i` output (status line, headers, blank line, body).
+func parseResponse(out []byte) (response, error) {
+	var r response
+	raw := strings.ReplaceAll(string(out), "\r\n", "\n")
+	head, body, _ := strings.Cut(raw, "\n\n")
+	lines := strings.Split(head, "\n")
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], "HTTP/") {
+		return r, errors.New("unexpected gh api output: missing HTTP status line")
+	}
+	fields := strings.Fields(lines[0])
+	if len(fields) < 2 {
+		return r, fmt.Errorf("bad status line %q", lines[0])
+	}
+	code, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return r, fmt.Errorf("bad status line %q", lines[0])
+	}
+	r.status = code
+	for _, l := range lines[1:] {
+		k, v, ok := strings.Cut(l, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "etag":
+			r.etag = strings.TrimSpace(v)
+		case "link":
+			r.hasNext = nextRe.MatchString(v)
+		}
+	}
+	r.body = []byte(body)
+	return r, nil
+}
+
+func labelNames(ls []ghLabel) []string {
+	out := make([]string, 0, len(ls))
+	for _, l := range ls {
+		out = append(out, l.Name)
+	}
+	return out
+}
+
+func issueKind(labels []string) string {
+	for _, l := range labels {
+		switch strings.ToLower(l) {
+		case "bug", "feature", "question":
+			return strings.ToLower(l)
+		}
+	}
+	return "discussion"
+}
+
+func contains(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
