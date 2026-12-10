@@ -530,3 +530,142 @@ github_upstream:
 		}
 	})
 }
+
+func TestDefaultPathsAndLegacyDB(t *testing.T) {
+	t.Run("XDG_STATE_HOME and XDG_DATA_HOME defaults without legacy db", func(t *testing.T) {
+		home := t.TempDir()
+		xdgConfig := filepath.Join(home, "cfg")
+		xdgData := filepath.Join(home, "data")
+		xdgState := filepath.Join(home, "state")
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", xdgConfig)
+		t.Setenv("XDG_DATA_HOME", xdgData)
+		t.Setenv("XDG_STATE_HOME", xdgState)
+
+		wantStore := filepath.Join(xdgData, "flapboard", "store")
+		wantDB := filepath.Join(xdgState, "flapboard", "flapboard.db")
+
+		cfg, _, _, err := Init("", "", "", "")
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		if cfg.StoreDir != wantStore {
+			t.Fatalf("Init StoreDir = %q, want %q", cfg.StoreDir, wantStore)
+		}
+		if cfg.DBPath != wantDB {
+			t.Fatalf("Init DBPath = %q, want %q", cfg.DBPath, wantDB)
+		}
+
+		// Load on a config.yaml that omits db_path resolves to XDG_STATE_HOME.
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(cfgPath, []byte("store_dir: "+wantStore+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if loaded.DBPath != wantDB {
+			t.Fatalf("Load DBPath = %q, want %q", loaded.DBPath, wantDB)
+		}
+	})
+
+	t.Run("HOME fallback when XDG vars unset", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_DATA_HOME", "")
+		t.Setenv("XDG_STATE_HOME", "")
+
+		wantStore := filepath.Join(home, ".local", "share", "flapboard", "store")
+		wantDB := filepath.Join(home, ".local", "state", "flapboard", "flapboard.db")
+
+		gotStore, err := DefaultStoreDir()
+		if err != nil {
+			t.Fatalf("DefaultStoreDir: %v", err)
+		}
+		if gotStore != wantStore {
+			t.Fatalf("DefaultStoreDir = %q, want %q", gotStore, wantStore)
+		}
+
+		gotDB, err := DefaultDBPath()
+		if err != nil {
+			t.Fatalf("DefaultDBPath: %v", err)
+		}
+		if gotDB != wantDB {
+			t.Fatalf("DefaultDBPath = %q, want %q", gotDB, wantDB)
+		}
+	})
+
+	t.Run("explicit db_path in config.yaml is preserved", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
+		t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+
+		dir := t.TempDir()
+		absExplicit := filepath.Join(dir, "custom", "my.db")
+		cfgAbs := filepath.Join(dir, "abs.yaml")
+		if err := os.WriteFile(cfgAbs, []byte("db_path: "+absExplicit+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loadedAbs, err := Load(cfgAbs)
+		if err != nil {
+			t.Fatalf("Load abs: %v", err)
+		}
+		if loadedAbs.DBPath != absExplicit {
+			t.Fatalf("Load abs DBPath = %q, want %q", loadedAbs.DBPath, absExplicit)
+		}
+
+		cfgRel := filepath.Join(dir, "rel.yaml")
+		if err := os.WriteFile(cfgRel, []byte("db_path: local.db\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loadedRel, err := Load(cfgRel)
+		if err != nil {
+			t.Fatalf("Load rel: %v", err)
+		}
+		wantRel := filepath.Join(dir, "local.db")
+		if loadedRel.DBPath != wantRel {
+			t.Fatalf("Load rel DBPath = %q, want %q", loadedRel.DBPath, wantRel)
+		}
+	})
+
+	t.Run("legacy db at prior default location is preserved when db_path unset", func(t *testing.T) {
+		home := t.TempDir()
+		xdgConfig := filepath.Join(home, "cfg")
+		xdgData := filepath.Join(home, "data")
+		xdgState := filepath.Join(home, "state")
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", xdgConfig)
+		t.Setenv("XDG_DATA_HOME", xdgData)
+		t.Setenv("XDG_STATE_HOME", xdgState)
+
+		legacyDB := filepath.Join(xdgData, "flapboard", "flapboard.db")
+		if err := os.MkdirAll(filepath.Dir(legacyDB), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacyDB, []byte("legacy-sqlite"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:8311\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if loaded.DBPath != legacyDB {
+			t.Fatalf("Load DBPath = %q, want legacy %q", loaded.DBPath, legacyDB)
+		}
+
+		cfg, _, _, err := Init("", "", "", "")
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		if cfg.DBPath != legacyDB {
+			t.Fatalf("Init DBPath = %q, want legacy %q", cfg.DBPath, legacyDB)
+		}
+	})
+}

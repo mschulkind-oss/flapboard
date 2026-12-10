@@ -139,30 +139,63 @@ type ProjectConfig struct {
 	DefaultBranch string   `yaml:"default_branch,omitempty"`
 }
 
-// DefaultConfigPath returns ~/.config/flapboard/config.yaml (respecting XDG_CONFIG_HOME).
-func DefaultConfigPath() (string, error) {
-	base := os.Getenv("XDG_CONFIG_HOME")
+func xdgFlapboardDir(envVar string, fallbackSubdirs ...string) (string, error) {
+	base := os.Getenv(envVar)
 	if base == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
-		base = filepath.Join(home, ".config")
+		base = filepath.Join(append([]string{home}, fallbackSubdirs...)...)
 	}
-	return filepath.Join(base, "flapboard", "config.yaml"), nil
+	return filepath.Join(base, "flapboard"), nil
+}
+
+// DefaultConfigPath returns ~/.config/flapboard/config.yaml (respecting XDG_CONFIG_HOME).
+func DefaultConfigPath() (string, error) {
+	dir, err := xdgFlapboardDir("XDG_CONFIG_HOME", ".config")
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "config.yaml"), nil
 }
 
 // DefaultDataDir returns ~/.local/share/flapboard (respecting XDG_DATA_HOME).
 func DefaultDataDir() (string, error) {
-	base := os.Getenv("XDG_DATA_HOME")
-	if base == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		base = filepath.Join(home, ".local", "share")
+	return xdgFlapboardDir("XDG_DATA_HOME", ".local", "share")
+}
+
+// DefaultStateDir returns ~/.local/state/flapboard (respecting XDG_STATE_HOME).
+func DefaultStateDir() (string, error) {
+	return xdgFlapboardDir("XDG_STATE_HOME", ".local", "state")
+}
+
+// DefaultStoreDir returns ~/.local/share/flapboard/store (respecting XDG_DATA_HOME).
+func DefaultStoreDir() (string, error) {
+	dataDir, err := DefaultDataDir()
+	if err != nil {
+		return "", err
 	}
-	return filepath.Join(base, "flapboard"), nil
+	return filepath.Join(dataDir, "store"), nil
+}
+
+// DefaultDBPath returns the default SQLite database path.
+// If a legacy database file exists at <DefaultDataDir>/flapboard.db, it returns
+// that path for backwards compatibility; otherwise it returns <DefaultStateDir>/flapboard.db.
+func DefaultDBPath() (string, error) {
+	dataDir, err := DefaultDataDir()
+	if err != nil {
+		return "", err
+	}
+	legacyPath := filepath.Join(dataDir, "flapboard.db")
+	if info, err := os.Stat(legacyPath); err == nil && !info.IsDir() {
+		return legacyPath, nil
+	}
+	stateDir, err := DefaultStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(stateDir, "flapboard.db"), nil
 }
 
 // Init creates config.yaml, store directory, and an initial 0600 bearer token file.
@@ -180,16 +213,18 @@ func Init(configPath, storeDir, dbPath, bindAddr string) (*Config, string, strin
 		return nil, "", "", fmt.Errorf("create config dir: %w", err)
 	}
 
-	if storeDir == "" || dbPath == "" {
-		dataDir, err := DefaultDataDir()
+	if storeDir == "" {
+		var err error
+		storeDir, err = DefaultStoreDir()
 		if err != nil {
 			return nil, "", "", err
 		}
-		if storeDir == "" {
-			storeDir = filepath.Join(dataDir, "store")
-		}
-		if dbPath == "" {
-			dbPath = filepath.Join(dataDir, "flapboard.db")
+	}
+	if dbPath == "" {
+		var err error
+		dbPath, err = DefaultDBPath()
+		if err != nil {
+			return nil, "", "", err
 		}
 	}
 	if bindAddr == "" {
@@ -278,10 +313,18 @@ func Load(configPath string) (*Config, error) {
 		cfg.BindAddr = cfg.EffectiveBindAddrs()[0]
 	}
 	cfgDir := filepath.Dir(configPath)
+	cfg.StoreDir = strings.TrimSpace(cfg.StoreDir)
+	cfg.DBPath = strings.TrimSpace(cfg.DBPath)
 	if cfg.StoreDir != "" && !filepath.IsAbs(cfg.StoreDir) {
 		cfg.StoreDir = filepath.Join(cfgDir, cfg.StoreDir)
 	}
-	if cfg.DBPath != "" && !filepath.IsAbs(cfg.DBPath) {
+	if cfg.DBPath == "" {
+		var err error
+		cfg.DBPath, err = DefaultDBPath()
+		if err != nil {
+			return nil, err
+		}
+	} else if !filepath.IsAbs(cfg.DBPath) {
 		cfg.DBPath = filepath.Join(cfgDir, cfg.DBPath)
 	}
 	for i := range cfg.Tokens {
