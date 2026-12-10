@@ -163,21 +163,21 @@ Flapboard's goal is to **reduce the friction of reducing friction** across indep
     --label repro-attached --context source_repo=<repo> \
     --as project:<repo>/agent
   ```
-- **Ongoing external friction capture (check the user's briefing for scope):** During normal work, when you hit bugs, papercuts, missing features, or awkward workarounds in external OSS components, third-party CLIs/services, or unowned dependencies, **look to the user's briefing for which external sources and friction types they want captured** (don't log the whole universe indiscriminately). For in-scope sources, make an explicit positive choice between an adopted managed project (`--project`) and the walled-off **External Shelf** (`--external`, shown at `/external` and excluded from Concourse metrics and `inbox`):
-  1. Check existing external sources and search first so repros, logs, and "+1" observations accumulate as comments on existing tickets instead of creating duplicates:
+- **Sidings — unadopted repos & ongoing external friction (check the user's briefing for scope):** Flapboard has two spaces: **Concourse** (`--project <slug>` for adopted lines) and **Sidings** (`/sidings`, `--siding <source>`, alias `--external`) for anything not yet adopted — whether a third-party OSS component/CLI/service or a repo that hasn't checked in yet (when it later runs `flapboard adopt <slug>`, its siding promotes straight onto the Concourse preserving all tickets and IDs). For external tools, **look to the user's briefing for which sources and friction types are in scope**:
+  1. Check existing sidings and search first so repros, logs, and "+1" observations accumulate as comments on existing tickets instead of creating duplicates:
      ```bash
-     flapboard projects --type external
-     flapboard search "<terms>" --type external
+     flapboard projects --type siding
+     flapboard search "<terms>" --type siding
      ```
-  2. If no matching ticket exists, file deliberately with `--external <source>` (auto-creates the `external` board on first report; refuses to shadow any existing `managed` project):
+  2. File deliberately with `--siding <source>` (alias `--external`; auto-creates the siding on first report, refuses to shadow any adopted `managed` project):
      ```bash
      flapboard file \
-       --external <source> --repo <optional-upstream-url> --kind bug \
+       --siding <source> --repo <optional-upstream-url> --kind bug \
        --title "..." --slug short-memorable-slug --body "..." \
        --as project:<repo>/agent
-     # External board statuses: open | upstreamed | resolved | dismissed
+     # Siding statuses: open | upstreamed | resolved | dismissed
      ```
-  3. Over time, these accumulated tickets give the user (or an agent they ask to review the pile) clean, deduplicated evidence to decide whether to file an upstream issue, open a PR, or dismiss.
+  3. Over time, accumulated siding tickets give the user clean, deduplicated evidence to adopt, upstream, or dismiss.
 - **Refine a slug later** if a ticket's scope clarifies (or if an auto-generated slug is vague):
   ```bash
   flapboard update <ID> --slug clearer-short-slug --as project:<repo>/agent

@@ -18,8 +18,12 @@ const (
 	InboxProject = "inbox"
 
 	// Built-in board types.
+	// BoardTypeSiding ("siding") is the preferred user-facing name for unadopted/external boards;
+	// on disk and on the wire it normalizes to BoardTypeExternal ("external") during bridge
+	// releases so older servers and CLIs remain 100% compatible.
 	BoardTypeManaged  = "managed"
 	BoardTypeExternal = "external"
+	BoardTypeSiding   = "siding"
 
 	// Built-in Web UI sections.
 	SectionConcourse = "concourse"
@@ -59,13 +63,24 @@ var builtinBoardTypes = map[string]BoardType{
 	},
 }
 
-// LookupBoardType returns the BoardType preset for name (empty defaults to managed).
-func LookupBoardType(name string) (BoardType, bool) {
+// NormalizeBoardType canonicalizes board type names and aliases ("siding"/"sidings" -> "external",
+// empty -> "managed") so old and new clients/servers interoperate safely.
+func NormalizeBoardType(name string) string {
 	norm := strings.ToLower(strings.TrimSpace(name))
-	if norm == "" {
-		norm = BoardTypeManaged
+	switch norm {
+	case "":
+		return BoardTypeManaged
+	case BoardTypeSiding, "sidings":
+		return BoardTypeExternal
+	default:
+		return norm
 	}
-	bt, ok := builtinBoardTypes[norm]
+}
+
+// LookupBoardType returns the BoardType preset for name (empty defaults to managed;
+// "siding"/"sidings" aliases to "external").
+func LookupBoardType(name string) (BoardType, bool) {
+	bt, ok := builtinBoardTypes[NormalizeBoardType(name)]
 	return bt, ok
 }
 
@@ -128,11 +143,7 @@ func (p Project) EffectiveDisplayName() string {
 
 // EffectiveType returns Type normalized, defaulting to BoardTypeManaged.
 func (p Project) EffectiveType() string {
-	t := strings.ToLower(strings.TrimSpace(p.Type))
-	if t == "" {
-		return BoardTypeManaged
-	}
-	return t
+	return NormalizeBoardType(p.Type)
 }
 
 // BoardType returns the resolved BoardType definition for p.

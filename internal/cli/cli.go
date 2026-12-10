@@ -488,9 +488,10 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
-	project := fs.String("project", "", "managed project slug (optional; omit to file into inbox)")
-	external := fs.String("external", "", "external/unowned source slug (auto-creates an external board; mutually exclusive with --project)")
-	repo := fs.String("repo", "", "optional upstream repo/URL when auto-creating an --external source")
+	project := fs.String("project", "", "managed project slug (optional; omit for untargeted siding)")
+	siding := fs.String("siding", "", "unadopted/external siding source slug (auto-creates a siding; mutually exclusive with --project)")
+	external := fs.String("external", "", "alias for --siding")
+	repo := fs.String("repo", "", "optional upstream repo/URL when auto-creating a --siding source")
 	kind := fs.String("kind", "", "ticket kind (default project's first allowed kind)")
 	title := fs.String("title", "", "ticket title (required)")
 	slug := fs.String("slug", "", "optional short kebab-case slug (e.g. fts5-hyphen-queries)")
@@ -508,8 +509,15 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if strings.TrimSpace(*project) != "" && strings.TrimSpace(*external) != "" {
-		return errors.New("cannot pass both --project and --external")
+	if strings.TrimSpace(*siding) != "" && strings.TrimSpace(*external) != "" {
+		return errors.New("cannot pass both --siding and --external")
+	}
+	sidingSource := strings.TrimSpace(*siding)
+	if sidingSource == "" {
+		sidingSource = strings.TrimSpace(*external)
+	}
+	if strings.TrimSpace(*project) != "" && sidingSource != "" {
+		return errors.New("cannot pass both --project and --siding/--external")
 	}
 
 	bodyText, err := resolveBody(*body, *bodyFile, stdin)
@@ -526,7 +534,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 	targetProject := strings.TrimSpace(*project)
-	extSource := strings.TrimSpace(*external)
+	extSource := sidingSource
 	if !*force && strings.TrimSpace(*idemKey) == "" && strings.TrimSpace(*title) != "" {
 		if err := preflightFileCheck(c, targetProject, extSource, *title, stderr); err != nil {
 			return err

@@ -205,6 +205,7 @@ func (s *Server) registerRoutes() {
 	// Embedded read-only Web UI (enabled by default).
 	if !s.opts.DisableWebUI {
 		s.mux.HandleFunc("GET /{$}", s.handleWebBoard)
+		s.mux.HandleFunc("GET /sidings", s.handleWebExternal)
 		s.mux.HandleFunc("GET /external", s.handleWebExternal)
 		s.mux.HandleFunc("GET /tickets/{id}", s.handleWebTicket)
 		s.mux.HandleFunc("GET /static/style.css", s.handleWebCSS)
@@ -257,10 +258,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	typeFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type")))
-	if typeFilter != "" && !model.IsValidBoardType(typeFilter) {
-		writeError(w, http.StatusBadRequest, "invalid_type", fmt.Sprintf("invalid board type %q", typeFilter))
+	typeFilterRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type")))
+	if typeFilterRaw != "" && !model.IsValidBoardType(typeFilterRaw) {
+		writeError(w, http.StatusBadRequest, "invalid_type", fmt.Sprintf("invalid board type %q", typeFilterRaw))
 		return
+	}
+	typeFilter := ""
+	if typeFilterRaw != "" {
+		typeFilter = model.NormalizeBoardType(typeFilterRaw)
 	}
 	summaries, err := s.hub.SearchProjectSummaries(q)
 	if err != nil {
@@ -270,6 +275,12 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	if typeFilter != "" {
 		filtered := make([]model.ProjectSummary, 0, len(summaries))
 		for _, p := range summaries {
+			if p.Slug == model.InboxProject {
+				if typeFilter == model.BoardTypeExternal && p.TotalCount > 0 {
+					filtered = append(filtered, p)
+				}
+				continue
+			}
 			if p.EffectiveType() == typeFilter {
 				filtered = append(filtered, p)
 			}
@@ -1181,7 +1192,7 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 	allSummaries, _ := s.hub.ListProjectSummaries()
 	var sources []model.ProjectSummary
 	for _, ps := range allSummaries {
-		if ps.EffectiveType() == model.BoardTypeExternal {
+		if ps.EffectiveType() == model.BoardTypeExternal || (ps.Slug == model.InboxProject && ps.TotalCount > 0) {
 			sources = append(sources, ps)
 		}
 	}

@@ -415,16 +415,15 @@ func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, outgoing map[s
 			FeedbackStyleDesc:  fbDesc,
 			IsInbox:            s.Slug == model.InboxProject,
 		}
-		sb.AllOpenCount += s.OpenCount
-		sb.AllTotalCount += s.TotalCount
-
 		itemCopy := item
 		bySlug[s.Slug] = &itemCopy
 		if item.IsInbox {
-			sb.InboxItem = &itemCopy
-		} else {
-			sb.AdoptedProjects = append(sb.AdoptedProjects, item)
+			// Inbox is folded into Sidings (/sidings) rather than cluttering the Concourse sidebar.
+			continue
 		}
+		sb.AllOpenCount += s.OpenCount
+		sb.AllTotalCount += s.TotalCount
+		sb.AdoptedProjects = append(sb.AdoptedProjects, item)
 	}
 	return sb, bySlug
 }

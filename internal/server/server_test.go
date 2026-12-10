@@ -1138,7 +1138,7 @@ func TestWebExternalShelfIsolation(t *testing.T) {
 		t.Fatalf("create external ticket status = %d, want 201", code)
 	}
 
-	// Main Concourse (/) must NOT show the external ticket, only the quiet External Shelf link.
+	// Main Concourse (/) must NOT show the siding ticket, only the quiet Sidings link.
 	respHome, err := http.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatalf("GET /: %v", err)
@@ -1149,24 +1149,26 @@ func TestWebExternalShelfIsolation(t *testing.T) {
 	if strings.Contains(homeHTML, "External podman papercut") {
 		t.Fatalf("external ticket leaked onto main Concourse /")
 	}
-	if !strings.Contains(homeHTML, `href="/external"`) {
-		t.Fatalf("main Concourse / missing quiet /external link")
+	if !strings.Contains(homeHTML, `href="/sidings"`) {
+		t.Fatalf("main Concourse / missing quiet /sidings link")
 	}
 
-	// Dedicated /external page renders the source and ticket.
-	respExt, err := http.Get(ts.URL + "/external")
-	if err != nil {
-		t.Fatalf("GET /external: %v", err)
-	}
-	defer respExt.Body.Close()
-	if respExt.StatusCode != http.StatusOK {
-		t.Fatalf("GET /external status = %d, want 200", respExt.StatusCode)
-	}
-	extBytes, _ := io.ReadAll(respExt.Body)
-	extHTML := string(extBytes)
-	for _, want := range []string{"External Feedback", "podman", "External podman papercut"} {
-		if !strings.Contains(extHTML, want) {
-			t.Fatalf("GET /external missing %q", want)
+	// Both /sidings and backwards-compatible /external alias render the source and ticket.
+	for _, path := range []string{"/sidings", "/external"} {
+		respExt, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		extBytes, _ := io.ReadAll(respExt.Body)
+		_ = respExt.Body.Close()
+		if respExt.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, respExt.StatusCode)
+		}
+		extHTML := string(extBytes)
+		for _, want := range []string{"Sidings", "podman", "External podman papercut"} {
+			if !strings.Contains(extHTML, want) {
+				t.Fatalf("GET %s missing %q", path, want)
+			}
 		}
 	}
 }

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{if .DevMode}}[DEV] {{else if .ReadOnly}}[RO] {{end}}{{if .Query}}“{{.Query}}” · {{end}}{{if .SelectedSource}}{{.SelectedSource}} · {{end}}External Shelf · Flapboard</title>
+  <title>{{if .DevMode}}[DEV] {{else if .ReadOnly}}[RO] {{end}}{{if .Query}}“{{.Query}}” · {{end}}{{if .SelectedSource}}{{.SelectedSource}} · {{end}}Sidings · Flapboard</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script>
     (function () {
@@ -34,9 +34,9 @@
       <span class="subtitle">
         <a href="/">concourse</a> /
         {{if .SelectedSource}}
-          <a href="/external">external</a> / <strong>{{.SelectedSource}}</strong>
+          <a href="/sidings">sidings</a> / <strong>{{.SelectedSource}}</strong>
         {{else}}
-          <strong>external shelf</strong>
+          <strong>sidings</strong>
         {{end}}
       </span>
       {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
@@ -52,7 +52,7 @@
   </header>
 
   <div class="app-shell">
-    <aside class="sidebar" aria-label="External Sources">
+    <aside class="sidebar" aria-label="Sidings">
       <div class="sidebar-section">
         <div class="sidebar-label">Navigation</div>
         <a href="/" class="nav-item">
@@ -61,24 +61,24 @@
             <span class="nav-name">← Concourse</span>
           </span>
         </a>
-        <a href="/external" class="nav-item{{if eq .SelectedSource ""}} active{{end}}">
+        <a href="/sidings" class="nav-item{{if eq .SelectedSource ""}} active{{end}}">
           <span class="nav-name-row">
             <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M7.5 8.5l6-6"/></svg>
-            <span class="nav-name">All External</span>
+            <span class="nav-name">All Sidings</span>
           </span>
           <span class="nav-io">
-            <span class="io-pill io-in{{if gt .Summary.OpenCount 0}} active{{end}}" title="{{.Summary.OpenCount}} open across {{.Summary.SourceCount}} external sources">{{.Summary.OpenCount}} open</span>
+            <span class="io-pill io-in{{if gt .Summary.OpenCount 0}} active{{end}}" title="{{.Summary.OpenCount}} open across {{.Summary.SourceCount}} sidings">{{.Summary.OpenCount}} open</span>
           </span>
         </a>
       </div>
 
       <div class="sidebar-section">
         <div class="sidebar-label-row">
-          <span class="sidebar-label">Sources ({{len .Sources}})</span>
+          <span class="sidebar-label">Sidings ({{len .Sources}})</span>
           <span class="sidebar-legend">open/total</span>
         </div>
         {{range .Sources}}
-        <a href="/external?source={{.Slug}}" class="nav-item{{if eq $.SelectedSource .Slug}} active{{end}}">
+        <a href="/sidings?source={{.Slug}}" class="nav-item{{if eq $.SelectedSource .Slug}} active{{end}}">
           <span class="nav-name-stack">
             <span class="nav-name">{{.EffectiveDisplayName}}</span>
             <span class="nav-slug">{{.Slug}}</span>
@@ -89,7 +89,7 @@
         </a>
         {{else}}
         <div class="empty" style="padding: 12px 8px; font-size: 12px;">
-          No external sources yet.<br>File with <code>--external &lt;source&gt;</code>.
+          No sidings yet.<br>File with <code>--siding &lt;source&gt;</code>.
         </div>
         {{end}}
       </div>
@@ -98,29 +98,29 @@
     <main class="main-canvas">
       <div class="controls-bar">
         <div class="status-tabs" role="tablist">
-          <a href="/external?{{if .SelectedSource}}source={{.SelectedSource}}&amp;{{end}}status=open{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "open"}} active{{end}}">Open <span class="tab-count">{{.Summary.OpenCount}}</span></a>
-          <a href="/external?{{if .SelectedSource}}source={{.SelectedSource}}&amp;{{end}}status=all{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "all"}} active{{end}}">All <span class="tab-count">{{.Summary.TotalCount}}</span></a>
+          <a href="/sidings?{{if .SelectedSource}}source={{.SelectedSource}}&amp;{{end}}status=open{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "open"}} active{{end}}">Open <span class="tab-count">{{.Summary.OpenCount}}</span></a>
+          <a href="/sidings?{{if .SelectedSource}}source={{.SelectedSource}}&amp;{{end}}status=all{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "all"}} active{{end}}">All <span class="tab-count">{{.Summary.TotalCount}}</span></a>
           {{range .Statuses}}
           {{if ne . "open"}}
-          <a href="/external?{{if $.SelectedSource}}source={{$.SelectedSource}}&amp;{{end}}status={{.}}{{if $.Query}}&amp;q={{$.Query}}{{end}}" class="tab{{if eq $.SelectedStatus .}} active{{end}}">{{.}}</a>
+          <a href="/sidings?{{if $.SelectedSource}}source={{$.SelectedSource}}&amp;{{end}}status={{.}}{{if $.Query}}&amp;q={{$.Query}}{{end}}" class="tab{{if eq $.SelectedStatus .}} active{{end}}">{{.}}</a>
           {{end}}
           {{end}}
         </div>
 
-        <form class="filters" method="get" action="/external">
+        <form class="filters" method="get" action="/sidings">
           {{if .SelectedSource}}<input type="hidden" name="source" value="{{.SelectedSource}}">{{end}}
           {{if .SelectedStatus}}<input type="hidden" name="status" value="{{.SelectedStatus}}">{{end}}
-          <input type="search" name="q" value="{{.Query}}" placeholder="Search external feedback (FTS5)..." class="search-input">
+          <input type="search" name="q" value="{{.Query}}" placeholder="Search sidings (FTS5)..." class="search-input">
           <button type="submit" class="btn">Search</button>
           {{if or .Query (ne .SelectedStatus "open")}}
-          <a href="/external{{if .SelectedSource}}?source={{.SelectedSource}}{{end}}" class="btn btn-muted">Clear</a>
+          <a href="/sidings{{if .SelectedSource}}?source={{.SelectedSource}}{{end}}" class="btn btn-muted">Clear</a>
           {{end}}
         </form>
       </div>
 
       <div class="section-header">
-        <h2>{{if .SelectedSource}}{{.SelectedSource}} — External Feedback{{else}}External Feedback Shelf{{end}}</h2>
-        <span class="section-count">{{len .Tickets}} matching · {{.Summary.SourceCount}} sources</span>
+        <h2>{{if .SelectedSource}}{{.SelectedSource}} — Siding{{else}}Sidings — Unadopted &amp; External{{end}}</h2>
+        <span class="section-count">{{len .Tickets}} matching · {{.Summary.SourceCount}} sidings</span>
       </div>
 
       <section class="board">
@@ -173,7 +173,7 @@
           {{end}}
         {{else}}
           <div class="empty">
-            No external feedback matches this filter. Log friction with <code>flapboard file --external &lt;source&gt; --kind bug --title "..." --as project:&lt;repo&gt;/agent</code>.
+            No siding tickets match this filter. Log unadopted/external friction with <code>flapboard file --siding &lt;source&gt; --kind bug --title "..." --as project:&lt;repo&gt;/agent</code>.
           </div>
         {{end}}
       </section>

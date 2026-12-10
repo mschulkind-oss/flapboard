@@ -1223,8 +1223,15 @@ func buildFilterSQL(f ListFilter, alias string) (string, []any) {
 
 	addIn("project", f.Projects)
 	if f.ProjectType != "" {
-		clauses = append(clauses, fmt.Sprintf("COALESCE((SELECT p.type FROM projects p WHERE p.slug = %s.project), 'managed') = ?", alias))
-		args = append(args, strings.ToLower(strings.TrimSpace(f.ProjectType)))
+		bt := model.NormalizeBoardType(f.ProjectType)
+		if bt == model.BoardTypeExternal {
+			// Sidings includes all external/siding boards plus any untargeted inbox tickets.
+			clauses = append(clauses, fmt.Sprintf("(%s.project = ? OR COALESCE((SELECT p.type FROM projects p WHERE p.slug = %s.project), 'managed') = ?)", alias, alias))
+			args = append(args, model.InboxProject, model.BoardTypeExternal)
+		} else {
+			clauses = append(clauses, fmt.Sprintf("(%s.project != ? AND COALESCE((SELECT p.type FROM projects p WHERE p.slug = %s.project), 'managed') = ?)", alias, alias))
+			args = append(args, model.InboxProject, bt)
+		}
 	}
 	if f.ExcludeProject != "" {
 		clauses = append(clauses, fmt.Sprintf("%s.project != ?", alias))
@@ -1947,15 +1954,30 @@ func (idx *Index) ExternalSummary() (model.ExternalSummary, error) {
 	if err := idx.db.QueryRow(`SELECT COUNT(*) FROM projects WHERE type = ?`, model.BoardTypeExternal).Scan(&sum.SourceCount); err != nil {
 		return sum, err
 	}
+	var inboxOpen, inboxTotal int
+	if err := idx.db.QueryRow(`
+		SELECT
+			COALESCE(SUM(CASE WHEN status NOT IN ('upstreamed', 'resolved', 'dismissed', 'closed', 'wontfix') THEN 1 ELSE 0 END), 0),
+			COUNT(*)
+		FROM tickets
+		WHERE project = ?`, model.InboxProject).Scan(&inboxOpen, &inboxTotal); err != nil {
+		return sum, err
+	}
+	if inboxTotal > 0 {
+		sum.SourceCount++
+	}
 	if sum.SourceCount == 0 {
 		return sum, nil
 	}
+	var extOpen, extTotal int
 	err := idx.db.QueryRow(`
 		SELECT
 			COALESCE(SUM(CASE WHEN t.status NOT IN ('upstreamed', 'resolved', 'dismissed', 'closed', 'wontfix') THEN 1 ELSE 0 END), 0),
 			COUNT(*)
 		FROM tickets t
 		JOIN projects p ON p.slug = t.project
-		WHERE p.type = ?`, model.BoardTypeExternal).Scan(&sum.OpenCount, &sum.TotalCount)
+		WHERE p.type = ?`, model.BoardTypeExternal).Scan(&extOpen, &extTotal)
+	sum.OpenCount = extOpen + inboxOpen
+	sum.TotalCount = extTotal + inboxTotal
 	return sum, err
 }

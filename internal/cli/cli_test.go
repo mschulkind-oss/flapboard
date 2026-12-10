@@ -980,19 +980,29 @@ func TestCLIExternalFeedbackWorkflow(t *testing.T) {
 		t.Fatalf("unexpected external ticket id %q", tid)
 	}
 
-	projs := runCLI("projects", "--type", "external")
+	projs := runCLI("projects", "--type", "siding")
 	if !strings.Contains(projs, "podman") || !strings.Contains(projs, "external") {
-		t.Fatalf("projects --type external = %q, want podman/external", projs)
+		t.Fatalf("projects --type siding = %q, want podman/external", projs)
+	}
+	projsAlias := runCLI("projects", "--type", "external")
+	if !strings.Contains(projsAlias, "podman") {
+		t.Fatalf("projects --type external alias = %q, want podman", projsAlias)
 	}
 
-	listed := runCLI("list", "--type", "external")
+	listed := runCLI("list", "--type", "siding")
 	if !strings.Contains(listed, "PODMAN-1") {
-		t.Fatalf("list --type external = %q, want PODMAN-1", listed)
+		t.Fatalf("list --type siding = %q, want PODMAN-1", listed)
 	}
 
-	searched := runCLI("search", "Slirp", "--type", "external")
+	searched := runCLI("search", "Slirp", "--type", "siding")
 	if !strings.Contains(searched, "PODMAN-1") {
-		t.Fatalf("search --type external = %q, want PODMAN-1", searched)
+		t.Fatalf("search --type siding = %q, want PODMAN-1", searched)
+	}
+
+	// --siding flag works identically to --external alias.
+	tid2 := runCLI("file", "--siding", "yeet", "--kind", "idea", "--title", "Siding primary flag test", "--as", "project:app/agent")
+	if !strings.HasPrefix(tid2, "YEET-1-") {
+		t.Fatalf("unexpected siding ticket id %q", tid2)
 	}
 
 	upd := runCLI("update", tid, "--status", "upstreamed", "--as", "human:matt")
