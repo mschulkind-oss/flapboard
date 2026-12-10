@@ -343,3 +343,15 @@ func TestRenderSurveysAndTicketScorecard(t *testing.T) {
 		t.Errorf("ticket.html followup missing From Survey pill")
 	}
 }
+
+func TestRenderer_ResetsVisitedLinkStyling(t *testing.T) {
+	r := NewRenderer(false, "")
+	css, err := r.ReadCSS()
+	if err != nil {
+		t.Fatalf("ReadCSS: %v", err)
+	}
+	want := `:where(a, a:visited) { color: inherit; text-decoration: none; }`
+	if !strings.Contains(string(css), want) {
+		t.Errorf("style.css missing %q", want)
+	}
+}

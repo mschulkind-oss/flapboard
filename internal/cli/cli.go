@@ -2157,6 +2157,10 @@ func cmdAttention(args []string, stdout, stderr io.Writer) error {
 		Items []model.AttentionItem `json:"items"`
 	}
 	if err := c.doJSON(http.MethodGet, "/v1/attention?"+q.Encode(), nil, "", &resp); err != nil {
+		var httpErr *httpStatusError
+		if errors.As(err, &httpErr) && httpErr.statusCode == http.StatusNotFound && httpErr.code == "" {
+			return attentionVersionSkewError(projs)
+		}
 		return err
 	}
 	if *asJSON {
@@ -2179,6 +2183,22 @@ func cmdAttention(args []string, stdout, stderr io.Writer) error {
 			it.ForProject, it.Reason, it.DisplayID, it.Status, it.Priority, it.Title, cid, actor)
 	}
 	return nil
+}
+
+func attentionVersionSkewError(projs []string) error {
+	listFlags := make([]string, 0, len(projs))
+	watchFlags := make([]string, 0, len(projs))
+	for _, p := range projs {
+		listFlags = append(listFlags, "--project "+p)
+		watchFlags = append(watchFlags,
+			fmt.Sprintf("--project %s --watcher project:%s/agent --exclude-actor project:%s/agent", p, p, p),
+		)
+	}
+	return fmt.Errorf(
+		"GET /v1/attention returned 404 (client/server version skew): upgrade the flapboard hub server, or fall back to `flapboard list %s` / `flapboard watch %s`",
+		strings.Join(listFlags, " "),
+		strings.Join(watchFlags, " "),
+	)
 }
 
 func cmdAck(args []string, stdout, stderr io.Writer) error {
@@ -2707,6 +2727,16 @@ func newClient(baseURL, token, actor string) (*apiClient, error) {
 	}, nil
 }
 
+type httpStatusError struct {
+	statusCode int
+	code       string
+	msg        string
+}
+
+func (e *httpStatusError) Error() string {
+	return e.msg
+}
+
 func (c *apiClient) doJSON(method, path string, body any, idemKey string, out any) error {
 	var r io.Reader
 	if body != nil {
@@ -2748,9 +2778,16 @@ func (c *apiClient) doJSON(method, path string, body any, idemKey string, out an
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(raw, &errEnv) == nil && errEnv.Error != "" {
-			return fmt.Errorf("%s (%d): %s", errEnv.Code, resp.StatusCode, errEnv.Error)
+			return &httpStatusError{
+				statusCode: resp.StatusCode,
+				code:       errEnv.Code,
+				msg:        fmt.Sprintf("%s (%d): %s", errEnv.Code, resp.StatusCode, errEnv.Error),
+			}
 		}
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return &httpStatusError{
+			statusCode: resp.StatusCode,
+			msg:        fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))),
+		}
 	}
 	if out != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, out)
