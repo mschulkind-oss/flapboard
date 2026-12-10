@@ -1264,21 +1264,38 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 			if len(keywords) == 1 {
 				minOverlap = 1
 			}
+			type scoredResult struct {
+				res     model.SearchResult
+				overlap int
+			}
+			var openHits, resolvedHits []scoredResult
 			for _, r := range searchResp.Results {
 				overlap := countKeywordOverlap(r.Ticket.Title+" "+r.Ticket.Slug, keywords)
 				if overlap < minOverlap {
 					continue
 				}
 				if model.IsTerminalStatus(r.Ticket.Status) {
-					if len(resolvedTickets) < 3 {
-						resolvedTickets = append(resolvedTickets, r)
-					}
+					resolvedHits = append(resolvedHits, scoredResult{res: r, overlap: overlap})
 					continue
 				}
-				matchedTickets = append(matchedTickets, r)
-				if len(matchedTickets) >= 5 {
+				openHits = append(openHits, scoredResult{res: r, overlap: overlap})
+			}
+			byOverlapDesc := func(a, b scoredResult) int {
+				return b.overlap - a.overlap
+			}
+			slices.SortStableFunc(openHits, byOverlapDesc)
+			slices.SortStableFunc(resolvedHits, byOverlapDesc)
+			for i, h := range openHits {
+				if i >= 5 {
 					break
 				}
+				matchedTickets = append(matchedTickets, h.res)
+			}
+			for i, h := range resolvedHits {
+				if i >= 3 {
+					break
+				}
+				resolvedTickets = append(resolvedTickets, h.res)
 			}
 		}
 	}

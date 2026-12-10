@@ -957,7 +957,8 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 		           NULLIF(snippet(tickets_fts, 4, '[', ']', '...', 18), ''),
 		           snippet(tickets_fts, 1, '[', ']', '...', 18)
 		       ) AS snip,
-		       bm25(tickets_fts) AS rank
+		       -- Weight title (10.0) above body/labels (1.0) and comments_text (0.5); ticket_id is unindexed (0.0).
+		       bm25(tickets_fts, 0.0, 10.0, 1.0, 1.0, 0.5) AS rank
 		FROM tickets_fts
 		JOIN tickets t ON t.id = tickets_fts.ticket_id
 		WHERE tickets_fts MATCH ?`

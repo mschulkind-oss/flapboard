@@ -2,6 +2,7 @@ package index
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1042,5 +1043,78 @@ func TestOutboxCommentsUpdateOrderAndReindexRecovery(t *testing.T) {
 	rebuiltOutbox, err := idx2.ListOutboxComments("")
 	if err != nil || len(rebuiltOutbox) != 1 || rebuiltOutbox[0].TicketID != tkBeta.ID || rebuiltOutbox[0].ID != cBetaPending.ID {
 		t.Fatalf("rebuilt outbox = %+v err=%v", rebuiltOutbox, err)
+	}
+}
+
+func TestSearchTicketsWeightsTitleAboveBodyAndComments(t *testing.T) {
+	idx, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := idx.UpsertProject(model.Project{
+		Slug:        "tillr",
+		DisplayName: "Tillr",
+		IDPrefix:    "TILLR",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+
+	// Insert 12 body/comment-only hits with repeated occurrences so unweighted BM25
+	// would rank them ahead of a single title match and crowd it out of Limit=10.
+	for i := 1; i <= 12; i++ {
+		id := fmt.Sprintf("TILLR-%d", i)
+		tk := model.Ticket{
+			ID:        id,
+			Slug:      fmt.Sprintf("unrelated-worker-%d", i),
+			Project:   "tillr",
+			Kind:      "bug",
+			Title:     fmt.Sprintf("Unrelated worker issue %d", i),
+			Body:      "completes:hook failed in completes:hook handler under completes:hook load",
+			Status:    "open",
+			Priority:  "normal",
+			Reporter:  "project:tillr/agent",
+			CreatedAt: now,
+			UpdatedAt: now.Add(time.Duration(i) * time.Second),
+		}
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "tillr", TicketID: id, Actor: tk.Reporter}, ""); err != nil {
+			t.Fatalf("UpsertTicketAndEvent %s: %v", id, err)
+		}
+		c := model.Comment{ID: "c1", TicketID: id, Author: tk.Reporter, Body: "completes:hook also logged here", CreatedAt: now}
+		if _, err := idx.AddCommentAndEvent(tk, c, model.Event{Type: "comment.created", Project: "tillr", TicketID: id, Actor: tk.Reporter}, ""); err != nil {
+			t.Fatalf("AddCommentAndEvent %s: %v", id, err)
+		}
+	}
+
+	titleHit := model.Ticket{
+		ID:        "TILLR-13",
+		Slug:      "completes-hook-drops-events",
+		Project:   "tillr",
+		Kind:      "bug",
+		Title:     "completes:hook registration drops events when queue is full",
+		Body:      "Observed during startup.",
+		Status:    "open",
+		Priority:  "normal",
+		Reporter:  "project:tillr/agent",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if _, err := idx.UpsertTicketAndEvent(titleHit, model.Event{Type: "ticket.created", Project: "tillr", TicketID: titleHit.ID, Actor: titleHit.Reporter}, ""); err != nil {
+		t.Fatalf("UpsertTicketAndEvent titleHit: %v", err)
+	}
+
+	res, err := idx.SearchTickets("completes OR hook", ListFilter{Projects: []string{"tillr"}, Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchTickets: %v", err)
+	}
+	if len(res) != 10 {
+		t.Fatalf("SearchTickets len = %d, want 10", len(res))
+	}
+	if res[0].ID != "TILLR-13" {
+		t.Fatalf("SearchTickets[0] = %s (%q, rank=%f), want TILLR-13 (title match) to rank first ahead of body-only hits", res[0].ID, res[0].Title, res[0].Rank)
 	}
 }

@@ -1135,6 +1135,135 @@ func TestCLIPreflightFileCheck(t *testing.T) {
 	}
 }
 
+func TestCLIPreflightBodyOnlyOverlapAndTitleRanking(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var initOut, initErr bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &initOut, &initErr); rc != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		rc := Run(full, strings.NewReader(""), &out, &errBuf)
+		return strings.TrimSpace(out.String()), errBuf.String(), rc
+	}
+
+	if _, errOut, rc := runCLI("adopt", "tillr", "--as", "project:tillr/agent"); rc != 0 {
+		t.Fatalf("adopt tillr (%d):\nstderr=%s", rc, errOut)
+	}
+
+	// Seed 12 tickets that only share the domain token "completes:hook" in their body.
+	for i := 1; i <= 12; i++ {
+		tid, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
+			"--title", fmt.Sprintf("Unrelated worker issue %d", i),
+			"--body", "When completes:hook runs, completes:hook fails under completes:hook load.",
+			"--force", "--as", "project:tillr/agent")
+		if rc != 0 {
+			t.Fatalf("seed file %d failed (%d):\nstderr=%s", i, rc, errOut)
+		}
+		if tid == "" {
+			t.Fatalf("empty ticket id on seed %d", i)
+		}
+	}
+
+	// 1. Distinct ticket sharing only the body domain token "completes:hook" must not be blocked.
+	tidBodyOnly, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
+		"--title", "Pipeline timeout on large diff",
+		"--body", "Observed completes:hook in logs during timeout.",
+		"--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("distinct ticket with body-only domain token was falsely blocked (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tidBodyOnly, "TILLR-13-") {
+		t.Fatalf("unexpected id %q", tidBodyOnly)
+	}
+
+	// 2. File a ticket with "completes:hook" in the title; it must not be crowded out by the 12 body-only hits.
+	tidTitle, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
+		"--title", "completes:hook registration drops events",
+		"--body", "Event dropped when queue is full.",
+		"--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("title ticket file failed (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tidTitle, "TILLR-14-") {
+		t.Fatalf("unexpected id %q", tidTitle)
+	}
+
+	// 3. Filing an overlapping title must be blocked by TILLR-14 even with 12 body-only hits present.
+	_, errOut, rc = runCLI("file", "--project", "tillr", "--kind", "bug",
+		"--title", "completes:hook registration drops payloads",
+		"--as", "project:other/agent")
+	if rc == 0 {
+		t.Fatalf("expected preflight to block overlapping title ticket despite 12 body-only hits")
+	}
+	if !strings.Contains(errOut, "TILLR-14") || !strings.Contains(errOut, "--force") {
+		t.Fatalf("preflight stderr missing TILLR-14 or --force:\n%s", errOut)
+	}
+
+	// 4. --force still overrides the block.
+	tidForced, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
+		"--title", "completes:hook registration drops payloads",
+		"--force", "--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("file with --force failed (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tidForced, "TILLR-15-") {
+		t.Fatalf("unexpected forced id %q", tidForced)
+	}
+
+	// 5. Resolving TILLR-14 and TILLR-15 preserves non-blocking resolved-ticket behavior.
+	for _, id := range []string{"TILLR-14", "TILLR-15"} {
+		if _, errOut, rc := runCLI("update", id, "--status", "resolved", "--as", "project:tillr/agent"); rc != 0 {
+			t.Fatalf("resolve %s failed (%d):\nstderr=%s", id, rc, errOut)
+		}
+	}
+	tidAfterResolve, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
+		"--title", "completes:hook registration drops again",
+		"--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("expected non-blocking resolved note, got rc=%d:\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tidAfterResolve, "TILLR-16-") {
+		t.Fatalf("unexpected id after resolve %q", tidAfterResolve)
+	}
+	if !strings.Contains(errOut, "not blocking") {
+		t.Fatalf("expected non-blocking resolved note on stderr, got:\n%s", errOut)
+	}
+}
+
 func TestCLIWatchAfterSeqPreventsBounce(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.yaml")
