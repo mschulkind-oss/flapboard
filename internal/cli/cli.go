@@ -1226,15 +1226,47 @@ func extractSearchKeywords(text string) []string {
 	return out
 }
 
-func countKeywordOverlap(title string, keywords []string) int {
-	lower := strings.ToLower(title)
-	hits := 0
+func matchedKeywords(text string, keywords []string) []string {
+	lower := strings.ToLower(text)
+	var matched []string
 	for _, kw := range keywords {
 		if strings.Contains(lower, kw) {
-			hits++
+			matched = append(matched, kw)
 		}
 	}
-	return hits
+	return matched
+}
+
+func matchProjectReason(p model.ProjectSummary, extSource string, keywords []string) string {
+	extLower := strings.ToLower(extSource)
+	if extLower != "" {
+		slugLower := strings.ToLower(p.Slug)
+		if strings.Contains(slugLower, extLower) || strings.Contains(extLower, slugLower) {
+			return fmt.Sprintf("slug matches %q", extSource)
+		}
+		if strings.Contains(strings.ToLower(p.DisplayName), extLower) {
+			return fmt.Sprintf("name matches %q", extSource)
+		}
+		for _, kw := range p.Keywords {
+			if strings.Contains(strings.ToLower(kw), extLower) {
+				return fmt.Sprintf("keyword matches %q", extSource)
+			}
+		}
+		return ""
+	}
+	if p.EffectiveType() != model.BoardTypeManaged {
+		return ""
+	}
+	var reasons []string
+	for _, kw := range keywords {
+		switch {
+		case p.Slug == kw:
+			reasons = append(reasons, fmt.Sprintf("slug %q", kw))
+		case slices.Contains(p.Keywords, kw):
+			reasons = append(reasons, fmt.Sprintf("keyword %q", kw))
+		}
+	}
+	return strings.Join(reasons, ", ")
 }
 
 func preflightFileCheck(c *apiClient, targetProject, extSource, title string, stderr io.Writer) error {
@@ -1243,8 +1275,12 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 		return nil
 	}
 
-	var matchedTickets []model.SearchResult
-	var resolvedTickets []model.SearchResult
+	type scoredResult struct {
+		res     model.SearchResult
+		matched []string
+	}
+	var matchedTickets []scoredResult
+	var resolvedTickets []scoredResult
 	if len(keywords) > 0 {
 		q := url.Values{}
 		q.Set("q", strings.Join(keywords, " OR "))
@@ -1264,24 +1300,20 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 			if len(keywords) == 1 {
 				minOverlap = 1
 			}
-			type scoredResult struct {
-				res     model.SearchResult
-				overlap int
-			}
 			var openHits, resolvedHits []scoredResult
 			for _, r := range searchResp.Results {
-				overlap := countKeywordOverlap(r.Ticket.Title+" "+r.Ticket.Slug, keywords)
-				if overlap < minOverlap {
+				matched := matchedKeywords(r.Ticket.Title+" "+r.Ticket.Slug, keywords)
+				if len(matched) < minOverlap {
 					continue
 				}
 				if model.IsTerminalStatus(r.Ticket.Status) {
-					resolvedHits = append(resolvedHits, scoredResult{res: r, overlap: overlap})
+					resolvedHits = append(resolvedHits, scoredResult{res: r, matched: matched})
 					continue
 				}
-				openHits = append(openHits, scoredResult{res: r, overlap: overlap})
+				openHits = append(openHits, scoredResult{res: r, matched: matched})
 			}
 			byOverlapDesc := func(a, b scoredResult) int {
-				return b.overlap - a.overlap
+				return len(b.matched) - len(a.matched)
 			}
 			slices.SortStableFunc(openHits, byOverlapDesc)
 			slices.SortStableFunc(resolvedHits, byOverlapDesc)
@@ -1289,18 +1321,22 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 				if i >= 5 {
 					break
 				}
-				matchedTickets = append(matchedTickets, h.res)
+				matchedTickets = append(matchedTickets, h)
 			}
 			for i, h := range resolvedHits {
 				if i >= 3 {
 					break
 				}
-				resolvedTickets = append(resolvedTickets, h.res)
+				resolvedTickets = append(resolvedTickets, h)
 			}
 		}
 	}
 
-	var matchedProjects []model.ProjectSummary
+	type projectMatch struct {
+		proj   model.ProjectSummary
+		reason string
+	}
+	var matchedProjects []projectMatch
 	if targetProject == "" {
 		var projResp struct {
 			Projects []model.ProjectSummary `json:"projects"`
@@ -1316,24 +1352,8 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 				if extLower != "" && p.Slug == extLower && p.EffectiveType() == model.BoardTypeExternal {
 					continue
 				}
-				haystack := strings.ToLower(p.Slug + " " + p.DisplayName + " " + strings.Join(p.Keywords, " "))
-				matched := false
-				if extLower != "" && (strings.Contains(haystack, extLower) || strings.Contains(extLower, p.Slug)) {
-					matched = true
-				}
-				if !matched && extLower == "" {
-					// Filing into inbox: check if any adopted managed project's slug or keywords appear in the title.
-					if p.EffectiveType() == model.BoardTypeManaged {
-						for _, kw := range keywords {
-							if p.Slug == kw || slices.Contains(p.Keywords, kw) {
-								matched = true
-								break
-							}
-						}
-					}
-				}
-				if matched {
-					matchedProjects = append(matchedProjects, p)
+				if reason := matchProjectReason(p, extSource, keywords); reason != "" {
+					matchedProjects = append(matchedProjects, projectMatch{proj: p, reason: reason})
 					if len(matchedProjects) >= 5 {
 						break
 					}
@@ -1345,8 +1365,8 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 	if len(matchedTickets) == 0 && len(matchedProjects) == 0 {
 		if len(resolvedTickets) > 0 {
 			_, _ = fmt.Fprintln(stderr, "note: related resolved/closed tickets (not blocking):")
-			for _, r := range resolvedTickets {
-				_, _ = fmt.Fprintf(stderr, "  %-36s  [%-11s]  %s\n", r.DisplayID, r.Ticket.Status, r.Ticket.Title)
+			for _, m := range resolvedTickets {
+				_, _ = fmt.Fprintf(stderr, "  %-36s  [%-11s]  %s  (matched: %s)\n", m.res.DisplayID, m.res.Ticket.Status, m.res.Ticket.Title, strings.Join(m.matched, ", "))
 			}
 		}
 		return nil
@@ -1355,25 +1375,25 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 	_, _ = fmt.Fprintln(stderr, "pre-file check found related existing tickets or projects:")
 	if len(matchedTickets) > 0 {
 		_, _ = fmt.Fprintln(stderr, "\nRelated tickets:")
-		for _, r := range matchedTickets {
-			_, _ = fmt.Fprintf(stderr, "  %-36s  [%-11s]  %s\n", r.DisplayID, r.Ticket.Status, r.Ticket.Title)
+		for _, m := range matchedTickets {
+			_, _ = fmt.Fprintf(stderr, "  %-36s  [%-11s]  %s  (matched: %s)\n", m.res.DisplayID, m.res.Ticket.Status, m.res.Ticket.Title, strings.Join(m.matched, ", "))
 		}
 	}
 	if len(matchedProjects) > 0 {
 		_, _ = fmt.Fprintln(stderr, "\nMatching projects:")
-		for _, p := range matchedProjects {
-			_, _ = fmt.Fprintf(stderr, "  %-24s  (%s)  %s\n", p.Slug, p.EffectiveType(), p.Description)
+		for _, m := range matchedProjects {
+			_, _ = fmt.Fprintf(stderr, "  %-24s  (%s)  %s  (matched: %s)\n", m.proj.Slug, m.proj.EffectiveType(), m.proj.Description, m.reason)
 		}
 	}
 	_, _ = fmt.Fprintln(stderr, "\nNext steps:")
 	if len(matchedTickets) > 0 {
-		_, _ = fmt.Fprintf(stderr, "  • Comment on an existing ticket instead:  flapboard comment %s --body \"...\" --as <actor>\n", matchedTickets[0].Ticket.ID)
+		_, _ = fmt.Fprintf(stderr, "  • Comment on an existing ticket instead:  flapboard comment %s --body \"...\" --as <actor>\n", matchedTickets[0].res.Ticket.ID)
 	}
 	if len(matchedProjects) > 0 && targetProject == "" {
-		if matchedProjects[0].EffectiveType() == model.BoardTypeManaged {
-			_, _ = fmt.Fprintf(stderr, "  • File directly into matching project:    flapboard file --project %s ...\n", matchedProjects[0].Slug)
+		if matchedProjects[0].proj.EffectiveType() == model.BoardTypeManaged {
+			_, _ = fmt.Fprintf(stderr, "  • File directly into matching project:    flapboard file --project %s ...\n", matchedProjects[0].proj.Slug)
 		} else {
-			_, _ = fmt.Fprintf(stderr, "  • Reuse existing external source:         flapboard file --external %s ...\n", matchedProjects[0].Slug)
+			_, _ = fmt.Fprintf(stderr, "  • Reuse existing external source:         flapboard file --external %s ...\n", matchedProjects[0].proj.Slug)
 		}
 	}
 	_, _ = fmt.Fprintln(stderr, "  • File a new ticket anyway:               re-run with --force")

@@ -1232,6 +1232,9 @@ func TestCLIPreflightBodyOnlyOverlapAndTitleRanking(t *testing.T) {
 	if !strings.Contains(errOut, "TILLR-14") || !strings.Contains(errOut, "--force") {
 		t.Fatalf("preflight stderr missing TILLR-14 or --force:\n%s", errOut)
 	}
+	if !strings.Contains(errOut, "(matched: completes, hook, registration, drops)") {
+		t.Fatalf("preflight stderr missing matched terms for TILLR-14:\n%s", errOut)
+	}
 
 	// 4. --force still overrides the block.
 	tidForced, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
@@ -1261,6 +1264,92 @@ func TestCLIPreflightBodyOnlyOverlapAndTitleRanking(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "not blocking") {
 		t.Fatalf("expected non-blocking resolved note on stderr, got:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "(matched: completes, hook, registration, drops)") {
+		t.Fatalf("expected matched terms in resolved note on stderr, got:\n%s", errOut)
+	}
+}
+
+func TestCLIPreflightMatchedTermsOutput(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var initOut, initErr bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &initOut, &initErr); rc != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		rc := Run(full, strings.NewReader(""), &out, &errBuf)
+		return strings.TrimSpace(out.String()), errBuf.String(), rc
+	}
+
+	if _, errOut, rc := runCLI("adopt", "yolo-jail", "--keyword", "mcp-auth", "--description", "Containerized agent jail", "--as", "project:yolo-jail/agent"); rc != 0 {
+		t.Fatalf("adopt yolo-jail (%d):\nstderr=%s", rc, errOut)
+	}
+
+	// 1. Managed project match in inbox prints both slug and keyword match reasons.
+	_, errOut, rc := runCLI("file", "--kind", "question",
+		"--title", "How does yolo-jail configure mcp-auth?",
+		"--as", "project:other/agent")
+	if rc == 0 {
+		t.Fatalf("expected preflight project check to block inbox filing")
+	}
+	if !strings.Contains(errOut, `matched: slug "yolo-jail", keyword "mcp-auth"`) {
+		t.Fatalf("expected project match reasons in stderr:\n%s", errOut)
+	}
+
+	// 2. Filing --external that overlaps an existing project slug prints the external match reason.
+	_, errOut, rc = runCLI("file", "--external", "yolo", "--kind", "bug",
+		"--title", "Container image build fails",
+		"--as", "project:other/agent")
+	if rc == 0 {
+		t.Fatalf("expected preflight external check to block overlapping project")
+	}
+	if !strings.Contains(errOut, `matched: slug matches "yolo"`) {
+		t.Fatalf("expected external project match reason in stderr:\n%s", errOut)
+	}
+
+	// 3. --force still bypasses the project match block.
+	tid, errOut, rc := runCLI("file", "--kind", "question",
+		"--title", "How does yolo-jail configure mcp-auth?",
+		"--force", "--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("expected --force to succeed (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tid, "INBOX-1-") {
+		t.Fatalf("unexpected forced id %q", tid)
 	}
 }
 
