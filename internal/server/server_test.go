@@ -21,6 +21,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
+	ghsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 )
 
 func doReq(t *testing.T, client *http.Client, method, url, token, actor, scope string, payload any) (int, []byte) {
@@ -2484,5 +2485,408 @@ func TestScopedTokenMultiProject(t *testing.T) {
 	})
 	if code != http.StatusForbidden {
 		t.Errorf("multi-project move gamma->alpha status=%d, want 403", code)
+	}
+}
+
+type mockGHRunner struct {
+	fn func(ctx context.Context, args ...string) ([]byte, error)
+}
+
+func (m mockGHRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
+	return m.fn(ctx, args...)
+}
+
+func TestServerCommentVisibilityAndOutbox(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "test", Value: "test-tok"}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
+		Slug:  "flap",
+		Actor: "human",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	localTk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "flap",
+		Kind:    "bug",
+		Title:   "Local ticket",
+		Actor:   "human",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ghTk, err := st.CreateTicket(model.Ticket{
+		Project:  "flap",
+		Kind:     "bug",
+		Title:    "GitHub synced bug",
+		Status:   "open",
+		Priority: "normal",
+		Reporter: "github:octocat",
+		ExternalRef: &model.ExternalRef{
+			Adapter: ghsync.Adapter,
+			Key:     "acme/flap#42",
+			Kind:    "issue",
+			URL:     "https://github.com/acme/flap/issues/42",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.UpsertTicketAndEvent(ghTk, model.Event{
+		Type:      "ticket.created",
+		Project:   ghTk.Project,
+		TicketID:  ghTk.ID,
+		DisplayID: ghTk.DisplayID(),
+		Status:    ghTk.Status,
+		Kind:      ghTk.Kind,
+		Actor:     "github-sync",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var ghCalls [][]string
+	var ghErr error
+	var ghOut string
+	pub := &ghsync.Publisher{
+		Runner: mockGHRunner{
+			fn: func(ctx context.Context, args ...string) ([]byte, error) {
+				ghCalls = append(ghCalls, args)
+				if ghErr != nil {
+					return nil, ghErr
+				}
+				return []byte(ghOut), nil
+			},
+		},
+	}
+	h.SetCommentPublisher(hub.PublishCommentFunc(func(ctx context.Context, ref model.ExternalRef, body string) (hub.ExternalPublishResult, error) {
+		res, err := pub.PublishComment(ctx, ref, body)
+		if err != nil {
+			return hub.ExternalPublishResult{}, err
+		}
+		return hub.ExternalPublishResult{
+			ExternalID:  res.ExternalID,
+			ExternalURL: res.ExternalURL,
+		}, nil
+	}))
+
+	srv, err := New(h, Options{TrustActorHeader: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Disable automatic redirect following so we can assert 303 See Other.
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Default visibility is internal (even on GitHub tickets).
+	code, body := doReq(t, noRedirectClient, "POST", ts.URL+"/v1/tickets/"+ghTk.ID+"/comments", "test-tok", "project:flap/agent", "", map[string]any{
+		"body": "Internal triage note",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("default comment status=%d body=%s, want 201", code, body)
+	}
+	var cInternal model.Comment
+	if err := json.Unmarshal(body, &cInternal); err != nil {
+		t.Fatal(err)
+	}
+	if cInternal.EffectiveVisibility() != model.VisibilityInternal {
+		t.Errorf("default visibility=%q, want internal", cInternal.Visibility)
+	}
+
+	// 2. Public visibility on non-GitHub ticket returns HTTP 400.
+	code, body = doReq(t, noRedirectClient, "POST", ts.URL+"/v1/tickets/"+localTk.ID+"/comments", "test-tok", "project:flap/agent", "", map[string]any{
+		"body":       "Should fail",
+		"visibility": "public",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("public comment on local ticket status=%d body=%s, want 400", code, body)
+	}
+
+	// 3. Public visibility on GitHub ticket queues pending_approval.
+	code, body = doReq(t, noRedirectClient, "POST", ts.URL+"/v1/tickets/"+ghTk.ID+"/comments", "test-tok", "project:flap/agent", "", map[string]any{
+		"body":       "Draft public reply 1",
+		"visibility": "public",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("public comment 1 status=%d body=%s, want 201", code, body)
+	}
+	var c1 model.Comment
+	if err := json.Unmarshal(body, &c1); err != nil {
+		t.Fatal(err)
+	}
+	if c1.Visibility != model.VisibilityPublic || c1.ExternalState != model.ExternalStatePendingApproval {
+		t.Fatalf("c1 visibility/state = %q/%q, want public/pending_approval", c1.Visibility, c1.ExternalState)
+	}
+
+	// Add two more pending comments for Edit & Post and Reject tests.
+	code, body = doReq(t, noRedirectClient, "POST", ts.URL+"/v1/tickets/"+ghTk.ID+"/comments", "test-tok", "project:flap/agent", "", map[string]any{
+		"body":       "Draft public reply 2",
+		"visibility": "public",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("public comment 2 status=%d body=%s, want 201", code, body)
+	}
+	var c2 model.Comment
+	_ = json.Unmarshal(body, &c2)
+
+	code, body = doReq(t, noRedirectClient, "POST", ts.URL+"/v1/tickets/"+ghTk.ID+"/comments", "test-tok", "project:flap/agent", "", map[string]any{
+		"body":       "Draft public reply 3",
+		"visibility": "public",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("public comment 3 status=%d body=%s, want 201", code, body)
+	}
+	var c3 model.Comment
+	_ = json.Unmarshal(body, &c3)
+
+	// 4. GET / shows Pending External Outbox banner, GET /outbox lists all 3, GET /tickets/{id} shows inline controls.
+	code, boardHTML := doReq(t, noRedirectClient, "GET", ts.URL+"/", "", "", "", nil)
+	if code != http.StatusOK || !strings.Contains(string(boardHTML), "Pending External Outbox") {
+		t.Fatalf("GET / status=%d, missing Pending External Outbox banner", code)
+	}
+	code, outboxHTML := doReq(t, noRedirectClient, "GET", ts.URL+"/outbox", "", "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /outbox status=%d, want 200", code)
+	}
+	for _, want := range []string{"acme/flap#42", "Draft public reply 1", "Draft public reply 2", "Draft public reply 3", "Approve &amp; Post", "Edit &amp; Post", "Reject (Convert to Internal)"} {
+		if !strings.Contains(string(outboxHTML), want) {
+			t.Errorf("GET /outbox missing %q", want)
+		}
+	}
+	code, ticketHTML := doReq(t, noRedirectClient, "GET", ts.URL+"/tickets/"+ghTk.DisplayID(), "", "", "", nil)
+	if code != http.StatusOK || !strings.Contains(string(ticketHTML), "/ui/outbox/"+ghTk.DisplayID()+"/"+c1.ID+"/approve") {
+		t.Fatalf("GET /tickets/%s status=%d, missing inline outbox controls", ghTk.DisplayID(), code)
+	}
+
+	// 5. Approve & Post c1 via mocked gh runner -> 303 See Other, canonical Markdown + SQLite updated.
+	ghOut = "https://github.com/acme/flap/issues/42#issuecomment-999111\n"
+	resp, err := noRedirectClient.PostForm(ts.URL+"/ui/outbox/"+ghTk.DisplayID()+"/"+c1.ID+"/approve", url.Values{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/outbox" {
+		t.Fatalf("approve c1 status=%d location=%q, want 303 /outbox", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	if len(ghCalls) != 1 {
+		t.Fatalf("ghCalls len=%d, want 1", len(ghCalls))
+	}
+
+	// Verify canonical Markdown persistence of external_id, external_url, approved_by.
+	bundles, err := st.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diskC1 model.Comment
+	for _, b := range bundles {
+		if b.Ticket.ID == ghTk.ID {
+			for _, c := range b.Comments {
+				if c.ID == c1.ID {
+					diskC1 = c
+				}
+			}
+		}
+	}
+	if diskC1.ExternalState != model.ExternalStatePublished ||
+		diskC1.ExternalID != "999111" ||
+		diskC1.ExternalURL != "https://github.com/acme/flap/issues/42#issuecomment-999111" ||
+		diskC1.ApprovedBy != "human" {
+		t.Fatalf("canonical Markdown c1 = %+v", diskC1)
+	}
+
+	// 6. Double-approve conflict returns 409 Conflict.
+	resp, err = noRedirectClient.PostForm(ts.URL+"/ui/outbox/"+ghTk.DisplayID()+"/"+c1.ID+"/approve", url.Values{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("double-approve c1 status=%d, want 409", resp.StatusCode)
+	}
+
+	// 7. Edit & Post c2 with custom body + redirect=/tickets/<id>.
+	ghOut = "https://github.com/acme/flap/issues/42#issuecomment-999222\n"
+	resp, err = noRedirectClient.PostForm(ts.URL+"/ui/outbox/"+ghTk.DisplayID()+"/"+c2.ID+"/approve", url.Values{
+		"body":     {"Edited public reply 2"},
+		"redirect": {"/tickets/" + ghTk.DisplayID()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/tickets/"+ghTk.DisplayID() {
+		t.Fatalf("edit & post c2 status=%d location=%q, want 303 /tickets/%s", resp.StatusCode, resp.Header.Get("Location"), ghTk.DisplayID())
+	}
+	idxC2, err := idx.GetComment(ghTk.ID, c2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idxC2.Body != "Edited public reply 2" || idxC2.ExternalState != model.ExternalStatePublished || idxC2.ExternalID != "999222" {
+		t.Fatalf("SQLite c2 after edit&post = %+v", idxC2)
+	}
+
+	// 8. Reject c3 -> 303 See Other, converts to internal/rejected without deleting body.
+	resp, err = noRedirectClient.PostForm(ts.URL+"/ui/outbox/"+ghTk.DisplayID()+"/"+c3.ID+"/reject", url.Values{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("reject c3 status=%d, want 303", resp.StatusCode)
+	}
+	idxC3, err := idx.GetComment(ghTk.ID, c3.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idxC3.Visibility != model.VisibilityInternal || idxC3.ExternalState != model.ExternalStateRejected || idxC3.Body != "Draft public reply 3" {
+		t.Fatalf("SQLite c3 after reject = %+v", idxC3)
+	}
+}
+
+func TestServerOutboxReadOnlyEnforcement(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
+		Slug:  "flap",
+		Actor: "human",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ghTk, err := st.CreateTicket(model.Ticket{
+		Project:  "flap",
+		Kind:     "bug",
+		Title:    "Read-only outbox ticket",
+		Status:   "open",
+		Priority: "normal",
+		Reporter: "github:octocat",
+		ExternalRef: &model.ExternalRef{
+			Adapter: ghsync.Adapter,
+			Key:     "acme/flap#7",
+			Kind:    "issue",
+			URL:     "https://github.com/acme/flap/issues/7",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.UpsertTicketAndEvent(ghTk, model.Event{
+		Type:      "ticket.created",
+		Project:   ghTk.Project,
+		TicketID:  ghTk.ID,
+		DisplayID: ghTk.DisplayID(),
+		Status:    ghTk.Status,
+		Kind:      ghTk.Kind,
+		Actor:     "github-sync",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, c1, _, err := h.AddComment(ghTk.ID, hub.AddCommentInput{
+		Body:       "Pending in read-only",
+		Visibility: model.VisibilityPublic,
+		Actor:      "project:flap/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := New(h, Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// POST /ui/outbox/.../approve and /reject return 403 Forbidden under --read-only.
+	resp, err := http.PostForm(ts.URL+"/ui/outbox/"+ghTk.DisplayID()+"/"+c1.ID+"/approve", url.Values{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only approve status=%d, want 403", resp.StatusCode)
+	}
+
+	resp, err = http.PostForm(ts.URL+"/ui/outbox/"+ghTk.DisplayID()+"/"+c1.ID+"/reject", url.Values{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only reject status=%d, want 403", resp.StatusCode)
+	}
+
+	// GET /outbox and GET /tickets/{id} render disabled controls and read-only notice.
+	code, outboxHTML := doReq(t, ts.Client(), "GET", ts.URL+"/outbox", "", "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /outbox read-only status=%d, want 200", code)
+	}
+	for _, want := range []string{
+		`Read-only mode:`,
+		`class="btn btn-approve" disabled`,
+		`class="btn btn-muted btn-reject" disabled`,
+		`class="outbox-edit-textarea" disabled`,
+	} {
+		if !strings.Contains(string(outboxHTML), want) {
+			t.Errorf("GET /outbox read-only missing %q", want)
+		}
+	}
+
+	code, ticketHTML := doReq(t, ts.Client(), "GET", ts.URL+"/tickets/"+ghTk.DisplayID(), "", "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /tickets read-only status=%d, want 200", code)
+	}
+	for _, want := range []string{
+		`Read-only mode:`,
+		`class="btn btn-approve" disabled`,
+		`class="btn btn-muted btn-reject" disabled`,
+		`class="outbox-edit-textarea" disabled`,
+	} {
+		if !strings.Contains(string(ticketHTML), want) {
+			t.Errorf("GET /tickets read-only missing %q", want)
+		}
 	}
 }

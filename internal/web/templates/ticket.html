@@ -73,6 +73,15 @@
             <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}" title="{{.Sidebar.ActiveSurveyCount}} active fleet surveys">{{.Sidebar.ActiveSurveyCount}} active</span>
           </span>
         </a>
+        <a href="/outbox" class="nav-item{{if .Sidebar.OutboxActive}} active{{end}}">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 8.5l12-6-4.5 11.5-2.2-4.3L2 8.5z"/></svg>
+            <span class="nav-name">Outbox</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-outbox{{if gt .Sidebar.OutboxCount 0}} active{{end}}" title="{{.Sidebar.OutboxCount}} pending outbound comments">{{.Sidebar.OutboxCount}} pending</span>
+          </span>
+        </a>
         {{if .Sidebar.InboxItem}}
         <a href="/?project=inbox" class="nav-item nav-inbox{{if eq .Ticket.Project "inbox"}} active{{end}}">
           <span class="nav-name-row">
@@ -760,6 +769,37 @@
       <span class="muted"><time class="rel-time" datetime="{{isoTime .Comment.CreatedAt}}" title="{{fmtTime .Comment.CreatedAt}}">{{relTime .Comment.CreatedAt}}</time></span>
     </div>
     <div class="markdown-body">{{.BodyHTML}}</div>
+    {{if .IsOutboxActionable}}
+    <div class="outbox-inline-panel" aria-label="Pending External Outbox actions">
+      {{if .ReadOnly}}
+      <div class="outbox-readonly-notice" role="status">
+        <strong>Read-only mode:</strong> Outbox actions (Approve &amp; Post, Edit &amp; Post, Reject) are disabled.
+      </div>
+      {{end}}
+      <div class="outbox-actions">
+        <form method="post" action="/ui/outbox/{{.TicketDisplayID}}/{{.Comment.ID}}/approve" class="outbox-action-form">
+          <input type="hidden" name="redirect" value="/tickets/{{.TicketDisplayID}}">
+          <button type="submit" class="btn btn-approve"{{if .ReadOnly}} disabled{{end}}>Approve &amp; Post</button>
+        </form>
+
+        <form method="post" action="/ui/outbox/{{.TicketDisplayID}}/{{.Comment.ID}}/reject" class="outbox-action-form">
+          <input type="hidden" name="redirect" value="/tickets/{{.TicketDisplayID}}">
+          <button type="submit" class="btn btn-muted btn-reject"{{if .ReadOnly}} disabled{{end}}>Reject (Convert to Internal)</button>
+        </form>
+
+        <details class="outbox-edit-details">
+          <summary class="btn btn-muted">Edit &amp; Post</summary>
+          <form method="post" action="/ui/outbox/{{.TicketDisplayID}}/{{.Comment.ID}}/approve" class="outbox-edit-form">
+            <input type="hidden" name="redirect" value="/tickets/{{.TicketDisplayID}}">
+            <textarea name="body" rows="5" class="outbox-edit-textarea"{{if .ReadOnly}} disabled{{end}}>{{.Comment.Body}}</textarea>
+            <div class="outbox-edit-submit">
+              <button type="submit" class="btn btn-approve"{{if .ReadOnly}} disabled{{end}}>Save &amp; Post to GitHub</button>
+            </div>
+          </form>
+        </details>
+      </div>
+    </div>
+    {{end}}
   </div>
   {{if .Children}}
   <div class="comment-children">

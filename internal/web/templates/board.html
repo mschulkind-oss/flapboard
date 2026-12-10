@@ -78,6 +78,15 @@
             <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}" title="{{.Sidebar.ActiveSurveyCount}} active fleet surveys">{{.Sidebar.ActiveSurveyCount}} active</span>
           </span>
         </a>
+        <a href="/outbox" class="nav-item{{if .Sidebar.OutboxActive}} active{{end}}">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 8.5l12-6-4.5 11.5-2.2-4.3L2 8.5z"/></svg>
+            <span class="nav-name">Outbox</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-outbox{{if gt .Sidebar.OutboxCount 0}} active{{end}}" title="{{.Sidebar.OutboxCount}} pending outbound comments">{{.Sidebar.OutboxCount}} pending</span>
+          </span>
+        </a>
         {{if .Sidebar.InboxItem}}
         <a href="/?project=inbox" class="nav-item nav-inbox{{if eq .SelectedProj "inbox"}} active{{end}}">
           <span class="nav-name-row">
@@ -336,6 +345,16 @@
           {{end}}
         </div>
         {{end}}
+      </section>
+      {{end}}
+
+      {{if gt .Sidebar.OutboxCount 0}}
+      <section class="outbox-banner" aria-label="Pending External Outbox">
+        <div class="outbox-banner-main">
+          <span class="outbox-pill">OUTBOX</span>
+          <span>Pending External Outbox: <strong>{{.Sidebar.OutboxCount}}</strong> public {{if eq .Sidebar.OutboxCount 1}}comment{{else}}comments{{end}} awaiting approval</span>
+        </div>
+        <a href="/outbox" class="section-link">Review Outbox →</a>
       </section>
       {{end}}
 

@@ -2563,3 +2563,167 @@ a.external-badge:hover { border-color: var(--amber); color: var(--amber); }
 }
 .visibility-internal { background: var(--amber); color: #1a1405; }
 .visibility-public { border: 1px solid var(--border); color: var(--text); }
+
+/* Pending External Outbox */
+.io-pill.io-outbox.active {
+  background: var(--amber-dim);
+  color: var(--amber);
+  border-color: var(--amber);
+}
+.outbox-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 0.9rem;
+  margin-bottom: 0.85rem;
+  background: var(--amber-dim);
+  border: 1px solid var(--amber);
+  border-radius: 6px;
+}
+.outbox-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.9rem;
+}
+.outbox-pill {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  background: var(--amber);
+  color: #1a1405;
+}
+.outbox-readonly-notice {
+  padding: 0.6rem 0.85rem;
+  margin-bottom: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+.outbox-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+.outbox-card {
+  padding: 0.9rem 1rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.outbox-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.45rem;
+}
+.outbox-card-title {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.outbox-ticket-title {
+  font-weight: 600;
+  color: var(--text);
+  text-decoration: none;
+}
+.outbox-ticket-title:hover { text-decoration: underline; }
+.outbox-card-target {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.outbox-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.65rem;
+  font-size: 0.82rem;
+}
+.outbox-meta-right {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.outbox-state-badge {
+  display: inline-block;
+  padding: 0.05rem 0.45rem;
+  border-radius: 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.outbox-state-pending {
+  background: var(--amber);
+  color: #1a1405;
+}
+.outbox-state-failed {
+  background: var(--red, #d93838);
+  color: #fff;
+}
+.outbox-preview {
+  padding: 0.65rem 0.8rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin-bottom: 0.75rem;
+}
+.outbox-inline-panel {
+  margin-top: 0.75rem;
+  padding-top: 0.65rem;
+  border-top: 1px dashed var(--border);
+}
+.outbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+.outbox-action-form {
+  display: inline;
+}
+.outbox-edit-details {
+  flex: 1 1 100%;
+}
+.outbox-edit-details summary {
+  display: inline-block;
+  cursor: pointer;
+  list-style: none;
+}
+.outbox-edit-form {
+  margin-top: 0.55rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.outbox-edit-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.55rem 0.65rem;
+  font-family: var(--font-mono, monospace);
+  font-size: 0.85rem;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  resize: vertical;
+}
+.outbox-edit-submit {
+  display: flex;
+  justify-content: flex-end;
+}
+.btn:disabled,
+.outbox-edit-textarea:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

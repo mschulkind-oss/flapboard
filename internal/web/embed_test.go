@@ -355,3 +355,150 @@ func TestRenderer_ResetsVisitedLinkStyling(t *testing.T) {
 		t.Errorf("style.css missing %q", want)
 	}
 }
+
+func TestOutboxTemplatesAndReadOnly(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	ghTicket := model.Ticket{
+		ID:      "FLAP-10",
+		Slug:    "gh-sync-issue",
+		Project: "flapboard",
+		Kind:    "bug",
+		Title:   "Sync issue with GitHub",
+		Status:  "open",
+		ExternalRef: &model.ExternalRef{
+			Adapter: "github",
+			Key:     "acme/flapboard#42",
+			Kind:    "issue",
+			URL:     "https://github.com/acme/flapboard/issues/42",
+		},
+	}
+	pendingComment := model.Comment{
+		ID:            "c1",
+		TicketID:      "FLAP-10",
+		Author:        "project:flapboard/agent",
+		Body:          "Draft **reply** for GitHub",
+		Visibility:    model.VisibilityPublic,
+		ExternalState: model.ExternalStatePendingApproval,
+		CreatedAt:     now,
+	}
+	failedComment := model.Comment{
+		ID:            "c2",
+		TicketID:      "FLAP-10",
+		Author:        "project:flapboard/agent",
+		Body:          "Failed draft",
+		Visibility:    model.VisibilityPublic,
+		ExternalState: model.ExternalStateFailed,
+		CreatedAt:     now.Add(time.Minute),
+	}
+
+	rw := NewRenderer(false, "")
+	ro := NewRenderer(false, "", WithReadOnly(true))
+
+	// 1. Board banner when OutboxCount > 0.
+	var boardBuf bytes.Buffer
+	if err := rw.RenderBoard(&boardBuf, BoardData{
+		Sidebar: SidebarData{OutboxCount: 2},
+	}); err != nil {
+		t.Fatalf("RenderBoard: %v", err)
+	}
+	boardHTML := boardBuf.String()
+	for _, want := range []string{
+		`Pending External Outbox`,
+		`href="/outbox"`,
+		`2 pending`,
+	} {
+		if !strings.Contains(boardHTML, want) {
+			t.Errorf("board.html missing %q", want)
+		}
+	}
+
+	// 2. RenderOutbox writable vs read-only.
+	outboxData := OutboxData{
+		Sidebar: SidebarData{OutboxActive: true, OutboxCount: 2},
+		Items: []OutboxItem{
+			{
+				Ticket:       ghTicket,
+				DisplayID:    ghTicket.DisplayID(),
+				Comment:      pendingComment,
+				BodyHTML:     rw.RenderMarkdown(pendingComment.Body, LinkContext{}),
+				ExternalKey:  "acme/flapboard#42",
+				ExternalURL:  "https://github.com/acme/flapboard/issues/42",
+				ExternalKind: "Issue",
+				IsFailed:     false,
+			},
+			{
+				Ticket:       ghTicket,
+				DisplayID:    ghTicket.DisplayID(),
+				Comment:      failedComment,
+				BodyHTML:     rw.RenderMarkdown(failedComment.Body, LinkContext{}),
+				ExternalKey:  "acme/flapboard#42",
+				ExternalURL:  "https://github.com/acme/flapboard/issues/42",
+				ExternalKind: "Issue",
+				IsFailed:     true,
+			},
+		},
+	}
+
+	var obRW bytes.Buffer
+	if err := rw.RenderOutbox(&obRW, outboxData); err != nil {
+		t.Fatalf("RenderOutbox writable: %v", err)
+	}
+	obRWHTML := obRW.String()
+	for _, want := range []string{
+		`Pending External Outbox`,
+		`acme/flapboard#42`,
+		`PENDING APPROVAL`,
+		`FAILED`,
+		`/ui/outbox/FLAP-10-gh-sync-issue/c1/approve`,
+		`/ui/outbox/FLAP-10-gh-sync-issue/c1/reject`,
+		`Approve &amp; Post`,
+		`Edit &amp; Post`,
+		`Reject (Convert to Internal)`,
+	} {
+		if !strings.Contains(obRWHTML, want) {
+			t.Errorf("outbox.html writable missing %q", want)
+		}
+	}
+	if strings.Contains(obRWHTML, `Read-only mode:`) {
+		t.Errorf("outbox.html writable should not show read-only notice")
+	}
+
+	var obRO bytes.Buffer
+	if err := ro.RenderOutbox(&obRO, outboxData); err != nil {
+		t.Fatalf("RenderOutbox read-only: %v", err)
+	}
+	obROHTML := obRO.String()
+	for _, want := range []string{
+		`READ-ONLY`,
+		`Read-only mode:`,
+		`class="btn btn-approve" disabled`,
+		`class="btn btn-muted btn-reject" disabled`,
+		`class="outbox-edit-textarea" disabled`,
+	} {
+		if !strings.Contains(obROHTML, want) {
+			t.Errorf("outbox.html read-only missing %q", want)
+		}
+	}
+
+	// 3. RenderTicketDetail inline outbox controls writable vs read-only.
+	var tkRW, tkRO bytes.Buffer
+	if err := rw.RenderTicketDetail(&tkRW, ghTicket, []model.Comment{pendingComment}, nil, nil, TicketRenderOptions{OutboxCount: 1}); err != nil {
+		t.Fatalf("RenderTicketDetail writable: %v", err)
+	}
+	if !strings.Contains(tkRW.String(), `/ui/outbox/FLAP-10-gh-sync-issue/c1/approve`) || !strings.Contains(tkRW.String(), `/ui/outbox/FLAP-10-gh-sync-issue/c1/reject`) {
+		t.Errorf("ticket.html writable missing inline outbox forms")
+	}
+	if err := ro.RenderTicketDetail(&tkRO, ghTicket, []model.Comment{pendingComment}, nil, nil, TicketRenderOptions{OutboxCount: 1}); err != nil {
+		t.Fatalf("RenderTicketDetail read-only: %v", err)
+	}
+	for _, want := range []string{
+		`Read-only mode:`,
+		`class="btn btn-approve" disabled`,
+		`class="btn btn-muted btn-reject" disabled`,
+		`class="outbox-edit-textarea" disabled`,
+	} {
+		if !strings.Contains(tkRO.String(), want) {
+			t.Errorf("ticket.html read-only missing %q", want)
+		}
+	}
+}

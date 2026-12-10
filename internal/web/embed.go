@@ -63,7 +63,9 @@ type SidebarData struct {
 	AllOpenCount      int
 	AllTotalCount     int
 	ActiveSurveyCount int
+	OutboxCount       int
 	SurveysActive     bool
+	OutboxActive      bool
 	SelectedProj      string
 	VantageActive     bool
 }
@@ -351,6 +353,26 @@ type SurveysData struct {
 	ReadOnly       bool
 }
 
+// OutboxItem represents one pending or failed public comment in the Web UI Outbox.
+type OutboxItem struct {
+	Ticket       model.Ticket
+	DisplayID    string
+	Comment      model.Comment
+	BodyHTML     template.HTML
+	ExternalKey  string
+	ExternalURL  string
+	ExternalKind string // "Issue" or "PR"
+	IsFailed     bool
+}
+
+// OutboxData is the template model for GET /outbox.
+type OutboxData struct {
+	Sidebar  SidebarData
+	Items    []OutboxItem
+	DevMode  bool
+	ReadOnly bool
+}
+
 // BoardRow represents a single row on the split-flap board.
 type BoardRow struct {
 	Ticket          model.Ticket
@@ -383,6 +405,7 @@ type FromSurveyRef struct {
 // TicketRenderOptions supplies optional cross-ticket survey and dependency metadata to RenderTicketDetail.
 type TicketRenderOptions struct {
 	ActiveSurveyCount int
+	OutboxCount       int
 	Followups         []model.Ticket
 	FromSurvey        *model.Ticket
 	DependsOnRefs     []model.DependencyRef
@@ -420,7 +443,10 @@ type RenderedCommentNode struct {
 	IsOwner  bool
 	// External is true when the ticket is sourced from an external tracker, so the
 	// template shows explicit internal/public visibility labels.
-	External bool
+	External           bool
+	TicketDisplayID    string
+	IsOutboxActionable bool
+	ReadOnly           bool
 }
 
 // Renderer serves the embedded (or disk-reloaded in --dev) read-only Web UI.
@@ -475,11 +501,12 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 		opt(r)
 	}
 	if !r.devMode {
-		r.tmpls = make(map[string]*template.Template, 4)
+		r.tmpls = make(map[string]*template.Template, 5)
 		_, _ = r.loadTemplate("board.html")
 		_, _ = r.loadTemplate("ticket.html")
 		_, _ = r.loadTemplate("surveys.html")
 		_, _ = r.loadTemplate("external.html")
+		_, _ = r.loadTemplate("outbox.html")
 	}
 	return r
 }
@@ -604,6 +631,17 @@ func (r *Renderer) RenderSurveys(w io.Writer, data SurveysData) error {
 	return tmpl.Execute(w, data)
 }
 
+// RenderOutbox renders the Pending External Outbox page (GET /outbox).
+func (r *Renderer) RenderOutbox(w io.Writer, data OutboxData) error {
+	tmpl, err := r.loadTemplate("outbox.html")
+	if err != nil {
+		return err
+	}
+	data.DevMode = r.devMode
+	data.ReadOnly = r.readOnly
+	return tmpl.Execute(w, data)
+}
+
 // RenderTicket renders a single ticket detail page.
 func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Comment, summaries []model.ProjectSummary, outgoing map[string][2]int) error {
 	return r.RenderTicketDetail(w, t, comments, summaries, outgoing, TicketRenderOptions{})
@@ -617,6 +655,7 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 	}
 	sb, bySlug := r.BuildSidebar(summaries, outgoing, t.Project)
 	sb.ActiveSurveyCount = opts.ActiveSurveyCount
+	sb.OutboxCount = opts.OutboxCount
 	projInfo := bySlug[t.Project]
 
 	var repo string
@@ -682,13 +721,16 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		for _, n := range nodes {
 			author := strings.TrimSpace(n.Comment.Author)
 			out = append(out, &RenderedCommentNode{
-				External: t.ExternalRef != nil && t.ExternalRef.Adapter != "",
-				Comment:  n.Comment,
-				BodyHTML: r.RenderMarkdown(n.Comment.Body, lctx),
-				Children: buildRendered(n.Children),
-				Depth:    n.Depth,
-				IsAuthor: reporter != "" && strings.EqualFold(author, reporter),
-				IsOwner:  ownerProj != "" && model.CanonicalProject(author) == ownerProj,
+				External:           t.ExternalRef != nil && t.ExternalRef.Adapter != "",
+				TicketDisplayID:    t.DisplayID(),
+				IsOutboxActionable: t.IsGitHub() && n.Comment.EffectiveVisibility() == model.VisibilityPublic && (n.Comment.ExternalState == model.ExternalStatePendingApproval || n.Comment.ExternalState == model.ExternalStateFailed),
+				ReadOnly:           r.readOnly,
+				Comment:            n.Comment,
+				BodyHTML:           r.RenderMarkdown(n.Comment.Body, lctx),
+				Children:           buildRendered(n.Children),
+				Depth:              n.Depth,
+				IsAuthor:           reporter != "" && strings.EqualFold(author, reporter),
+				IsOwner:            ownerProj != "" && model.CanonicalProject(author) == ownerProj,
 			})
 		}
 		return out

@@ -264,6 +264,9 @@ func (s *Server) registerRoutes() {
 		}
 		protectedWebRoute("GET /{$}", s.handleWebBoard, false)
 		protectedWebRoute("GET /surveys", s.handleWebSurveys, false)
+		protectedWebRoute("GET /outbox", s.handleWebOutbox, false)
+		protectedWebRoute("POST /ui/outbox/{ticket}/{cid}/approve", s.handleWebOutboxApprove, false)
+		protectedWebRoute("POST /ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject, false)
 		protectedWebRoute("GET /sidings", s.handleWebExternal, false)
 		protectedWebRoute("GET /external", s.handleWebExternal, false)
 		protectedWebRoute("GET /tickets/{id}", s.handleWebTicket, false)
@@ -1125,10 +1128,11 @@ func (s *Server) handleMoveTicket(w http.ResponseWriter, r *http.Request) {
 }
 
 type addCommentReq struct {
-	Body     string   `json:"body"`
-	ParentID string   `json:"parent_id"`
-	To       []string `json:"to"`
-	NoWatch  bool     `json:"no_watch"`
+	Body       string   `json:"body"`
+	ParentID   string   `json:"parent_id"`
+	To         []string `json:"to"`
+	NoWatch    bool     `json:"no_watch"`
+	Visibility string   `json:"visibility"`
 }
 
 func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
@@ -1150,6 +1154,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		ParentID:       req.ParentID,
 		To:             req.To,
 		NoWatch:        req.NoWatch,
+		Visibility:     req.Visibility,
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		ScopeProject:   scope,
@@ -1654,6 +1659,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 	sidebar, bySlug := s.web.BuildSidebar(managedSummaries, outgoingCounts, proj)
 	sidebar.ActiveSurveyCount = len(activeSurveyTickets)
+	sidebar.OutboxCount = s.outboxCount()
 	extSummary, _ := s.hub.ExternalSummary()
 	projects, _ := s.hub.ListProjects()
 	kinds := s.hub.AllowedKinds(proj)
@@ -1878,6 +1884,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	var buf bytes.Buffer
 	if err := s.web.RenderTicketDetail(&buf, t, comments, summaries, outgoingCounts, web.TicketRenderOptions{
 		ActiveSurveyCount: activeSurveyCount,
+		OutboxCount:       s.outboxCount(),
 		Followups:         followups,
 		FromSurvey:        fromSurvey,
 		DependsOnRefs:     dependsOnRefs,
@@ -1975,6 +1982,7 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 	sidebar, _ := s.web.BuildSidebar(managedSummaries, outgoingCounts, "")
 	sidebar.SurveysActive = true
 	sidebar.ActiveSurveyCount = activeCount
+	sidebar.OutboxCount = s.outboxCount()
 
 	dbDur := time.Since(tDB)
 
@@ -1995,6 +2003,184 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, time.Since(totalStart)))
 	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *Server) outboxCount() int {
+	comments, err := s.hub.ListOutboxComments("")
+	if err != nil {
+		return 0
+	}
+	return len(comments)
+}
+
+func sanitizeRedirectPath(raw, fallback string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, `/\`) {
+		return fallback
+	}
+	return raw
+}
+
+func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
+	totalStart := time.Now()
+	tDB := time.Now()
+
+	outboxComments, err := s.hub.ListOutboxComments("")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	allSummaries, _ := s.hub.ListProjectSummaries()
+	managedSummaries := make([]model.ProjectSummary, 0, len(allSummaries))
+	summaryBySlug := make(map[string]model.ProjectSummary, len(allSummaries))
+	for _, ps := range allSummaries {
+		summaryBySlug[ps.Slug] = ps
+		if ps.EffectiveType() != model.BoardTypeExternal {
+			managedSummaries = append(managedSummaries, ps)
+		}
+	}
+
+	ticketCache := make(map[string]model.Ticket)
+	items := make([]web.OutboxItem, 0, len(outboxComments))
+	for _, c := range outboxComments {
+		tk, ok := ticketCache[c.TicketID]
+		if !ok {
+			loaded, _, gerr := s.hub.GetTicket(c.TicketID, "")
+			if gerr != nil {
+				continue
+			}
+			tk = loaded
+			ticketCache[c.TicketID] = tk
+		}
+		var repo string
+		var meta map[string]string
+		if ps, ok := summaryBySlug[tk.Project]; ok {
+			repo = ps.Repo
+			meta = ps.Metadata
+		}
+		lctx := web.ResolveLinkContext(tk.Project, repo, meta, s.opts.LinkConfig)
+
+		var extKey, extURL, extKind string
+		if tk.ExternalRef != nil {
+			extKey = tk.ExternalRef.Key
+			extURL = tk.ExternalRef.URL
+			switch strings.ToLower(strings.TrimSpace(tk.ExternalRef.Kind)) {
+			case "pr":
+				extKind = "PR"
+			case "issue":
+				extKind = "Issue"
+			}
+		}
+
+		items = append(items, web.OutboxItem{
+			Ticket:       tk,
+			DisplayID:    tk.DisplayID(),
+			Comment:      c,
+			BodyHTML:     s.web.RenderMarkdown(c.Body, lctx),
+			ExternalKey:  extKey,
+			ExternalURL:  extURL,
+			ExternalKind: extKind,
+			IsFailed:     c.ExternalState == model.ExternalStateFailed,
+		})
+	}
+
+	outgoingCounts, _ := s.hub.OutgoingCounts()
+	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
+	sidebar, _ := s.web.BuildSidebar(managedSummaries, outgoingCounts, "")
+	sidebar.OutboxActive = true
+	sidebar.OutboxCount = len(items)
+	sidebar.ActiveSurveyCount = activeSurveyCount
+
+	dbDur := time.Since(tDB)
+	tRender := time.Now()
+	var buf bytes.Buffer
+	if err := s.web.RenderOutbox(&buf, web.OutboxData{
+		Sidebar: sidebar,
+		Items:   items,
+	}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	renderDur := time.Since(tRender)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, time.Since(totalStart)))
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *Server) handleWebOutboxApprove(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	ticketID := r.PathValue("ticket")
+	cid := r.PathValue("cid")
+	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
+
+	var bodyPtr *string
+	if r.PostForm.Has("body") {
+		b := r.PostForm.Get("body")
+		bodyPtr = &b
+	}
+
+	actor := "human"
+	if s.opts.TrustActorHeader {
+		if hdr := strings.TrimSpace(r.Header.Get("X-Actor")); hdr != "" {
+			actor = hdr
+		}
+	}
+
+	_, _, err := s.hub.ApproveOutboxComment(r.Context(), ticketID, cid, hub.ApproveOutboxCommentInput{
+		Body:  bodyPtr,
+		Actor: actor,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			http.Error(w, err.Error(), http.StatusNotFound)
+		case errors.Is(err, hub.ErrOutboxConflict):
+			http.Error(w, err.Error(), http.StatusConflict)
+		case strings.Contains(err.Error(), "publish comment:"):
+			http.Error(w, err.Error(), http.StatusBadGateway)
+		default:
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
+		return
+	}
+	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+}
+
+func (s *Server) handleWebOutboxReject(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	ticketID := r.PathValue("ticket")
+	cid := r.PathValue("cid")
+	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
+
+	actor := "human"
+	if s.opts.TrustActorHeader {
+		if hdr := strings.TrimSpace(r.Header.Get("X-Actor")); hdr != "" {
+			actor = hdr
+		}
+	}
+
+	_, _, err := s.hub.RejectOutboxComment(ticketID, cid, hub.RejectOutboxCommentInput{
+		Actor: actor,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			http.Error(w, err.Error(), http.StatusNotFound)
+		case errors.Is(err, hub.ErrOutboxConflict):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
+		return
+	}
+	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
 }
 
 func (s *Server) handleWebCSS(w http.ResponseWriter, r *http.Request) {

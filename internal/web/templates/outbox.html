@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{if .DevMode}}[DEV] {{else if .ReadOnly}}[RO] {{end}}Outbox · Flapboard</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script>
+    (function () {
+      try {
+        var m = localStorage.getItem("flapboard.theme") || "auto";
+        var eff = m === "auto" ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : m;
+        document.documentElement.setAttribute("data-theme", eff);
+        document.documentElement.setAttribute("data-theme-pref", m);
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <a href="/" class="logo" aria-label="Flapboard">
+        <svg class="brand-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="3" width="16" height="14" rx="3"/>
+          <path d="M4 11h16"/>
+          <path d="M12 3v8"/>
+          <circle cx="8.5" cy="14" r="1" fill="currentColor"/>
+          <circle cx="15.5" cy="14" r="1" fill="currentColor"/>
+          <path d="M8 17l-2.5 4M16 17l2.5 4M6.5 19.5h11"/>
+        </svg>
+        <span class="flap">F</span><span class="flap">L</span><span class="flap">A</span><span class="flap">P</span><span class="flap">B</span><span class="flap">O</span><span class="flap">A</span><span class="flap">R</span><span class="flap">D</span>
+      </a>
+      <span class="subtitle">
+        <a href="/">concourse</a> / <strong>outbox</strong>
+      </span>
+      {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
+      {{if .ReadOnly}}<span class="badge ro-badge">READ-ONLY</span>{{end}}
+    </div>
+    <div class="topbar-right">
+      <button type="button" id="theme-toggle" class="theme-btn" title="Switch theme (Auto / Light / Dark)">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
+        <span id="theme-label">AUTO</span>
+      </button>
+      <span class="link-mode-badge{{if .Sidebar.VantageActive}} vantage-on{{end}}" title="Document link target">
+        {{if .Sidebar.VantageActive}}Docs: Vantage{{else}}Docs: GitHub{{end}}
+      </span>
+      <div class="live-indicator" title="Live SSE updates">
+        <span class="dot" id="live-dot"></span>
+        <span id="live-label">LIVE</span>
+      </div>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Station Lines">
+      <div class="sidebar-section">
+        <div class="sidebar-label">Concourse</div>
+        <a href="/" class="nav-item">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M1.5 6h13M5.5 6v7.5"/></svg>
+            <span class="nav-name">All Lines</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-in{{if gt .Sidebar.AllOpenCount 0}} active{{end}}" title="Active open tickets across all lines">{{.Sidebar.AllOpenCount}} open</span>
+          </span>
+        </a>
+        <a href="/surveys" class="nav-item">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 4h10M3 8h7M3 12h5"/><circle cx="12.5" cy="10.5" r="2"/></svg>
+            <span class="nav-name">Surveys</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}" title="{{.Sidebar.ActiveSurveyCount}} active fleet surveys">{{.Sidebar.ActiveSurveyCount}} active</span>
+          </span>
+        </a>
+        <a href="/outbox" class="nav-item active">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 8.5l12-6-4.5 11.5-2.2-4.3L2 8.5z"/></svg>
+            <span class="nav-name">Outbox</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-outbox{{if gt .Sidebar.OutboxCount 0}} active{{end}}" title="{{.Sidebar.OutboxCount}} pending outbound comments">{{.Sidebar.OutboxCount}} pending</span>
+          </span>
+        </a>
+        {{if .Sidebar.InboxItem}}
+        <a href="/?project=inbox" class="nav-item nav-inbox">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 10h3.2l1.3 2h3l1.3-2H14M3 3h10l1 7v3.5H2V10l1-7z"/></svg>
+            <span class="nav-name">Inbox <span class="nav-hint">siding</span></span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-inbox{{if gt .Sidebar.InboxItem.OpenCount 0}} active{{end}}" title="Untriaged tickets waiting in inbox">{{.Sidebar.InboxItem.OpenCount}}</span>
+          </span>
+        </a>
+        {{end}}
+      </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label-row">
+          <span class="sidebar-label">Lines ({{len .Sidebar.AdoptedProjects}})</span>
+          <span class="sidebar-legend" title="Incoming open for project / Outgoing open filed by project">↓in · ↑out</span>
+        </div>
+        {{range .Sidebar.AdoptedProjects}}
+        <a href="/?project={{.Slug}}" class="nav-item">
+          <span class="nav-name-stack">
+            <span class="nav-name">{{.DisplayName}}</span>
+            <span class="nav-slug">{{.Slug}}</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open incoming for {{.Slug}}">↓{{.OpenCount}}</span>
+            <span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}" title="{{.OutgoingOpenCount}} open outgoing filed by {{.Slug}}">↑{{.OutgoingOpenCount}}</span>
+          </span>
+        </a>
+        {{end}}
+      </div>
+    </aside>
+
+    <main class="main-canvas">
+      <section class="band band-dispatch" aria-label="Pending External Outbox">
+        <div class="band-head">
+          <h1 class="band-title">Pending External Outbox</h1>
+          <span class="band-meta">{{len .Items}} awaiting approval</span>
+        </div>
+
+        {{if .ReadOnly}}
+        <div class="outbox-readonly-notice" role="status">
+          <strong>Read-only mode:</strong> Outbound GitHub publishing and outbox actions (Approve &amp; Post, Edit &amp; Post, Reject) are disabled.
+        </div>
+        {{end}}
+
+        {{if .Items}}
+        <div class="outbox-list">
+          {{range .Items}}
+          <article class="outbox-card" id="outbox-{{.Ticket.ID}}-{{.Comment.ID}}">
+            <div class="outbox-card-head">
+              <div class="outbox-card-title">
+                <a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a>
+                <span class="proj-pill">{{.Ticket.Project}}</span>
+                <a href="/tickets/{{.DisplayID}}" class="outbox-ticket-title">{{.Ticket.Title}}</a>
+              </div>
+              <div class="outbox-card-target">
+                {{if .ExternalKind}}<span class="kind-chip">{{.ExternalKind}}</span>{{end}}
+                {{if .ExternalURL}}
+                  <a href="{{.ExternalURL}}" class="external-badge" rel="noopener noreferrer" target="_blank">{{.ExternalKey}} ↗</a>
+                {{else if .ExternalKey}}
+                  <span class="external-badge">{{.ExternalKey}}</span>
+                {{end}}
+              </div>
+            </div>
+
+            <div class="outbox-card-meta">
+              <span class="outbox-author"><strong>{{.Comment.Author}}</strong> · <span class="comment-id">{{.Comment.ID}}</span></span>
+              <span class="outbox-meta-right">
+                {{if .IsFailed}}
+                  <span class="outbox-state-badge outbox-state-failed">FAILED</span>
+                {{else}}
+                  <span class="outbox-state-badge outbox-state-pending">PENDING APPROVAL</span>
+                {{end}}
+                <time class="rel-time muted" datetime="{{isoTime .Comment.CreatedAt}}" title="{{fmtTime .Comment.CreatedAt}}">{{relTime .Comment.CreatedAt}}</time>
+              </span>
+            </div>
+
+            <div class="outbox-preview markdown-body">{{.BodyHTML}}</div>
+
+            <div class="outbox-actions">
+              <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/approve" class="outbox-action-form">
+                <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Approve &amp; Post</button>
+              </form>
+
+              <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/reject" class="outbox-action-form">
+                <button type="submit" class="btn btn-muted btn-reject"{{if $.ReadOnly}} disabled{{end}}>Reject (Convert to Internal)</button>
+              </form>
+
+              <details class="outbox-edit-details">
+                <summary class="btn btn-muted">Edit &amp; Post</summary>
+                <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/approve" class="outbox-edit-form">
+                  <textarea name="body" rows="5" class="outbox-edit-textarea"{{if $.ReadOnly}} disabled{{end}}>{{.Comment.Body}}</textarea>
+                  <div class="outbox-edit-submit">
+                    <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Save &amp; Post to GitHub</button>
+                  </div>
+                </form>
+              </details>
+            </div>
+          </article>
+          {{end}}
+        </div>
+        {{else}}
+        <div class="empty-state">
+          <p class="muted">No pending or failed outbound GitHub comments in the outbox.</p>
+        </div>
+        {{end}}
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var btn = document.getElementById("theme-toggle");
+      var lbl = document.getElementById("theme-label");
+      var order = ["auto", "light", "dark"];
+      function apply(pref) {
+        var eff = pref === "auto" ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : pref;
+        document.documentElement.setAttribute("data-theme", eff);
+        document.documentElement.setAttribute("data-theme-pref", pref);
+        if (lbl) lbl.textContent = pref.toUpperCase();
+        try { localStorage.setItem("flapboard.theme", pref); } catch (_) {}
+      }
+      if (btn) {
+        apply(document.documentElement.getAttribute("data-theme-pref") || "auto");
+        btn.addEventListener("click", function () {
+          var cur = document.documentElement.getAttribute("data-theme-pref") || "auto";
+          apply(order[(order.indexOf(cur) + 1) % order.length]);
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
