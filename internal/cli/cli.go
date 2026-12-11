@@ -453,7 +453,7 @@ func cmdGithubStatus(args []string, stdout, stderr io.Writer) error {
 	var st githubsync.GitHubStatus
 	useRemote := strings.TrimSpace(*baseURL) != "" || (strings.TrimSpace(*cfgPath) == "" && strings.TrimSpace(os.Getenv("FLAPBOARD_URL")) != "")
 	if useRemote {
-		c, err := newClient(*baseURL, *token, "")
+		c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 		if err != nil {
 			return err
 		}
@@ -658,7 +658,7 @@ func cmdReindex(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if *baseURL != "" || (*cfgPath == "" && os.Getenv("FLAPBOARD_URL") != "") {
-		c, err := newClient(*baseURL, *token, "")
+		c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 		if err != nil {
 			return err
 		}
@@ -870,7 +870,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if mode == "client" {
-		doctorClientChecks(check, cfg, cfgErr, *cfgPath, *flagURL, *flagToken, envURL)
+		doctorClientChecks(check, stderr, cfg, cfgErr, *cfgPath, *flagURL, *flagToken, envURL)
 		return finish()
 	}
 
@@ -938,7 +938,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	return finish()
 }
 
-func doctorClientChecks(check func(string, error, string), cfg *config.Config, cfgErr error, cfgPath, flagURL, flagToken, envURL string) {
+func doctorClientChecks(check func(string, error, string), stderr io.Writer, cfg *config.Config, cfgErr error, cfgPath, flagURL, flagToken, envURL string) {
 	// config
 	switch {
 	case cfgErr == nil:
@@ -972,36 +972,11 @@ func doctorClientChecks(check func(string, error, string), cfg *config.Config, c
 	check("client_url", urlErr, baseURL)
 
 	// token
-	token, source := strings.TrimSpace(flagToken), "from --token"
-	var tokErr error
-	if token == "" {
-		token, source = strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN")), "from FLAPBOARD_TOKEN"
+	authRes, tokErr := resolveClientAuth(flagToken, cfgPath, cfg, true)
+	if tokErr == nil && authRes.warning != "" && stderr != nil {
+		_, _ = fmt.Fprintln(stderr, authRes.warning)
 	}
-	if token == "" {
-		if tf := strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN_FILE")); tf != "" {
-			b, err := os.ReadFile(tf)
-			if err != nil {
-				tokErr = fmt.Errorf("read FLAPBOARD_TOKEN_FILE %s: %w", tf, err)
-			} else {
-				token, source = strings.TrimSpace(string(b)), "from FLAPBOARD_TOKEN_FILE"
-			}
-		}
-	}
-	if token == "" && tokErr == nil {
-		p := cfgPath
-		if p == "" {
-			p, _ = config.DefaultConfigPath()
-		}
-		if p != "" {
-			if b, err := os.ReadFile(filepath.Join(filepath.Dir(p), "token")); err == nil {
-				token, source = strings.TrimSpace(string(b)), "from token file"
-			}
-		}
-	}
-	if token == "" && tokErr == nil {
-		tokErr = errors.New("no bearer token available")
-	}
-	check("token", tokErr, source)
+	check("token", tokErr, authRes.source)
 
 	hc := &http.Client{Timeout: 5 * time.Second}
 	get := func(path, tok string) (*http.Response, error) {
@@ -1044,11 +1019,15 @@ auth:
 		check("auth", errors.New("skipped: client_url invalid"), "")
 		return
 	}
-	if token == "" {
-		check("auth", errors.New("no bearer token available"), "")
+	if tokErr != nil {
+		check("auth", tokErr, "")
 		return
 	}
-	resp, err := get("/v1/projects", token)
+	if !authRes.proxy && authRes.token == "" {
+		check("auth", errors.New("no bearer token available (set FLAPBOARD_TOKEN_FILE, create ~/.config/flapboard/token, or set FLAPBOARD_AUTH=proxy)"), "")
+		return
+	}
+	resp, err := get("/v1/projects", authRes.token)
 	if err != nil {
 		check("auth", err, "")
 		return
@@ -1065,7 +1044,11 @@ auth:
 		check("auth", fmt.Errorf("invalid projects JSON: %w", err), "")
 		return
 	}
-	check("auth", nil, fmt.Sprintf("ok (%d projects)", len(body.Projects)))
+	if authRes.proxy {
+		check("auth", nil, fmt.Sprintf("ok (%d projects, proxy auth)", len(body.Projects)))
+	} else {
+		check("auth", nil, fmt.Sprintf("ok (%d projects)", len(body.Projects)))
+	}
 }
 
 func checkBindAddr(bindAddr string) (string, error) {
@@ -1179,7 +1162,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -1258,7 +1241,7 @@ func cmdFeedback(args []string, stdin io.Reader, stdout, stderr io.Writer) error
 		return err
 	}
 
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -1533,7 +1516,7 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if err != nil {
 		return err
 	}
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -1603,7 +1586,7 @@ func cmdSurvey(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -1698,7 +1681,7 @@ func cmdCommentResolve(resolve bool, args []string, stdout, stderr io.Writer) er
 	}
 	ticketID, commentID := positionals[0], positionals[1]
 
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -1737,7 +1720,7 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 		return errors.New("ticket ID is required")
 	}
 
-	c, err := newClient(*baseURL, *token, "")
+	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 	if err != nil {
 		return err
 	}
@@ -1922,7 +1905,7 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 	}
 
 	q := buildFilterQuery(boardFilters, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince, *limit)
-	c, err := newClient(*baseURL, *token, "")
+	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 	if err != nil {
 		return err
 	}
@@ -1977,7 +1960,7 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 
 	q := buildFilterQuery(boardFilters, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince, *limit)
 	q.Set("q", query)
-	c, err := newClient(*baseURL, *token, "")
+	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 	if err != nil {
 		return err
 	}
@@ -2090,7 +2073,7 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -2153,7 +2136,7 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -2216,7 +2199,7 @@ func cmdProjects(args []string, stdout, stderr io.Writer) error {
 		q = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
 
-	c, err := newClient(*baseURL, *token, "")
+	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 	if err != nil {
 		return err
 	}
@@ -2272,7 +2255,7 @@ func cmdProjectShow(args []string, stdout, stderr io.Writer) error {
 		return errors.New("project slug is required")
 	}
 
-	c, err := newClient(*baseURL, *token, "")
+	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 	if err != nil {
 		return err
 	}
@@ -2415,7 +2398,7 @@ func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
 		payload["remove_metadata"] = []string(removeMeta)
 	}
 
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -2454,7 +2437,7 @@ func cmdMove(args []string, stdout, stderr io.Writer) error {
 		return errors.New("--to project is required")
 	}
 
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -2516,7 +2499,7 @@ func cmdAttention(args []string, stdout, stderr io.Writer) error {
 	if len(projs) == 0 {
 		return errors.New("at least one --for <project> (or FLAPBOARD_FOR) is required")
 	}
-	c, err := newClient(*baseURL, *token, "")
+	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 	if err != nil {
 		return err
 	}
@@ -2597,7 +2580,7 @@ func cmdAck(args []string, stdout, stderr io.Writer) error {
 			return errors.New("ticket ID is required")
 		}
 	}
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -2641,7 +2624,7 @@ func cmdUnwatch(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	c, err := newClient(*baseURL, *token, *actor)
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
 	}
@@ -2722,7 +2705,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		dutyProjs = []string{inferred}
 	}
 
-	c, err := newClient(*baseURL, *token, "")
+	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 	if err != nil {
 		return err
 	}
@@ -3101,49 +3084,149 @@ type apiClient struct {
 	http    *http.Client
 }
 
+type clientAuthMode string
+
+const (
+	authModeToken clientAuthMode = "token"
+	authModeProxy clientAuthMode = "proxy"
+)
+
+func parseClientAuthMode(raw string) (clientAuthMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "token":
+		return authModeToken, nil
+	case "proxy":
+		return authModeProxy, nil
+	default:
+		return "", fmt.Errorf("invalid FLAPBOARD_AUTH %q (valid values: token, proxy)", strings.TrimSpace(raw))
+	}
+}
+
+type clientAuthResolution struct {
+	token   string
+	source  string
+	proxy   bool
+	warning string
+}
+
+func resolveClientAuth(flagToken, cfgPath string, cfg *config.Config, requireToken bool) (clientAuthResolution, error) {
+	mode, err := parseClientAuthMode(os.Getenv("FLAPBOARD_AUTH"))
+	if err != nil {
+		return clientAuthResolution{}, err
+	}
+	if mode == authModeProxy {
+		return clientAuthResolution{
+			source: "proxy mode (FLAPBOARD_AUTH=proxy)",
+			proxy:  true,
+		}, nil
+	}
+
+	if tok := strings.TrimSpace(flagToken); tok != "" {
+		return clientAuthResolution{token: tok, source: "from --token"}, nil
+	}
+	if tok := strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN")); tok != "" {
+		return clientAuthResolution{token: tok, source: "from FLAPBOARD_TOKEN"}, nil
+	}
+
+	missingTokenFile := ""
+	if tf := strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN_FILE")); tf != "" {
+		b, err := os.ReadFile(tf)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return clientAuthResolution{}, fmt.Errorf("read FLAPBOARD_TOKEN_FILE %s: %w", tf, err)
+			}
+			missingTokenFile = tf
+		} else if tok := strings.TrimSpace(string(b)); tok != "" {
+			return clientAuthResolution{token: tok, source: "from FLAPBOARD_TOKEN_FILE"}, nil
+		} else {
+			missingTokenFile = tf
+		}
+	}
+
+	defaultCfgPath := cfgPath
+	if defaultCfgPath == "" {
+		defaultCfgPath, _ = config.DefaultConfigPath()
+	}
+	if defaultCfgPath != "" {
+		defaultTokenPath := filepath.Join(filepath.Dir(defaultCfgPath), "token")
+		if b, err := os.ReadFile(defaultTokenPath); err == nil {
+			if tok := strings.TrimSpace(string(b)); tok != "" {
+				if missingTokenFile != "" {
+					return clientAuthResolution{
+						token:   tok,
+						source:  "from token file (fallback)",
+						warning: fmt.Sprintf("warning: FLAPBOARD_TOKEN_FILE %s is missing or empty; using %s", missingTokenFile, defaultTokenPath),
+					}, nil
+				}
+				return clientAuthResolution{token: tok, source: "from token file"}, nil
+			}
+		}
+	}
+
+	if cfg != nil {
+		if tokens, err := cfg.ResolveTokens(); err == nil {
+			for _, tok := range tokens {
+				if tok = strings.TrimSpace(tok); tok != "" {
+					if missingTokenFile != "" {
+						return clientAuthResolution{
+							token:   tok,
+							source:  "from config.yaml (fallback)",
+							warning: fmt.Sprintf("warning: FLAPBOARD_TOKEN_FILE %s is missing or empty; using config.yaml tokens", missingTokenFile),
+						}, nil
+					}
+					return clientAuthResolution{token: tok, source: "from config.yaml"}, nil
+				}
+			}
+		}
+	}
+
+	if missingTokenFile != "" {
+		return clientAuthResolution{}, fmt.Errorf("FLAPBOARD_TOKEN_FILE %s is missing or empty and no fallback token was found in ~/.config/flapboard/token or config.yaml (set FLAPBOARD_TOKEN_FILE, create ~/.config/flapboard/token, or set FLAPBOARD_AUTH=proxy)", missingTokenFile)
+	}
+	if requireToken {
+		return clientAuthResolution{}, errors.New("no bearer token available (set FLAPBOARD_TOKEN_FILE, create ~/.config/flapboard/token, or set FLAPBOARD_AUTH=proxy)")
+	}
+	return clientAuthResolution{}, nil
+}
+
 func newClient(baseURL, token, actor string) (*apiClient, error) {
+	return newClientWithStderr(baseURL, token, actor, os.Stderr)
+}
+
+func newClientWithStderr(baseURL, token, actor string, stderr io.Writer) (*apiClient, error) {
+	var cfg *config.Config
+	if cfgPath, err := config.DefaultConfigPath(); err == nil {
+		if loaded, err := config.Load(cfgPath); err == nil {
+			cfg = loaded
+		}
+	}
+
 	baseURL = strings.TrimSpace(baseURL)
 	if baseURL == "" {
 		baseURL = strings.TrimSpace(os.Getenv("FLAPBOARD_URL"))
 	}
-	if baseURL == "" {
-		if cfgPath, err := config.DefaultConfigPath(); err == nil {
-			if cfg, err := config.Load(cfgPath); err == nil {
-				baseURL = strings.TrimSpace(cfg.ClientURL)
-			}
-		}
+	if baseURL == "" && cfg != nil {
+		baseURL = strings.TrimSpace(cfg.ClientURL)
 	}
 	if baseURL == "" {
 		baseURL = "http://" + config.DefaultBindAddr
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 
-	if token == "" {
-		token = strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN"))
+	authRes, err := resolveClientAuth(token, "", cfg, false)
+	if err != nil {
+		return nil, err
 	}
-	if token == "" {
-		if tokenFile := strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN_FILE")); tokenFile != "" {
-			b, err := os.ReadFile(tokenFile)
-			if err != nil {
-				return nil, fmt.Errorf("read FLAPBOARD_TOKEN_FILE %s: %w", tokenFile, err)
-			}
-			token = strings.TrimSpace(string(b))
-		}
+	if authRes.warning != "" && stderr != nil {
+		_, _ = fmt.Fprintln(stderr, authRes.warning)
 	}
-	if token == "" {
-		// Convenience fallback on host: read ~/.config/flapboard/token if it exists.
-		if cfgPath, err := config.DefaultConfigPath(); err == nil {
-			if b, err := os.ReadFile(filepath.Join(filepath.Dir(cfgPath), "token")); err == nil {
-				token = strings.TrimSpace(string(b))
-			}
-		}
-	}
+
 	if actor == "" {
 		actor = strings.TrimSpace(os.Getenv("FLAPBOARD_ACTOR"))
 	}
 	return &apiClient{
 		baseURL: baseURL,
-		token:   token,
+		token:   authRes.token,
 		actor:   actor,
 		http:    &http.Client{Timeout: 30 * time.Second},
 	}, nil

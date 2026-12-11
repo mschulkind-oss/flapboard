@@ -4130,3 +4130,282 @@ func TestCLISidingFilterAlias(t *testing.T) {
 		}
 	})
 }
+
+func TestClientAuthResolution(t *testing.T) {
+	resetEnv := func(t *testing.T) string {
+		t.Helper()
+		xdg := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		t.Setenv("FLAPBOARD_AUTH", "")
+		t.Setenv("FLAPBOARD_TOKEN", "")
+		t.Setenv("FLAPBOARD_TOKEN_FILE", "")
+		t.Setenv("FLAPBOARD_URL", "")
+		return filepath.Join(xdg, "flapboard")
+	}
+
+	writeFile := func(t *testing.T, path, content string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runProjects := func(t *testing.T, baseURL string) (int, string, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		rc := Run([]string{"projects", "--url", baseURL}, strings.NewReader(""), &out, &errBuf)
+		return rc, out.String(), errBuf.String()
+	}
+
+	t.Run("implicit host token file", func(t *testing.T) {
+		cfgDir := resetEnv(t)
+		const secret = "host-token-secret"
+		ts := doctorTestHub(t, secret)
+		writeFile(t, filepath.Join(cfgDir, "token"), secret+"\n", 0o600)
+
+		rc, out, errOut := runProjects(t, ts.URL)
+		if rc != 0 || errOut != "" {
+			t.Fatalf("projects rc=%d out=%q err=%q", rc, out, errOut)
+		}
+
+		d, rc, errOut := runDoctorJSON(t, "--client", "--url", ts.URL)
+		if rc != 0 || !d.OK || errOut != "" {
+			t.Fatalf("doctor rc=%d doc=%+v err=%q", rc, d, errOut)
+		}
+		if got := checkByName(t, d, "token").Detail; got != "from token file" {
+			t.Fatalf("token detail = %q, want %q", got, "from token file")
+		}
+		if got := checkByName(t, d, "auth").Detail; got != "ok (2 projects)" {
+			t.Fatalf("auth detail = %q, want %q", got, "ok (2 projects)")
+		}
+	})
+
+	t.Run("implicit host config.yaml tokens", func(t *testing.T) {
+		cfgDir := resetEnv(t)
+		const secret = "yaml-token-secret"
+		ts := doctorTestHub(t, secret)
+		writeFile(t, filepath.Join(cfgDir, "config.yaml"), "tokens:\n  - name: default\n    value: "+secret+"\n", 0o600)
+
+		rc, out, errOut := runProjects(t, ts.URL)
+		if rc != 0 || errOut != "" {
+			t.Fatalf("projects rc=%d out=%q err=%q", rc, out, errOut)
+		}
+
+		d, rc, errOut := runDoctorJSON(t, "--client", "--url", ts.URL)
+		if rc != 0 || !d.OK || errOut != "" {
+			t.Fatalf("doctor rc=%d doc=%+v err=%q", rc, d, errOut)
+		}
+		if got := checkByName(t, d, "token").Detail; got != "from config.yaml" {
+			t.Fatalf("token detail = %q, want %q", got, "from config.yaml")
+		}
+		if got := checkByName(t, d, "auth").Detail; got != "ok (2 projects)" {
+			t.Fatalf("auth detail = %q, want %q", got, "ok (2 projects)")
+		}
+	})
+
+	t.Run("missing FLAPBOARD_TOKEN_FILE falls back to default token file", func(t *testing.T) {
+		cfgDir := resetEnv(t)
+		const secret = "fallback-file-secret"
+		ts := doctorTestHub(t, secret)
+		missingPath := filepath.Join(t.TempDir(), "nonexistent-token")
+		t.Setenv("FLAPBOARD_TOKEN_FILE", missingPath)
+		defaultTokPath := filepath.Join(cfgDir, "token")
+		writeFile(t, defaultTokPath, secret+"\n", 0o600)
+
+		rc, out, errOut := runProjects(t, ts.URL)
+		if rc != 0 {
+			t.Fatalf("projects rc=%d out=%q err=%q", rc, out, errOut)
+		}
+		if !strings.Contains(errOut, missingPath) || !strings.Contains(errOut, defaultTokPath) {
+			t.Fatalf("expected warning mentioning %q and %q, got %q", missingPath, defaultTokPath, errOut)
+		}
+		if strings.Contains(errOut, secret) || strings.Contains(out, secret) {
+			t.Fatalf("token secret leaked in output: out=%q err=%q", out, errOut)
+		}
+
+		d, rc, errOut := runDoctorJSON(t, "--client", "--url", ts.URL)
+		if rc != 0 || !d.OK {
+			t.Fatalf("doctor rc=%d doc=%+v err=%q", rc, d, errOut)
+		}
+		if !strings.Contains(errOut, missingPath) || !strings.Contains(errOut, defaultTokPath) {
+			t.Fatalf("expected doctor warning mentioning %q and %q, got %q", missingPath, defaultTokPath, errOut)
+		}
+		if strings.Contains(errOut, secret) {
+			t.Fatalf("token secret leaked in doctor stderr: %q", errOut)
+		}
+		if got := checkByName(t, d, "token").Detail; got != "from token file (fallback)" {
+			t.Fatalf("token detail = %q, want %q", got, "from token file (fallback)")
+		}
+	})
+
+	t.Run("empty FLAPBOARD_TOKEN_FILE falls back to config.yaml tokens", func(t *testing.T) {
+		cfgDir := resetEnv(t)
+		const secret = "fallback-yaml-secret"
+		ts := doctorTestHub(t, secret)
+		emptyPath := filepath.Join(t.TempDir(), "empty-token")
+		writeFile(t, emptyPath, "   \n", 0o600)
+		t.Setenv("FLAPBOARD_TOKEN_FILE", emptyPath)
+		writeFile(t, filepath.Join(cfgDir, "config.yaml"), "tokens:\n  - name: default\n    value: "+secret+"\n", 0o600)
+
+		rc, out, errOut := runProjects(t, ts.URL)
+		if rc != 0 {
+			t.Fatalf("projects rc=%d out=%q err=%q", rc, out, errOut)
+		}
+		if !strings.Contains(errOut, emptyPath) || !strings.Contains(errOut, "config.yaml") {
+			t.Fatalf("expected warning mentioning %q and config.yaml, got %q", emptyPath, errOut)
+		}
+		if strings.Contains(errOut, secret) || strings.Contains(out, secret) {
+			t.Fatalf("token secret leaked in output: out=%q err=%q", out, errOut)
+		}
+
+		d, rc, errOut := runDoctorJSON(t, "--client", "--url", ts.URL)
+		if rc != 0 || !d.OK {
+			t.Fatalf("doctor rc=%d doc=%+v err=%q", rc, d, errOut)
+		}
+		if got := checkByName(t, d, "token").Detail; got != "from config.yaml (fallback)" {
+			t.Fatalf("token detail = %q, want %q", got, "from config.yaml (fallback)")
+		}
+	})
+
+	t.Run("missing FLAPBOARD_TOKEN_FILE with no fallback returns actionable error", func(t *testing.T) {
+		resetEnv(t)
+		ts := doctorTestHub(t, "unused")
+		missingPath := filepath.Join(t.TempDir(), "missing-token")
+		t.Setenv("FLAPBOARD_TOKEN_FILE", missingPath)
+
+		rc, _, errOut := runProjects(t, ts.URL)
+		if rc == 0 {
+			t.Fatalf("expected projects to fail")
+		}
+		for _, want := range []string{"FLAPBOARD_TOKEN_FILE", "~/.config/flapboard/token", "FLAPBOARD_AUTH=proxy"} {
+			if !strings.Contains(errOut, want) {
+				t.Fatalf("projects stderr = %q, want %q", errOut, want)
+			}
+		}
+
+		d, rc, _ := runDoctorJSON(t, "--client", "--url", ts.URL)
+		if rc == 0 || d.OK {
+			t.Fatalf("expected doctor to fail, rc=%d doc=%+v", rc, d)
+		}
+		tokCheck := checkByName(t, d, "token")
+		if tokCheck.OK {
+			t.Fatalf("expected token check to fail: %+v", tokCheck)
+		}
+		for _, want := range []string{"FLAPBOARD_TOKEN_FILE", "~/.config/flapboard/token", "FLAPBOARD_AUTH=proxy"} {
+			if !strings.Contains(tokCheck.Detail, want) {
+				t.Fatalf("doctor token detail = %q, want %q", tokCheck.Detail, want)
+			}
+		}
+	})
+
+	t.Run("non-ErrNotExist error on FLAPBOARD_TOKEN_FILE fails fast without fallback", func(t *testing.T) {
+		cfgDir := resetEnv(t)
+		ts := doctorTestHub(t, "fallback-secret")
+		writeFile(t, filepath.Join(cfgDir, "token"), "fallback-secret\n", 0o600)
+		dirAsTokenFile := t.TempDir()
+		t.Setenv("FLAPBOARD_TOKEN_FILE", dirAsTokenFile)
+
+		rc, _, errOut := runProjects(t, ts.URL)
+		if rc == 0 {
+			t.Fatalf("expected projects to fail when FLAPBOARD_TOKEN_FILE is a directory")
+		}
+		if !strings.Contains(errOut, dirAsTokenFile) {
+			t.Fatalf("expected error mentioning %q, got %q", dirAsTokenFile, errOut)
+		}
+
+		d, rc, _ := runDoctorJSON(t, "--client", "--url", ts.URL)
+		if rc == 0 || d.OK {
+			t.Fatalf("expected doctor to fail, rc=%d doc=%+v", rc, d)
+		}
+		if tok := checkByName(t, d, "token"); tok.OK || !strings.Contains(tok.Detail, dirAsTokenFile) {
+			t.Fatalf("unexpected token check: %+v", tok)
+		}
+	})
+
+	t.Run("FLAPBOARD_AUTH=proxy skips token files and omits Authorization header", func(t *testing.T) {
+		proxyHub := func(t *testing.T, status int) *httptest.Server {
+			t.Helper()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v1/health":
+					_, _ = w.Write([]byte(`{"status":"ok","epoch":"proxy123","head_seq":0}`))
+				case "/v1/projects":
+					if got := r.Header.Get("Authorization"); got != "" {
+						t.Errorf("expected empty Authorization header, got %q", got)
+					}
+					w.WriteHeader(status)
+					if status == http.StatusOK {
+						_, _ = w.Write([]byte(`{"projects":[{"slug":"a"},{"slug":"b"}]}`))
+					} else {
+						_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			return srv
+		}
+
+		resetEnv(t)
+		t.Setenv("FLAPBOARD_AUTH", " PROXY ")
+		t.Setenv("FLAPBOARD_TOKEN_FILE", filepath.Join(t.TempDir(), "missing-token"))
+
+		okSrv := proxyHub(t, http.StatusOK)
+		rc, out, errOut := runProjects(t, okSrv.URL)
+		if rc != 0 || errOut != "" {
+			t.Fatalf("projects rc=%d out=%q err=%q", rc, out, errOut)
+		}
+
+		d, rc, errOut := runDoctorJSON(t, "--client", "--url", okSrv.URL)
+		if rc != 0 || !d.OK || errOut != "" {
+			t.Fatalf("doctor rc=%d doc=%+v err=%q", rc, d, errOut)
+		}
+		if got := checkByName(t, d, "token").Detail; got != "proxy mode (FLAPBOARD_AUTH=proxy)" {
+			t.Fatalf("token detail = %q, want %q", got, "proxy mode (FLAPBOARD_AUTH=proxy)")
+		}
+		if got := checkByName(t, d, "auth").Detail; got != "ok (2 projects, proxy auth)" {
+			t.Fatalf("auth detail = %q, want %q", got, "ok (2 projects, proxy auth)")
+		}
+
+		failSrv := proxyHub(t, http.StatusUnauthorized)
+		d, rc, _ = runDoctorJSON(t, "--client", "--url", failSrv.URL)
+		if rc == 0 || d.OK || checkByName(t, d, "auth").OK {
+			t.Fatalf("expected doctor auth to fail on 401 in proxy mode, rc=%d doc=%+v", rc, d)
+		}
+	})
+
+	t.Run("invalid FLAPBOARD_AUTH fails fast", func(t *testing.T) {
+		resetEnv(t)
+		t.Setenv("FLAPBOARD_AUTH", "bogus")
+		ts := doctorTestHub(t, "unused")
+
+		rc, _, errOut := runProjects(t, ts.URL)
+		if rc == 0 {
+			t.Fatalf("expected projects to fail on invalid FLAPBOARD_AUTH")
+		}
+		for _, want := range []string{"bogus", "token", "proxy"} {
+			if !strings.Contains(errOut, want) {
+				t.Fatalf("projects stderr = %q, want %q", errOut, want)
+			}
+		}
+
+		d, rc, _ := runDoctorJSON(t, "--client", "--url", ts.URL)
+		if rc == 0 || d.OK {
+			t.Fatalf("expected doctor to fail on invalid FLAPBOARD_AUTH, rc=%d doc=%+v", rc, d)
+		}
+		tok := checkByName(t, d, "token")
+		if tok.OK {
+			t.Fatalf("expected token check to fail: %+v", tok)
+		}
+		for _, want := range []string{"bogus", "token", "proxy"} {
+			if !strings.Contains(tok.Detail, want) {
+				t.Fatalf("doctor token detail = %q, want %q", tok.Detail, want)
+			}
+		}
+	})
+}
