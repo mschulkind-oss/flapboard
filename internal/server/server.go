@@ -275,6 +275,8 @@ func (s *Server) registerRoutes() {
 		protectedWebRoute("POST /ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject, false)
 		protectedWebRoute("GET /sidings", s.handleWebExternal, false)
 		protectedWebRoute("GET /external", s.handleWebExternal, false)
+		protectedWebRoute("GET /feedback", s.handleWebFeedback, false)
+		protectedWebRoute("POST /ui/feedback", s.handleWebFeedbackSubmit, false)
 		protectedWebRoute("POST /ui/github/enable", s.handleWebGitHubEnable, false)
 		protectedWebRoute("POST /ui/sidings/{slug}/repo", s.handleWebSidingRepo, false)
 		protectedWebRoute("GET /tickets/{id}", s.handleWebTicket, false)
@@ -2456,6 +2458,187 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	redirectTarget := sanitizeRedirectPath(redirectRaw, "/sidings")
 	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+}
+
+func (s *Server) handleWebFeedback(w http.ResponseWriter, r *http.Request) {
+	cfg := s.hub.Config()
+	allowSelf := cfg == nil || cfg.GitHubUpstream.EffectiveAllowSelfFeedback()
+	ghStatus := s.probeGitHubStatus(r.Context())
+
+	allSummaries, _ := s.hub.ListProjectSummaries()
+	var managedSummaries []model.ProjectSummary
+	for _, ps := range allSummaries {
+		if ps.EffectiveType() != model.BoardTypeExternal {
+			managedSummaries = append(managedSummaries, ps)
+		}
+	}
+	outgoingCounts, _ := s.hub.OutgoingCounts()
+	sidebar, _ := s.web.BuildSidebar(managedSummaries, outgoingCounts, "")
+	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
+	sidebar.ActiveSurveyCount = activeSurveyCount
+	sidebar.OutboxCount = s.outboxCount()
+	extSummary, _ := s.hub.ExternalSummary()
+
+	defaultTitle := strings.TrimSpace(r.URL.Query().Get("title"))
+	defaultBody := r.URL.Query().Get("body")
+	defaultKind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	if defaultKind == "" {
+		defaultKind = "idea"
+	}
+	kinds := s.hub.AllowedKinds(hub.SelfFeedbackProject)
+	fallbackURL := githubsync.PrefilledIssueURL(hub.SelfFeedbackRepo, defaultTitle, defaultBody)
+
+	var buf bytes.Buffer
+	if err := s.web.RenderFeedback(&buf, web.FeedbackData{
+		Sidebar:           sidebar,
+		ExternalSummary:   extSummary,
+		TargetRepo:        hub.SelfFeedbackRepo,
+		FeedbackProject:   hub.SelfFeedbackProject,
+		GitHubStatus:      &ghStatus,
+		AllowSelfFeedback: allowSelf,
+		FallbackIssueURL:  fallbackURL,
+		DefaultTitle:      defaultTitle,
+		DefaultBody:       defaultBody,
+		DefaultKind:       defaultKind,
+		Kinds:             kinds,
+	}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request) {
+	cfg := s.hub.Config()
+	if cfg != nil && !cfg.GitHubUpstream.EffectiveAllowSelfFeedback() {
+		if prefersJSON(r) {
+			writeError(w, http.StatusForbidden, "self_feedback_disabled", "self-feedback upstreaming is disabled")
+			return
+		}
+		http.Error(w, "self-feedback upstreaming is disabled", http.StatusForbidden)
+		return
+	}
+	if cfg == nil || !cfg.GitHubUpstream.Enabled {
+		if prefersJSON(r) {
+			writeError(w, http.StatusForbidden, "upstream_disabled", "github_upstream is not enabled")
+			return
+		}
+		http.Error(w, "github_upstream is not enabled", http.StatusForbidden)
+		return
+	}
+
+	var title, body, kind, approvedBy string
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/json") {
+		var req struct {
+			Title      string `json:"title"`
+			Body       string `json:"body"`
+			Kind       string `json:"kind"`
+			ApprovedBy string `json:"approved_by"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+		title = req.Title
+		body = req.Body
+		kind = req.Kind
+		approvedBy = req.ApprovedBy
+	} else {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		title = r.PostFormValue("title")
+		body = r.PostFormValue("body")
+		kind = r.PostFormValue("kind")
+		approvedBy = r.PostFormValue("approved_by")
+	}
+
+	title = strings.TrimSpace(title)
+	if title == "" {
+		if prefersJSON(r) {
+			writeError(w, http.StatusBadRequest, "missing_title", "title is required")
+			return
+		}
+		http.Error(w, "title is required", http.StatusBadRequest)
+		return
+	}
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		kind = "idea"
+	}
+	approvedBy = strings.TrimSpace(approvedBy)
+	if approvedBy == "" {
+		approvedBy = strings.TrimSpace(r.Header.Get("X-Actor"))
+	}
+	if approvedBy == "" {
+		approvedBy = "human"
+	}
+	if !isHumanActor(approvedBy) {
+		if prefersJSON(r) {
+			writeError(w, http.StatusForbidden, "human_required", "upstream issue creation requires a human actor")
+			return
+		}
+		http.Error(w, "upstream issue creation requires a human actor", http.StatusForbidden)
+		return
+	}
+
+	created, _, err := s.hub.CreateTicket(hub.CreateTicketInput{
+		Project:   hub.SelfFeedbackProject,
+		BoardType: model.BoardTypeExternal,
+		Repo:      hub.SelfFeedbackRepo,
+		Kind:      kind,
+		Title:     title,
+		Body:      body,
+		Actor:     approvedBy,
+	})
+	if err != nil {
+		if prefersJSON(r) {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	updated, comment, err := s.hub.UpstreamTicket(r.Context(), created.ID, hub.UpstreamTicketInput{
+		Repo:       hub.SelfFeedbackRepo,
+		Title:      title,
+		Body:       body,
+		ApprovedBy: approvedBy,
+	})
+	if err != nil {
+		status := http.StatusBadRequest
+		code := "bad_request"
+		switch {
+		case errors.Is(err, hub.ErrUpstreamDisabled):
+			status = http.StatusForbidden
+			code = "upstream_disabled"
+		case errors.Is(err, hub.ErrUpstreamNotEligible):
+			status = http.StatusForbidden
+			code = "not_eligible"
+		case strings.Contains(err.Error(), "create upstream issue:"):
+			status = http.StatusBadGateway
+			code = "upstream_failed"
+		}
+		if prefersJSON(r) {
+			writeError(w, status, code, err.Error())
+			return
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+
+	if prefersJSON(r) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ticket":  updated,
+			"comment": comment,
+		})
+		return
+	}
+	http.Redirect(w, r, "/tickets/"+updated.DisplayID(), http.StatusSeeOther)
 }
 
 func (s *Server) handleWebCSS(w http.ResponseWriter, r *http.Request) {

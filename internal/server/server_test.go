@@ -3335,3 +3335,218 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 		t.Fatalf("post-submission ticket page should no longer show Review & Submit form")
 	}
 }
+
+func TestWebUISendFeedbackAndSelfFeedbackIsolation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+	cfgYAML := "bind_addr: 127.0.0.1:0\nstore_dir: " + storeDir + "\ndb_path: " + dbPath + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.NewMarkdownStore(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	// Adopt a managed "flapboard" project to verify isolation from "flapboard-feedback" siding.
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
+		Slug:        "flapboard",
+		DisplayName: "Flapboard Managed",
+		Type:        model.BoardTypeManaged,
+		Actor:       "human",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	managedTk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "flapboard",
+		Kind:    "task",
+		Title:   "Internal managed task",
+		Actor:   "human",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var createdRepo, createdTitle, createdBody string
+	runner := fakeServerGHRunner{
+		fn: func(args ...string) ([]byte, error) {
+			switch {
+			case len(args) == 1 && args[0] == "--version":
+				return []byte("gh version 2.60.0\n"), nil
+			case len(args) >= 2 && args[0] == "auth" && args[1] == "status":
+				return []byte("Logged in to github.com account octocat (keyring)\n"), nil
+			case len(args) >= 2 && args[0] == "issue" && args[1] == "create":
+				for i := 0; i < len(args)-1; i++ {
+					switch args[i] {
+					case "--repo":
+						createdRepo = args[i+1]
+					case "--title":
+						createdTitle = args[i+1]
+					case "--body":
+						createdBody = args[i+1]
+					}
+				}
+				return []byte("https://github.com/mschulkind-oss/flapboard/issues/321\n"), nil
+			default:
+				return nil, io.EOF
+			}
+		},
+	}
+	pub := &ghsync.Publisher{Runner: runner}
+	h.SetIssueCreator(hub.CreateIssueFunc(func(ctx context.Context, repo, title, body string) (hub.IssueResult, error) {
+		res, err := pub.CreateIssue(ctx, repo, title, body)
+		if err != nil {
+			return hub.IssueResult{}, err
+		}
+		return hub.IssueResult{Number: res.Number, URL: res.URL, Key: res.Key}, nil
+	}))
+
+	srv, err := New(h, Options{
+		ConfigPath:   cfgPath,
+		GitHubRunner: runner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	getHTML := func(u string) string {
+		t.Helper()
+		resp, err := ts.Client().Get(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", u, resp.StatusCode, string(b))
+		}
+		return string(b)
+	}
+
+	// 1. Board page has "Send Feedback" link to /feedback.
+	boardHTML := getHTML(ts.URL + "/")
+	if !strings.Contains(boardHTML, `href="/feedback"`) || !strings.Contains(boardHTML, "Send Feedback") {
+		t.Fatalf("board.html missing Send Feedback link to /feedback")
+	}
+
+	// 2. GET /feedback when ready == false: Happy Path onboarding + GitHub fallback, no Approve & Submit.
+	unreadyHTML := getHTML(ts.URL + "/feedback")
+	for _, want := range []string{
+		"Send Feedback to Flapboard",
+		"mschulkind-oss/flapboard",
+		"Enable GitHub Upstream Feedback",
+		"Re-check",
+		"Open pre-filled issue on GitHub",
+		"https://github.com/mschulkind-oss/flapboard/issues/new",
+	} {
+		if !strings.Contains(unreadyHTML, want) {
+			t.Fatalf("unready /feedback missing %q", want)
+		}
+	}
+	if strings.Contains(unreadyHTML, "Approve &amp; Submit to mschulkind-oss/flapboard") {
+		t.Fatalf("unready /feedback should not show Approve & Submit button")
+	}
+
+	// 3. Enable github_upstream via UI form -> GET /feedback shows ready == true composer.
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	enResp, err := noRedirect.PostForm(ts.URL+"/ui/github/enable", url.Values{"redirect": {"/feedback"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = enResp.Body.Close()
+	if enResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /ui/github/enable = %d, want 303", enResp.StatusCode)
+	}
+
+	readyHTML := getHTML(ts.URL + "/feedback")
+	if !strings.Contains(readyHTML, `action="/ui/feedback"`) || !strings.Contains(readyHTML, "Approve &amp; Submit to mschulkind-oss/flapboard") {
+		t.Fatalf("ready /feedback missing POST /ui/feedback form or Approve & Submit button")
+	}
+
+	// 4. Submit feedback via POST /ui/feedback -> files in flapboard-feedback siding & upstreams in one click.
+	subResp, err := noRedirect.PostForm(ts.URL+"/ui/feedback", url.Values{
+		"title":       {"Feedback: improve /feedback"},
+		"kind":        {"idea"},
+		"body":        {"Works great from the concourse!"},
+		"approved_by": {"human"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = subResp.Body.Close()
+	if subResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /ui/feedback = %d, want 303", subResp.StatusCode)
+	}
+	loc := subResp.Header.Get("Location")
+	if !strings.HasPrefix(loc, "/tickets/FLAPBOARD-FEEDBACK-") {
+		t.Fatalf("redirect location = %q, want /tickets/FLAPBOARD-FEEDBACK-*", loc)
+	}
+	if createdRepo != "mschulkind-oss/flapboard" || createdTitle != "Feedback: improve /feedback" || createdBody != "Works great from the concourse!" {
+		t.Fatalf("gh issue create args = (%q, %q, %q)", createdRepo, createdTitle, createdBody)
+	}
+
+	// Verify flapboard-feedback siding is isolated from adopted "flapboard" managed project.
+	fbProj, err := st.GetProject("flapboard-feedback")
+	if err != nil {
+		t.Fatalf("GetProject(flapboard-feedback): %v", err)
+	}
+	if fbProj.EffectiveType() != model.BoardTypeExternal || fbProj.Repo != "mschulkind-oss/flapboard" {
+		t.Fatalf("flapboard-feedback proj = %+v, want external with mschulkind-oss/flapboard", fbProj)
+	}
+	managedProj, err := st.GetProject("flapboard")
+	if err != nil || managedProj.EffectiveType() != model.BoardTypeManaged {
+		t.Fatalf("managed flapboard project was altered: %+v, err=%v", managedProj, err)
+	}
+	managedAfter, _, err := h.GetTicket(managedTk.ID, "")
+	if err != nil || managedAfter.ExternalRef != nil || managedAfter.Project != "flapboard" {
+		t.Fatalf("managed ticket altered: %+v, err=%v", managedAfter, err)
+	}
+
+	// 5. allow_self_feedback: false disables /ui/feedback and hides Approve & Submit on /feedback.
+	f := false
+	h.SetConfig(&config.Config{
+		BindAddr: "127.0.0.1:0",
+		StoreDir: storeDir,
+		DBPath:   dbPath,
+		GitHubUpstream: config.GitHubUpstreamConfig{
+			Enabled:           true,
+			AllowSelfFeedback: &f,
+		},
+	})
+	disabledHTML := getHTML(ts.URL + "/feedback")
+	if !strings.Contains(disabledHTML, "allow_self_feedback") || strings.Contains(disabledHTML, "Approve &amp; Submit") {
+		t.Fatalf("allow_self_feedback=false /feedback should show disabled notice and hide Approve & Submit")
+	}
+	if !strings.Contains(disabledHTML, "Open pre-filled issue on GitHub") {
+		t.Fatalf("allow_self_feedback=false /feedback should still offer GitHub browser fallback")
+	}
+	disResp, err := noRedirect.PostForm(ts.URL+"/ui/feedback", url.Values{
+		"title": {"Should be rejected"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = disResp.Body.Close()
+	if disResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /ui/feedback with allow_self_feedback=false = %d, want 403", disResp.StatusCode)
+	}
+}

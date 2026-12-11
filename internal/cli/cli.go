@@ -76,6 +76,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdProjects(rest, stdout, stderr)
 	case "file":
 		err = cmdFile(rest, stdin, stdout, stderr)
+	case "feedback":
+		err = cmdFeedback(rest, stdin, stdout, stderr)
 	case "survey":
 		err = cmdSurvey(rest, stdin, stdout, stderr)
 	case "comment":
@@ -139,6 +141,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   adopt      Register a new project with searchable metadata (optionally pulling from inbox)
   projects   List/search projects ('projects show <slug>', 'projects update <slug>')
   file       Create a new ticket
+  feedback   File feedback for Flapboard into flapboard-feedback siding
   survey     Create a targeted feedback survey (--to, --to-topic, --to-all)
   comment    Add a comment/reply (--reply-to, --to, or inline @project), or 'comment resolve|reopen'
   show       Display a ticket and its branching comment threads (--thread <cid>)
@@ -1126,6 +1129,68 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return writeIndentedJSON(stdout, out)
 	}
 	_, _ = fmt.Fprintln(stdout, out["display_id"])
+	return nil
+}
+
+func cmdFeedback(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("feedback", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	kind := fs.String("kind", "idea", "ticket kind (e.g. bug, feature, idea, question)")
+	title := fs.String("title", "", "feedback title (required)")
+	body := fs.String("body", "", "feedback Markdown body")
+	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
+	priority := fs.String("priority", "normal", "priority / queue rate (low|normal|high|urgent)")
+	severity := fs.String("severity", "", "optional impact severity (papercut|minor|major|blocker)")
+	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	titleTrimmed := strings.TrimSpace(*title)
+	if titleTrimmed == "" {
+		return errors.New("--title is required")
+	}
+	bodyText, err := resolveBody(*body, *bodyFile, stdin)
+	if err != nil {
+		return err
+	}
+
+	c, err := newClient(*baseURL, *token, *actor)
+	if err != nil {
+		return err
+	}
+
+	payload := map[string]any{
+		"project":    hub.SelfFeedbackProject,
+		"board_type": model.BoardTypeExternal,
+		"repo":       hub.SelfFeedbackRepo,
+		"kind":       strings.TrimSpace(*kind),
+		"title":      titleTrimmed,
+		"body":       bodyText,
+		"priority":   *priority,
+		"severity":   *severity,
+	}
+	var out map[string]any
+	if err := c.doJSON(http.MethodPost, "/v1/tickets", payload, *idemKey, &out); err != nil {
+		return err
+	}
+
+	displayID, _ := out["display_id"].(string)
+	reviewURL := c.baseURL + "/tickets/" + displayID
+	githubURL := githubsync.PrefilledIssueURL(hub.SelfFeedbackRepo, titleTrimmed, bodyText)
+
+	if *asJSON {
+		out["review_url"] = reviewURL
+		out["github_fallback_url"] = githubURL
+		return writeIndentedJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintf(stdout, "Filed %s in %s (%s)\n", displayID, hub.SelfFeedbackProject, hub.SelfFeedbackRepo)
+	_, _ = fmt.Fprintf(stdout, "Review & upstream in Web UI: %s\n", reviewURL)
+	_, _ = fmt.Fprintf(stdout, "Pre-filled GitHub issue URL: %s\n", githubURL)
 	return nil
 }
 

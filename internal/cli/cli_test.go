@@ -2721,3 +2721,120 @@ func TestCLI_GitHubStatusEnableAndServeWiring(t *testing.T) {
 		t.Fatalf("upTk = %+v", upTk)
 	}
 }
+
+func TestCLI_FeedbackCommand(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+	tok := "test-feedback-token"
+	cfgYAML := "bind_addr: 127.0.0.1:0\nstore_dir: " + storeDir + "\ndb_path: " + dbPath + "\ntokens:\n  - name: human\n    value: " + tok + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.NewMarkdownStore(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	// Adopt a managed "flapboard" project first to verify zero collision.
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
+		Slug:        "flapboard",
+		DisplayName: "Flapboard Managed",
+		Type:        model.BoardTypeManaged,
+		Actor:       "human",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := server.New(h, server.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	rc := Run([]string{
+		"feedback",
+		"--url", ts.URL,
+		"--token", tok,
+		"--as", "human:matt",
+		"--kind", "bug",
+		"--title", "SSE reconnect drops",
+		"--body", "Steps to repro:\n1. Open board",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("flapboard feedback failed (%d): stdout=%s stderr=%s", rc, stdout.String(), stderr.String())
+	}
+	out := stdout.String()
+	wantReviewURL := ts.URL + "/tickets/FLAPBOARD-FEEDBACK-1"
+	wantGitHubURL := githubsync.PrefilledIssueURL("mschulkind-oss/flapboard", "SSE reconnect drops", "Steps to repro:\n1. Open board")
+	for _, want := range []string{
+		"FLAPBOARD-FEEDBACK-1",
+		"flapboard-feedback",
+		"mschulkind-oss/flapboard",
+		wantReviewURL,
+		wantGitHubURL,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("feedback output missing %q:\n%s", want, out)
+		}
+	}
+
+	// Verify flapboard-feedback siding was created with mschulkind-oss/flapboard, leaving managed "flapboard" untouched.
+	fbProj, err := st.GetProject("flapboard-feedback")
+	if err != nil {
+		t.Fatalf("GetProject(flapboard-feedback): %v", err)
+	}
+	if fbProj.EffectiveType() != model.BoardTypeExternal || fbProj.Repo != "mschulkind-oss/flapboard" {
+		t.Fatalf("flapboard-feedback proj = %+v", fbProj)
+	}
+	managedProj, err := st.GetProject("flapboard")
+	if err != nil || managedProj.EffectiveType() != model.BoardTypeManaged {
+		t.Fatalf("managed flapboard project altered: %+v, err=%v", managedProj, err)
+	}
+	tk, _, err := h.GetTicket("FLAPBOARD-FEEDBACK-1", "")
+	if err != nil || tk.Kind != "bug" || tk.Project != "flapboard-feedback" {
+		t.Fatalf("created feedback ticket = %+v, err=%v", tk, err)
+	}
+
+	// Verify --json output includes review_url and github_fallback_url.
+	stdout.Reset()
+	stderr.Reset()
+	rc = Run([]string{
+		"feedback",
+		"--url", ts.URL,
+		"--token", tok,
+		"--as", "human:matt",
+		"--title", "Second feedback",
+		"--json",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("flapboard feedback --json failed (%d): %s", rc, stderr.String())
+	}
+	var jsonOut map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &jsonOut); err != nil {
+		t.Fatalf("unmarshal --json output: %v\n%s", err, stdout.String())
+	}
+	if jsonOut["id"] != "FLAPBOARD-FEEDBACK-2" || jsonOut["review_url"] != ts.URL+"/tickets/"+jsonOut["display_id"].(string) {
+		t.Fatalf("unexpected --json output: %+v", jsonOut)
+	}
+	if got, _ := jsonOut["github_fallback_url"].(string); !strings.HasPrefix(got, "https://github.com/mschulkind-oss/flapboard/issues/new") {
+		t.Fatalf("unexpected github_fallback_url: %q", got)
+	}
+}

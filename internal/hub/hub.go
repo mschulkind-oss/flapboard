@@ -29,6 +29,9 @@ var ErrOutboxConflict = errors.New("outbox comment is already settled or in flig
 // SelfFeedbackProject is the dedicated siding slug used for Flapboard self-feedback.
 const SelfFeedbackProject = "flapboard-feedback"
 
+// SelfFeedbackRepo is the upstream GitHub repository targeted by Flapboard self-feedback.
+const SelfFeedbackRepo = "mschulkind-oss/flapboard"
+
 var (
 	// ErrUpstreamDisabled is returned when github_upstream.enabled is false.
 	ErrUpstreamDisabled = errors.New("github_upstream is not enabled")

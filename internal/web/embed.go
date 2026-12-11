@@ -272,6 +272,23 @@ type ExternalData struct {
 	ReadOnly           bool
 }
 
+// FeedbackData is the template model for GET /feedback ("Send Feedback to Flapboard").
+type FeedbackData struct {
+	Sidebar           SidebarData
+	ExternalSummary   model.ExternalSummary
+	TargetRepo        string
+	FeedbackProject   string
+	GitHubStatus      *githubsync.GitHubStatus
+	AllowSelfFeedback bool
+	FallbackIssueURL  string
+	DefaultTitle      string
+	DefaultBody       string
+	DefaultKind       string
+	Kinds             []string
+	DevMode           bool
+	ReadOnly          bool
+}
+
 // SurveyProgress holds precomputed segmented bar counts and percentages.
 type SurveyProgress struct {
 	RespondedCount int
@@ -526,12 +543,13 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 		opt(r)
 	}
 	if !r.devMode {
-		r.tmpls = make(map[string]*template.Template, 5)
+		r.tmpls = make(map[string]*template.Template, 6)
 		_, _ = r.loadTemplate("board.html")
 		_, _ = r.loadTemplate("ticket.html")
 		_, _ = r.loadTemplate("surveys.html")
 		_, _ = r.loadTemplate("external.html")
 		_, _ = r.loadTemplate("outbox.html")
+		_, _ = r.loadTemplate("feedback.html")
 	}
 	return r
 }
@@ -659,6 +677,17 @@ func (r *Renderer) RenderSurveys(w io.Writer, data SurveysData) error {
 // RenderOutbox renders the Pending External Outbox page (GET /outbox).
 func (r *Renderer) RenderOutbox(w io.Writer, data OutboxData) error {
 	tmpl, err := r.loadTemplate("outbox.html")
+	if err != nil {
+		return err
+	}
+	data.DevMode = r.devMode
+	data.ReadOnly = r.readOnly
+	return tmpl.Execute(w, data)
+}
+
+// RenderFeedback renders the "Send Feedback to Flapboard" page (GET /feedback).
+func (r *Renderer) RenderFeedback(w io.Writer, data FeedbackData) error {
+	tmpl, err := r.loadTemplate("feedback.html")
 	if err != nil {
 		return err
 	}
