@@ -3741,3 +3741,46 @@ func TestAttentionAfterSeqZeroFiltersZeroSeqItems(t *testing.T) {
 		t.Fatalf("after_seq=0 items = %+v, want only %s", res.Items, t2.ID)
 	}
 }
+
+func TestWebSurveysWontfixIsCompleted(t *testing.T) {
+	ts, token, h := newTestServer(t, false)
+
+	for _, slug := range []string{"goldfish", "tillr"} {
+		if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: slug, Actor: "project:" + slug + "/agent"}); err != nil {
+			t.Fatalf("adopt %s: %v", slug, err)
+		}
+	}
+	tk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "goldfish",
+		Kind:    "question",
+		Title:   "Survey marked wontfix",
+		Targets: []string{"tillr"},
+		Actor:   "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	wontfix := "wontfix"
+	if _, err := h.UpdateTicket(tk.ID, hub.UpdateTicketInput{
+		Status: &wontfix,
+		Actor:  "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("UpdateTicket wontfix: %v", err)
+	}
+
+	code, activeBody := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/surveys?status=active", token, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /surveys?status=active status = %d: %s", code, activeBody)
+	}
+	if strings.Contains(string(activeBody), tk.DisplayID()) {
+		t.Fatalf("wontfix survey %s should not appear in /surveys?status=active", tk.DisplayID())
+	}
+
+	code, completedBody := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/surveys?status=completed", token, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /surveys?status=completed status = %d: %s", code, completedBody)
+	}
+	if !strings.Contains(string(completedBody), tk.DisplayID()) {
+		t.Fatalf("wontfix survey %s should appear in /surveys?status=completed", tk.DisplayID())
+	}
+}

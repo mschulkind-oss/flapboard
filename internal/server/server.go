@@ -1991,7 +1991,7 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 	var activeCount, completedCount int
 	var filtered []model.Ticket
 	for _, tk := range allSurveys {
-		isTerminal := tk.Status == "resolved" || tk.Status == "closed"
+		isTerminal := model.IsTerminalStatusForType(model.BoardTypeManaged, tk.Status)
 		if isTerminal {
 			completedCount++
 		} else {
