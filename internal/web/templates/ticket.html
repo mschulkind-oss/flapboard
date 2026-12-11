@@ -128,6 +128,10 @@
               {{if .FromSurvey}}
               <a href="/tickets/{{.FromSurvey.DisplayID}}" class="from-survey-pill" title="From Survey {{.FromSurvey.ID}}: {{.FromSurvey.Title}}">From Survey · {{.FromSurvey.ID}}</a>
               {{end}}
+              {{if .Ticket.IsQuarantined}}<span class="badge trust-badge trust-quarantined" title="Gate 1 Quarantine — awaiting human admission">QUARANTINED</span>{{end}}
+              {{if .Ticket.Trust}}<span class="badge trust-badge trust-{{.Ticket.Trust}}" title="Trust tier: {{.Ticket.Trust}}">{{.Ticket.Trust}}</span>{{end}}
+              {{if .Ticket.Sensitivity}}<span class="badge sensitivity-badge sensitivity-{{.Ticket.Sensitivity}}" title="Sensitivity: {{.Ticket.Sensitivity}}">{{.Ticket.Sensitivity}}</span>{{end}}
+              {{if .Ticket.Provenance}}<span class="badge provenance-badge" title="Provenance: {{.Ticket.Provenance}}">{{.Ticket.Provenance}}</span>{{end}}
             </div>
             <h1>{{.Ticket.Title}}</h1>
             {{if .Ticket.IsGitHub}}
@@ -981,6 +985,8 @@
         <a href="#comment-{{.Comment.ID}}" id="{{.Comment.ID}}" class="comment-id">{{.Comment.ID}}</a>
         <strong>{{.AuthorHTML}}</strong>
         {{if .External}}{{if eq .Comment.EffectiveVisibility "internal"}}<span class="visibility-badge visibility-internal" title="Internal note — not visible on GitHub">Internal note</span>{{else}}<span class="visibility-badge visibility-public" title="Public GitHub comment">Public{{if .Comment.ExternalState}} · {{.Comment.ExternalState}}{{end}}</span>{{end}}{{end}}
+        {{if .Comment.Trust}}<span class="badge trust-badge trust-{{.Comment.Trust}}" title="Trust tier: {{.Comment.Trust}}">{{.Comment.Trust}}</span>{{end}}
+        {{if .Comment.Sensitivity}}<span class="badge sensitivity-badge sensitivity-{{.Comment.Sensitivity}}" title="Sensitivity: {{.Comment.Sensitivity}}">{{.Comment.Sensitivity}}</span>{{end}}
         {{if .IsAuthor}}<span class="role-badge role-author" title="Original poster (ticket reporter)">OP</span>{{end}}
         {{if .IsOwner}}<span class="role-badge role-owner" title="Project owner">Owner</span>{{end}}
         {{range .ToHTML}}{{.}}{{end}}

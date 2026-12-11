@@ -849,3 +849,39 @@ func TestPrefilledIssueURL(t *testing.T) {
 		t.Fatalf("unexpected query params: %v", q)
 	}
 }
+
+func TestSyncProjectSetsProvenanceAndQuarantinesUntrustedItems(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PullRequests: true}, "")
+	s := &Syncer{Hub: h, Runner: fullRunner()}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	tk, err := h.Index().FindTicketByExternalRef("github", "o/r#1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tk.Provenance != "github:o/r" || tk.Trust != model.TrustUntrusted || tk.Sensitivity != model.SensitivityPublic || tk.SourceRef != "o/r#1" || tk.LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("synced ticket provenance mismatch: %+v", tk)
+	}
+
+	_, comments, err := h.GetTicket(tk.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(comments) != 1 {
+		t.Fatalf("comments len = %d, want 1", len(comments))
+	}
+	c := comments[0]
+	if c.Provenance != "github:o/r" || c.Trust != model.TrustUntrusted || c.Sensitivity != model.SensitivityPublic || c.SourceRef != "o/r#1" || c.LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("synced comment provenance mismatch: %+v", c)
+	}
+
+	att, err := h.ListAttention([]string{"proj"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(att) != 0 {
+		t.Fatalf("expected quarantined GitHub tickets to be excluded from attention, got %+v", att)
+	}
+}

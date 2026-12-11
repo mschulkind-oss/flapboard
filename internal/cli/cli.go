@@ -2103,6 +2103,9 @@ func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComment
 	if banner := externalBanner(detail.ExternalRef); banner != "" {
 		_, _ = fmt.Fprintln(stdout, banner)
 	}
+	if badge := provenanceBanner(detail.Ticket); badge != "" {
+		_, _ = fmt.Fprintln(stdout, badge)
+	}
 	_, _ = fmt.Fprintf(stdout, "Title:    %s\n", detail.Title)
 	_, _ = fmt.Fprintf(stdout, "Project:  %s\n", detail.Project)
 	_, _ = fmt.Fprintf(stdout, "Reporter: %s\n", detail.Reporter)
@@ -2170,6 +2173,9 @@ func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComment
 				if vis := commentVisibilityBadge(cm, external); vis != "" {
 					badge = " " + vis + badge
 				}
+				if pBadge := commentProvenanceBadge(cm); pBadge != "" {
+					badge = " " + pBadge + badge
+				}
 				_, _ = fmt.Fprintf(stdout, "\n%s[%s] %s (%s)%s:\n", prefix, cm.ID, cm.Author, cm.CreatedAt.UTC().Format(time.RFC3339), badge)
 				bodyIndent := indent + "  "
 				if n.Depth == 0 {
@@ -2212,6 +2218,66 @@ func commentVisibilityBadge(c model.Comment, external bool) string {
 		return "[PUBLIC · " + strings.ToUpper(strings.ReplaceAll(c.ExternalState, "_", " ")) + "]"
 	}
 	return "[PUBLIC]"
+}
+
+func provenanceBanner(t model.Ticket) string {
+	var parts []string
+	if t.LifecycleState != "" {
+		parts = append(parts, strings.ToUpper(t.LifecycleState))
+	}
+	if t.Trust != "" {
+		parts = append(parts, "trust:"+t.Trust)
+	}
+	if t.Sensitivity != "" {
+		parts = append(parts, "sensitivity:"+t.Sensitivity)
+	}
+	if t.Provenance != "" {
+		parts = append(parts, "provenance:"+t.Provenance)
+	}
+	if t.SourceRef != "" {
+		parts = append(parts, "source:"+t.SourceRef)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Trust:    [" + strings.Join(parts, " · ") + "]"
+}
+
+func compactProvenanceBadge(t model.Ticket) string {
+	var parts []string
+	if t.LifecycleState != "" {
+		parts = append(parts, strings.ToUpper(t.LifecycleState))
+	}
+	if t.Trust != "" {
+		parts = append(parts, t.Trust)
+	}
+	if t.Sensitivity != "" {
+		parts = append(parts, t.Sensitivity)
+	}
+	if t.Provenance != "" {
+		parts = append(parts, t.Provenance)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "[" + strings.Join(parts, " · ") + "]"
+}
+
+func commentProvenanceBadge(c model.Comment) string {
+	var parts []string
+	if c.Trust != "" {
+		parts = append(parts, c.Trust)
+	}
+	if c.Sensitivity != "" {
+		parts = append(parts, c.Sensitivity)
+	}
+	if c.Provenance != "" {
+		parts = append(parts, c.Provenance)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "[" + strings.Join(parts, " · ") + "]"
 }
 
 func cmdList(args []string, stdout, stderr io.Writer) error {
@@ -2263,7 +2329,11 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "TICKET\tSTATUS\tKIND\tTITLE")
 	for _, tk := range resp.Tickets {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", tk.DisplayID, tk.Status, tk.Kind, tk.Title)
+		title := tk.Title
+		if badge := compactProvenanceBadge(tk.Ticket); badge != "" {
+			title += " " + badge
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", tk.DisplayID, tk.Status, tk.Kind, title)
 	}
 	return tw.Flush()
 }
@@ -3247,6 +3317,21 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 							"latest_comment_id": it.LatestCommentID,
 							"latest_actor":      it.LatestActor,
 							"waiting_since":     it.WaitingSince,
+						}
+						if it.Provenance != "" {
+							ev["provenance"] = it.Provenance
+						}
+						if it.Trust != "" {
+							ev["trust"] = it.Trust
+						}
+						if it.Sensitivity != "" {
+							ev["sensitivity"] = it.Sensitivity
+						}
+						if it.SourceRef != "" {
+							ev["source_ref"] = it.SourceRef
+						}
+						if it.LifecycleState != "" {
+							ev["lifecycle_state"] = it.LifecycleState
 						}
 						b, _ := json.Marshal(ev)
 						_, _ = fmt.Fprintln(stdout, string(b))

@@ -174,6 +174,8 @@ lint-ci:
     test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
     go vet ./...
     staticcheck ./...
+    statemap check docs/design/external-lifecycle.sm
+    statemap gen --go --check --out internal/lifecycle/lifecycle.go docs/design/external-lifecycle.sm
     sh scripts/test-changelog-section.sh
 
 test *args:

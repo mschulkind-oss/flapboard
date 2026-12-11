@@ -3137,6 +3137,21 @@ func ticketResponse(t model.Ticket) map[string]any {
 	if t.Draft {
 		resp["draft"] = true
 	}
+	if t.Provenance != "" {
+		resp["provenance"] = t.Provenance
+	}
+	if t.Trust != "" {
+		resp["trust"] = t.Trust
+	}
+	if t.Sensitivity != "" {
+		resp["sensitivity"] = t.Sensitivity
+	}
+	if t.SourceRef != "" {
+		resp["source_ref"] = t.SourceRef
+	}
+	if t.LifecycleState != "" {
+		resp["lifecycle_state"] = t.LifecycleState
+	}
 	if t.SurveyPingedAt != nil {
 		resp["survey_pinged_at"] = t.SurveyPingedAt
 	}

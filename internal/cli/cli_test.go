@@ -4930,3 +4930,149 @@ func TestCLIAuthBrowser(t *testing.T) {
 		t.Fatalf("unexpected json payload: %v", payload)
 	}
 }
+
+func TestCLIProvenanceBadgesAndQuarantineExclusion(t *testing.T) {
+	t.Setenv("FLAPBOARD_ACTOR", "")
+	t.Setenv("FLAPBOARD_FOR", "")
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+
+	var outBuf, errBuf bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath, "--bind", "127.0.0.1:0"}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("init failed (%d): %s", rc, errBuf.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("ResolveTokens: %v (%v)", err, tokens)
+	}
+	adminTok := tokens[0]
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "proj-a", DisplayName: "Proj A"}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.New(h, server.Options{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	quarantined, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project:        "proj-a",
+		Actor:          "github-sync",
+		Ref:            model.ExternalRef{Adapter: "github", Key: "o/r#10", Kind: "issue"},
+		Kind:           "bug",
+		Title:          "Quarantined bug",
+		Body:           "untrusted",
+		Provenance:     "github:o/r",
+		Trust:          model.TrustUntrusted,
+		Sensitivity:    model.SensitivityPublic,
+		SourceRef:      "o/r#10",
+		LifecycleState: model.LifecycleQuarantined,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitted, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project:        "proj-a",
+		Actor:          "github-sync",
+		Ref:            model.ExternalRef{Adapter: "github", Key: "o/r#11", Kind: "bug"},
+		Kind:           "bug",
+		Title:          "Admitted bug",
+		Body:           "triaging",
+		Provenance:     "github:o/r",
+		Trust:          model.TrustUntrusted,
+		Sensitivity:    model.SensitivityPublic,
+		SourceRef:      "o/r#11",
+		LifecycleState: "triaging",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. show surfaces provenance/trust/sensitivity/quarantine badges in text and JSON.
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"show", quarantined.ID, "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("show failed (%d): %s", rc, errBuf.String())
+	}
+	for _, want := range []string{"QUARANTINED", "trust:untrusted", "sensitivity:public", "provenance:github:o/r", "source:o/r#10"} {
+		if !strings.Contains(outBuf.String(), want) {
+			t.Fatalf("show output missing %q:\n%s", want, outBuf.String())
+		}
+	}
+
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"show", quarantined.ID, "--json", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("show --json failed (%d): %s", rc, errBuf.String())
+	}
+	var detail model.TicketDetail
+	if err := json.Unmarshal(outBuf.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Provenance != "github:o/r" || detail.Trust != model.TrustUntrusted || detail.Sensitivity != model.SensitivityPublic || detail.SourceRef != "o/r#10" || detail.LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("show --json provenance mismatch: %+v", detail.Ticket)
+	}
+
+	// 2. list surfaces badges.
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"list", "--project", "proj-a", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("list failed (%d): %s", rc, errBuf.String())
+	}
+	for _, want := range []string{"QUARANTINED", "untrusted", "public", "github:o/r"} {
+		if !strings.Contains(outBuf.String(), want) {
+			t.Fatalf("list output missing %q:\n%s", want, outBuf.String())
+		}
+	}
+
+	// 3. attention excludes quarantined and includes admitted.
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"attention", "--for", "proj-a", "--json", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("attention failed (%d): %s", rc, errBuf.String())
+	}
+	if strings.Contains(outBuf.String(), quarantined.ID) {
+		t.Fatalf("attention output leaked quarantined ticket %s:\n%s", quarantined.ID, outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), admitted.ID) {
+		t.Fatalf("attention output missing admitted ticket %s:\n%s", admitted.ID, outBuf.String())
+	}
+
+	// 4. watch --for --once --json excludes quarantined and surfaces provenance on admitted.
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"watch", "--for", "proj-a", "--once", "--json", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("watch --for --once --json failed (%d): %s", rc, errBuf.String())
+	}
+	watchOut := outBuf.String()
+	if strings.Contains(watchOut, quarantined.ID) {
+		t.Fatalf("watch --for leaked quarantined ticket %s:\n%s", quarantined.ID, watchOut)
+	}
+	for _, want := range []string{admitted.ID, `"provenance":"github:o/r"`, `"trust":"untrusted"`, `"sensitivity":"public"`, `"lifecycle_state":"triaging"`} {
+		if !strings.Contains(watchOut, want) {
+			t.Fatalf("watch --json missing %q:\n%s", want, watchOut)
+		}
+	}
+}

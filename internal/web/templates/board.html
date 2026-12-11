@@ -500,6 +500,9 @@
                 {{if .Ticket.Severity}}
                 <a class="sev-chip sev-{{.Ticket.Severity}} filter-chip{{if eq $.SelectedSeverity .Ticket.Severity}} is-active-filter{{end}}" href="{{if eq $.SelectedSeverity .Ticket.Severity}}{{$.FilterURLs.ClearSeverity}}{{else}}{{$.FilterURLs.SetSeverity}}{{.Ticket.Severity}}{{end}}" title="Filter by severity: {{.Ticket.Severity}}">{{.Ticket.Severity}}</a>
                 {{end}}
+                {{if .Ticket.IsQuarantined}}<span class="badge trust-badge trust-quarantined" title="Gate 1 Quarantine">QUARANTINED</span>{{end}}
+                {{if .Ticket.Trust}}<span class="badge trust-badge trust-{{.Ticket.Trust}}" title="Trust: {{.Ticket.Trust}}">{{.Ticket.Trust}}</span>{{end}}
+                {{if .Ticket.Sensitivity}}<span class="badge sensitivity-badge sensitivity-{{.Ticket.Sensitivity}}" title="Sensitivity: {{.Ticket.Sensitivity}}">{{.Ticket.Sensitivity}}</span>{{end}}
               </span>
             </span>
             <span class="cell-title">
@@ -584,6 +587,9 @@
               {{if .Ticket.Severity}}
               <a class="sev-chip sev-{{.Ticket.Severity}} filter-chip{{if eq $.SelectedSeverity .Ticket.Severity}} is-active-filter{{end}}" href="{{if eq $.SelectedSeverity .Ticket.Severity}}{{$.FilterURLs.ClearSeverity}}{{else}}{{$.FilterURLs.SetSeverity}}{{.Ticket.Severity}}{{end}}" title="Filter by severity: {{.Ticket.Severity}}">{{.Ticket.Severity}}</a>
               {{end}}
+              {{if .Ticket.IsQuarantined}}<span class="badge trust-badge trust-quarantined" title="Gate 1 Quarantine">QUARANTINED</span>{{end}}
+              {{if .Ticket.Trust}}<span class="badge trust-badge trust-{{.Ticket.Trust}}" title="Trust: {{.Ticket.Trust}}">{{.Ticket.Trust}}</span>{{end}}
+              {{if .Ticket.Sensitivity}}<span class="badge sensitivity-badge sensitivity-{{.Ticket.Sensitivity}}" title="Sensitivity: {{.Ticket.Sensitivity}}">{{.Ticket.Sensitivity}}</span>{{end}}
             </span>
           </span>
           <span class="cell-title">
@@ -661,6 +667,9 @@
                 {{if .Ticket.Severity}}
                 <a class="sev-chip sev-{{.Ticket.Severity}} filter-chip{{if eq $.SelectedSeverity .Ticket.Severity}} is-active-filter{{end}}" href="{{if eq $.SelectedSeverity .Ticket.Severity}}{{$.FilterURLs.ClearSeverity}}{{else}}{{$.FilterURLs.SetSeverity}}{{.Ticket.Severity}}{{end}}" title="Filter by severity: {{.Ticket.Severity}}">{{.Ticket.Severity}}</a>
                 {{end}}
+                {{if .Ticket.IsQuarantined}}<span class="badge trust-badge trust-quarantined" title="Gate 1 Quarantine">QUARANTINED</span>{{end}}
+                {{if .Ticket.Trust}}<span class="badge trust-badge trust-{{.Ticket.Trust}}" title="Trust: {{.Ticket.Trust}}">{{.Ticket.Trust}}</span>{{end}}
+                {{if .Ticket.Sensitivity}}<span class="badge sensitivity-badge sensitivity-{{.Ticket.Sensitivity}}" title="Sensitivity: {{.Ticket.Sensitivity}}">{{.Ticket.Sensitivity}}</span>{{end}}
               </span>
             </span>
             <span class="cell-title">

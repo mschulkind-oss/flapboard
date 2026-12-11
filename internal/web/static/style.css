@@ -3043,3 +3043,46 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
 .project-card .pc-counts { font-weight: 600; margin-top: 4px; }
 .project-card .pc-topics { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .project-card .pc-topic { padding: 0 7px; border-radius: 999px; font-size: 11px; background: var(--panel-alt); }
+
+/* Provenance, trust, sensitivity, and Gate 1 quarantine badges */
+.trust-badge,
+.sensitivity-badge,
+.provenance-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.42rem;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+}
+.trust-quarantined {
+  background: rgba(217, 119, 6, 0.16);
+  border-color: rgba(217, 119, 6, 0.55);
+  color: var(--amber);
+}
+.trust-untrusted {
+  background: rgba(220, 38, 38, 0.12);
+  border-color: rgba(220, 38, 38, 0.45);
+  color: var(--red, #f87171);
+}
+.trust-peer {
+  background: rgba(59, 130, 246, 0.12);
+  border-color: rgba(59, 130, 246, 0.4);
+  color: var(--blue, #60a5fa);
+}
+.trust-trusted {
+  background: rgba(34, 197, 94, 0.12);
+  border-color: rgba(34, 197, 94, 0.4);
+  color: var(--green, #4ade80);
+}
+.sensitivity-public {
+  border-color: rgba(217, 119, 6, 0.35);
+}
+.sensitivity-private {
+  background: rgba(168, 85, 247, 0.12);
+  border-color: rgba(168, 85, 247, 0.4);
+}

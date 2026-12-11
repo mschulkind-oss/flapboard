@@ -65,6 +65,10 @@ func (f EventFilter) Matches(ev model.Event) bool {
 		return true
 	}
 	if len(f.ForProjects) > 0 {
+		// Gate 1 quarantine: quarantined tickets are excluded from agent watch --for until admitted.
+		if ev.LifecycleState == model.LifecycleQuarantined {
+			return false
+		}
 		// Pure attention-queue acknowledgments and passive watcher-list edits
 		// by another project never require action from a project-duty watcher
 		// unless explicitly requested via Types.
@@ -386,7 +390,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "14"
+	const targetSchemaVersion = "15"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -450,6 +454,11 @@ func (idx *Index) initSchema() error {
 		acked_by_json TEXT NOT NULL DEFAULT '{}',
 		context_json TEXT NOT NULL,
 		external_ref_json TEXT NOT NULL,
+		provenance TEXT NOT NULL DEFAULT '',
+		trust TEXT NOT NULL DEFAULT '',
+		sensitivity TEXT NOT NULL DEFAULT '',
+		source_ref TEXT NOT NULL DEFAULT '',
+		lifecycle_state TEXT NOT NULL DEFAULT '',
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL
 	);
@@ -467,6 +476,7 @@ func (idx *Index) initSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_tickets_surveys ON tickets(updated_at DESC, id DESC) WHERE targets_json != '[]' AND targets_json != '';
 	CREATE INDEX IF NOT EXISTS idx_tickets_reporter_norm ON tickets(LOWER(TRIM(reporter)), project, status);
 	CREATE INDEX IF NOT EXISTS idx_tickets_status_updated ON tickets(status, updated_at DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_tickets_lifecycle_state ON tickets(lifecycle_state) WHERE lifecycle_state != '';
 
 	CREATE TABLE IF NOT EXISTS ticket_aliases (
 		alias TEXT PRIMARY KEY,
@@ -490,6 +500,11 @@ func (idx *Index) initSchema() error {
 		external_id TEXT NOT NULL DEFAULT '',
 		external_url TEXT NOT NULL DEFAULT '',
 		approved_by TEXT NOT NULL DEFAULT '',
+		provenance TEXT NOT NULL DEFAULT '',
+		trust TEXT NOT NULL DEFAULT '',
+		sensitivity TEXT NOT NULL DEFAULT '',
+		source_ref TEXT NOT NULL DEFAULT '',
+		lifecycle_state TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (ticket_id, id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_comments_ticket_id ON comments(ticket_id, created_at ASC);
@@ -520,7 +535,12 @@ func (idx *Index) initSchema() error {
 		topics_json TEXT NOT NULL DEFAULT '[]',
 		targets_json TEXT NOT NULL DEFAULT '[]',
 		timestamp TEXT NOT NULL,
-		payload_json TEXT NOT NULL
+		payload_json TEXT NOT NULL,
+		provenance TEXT NOT NULL DEFAULT '',
+		trust TEXT NOT NULL DEFAULT '',
+		sensitivity TEXT NOT NULL DEFAULT '',
+		source_ref TEXT NOT NULL DEFAULT '',
+		lifecycle_state TEXT NOT NULL DEFAULT ''
 	);
 	CREATE INDEX IF NOT EXISTS idx_events_project_seq ON events(project, seq);
 	CREATE INDEX IF NOT EXISTS idx_events_ticket_seq ON events(ticket_id, seq);
@@ -715,6 +735,7 @@ func (idx *Index) UpsertTicketAndEvent(t model.Ticket, ev model.Event, idempoten
 		return model.Event{}, err
 	}
 	ev.Epoch = idx.epoch
+	populateEventProvenance(&ev, t)
 	ev, err = appendEventTx(tx, ev)
 	if err != nil {
 		return model.Event{}, err
@@ -730,6 +751,24 @@ func (idx *Index) UpsertTicketAndEvent(t model.Ticket, ev model.Event, idempoten
 	}
 	idx.maybeCheckpointLocked()
 	return ev, nil
+}
+
+func populateEventProvenance(ev *model.Event, t model.Ticket) {
+	if ev.Provenance == "" {
+		ev.Provenance = t.Provenance
+	}
+	if ev.Trust == "" {
+		ev.Trust = t.EffectiveTrust()
+	}
+	if ev.Sensitivity == "" {
+		ev.Sensitivity = t.EffectiveSensitivity()
+	}
+	if ev.SourceRef == "" {
+		ev.SourceRef = t.SourceRef
+	}
+	if ev.LifecycleState == "" {
+		ev.LifecycleState = t.LifecycleState
+	}
 }
 
 // AddCommentAndEvent writes a comment + updated ticket timestamp, refreshes FTS5, and appends an event.
@@ -757,6 +796,19 @@ func (idx *Index) AddCommentAndEvent(t model.Ticket, c model.Comment, ev model.E
 		return model.Event{}, err
 	}
 	ev.Epoch = idx.epoch
+	if ev.Provenance == "" && c.Provenance != "" {
+		ev.Provenance = c.Provenance
+	}
+	if ev.Trust == "" && c.Trust != "" {
+		ev.Trust = c.Trust
+	}
+	if ev.Sensitivity == "" && c.Sensitivity != "" {
+		ev.Sensitivity = c.Sensitivity
+	}
+	if ev.SourceRef == "" && c.SourceRef != "" {
+		ev.SourceRef = c.SourceRef
+	}
+	populateEventProvenance(&ev, t)
 	ev, err = appendEventTx(tx, ev)
 	if err != nil {
 		return model.Event{}, err
@@ -800,6 +852,19 @@ func (idx *Index) UpdateCommentAndEvent(t model.Ticket, c model.Comment, ev mode
 		return model.Event{}, err
 	}
 	ev.Epoch = idx.epoch
+	if ev.Provenance == "" && c.Provenance != "" {
+		ev.Provenance = c.Provenance
+	}
+	if ev.Trust == "" && c.Trust != "" {
+		ev.Trust = c.Trust
+	}
+	if ev.Sensitivity == "" && c.Sensitivity != "" {
+		ev.Sensitivity = c.Sensitivity
+	}
+	if ev.SourceRef == "" && c.SourceRef != "" {
+		ev.SourceRef = c.SourceRef
+	}
+	populateEventProvenance(&ev, t)
 	ev, err = appendEventTx(tx, ev)
 	if err != nil {
 		return model.Event{}, err
@@ -826,6 +891,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
 		       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+		       provenance, trust, sensitivity, source_ref, lifecycle_state,
 		       created_at, updated_at
 		FROM tickets WHERE id = ?`, targetID)
 
@@ -840,6 +906,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 			       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
 			       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+			       provenance, trust, sensitivity, source_ref, lifecycle_state,
 			       created_at, updated_at
 			FROM tickets WHERE id = ?`, resolvedID)
 		t, err = scanTicket(row)
@@ -889,10 +956,12 @@ func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) 
 	var toJSON, resolvedAtStr, ts string
 	err := idx.db.QueryRow(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
-		       visibility, external_state, external_id, external_url, approved_by
+		       visibility, external_state, external_id, external_url, approved_by,
+		       provenance, trust, sensitivity, source_ref, lifecycle_state
 		FROM comments WHERE ticket_id = ? AND id = ?`, ticketID, norm).
 		Scan(&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body, &resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts,
-			&c.Visibility, &c.ExternalState, &c.ExternalID, &c.ExternalURL, &c.ApprovedBy)
+			&c.Visibility, &c.ExternalState, &c.ExternalID, &c.ExternalURL, &c.ApprovedBy,
+			&c.Provenance, &c.Trust, &c.Sensitivity, &c.SourceRef, &c.LifecycleState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Comment{}, store.ErrNotFound
 	}
@@ -956,6 +1025,7 @@ func (idx *Index) listTicketsLocked(f ListFilter) ([]model.Ticket, error) {
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
 		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state,
 		       t.created_at, t.updated_at
 		FROM tickets t`
 	if where != "" {
@@ -1066,6 +1136,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 			       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
 			       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+			       provenance, trust, sensitivity, source_ref, lifecycle_state,
 			       created_at, updated_at
 			FROM tickets WHERE id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
 		if err != nil {
@@ -1166,7 +1237,8 @@ func (idx *Index) EventsSince(since int64, f EventFilter) ([]model.Event, error)
 	defer idx.mu.RUnlock()
 
 	rows, err := idx.db.Query(`
-		SELECT seq, epoch, type, project, ticket_id, display_id, status, kind, actor, watchers_json, topics_json, targets_json, timestamp, payload_json
+		SELECT seq, epoch, type, project, ticket_id, display_id, status, kind, actor, watchers_json, topics_json, targets_json, timestamp, payload_json,
+		       provenance, trust, sensitivity, source_ref, lifecycle_state
 		FROM events
 		WHERE seq > ?
 		ORDER BY seq ASC`, since)
@@ -1182,6 +1254,7 @@ func (idx *Index) EventsSince(since int64, f EventFilter) ([]model.Event, error)
 		if err := rows.Scan(
 			&ev.Seq, &ev.Epoch, &ev.Type, &ev.Project, &ev.TicketID, &ev.DisplayID,
 			&ev.Status, &ev.Kind, &ev.Actor, &watchersJSON, &topicsJSON, &targetsJSON, &ts, &payloadJSON,
+			&ev.Provenance, &ev.Trust, &ev.Sensitivity, &ev.SourceRef, &ev.LifecycleState,
 		); err != nil {
 			return nil, err
 		}
@@ -1407,11 +1480,13 @@ func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
 			id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 			labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
 			depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+			provenance, trust, sensitivity, source_ref, lifecycle_state,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.Slug, string(aliasesJSON), t.Project, t.Kind, t.Title, t.Body, t.Status, t.Priority, t.ProposedPriority, t.Severity, t.ProposedSeverity,
 		string(labelsJSON), string(topicsJSON), string(targetsJSON), string(excludedTargetsJSON), t.FollowUpOf, draftInt, surveyPingedAtStr, string(targetPingedAtJSON),
 		string(dependsOnJSON), t.Reporter, string(watchersJSON), string(ackedByJSON), string(ctxJSON), string(extJSON),
+		t.Provenance, t.Trust, t.Sensitivity, t.SourceRef, t.LifecycleState,
 		t.CreatedAt.UTC().Format(time.RFC3339), t.UpdatedAt.UTC().Format(time.RFC3339),
 	)
 	if err != nil {
@@ -1456,11 +1531,13 @@ func insertCommentTx(tx *sql.Tx, c model.Comment) error {
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO comments (
 			id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
-			visibility, external_state, external_id, external_url, approved_by
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			visibility, external_state, external_id, external_url, approved_by,
+			provenance, trust, sensitivity, source_ref, lifecycle_state
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.TicketID, c.ParentID, c.Author, string(toJSON), c.Body, resolvedInt, c.ResolvedBy, resolvedAtStr,
 		c.CreatedAt.UTC().Format(time.RFC3339),
 		c.EffectiveVisibility(), c.ExternalState, c.ExternalID, c.ExternalURL, c.ApprovedBy,
+		c.Provenance, c.Trust, c.Sensitivity, c.SourceRef, c.LifecycleState,
 	)
 	return err
 }
@@ -1490,10 +1567,11 @@ func appendEventTx(tx *sql.Tx, ev model.Event) (model.Event, error) {
 	targetsJSON, _ := json.Marshal(nonNilSlice(ev.Targets))
 	payloadJSON, _ := json.Marshal(ev.Payload)
 	res, err := tx.Exec(`
-		INSERT INTO events (epoch, type, project, ticket_id, display_id, status, kind, actor, watchers_json, topics_json, targets_json, timestamp, payload_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO events (epoch, type, project, ticket_id, display_id, status, kind, actor, watchers_json, topics_json, targets_json, timestamp, payload_json, provenance, trust, sensitivity, source_ref, lifecycle_state)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ev.Epoch, ev.Type, ev.Project, ev.TicketID, ev.DisplayID,
 		ev.Status, ev.Kind, ev.Actor, string(watchersJSON), string(topicsJSON), string(targetsJSON), ev.Timestamp.UTC().Format(time.RFC3339), string(payloadJSON),
+		ev.Provenance, ev.Trust, ev.Sensitivity, ev.SourceRef, ev.LifecycleState,
 	)
 	if err != nil {
 		return model.Event{}, err
@@ -1518,7 +1596,8 @@ func recordIdempotencyTx(tx *sql.Tx, key, resType, resID string) error {
 func loadCommentsTx(tx *sql.Tx, ticketID string) ([]model.Comment, error) {
 	rows, err := tx.Query(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
-		       visibility, external_state, external_id, external_url, approved_by
+		       visibility, external_state, external_id, external_url, approved_by,
+		       provenance, trust, sensitivity, source_ref, lifecycle_state
 		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
@@ -1530,7 +1609,8 @@ func loadCommentsTx(tx *sql.Tx, ticketID string) ([]model.Comment, error) {
 func loadCommentsDB(db *sql.DB, ticketID string) ([]model.Comment, error) {
 	rows, err := db.Query(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
-		       visibility, external_state, external_id, external_url, approved_by
+		       visibility, external_state, external_id, external_url, approved_by,
+		       provenance, trust, sensitivity, source_ref, lifecycle_state
 		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
@@ -1549,6 +1629,7 @@ func scanComments(rows *sql.Rows) ([]model.Comment, error) {
 			&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body,
 			&resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts,
 			&c.Visibility, &c.ExternalState, &c.ExternalID, &c.ExternalURL, &c.ApprovedBy,
+			&c.Provenance, &c.Trust, &c.Sensitivity, &c.SourceRef, &c.LifecycleState,
 		); err != nil {
 			return nil, err
 		}
@@ -1579,6 +1660,7 @@ func scanTicket(s scanner) (model.Ticket, error) {
 		&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
 		&labelsJSON, &topicsJSON, &targetsJSON, &excludedTargetsJSON, &t.FollowUpOf, &draftInt, &surveyPingedAtStr, &targetPingedAtJSON,
 		&dependsOnJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
+		&t.Provenance, &t.Trust, &t.Sensitivity, &t.SourceRef, &t.LifecycleState,
 		&createdStr, &updatedStr,
 	); err != nil {
 		return model.Ticket{}, err
@@ -2186,6 +2268,7 @@ func attentionTicketsQuery(projs []string, topicsByProject map[string][]string, 
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
 		       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+		       provenance, trust, sensitivity, source_ref, lifecycle_state,
 		       created_at, updated_at
 		FROM tickets`
 	var qargs []any
@@ -2289,7 +2372,8 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 	for _, chunk := range chunkStrings(candidateIDs, sqlInChunk) {
 		cRows, err := idx.db.Query(`
 			SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
-			       visibility, external_state, external_id, external_url, approved_by
+			       visibility, external_state, external_id, external_url, approved_by,
+			       provenance, trust, sensitivity, source_ref, lifecycle_state
 			FROM comments WHERE ticket_id IN (`+placeholders(len(chunk))+`) ORDER BY created_at ASC, id ASC`, stringArgs(chunk)...)
 		if err != nil {
 			return nil, fmt.Errorf("list attention comments: %w", err)
@@ -2465,7 +2549,7 @@ func effectiveSurveyPingAt(t model.Ticket, target string) time.Time {
 }
 
 func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string, subscribedTopics []string, blockerInfo map[string]blockerStatus, includeResolved bool) (model.AttentionItem, bool) {
-	if t.Draft {
+	if t.Draft || t.IsQuarantined() {
 		return model.AttentionItem{}, false
 	}
 	reporterProj := model.CanonicalProject(t.Reporter)
@@ -2526,6 +2610,11 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 			LatestActor:     latestActor,
 			WaitingSince:    since,
 			UpdatedAt:       t.UpdatedAt,
+			Provenance:      t.Provenance,
+			Trust:           t.EffectiveTrust(),
+			Sensitivity:     t.EffectiveSensitivity(),
+			SourceRef:       t.SourceRef,
+			LifecycleState:  t.LifecycleState,
 		}
 	}
 
@@ -2740,7 +2829,8 @@ func (idx *Index) ListCommentsForTickets(ticketIDs []string) (map[string][]model
 	}
 	query := fmt.Sprintf(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
-		       visibility, external_state, external_id, external_url, approved_by
+		       visibility, external_state, external_id, external_url, approved_by,
+		       provenance, trust, sensitivity, source_ref, lifecycle_state
 		FROM comments
 		WHERE ticket_id IN (%s)
 		ORDER BY created_at ASC, id ASC`, strings.Join(placeholders, ","))
@@ -2768,7 +2858,8 @@ func (idx *Index) ListOutboxComments(scopeProject string) ([]model.Comment, erro
 	query := `
 		SELECT c.id, c.ticket_id, c.parent_id, c.author, c.to_json, c.body,
 		       c.resolved, c.resolved_by, c.resolved_at, c.created_at,
-		       c.visibility, c.external_state, c.external_id, c.external_url, c.approved_by
+		       c.visibility, c.external_state, c.external_id, c.external_url, c.approved_by,
+		       c.provenance, c.trust, c.sensitivity, c.source_ref, c.lifecycle_state
 		FROM comments c
 		JOIN tickets t ON t.id = c.ticket_id
 		WHERE c.visibility = ? AND c.external_state IN (?, ?)`
@@ -2835,6 +2926,7 @@ func (idx *Index) ListSurveys(statuses []string, limit int) ([]model.Ticket, err
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
 		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state,
 		       t.created_at, t.updated_at
 		FROM tickets t INDEXED BY idx_tickets_surveys
 		WHERE %s
@@ -2890,6 +2982,7 @@ func (idx *Index) ListSurveyFollowups(surveyID string) ([]model.Ticket, error) {
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
 		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state,
 		       t.created_at, t.updated_at
 		FROM tickets t
 		WHERE json_extract(t.context_json, '$.survey') IS NOT NULL
@@ -3007,6 +3100,7 @@ func (idx *Index) DependentTickets(blockerID string) ([]model.Ticket, error) {
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
 		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state,
 		       t.created_at, t.updated_at
 		FROM ticket_dependencies d
 		JOIN tickets t ON t.id = d.ticket_id

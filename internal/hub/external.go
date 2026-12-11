@@ -13,16 +13,21 @@ import (
 
 // ExternalTicketInput describes an inbound ticket mirrored from an external tracker.
 type ExternalTicketInput struct {
-	Project   string
-	Actor     string
-	Ref       model.ExternalRef
-	Kind      string
-	Title     string
-	Body      string
-	Labels    []string
-	Context   map[string]string
-	Status    string // target status applied on creation only (e.g. "closed", "resolved")
-	CreatedAt time.Time
+	Project        string
+	Actor          string
+	Ref            model.ExternalRef
+	Kind           string
+	Title          string
+	Body           string
+	Labels         []string
+	Context        map[string]string
+	Status         string // target status applied on creation only (e.g. "closed", "resolved")
+	Provenance     string
+	Trust          string
+	Sensitivity    string
+	SourceRef      string
+	LifecycleState string
+	CreatedAt      time.Time
 }
 
 // UpsertExternalTicket creates a ticket for an external issue/PR, or refreshes the
@@ -70,6 +75,14 @@ func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, 
 		status = in.Status
 	}
 	ref := in.Ref
+	trust := in.Trust
+	if trust == "" && in.Provenance != "" {
+		trust = model.DefaultTrustForProvenance(in.Provenance)
+	}
+	lifecycleState := in.LifecycleState
+	if lifecycleState == "" && trust == model.TrustUntrusted {
+		lifecycleState = model.LifecycleQuarantined
+	}
 	t := model.Ticket{
 		Project:          in.Project,
 		Kind:             kind,
@@ -83,6 +96,11 @@ func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, 
 		Watchers:         []string{in.Actor},
 		Context:          in.Context,
 		ExternalRef:      &ref,
+		Provenance:       in.Provenance,
+		Trust:            trust,
+		Sensitivity:      in.Sensitivity,
+		SourceRef:        in.SourceRef,
+		LifecycleState:   lifecycleState,
 		CreatedAt:        in.CreatedAt.UTC().Truncate(time.Second),
 	}
 	created, err := h.store.CreateTicket(t)
@@ -166,12 +184,17 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 
 // ExternalCommentInput describes an inbound comment mirrored from an external tracker.
 type ExternalCommentInput struct {
-	Actor       string
-	Author      string
-	Body        string
-	ExternalID  string
-	ExternalURL string
-	CreatedAt   time.Time
+	Actor          string
+	Author         string
+	Body           string
+	ExternalID     string
+	ExternalURL    string
+	Provenance     string
+	Trust          string
+	Sensitivity    string
+	SourceRef      string
+	LifecycleState string
+	CreatedAt      time.Time
 }
 
 // ImportExternalComment adds an inbound public, published comment to ticketID, deduplicated
@@ -199,14 +222,27 @@ func (h *Hub) ImportExternalComment(ticketID string, in ExternalCommentInput) (m
 	if author == "" {
 		author = in.Actor
 	}
+	trust := in.Trust
+	if trust == "" && in.Provenance != "" {
+		trust = model.DefaultTrustForProvenance(in.Provenance)
+	}
+	lifecycleState := in.LifecycleState
+	if lifecycleState == "" && trust == model.TrustUntrusted {
+		lifecycleState = model.LifecycleQuarantined
+	}
 	updated, comment, err := h.store.AddCommentRecord(existing.ID, model.Comment{
-		Author:        author,
-		Body:          in.Body,
-		CreatedAt:     in.CreatedAt,
-		Visibility:    model.VisibilityPublic,
-		ExternalState: "published",
-		ExternalID:    in.ExternalID,
-		ExternalURL:   in.ExternalURL,
+		Author:         author,
+		Body:           in.Body,
+		CreatedAt:      in.CreatedAt,
+		Visibility:     model.VisibilityPublic,
+		ExternalState:  "published",
+		ExternalID:     in.ExternalID,
+		ExternalURL:    in.ExternalURL,
+		Provenance:     in.Provenance,
+		Trust:          trust,
+		Sensitivity:    in.Sensitivity,
+		SourceRef:      in.SourceRef,
+		LifecycleState: lifecycleState,
 	}, false, nil)
 	if err != nil {
 		return model.Comment{}, false, err

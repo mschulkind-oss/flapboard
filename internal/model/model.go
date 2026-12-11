@@ -290,6 +290,11 @@ type Ticket struct {
 	AckedBy          map[string]string    `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
 	Context          map[string]string    `yaml:"context,omitempty" json:"context,omitempty"`
 	ExternalRef      *ExternalRef         `yaml:"external_ref,omitempty" json:"external_ref,omitempty"`
+	Provenance       string               `yaml:"provenance,omitempty" json:"provenance,omitempty"`
+	Trust            string               `yaml:"trust,omitempty" json:"trust,omitempty"`
+	Sensitivity      string               `yaml:"sensitivity,omitempty" json:"sensitivity,omitempty"`
+	SourceRef        string               `yaml:"source_ref,omitempty" json:"source_ref,omitempty"`
+	LifecycleState   string               `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
 	CreatedAt        time.Time            `yaml:"created_at" json:"created_at"`
 	UpdatedAt        time.Time            `yaml:"updated_at" json:"updated_at"`
 }
@@ -318,10 +323,15 @@ type Comment struct {
 	// Visibility is "internal" (default when empty) or "public".
 	Visibility string `yaml:"visibility,omitempty" json:"visibility,omitempty"`
 	// ExternalState is "", "pending_approval", "published", "rejected", or "failed".
-	ExternalState string `yaml:"external_state,omitempty" json:"external_state,omitempty"`
-	ExternalID    string `yaml:"external_id,omitempty" json:"external_id,omitempty"`
-	ExternalURL   string `yaml:"external_url,omitempty" json:"external_url,omitempty"`
-	ApprovedBy    string `yaml:"approved_by,omitempty" json:"approved_by,omitempty"`
+	ExternalState  string `yaml:"external_state,omitempty" json:"external_state,omitempty"`
+	ExternalID     string `yaml:"external_id,omitempty" json:"external_id,omitempty"`
+	ExternalURL    string `yaml:"external_url,omitempty" json:"external_url,omitempty"`
+	ApprovedBy     string `yaml:"approved_by,omitempty" json:"approved_by,omitempty"`
+	Provenance     string `yaml:"provenance,omitempty" json:"provenance,omitempty"`
+	Trust          string `yaml:"trust,omitempty" json:"trust,omitempty"`
+	Sensitivity    string `yaml:"sensitivity,omitempty" json:"sensitivity,omitempty"`
+	SourceRef      string `yaml:"source_ref,omitempty" json:"source_ref,omitempty"`
+	LifecycleState string `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
 }
 
 // Comment visibility values.
@@ -344,6 +354,116 @@ func (c Comment) EffectiveVisibility() string {
 		return VisibilityInternal
 	}
 	return c.Visibility
+}
+
+// Provenance trust tiers.
+const (
+	TrustTrusted   = "trusted"
+	TrustPeer      = "peer"
+	TrustUntrusted = "untrusted"
+)
+
+// Data sensitivity levels.
+const (
+	SensitivityPublic   = "public"
+	SensitivityInternal = "internal"
+	SensitivityPrivate  = "private"
+)
+
+// LifecycleQuarantined is the Gate 1 quarantine state before human admission.
+const LifecycleQuarantined = "quarantined"
+
+// DefaultTrustForProvenance returns the default trust tier for a provenance identifier.
+func DefaultTrustForProvenance(provenance string) string {
+	p := strings.ToLower(strings.TrimSpace(provenance))
+	switch {
+	case p == "":
+		return ""
+	case p == "human" || strings.HasPrefix(p, "human:"):
+		return TrustTrusted
+	case strings.HasPrefix(p, "local:") || strings.HasPrefix(p, "project:"):
+		return TrustPeer
+	case p == "github" || strings.HasPrefix(p, "github:") || p == "email" || strings.HasPrefix(p, "email:"):
+		return TrustUntrusted
+	default:
+		return ""
+	}
+}
+
+// EffectiveTrust returns the ticket's trust tier, falling back to provenance/reporter defaults.
+func (t Ticket) EffectiveTrust() string {
+	if t.Trust != "" {
+		return t.Trust
+	}
+	if d := DefaultTrustForProvenance(t.Provenance); d != "" {
+		return d
+	}
+	if t.IsGitHub() {
+		return TrustUntrusted
+	}
+	rep := strings.ToLower(strings.TrimSpace(t.Reporter))
+	if rep == "human" || strings.HasPrefix(rep, "human:") {
+		return TrustTrusted
+	}
+	if CanonicalProject(t.Reporter) != "" {
+		return TrustPeer
+	}
+	return ""
+}
+
+// EffectiveSensitivity returns the ticket's sensitivity level, defaulting to public for GitHub
+// tickets and internal otherwise.
+func (t Ticket) EffectiveSensitivity() string {
+	if t.Sensitivity != "" {
+		return t.Sensitivity
+	}
+	if t.IsGitHub() {
+		return SensitivityPublic
+	}
+	return SensitivityInternal
+}
+
+// IsQuarantined reports whether the ticket is held in Gate 1 quarantine.
+func (t Ticket) IsQuarantined() bool {
+	return t.LifecycleState == LifecycleQuarantined
+}
+
+// EffectiveTrust returns the comment's trust tier, falling back to provenance/author defaults.
+func (c Comment) EffectiveTrust() string {
+	if c.Trust != "" {
+		return c.Trust
+	}
+	if d := DefaultTrustForProvenance(c.Provenance); d != "" {
+		return d
+	}
+	auth := strings.ToLower(strings.TrimSpace(c.Author))
+	if strings.HasPrefix(auth, "github:") {
+		return TrustUntrusted
+	}
+	if auth == "human" || strings.HasPrefix(auth, "human:") {
+		return TrustTrusted
+	}
+	if CanonicalProject(c.Author) != "" {
+		return TrustPeer
+	}
+	return ""
+}
+
+// EffectiveSensitivity returns the comment's sensitivity level, defaulting to public when
+// Visibility is public and internal otherwise.
+func (c Comment) EffectiveSensitivity() string {
+	if c.Sensitivity != "" {
+		return c.Sensitivity
+	}
+	if c.EffectiveVisibility() == VisibilityPublic {
+		return SensitivityPublic
+	}
+	return SensitivityInternal
+}
+
+// IsQuarantined reports whether the comment is held in Gate 1 quarantine.
+func (c Comment) IsQuarantined() bool {
+	return c.LifecycleState == LifecycleQuarantined
 }
 
 // IsGitHub reports whether the ticket is backed by a GitHub issue or PR.
@@ -474,20 +594,25 @@ type SearchResult struct {
 
 // Event is an immutable entry in the append-only SQLite event log and SSE stream.
 type Event struct {
-	Seq       int64          `json:"seq"`
-	Epoch     string         `json:"epoch"`
-	Type      string         `json:"type"`
-	Project   string         `json:"project"`
-	TicketID  string         `json:"ticket_id"`
-	DisplayID string         `json:"display_id,omitempty"`
-	Status    string         `json:"status,omitempty"`
-	Kind      string         `json:"kind,omitempty"`
-	Actor     string         `json:"actor"`
-	Watchers  []string       `json:"watchers,omitempty"`
-	Topics    []string       `json:"topics,omitempty"`
-	Targets   []string       `json:"targets,omitempty"`
-	Timestamp time.Time      `json:"timestamp"`
-	Payload   map[string]any `json:"payload,omitempty"`
+	Seq            int64          `json:"seq"`
+	Epoch          string         `json:"epoch"`
+	Type           string         `json:"type"`
+	Project        string         `json:"project"`
+	TicketID       string         `json:"ticket_id"`
+	DisplayID      string         `json:"display_id,omitempty"`
+	Status         string         `json:"status,omitempty"`
+	Kind           string         `json:"kind,omitempty"`
+	Actor          string         `json:"actor"`
+	Watchers       []string       `json:"watchers,omitempty"`
+	Topics         []string       `json:"topics,omitempty"`
+	Targets        []string       `json:"targets,omitempty"`
+	Timestamp      time.Time      `json:"timestamp"`
+	Payload        map[string]any `json:"payload,omitempty"`
+	Provenance     string         `json:"provenance,omitempty"`
+	Trust          string         `json:"trust,omitempty"`
+	Sensitivity    string         `json:"sensitivity,omitempty"`
+	SourceRef      string         `json:"source_ref,omitempty"`
+	LifecycleState string         `json:"lifecycle_state,omitempty"`
 }
 
 // Cursor returns the resumable "<epoch>:<seq>" cursor string.
@@ -842,6 +967,11 @@ type AttentionItem struct {
 	LatestSeq       int64     `json:"latest_seq,omitempty"`
 	WaitingSince    time.Time `json:"waiting_since"`
 	UpdatedAt       time.Time `json:"updated_at"`
+	Provenance      string    `json:"provenance,omitempty"`
+	Trust           string    `json:"trust,omitempty"`
+	Sensitivity     string    `json:"sensitivity,omitempty"`
+	SourceRef       string    `json:"source_ref,omitempty"`
+	LifecycleState  string    `json:"lifecycle_state,omitempty"`
 }
 
 // CanonicalProject extracts the lowercase project slug from a project-scoped actor

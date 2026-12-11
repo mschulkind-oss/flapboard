@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -4387,6 +4388,82 @@ func TestWebBoardPrioritySeverityLabelFilters(t *testing.T) {
 	for _, want := range []string{"active-filters-bar", "priority: high", "severity: major", "security"} {
 		if !strings.Contains(html, want) {
 			t.Errorf("filtered board missing %q", want)
+		}
+	}
+}
+
+func TestGate1QuarantineExclusionAndWebBadges(t *testing.T) {
+	ts, tok, h := newTestServer(t, false)
+	client := ts.Client()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "proj-a", DisplayName: "Proj A"}); err != nil {
+		t.Fatal(err)
+	}
+	tk, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project:        "proj-a",
+		Actor:          "github-sync",
+		Ref:            model.ExternalRef{Adapter: "github", Key: "o/r#9", Kind: "issue", URL: "https://github.com/o/r/issues/9"},
+		Kind:           "bug",
+		Title:          "Quarantined external bug",
+		Body:           "untrusted body",
+		Provenance:     "github:o/r",
+		Trust:          model.TrustUntrusted,
+		Sensitivity:    model.SensitivityPublic,
+		SourceRef:      "o/r#9",
+		LifecycleState: model.LifecycleQuarantined,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. /v1/attention?for=proj-a must exclude quarantined tickets.
+	st, raw := doReq(t, client, http.MethodGet, ts.URL+"/v1/attention?for=proj-a", tok, "project:proj-a/agent", "", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/attention status=%d body=%s", st, raw)
+	}
+	var attResp struct {
+		Items []model.AttentionItem `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(raw), &attResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(attResp.Items) != 0 {
+		t.Fatalf("expected quarantined ticket excluded from /v1/attention, got %+v", attResp.Items)
+	}
+
+	// 2. /v1/events?for=proj-a&since=0 must exclude quarantined ticket events.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	sseReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events?for=proj-a&since=0", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+tok)
+	sseResp, err := client.Do(sseReq)
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SSE request: %v", err)
+	}
+	if sseResp != nil {
+		bodyBytes, _ := io.ReadAll(sseResp.Body)
+		_ = sseResp.Body.Close()
+		if strings.Contains(string(bodyBytes), tk.ID) {
+			t.Fatalf("SSE /v1/events?for=proj-a leaked quarantined ticket event:\n%s", string(bodyBytes))
+		}
+	}
+
+	// 3. Web UI board and ticket detail surface provenance/trust/sensitivity/quarantine badges.
+	for _, path := range []string{"/", "/tickets/" + tk.DisplayID()} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		html := string(b)
+		for _, want := range []string{"QUARANTINED", "untrusted", "public"} {
+			if !strings.Contains(html, want) {
+				t.Errorf("%s missing badge %q", path, want)
+			}
+		}
+		if path != "/" && !strings.Contains(html, "github:o/r") {
+			t.Errorf("%s missing provenance badge github:o/r", path)
 		}
 	}
 }

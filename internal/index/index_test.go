@@ -599,8 +599,8 @@ func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "14" {
-		t.Fatalf("schema_version = %q err=%v, want 14", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "15" {
+		t.Fatalf("schema_version = %q err=%v, want 15", ver, err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	tk := model.Ticket{
@@ -1724,5 +1724,124 @@ func TestListAndSearchFilterByPriorityAndSeverity(t *testing.T) {
 	}
 	if len(sr) != 1 || sr[0].ID != "ALPHA-2" {
 		t.Fatalf("SearchTickets priority+severity = %+v, want [ALPHA-2]", sr)
+	}
+}
+
+func TestSchemaV15ProvenanceAndQuarantineExclusion(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "flapboard.db")
+	idx, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	proj := model.Project{Slug: "alpha", IDPrefix: "ALPHA", DisplayName: "Alpha", CreatedAt: now}
+	if err := idx.UpsertProject(proj); err != nil {
+		t.Fatal(err)
+	}
+
+	quarantined := model.Ticket{
+		ID: "ALPHA-1", Slug: "ext-bug", Project: "alpha", Kind: "bug", Title: "Untrusted external bug",
+		Status: "open", Priority: "normal", Reporter: "github-sync",
+		ExternalRef:    &model.ExternalRef{Adapter: "github", Key: "o/r#1", Kind: "issue"},
+		Provenance:     "github:o/r",
+		Trust:          model.TrustUntrusted,
+		Sensitivity:    model.SensitivityPublic,
+		SourceRef:      "o/r#1",
+		LifecycleState: model.LifecycleQuarantined,
+		CreatedAt:      now, UpdatedAt: now,
+	}
+	c1 := model.Comment{
+		ID: "c1", TicketID: "ALPHA-1", Author: "github:stranger", Body: "ping @alpha",
+		To: []string{"alpha"}, CreatedAt: now.Add(time.Second),
+		Visibility: model.VisibilityPublic, ExternalState: model.ExternalStatePublished,
+		Provenance: "github:o/r", Trust: model.TrustUntrusted, Sensitivity: model.SensitivityPublic,
+		SourceRef: "o/r#1", LifecycleState: model.LifecycleQuarantined,
+	}
+
+	ev1, err := idx.UpsertTicketAndEvent(quarantined, model.Event{
+		Type: "ticket.created", Project: "alpha", TicketID: "ALPHA-1", DisplayID: "ALPHA-1-ext-bug",
+		Status: "open", Kind: "bug", Actor: "github-sync",
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev1.LifecycleState != model.LifecycleQuarantined || ev1.Trust != model.TrustUntrusted || ev1.Provenance != "github:o/r" {
+		t.Fatalf("event provenance mismatch: %+v", ev1)
+	}
+	ev2, err := idx.AddCommentAndEvent(quarantined, c1, model.Event{
+		Type: "comment.created", Project: "alpha", TicketID: "ALPHA-1", DisplayID: "ALPHA-1-ext-bug",
+		Status: "open", Kind: "bug", Actor: "github-sync",
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev2.LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("comment event lifecycle_state = %q, want quarantined", ev2.LifecycleState)
+	}
+
+	// Gate 1 quarantine excludes ALPHA-1 from ListAttention and EventsSince(--for alpha).
+	att, err := idx.ListAttention([]string{"alpha"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(att) != 0 {
+		t.Fatalf("expected quarantined ticket to be excluded from ListAttention, got %+v", att)
+	}
+	evs, err := idx.EventsSince(0, EventFilter{ForProjects: []string{"alpha"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("expected quarantined ticket events to be excluded from ForProjects, got %+v", evs)
+	}
+
+	// Verify GetTicket, ListTickets, SearchTickets, and Rebuild preserve all v15 fields.
+	gotTk, gotComments, err := idx.GetTicket("ALPHA-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotTk.Provenance != "github:o/r" || gotTk.Trust != model.TrustUntrusted || gotTk.Sensitivity != model.SensitivityPublic || gotTk.SourceRef != "o/r#1" || gotTk.LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("GetTicket provenance mismatch: %+v", gotTk)
+	}
+	if len(gotComments) != 1 || gotComments[0].Provenance != "github:o/r" || gotComments[0].Trust != model.TrustUntrusted || gotComments[0].LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("GetTicket comment provenance mismatch: %+v", gotComments)
+	}
+
+	// Admit the ticket (lifecycle_state -> triaging) and verify it now surfaces in attention & watch --for.
+	quarantined.LifecycleState = "triaging"
+	quarantined.Status = "open"
+	if _, err := idx.UpsertTicketAndEvent(quarantined, model.Event{
+		Type: "ticket.updated", Project: "alpha", TicketID: "ALPHA-1", DisplayID: "ALPHA-1-ext-bug",
+		Status: "open", Kind: "bug", Actor: "human:matt",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	att, err = idx.ListAttention([]string{"alpha"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(att) != 1 || att[0].TicketID != "ALPHA-1" || att[0].Trust != model.TrustUntrusted || att[0].Provenance != "github:o/r" {
+		t.Fatalf("expected admitted ticket in ListAttention with provenance, got %+v", att)
+	}
+	evs, err = idx.EventsSince(0, EventFilter{ForProjects: []string{"alpha"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 || evs[0].LifecycleState != "triaging" {
+		t.Fatalf("expected admitted event in EventsSince, got %+v", evs)
+	}
+
+	// Rebuild (reindex) preserves v15 fields.
+	if _, _, err := idx.Rebuild([]model.Project{proj}, []store.TicketBundle{{Ticket: quarantined, Comments: []model.Comment{c1}}}); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, rebuiltComments, err := idx.GetTicket("ALPHA-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt.Provenance != "github:o/r" || rebuilt.LifecycleState != "triaging" || len(rebuiltComments) != 1 || rebuiltComments[0].SourceRef != "o/r#1" {
+		t.Fatalf("Rebuild lost v15 fields: tk=%+v comments=%+v", rebuilt, rebuiltComments)
 	}
 }

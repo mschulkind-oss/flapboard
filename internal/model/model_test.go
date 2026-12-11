@@ -408,3 +408,90 @@ func TestComputeSurveyStatusExcludedAndReping(t *testing.T) {
 		t.Fatalf("expected skipped to be omitted when empty: %s", string(noSkipJSON))
 	}
 }
+
+func TestProvenanceDefaultsAndRoundTrip(t *testing.T) {
+	tests := []struct {
+		prov string
+		want string
+	}{
+		{"github:owner/repo", TrustUntrusted},
+		{"github:issue", TrustUntrusted},
+		{"email:inbound", TrustUntrusted},
+		{"human", TrustTrusted},
+		{"human:matt", TrustTrusted},
+		{"local:agent", TrustPeer},
+		{"project:tillr/agent", TrustPeer},
+		{"", ""},
+	}
+	for _, tc := range tests {
+		if got := DefaultTrustForProvenance(tc.prov); got != tc.want {
+			t.Errorf("DefaultTrustForProvenance(%q) = %q, want %q", tc.prov, got, tc.want)
+		}
+	}
+
+	ghTicket := Ticket{
+		ID:             "T-1",
+		Project:        "p",
+		Reporter:       "github-sync",
+		ExternalRef:    &ExternalRef{Adapter: "github", Key: "o/r#1"},
+		Provenance:     "github:o/r",
+		LifecycleState: LifecycleQuarantined,
+	}
+	if ghTicket.EffectiveTrust() != TrustUntrusted {
+		t.Fatalf("EffectiveTrust = %q, want untrusted", ghTicket.EffectiveTrust())
+	}
+	if ghTicket.EffectiveSensitivity() != SensitivityPublic {
+		t.Fatalf("EffectiveSensitivity = %q, want public", ghTicket.EffectiveSensitivity())
+	}
+	if !ghTicket.IsQuarantined() {
+		t.Fatalf("expected IsQuarantined() = true")
+	}
+
+	peerTicket := Ticket{ID: "T-2", Project: "p", Reporter: "project:tillr/agent"}
+	if peerTicket.EffectiveTrust() != TrustPeer || peerTicket.EffectiveSensitivity() != SensitivityInternal {
+		t.Fatalf("peer defaults = trust:%q sensitivity:%q", peerTicket.EffectiveTrust(), peerTicket.EffectiveSensitivity())
+	}
+
+	// Backwards-compatible YAML/JSON omitempty when provenance fields are unset.
+	plainBytes, err := yaml.Marshal(peerTicket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"provenance:", "trust:", "sensitivity:", "source_ref:", "lifecycle_state:"} {
+		if strings.Contains(string(plainBytes), forbidden) {
+			t.Fatalf("expected omitempty for %s in YAML:\n%s", forbidden, string(plainBytes))
+		}
+	}
+
+	// Round-trip when set.
+	ghTicket.Trust = TrustUntrusted
+	ghTicket.Sensitivity = SensitivityPublic
+	ghTicket.SourceRef = "o/r#1"
+	rawYAML, err := yaml.Marshal(ghTicket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Ticket
+	if err := yaml.Unmarshal(rawYAML, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Provenance != "github:o/r" || decoded.Trust != TrustUntrusted || decoded.Sensitivity != SensitivityPublic || decoded.SourceRef != "o/r#1" || decoded.LifecycleState != LifecycleQuarantined {
+		t.Fatalf("YAML round-trip mismatch: %+v", decoded)
+	}
+
+	rawJSON, err := json.Marshal(Comment{
+		ID: "c1", TicketID: "T-1", Author: "github:alice",
+		Provenance: "github:o/r", Trust: TrustUntrusted, Sensitivity: SensitivityPublic,
+		SourceRef: "o/r#1", LifecycleState: LifecycleQuarantined,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decComment Comment
+	if err := json.Unmarshal(rawJSON, &decComment); err != nil {
+		t.Fatal(err)
+	}
+	if decComment.Provenance != "github:o/r" || decComment.EffectiveTrust() != TrustUntrusted || !decComment.IsQuarantined() {
+		t.Fatalf("Comment JSON round-trip mismatch: %+v", decComment)
+	}
+}
