@@ -997,8 +997,8 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	query = strings.TrimSpace(query)
-	if query == "" {
+	ftsQuery := formatFTS5Query(strings.TrimSpace(query))
+	if ftsQuery == "" {
 		tickets, err := idx.ListTickets(f)
 		if err != nil {
 			return nil, err
@@ -1011,7 +1011,6 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	}
 
 	where, args := buildFilterSQL(f, "t")
-	ftsQuery := formatFTS5Query(query)
 	allArgs := append([]any{ftsQuery}, args...)
 	// Stage 1 ranks and filters over narrow columns only (FTS rowid, ticket id, bm25), so the
 	// sort and LIMIT never touch wide ticket rows; tickets are joined by primary-key seek.
@@ -1836,13 +1835,19 @@ func (idx *Index) OutgoingCounts() (map[string][2]int, error) {
 }
 
 // formatFTS5Query safely quotes unquoted tokens containing FTS5 special characters
-// (such as hyphens in "yolo-jail" or "TILLR-14") while preserving quoted phrases and AND/OR/NOT.
+// (such as hyphens in "yolo-jail" or "TILLR-14") while preserving quoted phrases and
+// binary AND/OR/NOT operators that sit between non-operator terms.
 func formatFTS5Query(raw string) string {
-	raw = strings.TrimSpace(raw)
+	raw = strings.TrimSpace(strings.ReplaceAll(raw, "\x00", ""))
 	if raw == "" {
 		return ""
 	}
-	var out []string
+	type ftsToken struct {
+		text   string
+		quoted bool
+		isOp   bool
+	}
+	var toks []ftsToken
 	i := 0
 	for i < len(raw) {
 		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
@@ -1869,7 +1874,11 @@ func formatFTS5Query(raw string) string {
 			if len(tok) == 1 || tok[len(tok)-1] != '"' {
 				tok += `"`
 			}
-			out = append(out, tok)
+			// Skip empty quoted phrases ("") which FTS5 rejects as syntax errors.
+			if tok == `""` {
+				continue
+			}
+			toks = append(toks, ftsToken{text: tok, quoted: true})
 			continue
 		}
 		start := i
@@ -1877,15 +1886,32 @@ func formatFTS5Query(raw string) string {
 			i++
 		}
 		tok := raw[start:i]
-		if tok == "AND" || tok == "OR" || tok == "NOT" {
-			out = append(out, tok)
+		isOp := tok == "AND" || tok == "OR" || tok == "NOT"
+		toks = append(toks, ftsToken{text: tok, isOp: isOp})
+	}
+	if len(toks) == 0 {
+		return ""
+	}
+	out := make([]string, 0, len(toks))
+	for idx, t := range toks {
+		if t.quoted {
+			out = append(out, t.text)
 			continue
 		}
-		if needsFTS5Quote(tok) {
-			escaped := strings.ReplaceAll(tok, `"`, `""`)
+		if t.isOp {
+			if idx > 0 && idx < len(toks)-1 && !toks[idx-1].isOp && !toks[idx+1].isOp {
+				out = append(out, t.text)
+				continue
+			}
+			// Dangling or consecutive operator: quote as a literal term.
+			out = append(out, `"`+t.text+`"`)
+			continue
+		}
+		if t.text == "NEAR" || needsFTS5Quote(t.text) {
+			escaped := strings.ReplaceAll(t.text, `"`, `""`)
 			out = append(out, `"`+escaped+`"`)
 		} else {
-			out = append(out, tok)
+			out = append(out, t.text)
 		}
 	}
 	return strings.Join(out, " ")

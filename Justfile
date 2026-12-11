@@ -179,6 +179,16 @@ lint-ci:
 test *args:
     go test -race ./... {{args}}
 
+fuzz time="5s":
+    go test -run=^$ -fuzz=^FuzzParseTicketID$ -fuzztime={{time}} ./internal/model
+    go test -run=^$ -fuzz=^FuzzNormalizeAndValidateTopic$ -fuzztime={{time}} ./internal/model
+    go test -run=^$ -fuzz=^FuzzSplitFrontmatter$ -fuzztime={{time}} ./internal/store
+    go test -run=^$ -fuzz=^FuzzTicketMarkdownRoundTrip$ -fuzztime={{time}} ./internal/store
+    go test -run=^$ -fuzz=^FuzzFormatFTS5Query$ -fuzztime={{time}} ./internal/index
+    go test -run=^$ -fuzz=^FuzzHumanSessionCookie$ -fuzztime={{time}} ./internal/server
+    go test -run=^$ -fuzz=^FuzzParseListFilterAndSince$ -fuzztime={{time}} ./internal/server
+    go test -run=^$ -fuzz=^FuzzParseGitHubOutputs$ -fuzztime={{time}} ./internal/sync/github
+
 done: check-ci
     git status --short
 
