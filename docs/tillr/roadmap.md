@@ -23,3 +23,7 @@ This roadmap orders active design documents and companion build plans by milesto
 ## Milestone: CLI Ergonomics — Siding Filter Alias on `list` and `search`
 
 4. [Siding Filter Alias (`--siding`) for `flapboard list` and `flapboard search`](../design/cli-siding-filter-alias.md) ([build plan](../design/cli-siding-filter-alias-plan.md)) — adds repeatable `--siding` as a CLI alias for `--project` on `flapboard list` and `flapboard search` (rejecting conflicting `--project` + `--siding` together and documenting `--siding` in `--help`) so siding workflows are symmetric across `file`, `projects`, `list`, and `search`.
+
+## Milestone: CLI Ergonomics — Targeted `inbox` Command Hint and Briefing Clarity
+
+5. [Targeted `flapboard inbox` Unknown-Command Hint and Briefing Alignment](../design/inbox-command-hint.md) ([build plan](../design/inbox-command-hint-plan.md)) — adds a targeted unknown-command suggestion for `flapboard inbox` pointing to `flapboard attention --for <slug>` (pending attention) and `flapboard list --project inbox` (untargeted holding queue) without dumping full usage help, clarifies `briefing/flapboard.md` to name both workflows explicitly, and adds unit test coverage.
