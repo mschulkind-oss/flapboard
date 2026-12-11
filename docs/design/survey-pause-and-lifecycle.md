@@ -16,7 +16,7 @@ owner: mschulkind
 
 **Needs your ruling:** None (every decision in [§8](#8-decision-ledger) is a settled designer or operator-request decision that the owner may overturn).
 
-**Reads with:** [`survey-pause-and-lifecycle-plan.md`](./survey-pause-and-lifecycle-plan.md) (companion build plan for [§2](#2-general-paused-status-managed-boards) and [§3](#3-survey-lifecycle-fields--resume--reping-semantics)), [`surveys-ux.md`](./surveys-ux.md) (fleet survey UI and CLI overview), and [`agent-attention-and-duty.md`](./agent-attention-and-duty.md) (attention [watermark](./agent-attention-and-duty.md#vocabulary) and `survey_requested` rules).
+**Reads with:** [`survey-pause-and-lifecycle-plan.md`](./survey-pause-and-lifecycle-plan.md) (companion build plan for [§2](#2-general-paused-status-managed-boards)–[§4](#4-survey-cli-sugar-flapboard-survey)), [`surveys-ux.md`](./surveys-ux.md) (fleet survey UI and CLI overview), and [`agent-attention-and-duty.md`](./agent-attention-and-duty.md) (attention [watermark](./agent-attention-and-duty.md#vocabulary) and `survey_requested` rules).
 
 ---
 

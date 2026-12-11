@@ -3,15 +3,16 @@ status: accepted
 stage: DECIDED
 owner: mschulkind
 planning-actions: none
+next: "Execute Task sp2-1 against internal/cli/cli.go and internal/cli/cli_test.go"
 depends-on:
   - ./survey-pause-and-lifecycle.md
 ---
 
-# Survey Pause, Lifecycle Fields, and `/surveys` Paused Tab — Companion Build Plan
+# Survey Pause, Lifecycle Fields, `/surveys` Paused Tab, and `flapboard survey` CLI Verbs — Companion Build Plan
 
-**Status:** 2026-12-11. Completed against `9ec5836` (Tasks `sp1-1` through `sp1-4` shipped in `072faa2`, `e2b5bef`, `c58bc69`, and `1a06fd1`).
+**Status:** 2026-12-11. Slice 1 (Tasks `sp1-1` through `sp1-4`, covering [§2](./survey-pause-and-lifecycle.md#2-general-paused-status-managed-boards)–[§3](./survey-pause-and-lifecycle.md#3-survey-lifecycle-fields--resume--reping-semantics)) shipped in `072faa2`, `e2b5bef`, `c58bc69`, and `1a06fd1`. Slice 2 (Task `sp2-1`, covering [§4](./survey-pause-and-lifecycle.md#4-survey-cli-sugar-flapboard-survey)) is ready to build against `d4ac466`.
 
-> **Precedence.** [`survey-pause-and-lifecycle.md`](./survey-pause-and-lifecycle.md) ([§2](./survey-pause-and-lifecycle.md#2-general-paused-status-managed-boards), [§3](./survey-pause-and-lifecycle.md#3-survey-lifecycle-fields--resume--reping-semantics), [§5](./survey-pause-and-lifecycle.md#5-safe-client--server-transitions)) owns all behavioral decisions, invariants, and state transitions. The tree wins on cosmetic fact; this plan is advice and is the first thing to be wrong.
+> **Precedence.** [`survey-pause-and-lifecycle.md`](./survey-pause-and-lifecycle.md) ([§2](./survey-pause-and-lifecycle.md#2-general-paused-status-managed-boards)–[§5](./survey-pause-and-lifecycle.md#5-safe-client--server-transitions)) owns all behavioral decisions, invariants, and state transitions. The tree wins on cosmetic fact; this plan is advice and is the first thing to be wrong.
 
 ---
 
@@ -40,7 +41,12 @@ This slice implements [§2](./survey-pause-and-lifecycle.md#2-general-paused-sta
    - Preserve 100% backwards compatibility with legacy `ticket.md` files and older HTTP payloads omitting the new fields.
    - Add unit, index, hub, HTTP, and Web UI tests covering every new behavior, and pass `just check-fast`.
 
-**Out of scope for this slice:** `flapboard survey` CLI subcommands (`pause`, `resume`, `publish`, `skip`, `--draft`, `--follow-up`, `--exclude`) in [§4](./survey-pause-and-lifecycle.md#4-survey-cli-sugar-flapboard-survey).
+**Slice 2 (Task `sp2-1`, queued for [§4](./survey-pause-and-lifecycle.md#4-survey-cli-sugar-flapboard-survey)):**
+6. **Survey CLI Verbs & Creation Flags (`internal/cli`):**
+   - In `internal/cli/cli.go` (`cmdSurvey`), dispatch to lifecycle subcommands only when `len(args) > 0` and `args[0]` matches `pause`, `resume`, `publish`, or `skip`, preserving 100% backwards compatibility for existing `flapboard survey --title ...` invocations.
+   - Implement `pause <ID>`, `resume <ID> [--reping] [--reping-target <slug>...]`, `publish <ID>`, and `skip <ID> <slug>...`, accepting `--url`, `--token`, `--as`, and `--json` before or after positional arguments.
+   - Support `--draft`, `--follow-up <ID>` (fetching `GET /v1/tickets/{id}` to copy non-excluded targets when no explicit `--to`/`--to-topic`/`--to-all` is given, and sending `follow_up_of`), and `--exclude <slug>` (sending `excluded_targets`) on `flapboard survey` creation.
+   - Add comprehensive CLI tests in `internal/cli/cli_test.go` and verify `just check-fast` passes.
 
 ---
 
@@ -61,9 +67,16 @@ internal/web/embed.go                # SurveysData.PausedCount, SurveyProgress/B
 internal/web/embed_test.go           # RenderSurveys tests for Paused tab, PAUSED/DRAFT badges, Skipped chips
 internal/web/templates/surveys.html  # Paused tab, PAUSED/DRAFT badge, skipped chips
 internal/web/static/style.css        # .status-paused, .pill-draft, .chip-skipped styles
+internal/cli/cli.go                  # Slice 2 (sp2-1): cmdSurvey (~L1554), printUsage (~L154), survey lifecycle subcommands & creation flags
+internal/cli/cli_test.go             # Slice 2 (sp2-1): CLI tests alongside TestCLISurveyTargetingWakeScorecardAndWebUI (~L1713)
 ```
 
 ### Reuse and Traps
+
+- **Reuse `parseVariadicFlags`, `newClientWithStderr`, `writeIndentedJSON`, and `stringSlice` (`internal/cli/cli.go:43, 1589, 1633, 2571`):** Use `parseVariadicFlags` (as in `cmdAck`) so `--url`, `--token`, `--as`, and `--json` work before or after positional arguments on `pause`, `resume`, `publish`, and `skip`. Use `newClientWithStderr` so auth fallback warnings route to `stderr` in tests.
+- **Reuse `model.TicketDetail` (`internal/model/model.go:458`) for `--follow-up <ID>`:** `GET /v1/tickets/{id}` returns `model.TicketDetail` with embedded `model.Ticket` (top-level `targets` and `excluded_targets`). Compute `targets` minus `excluded_targets` using case-insensitive trimmed comparison, and return a clear error when no non-excluded targets remain and no explicit `--to`/`--to-topic`/`--to-all` was given.
+- **Trap (comma-separated repeatable flags):** `stringSlice.Set` (`internal/cli/cli.go:46`) appends raw flag values without splitting commas. Split comma-separated entries (and trim whitespace, skipping empty entries) for `--reping-target`, `--exclude`, and `skip <ID> <slug>...` so both repeatable flags and comma-separated values work uniformly.
+- **Trap (`cmdSurvey` backwards compatibility):** Dispatch subcommands strictly when `len(args) > 0` and `args[0]` is one of `"pause"`, `"resume"`, `"publish"`, or `"skip"`. Any other leading argument (such as `--title`, `-title`, or `-h`) must stay on the existing creation path untouched.
 
 - **Trap (`schema_version` test):** Bumping `targetSchemaVersion` from `"13"` to `"14"` in `internal/index/index.go` requires updating the assertion at `internal/index/index_test.go:621` (which currently asserts `ver == "13"`). Also verify every `SELECT` query that feeds `scanTicket` selects the exact same column list (`ticketSelectCols`).
 - **Trap (`handleWebIndex` draft leak):** `handleWebIndex` (`internal/server/server.go:1598`) calls `s.hub.ListSurveys([]string{"open", "triaged", "in_progress", "needs_info"}, 50)`. Because a draft survey may have `status: in_progress` or `open`, filter out `tk.Draft` when building `activeSurveyTickets` / `activeSurveys` and `sidebar.ActiveSurveyCount` so draft surveys never leak onto `/` or the sidebar badge.
@@ -114,6 +127,39 @@ internal/web/static/style.css        # .status-paused, .pill-draft, .chip-skippe
   - **c2:** `internal/web/embed.go`, `internal/web/templates/surveys.html`, and `internal/web/static/style.css` add `SurveysData.PausedCount`, the **Paused** tab with count, `PAUSED` / `DRAFT` badges, optional skipped-target chips, and `.status-paused` / `.pill-draft` / `.chip-skipped` styles.
   - **c3:** Tests in `internal/web/embed_test.go` and `internal/server/server_test.go` verify `/surveys?status=active|paused|completed|all`, `ActiveSurveyCount` excluding `paused`/`draft`, `/` strip exclusion, and rendered badges/tabs.
 
+### Task sp2-1: Add `flapboard survey` lifecycle subcommands (`pause`, `resume`, `publish`, `skip`) and creation flags (`--draft`, `--follow-up`, `--exclude`)
+
+- **After:** sp1-4
+- **Seat:** build
+- **Waits on questions:** none
+- **Settled (do not re-open):**
+  - Dispatch lifecycle subcommands in `cmdSurvey` (`internal/cli/cli.go:1554`) only when `len(args) > 0` and `args[0]` is `"pause"`, `"resume"`, `"publish"`, or `"skip"`; keep all other invocations (including existing `flapboard survey --title ...`) 100% backwards-compatible.
+  - Each subcommand accepts `--url`, `--token`, `--as`, and `--json` before or after positional arguments, and returns a usage error on missing required positional arguments or unexpected extra positional arguments.
+  - `flapboard survey pause <ID>` sends `PATCH /v1/tickets/{id}` with `{"status": "paused"}`.
+  - `flapboard survey resume <ID> [--reping] [--reping-target <slug>...]` sends `PATCH /v1/tickets/{id}` with `{"status": "in_progress"}`, adding `"reping": true` when `--reping` is set and `"reping_targets": [...]` when `--reping-target` is provided (repeatable or comma-separated).
+  - `flapboard survey publish <ID>` sends `PATCH /v1/tickets/{id}` with `{"draft": false, "status": "in_progress"}`.
+  - `flapboard survey skip <ID> <slug>...` requires `<ID>` and at least one `<slug>` (splitting comma-separated values) and sends `PATCH /v1/tickets/{id}` with `{"add_excluded_targets": [...]}`.
+  - On `flapboard survey` creation: `--draft` sends `"draft": true`; `--exclude <slug>` (repeatable or comma-separated) sends `"excluded_targets": [...]`; `--follow-up <ID>` sends `"follow_up_of": <ID>` and, when no `--to`/`--to-topic`/`--to-all` is given, fetches `GET /v1/tickets/{id}` (`model.TicketDetail`), filters `targets` minus `excluded_targets` (case-insensitive), sends the remaining list as `"targets"`, and returns a clear error if none remain.
+- **Preconditions:** Worktree clean on the lane branch; `cmdSurvey` (`internal/cli/cli.go:1554`) and `TestCLISurveyTargetingWakeScorecardAndWebUI` (`internal/cli/cli_test.go:1713`) match the map above.
+- **Tests first:** Add CLI tests in `internal/cli/cli_test.go` covering:
+  1. `flapboard survey --draft`, `--exclude` (repeatable and comma-separated), and `--follow-up <ID>` (inheriting non-excluded targets when no `--to`/`--to-topic`/`--to-all` is given, honoring explicit selectors when provided, and failing clearly when all parent targets are excluded).
+  2. `flapboard survey pause <ID>`, `publish <ID>`, `resume <ID>` (plain, `--reping`, and `--reping-target`), and `skip <ID> <slug>...` (including flags before/after positionals, `--json` output, and usage errors for missing/extra arguments).
+  3. Backwards compatibility for existing `flapboard survey --title ... --to ...` invocations (`TestCLISurveyTargetingWakeScorecardAndWebUI`).
+  - Red command: `go test -timeout 60s -run TestCLISurvey ./internal/cli/...`
+- **Change:**
+  - `internal/cli/cli.go`: update `cmdSurvey` (`~L1554`) to dispatch `pause`, `resume`, `publish`, and `skip` helpers, add `--draft`, `--follow-up`, and `--exclude` creation flags, and update the `survey` summary line in `printUsage` (`~L154`).
+  - `internal/cli/cli_test.go`: add comprehensive CLI tests for all four subcommands, creation flags, error cases, and backwards compatibility.
+- **Gates:**
+  - `go test -timeout 60s -run TestCLISurvey ./internal/cli/...`
+  - `go test -timeout 60s ./internal/cli/...`
+  - `just check-fast`
+- **Fences:** Touch only `internal/cli/cli.go` and `internal/cli/cli_test.go` (do not edit model, index, hub, server, or web UI files).
+- **Commit message:** `feat(cli): add flapboard survey pause, resume, publish, skip, --draft, --follow-up, and --exclude`
+- **Criteria:**
+  - **c1:** `cmdSurvey` in `internal/cli/cli.go` supports `pause`, `resume` (with `--reping` and `--reping-target`), `publish`, and `skip` while preserving 100% backwards compatibility for existing `flapboard survey --title ...` invocations.
+  - **c2:** `flapboard survey` creation supports `--draft`, `--follow-up <ID>` (copying non-excluded targets from `<ID>` when no `--to`/`--to-topic`/`--to-all` is given and setting `follow_up_of`), and `--exclude <slug>` (sending `excluded_targets`).
+  - **c3:** Comprehensive CLI tests in `internal/cli/cli_test.go` cover all subcommands, creation flags, error paths, and backwards compatibility, and `just check-fast` passes.
+
 ---
 
 ## 3. Verification Commands
@@ -121,6 +167,6 @@ internal/web/static/style.css        # .status-paused, .pill-draft, .chip-skippe
 Run targeted package tests during implementation and `just check-fast` before landing:
 
 ```bash
-go test -timeout 60s ./internal/model/... ./internal/index/... ./internal/hub/... ./internal/server/... ./internal/web/...
+go test -timeout 60s ./internal/model/... ./internal/index/... ./internal/hub/... ./internal/server/... ./internal/web/... ./internal/cli/...
 just check-fast
 ```
