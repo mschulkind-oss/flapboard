@@ -27,3 +27,7 @@ This roadmap orders active design documents and companion build plans by milesto
 ## Milestone: CLI Ergonomics — Targeted `inbox` Command Hint and Briefing Clarity
 
 5. [Targeted `flapboard inbox` Unknown-Command Hint and Briefing Alignment](../design/inbox-command-hint.md) ([build plan](../design/inbox-command-hint-plan.md)) — adds a targeted unknown-command suggestion for `flapboard inbox` pointing to `flapboard attention --for <slug>` (pending attention) and `flapboard list --project inbox` (untargeted holding queue) without dumping full usage help, clarifies `briefing/flapboard.md` to name both workflows explicitly, and adds unit test coverage.
+
+## Milestone: Client Auth — Host/Jail Proxy Auth and Missing Token File Fallback
+
+6. [Host/Jail Client Auth Without Mounted Token Files (`FLAPBOARD_AUTH=proxy` and Missing `FLAPBOARD_TOKEN_FILE` Fallback)](../design/client-auth-without-token-file.md) ([build plan](../design/client-auth-without-token-file-plan.md)) — supports explicit `FLAPBOARD_AUTH=proxy` mode (skipping local token files, omitting the `Authorization` header, and treating `GET /v1/projects` `200 OK` as healthy in `flapboard doctor --client`), adds missing-`FLAPBOARD_TOKEN_FILE` fallback to `~/.config/flapboard/token` and `config.yaml` `tokens` with a concise `stderr` warning and actionable no-token error, and covers all modes in `internal/cli/cli_test.go`.
