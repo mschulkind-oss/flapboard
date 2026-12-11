@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -37,6 +38,22 @@ type Config struct {
 	Tokens            []TokenEntry             `yaml:"tokens,omitempty"`
 	Projects          map[string]ProjectConfig `yaml:"projects,omitempty"`
 	WebAuth           WebAuthConfig            `yaml:"web_auth,omitempty"`
+	GitHubUpstream    GitHubUpstreamConfig     `yaml:"github_upstream,omitempty"`
+}
+
+// GitHubUpstreamConfig configures optional human-gated GitHub issue creation from Sidings.
+// Disabled by default (enabled: false).
+type GitHubUpstreamConfig struct {
+	Enabled           bool  `yaml:"enabled,omitempty"`
+	AllowSelfFeedback *bool `yaml:"allow_self_feedback,omitempty"`
+}
+
+// EffectiveAllowSelfFeedback reports whether self-feedback to Flapboard is allowed (default true).
+func (g GitHubUpstreamConfig) EffectiveAllowSelfFeedback() bool {
+	if g.AllowSelfFeedback == nil {
+		return true
+	}
+	return *g.AllowSelfFeedback
 }
 
 // WebAuthConfig configures optional read authentication for the embedded Web UI.
@@ -273,6 +290,141 @@ func Load(configPath string) (*Config, error) {
 		}
 	}
 	return &cfg, nil
+}
+
+// EnableGitHubUpstream atomically sets github_upstream.enabled: true in configPath
+// via temp-file + rename (0600) while preserving existing fields and comments, then
+// reloads and returns the updated Config.
+func EnableGitHubUpstream(configPath string) (*Config, error) {
+	if configPath == "" {
+		var err error
+		configPath, err = DefaultConfigPath()
+		if err != nil {
+			return nil, err
+		}
+	}
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", configPath, err)
+	}
+
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", configPath, err)
+	}
+
+	if doc.Kind == 0 {
+		doc = yaml.Node{
+			Kind: yaml.DocumentNode,
+			Content: []*yaml.Node{
+				{Kind: yaml.MappingNode},
+			},
+		}
+	} else if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return nil, fmt.Errorf("parse config %s: unexpected YAML document structure", configPath)
+	}
+
+	root := doc.Content[0]
+	if root.Kind == yaml.ScalarNode && root.Tag == "!!null" {
+		root.Kind = yaml.MappingNode
+		root.Tag = "!!map"
+		root.Value = ""
+		root.Content = nil
+	} else if root.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("parse config %s: top-level YAML value must be a mapping", configPath)
+	}
+
+	var guNode *yaml.Node
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "github_upstream" {
+			guNode = root.Content[i+1]
+			break
+		}
+	}
+	if guNode == nil {
+		guNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		root.Content = append(root.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "github_upstream"},
+			guNode,
+		)
+	} else if guNode.Kind == yaml.ScalarNode && guNode.Tag == "!!null" {
+		guNode.Kind = yaml.MappingNode
+		guNode.Tag = "!!map"
+		guNode.Value = ""
+		guNode.Content = nil
+	} else if guNode.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("parse config %s: github_upstream must be a mapping", configPath)
+	}
+
+	updated := false
+	for i := 0; i+1 < len(guNode.Content); i += 2 {
+		if guNode.Content[i].Value == "enabled" {
+			val := guNode.Content[i+1]
+			val.Kind = yaml.ScalarNode
+			val.Tag = "!!bool"
+			val.Value = "true"
+			val.Style = 0
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		guNode.Content = append(guNode.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "enabled"},
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"},
+		)
+	}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return nil, fmt.Errorf("encode config %s: %w", configPath, err)
+	}
+	if err := enc.Close(); err != nil {
+		return nil, fmt.Errorf("close yaml encoder for %s: %w", configPath, err)
+	}
+
+	if err := writeFileAtomic(configPath, buf.Bytes(), 0o600); err != nil {
+		return nil, fmt.Errorf("write config %s: %w", configPath, err)
+	}
+	return Load(configPath)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	cleanup = false
+	return nil
 }
 
 // EffectiveBindAddrs returns the configured bind addresses in priority order:

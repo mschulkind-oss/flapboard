@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -379,12 +380,148 @@ tokens:
 		if err := emptyProjects.ValidateTokens(); err == nil {
 			t.Error("expected error for whitespace-only projects")
 		}
-		disallowed := &Config{
+		if disallowed := (&Config{
 			AllowProjects: []string{"alpha"},
 			Tokens:        []TokenEntry{{Name: "other", Value: "v", Project: "beta"}},
-		}
-		if err := disallowed.ValidateTokens(); err == nil {
+		}); disallowed.ValidateTokens() == nil {
 			t.Error("expected error for project outside allow_projects")
+		}
+	})
+}
+
+func TestGitHubUpstreamConfigDefaults(t *testing.T) {
+	t.Run("defaults when omitted", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		yamlBody := `bind_addr: 127.0.0.1:8311
+store_dir: store
+db_path: flapboard.db
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if loaded.GitHubUpstream.Enabled {
+			t.Fatal("expected GitHubUpstream.Enabled to default to false")
+		}
+		if !loaded.GitHubUpstream.EffectiveAllowSelfFeedback() {
+			t.Fatal("expected GitHubUpstream.EffectiveAllowSelfFeedback() to default to true")
+		}
+	})
+
+	t.Run("explicit allow_self_feedback false", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		yamlBody := `bind_addr: 127.0.0.1:8311
+store_dir: store
+db_path: flapboard.db
+github_upstream:
+  enabled: true
+  allow_self_feedback: false
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !loaded.GitHubUpstream.Enabled {
+			t.Fatal("expected GitHubUpstream.Enabled = true")
+		}
+		if loaded.GitHubUpstream.EffectiveAllowSelfFeedback() {
+			t.Fatal("expected GitHubUpstream.EffectiveAllowSelfFeedback() = false")
+		}
+	})
+}
+
+func TestEnableGitHubUpstreamRoundTrip(t *testing.T) {
+	t.Run("adds github_upstream block preserving comments and fields", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		yamlBody := `# host configuration
+bind_addr: 127.0.0.1:8311
+store_dir: store
+db_path: flapboard.db
+allow_projects:
+  - tillr
+tokens:
+  - name: default
+    file: token
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		cfg, err := EnableGitHubUpstream(cfgPath)
+		if err != nil {
+			t.Fatalf("EnableGitHubUpstream: %v", err)
+		}
+		if !cfg.GitHubUpstream.Enabled {
+			t.Fatal("expected GitHubUpstream.Enabled = true")
+		}
+		if !cfg.GitHubUpstream.EffectiveAllowSelfFeedback() {
+			t.Fatal("expected EffectiveAllowSelfFeedback() = true")
+		}
+		if cfg.BindAddr != "127.0.0.1:8311" || !reflect.DeepEqual(cfg.AllowProjects, []string{"tillr"}) {
+			t.Fatalf("existing fields clobbered: %+v", cfg)
+		}
+
+		info, err := os.Stat(cfgPath)
+		if err != nil {
+			t.Fatalf("stat config: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("config perms = %o, want 0600", perm)
+		}
+
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("read config: %v", err)
+		}
+		rawStr := string(raw)
+		if !strings.Contains(rawStr, "# host configuration") {
+			t.Fatalf("expected comment to be preserved, got:\n%s", rawStr)
+		}
+		if !strings.Contains(rawStr, "store_dir: store") {
+			t.Fatalf("expected relative store_dir to be preserved, got:\n%s", rawStr)
+		}
+	})
+
+	t.Run("updates existing github_upstream block without clobbering allow_self_feedback", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		yamlBody := `bind_addr: 127.0.0.1:8311
+store_dir: store
+db_path: flapboard.db
+github_upstream:
+  enabled: false
+  allow_self_feedback: false
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		cfg, err := EnableGitHubUpstream(cfgPath)
+		if err != nil {
+			t.Fatalf("EnableGitHubUpstream: %v", err)
+		}
+		if !cfg.GitHubUpstream.Enabled {
+			t.Fatal("expected GitHubUpstream.Enabled = true")
+		}
+		if cfg.GitHubUpstream.EffectiveAllowSelfFeedback() {
+			t.Fatal("expected EffectiveAllowSelfFeedback() to stay false")
+		}
+
+		reloaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load after enable: %v", err)
+		}
+		if !reloaded.GitHubUpstream.Enabled || reloaded.GitHubUpstream.EffectiveAllowSelfFeedback() {
+			t.Fatalf("reloaded GitHubUpstream = %+v", reloaded.GitHubUpstream)
 		}
 	})
 }

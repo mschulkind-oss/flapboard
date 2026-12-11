@@ -1822,3 +1822,72 @@ func TestAddCommentAutoPublishAcquiresOutboxLock(t *testing.T) {
 		t.Fatalf("publisher calls = %d, want 1", pubCalls)
 	}
 }
+
+func TestCreateTicketPersistsRepoOnExistingSiding(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	// Create an existing siding without a repo.
+	if _, _, err := h.AdoptProject(AdoptProjectInput{
+		Slug:  "upstream-lib",
+		Type:  model.BoardTypeExternal,
+		Actor: "human",
+	}); err != nil {
+		t.Fatalf("AdoptProject siding: %v", err)
+	}
+
+	// Filing into the existing siding with Repo set persists Repo onto project.yaml and index.
+	if _, _, err := h.CreateTicket(CreateTicketInput{
+		Project:   "upstream-lib",
+		BoardType: "siding",
+		Repo:      "owner/upstream-lib",
+		Kind:      "bug",
+		Title:     "Crash on startup",
+		Actor:     "human",
+	}); err != nil {
+		t.Fatalf("CreateTicket with repo: %v", err)
+	}
+
+	storeProj, err := st.GetProject("upstream-lib")
+	if err != nil {
+		t.Fatalf("store.GetProject: %v", err)
+	}
+	if storeProj.Repo != "owner/upstream-lib" {
+		t.Fatalf("storeProj.Repo = %q, want owner/upstream-lib", storeProj.Repo)
+	}
+
+	// Filing again with a different Repo must not overwrite the already-set Repo.
+	if _, _, err := h.CreateTicket(CreateTicketInput{
+		Project:   "upstream-lib",
+		BoardType: "siding",
+		Repo:      "other/repo",
+		Kind:      "bug",
+		Title:     "Another bug",
+		Actor:     "human",
+	}); err != nil {
+		t.Fatalf("CreateTicket second: %v", err)
+	}
+	projAfter, err := st.GetProject("upstream-lib")
+	if err != nil {
+		t.Fatalf("store.GetProject after: %v", err)
+	}
+	if projAfter.Repo != "owner/upstream-lib" {
+		t.Fatalf("projAfter.Repo = %q, want owner/upstream-lib (not overwritten)", projAfter.Repo)
+	}
+}

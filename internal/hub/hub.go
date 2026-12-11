@@ -318,6 +318,18 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
+	if proj.EffectiveType() == model.BoardTypeExternal && strings.TrimSpace(proj.Repo) == "" {
+		if repo := strings.TrimSpace(in.Repo); repo != "" {
+			updatedProj, uerr := h.UpdateProject(proj.Slug, UpdateProjectInput{
+				Repo:  &repo,
+				Actor: in.Actor,
+			})
+			if uerr != nil {
+				return model.Ticket{}, false, uerr
+			}
+			proj = updatedProj
+		}
+	}
 	allowedKinds := h.allowedKindsFor(proj)
 	if in.Kind == "" {
 		in.Kind = allowedKinds[0]
