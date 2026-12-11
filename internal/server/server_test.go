@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -3549,4 +3550,82 @@ func TestWebUISendFeedbackAndSelfFeedbackIsolation(t *testing.T) {
 	if disResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("POST /ui/feedback with allow_self_feedback=false = %d, want 403", disResp.StatusCode)
 	}
+}
+
+func TestAttentionAfterSeqEpochReset(t *testing.T) {
+	ts, token, h := newTestServer(t, false)
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "tillr", Kind: "bug", Title: "pending", Actor: "project:other/agent"}); err != nil {
+		t.Fatal(err)
+	}
+	head, _ := h.HeadSeq()
+	get := func(after string) map[string]any {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/attention?for=tillr&after_seq="+after, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("status %d: %s", resp.StatusCode, raw)
+		}
+		return decodeJSONMap(t, raw)
+	}
+	n := func(m map[string]any) int { return len(m["items"].([]any)) }
+
+	// Bare cursor beyond head: epoch reset, pending items kept; epoch is reported.
+	m := get("145")
+	if n(m) != 1 || m["epoch"] != h.Epoch() {
+		t.Fatalf("bare 145: %v", m)
+	}
+	// Epoch mismatch: kept even when seq is within head.
+	if m := get(fmt.Sprintf("old-epoch:%d", head)); n(m) != 1 {
+		t.Fatalf("mismatch: %v", m)
+	}
+	// Matching epoch and seq at head: filtered as before.
+	if m := get(fmt.Sprintf("%s:%d", h.Epoch(), head)); n(m) != 0 {
+		t.Fatalf("matching epoch: %v", m)
+	}
+	// Bare cursor at head: filtered as before.
+	if m := get(fmt.Sprintf("%d", head)); n(m) != 0 {
+		t.Fatalf("bare head: %v", m)
+	}
+}
+
+func TestEventsBareSinceBeyondHeadReplaysNewEpoch(t *testing.T) {
+	ts, token, h := newTestServer(t, false)
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "tillr", Kind: "bug", Title: "new epoch", Actor: "project:other/agent"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events?since=145", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	sc := bufio.NewScanner(resp.Body)
+	var sawResync, sawReplay bool
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "event: resync_required" {
+			sawResync = true
+		}
+		if strings.HasPrefix(line, "id: ") {
+			sawReplay = true
+		}
+		if sawResync && sawReplay {
+			return
+		}
+	}
+	t.Fatalf("resync=%v replay=%v err=%v", sawResync, sawReplay, sc.Err())
 }

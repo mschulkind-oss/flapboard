@@ -1764,6 +1764,13 @@ func (h *Hub) Subscribe(ctx context.Context, f index.EventFilter, sinceEpoch str
 			resyncRequired = true
 			maxReplayedSeq = headSeq
 		} else {
+			if sinceEpoch == "" && sinceSeq > headSeq {
+				// Bare cursor beyond the current head: the hub was rebuilt/restarted into a
+				// new epoch, so replay from 0 instead of silently dropping events 1..sinceSeq.
+				resyncRequired = true
+				sinceSeq = 0
+				maxReplayedSeq = 0
+			}
 			replay, err = h.index.EventsSince(sinceSeq, f)
 			if err != nil {
 				h.bus.Unsub(rawCh, eventTopic)

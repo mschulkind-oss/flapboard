@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -2507,7 +2508,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
 	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'")
-	afterSeq := fs.Int64("after-seq", 0, "skip attention items and events at or below this event seq (prevents parallel ack/update + re-arm bounce)")
+	afterSeqRaw := fs.String("after-seq", "", "skip attention items and events at or below this cursor '<epoch>:<seq>' or '<seq>' (prevents parallel ack/update + re-arm bounce)")
 	once := fs.Bool("once", false, "exit after first matching event or pending attention item")
 	all := fs.Bool("all", false, "allow unscoped watch across all projects")
 	includeSelf := fs.Bool("include-self", false, "with --for, also emit events authored by your own duty projects")
@@ -2524,6 +2525,19 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	fs.Var(&excludeActors, "exclude-actor", "exclude events authored by actor (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	var afterEpoch string
+	var afterSeq int64
+	if raw := strings.TrimSpace(*afterSeqRaw); raw != "" {
+		if i := strings.Index(raw, ":"); i >= 0 {
+			afterEpoch, raw = raw[:i], raw[i+1:]
+		}
+		n, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil || n < 0 {
+			return fmt.Errorf("invalid --after-seq %q: want '<epoch>:<seq>' or '<seq>'", *afterSeqRaw)
+		}
+		afterSeq = n
 	}
 
 	dutyProjs := parseForProjects(forProjs)
@@ -2572,8 +2586,12 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	defer stop()
 
 	effectiveSince := strings.TrimSpace(*since)
-	if effectiveSince == "" && *afterSeq > 0 {
-		effectiveSince = fmt.Sprintf("%d", *afterSeq)
+	if effectiveSince == "" && afterSeq > 0 {
+		if afterEpoch != "" {
+			effectiveSince = fmt.Sprintf("%s:%d", afterEpoch, afterSeq)
+		} else {
+			effectiveSince = fmt.Sprintf("%d", afterSeq)
+		}
 	}
 	return watchStream(ctx, watchConfig{
 		client:         c,
@@ -2581,7 +2599,9 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		query:          q,
 		excludeActors:  excludeActors,
 		since:          effectiveSince,
-		afterSeq:       *afterSeq,
+		afterSeq:       afterSeq,
+		afterEpoch:     afterEpoch,
+		stderr:         stderr,
 		once:           *once,
 		asJSON:         *asJSON,
 		initialBackoff: 250 * time.Millisecond,
@@ -2596,6 +2616,8 @@ type watchConfig struct {
 	excludeActors  []string
 	since          string
 	afterSeq       int64
+	afterEpoch     string // optional epoch half of an '<epoch>:<seq>' --after-seq cursor
+	stderr         io.Writer
 	once           bool
 	asJSON         bool
 	initialBackoff time.Duration
@@ -2655,7 +2677,11 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 				aq.Add("for", p)
 			}
 			if cfg.afterSeq > 0 {
-				aq.Set("after_seq", fmt.Sprintf("%d", cfg.afterSeq))
+				if cfg.afterEpoch != "" {
+					aq.Set("after_seq", fmt.Sprintf("%s:%d", cfg.afterEpoch, cfg.afterSeq))
+				} else {
+					aq.Set("after_seq", fmt.Sprintf("%d", cfg.afterSeq))
+				}
 			}
 			attReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.client.baseURL+"/v1/attention?"+aq.Encode(), nil)
 			if err != nil {
@@ -2696,12 +2722,17 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			}
 			var parsed struct {
 				Items []model.AttentionItem `json:"items"`
+				Epoch string                `json:"epoch"`
 			}
-			if err := json.Unmarshal(attBody, &parsed); err == nil && len(parsed.Items) > 0 {
+			if err = json.Unmarshal(attBody, &parsed); err == nil && cfg.afterEpoch != "" && parsed.Epoch != "" && parsed.Epoch != cfg.afterEpoch && cfg.stderr != nil {
+				_, _ = fmt.Fprintf(cfg.stderr, "flapboard watch: epoch mismatch (cursor epoch %s, server epoch %s); cursor treated as reset\n", cfg.afterEpoch, parsed.Epoch)
+			}
+			if err == nil && len(parsed.Items) > 0 {
 				for _, it := range parsed.Items {
 					if cfg.asJSON {
 						ev := map[string]any{
 							"type":              "attention.pending",
+							"epoch":             parsed.Epoch,
 							"seq":               it.LatestSeq,
 							"for_project":       it.ForProject,
 							"reason":            it.Reason,

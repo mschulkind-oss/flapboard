@@ -2039,3 +2039,54 @@ func TestHubUpstreamTicket(t *testing.T) {
 		t.Fatalf("fbUpdated.ExternalRef = %+v", fbUpdated.ExternalRef)
 	}
 }
+
+func TestSubscribeBareCursorBeyondHeadIsEpochReset(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "tillr"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "tillr", Kind: "bug", Title: "new epoch ticket", Actor: "x/agent"}); err != nil {
+		t.Fatal(err)
+	}
+	head, err := h.HeadSeq()
+	if err != nil || head < 1 || head >= 145 {
+		t.Fatalf("head=%d err=%v", head, err)
+	}
+
+	// Watcher armed with a stale bare cursor 145 from the previous (longer) epoch.
+	sub, err := h.Subscribe(context.Background(), index.EventFilter{}, "", 145, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Cancel()
+	if !sub.ResyncRequired {
+		t.Fatal("expected ResyncRequired for bare cursor beyond head")
+	}
+	if int64(len(sub.Replay)) != head || sub.Replay[0].Seq != 1 {
+		t.Fatalf("expected replay of events 1..%d, got %d events", head, len(sub.Replay))
+	}
+
+	// A bare cursor at or below head keeps normal behavior.
+	sub2, err := h.Subscribe(context.Background(), index.EventFilter{}, "", head, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub2.Cancel()
+	if sub2.ResyncRequired || len(sub2.Replay) != 0 {
+		t.Fatalf("unexpected resync/replay at head: %+v", sub2)
+	}
+}

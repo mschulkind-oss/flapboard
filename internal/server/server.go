@@ -1253,14 +1253,16 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	}
 	incResolved := q.Get("include_resolved") == "1" || strings.EqualFold(q.Get("include_resolved"), "true")
 	var afterSeq int64
+	var afterEpoch string
 	if rawAfter := strings.TrimSpace(q.Get("after_seq")); rawAfter != "" {
-		n, err := strconv.ParseInt(rawAfter, 10, 64)
-		if err != nil || n < 0 {
+		epoch, n, _, err := parseSince(rawAfter)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_after_seq", fmt.Sprintf("invalid after_seq %q", rawAfter))
 			return
 		}
-		afterSeq = n
+		afterSeq, afterEpoch = n, epoch
 	}
+	curEpoch := s.hub.Epoch()
 	items, err := s.hub.ListAttention(forProjs, incResolved)
 	if errors.Is(err, store.ErrProjectNotAdopted) {
 		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
@@ -1269,6 +1271,13 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "attention_failed", err.Error())
 		return
+	}
+	if afterSeq > 0 {
+		// An epoch mismatch, or a bare cursor beyond the current head, means the hub was
+		// rebuilt: the cursor belongs to a previous epoch, so keep every pending item.
+		if headSeq, herr := s.hub.HeadSeq(); herr != nil || (afterEpoch != "" && afterEpoch != curEpoch) || afterSeq > headSeq {
+			afterSeq = 0
+		}
 	}
 	if afterSeq > 0 {
 		filtered := make([]model.AttentionItem, 0, len(items))
@@ -1282,7 +1291,7 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []model.AttentionItem{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "epoch": curEpoch})
 }
 
 func (s *Server) handleAckTicket(w http.ResponseWriter, r *http.Request) {
@@ -1407,7 +1416,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		})
 		_, _ = fmt.Fprintf(w, "event: resync_required\ndata: %s\n\n", payload)
 		flusher.Flush()
-	} else {
+	}
+	if len(sub.Replay) > 0 || !sub.ResyncRequired {
 		for _, ev := range sub.Replay {
 			writeSSEEvent(w, ev)
 		}

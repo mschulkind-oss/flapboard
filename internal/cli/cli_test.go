@@ -2838,3 +2838,68 @@ func TestCLI_FeedbackCommand(t *testing.T) {
 		t.Fatalf("unexpected github_fallback_url: %q", got)
 	}
 }
+
+func TestCLIWatchAfterSeqEpochCursorAndReset(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	var initOut, initErr bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", filepath.Join(tmp, "store"), "--db", filepath.Join(tmp, "flapboard.db")}, strings.NewReader(""), &initOut, &initErr); rc != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("tokens: %v", err)
+	}
+	st, _ := store.NewMarkdownStore(cfg.StoreDir)
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "tillr", Kind: "bug", Title: "restarted epoch", Actor: "project:other/agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, after := range []string{"145", "stale-epoch:145"} {
+		var out, errOut bytes.Buffer
+		rc := Run([]string{"watch", "--for", "tillr", "--once", "--json", "--after-seq", after, "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &out, &errOut)
+		if rc != 0 {
+			t.Fatalf("--after-seq %s rc=%d: %s", after, rc, errOut.String())
+		}
+		var ev struct {
+			Type  string `json:"type"`
+			Epoch string `json:"epoch"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &ev); err != nil {
+			t.Fatalf("%s: unmarshal %q: %v", after, out.String(), err)
+		}
+		if ev.Type != "attention.pending" || ev.Epoch != h.Epoch() {
+			t.Fatalf("%s: got %+v want epoch %s", after, ev, h.Epoch())
+		}
+		if strings.Contains(after, ":") != strings.Contains(errOut.String(), "epoch mismatch") {
+			t.Fatalf("%s: unexpected stderr %q", after, errOut.String())
+		}
+	}
+
+	var out, errOut bytes.Buffer
+	if rc := Run([]string{"watch", "--for", "tillr", "--once", "--after-seq", "bogus:x", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &out, &errOut); rc == 0 {
+		t.Fatal("expected invalid --after-seq to fail")
+	}
+}
