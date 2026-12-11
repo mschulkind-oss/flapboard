@@ -1,0 +1,984 @@
+package policy
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+)
+
+// Effect is the outcome of a policy evaluation.
+type Effect string
+
+const (
+	EffectAllow        Effect = "allow"
+	EffectRequireHuman Effect = "require_human"
+	EffectDeny         Effect = "deny"
+)
+
+// NormalizeEffect parses a rule effect string ("allow", "require_human", "deny", "forbid", etc.).
+func NormalizeEffect(raw string) (Effect, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "allow", "permit":
+		return EffectAllow, true
+	case "require_human", "human", "ask":
+		return EffectRequireHuman, true
+	case "deny", "forbid":
+		return EffectDeny, true
+	default:
+		return "", false
+	}
+}
+
+func effectRank(e Effect) int {
+	switch e {
+	case EffectDeny:
+		return 3
+	case EffectRequireHuman:
+		return 2
+	case EffectAllow:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// PrincipalKind identifies the authoritative source of an authenticated caller.
+type PrincipalKind string
+
+const (
+	PrincipalHuman     PrincipalKind = "human"
+	PrincipalProject   PrincipalKind = "project"
+	PrincipalJail      PrincipalKind = "jail"
+	PrincipalPoller    PrincipalKind = "poller"
+	PrincipalHub       PrincipalKind = "hub"
+	PrincipalAnonymous PrincipalKind = "anonymous"
+)
+
+// Principal is the server-derived identity used for authorization.
+// Self-asserted X-Actor headers must never be used to construct a Principal.
+type Principal struct {
+	ID           string        `json:"id"`
+	Kind         PrincipalKind `json:"kind"`
+	Projects     []string      `json:"projects,omitempty"`
+	ScopeProject string        `json:"scope_project,omitempty"`
+	Jail         string        `json:"jail,omitempty"`
+	TokenName    string        `json:"token_name,omitempty"`
+	IsHuman      bool          `json:"is_human"`
+}
+
+// HumanPrincipal returns the authoritative principal for a verified host human browser cookie.
+func HumanPrincipal() Principal {
+	return Principal{
+		ID:      "human:cookie",
+		Kind:    PrincipalHuman,
+		IsHuman: true,
+	}
+}
+
+// AnonymousPrincipal returns an unauthenticated principal (always denied by default).
+func AnonymousPrincipal() Principal {
+	return Principal{
+		ID:      "anonymous",
+		Kind:    PrincipalAnonymous,
+		IsHuman: false,
+	}
+}
+
+// PrincipalFromToken derives an authoritative non-human Principal from a resolved bearer token
+// and an optional trusted proxy scope project (e.g. X-Scope-Project when TrustActorHeader is enabled).
+func PrincipalFromToken(tok config.ResolvedToken, trustedScopeProject string) Principal {
+	name := strings.TrimSpace(tok.Name)
+	scopeProj := strings.ToLower(strings.TrimSpace(trustedScopeProject))
+	bound := make([]string, 0, len(tok.Projects))
+	for _, p := range tok.Projects {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p != "" && !slices.Contains(bound, p) {
+			bound = append(bound, p)
+		}
+	}
+	if scopeProj != "" && len(bound) > 0 && !slices.Contains(bound, scopeProj) {
+		scopeProj = ""
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(tok.Kind))
+	jail := strings.TrimSpace(tok.Jail)
+
+	if kind == string(PrincipalPoller) {
+		id := "poller:" + name
+		if name == "" {
+			id = "poller:default"
+		}
+		return Principal{
+			ID:           id,
+			Kind:         PrincipalPoller,
+			Projects:     bound,
+			ScopeProject: scopeProj,
+			TokenName:    name,
+			IsHuman:      false,
+		}
+	}
+
+	if jail != "" || kind == string(PrincipalJail) {
+		if jail == "" {
+			jail = name
+		}
+		if jail == "" {
+			jail = "default"
+		}
+		return Principal{
+			ID:           "jail:" + jail,
+			Kind:         PrincipalJail,
+			Projects:     bound,
+			ScopeProject: scopeProj,
+			Jail:         jail,
+			TokenName:    name,
+			IsHuman:      false,
+		}
+	}
+
+	if len(bound) > 0 {
+		primary := bound[0]
+		if scopeProj != "" {
+			primary = scopeProj
+		}
+		return Principal{
+			ID:           "project:" + primary,
+			Kind:         PrincipalProject,
+			Projects:     bound,
+			ScopeProject: scopeProj,
+			TokenName:    name,
+			IsHuman:      false,
+		}
+	}
+
+	id := "hub:" + name
+	if name == "" {
+		id = "hub:default"
+	}
+	return Principal{
+		ID:           id,
+		Kind:         PrincipalHub,
+		ScopeProject: scopeProj,
+		TokenName:    name,
+		IsHuman:      false,
+	}
+}
+
+// Canonical policy action names.
+const (
+	ActionTicketFile        = "ticket:file"
+	ActionTicketRead        = "ticket:read"
+	ActionTicketUpdate      = "ticket:update"
+	ActionTicketMove        = "ticket:move"
+	ActionGateAdmit         = "gate:admit"
+	ActionGateTriage        = "gate:triage"
+	ActionGateBuild         = "gate:build"
+	ActionGatePublish       = "gate:publish"
+	ActionGateReply         = "gate:reply"
+	ActionGateCloseExternal = "gate:close_external"
+	ActionPolicyPropose     = "policy:propose"
+	ActionPolicyApprove     = "policy:approve"
+	ActionGitHubEnable      = "github:enable"
+	ActionGitHubUpstream    = "github:upstream"
+)
+
+// NormalizeAction maps known shorthand action aliases to canonical action names.
+func NormalizeAction(raw string) string {
+	a := strings.ToLower(strings.TrimSpace(raw))
+	switch a {
+	case "file", "create":
+		return ActionTicketFile
+	case "read", "list", "show", "search":
+		return ActionTicketRead
+	case "update", "comment":
+		return ActionTicketUpdate
+	case "move":
+		return ActionTicketMove
+	case "admit", "gate1":
+		return ActionGateAdmit
+	case "triage", "gate2":
+		return ActionGateTriage
+	case "build", "gate3":
+		return ActionGateBuild
+	case "publish", "push", "gate4":
+		return ActionGatePublish
+	case "reply", "outbox", "gate5":
+		return ActionGateReply
+	case "close_external", "close", "gate6":
+		return ActionGateCloseExternal
+	case "propose_policy":
+		return ActionPolicyPropose
+	case "approve_policy":
+		return ActionPolicyApprove
+	case "upstream":
+		return ActionGitHubUpstream
+	default:
+		return a
+	}
+}
+
+// Resource describes the target project or ticket for policy evaluation.
+type Resource struct {
+	Project      string `json:"project,omitempty"`
+	TicketID     string `json:"ticket_id,omitempty"`
+	Kind         string `json:"kind,omitempty"`
+	Provenance   string `json:"provenance,omitempty"`
+	Trust        string `json:"trust,omitempty"`
+	Sensitivity  string `json:"sensitivity,omitempty"`
+	GitHubAuthor string `json:"github_author,omitempty"`
+	SourceRef    string `json:"source_ref,omitempty"`
+}
+
+// Request is the input to Engine.Evaluate.
+type Request struct {
+	Principal Principal `json:"principal"`
+	Action    string    `json:"action"`
+	Resource  Resource  `json:"resource"`
+}
+
+// RuleMatch records a single rule or built-in policy that matched a Request.
+type RuleMatch struct {
+	ID     string `json:"id"`
+	Origin string `json:"origin"`
+	Effect Effect `json:"effect"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// Decision is the deterministic output of Engine.Evaluate.
+type Decision struct {
+	Effect       Effect      `json:"effect"`
+	Allowed      bool        `json:"allowed"`
+	MatchedRules []RuleMatch `json:"matched_rules,omitempty"`
+	Origin       string      `json:"origin"`
+	Rationale    string      `json:"rationale"`
+	Remedy       string      `json:"remedy,omitempty"`
+}
+
+// RuleSummary describes an effective rule visible to a caller principal.
+type RuleSummary struct {
+	ID          string   `json:"id"`
+	Origin      string   `json:"origin"`
+	Source      string   `json:"source"` // "filing_rule", "policy_rule", "setting", "default"
+	Principals  []string `json:"principals,omitempty"`
+	Actions     []string `json:"actions,omitempty"`
+	Projects    []string `json:"projects,omitempty"`
+	Kinds       []string `json:"kinds,omitempty"`
+	Provenances []string `json:"provenances,omitempty"`
+	Trusts      []string `json:"trusts,omitempty"`
+	Authors     []string `json:"authors,omitempty"`
+	Effect      Effect   `json:"effect"`
+	Reason      string   `json:"reason,omitempty"`
+}
+
+// EffectiveDefaults summarizes the resolved baseline policy settings.
+type EffectiveDefaults struct {
+	AutoBuildKinds       []string `json:"auto_build_kinds"`
+	RequireHumanApproval bool     `json:"require_human_approval"`
+	CloseOnPublish       string   `json:"close_on_publish"`
+	TrustedAuthorsCount  int      `json:"trusted_authors_count"`
+}
+
+// Engine evaluates (Principal, Action, Resource) requests against hub and per-project rules.
+type Engine struct {
+	hubPolicy model.PolicyConfig
+	projects  map[string]model.Project
+}
+
+// NewEngine constructs a pure policy Engine from hub config and adopted projects.
+func NewEngine(hubPolicy model.PolicyConfig, projects []model.Project) *Engine {
+	pm := make(map[string]model.Project, len(projects))
+	for _, p := range projects {
+		slug := strings.ToLower(strings.TrimSpace(p.Slug))
+		if slug != "" {
+			pm[slug] = p
+		}
+	}
+	return &Engine{
+		hubPolicy: hubPolicy,
+		projects:  pm,
+	}
+}
+
+// Defaults returns the effective hub-level baseline defaults.
+func (e *Engine) Defaults() EffectiveDefaults {
+	return EffectiveDefaults{
+		AutoBuildKinds:       e.hubPolicy.EffectiveAutoBuildKinds(),
+		RequireHumanApproval: e.hubPolicy.EffectiveRequireHumanApproval(),
+		CloseOnPublish:       e.hubPolicy.EffectiveCloseOnPublish(),
+		TrustedAuthorsCount:  len(e.hubPolicy.TrustedAuthors),
+	}
+}
+
+// Evaluate computes a default-deny Decision with precedence forbid (deny) > require_human > allow.
+func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
+	action := NormalizeAction(req.Action)
+	res := normalizeResource(req.Resource)
+
+	var matches []RuleMatch
+
+	// 1. Evaluate explicit policy rules from config.yaml and target project.yaml.
+	for i, r := range e.hubPolicy.Rules {
+		if m, ok := evalPolicyRule(fmt.Sprintf("hub:rule:%d", i+1), "config.yaml", r, req.Principal, action, res); ok {
+			matches = append(matches, m)
+		}
+	}
+	if proj, ok := e.projects[res.Project]; ok && proj.Policy != nil {
+		origin := "project.yaml:" + proj.Slug
+		for i, r := range proj.Policy.Rules {
+			if m, ok := evalPolicyRule(fmt.Sprintf("project:%s:rule:%d", proj.Slug, i+1), origin, r, req.Principal, action, res); ok {
+				matches = append(matches, m)
+			}
+		}
+	}
+
+	// 2. Evaluate N x N filing rules for ticket:file.
+	filingRuleMatched := false
+	if action == ActionTicketFile {
+		for i, fr := range e.hubPolicy.FilingRules {
+			if m, ok := evalFilingRule(fmt.Sprintf("hub:filing:%d", i+1), "config.yaml", fr, req.Principal, res); ok {
+				matches = append(matches, m)
+				filingRuleMatched = true
+			}
+		}
+		if proj, ok := e.projects[res.Project]; ok && proj.Policy != nil {
+			origin := "project.yaml:" + proj.Slug
+			for i, fr := range proj.Policy.FilingRules {
+				if m, ok := evalFilingRule(fmt.Sprintf("project:%s:filing:%d", proj.Slug, i+1), origin, fr, req.Principal, res); ok {
+					matches = append(matches, m)
+					filingRuleMatched = true
+				}
+			}
+		}
+	}
+
+	// 3. Anonymous principals are always denied (never satisfy built-in allow/require_human defaults).
+	if req.Principal.Kind == "" || req.Principal.Kind == PrincipalAnonymous {
+		if len(matches) == 0 {
+			return Decision{
+				Effect:    EffectDeny,
+				Allowed:   false,
+				Origin:    "default",
+				Rationale: "default-deny: anonymous principal is not permitted",
+				Remedy:    "authenticate with a bearer token or host human browser session",
+			}
+		}
+		// Even if a rule matched, anonymous cannot be allowed.
+		return Decision{
+			Effect:       EffectDeny,
+			Allowed:      false,
+			MatchedRules: matches,
+			Origin:       "default",
+			Rationale:    "default-deny: anonymous principal cannot perform actions",
+			Remedy:       "authenticate with a bearer token or host human browser session",
+		}
+	}
+
+	// 4. Built-in defaults and trust/gate rules for authenticated principals.
+	if builtin, ok := e.evalBuiltin(action, res, filingRuleMatched); ok {
+		matches = append(matches, builtin)
+	}
+
+	// 5. Default-deny when no rule matched.
+	if len(matches) == 0 {
+		return Decision{
+			Effect:    EffectDeny,
+			Allowed:   false,
+			Origin:    "default",
+			Rationale: fmt.Sprintf("default-deny: no rule permits action %q", action),
+			Remedy:    "check action name or add an explicit rule in config.yaml or project.yaml",
+		}
+	}
+
+	// 6. Conflict resolution: deny (forbid) > require_human > allow.
+	winning := matches[0]
+	for _, m := range matches[1:] {
+		if effectRank(m.Effect) > effectRank(winning.Effect) {
+			winning = m
+		}
+	}
+
+	allowed := false
+	remedy := ""
+	switch winning.Effect {
+	case EffectAllow:
+		allowed = true
+	case EffectRequireHuman:
+		if req.Principal.IsHuman {
+			allowed = true
+		} else {
+			allowed = false
+			remedy = "human browser session required; run 'flapboard auth browser' on the host or approve in /outbox"
+		}
+	case EffectDeny:
+		allowed = false
+		remedy = "forbidden by policy; requires a policy change proposal approved by a human"
+	}
+
+	return Decision{
+		Effect:       winning.Effect,
+		Allowed:      allowed,
+		MatchedRules: matches,
+		Origin:       winning.Origin,
+		Rationale:    winning.Reason,
+		Remedy:       remedy,
+	}
+}
+
+func (e *Engine) evalBuiltin(action string, res Resource, filingRuleMatched bool) (RuleMatch, bool) {
+	switch action {
+	case ActionTicketFile:
+		if filingRuleMatched {
+			return RuleMatch{}, false
+		}
+		return RuleMatch{
+			ID:     "default:internal-filing",
+			Origin: "default",
+			Effect: EffectAllow,
+			Reason: "default internal cross-project filing policy: allow",
+		}, true
+
+	case ActionTicketRead, ActionTicketUpdate, ActionTicketMove, ActionGateTriage, ActionGatePublish, ActionPolicyPropose:
+		return RuleMatch{
+			ID:     "default:" + action,
+			Origin: "default",
+			Effect: EffectAllow,
+			Reason: fmt.Sprintf("default policy permits %s for authenticated principals", action),
+		}, true
+
+	case ActionGateAdmit:
+		if isExternalUntrusted(res) {
+			if origin, ok := e.isTrustedAuthor(res.Project, res.GitHubAuthor); ok {
+				return RuleMatch{
+					ID:     "trusted-author:" + res.GitHubAuthor,
+					Origin: origin,
+					Effect: EffectAllow,
+					Reason: fmt.Sprintf("author %q is in trusted_authors", res.GitHubAuthor),
+				}, true
+			}
+			return RuleMatch{
+				ID:     "default:gate1-quarantine",
+				Origin: "default",
+				Effect: EffectRequireHuman,
+				Reason: "untrusted external item requires Gate 1 human admission in /outbox",
+			}, true
+		}
+		return RuleMatch{
+			ID:     "default:gate1-internal",
+			Origin: "default",
+			Effect: EffectAllow,
+			Reason: "internal or trusted item auto-admitted",
+		}, true
+
+	case ActionGateBuild:
+		if isExternalUntrusted(res) {
+			kinds, origin := e.effectiveAutoBuildKinds(res.Project)
+			if res.Kind != "" && slices.Contains(kinds, res.Kind) {
+				return RuleMatch{
+					ID:     "auto-build-kind:" + res.Kind,
+					Origin: origin,
+					Effect: EffectAllow,
+					Reason: fmt.Sprintf("external kind %q is in auto_build_kinds (%v)", res.Kind, kinds),
+				}, true
+			}
+			kindLabel := res.Kind
+			if kindLabel == "" {
+				kindLabel = "unspecified"
+			}
+			return RuleMatch{
+				ID:     "default:gate3-build-approval",
+				Origin: origin,
+				Effect: EffectRequireHuman,
+				Reason: fmt.Sprintf("external kind %q is not in auto_build_kinds (%v) and requires Gate 3 human build approval", kindLabel, kinds),
+			}, true
+		}
+		return RuleMatch{
+			ID:     "default:gate3-internal",
+			Origin: "default",
+			Effect: EffectAllow,
+			Reason: "internal ticket eligible for automatic build",
+		}, true
+
+	case ActionGateReply:
+		reqHuman, origin := e.effectiveRequireHumanApproval(res.Project)
+		if reqHuman {
+			return RuleMatch{
+				ID:     "gate5:require-human-approval",
+				Origin: origin,
+				Effect: EffectRequireHuman,
+				Reason: "outbound public reply requires human approval in /outbox",
+			}, true
+		}
+		return RuleMatch{
+			ID:     "gate5:auto-reply",
+			Origin: origin,
+			Effect: EffectAllow,
+			Reason: "require_human_approval is false",
+		}, true
+
+	case ActionGateCloseExternal:
+		mode, origin := e.effectiveCloseOnPublish(res.Project)
+		switch mode {
+		case model.CloseOnPublishNever:
+			return RuleMatch{
+				ID:     "gate6:close-never",
+				Origin: origin,
+				Effect: EffectDeny,
+				Reason: "close_on_publish is set to never",
+			}, true
+		case model.CloseOnPublishAlways:
+			reqHuman, _ := e.effectiveRequireHumanApproval(res.Project)
+			if reqHuman {
+				return RuleMatch{
+					ID:     "gate6:close-always-human",
+					Origin: origin,
+					Effect: EffectRequireHuman,
+					Reason: "close_on_publish is always; requires human approval in /outbox",
+				}, true
+			}
+			return RuleMatch{
+				ID:     "gate6:close-always",
+				Origin: origin,
+				Effect: EffectAllow,
+				Reason: "close_on_publish is always and require_human_approval is false",
+			}, true
+		default:
+			return RuleMatch{
+				ID:     "gate6:close-ask",
+				Origin: origin,
+				Effect: EffectRequireHuman,
+				Reason: "close_on_publish is 'ask'; human opt-in required in /outbox",
+			}, true
+		}
+
+	case ActionPolicyApprove, ActionGitHubEnable, ActionGitHubUpstream:
+		return RuleMatch{
+			ID:     "default:human-only:" + action,
+			Origin: "default",
+			Effect: EffectRequireHuman,
+			Reason: fmt.Sprintf("action %q is strictly human-gated", action),
+		}, true
+
+	default:
+		return RuleMatch{}, false
+	}
+}
+
+func isExternalUntrusted(res Resource) bool {
+	if res.Trust == "untrusted" {
+		return true
+	}
+	return strings.HasPrefix(res.Provenance, "github:")
+}
+
+func (e *Engine) isTrustedAuthor(projectSlug, author string) (string, bool) {
+	author = strings.ToLower(strings.TrimSpace(author))
+	if author == "" {
+		return "", false
+	}
+	for _, a := range e.hubPolicy.TrustedAuthors {
+		if strings.ToLower(strings.TrimSpace(a)) == author {
+			return "config.yaml", true
+		}
+	}
+	if proj, ok := e.projects[projectSlug]; ok && proj.Policy != nil {
+		for _, a := range proj.Policy.TrustedAuthors {
+			if strings.ToLower(strings.TrimSpace(a)) == author {
+				return "project.yaml:" + proj.Slug, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (e *Engine) effectiveAutoBuildKinds(projectSlug string) ([]string, string) {
+	if proj, ok := e.projects[projectSlug]; ok && proj.Policy != nil && proj.Policy.AutoBuildKinds != nil {
+		return proj.Policy.EffectiveAutoBuildKinds(), "project.yaml:" + proj.Slug
+	}
+	if e.hubPolicy.AutoBuildKinds != nil {
+		return e.hubPolicy.EffectiveAutoBuildKinds(), "config.yaml"
+	}
+	return slices.Clone(model.DefaultAutoBuildKinds), "default"
+}
+
+func (e *Engine) effectiveRequireHumanApproval(projectSlug string) (bool, string) {
+	if proj, ok := e.projects[projectSlug]; ok {
+		if proj.Policy != nil && proj.Policy.RequireHumanApproval != nil {
+			return *proj.Policy.RequireHumanApproval, "project.yaml:" + proj.Slug
+		}
+		if proj.Sync != nil && proj.Sync.GitHub != nil && proj.Sync.GitHub.RequireHumanApproval != nil {
+			return *proj.Sync.GitHub.RequireHumanApproval, "project.yaml:" + proj.Slug
+		}
+	}
+	if e.hubPolicy.RequireHumanApproval != nil {
+		return *e.hubPolicy.RequireHumanApproval, "config.yaml"
+	}
+	return true, "default"
+}
+
+func (e *Engine) effectiveCloseOnPublish(projectSlug string) (string, string) {
+	if proj, ok := e.projects[projectSlug]; ok && proj.Policy != nil && strings.TrimSpace(proj.Policy.CloseOnPublish) != "" {
+		return proj.Policy.EffectiveCloseOnPublish(), "project.yaml:" + proj.Slug
+	}
+	if strings.TrimSpace(e.hubPolicy.CloseOnPublish) != "" {
+		return e.hubPolicy.EffectiveCloseOnPublish(), "config.yaml"
+	}
+	return model.CloseOnPublishAsk, "default"
+}
+
+// RulesForPrincipal returns effective rules visible to p (omitting rules specifically
+// targeting other principals so scoped agents cannot inspect another principal's constraints).
+func (e *Engine) RulesForPrincipal(p Principal, projectFilter string) []RuleSummary {
+	projectFilter = strings.ToLower(strings.TrimSpace(projectFilter))
+	var out []RuleSummary
+
+	for i, r := range e.hubPolicy.Rules {
+		if !ruleVisibleToPrincipal(r.Principals, p) {
+			continue
+		}
+		if projectFilter != "" && !listMatchesValue(r.Projects, projectFilter) {
+			continue
+		}
+		eff, ok := NormalizeEffect(r.Effect)
+		if !ok {
+			continue
+		}
+		id := r.ID
+		if id == "" {
+			id = fmt.Sprintf("hub:rule:%d", i+1)
+		}
+		out = append(out, RuleSummary{
+			ID:          id,
+			Origin:      "config.yaml",
+			Source:      "policy_rule",
+			Principals:  slices.Clone(r.Principals),
+			Actions:     slices.Clone(r.Actions),
+			Projects:    slices.Clone(r.Projects),
+			Kinds:       slices.Clone(r.Kinds),
+			Provenances: slices.Clone(r.Provenances),
+			Trusts:      slices.Clone(r.Trusts),
+			Authors:     slices.Clone(r.Authors),
+			Effect:      eff,
+			Reason:      r.Reason,
+		})
+	}
+
+	for i, fr := range e.hubPolicy.FilingRules {
+		if !principalSelectorMatches(fr.From, p) && p.Kind != PrincipalHuman && p.Kind != PrincipalHub {
+			continue
+		}
+		if projectFilter != "" && !valueMatches(fr.To, projectFilter) {
+			continue
+		}
+		eff, ok := NormalizeEffect(fr.Effect)
+		if !ok {
+			continue
+		}
+		out = append(out, RuleSummary{
+			ID:          fmt.Sprintf("hub:filing:%d", i+1),
+			Origin:      "config.yaml",
+			Source:      "filing_rule",
+			Principals:  nonEmptySlice(fr.From),
+			Actions:     []string{ActionTicketFile},
+			Projects:    nonEmptySlice(fr.To),
+			Kinds:       slices.Clone(fr.Kinds),
+			Provenances: slices.Clone(fr.Provenance),
+			Trusts:      slices.Clone(fr.Trust),
+			Effect:      eff,
+			Reason:      fr.Reason,
+		})
+	}
+
+	slugs := make([]string, 0, len(e.projects))
+	for slug := range e.projects {
+		slugs = append(slugs, slug)
+	}
+	slices.Sort(slugs)
+
+	for _, slug := range slugs {
+		if projectFilter != "" && slug != projectFilter {
+			continue
+		}
+		if !projectVisibleToPrincipal(slug, p) {
+			continue
+		}
+		proj := e.projects[slug]
+		if proj.Policy == nil {
+			continue
+		}
+		origin := "project.yaml:" + slug
+		for i, r := range proj.Policy.Rules {
+			if !ruleVisibleToPrincipal(r.Principals, p) {
+				continue
+			}
+			eff, ok := NormalizeEffect(r.Effect)
+			if !ok {
+				continue
+			}
+			id := r.ID
+			if id == "" {
+				id = fmt.Sprintf("project:%s:rule:%d", slug, i+1)
+			}
+			out = append(out, RuleSummary{
+				ID:          id,
+				Origin:      origin,
+				Source:      "policy_rule",
+				Principals:  slices.Clone(r.Principals),
+				Actions:     slices.Clone(r.Actions),
+				Projects:    slices.Clone(r.Projects),
+				Kinds:       slices.Clone(r.Kinds),
+				Provenances: slices.Clone(r.Provenances),
+				Trusts:      slices.Clone(r.Trusts),
+				Authors:     slices.Clone(r.Authors),
+				Effect:      eff,
+				Reason:      r.Reason,
+			})
+		}
+		for i, fr := range proj.Policy.FilingRules {
+			if !principalSelectorMatches(fr.From, p) && p.Kind != PrincipalHuman && p.Kind != PrincipalHub {
+				continue
+			}
+			eff, ok := NormalizeEffect(fr.Effect)
+			if !ok {
+				continue
+			}
+			out = append(out, RuleSummary{
+				ID:          fmt.Sprintf("project:%s:filing:%d", slug, i+1),
+				Origin:      origin,
+				Source:      "filing_rule",
+				Principals:  nonEmptySlice(fr.From),
+				Actions:     []string{ActionTicketFile},
+				Projects:    nonEmptySlice(fr.To),
+				Kinds:       slices.Clone(fr.Kinds),
+				Provenances: slices.Clone(fr.Provenance),
+				Trusts:      slices.Clone(fr.Trust),
+				Effect:      eff,
+				Reason:      fr.Reason,
+			})
+		}
+	}
+
+	// Include baseline default rules so callers can inspect built-in behavior.
+	out = append(out,
+		RuleSummary{
+			ID:      "default:internal-filing",
+			Origin:  "default",
+			Source:  "default",
+			Actions: []string{ActionTicketFile},
+			Effect:  EffectAllow,
+			Reason:  "internal cross-project filing defaults to allow",
+		},
+		RuleSummary{
+			ID:      "default:gate1-quarantine",
+			Origin:  "default",
+			Source:  "default",
+			Actions: []string{ActionGateAdmit},
+			Trusts:  []string{"untrusted"},
+			Effect:  EffectRequireHuman,
+			Reason:  "untrusted external items require Gate 1 human admission unless author is in trusted_authors",
+		},
+		RuleSummary{
+			ID:      "default:gate3-auto-build",
+			Origin:  "default",
+			Source:  "default",
+			Actions: []string{ActionGateBuild},
+			Kinds:   e.hubPolicy.EffectiveAutoBuildKinds(),
+			Trusts:  []string{"untrusted"},
+			Effect:  EffectAllow,
+			Reason:  "external tickets matching auto_build_kinds are eligible for automatic build",
+		},
+		RuleSummary{
+			ID:      "default:human-only-gates",
+			Origin:  "default",
+			Source:  "default",
+			Actions: []string{ActionPolicyApprove, ActionGitHubEnable, ActionGitHubUpstream},
+			Effect:  EffectRequireHuman,
+			Reason:  "policy approvals and GitHub enable/upstream actions always require a host human cookie",
+		},
+	)
+
+	return out
+}
+
+func nonEmptySlice(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	return []string{s}
+}
+
+func ruleVisibleToPrincipal(selectors []string, p Principal) bool {
+	if p.Kind == PrincipalHuman || p.Kind == PrincipalHub {
+		return true
+	}
+	if len(selectors) == 0 {
+		return true
+	}
+	for _, sel := range selectors {
+		if principalSelectorMatches(sel, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func projectVisibleToPrincipal(slug string, p Principal) bool {
+	if p.Kind == PrincipalHuman || p.Kind == PrincipalHub || len(p.Projects) == 0 {
+		return true
+	}
+	return slices.Contains(p.Projects, slug)
+}
+
+func normalizeResource(r Resource) Resource {
+	return Resource{
+		Project:      strings.ToLower(strings.TrimSpace(r.Project)),
+		TicketID:     strings.ToUpper(strings.TrimSpace(r.TicketID)),
+		Kind:         strings.ToLower(strings.TrimSpace(r.Kind)),
+		Provenance:   strings.ToLower(strings.TrimSpace(r.Provenance)),
+		Trust:        strings.ToLower(strings.TrimSpace(r.Trust)),
+		Sensitivity:  strings.ToLower(strings.TrimSpace(r.Sensitivity)),
+		GitHubAuthor: strings.ToLower(strings.TrimSpace(r.GitHubAuthor)),
+		SourceRef:    strings.TrimSpace(r.SourceRef),
+	}
+}
+
+func evalPolicyRule(defaultID, origin string, r model.PolicyRule, p Principal, action string, res Resource) (RuleMatch, bool) {
+	eff, ok := NormalizeEffect(r.Effect)
+	if !ok {
+		return RuleMatch{}, false
+	}
+	if len(r.Principals) > 0 {
+		matched := false
+		for _, sel := range r.Principals {
+			if principalSelectorMatches(sel, p) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return RuleMatch{}, false
+		}
+	}
+	if len(r.Actions) > 0 {
+		matched := false
+		for _, a := range r.Actions {
+			norm := NormalizeAction(a)
+			if norm == "*" || norm == action {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return RuleMatch{}, false
+		}
+	}
+	if !listMatchesValue(r.Projects, res.Project) {
+		return RuleMatch{}, false
+	}
+	if !listMatchesValue(r.Kinds, res.Kind) {
+		return RuleMatch{}, false
+	}
+	if !listMatchesValue(r.Provenances, res.Provenance) {
+		return RuleMatch{}, false
+	}
+	if !listMatchesValue(r.Trusts, res.Trust) {
+		return RuleMatch{}, false
+	}
+	if !listMatchesValue(r.Authors, res.GitHubAuthor) {
+		return RuleMatch{}, false
+	}
+	id := strings.TrimSpace(r.ID)
+	if id == "" {
+		id = defaultID
+	}
+	reason := strings.TrimSpace(r.Reason)
+	if reason == "" {
+		reason = fmt.Sprintf("matched rule %s (%s)", id, eff)
+	}
+	return RuleMatch{
+		ID:     id,
+		Origin: origin,
+		Effect: eff,
+		Reason: reason,
+	}, true
+}
+
+func evalFilingRule(id, origin string, fr model.FilingRule, p Principal, res Resource) (RuleMatch, bool) {
+	eff, ok := NormalizeEffect(fr.Effect)
+	if !ok {
+		return RuleMatch{}, false
+	}
+	if strings.TrimSpace(fr.From) != "" && !principalSelectorMatches(fr.From, p) {
+		return RuleMatch{}, false
+	}
+	if strings.TrimSpace(fr.To) != "" && !valueMatches(fr.To, res.Project) {
+		return RuleMatch{}, false
+	}
+	if !listMatchesValue(fr.Kinds, res.Kind) {
+		return RuleMatch{}, false
+	}
+	if !listMatchesValue(fr.Provenance, res.Provenance) {
+		return RuleMatch{}, false
+	}
+	if !listMatchesValue(fr.Trust, res.Trust) {
+		return RuleMatch{}, false
+	}
+	reason := strings.TrimSpace(fr.Reason)
+	if reason == "" {
+		reason = fmt.Sprintf("matched filing rule %s (%s -> %s: %s)", id, fr.From, fr.To, eff)
+	}
+	return RuleMatch{
+		ID:     id,
+		Origin: origin,
+		Effect: eff,
+		Reason: reason,
+	}, true
+}
+
+func principalSelectorMatches(sel string, p Principal) bool {
+	s := strings.ToLower(strings.TrimSpace(sel))
+	if s == "" || s == "*" {
+		return true
+	}
+	if s == strings.ToLower(p.ID) {
+		return true
+	}
+	if s == string(p.Kind)+":*" || s == string(p.Kind) {
+		return true
+	}
+	// Support matching project slug directly (e.g. "flapboard" or "project:flapboard")
+	// for filing rules' From field.
+	for _, proj := range p.Projects {
+		if s == proj || s == "project:"+proj {
+			return true
+		}
+	}
+	if p.ScopeProject != "" && (s == p.ScopeProject || s == "project:"+p.ScopeProject) {
+		return true
+	}
+	return false
+}
+
+func listMatchesValue(allowed []string, val string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, item := range allowed {
+		if valueMatches(item, val) {
+			return true
+		}
+	}
+	return false
+}
+
+func valueMatches(pattern, val string) bool {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	if p == "*" {
+		return true
+	}
+	return p != "" && p == strings.ToLower(strings.TrimSpace(val))
+}

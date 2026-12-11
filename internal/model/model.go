@@ -121,6 +121,7 @@ type Project struct {
 	Topics      []string           `yaml:"topics,omitempty" json:"topics,omitempty"`
 	Metadata    map[string]string  `yaml:"metadata,omitempty" json:"metadata,omitempty"`
 	Sync        *ProjectSyncConfig `yaml:"sync,omitempty" json:"sync,omitempty"`
+	Policy      *PolicyConfig      `yaml:"policy,omitempty" json:"policy,omitempty"`
 	BuiltIn     bool               `yaml:"-" json:"built_in,omitempty"`
 	CreatedAt   time.Time          `yaml:"created_at" json:"created_at"`
 	UpdatedAt   time.Time          `yaml:"updated_at,omitempty" json:"updated_at,omitempty"`
@@ -175,6 +176,86 @@ func (c GitHubSyncConfig) EffectivePollInterval() (time.Duration, error) {
 // EffectiveRequireHumanApproval defaults to true when omitted.
 func (c GitHubSyncConfig) EffectiveRequireHumanApproval() bool {
 	return c.RequireHumanApproval == nil || *c.RequireHumanApproval
+}
+
+// DefaultAutoBuildKinds is the default set of ticket kinds eligible for
+// automatic Gate 3 build authorization when auto_build_kinds is omitted.
+var DefaultAutoBuildKinds = []string{"bug"}
+
+const (
+	CloseOnPublishAsk    = "ask"
+	CloseOnPublishAlways = "always"
+	CloseOnPublishNever  = "never"
+)
+
+// PolicyConfig holds declarative hub-level or per-project policy settings
+// in config.yaml or <store>/<slug>/project.yaml.
+type PolicyConfig struct {
+	FilingRules          []FilingRule `yaml:"filing_rules,omitempty" json:"filing_rules,omitempty"`
+	Rules                []PolicyRule `yaml:"rules,omitempty" json:"rules,omitempty"`
+	TrustedAuthors       []string     `yaml:"trusted_authors,omitempty" json:"trusted_authors,omitempty"`
+	AutoBuildKinds       []string     `yaml:"auto_build_kinds,omitempty" json:"auto_build_kinds,omitempty"`
+	RequireHumanApproval *bool        `yaml:"require_human_approval,omitempty" json:"require_human_approval,omitempty"`
+	CloseOnPublish       string       `yaml:"close_on_publish,omitempty" json:"close_on_publish,omitempty"`
+}
+
+// FilingRule controls N x N cross-project ticket filing between a source
+// principal/project and a target project.
+type FilingRule struct {
+	From       string   `yaml:"from,omitempty" json:"from,omitempty"`
+	To         string   `yaml:"to,omitempty" json:"to,omitempty"`
+	Kinds      []string `yaml:"kinds,omitempty" json:"kinds,omitempty"`
+	Provenance []string `yaml:"provenance,omitempty" json:"provenance,omitempty"`
+	Trust      []string `yaml:"trust,omitempty" json:"trust,omitempty"`
+	Effect     string   `yaml:"effect" json:"effect"`
+	Reason     string   `yaml:"reason,omitempty" json:"reason,omitempty"`
+}
+
+// PolicyRule is a declarative rule over (Principal, Action, Resource).
+type PolicyRule struct {
+	ID          string   `yaml:"id,omitempty" json:"id,omitempty"`
+	Principals  []string `yaml:"principals,omitempty" json:"principals,omitempty"`
+	Actions     []string `yaml:"actions,omitempty" json:"actions,omitempty"`
+	Projects    []string `yaml:"projects,omitempty" json:"projects,omitempty"`
+	Kinds       []string `yaml:"kinds,omitempty" json:"kinds,omitempty"`
+	Provenances []string `yaml:"provenances,omitempty" json:"provenances,omitempty"`
+	Trusts      []string `yaml:"trusts,omitempty" json:"trusts,omitempty"`
+	Authors     []string `yaml:"authors,omitempty" json:"authors,omitempty"`
+	Effect      string   `yaml:"effect" json:"effect"`
+	Reason      string   `yaml:"reason,omitempty" json:"reason,omitempty"`
+}
+
+// EffectiveAutoBuildKinds returns the normalized auto_build_kinds list,
+// defaulting to ["bug"] when AutoBuildKinds is nil.
+func (p PolicyConfig) EffectiveAutoBuildKinds() []string {
+	if p.AutoBuildKinds == nil {
+		return slices.Clone(DefaultAutoBuildKinds)
+	}
+	out := make([]string, 0, len(p.AutoBuildKinds))
+	for _, k := range p.AutoBuildKinds {
+		k = strings.ToLower(strings.TrimSpace(k))
+		if k != "" && !slices.Contains(out, k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// EffectiveRequireHumanApproval defaults to true when omitted.
+func (p PolicyConfig) EffectiveRequireHumanApproval() bool {
+	return p.RequireHumanApproval == nil || *p.RequireHumanApproval
+}
+
+// EffectiveCloseOnPublish returns "ask" (default), "always", or "never".
+func (p PolicyConfig) EffectiveCloseOnPublish() string {
+	switch strings.ToLower(strings.TrimSpace(p.CloseOnPublish)) {
+	case CloseOnPublishAlways:
+		return CloseOnPublishAlways
+	case CloseOnPublishNever:
+		return CloseOnPublishNever
+	default:
+		return CloseOnPublishAsk
+	}
 }
 
 // EffectivePrefix returns IDPrefix if set, otherwise ProjectPrefix(Slug).

@@ -107,6 +107,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdUnwatch(rest, stdout, stderr)
 	case "watch":
 		err = cmdWatch(rest, stdout, stderr)
+	case "policy":
+		err = cmdPolicy(rest, stdout, stderr)
 	case "version", "--version", "-v":
 		_, _ = fmt.Fprintf(stdout, "flapboard %s\n", Version)
 		return 0
@@ -167,6 +169,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   ack        Acknowledge one or more tickets' latest activity without posting a comment (--as)
   unwatch    Remove your project from a ticket's watchers and ack (alias: mute)
   watch      Catch up on pending attention (--for) and stream live SSE events
+  policy     Explain effective policy decisions and visible rules ('policy explain|rules')
   version    Print version
 `)
 }

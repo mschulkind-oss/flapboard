@@ -1,0 +1,128 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
+	"github.com/mschulkind-oss/flapboard/internal/server"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+func TestCLIPolicyExplainAndRules(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	cfg := &config.Config{
+		AllowProjects: []string{"alpha"},
+		Tokens: []config.TokenEntry{
+			{Name: "alpha-agent", Value: "tok-alpha", Project: "alpha"},
+		},
+		Policy: model.PolicyConfig{
+			TrustedAuthors: []string{"alice"},
+		},
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "alpha", Actor: "test"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+
+	srv, err := server.New(h, server.Options{})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Help output.
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"policy"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("policy help exit = %d, stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "flapboard policy <explain|rules>") {
+		t.Fatalf("unexpected help output: %s", out.String())
+	}
+
+	// Missing --action returns non-zero.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"policy", "explain", "--url", ts.URL, "--token", "tok-alpha"}, nil, &out, &errBuf); code == 0 {
+		t.Fatalf("expected non-zero exit when --action is missing")
+	}
+
+	// policy explain --json.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{
+		"policy", "explain",
+		"--url", ts.URL, "--token", "tok-alpha",
+		"--action", "gate:build", "--project", "alpha",
+		"--kind", "feature", "--provenance", "github:issue", "--trust", "untrusted",
+		"--json",
+	}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("policy explain --json exit = %d, stderr=%s", code, errBuf.String())
+	}
+	var explainResp policyExplainPayload
+	if err := json.Unmarshal(out.Bytes(), &explainResp); err != nil {
+		t.Fatalf("decode policy explain JSON: %v\n%s", err, out.String())
+	}
+	if explainResp.Principal.ID != "project:alpha" || explainResp.Decision.Effect != policy.EffectRequireHuman || explainResp.Decision.Allowed {
+		t.Fatalf("unexpected explain payload: %+v", explainResp)
+	}
+
+	// policy explain human-readable.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{
+		"policy", "explain",
+		"--url", ts.URL, "--token", "tok-alpha",
+		"--action", "ticket:file", "--project", "alpha",
+	}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("policy explain exit = %d, stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "effect:    allow (allowed=true)") {
+		t.Fatalf("unexpected explain output:\n%s", out.String())
+	}
+
+	// policy rules --json and text.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"policy", "rules", "--url", ts.URL, "--token", "tok-alpha", "--json"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("policy rules --json exit = %d, stderr=%s", code, errBuf.String())
+	}
+	var rulesResp policyRulesPayload
+	if err := json.Unmarshal(out.Bytes(), &rulesResp); err != nil {
+		t.Fatalf("decode policy rules JSON: %v\n%s", err, out.String())
+	}
+	if rulesResp.Principal.ID != "project:alpha" || len(rulesResp.Rules) == 0 {
+		t.Fatalf("unexpected rules payload: %+v", rulesResp)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"policy", "rules", "--url", ts.URL, "--token", "tok-alpha"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("policy rules text exit = %d, stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "principal: project:alpha") || !strings.Contains(out.String(), "auto_build_kinds=[bug]") {
+		t.Fatalf("unexpected rules text output:\n%s", out.String())
+	}
+}

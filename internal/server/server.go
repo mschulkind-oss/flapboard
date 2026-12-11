@@ -268,6 +268,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/auth/human-code", http.HandlerFunc(s.handleCreateHumanCode))
 	s.mux.Handle("POST /v1/tickets/{id}/upstream", s.requireHumanApproval(http.HandlerFunc(s.handleUpstreamTicket)))
 	s.mux.Handle("GET /v1/github/status", s.requireAuthOrWebSession(http.HandlerFunc(s.handleGitHubStatus)))
+	s.mux.Handle("GET /v1/policy/explain", s.requireAuthOrHumanSession(http.HandlerFunc(s.handlePolicyExplain)))
+	s.mux.Handle("GET /v1/policy/rules", s.requireAuthOrHumanSession(http.HandlerFunc(s.handlePolicyRules)))
 	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
 	s.mux.Handle("GET /v1/events", s.requireAuth(http.HandlerFunc(s.handleEvents)))
 	s.mux.Handle("POST /v1/admin/reindex", s.requireAuth(http.HandlerFunc(s.handleReindex)))

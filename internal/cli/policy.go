@@ -1,0 +1,201 @@
+package cli
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/mschulkind-oss/flapboard/internal/policy"
+)
+
+type policyExplainPayload struct {
+	Principal policy.Principal `json:"principal"`
+	Action    string           `json:"action"`
+	Resource  policy.Resource  `json:"resource"`
+	Decision  policy.Decision  `json:"decision"`
+}
+
+type policyRulesPayload struct {
+	Principal policy.Principal         `json:"principal"`
+	Rules     []policy.RuleSummary     `json:"rules"`
+	Defaults  policy.EffectiveDefaults `json:"defaults"`
+}
+
+func printPolicyUsage(w io.Writer) {
+	_, _ = fmt.Fprint(w, `usage: flapboard policy <explain|rules> [flags]
+
+Inspect effective policy decisions and rules visible to your principal.
+
+Subcommands:
+  explain   Evaluate (Principal, Action, Resource) and explain why it is allowed, human-gated, or denied
+  rules     List effective policy rules visible to your caller principal
+
+Examples:
+  flapboard policy explain --action ticket:file --project tillr
+  flapboard policy explain --action gate:build --ticket FLAP-12 --json
+  flapboard policy rules --project flapboard
+`)
+}
+
+func cmdPolicy(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		printPolicyUsage(stdout)
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "explain":
+		return cmdPolicyExplain(rest, stdout, stderr)
+	case "rules":
+		return cmdPolicyRules(rest, stdout, stderr)
+	case "help", "-h", "--help":
+		printPolicyUsage(stdout)
+		return nil
+	default:
+		return fmt.Errorf("unknown policy subcommand %q (expected explain or rules)", sub)
+	}
+}
+
+func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("policy explain", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	action := fs.String("action", "", "action to evaluate (e.g. ticket:file, gate:admit, gate:build, gate:reply, gate:close_external, policy:approve)")
+	ticket := fs.String("ticket", "", "optional ticket ID to populate resource context")
+	project := fs.String("project", "", "target project slug")
+	kind := fs.String("kind", "", "ticket kind (e.g. bug, feature)")
+	provenance := fs.String("provenance", "", "provenance (e.g. local:agent, github:issue)")
+	trust := fs.String("trust", "", "trust level (trusted, peer, untrusted)")
+	author := fs.String("author", "", "GitHub author login for Gate 1 trusted_authors checks")
+	baseURL := fs.String("url", "", "hub base URL (overrides FLAPBOARD_URL)")
+	token := fs.String("token", "", "bearer token (overrides FLAPBOARD_TOKEN)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard policy explain --action <act> [--ticket <id>] [--project <slug>] [--kind <k>] [--provenance <p>] [--trust <t>] [--author <a>] [--json]")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*action) == "" {
+		return fmt.Errorf("--action is required (e.g. --action ticket:file or --action gate:build)")
+	}
+
+	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
+	if err != nil {
+		return err
+	}
+
+	q := url.Values{}
+	q.Set("action", strings.TrimSpace(*action))
+	if v := strings.TrimSpace(*ticket); v != "" {
+		q.Set("ticket", v)
+	}
+	if v := strings.TrimSpace(*project); v != "" {
+		q.Set("project", v)
+	}
+	if v := strings.TrimSpace(*kind); v != "" {
+		q.Set("kind", v)
+	}
+	if v := strings.TrimSpace(*provenance); v != "" {
+		q.Set("provenance", v)
+	}
+	if v := strings.TrimSpace(*trust); v != "" {
+		q.Set("trust", v)
+	}
+	if v := strings.TrimSpace(*author); v != "" {
+		q.Set("author", v)
+	}
+
+	var resp policyExplainPayload
+	if err := c.doJSON(http.MethodGet, "/v1/policy/explain?"+q.Encode(), nil, "", &resp); err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		return writeIndentedJSON(stdout, resp)
+	}
+
+	_, _ = fmt.Fprintf(stdout, "principal: %s (kind=%s, is_human=%v)\n", resp.Principal.ID, resp.Principal.Kind, resp.Principal.IsHuman)
+	_, _ = fmt.Fprintf(stdout, "action:    %s\n", resp.Action)
+	if resp.Resource.Project != "" || resp.Resource.TicketID != "" {
+		_, _ = fmt.Fprintf(stdout, "resource:  project=%s ticket=%s kind=%s provenance=%s trust=%s\n",
+			emptyDash(resp.Resource.Project), emptyDash(resp.Resource.TicketID), emptyDash(resp.Resource.Kind),
+			emptyDash(resp.Resource.Provenance), emptyDash(resp.Resource.Trust))
+	}
+	_, _ = fmt.Fprintf(stdout, "effect:    %s (allowed=%v)\n", resp.Decision.Effect, resp.Decision.Allowed)
+	_, _ = fmt.Fprintf(stdout, "origin:    %s\n", resp.Decision.Origin)
+	_, _ = fmt.Fprintf(stdout, "rationale: %s\n", resp.Decision.Rationale)
+	if resp.Decision.Remedy != "" {
+		_, _ = fmt.Fprintf(stdout, "remedy:    %s\n", resp.Decision.Remedy)
+	}
+	if len(resp.Decision.MatchedRules) > 0 {
+		_, _ = fmt.Fprintln(stdout, "matched_rules:")
+		for _, m := range resp.Decision.MatchedRules {
+			_, _ = fmt.Fprintf(stdout, "  - %s [%s] (%s): %s\n", m.ID, m.Effect, m.Origin, m.Reason)
+		}
+	}
+	return nil
+}
+
+func cmdPolicyRules(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("policy rules", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	project := fs.String("project", "", "filter rules to a specific project slug")
+	baseURL := fs.String("url", "", "hub base URL (overrides FLAPBOARD_URL)")
+	token := fs.String("token", "", "bearer token (overrides FLAPBOARD_TOKEN)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard policy rules [--project <slug>] [--json]")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
+	if err != nil {
+		return err
+	}
+
+	path := "/v1/policy/rules"
+	if v := strings.TrimSpace(*project); v != "" {
+		path += "?project=" + url.QueryEscape(v)
+	}
+
+	var resp policyRulesPayload
+	if err := c.doJSON(http.MethodGet, path, nil, "", &resp); err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		return writeIndentedJSON(stdout, resp)
+	}
+
+	_, _ = fmt.Fprintf(stdout, "principal: %s (kind=%s, is_human=%v)\n", resp.Principal.ID, resp.Principal.Kind, resp.Principal.IsHuman)
+	_, _ = fmt.Fprintf(stdout, "defaults:  auto_build_kinds=%v require_human_approval=%v close_on_publish=%s\n",
+		resp.Defaults.AutoBuildKinds, resp.Defaults.RequireHumanApproval, resp.Defaults.CloseOnPublish)
+	if len(resp.Rules) == 0 {
+		_, _ = fmt.Fprintln(stdout, "rules:     (none)")
+		return nil
+	}
+	_, _ = fmt.Fprintf(stdout, "rules (%d):\n", len(resp.Rules))
+	for _, r := range resp.Rules {
+		_, _ = fmt.Fprintf(stdout, "  - %-26s effect=%-13s origin=%-20s source=%s", r.ID, r.Effect, r.Origin, r.Source)
+		if r.Reason != "" {
+			_, _ = fmt.Fprintf(stdout, " — %s", r.Reason)
+		}
+		_, _ = fmt.Fprintln(stdout)
+	}
+	return nil
+}
+
+func emptyDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}

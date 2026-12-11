@@ -40,6 +40,7 @@ type Config struct {
 	Projects          map[string]ProjectConfig `yaml:"projects,omitempty"`
 	WebAuth           WebAuthConfig            `yaml:"web_auth,omitempty"`
 	GitHubUpstream    GitHubUpstreamConfig     `yaml:"github_upstream,omitempty"`
+	Policy            model.PolicyConfig       `yaml:"policy,omitempty"`
 }
 
 // GitHubUpstreamConfig configures optional human-gated GitHub issue creation from Sidings.
@@ -87,6 +88,8 @@ type TokenEntry struct {
 	Project               string   `yaml:"project,omitempty"`
 	Projects              []string `yaml:"projects,omitempty"`
 	AllowCrossProjectFile bool     `yaml:"allow_cross_project_file,omitempty"`
+	Jail                  string   `yaml:"jail,omitempty"`
+	Kind                  string   `yaml:"kind,omitempty"`
 }
 
 // Scoped reports whether the token entry sets project or projects.
@@ -114,6 +117,8 @@ type ResolvedToken struct {
 	Value                 string
 	Projects              []string
 	AllowCrossProjectFile bool
+	Jail                  string
+	Kind                  string
 }
 
 // ValidateTokens checks token entry scope fields (slug format and allow_projects membership).
@@ -640,6 +645,8 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 					Value:                 v,
 					Projects:              bound,
 					AllowCrossProjectFile: entry.AllowCrossProjectFile,
+					Jail:                  strings.TrimSpace(entry.Jail),
+					Kind:                  strings.ToLower(strings.TrimSpace(entry.Kind)),
 				})
 			}
 		}
@@ -654,6 +661,8 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 					Value:                 v,
 					Projects:              bound,
 					AllowCrossProjectFile: entry.AllowCrossProjectFile,
+					Jail:                  strings.TrimSpace(entry.Jail),
+					Kind:                  strings.ToLower(strings.TrimSpace(entry.Kind)),
 				})
 			}
 		}
