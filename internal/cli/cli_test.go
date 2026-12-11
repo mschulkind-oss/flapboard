@@ -3637,6 +3637,14 @@ func TestRejectExtraPositionalArgs(t *testing.T) {
 			name: "projects update with extra arg",
 			args: []string{"projects", "update", "proj-a", "proj-b", "--description", "desc"},
 		},
+		{
+			name: "projects show leading slug with extra arg",
+			args: []string{"projects", "show", "proj-a", "proj-b", "--json"},
+		},
+		{
+			name: "projects show flag first with extra arg",
+			args: []string{"projects", "show", "--json", "proj-a", "proj-b"},
+		},
 	}
 
 	for _, tc := range cases {

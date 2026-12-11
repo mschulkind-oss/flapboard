@@ -2157,9 +2157,10 @@ func cmdProjects(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdProjectShow(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard projects show <slug>"
 	slug, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard projects show <slug>")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("projects show", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2169,8 +2170,9 @@ func cmdProjectShow(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if slug == "" && fs.NArg() > 0 {
-		slug = fs.Arg(0)
+	slug, err = resolveSinglePositional(slug, fs, "project slug is required", usage)
+	if err != nil {
+		return err
 	}
 	slug = strings.TrimSpace(slug)
 	if slug == "" {
