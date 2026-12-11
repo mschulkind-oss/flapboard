@@ -16,3 +16,6 @@ This roadmap orders active design documents and companion build plans by milesto
 ## Milestone: Agent Attention and Duty
 
 2. [Agent Duty, Project-Scoped Watch & Persistent Unanswered Attention](../design/agent-attention-and-duty.md) — persistent catch-up of unanswered replies and explicit `--to` / `flapboard ack` workflows for project-scoped `flapboard watch`.
+## Milestone: Survey Pause and Multi-Round Lifecycle — Core Paused Status, Lifecycle Fields, and `/surveys` Paused Tab
+
+3. [Survey Pause, Multi-Round Lifecycle & Watch Epoch Recovery — Core Paused Status, Survey Lifecycle Fields, and `/surveys` Paused Tab](../design/survey-pause-and-lifecycle.md) ([build plan](../design/survey-pause-and-lifecycle-plan.md)) — adds non-terminal `paused` status on managed boards, additive `Ticket` lifecycle fields (`draft`, `excluded_targets`, `follow_up_of`, `survey_pinged_at`, `target_pinged_at`), watermark-aware pause/draft suppression and resume/reping semantics in `evaluateTicketAttention` and `ComputeSurveyStatus`, additive `POST`/`PATCH /v1/tickets` support, and a `/surveys` **Paused** tab/badge excluding `paused` and `draft` surveys from `Active` and `ActiveSurveyCount`.
