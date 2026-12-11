@@ -1044,3 +1044,75 @@ func TestOutboxCommentsUpdateOrderAndReindexRecovery(t *testing.T) {
 		t.Fatalf("rebuilt outbox = %+v err=%v", rebuiltOutbox, err)
 	}
 }
+
+func TestListAttentionQueryPlanAvoidsTicketsFullScan(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer idx.Close()
+	// EXPLAIN the exact SQL ListAttention runs: ticket rows must be reached by seek from the
+	// candidate-id set, never by a full scan of tickets' primary-key index.
+	for _, topics := range []map[string][]string{nil, {"x": {"t"}}} {
+		q, args := attentionTicketsQuery([]string{"x", "y"}, topics, false)
+		rows, err := idx.db.Query("EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatalf("explain: %v", err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		_ = rows.Close()
+		joined := strings.Join(plan, "\n")
+		sawSeek := false
+		for _, d := range plan {
+			if d == "SCAN tickets" || strings.Contains(d, "SCAN tickets USING INDEX sqlite_autoindex_tickets_1") ||
+				(strings.HasPrefix(d, "SCAN tickets USING") && !strings.Contains(d, "idx_tickets_attention_cand")) {
+				t.Fatalf("full-table tickets scan %q in plan:\n%s", d, joined)
+			}
+			if strings.HasPrefix(d, "SEARCH tickets USING") && strings.Contains(d, "(id=?)") && !strings.Contains(d, "COVERING") {
+				sawSeek = true
+			}
+		}
+		if !sawSeek {
+			t.Fatalf("ticket rows are not fetched by id seek; plan:\n%s", joined)
+		}
+	}
+}
+
+func TestSearchTicketsSnippetsAndLimit(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer idx.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := idx.UpsertProject(model.Project{Slug: "alpha", DisplayName: "alpha", IDPrefix: "ALPHA", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 5; i++ {
+		tk := model.Ticket{ID: model.FormatTicketID("alpha", i), Slug: "t", Project: "alpha", Kind: "bug", Status: "open", Priority: "normal",
+			Title: "latency spike", Body: "the latency is high", Reporter: "r", CreatedAt: now, UpdatedAt: now}
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "alpha", TicketID: tk.ID, Actor: "r"}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := idx.SearchTickets("latency", ListFilter{Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 3 {
+		t.Fatalf("len = %d, want 3", len(res))
+	}
+	for _, r := range res {
+		if !strings.Contains(r.Snippet, "[latency]") {
+			t.Fatalf("snippet %q lacks highlighted match", r.Snippet)
+		}
+	}
+}

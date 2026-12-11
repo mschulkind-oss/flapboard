@@ -948,16 +948,10 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	where, args := buildFilterSQL(f, "t")
 	ftsQuery := formatFTS5Query(query)
 	allArgs := append([]any{ftsQuery}, args...)
+	// Stage 1 ranks and filters over narrow columns only (FTS rowid, ticket id, bm25), so the
+	// sort and LIMIT never touch wide ticket rows; tickets are joined by primary-key seek.
 	q := `
-		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
-		       t.labels_json, t.topics_json, t.targets_json, t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
-		       t.created_at, t.updated_at,
-		       COALESCE(
-		           NULLIF(snippet(tickets_fts, 2, '[', ']', '...', 18), ''),
-		           NULLIF(snippet(tickets_fts, 4, '[', ']', '...', 18), ''),
-		           snippet(tickets_fts, 1, '[', ']', '...', 18)
-		       ) AS snip,
-		       bm25(tickets_fts) AS rank
+		SELECT tickets_fts.rowid, t.id, bm25(tickets_fts) AS rank
 		FROM tickets_fts
 		JOIN tickets t ON t.id = tickets_fts.ticket_id
 		WHERE tickets_fts MATCH ?`
@@ -973,21 +967,66 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	if err != nil {
 		return nil, fmt.Errorf("fts5 search %q: %w", query, err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	var out []model.SearchResult
+	type hit struct {
+		rowID int64
+		id    string
+		rank  float64
+	}
+	var hits []hit
 	for rows.Next() {
-		var t model.Ticket
-		var aliasesJSON, labelsJSON, topicsJSON, targetsJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr, snip string
-		var rank float64
-		if err := rows.Scan(
-			&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
-			&labelsJSON, &topicsJSON, &targetsJSON, &dependsOnJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
-			&createdStr, &updatedStr, &snip, &rank,
-		); err != nil {
+		var h hit
+		if err := rows.Scan(&h.rowID, &h.id, &h.rank); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		hydrateTicketJSON(&t, aliasesJSON, labelsJSON, topicsJSON, targetsJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr)
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	if len(hits) == 0 {
+		return nil, nil
+	}
+
+	// Stage 2: hydrate full ticket rows for the ranked ids only.
+	ids := make([]string, len(hits))
+	for i, h := range hits {
+		ids[i] = h.id
+	}
+	byID := make(map[string]model.Ticket, len(hits))
+	for _, chunk := range chunkStrings(ids, sqlInChunk) {
+		tRows, err := idx.db.Query(`
+			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
+			       labels_json, topics_json, targets_json, depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+			       created_at, updated_at
+			FROM tickets WHERE id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
+		if err != nil {
+			return nil, fmt.Errorf("fts5 search %q: %w", query, err)
+		}
+		for tRows.Next() {
+			t, err := scanTicket(tRows)
+			if err != nil {
+				_ = tRows.Close()
+				return nil, err
+			}
+			byID[t.ID] = t
+		}
+		if err := tRows.Err(); err != nil {
+			_ = tRows.Close()
+			return nil, err
+		}
+		_ = tRows.Close()
+	}
+
+	var out []model.SearchResult
+	var rowIDs []int64
+	for _, h := range hits {
+		t, ok := byID[h.id]
+		if !ok {
+			continue
+		}
 		if !hasAllLabels(t.Labels, f.Labels) {
 			continue
 		}
@@ -997,14 +1036,62 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 		out = append(out, model.SearchResult{
 			Ticket:    t,
 			DisplayID: t.DisplayID(),
-			Snippet:   snip,
-			Rank:      rank,
+			Rank:      h.rank,
 		})
+		rowIDs = append(rowIDs, h.rowID)
 		if f.Limit > 0 && len(out) >= f.Limit {
 			break
 		}
 	}
-	return out, rows.Err()
+
+	// Stage 3: snippets only for the rows that survived ranking, filtering and LIMIT.
+	snips := make(map[int64]string, len(rowIDs))
+	for _, chunk := range chunkInt64s(rowIDs, sqlInChunk) {
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, ftsQuery)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		sRows, err := idx.db.Query(`
+			SELECT rowid, COALESCE(
+			           NULLIF(snippet(tickets_fts, 2, '[', ']', '...', 18), ''),
+			           NULLIF(snippet(tickets_fts, 4, '[', ']', '...', 18), ''),
+			           snippet(tickets_fts, 1, '[', ']', '...', 18))
+			FROM tickets_fts WHERE tickets_fts MATCH ? AND rowid IN (`+placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("fts5 snippets %q: %w", query, err)
+		}
+		for sRows.Next() {
+			var rid int64
+			var sn string
+			if err := sRows.Scan(&rid, &sn); err != nil {
+				_ = sRows.Close()
+				return nil, err
+			}
+			snips[rid] = sn
+		}
+		if err := sRows.Err(); err != nil {
+			_ = sRows.Close()
+			return nil, err
+		}
+		_ = sRows.Close()
+	}
+	for i := range out {
+		out[i].Snippet = snips[rowIDs[i]]
+	}
+	return out, nil
+}
+
+func chunkInt64s(v []int64, n int) [][]int64 {
+	var out [][]int64
+	for len(v) > n {
+		out = append(out, v[:n])
+		v = v[n:]
+	}
+	if len(v) > 0 {
+		out = append(out, v)
+	}
+	return out
 }
 
 // EventsSince returns stored events with seq > since matching f.
@@ -1855,7 +1942,7 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 			COALESCE(SUM(CASE WHEN project = ? THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN priority IN ('high','urgent') THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN kind = 'bug' THEN 1 ELSE 0 END), 0)
-		FROM tickets WHERE status IN ('open','triaged','in_progress','needs_info') AND `+scopeSQL,
+		FROM tickets INDEXED BY idx_tickets_active WHERE status IN ('open','triaged','in_progress','needs_info') AND `+scopeSQL,
 		append([]any{model.InboxProject}, scopeArgs...)...).Scan(&fs.InboxOpen, &fs.HighUrgent, &fs.BugOpen)
 	if err != nil {
 		return fs, fmt.Errorf("flow stats active: %w", err)
@@ -1950,6 +2037,49 @@ func likeEscape(v string) string {
 	return strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(v)
 }
 
+// attentionTicketsQuery builds the candidate-ticket query for ListAttention. Kept separate so
+// tests can EXPLAIN the exact SQL that runs.
+func attentionTicketsQuery(projs []string, topicsByProject map[string][]string, includeResolved bool) (string, []any) {
+	q := `
+		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
+		       labels_json, topics_json, targets_json, depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+		       created_at, updated_at
+		FROM tickets`
+	var qargs []any
+	if !includeResolved {
+		// Active tickets are narrowed in SQL to those that can possibly relate to a
+		// requested duty project (the same relations evaluateTicketAttention checks), so a
+		// large active corpus is not hydrated and evaluated wholesale. Resolved tickets
+		// qualify only through unresolved targeted comments (partial index).
+		var rel []string
+		for _, p := range projs {
+			like := "%" + likeEscape(p) + "%"
+			rel = append(rel,
+				`LOWER(project) = ?`,
+				`LOWER(reporter) LIKE ? ESCAPE '\'`,
+				`LOWER(targets_json) LIKE ? ESCAPE '\'`,
+				`LOWER(watchers_json) LIKE ? ESCAPE '\'`,
+				`LOWER(title) LIKE ? ESCAPE '\'`,
+				`LOWER(body) LIKE ? ESCAPE '\'`,
+				`id IN (SELECT ticket_id FROM comments WHERE LOWER(TRIM(author)) >= ? AND LOWER(TRIM(author)) < ?)`)
+			qargs = append(qargs, p, like, like, like,
+				"%@"+likeEscape(p)+"%", "%@"+likeEscape(p)+"%",
+				"project:"+p, "project:"+p+"\U0010ffff")
+			if len(topicsByProject[p]) > 0 {
+				rel = append(rel, `(topics_json != '[]' AND topics_json != '' AND topics_json != 'null')`)
+			}
+		}
+		// Join against a materialized candidate-id set rather than `id IN (...)`, which SQLite
+		// plans as a full primary-key scan of tickets; the join fetches ticket rows by seek.
+		q = strings.Replace(q, "FROM tickets", `FROM (
+		          SELECT id AS cid FROM tickets INDEXED BY idx_tickets_attention_cand WHERE status IN ('open','triaged','in_progress','needs_info') AND (`+strings.Join(rel, " OR ")+`)
+		          UNION
+		          SELECT ticket_id FROM comments WHERE resolved = 0 AND to_json != '[]' AND to_json != ''
+		      ) cand CROSS JOIN tickets ON tickets.id = cand.cid`, 1)
+	}
+	return q, qargs
+}
+
 // ListAttention computes the persistent project-keyed attention queue for forProjects.
 // Every item is derived purely from canonical ticket & comment data so reindex is lossless.
 func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]model.AttentionItem, error) {
@@ -1986,42 +2116,7 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 		_ = pRows.Close()
 	}
 
-	q := `
-		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-		       labels_json, topics_json, targets_json, depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
-		       created_at, updated_at
-		FROM tickets`
-	var qargs []any
-	if !includeResolved {
-		// Active tickets are narrowed in SQL to those that can possibly relate to a
-		// requested duty project (the same relations evaluateTicketAttention checks), so a
-		// large active corpus is not hydrated and evaluated wholesale. Resolved tickets
-		// qualify only through unresolved targeted comments (partial index).
-		var rel []string
-		for _, p := range projs {
-			like := "%" + likeEscape(p) + "%"
-			rel = append(rel,
-				`LOWER(project) = ?`,
-				`LOWER(reporter) LIKE ? ESCAPE '\'`,
-				`LOWER(targets_json) LIKE ? ESCAPE '\'`,
-				`LOWER(watchers_json) LIKE ? ESCAPE '\'`,
-				`LOWER(title) LIKE ? ESCAPE '\'`,
-				`LOWER(body) LIKE ? ESCAPE '\'`,
-				`id IN (SELECT ticket_id FROM comments WHERE LOWER(TRIM(author)) >= ? AND LOWER(TRIM(author)) < ?)`)
-			qargs = append(qargs, p, like, like, like,
-				"%@"+likeEscape(p)+"%", "%@"+likeEscape(p)+"%",
-				"project:"+p, "project:"+p+"\U0010ffff")
-			if len(topicsByProject[p]) > 0 {
-				rel = append(rel, `(topics_json != '[]' AND topics_json != '' AND topics_json != 'null')`)
-			}
-		}
-		q += ` WHERE id IN (
-		          SELECT id FROM tickets WHERE status IN ('open','triaged','in_progress','needs_info') AND (` + strings.Join(rel, " OR ") + `)
-		          UNION
-		          SELECT c.ticket_id FROM comments c
-		          WHERE c.resolved = 0 AND c.to_json != '[]' AND c.to_json != ''
-		      )`
-	}
+	q, qargs := attentionTicketsQuery(projs, topicsByProject, includeResolved)
 	rows, err := idx.db.Query(q, qargs...)
 	if err != nil {
 		return nil, fmt.Errorf("list attention tickets: %w", err)
@@ -2564,7 +2659,7 @@ func (idx *Index) ListSurveys(statuses []string, limit int) ([]model.Ticket, err
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.topics_json, t.targets_json, t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at
-		FROM tickets t
+		FROM tickets t INDEXED BY idx_tickets_surveys
 		WHERE %s
 		ORDER BY t.updated_at DESC, t.id DESC
 		LIMIT ?`, strings.Join(where, " AND "))
