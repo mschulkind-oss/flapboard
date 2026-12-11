@@ -1,6 +1,6 @@
 ---
 status: accepted
-stage: DECIDED
+stage: BUILT
 owner: mschulkind
 planning-actions: none
 next: "Execute Task ca-1 against internal/cli/cli.go and internal/cli/cli_test.go"
