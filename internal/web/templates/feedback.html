@@ -69,6 +69,15 @@
             <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}">{{.Sidebar.ActiveSurveyCount}} active</span>
           </span>
         </a>
+        <a href="/outbox" class="nav-item{{if .Sidebar.OutboxActive}} active{{end}}">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 8.5l12-6-4.5 11.5-2.2-4.3L2 8.5z"/></svg>
+            <span class="nav-name">Outbox</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-outbox{{if gt .Sidebar.OutboxCount 0}} active{{end}}" title="{{.Sidebar.OutboxCount}} pending outbound comments">{{.Sidebar.OutboxCount}} pending</span>
+          </span>
+        </a>
         <a href="/sidings" class="nav-item">
           <span class="nav-name-row">
             <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 5h8a3 3 0 0 1 0 6H5M2 11h12"/><circle cx="4" cy="5" r="1.2"/></svg>
@@ -83,52 +92,60 @@
             <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z"/></svg>
             <span class="nav-name">Send Feedback</span>
           </span>
-          <span class="nav-io">
-            <span class="io-pill">{{.TargetRepo}}</span>
-          </span>
         </a>
       </div>
     </aside>
 
     <main class="main-content">
-      <div class="section-head" style="margin-bottom:14px;">
+      <div class="section-header">
         <h2>Send Feedback to Flapboard</h2>
         <span class="section-count">Target: <code>{{.TargetRepo}}</code> · Siding: <code>{{.FeedbackProject}}</code></span>
       </div>
 
       {{if not .AllowSelfFeedback}}
-      <section class="upstream-banner" aria-label="Self-Feedback Disabled">
-        <div class="upstream-banner-head">
-          <span class="upstream-pill">Self-Feedback Disabled</span>
-          <strong>In-hub upstreaming to <code>{{.TargetRepo}}</code> is disabled</strong>
-        </div>
-        <div class="upstream-banner-body">
-          <p class="upstream-rung"><code>github_upstream.allow_self_feedback</code> is set to <code>false</code> in <code>config.yaml</code>, so Flapboard will not submit self-feedback through the local hub.</p>
+      <details class="upstream-disclosure" aria-label="Self-Feedback Disabled">
+        <summary class="upstream-disclosure-summary">
+          <span class="upstream-disclosure-title">
+            <span class="upstream-dot" aria-hidden="true"></span>
+            <span>In-hub self-feedback is off</span>
+            <span class="upstream-disclosure-sep" aria-hidden="true">&middot;</span>
+            <span class="upstream-disclosure-hint">Use GitHub fallback</span>
+          </span>
+          <span class="upstream-disclosure-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="upstream-disclosure-body">
+          <p class="upstream-rung"><code>github_upstream.allow_self_feedback</code> is set to <code>false</code> in <code>config.yaml</code>, so Flapboard will not submit self-feedback to <code>{{.TargetRepo}}</code> through the local hub.</p>
           <div class="upstream-banner-actions">
             <a href="{{.FallbackIssueURL}}" id="feedback-github-fallback" class="btn btn-muted" target="_blank" rel="noopener noreferrer">Open pre-filled issue on GitHub</a>
           </div>
         </div>
-      </section>
+      </details>
       {{else}}
       {{if and .GitHubStatus (not .GitHubStatus.Ready)}}
-      <section class="upstream-banner" aria-label="GitHub Upstream Happy Path">
-        <div class="upstream-banner-head">
-          <span class="upstream-pill">GitHub Upstream</span>
-          <strong>Setup required to submit feedback directly from Flapboard</strong>
-        </div>
-        <div class="upstream-banner-body">
+      <details class="upstream-disclosure" aria-label="GitHub Upstream Setup">
+        <summary class="upstream-disclosure-summary">
+          <span class="upstream-disclosure-title">
+            <span class="upstream-dot" aria-hidden="true"></span>
+            <span>GitHub Upstream is off</span>
+            <span class="upstream-disclosure-sep" aria-hidden="true">&middot;</span>
+            <span class="upstream-disclosure-hint">Configure or enable</span>
+          </span>
+          <span class="upstream-disclosure-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="upstream-disclosure-body">
           {{if not .GitHubStatus.GHInstalled}}
           <p class="upstream-rung">Flapboard uses the host <code>gh</code> CLI (no separate tokens stored). Install it on the host: <code>{{if .GitHubStatus.InstallHint}}{{.GitHubStatus.InstallHint}}{{else}}brew install gh{{end}}</code></p>
           {{else if not .GitHubStatus.GHAuthenticated}}
           <p class="upstream-rung"><code>gh</code> is installed, but not authenticated. Run in a host terminal: <code>{{if .GitHubStatus.AuthHint}}{{.GitHubStatus.AuthHint}}{{else}}gh auth login{{end}}</code></p>
           {{else if not .GitHubStatus.UpstreamEnabled}}
-          <p class="upstream-rung"><code>gh</code> is authenticated{{if .GitHubStatus.GHUser}} as <strong>{{.GitHubStatus.GHUser}}</strong>{{end}}, but <code>github_upstream.enabled</code> is <code>false</code>. Opt-in only: nothing is ever posted without your explicit review and click.</p>
+          <p class="upstream-rung"><code>gh</code> is authenticated{{if .GitHubStatus.GHUser}} as <strong>{{.GitHubStatus.GHUser}}</strong>{{end}}, but <code>github_upstream.enabled</code> is <code>false</code>.</p>
+          <p class="upstream-note">Opt-in only: nothing is ever posted without your explicit review in <a href="/outbox">Outbox</a>.</p>
           {{if .ReadOnly}}
           <p class="upstream-ro-note">Read-only mode: run <code>flapboard github enable</code> on the host to opt in.</p>
           {{else}}
           <form method="post" action="/ui/github/enable" class="upstream-inline-form">
             <input type="hidden" name="redirect" value="/feedback">
-            <button type="submit" class="btn btn-primary">Enable GitHub Upstream Feedback</button>
+            <button type="submit" class="btn btn-quiet">Enable GitHub Upstream Feedback</button>
           </form>
           {{end}}
           {{end}}
@@ -137,13 +154,13 @@
             <span class="github-recheck-msg" aria-live="polite"></span>
           </div>
         </div>
-      </section>
+      </details>
       {{end}}
 
-      <section class="upstream-review-card" aria-label="Feedback Composer">
+      <section class="card upstream-review-card" aria-label="Feedback Composer">
         <div class="upstream-review-head">
           <h2>Compose Feedback</h2>
-          <span class="upstream-pill">Target: {{.TargetRepo}}</span>
+          <span class="upstream-target-tag">Target: {{.TargetRepo}}</span>
         </div>
         <form method="post" action="/ui/feedback" class="upstream-review-form" id="feedback-form">
           <input type="hidden" name="approved_by" value="human">
