@@ -81,7 +81,7 @@ jobs:
           set -euo pipefail
           base="https://github.com/${GITHUB_REPOSITORY}/blob/v${RELEASE_VERSION}"
           git show "${RELEASE_SHA}:CHANGELOG.md" > "$RUNNER_TEMP/CHANGELOG.md"
-          sh scripts/changelog-section.sh --link-base "$base" --unwrap "$RELEASE_VERSION" "$RUNNER_TEMP/CHANGELOG.md" > release-notes.md
+          sh scripts/changelog-section.sh --link-base "$base" --unwrap "$RELEASE_VERSION" "$RUNNER_TEMP/CHANGELOG.md" > "$RUNNER_TEMP/release-notes.md"
 
       - uses: actions/setup-go@v5
         with:
@@ -91,7 +91,7 @@ jobs:
       - uses: goreleaser/goreleaser-action@v6
         with:
           version: "~> v2"
-          args: release --clean --release-notes release-notes.md
+          args: release --clean --release-notes ${{ runner.temp }}/release-notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

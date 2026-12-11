@@ -722,7 +722,7 @@ expect_file "release.yml extracts the exact target notes blob" "$root/.github/wo
 expect_file "release.yml renders the tag-pinned section" "$root/.github/workflows/release.yml" \
     'sh scripts/changelog-section.sh --link-base "\$base" --unwrap "\$RELEASE_VERSION"'
 expect_file "release.yml hands rendered notes to GoReleaser" "$root/.github/workflows/release.yml" \
-    'args: release --clean --release-notes release-notes.md'
+    'args: release --clean --release-notes \$\{\{ runner\.temp \}\}/release-notes\.md'
 
 # ungated_jobs <workflow> <gate-job> — print every job whose `needs:` chain does
 # not reach <gate-job>. The gate job existing is not the gate: a job that does
