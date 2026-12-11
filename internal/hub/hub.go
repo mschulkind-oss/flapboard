@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,49 @@ const (
 
 // ErrOutboxConflict is returned when an outbox comment is already settled or has an action in flight.
 var ErrOutboxConflict = errors.New("outbox comment is already settled or in flight")
+
+// SelfFeedbackProject is the dedicated siding slug used for Flapboard self-feedback.
+const SelfFeedbackProject = "flapboard-feedback"
+
+var (
+	// ErrUpstreamDisabled is returned when github_upstream.enabled is false.
+	ErrUpstreamDisabled = errors.New("github_upstream is not enabled")
+	// ErrUpstreamConflict is returned when a ticket already has an external_ref or an upstream is in flight.
+	ErrUpstreamConflict = errors.New("ticket already has an external_ref")
+	// ErrUpstreamNotEligible is returned when a ticket is not on an external/siding board or self-feedback is disabled.
+	ErrUpstreamNotEligible = errors.New("ticket is not eligible for upstreaming")
+)
+
+var upstreamRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// IssueResult holds the created external issue number, URL, and canonical external key.
+type IssueResult struct {
+	Number int
+	URL    string
+	Key    string
+}
+
+// IssueCreator creates an outbound issue on an external tracker (e.g. GitHub).
+type IssueCreator interface {
+	CreateIssue(ctx context.Context, repo, title, body string) (IssueResult, error)
+}
+
+// CreateIssueFunc adapts a function to IssueCreator.
+type CreateIssueFunc func(ctx context.Context, repo, title, body string) (IssueResult, error)
+
+// CreateIssue implements IssueCreator.
+func (f CreateIssueFunc) CreateIssue(ctx context.Context, repo, title, body string) (IssueResult, error) {
+	return f(ctx, repo, title, body)
+}
+
+// UpstreamTicketInput holds parameters for human-approved upstream GitHub issue creation.
+type UpstreamTicketInput struct {
+	Repo         string
+	Title        string
+	Body         string
+	ApprovedBy   string
+	ScopeProject string
+}
 
 // ExternalPublishResult holds the external ID and permalink returned by an outbound comment publisher.
 type ExternalPublishResult struct {
@@ -160,6 +204,7 @@ type MoveTicketInput struct {
 
 // Hub coordinates canonical Markdown storage, ephemeral SQLite indexing, and live pub/sub.
 type Hub struct {
+	cfgMu          sync.RWMutex
 	cfg            *config.Config
 	store          *store.MarkdownStore
 	index          *index.Index
@@ -168,6 +213,7 @@ type Hub struct {
 	closed         bool
 	pubMu          sync.RWMutex
 	publisher      CommentPublisher
+	issueCreator   IssueCreator
 	outboxMu       sync.Mutex
 	outboxInFlight map[string]bool
 }
@@ -183,6 +229,19 @@ func (h *Hub) commentPublisher() CommentPublisher {
 	h.pubMu.RLock()
 	defer h.pubMu.RUnlock()
 	return h.publisher
+}
+
+// SetIssueCreator configures the outbound external issue creator (e.g. GitHub `gh`).
+func (h *Hub) SetIssueCreator(c IssueCreator) {
+	h.pubMu.Lock()
+	defer h.pubMu.Unlock()
+	h.issueCreator = c
+}
+
+func (h *Hub) issueCreatorOrNil() IssueCreator {
+	h.pubMu.RLock()
+	defer h.pubMu.RUnlock()
+	return h.issueCreator
 }
 
 func (h *Hub) tryAcquireOutboxLock(key string) bool {
@@ -254,7 +313,18 @@ func (h *Hub) Close() error {
 }
 
 // Config returns the active hub config.
-func (h *Hub) Config() *config.Config { return h.cfg }
+func (h *Hub) Config() *config.Config {
+	h.cfgMu.RLock()
+	defer h.cfgMu.RUnlock()
+	return h.cfg
+}
+
+// SetConfig replaces the active hub config in memory.
+func (h *Hub) SetConfig(cfg *config.Config) {
+	h.cfgMu.Lock()
+	defer h.cfgMu.Unlock()
+	h.cfg = cfg
+}
 
 // Store returns the canonical Markdown store.
 func (h *Hub) Store() *store.MarkdownStore { return h.store }
@@ -286,7 +356,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		if strings.TrimSpace(in.Project) == "" || strings.EqualFold(strings.TrimSpace(in.Project), model.InboxProject) {
 			return model.Ticket{}, false, fmt.Errorf("source/project slug is required when using board type %q", bt.Name)
 		}
-		if err := h.cfg.ValidateProject(in.Project); err != nil {
+		if err := h.Config().ValidateProject(in.Project); err != nil {
 			return model.Ticket{}, false, err
 		}
 		existingProj, gerr := h.store.GetProject(in.Project)
@@ -310,7 +380,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		if strings.TrimSpace(in.Project) == "" {
 			in.Project = model.InboxProject
 		}
-		if err := h.cfg.ValidateProject(in.Project); err != nil {
+		if err := h.Config().ValidateProject(in.Project); err != nil {
 			return model.Ticket{}, false, err
 		}
 	}
@@ -1380,11 +1450,11 @@ func (h *Hub) AllowedKinds(project string) []string {
 	if p, err := h.store.GetProject(project); err == nil {
 		return h.allowedKindsFor(p)
 	}
-	return h.cfg.AllowedKinds(project)
+	return h.Config().AllowedKinds(project)
 }
 
 func (h *Hub) allowedKindsFor(p model.Project) []string {
-	kinds := h.cfg.AllowedKinds(p.Slug)
+	kinds := h.Config().AllowedKinds(p.Slug)
 	if len(p.Kinds) > 0 {
 		kinds = p.Kinds
 	}
@@ -1397,7 +1467,7 @@ func (h *Hub) allowedKindsFor(p model.Project) []string {
 // AdoptProject registers a new project on disk and in SQLite, optionally pulling matching
 // tickets from the inbox holding queue when FromInboxQuery is non-empty.
 func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket, error) {
-	if err := h.cfg.ValidateProject(in.Slug); err != nil {
+	if err := h.Config().ValidateProject(in.Slug); err != nil {
 		return model.Project{}, nil, err
 	}
 	var inboxMatches []model.SearchResult
@@ -1583,7 +1653,7 @@ func (h *Hub) MoveTicket(id string, in MoveTicketInput) (string, model.Ticket, e
 	if strings.TrimSpace(in.Actor) == "" {
 		return "", model.Ticket{}, fmt.Errorf("actor is required")
 	}
-	if err := h.cfg.ValidateProject(in.TargetProject); err != nil {
+	if err := h.Config().ValidateProject(in.TargetProject); err != nil {
 		return "", model.Ticket{}, err
 	}
 	if in.ScopeProject != "" && in.TargetProject != in.ScopeProject {
@@ -1775,6 +1845,149 @@ func (h *Hub) ListSurveys(statuses []string, limit int) ([]model.Ticket, error) 
 // ListSurveyFollowups returns tickets whose context.survey references surveyID (or any of its aliases).
 func (h *Hub) ListSurveyFollowups(surveyID string) ([]model.Ticket, error) {
 	return h.index.ListSurveyFollowups(surveyID)
+}
+
+// UpstreamTicket validates opt-in config, siding eligibility, and target repository,
+// creates a GitHub issue via the injected IssueCreator, and atomically records
+// external_ref, status: "upstreamed", and a [PUBLIC · PUBLISHED] audit comment in
+// canonical Markdown before updating SQLite and publishing SSE events.
+func (h *Hub) UpstreamTicket(ctx context.Context, ticketID string, in UpstreamTicketInput) (model.Ticket, model.Comment, error) {
+	cfg := h.Config()
+	if cfg == nil || !cfg.GitHubUpstream.Enabled {
+		return model.Ticket{}, model.Comment{}, ErrUpstreamDisabled
+	}
+	approvedBy := strings.TrimSpace(in.ApprovedBy)
+	if approvedBy == "" {
+		return model.Ticket{}, model.Comment{}, errors.New("approved_by is required")
+	}
+
+	existing, _, err := h.GetTicket(ticketID, in.ScopeProject)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	lockKey := "upstream:" + existing.ID
+	if !h.tryAcquireOutboxLock(lockKey) {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: %s is already in flight", ErrUpstreamConflict, existing.ID)
+	}
+	defer h.releaseOutboxLock(lockKey)
+
+	existing, _, err = h.GetTicket(existing.ID, in.ScopeProject)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if existing.ExternalRef != nil {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: ticket %s already linked to %s", ErrUpstreamConflict, existing.ID, existing.ExternalRef.Key)
+	}
+
+	proj, err := h.store.GetProject(existing.Project)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if existing.Project == SelfFeedbackProject && !cfg.GitHubUpstream.EffectiveAllowSelfFeedback() {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: self-feedback upstreaming is disabled", ErrUpstreamNotEligible)
+	}
+	if proj.EffectiveType() != model.BoardTypeExternal && existing.Project != SelfFeedbackProject {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: project %q is a %s board, not a siding", ErrUpstreamNotEligible, proj.Slug, proj.EffectiveType())
+	}
+
+	repo := strings.TrimSpace(in.Repo)
+	if repo == "" {
+		repo = strings.TrimSpace(proj.Repo)
+	}
+	if repo == "" {
+		return model.Ticket{}, model.Comment{}, errors.New("target repository (owner/repo) is required")
+	}
+	if !upstreamRepoRe.MatchString(repo) {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("invalid target repository %q (want owner/repo)", repo)
+	}
+
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = strings.TrimSpace(existing.Title)
+	}
+	if title == "" {
+		return model.Ticket{}, model.Comment{}, errors.New("issue title cannot be empty")
+	}
+	body := in.Body
+	if strings.TrimSpace(body) == "" {
+		body = existing.Body
+	}
+
+	creator := h.issueCreatorOrNil()
+	if creator == nil {
+		return model.Ticket{}, model.Comment{}, errors.New("outbound issue creator is not configured")
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pubCtx, cancel := context.WithTimeout(ctx, outboxPublishTimeout)
+	defer cancel()
+
+	res, err := creator.CreateIssue(pubCtx, repo, title, body)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("create upstream issue: %w", err)
+	}
+	key := strings.TrimSpace(res.Key)
+	if key == "" && res.Number > 0 {
+		key = fmt.Sprintf("%s#%d", repo, res.Number)
+	}
+	ref := &model.ExternalRef{
+		Adapter: "github",
+		Kind:    "issue",
+		Key:     key,
+		URL:     strings.TrimSpace(res.URL),
+	}
+
+	if _, err := h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
+		if t.ExternalRef != nil {
+			return ErrUpstreamConflict
+		}
+		t.ExternalRef = ref
+		t.Status = "upstreamed"
+		return nil
+	}); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	auditBody := fmt.Sprintf("[PUBLIC · PUBLISHED] Upstreamed to GitHub issue %s (%s) by %s.", ref.Key, ref.URL, approvedBy)
+	updated, auditComment, err := h.store.AddCommentRecord(existing.ID, model.Comment{
+		Author:        approvedBy,
+		Body:          auditBody,
+		Visibility:    model.VisibilityPublic,
+		ExternalState: model.ExternalStatePublished,
+		ExternalURL:   ref.URL,
+		ApprovedBy:    approvedBy,
+	}, false, nil)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+
+	ev, err := h.index.AddCommentAndEvent(updated, auditComment, model.Event{
+		Type:      "ticket.upstreamed",
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     approvedBy,
+		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
+		Payload: map[string]any{
+			"external_adapter": ref.Adapter,
+			"external_kind":    ref.Kind,
+			"external_key":     ref.Key,
+			"external_url":     ref.URL,
+			"approved_by":      approvedBy,
+			"comment_id":       auditComment.ID,
+		},
+	}, "")
+	if err != nil {
+		return updated, auditComment, fmt.Errorf("index upstreamed ticket after disk write (run reindex): %w", err)
+	}
+	h.bus.TryPub(ev, eventTopic)
+	return updated, auditComment, nil
 }
 
 func dedupeStrings(in []string) []string {

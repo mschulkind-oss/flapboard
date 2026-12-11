@@ -66,6 +66,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdReindex(rest, stdout, stderr)
 	case "doctor":
 		err = cmdDoctor(rest, stdout, stderr)
+	case "github":
+		err = cmdGithub(rest, stdout, stderr)
 	case "seed-demo":
 		err = cmdSeedDemo(rest, stdout, stderr)
 	case "adopt":
@@ -130,6 +132,7 @@ Host / admin commands:
   serve      Run the HTTP/SSE API server and embedded read-only Web UI
   reindex    Rebuild SQLite + FTS5 index from canonical Markdown files
   doctor     Verify config, store, token permissions, and SQLite/FTS5 health (or hub reachability with --client)
+  github     Check GitHub upstream readiness or enable opt-in ('github status|enable')
   seed-demo  Populate a store with a fictional demo dataset for local dev
 
 Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
@@ -288,6 +291,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		DevWebDir:        *devWebDir,
 		DisableWebUI:     webDisabled,
 		ReadOnly:         *readOnly,
+		ConfigPath:       resolvedCfg,
 		LinkConfig:       linkCfg,
 		Logger:           logger,
 		Verbose:          isVerbose,
@@ -325,6 +329,120 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	return serveListeners(ctx, listeners, srv.Handler())
 }
 
+// githubProbeRunner is used by `flapboard github status` and overridden in tests.
+var githubProbeRunner githubsync.Runner = githubsync.ExecRunner{}
+
+func cmdGithub(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		_, _ = fmt.Fprintln(stdout, "usage: flapboard github <status|enable> [flags]")
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "status":
+		return cmdGithubStatus(rest, stdout, stderr)
+	case "enable":
+		return cmdGithubEnable(rest, stdout, stderr)
+	case "help", "-h", "--help":
+		_, _ = fmt.Fprintln(stdout, "usage: flapboard github <status|enable> [flags]")
+		return nil
+	default:
+		return fmt.Errorf("unknown github subcommand %q (expected status or enable)", sub)
+	}
+}
+
+func cmdGithubStatus(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("github status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	baseURL := fs.String("url", "", "query a running flapboard hub instead of probing locally")
+	token := fs.String("token", "", "bearer token for --url")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var st githubsync.GitHubStatus
+	useRemote := strings.TrimSpace(*baseURL) != "" || (strings.TrimSpace(*cfgPath) == "" && strings.TrimSpace(os.Getenv("FLAPBOARD_URL")) != "")
+	if useRemote {
+		c, err := newClient(*baseURL, *token, "")
+		if err != nil {
+			return err
+		}
+		if err := c.doJSON(http.MethodGet, "/v1/github/status", nil, "", &st); err != nil {
+			return err
+		}
+	} else {
+		resolvedCfg := strings.TrimSpace(*cfgPath)
+		if resolvedCfg == "" {
+			var err error
+			resolvedCfg, err = config.DefaultConfigPath()
+			if err != nil {
+				return err
+			}
+		}
+		upstreamEnabled := false
+		if cfg, err := config.Load(resolvedCfg); err == nil {
+			upstreamEnabled = cfg.GitHubUpstream.Enabled
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		st = githubsync.ProbeStatus(context.Background(), githubProbeRunner, upstreamEnabled, false)
+	}
+
+	if *jsonOut {
+		return writeIndentedJSON(stdout, st)
+	}
+	_, _ = fmt.Fprintf(stdout, "gh_installed: %v", st.GHInstalled)
+	if st.GHVersion != "" {
+		_, _ = fmt.Fprintf(stdout, " (%s)", st.GHVersion)
+	} else if st.InstallHint != "" {
+		_, _ = fmt.Fprintf(stdout, " (install: %s)", st.InstallHint)
+	}
+	_, _ = fmt.Fprintln(stdout)
+	_, _ = fmt.Fprintf(stdout, "gh_authenticated: %v", st.GHAuthenticated)
+	if st.GHUser != "" {
+		_, _ = fmt.Fprintf(stdout, " (user: %s)", st.GHUser)
+	} else if st.AuthHint != "" {
+		_, _ = fmt.Fprintf(stdout, " (run: %s)", st.AuthHint)
+	}
+	_, _ = fmt.Fprintln(stdout)
+	_, _ = fmt.Fprintf(stdout, "upstream_enabled: %v\n", st.UpstreamEnabled)
+	_, _ = fmt.Fprintf(stdout, "ready: %v\n", st.Ready)
+	if st.ReadOnly {
+		_, _ = fmt.Fprintln(stdout, "read_only: true")
+	}
+	return nil
+}
+
+func cmdGithubEnable(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("github enable", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	resolvedCfg := strings.TrimSpace(*cfgPath)
+	if resolvedCfg == "" {
+		var err error
+		resolvedCfg, err = config.DefaultConfigPath()
+		if err != nil {
+			return err
+		}
+	}
+	cfg, err := config.EnableGitHubUpstream(resolvedCfg)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeIndentedJSON(stdout, cfg.GitHubUpstream)
+	}
+	_, _ = fmt.Fprintf(stdout, "github_upstream.enabled: %v (updated %s)\n", cfg.GitHubUpstream.Enabled, resolvedCfg)
+	return nil
+}
+
 // startGitHubSync wires the outbound GitHub comment publisher and launches the
 // inbound GitHub poller. The host daemon is the only sync writer, so neither is
 // enabled under --read-only. It reports whether sync was started.
@@ -341,6 +459,17 @@ func startGitHubSync(ctx context.Context, h *hub.Hub, readOnly bool, runner gith
 		return hub.ExternalPublishResult{
 			ExternalID:  res.ExternalID,
 			ExternalURL: res.ExternalURL,
+		}, nil
+	}))
+	h.SetIssueCreator(hub.CreateIssueFunc(func(ctx context.Context, repo, title, body string) (hub.IssueResult, error) {
+		res, err := pub.CreateIssue(ctx, repo, title, body)
+		if err != nil {
+			return hub.IssueResult{}, err
+		}
+		return hub.IssueResult{
+			Number: res.Number,
+			URL:    res.URL,
+			Key:    res.Key,
 		}, nil
 	}))
 	syncer := githubsync.New(h, log.New(stderr, "", log.LstdFlags))

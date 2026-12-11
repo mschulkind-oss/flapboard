@@ -2618,3 +2618,106 @@ func TestStartGitHubSyncWiresCommentPublisher(t *testing.T) {
 		t.Fatal("expected mock runner to be invoked by wired publisher")
 	}
 }
+
+func TestCLI_GitHubStatusEnableAndServeWiring(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("init failed (%d): %s", code, errBuf.String())
+	}
+
+	origRunner := githubProbeRunner
+	t.Cleanup(func() { githubProbeRunner = origRunner })
+	githubProbeRunner = &mockPublishRunner{out: []byte("gh version 2.60.0\nLogged in to github.com account octocat\n")}
+
+	// 1. flapboard github status --config <path> --json (before enable -> ready: false).
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"github", "status", "--config", cfgPath, "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("github status failed (%d): %s", code, errBuf.String())
+	}
+	var st githubsync.GitHubStatus
+	if err := json.Unmarshal(out.Bytes(), &st); err != nil {
+		t.Fatalf("decode status json: %v (%s)", err, out.String())
+	}
+	if !st.GHInstalled || !st.GHAuthenticated || st.GHUser != "octocat" || st.UpstreamEnabled || st.Ready {
+		t.Fatalf("status before enable = %+v", st)
+	}
+
+	// 2. flapboard github enable --config <path>.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"github", "enable", "--config", cfgPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("github enable failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "github_upstream.enabled: true") {
+		t.Fatalf("enable output = %q", out.String())
+	}
+
+	// 3. flapboard github status --config <path> (after enable -> ready: true).
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"github", "status", "--config", cfgPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("github status after enable failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "upstream_enabled: true") || !strings.Contains(out.String(), "ready: true") {
+		t.Fatalf("status after enable output = %q", out.String())
+	}
+
+	// 4. Verify startGitHubSync wires IssueCreator in read-write mode (and not in --read-only).
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, s, idx)
+	if err != nil {
+		_ = idx.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "siding-test", Type: model.BoardTypeExternal, Repo: "owner/repo", Actor: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	tk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "siding-test", Kind: "bug", Title: "CLI upstream test", Actor: "human"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Under --read-only, IssueCreator is not wired.
+	if startGitHubSync(ctx, h, true, &mockPublishRunner{out: []byte("https://github.com/owner/repo/issues/11\n")}, &bytes.Buffer{}) {
+		t.Fatal("startGitHubSync returned true under --read-only")
+	}
+	if _, _, err := h.UpstreamTicket(ctx, tk.ID, hub.UpstreamTicketInput{ApprovedBy: "human:matt"}); err == nil {
+		t.Fatal("expected UpstreamTicket to fail when IssueCreator is not wired")
+	}
+
+	// In read-write mode, IssueCreator is wired and succeeds.
+	rwRunner := &mockPublishRunner{out: []byte("https://github.com/owner/repo/issues/11\n")}
+	if !startGitHubSync(ctx, h, false, rwRunner, &bytes.Buffer{}) {
+		t.Fatal("startGitHubSync returned false in read-write mode")
+	}
+	upTk, _, err := h.UpstreamTicket(ctx, tk.ID, hub.UpstreamTicketInput{ApprovedBy: "human:matt"})
+	if err != nil {
+		t.Fatalf("UpstreamTicket after wiring: %v", err)
+	}
+	if upTk.ExternalRef == nil || upTk.ExternalRef.Key != "owner/repo#11" || upTk.Status != "upstreamed" {
+		t.Fatalf("upTk = %+v", upTk)
+	}
+}

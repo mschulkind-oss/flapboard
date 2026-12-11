@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1889,5 +1890,152 @@ func TestCreateTicketPersistsRepoOnExistingSiding(t *testing.T) {
 	}
 	if projAfter.Repo != "owner/upstream-lib" {
 		t.Fatalf("projAfter.Repo = %q, want owner/upstream-lib (not overwritten)", projAfter.Repo)
+	}
+}
+
+func TestHubUpstreamTicket(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "managed-proj", Actor: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "upstream-lib", Type: model.BoardTypeExternal, Repo: "owner/upstream-lib", Actor: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: SelfFeedbackProject, Type: model.BoardTypeExternal, Repo: "mschulkind-oss/flapboard", Actor: "human"}); err != nil {
+		t.Fatal(err)
+	}
+
+	managedTk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "managed-proj",
+		Kind:    "bug",
+		Title:   "Internal bug",
+		Actor:   "human",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidingTk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "upstream-lib",
+		Kind:    "bug",
+		Title:   "Crash on startup",
+		Body:    "Steps to reproduce",
+		Actor:   "project:tillr/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedbackTk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: SelfFeedbackProject,
+		Kind:    "idea",
+		Title:   "Great tool",
+		Actor:   "human",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	h.SetIssueCreator(CreateIssueFunc(func(ctx context.Context, repo, title, body string) (IssueResult, error) {
+		calls++
+		return IssueResult{
+			Number: 42 + calls - 1,
+			URL:    fmt.Sprintf("https://github.com/%s/issues/%d", repo, 42+calls-1),
+			Key:    fmt.Sprintf("%s#%d", repo, 42+calls-1),
+		}, nil
+	}))
+
+	// 1. Disabled opt-in rejects.
+	if _, _, err := h.UpstreamTicket(context.Background(), sidingTk.ID, UpstreamTicketInput{ApprovedBy: "human:matt"}); !errors.Is(err, ErrUpstreamDisabled) {
+		t.Fatalf("disabled err = %v, want ErrUpstreamDisabled", err)
+	}
+
+	// Enable github_upstream.
+	f := false
+	h.SetConfig(&config.Config{
+		StoreDir:       cfg.StoreDir,
+		DBPath:         cfg.DBPath,
+		GitHubUpstream: config.GitHubUpstreamConfig{Enabled: true, AllowSelfFeedback: &f},
+	})
+
+	// 2. Non-siding managed board rejects.
+	if _, _, err := h.UpstreamTicket(context.Background(), managedTk.ID, UpstreamTicketInput{Repo: "owner/repo", ApprovedBy: "human:matt"}); !errors.Is(err, ErrUpstreamNotEligible) {
+		t.Fatalf("managed err = %v, want ErrUpstreamNotEligible", err)
+	}
+
+	// 3. Self-feedback rejects when allow_self_feedback is false.
+	if _, _, err := h.UpstreamTicket(context.Background(), feedbackTk.ID, UpstreamTicketInput{ApprovedBy: "human:matt"}); !errors.Is(err, ErrUpstreamNotEligible) {
+		t.Fatalf("self-feedback disabled err = %v, want ErrUpstreamNotEligible", err)
+	}
+
+	// Enable allow_self_feedback.
+	tr := true
+	h.SetConfig(&config.Config{
+		StoreDir:       cfg.StoreDir,
+		DBPath:         cfg.DBPath,
+		GitHubUpstream: config.GitHubUpstreamConfig{Enabled: true, AllowSelfFeedback: &tr},
+	})
+
+	// 4. Success on siding ticket.
+	updated, auditComment, err := h.UpstreamTicket(context.Background(), sidingTk.ID, UpstreamTicketInput{
+		ApprovedBy: "human:matt",
+	})
+	if err != nil {
+		t.Fatalf("UpstreamTicket: %v", err)
+	}
+	if updated.Status != "upstreamed" {
+		t.Fatalf("Status = %q, want upstreamed", updated.Status)
+	}
+	if updated.ExternalRef == nil || updated.ExternalRef.Adapter != "github" || updated.ExternalRef.Key != "owner/upstream-lib#42" || updated.ExternalRef.URL != "https://github.com/owner/upstream-lib/issues/42" || updated.ExternalRef.Kind != "issue" {
+		t.Fatalf("ExternalRef = %+v", updated.ExternalRef)
+	}
+	if auditComment.Visibility != model.VisibilityPublic || auditComment.ExternalState != model.ExternalStatePublished || auditComment.ApprovedBy != "human:matt" || auditComment.ExternalURL != updated.ExternalRef.URL || !strings.Contains(auditComment.Body, "[PUBLIC · PUBLISHED]") {
+		t.Fatalf("auditComment = %+v", auditComment)
+	}
+
+	// 5. Canonical Markdown persistence survives Reindex.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	reloaded, comments, err := h.GetTicket(sidingTk.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket after Reindex: %v", err)
+	}
+	if reloaded.Status != "upstreamed" || reloaded.ExternalRef == nil || reloaded.ExternalRef.Key != "owner/upstream-lib#42" {
+		t.Fatalf("reloaded ticket = %+v", reloaded)
+	}
+	if len(comments) != 1 || comments[0].ApprovedBy != "human:matt" || comments[0].ExternalState != model.ExternalStatePublished {
+		t.Fatalf("reloaded comments = %+v", comments)
+	}
+
+	// 6. Already-upstreamed conflict.
+	if _, _, err := h.UpstreamTicket(context.Background(), sidingTk.ID, UpstreamTicketInput{ApprovedBy: "human:matt"}); !errors.Is(err, ErrUpstreamConflict) {
+		t.Fatalf("conflict err = %v, want ErrUpstreamConflict", err)
+	}
+
+	// 7. Self-feedback succeeds when allow_self_feedback is true.
+	fbUpdated, _, err := h.UpstreamTicket(context.Background(), feedbackTk.ID, UpstreamTicketInput{ApprovedBy: "human:matt"})
+	if err != nil {
+		t.Fatalf("self-feedback UpstreamTicket: %v", err)
+	}
+	if fbUpdated.ExternalRef == nil || fbUpdated.ExternalRef.Key != "mschulkind-oss/flapboard#43" {
+		t.Fatalf("fbUpdated.ExternalRef = %+v", fbUpdated.ExternalRef)
 	}
 }

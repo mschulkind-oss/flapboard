@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
+	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
@@ -39,6 +41,8 @@ type Options struct {
 	DevWebDir         string
 	DisableWebUI      bool
 	ReadOnly          bool
+	ConfigPath        string
+	GitHubRunner      githubsync.Runner
 	LinkConfig        web.LinkConfig
 	HeartbeatInterval time.Duration
 	// Deprecated: dev live-reload now uses fsnotify; kept for backwards compatibility.
@@ -250,6 +254,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
 	s.mux.Handle("PATCH /v1/tickets/{id}/comments/{cid}", s.requireAuth(http.HandlerFunc(s.handleUpdateComment)))
+	s.mux.Handle("POST /v1/tickets/{id}/upstream", s.requireAuth(http.HandlerFunc(s.handleUpstreamTicket)))
+	s.mux.Handle("GET /v1/github/status", s.requireAuth(http.HandlerFunc(s.handleGitHubStatus)))
 	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
 	s.mux.Handle("GET /v1/events", s.requireAuth(http.HandlerFunc(s.handleEvents)))
 	s.mux.Handle("POST /v1/admin/reindex", s.requireAuth(http.HandlerFunc(s.handleReindex)))
@@ -269,6 +275,8 @@ func (s *Server) registerRoutes() {
 		protectedWebRoute("POST /ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject, false)
 		protectedWebRoute("GET /sidings", s.handleWebExternal, false)
 		protectedWebRoute("GET /external", s.handleWebExternal, false)
+		protectedWebRoute("POST /ui/github/enable", s.handleWebGitHubEnable, false)
+		protectedWebRoute("POST /ui/sidings/{slug}/repo", s.handleWebSidingRepo, false)
 		protectedWebRoute("GET /tickets/{id}", s.handleWebTicket, false)
 		webRoute("GET /static/style.css", s.handleWebCSS)
 		webRoute("GET /favicon.svg", s.handleWebFavicon)
@@ -2180,6 +2188,220 @@ func (s *Server) handleWebOutboxReject(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+}
+
+var githubRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+func isHumanActor(actor string) bool {
+	a := strings.ToLower(strings.TrimSpace(actor))
+	if a == "" {
+		return false
+	}
+	if model.CanonicalProject(a) != "" {
+		return false
+	}
+	if strings.HasSuffix(a, "/agent") || a == "agent" {
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleGitHubStatus(w http.ResponseWriter, r *http.Request) {
+	runner := s.opts.GitHubRunner
+	if runner == nil {
+		runner = githubsync.ExecRunner{}
+	}
+	cfg := s.hub.Config()
+	enabled := cfg != nil && cfg.GitHubUpstream.Enabled
+	st := githubsync.ProbeStatus(r.Context(), runner, enabled, s.opts.ReadOnly)
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleUpstreamTicket(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Repo       string `json:"repo"`
+		Title      string `json:"title"`
+		Body       string `json:"body"`
+		ApprovedBy string `json:"approved_by"`
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
+		if err := r.ParseForm(); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_form", err.Error())
+			return
+		}
+		req.Repo = r.PostFormValue("repo")
+		req.Title = r.PostFormValue("title")
+		req.Body = r.PostFormValue("body")
+		req.ApprovedBy = r.PostFormValue("approved_by")
+	} else {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+	}
+
+	if ts, ok := r.Context().Value(tokenScopeKey).(tokenScope); ok && len(ts.bound) > 0 {
+		writeError(w, http.StatusForbidden, "human_required", "upstream issue creation requires a human actor")
+		return
+	}
+	hdrActor := strings.TrimSpace(r.Header.Get("X-Actor"))
+	if hdrActor != "" && !isHumanActor(hdrActor) {
+		writeError(w, http.StatusForbidden, "human_required", "upstream issue creation requires a human actor")
+		return
+	}
+
+	approvedBy := strings.TrimSpace(req.ApprovedBy)
+	if approvedBy == "" {
+		approvedBy = hdrActor
+	}
+	if approvedBy == "" {
+		writeError(w, http.StatusBadRequest, "missing_approved_by", "approved_by or human X-Actor header is required")
+		return
+	}
+	if !isHumanActor(approvedBy) {
+		writeError(w, http.StatusForbidden, "human_required", "upstream issue creation requires a human actor")
+		return
+	}
+
+	id := r.PathValue("id")
+	scope, ok := s.checkTicketInScope(w, r, id)
+	if !ok {
+		return
+	}
+
+	ticket, comment, err := s.hub.UpstreamTicket(r.Context(), id, hub.UpstreamTicketInput{
+		Repo:         req.Repo,
+		Title:        req.Title,
+		Body:         req.Body,
+		ApprovedBy:   approvedBy,
+		ScopeProject: scope,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "not_found", err.Error())
+		case errors.Is(err, hub.ErrUpstreamDisabled):
+			writeError(w, http.StatusForbidden, "upstream_disabled", err.Error())
+		case errors.Is(err, hub.ErrUpstreamConflict):
+			writeError(w, http.StatusConflict, "conflict", err.Error())
+		case errors.Is(err, hub.ErrUpstreamNotEligible):
+			writeError(w, http.StatusBadRequest, "not_eligible", err.Error())
+		case strings.Contains(err.Error(), "create upstream issue:"):
+			writeError(w, http.StatusBadGateway, "upstream_failed", err.Error())
+		default:
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ticket":  ticket,
+		"comment": comment,
+	})
+}
+
+func (s *Server) handleWebGitHubEnable(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(s.opts.ConfigPath) == "" {
+		http.Error(w, "config path is not configured", http.StatusInternalServerError)
+		return
+	}
+	_ = r.ParseForm()
+	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/sidings")
+
+	updatedCfg, err := config.EnableGitHubUpstream(s.opts.ConfigPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.SetConfig(updatedCfg)
+	if prefersJSON(r) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":         updatedCfg.GitHubUpstream.Enabled,
+			"github_upstream": updatedCfg.GitHubUpstream,
+		})
+		return
+	}
+	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+}
+
+func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
+	slug := strings.ToLower(strings.TrimSpace(r.PathValue("slug")))
+	var repo, redirectRaw string
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/json") {
+		var req struct {
+			Repo     string `json:"repo"`
+			Redirect string `json:"redirect"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+		repo = strings.TrimSpace(req.Repo)
+		redirectRaw = req.Redirect
+	} else {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		repo = strings.TrimSpace(r.PostFormValue("repo"))
+		redirectRaw = r.PostFormValue("redirect")
+	}
+	if !githubRepoRe.MatchString(repo) {
+		if prefersJSON(r) {
+			writeError(w, http.StatusBadRequest, "invalid_repo", "repo must be in owner/repo format")
+			return
+		}
+		http.Error(w, "repo must be in owner/repo format", http.StatusBadRequest)
+		return
+	}
+
+	proj, err := s.hub.Store().GetProject(slug)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrProjectNotAdopted) {
+			if prefersJSON(r) {
+				writeError(w, http.StatusNotFound, "not_found", err.Error())
+				return
+			}
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if proj.EffectiveType() != model.BoardTypeExternal {
+		if prefersJSON(r) {
+			writeError(w, http.StatusBadRequest, "not_siding", "project is not a siding")
+			return
+		}
+		http.Error(w, "project is not a siding", http.StatusBadRequest)
+		return
+	}
+
+	actor := "human"
+	if s.opts.TrustActorHeader {
+		if hdr := strings.TrimSpace(r.Header.Get("X-Actor")); hdr != "" {
+			actor = hdr
+		}
+	}
+	updated, err := s.hub.UpdateProject(slug, hub.UpdateProjectInput{
+		Repo:  &repo,
+		Actor: actor,
+	})
+	if err != nil {
+		if prefersJSON(r) {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if prefersJSON(r) {
+		writeJSON(w, http.StatusOK, updated)
+		return
+	}
+	redirectTarget := sanitizeRedirectPath(redirectRaw, "/sidings")
 	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
 }
 

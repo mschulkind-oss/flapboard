@@ -2890,3 +2890,208 @@ func TestServerOutboxReadOnlyEnforcement(t *testing.T) {
 		}
 	}
 }
+
+type fakeServerGHRunner struct {
+	fn func(args ...string) ([]byte, error)
+}
+
+func (f fakeServerGHRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	return f.fn(args...)
+}
+
+func TestGitHubStatusAndUpstreamEndpoints(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+	const tok = "test-upstream-tok"
+	const scopedTok = "test-scoped-agent-tok"
+
+	cfgYAML := "bind_addr: 127.0.0.1:8311\nstore_dir: " + storeDir + "\ndb_path: " + dbPath + "\ntokens:\n  - name: test\n    value: " + tok + "\n  - name: agent\n    value: " + scopedTok + "\n    projects:\n      - ext-lib\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "managed-app", Actor: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "ext-lib", Type: model.BoardTypeExternal, Actor: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	managedTk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "managed-app", Kind: "bug", Title: "Managed bug", Actor: "human"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidingTk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "ext-lib", Kind: "bug", Title: "Siding bug", Body: "Repro details", Actor: "project:tillr/agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runner := fakeServerGHRunner{fn: func(args ...string) ([]byte, error) {
+		switch {
+		case len(args) == 1 && args[0] == "--version":
+			return []byte("gh version 2.60.0\n"), nil
+		case len(args) >= 2 && args[0] == "auth" && args[1] == "status":
+			return []byte("github.com\n  Logged in to github.com account octocat (keyring)\n"), nil
+		case len(args) >= 2 && args[0] == "issue" && args[1] == "create":
+			return []byte("https://github.com/owner/ext-lib/issues/99\n"), nil
+		default:
+			return nil, io.EOF
+		}
+	}}
+	pub := &ghsync.Publisher{Runner: runner}
+	h.SetIssueCreator(hub.CreateIssueFunc(func(ctx context.Context, repo, title, body string) (hub.IssueResult, error) {
+		res, err := pub.CreateIssue(ctx, repo, title, body)
+		if err != nil {
+			return hub.IssueResult{}, err
+		}
+		return hub.IssueResult{Number: res.Number, URL: res.URL, Key: res.Key}, nil
+	}))
+
+	// 1. Read-only server: GET /v1/github/status still runs read-only probes; mutations return 403.
+	srvRO, err := New(h, Options{ReadOnly: true, DevMode: true, ConfigPath: cfgPath, GitHubRunner: runner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srvRO.Close() }()
+	tsRO := httptest.NewServer(srvRO.Handler())
+	defer tsRO.Close()
+
+	code, raw := doReq(t, tsRO.Client(), http.MethodGet, tsRO.URL+"/v1/github/status", tok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/github/status (read-only) = %d: %s", code, raw)
+	}
+	var roSt ghsync.GitHubStatus
+	if err := json.Unmarshal(raw, &roSt); err != nil {
+		t.Fatal(err)
+	}
+	if !roSt.GHInstalled || !roSt.GHAuthenticated || roSt.GHUser != "octocat" || !roSt.ReadOnly || roSt.Ready {
+		t.Fatalf("roSt = %+v", roSt)
+	}
+
+	code, _ = doReq(t, tsRO.Client(), http.MethodPost, tsRO.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"approved_by": "human:matt"})
+	if code != http.StatusForbidden {
+		t.Fatalf("read-only POST /upstream = %d, want 403", code)
+	}
+	roResp, err := tsRO.Client().PostForm(tsRO.URL+"/ui/github/enable", url.Values{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = roResp.Body.Close()
+	if roResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only POST /ui/github/enable = %d, want 403", roResp.StatusCode)
+	}
+
+	// 2. Read-write server.
+	srv, err := New(h, Options{ConfigPath: cfgPath, GitHubRunner: runner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// POST /v1/tickets/{id}/upstream rejects when github_upstream.enabled == false.
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"repo": "owner/ext-lib", "approved_by": "human:matt"})
+	if code != http.StatusForbidden {
+		t.Fatalf("disabled POST /upstream = %d, want 403", code)
+	}
+
+	// POST /ui/github/enable enables in config.yaml and updates in-memory server/hub config.
+	enResp, err := noRedirect.PostForm(ts.URL+"/ui/github/enable", url.Values{"redirect": {"/sidings"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = enResp.Body.Close()
+	if enResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /ui/github/enable status = %d, want 303", enResp.StatusCode)
+	}
+	code, raw = doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/github/status", tok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/github/status after enable = %d: %s", code, raw)
+	}
+	var rwSt ghsync.GitHubStatus
+	if err := json.Unmarshal(raw, &rwSt); err != nil {
+		t.Fatal(err)
+	}
+	if !rwSt.UpstreamEnabled || !rwSt.Ready {
+		t.Fatalf("status after enable = %+v, want ready=true", rwSt)
+	}
+
+	// POST /ui/sidings/{slug}/repo persists repo to project.yaml.
+	repoResp, err := noRedirect.PostForm(ts.URL+"/ui/sidings/ext-lib/repo", url.Values{"repo": {"owner/ext-lib"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = repoResp.Body.Close()
+	if repoResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /ui/sidings/ext-lib/repo status = %d, want 303", repoResp.StatusCode)
+	}
+	proj, err := st.GetProject("ext-lib")
+	if err != nil || proj.Repo != "owner/ext-lib" {
+		t.Fatalf("siding proj after repo update = %+v, err=%v", proj, err)
+	}
+
+	// Reject agent actor on POST /v1/tickets/{id}/upstream (even if approved_by is spoofed in body).
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "project:ext-lib/agent", "", map[string]any{})
+	if code != http.StatusForbidden {
+		t.Fatalf("agent actor POST /upstream = %d, want 403", code)
+	}
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "project:ext-lib/agent", "", map[string]any{"approved_by": "human:matt"})
+	if code != http.StatusForbidden {
+		t.Fatalf("agent actor with body approved_by POST /upstream = %d, want 403", code)
+	}
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", scopedTok, "", "", map[string]any{"approved_by": "human:matt"})
+	if code != http.StatusForbidden {
+		t.Fatalf("project-scoped token with body approved_by POST /upstream = %d, want 403", code)
+	}
+
+	// Reject non-siding ticket.
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+managedTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"repo": "owner/ext-lib", "approved_by": "human:matt"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("non-siding POST /upstream = %d, want 400", code)
+	}
+
+	// Success on siding ticket (uses project repo from project.yaml).
+	code, raw = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"approved_by": "human:matt"})
+	if code != http.StatusOK {
+		t.Fatalf("success POST /upstream = %d: %s", code, raw)
+	}
+	var upOut struct {
+		Ticket  model.Ticket  `json:"ticket"`
+		Comment model.Comment `json:"comment"`
+	}
+	if err := json.Unmarshal(raw, &upOut); err != nil {
+		t.Fatal(err)
+	}
+	if upOut.Ticket.Status != "upstreamed" || upOut.Ticket.ExternalRef == nil || upOut.Ticket.ExternalRef.Key != "owner/ext-lib#99" {
+		t.Fatalf("upstreamed ticket = %+v", upOut.Ticket)
+	}
+	if upOut.Comment.Visibility != model.VisibilityPublic || upOut.Comment.ExternalState != model.ExternalStatePublished || upOut.Comment.ApprovedBy != "human:matt" {
+		t.Fatalf("audit comment = %+v", upOut.Comment)
+	}
+
+	// Already-upstreamed conflict returns 409.
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"approved_by": "human:matt"})
+	if code != http.StatusConflict {
+		t.Fatalf("duplicate POST /upstream = %d, want 409", code)
+	}
+}

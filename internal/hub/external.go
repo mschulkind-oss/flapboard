@@ -47,7 +47,7 @@ func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, 
 	if strings.TrimSpace(in.Title) == "" {
 		return model.Ticket{}, false, false, fmt.Errorf("title is required")
 	}
-	if err := h.cfg.ValidateProject(in.Project); err != nil {
+	if err := h.Config().ValidateProject(in.Project); err != nil {
 		return model.Ticket{}, false, false, err
 	}
 	proj, err := h.store.GetProject(in.Project)
