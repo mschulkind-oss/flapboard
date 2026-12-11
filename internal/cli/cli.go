@@ -3299,6 +3299,7 @@ type apiClient struct {
 	http    *http.Client
 }
 
+// Client authentication invariants: docs/reference/client-auth-without-token-file.md
 type clientAuthMode string
 
 const (
