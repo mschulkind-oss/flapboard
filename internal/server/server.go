@@ -254,8 +254,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
 	s.mux.Handle("PATCH /v1/tickets/{id}/comments/{cid}", s.requireAuth(http.HandlerFunc(s.handleUpdateComment)))
-	s.mux.Handle("POST /v1/tickets/{id}/upstream", s.requireAuth(http.HandlerFunc(s.handleUpstreamTicket)))
-	s.mux.Handle("GET /v1/github/status", s.requireAuth(http.HandlerFunc(s.handleGitHubStatus)))
+	s.mux.Handle("POST /v1/tickets/{id}/upstream", s.requireAuthOrWebSession(http.HandlerFunc(s.handleUpstreamTicket)))
+	s.mux.Handle("GET /v1/github/status", s.requireAuthOrWebSession(http.HandlerFunc(s.handleGitHubStatus)))
 	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
 	s.mux.Handle("GET /v1/events", s.requireAuth(http.HandlerFunc(s.handleEvents)))
 	s.mux.Handle("POST /v1/admin/reindex", s.requireAuth(http.HandlerFunc(s.handleReindex)))
@@ -332,6 +332,16 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			r = r.WithContext(context.WithValue(r.Context(), tokenScopeKey, ts))
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireAuthOrWebSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.opts.DisableWebUI && strings.TrimSpace(r.Header.Get("Authorization")) == "" && s.isWebAuthenticated(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		s.requireAuth(next).ServeHTTP(w, r)
 	})
 }
 
@@ -1833,16 +1843,48 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 	s.fillCommentCounts(rows)
 	bt, _ := model.LookupBoardType(model.BoardTypeExternal)
 	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
+	ghStatus := s.probeGitHubStatus(r.Context())
+
+	var selectedSidingRepo string
+	var missingRepoSidings []model.ProjectSummary
+	var firstSidingRepo string
+	for _, ps := range sources {
+		if ps.Slug == model.InboxProject {
+			continue
+		}
+		repo := strings.TrimSpace(ps.Repo)
+		if firstSidingRepo == "" && repo != "" {
+			firstSidingRepo = repo
+		}
+		if source != "" && ps.Slug == source {
+			selectedSidingRepo = repo
+		}
+		if ps.EffectiveType() == model.BoardTypeExternal && repo == "" {
+			if source == "" || ps.Slug == source {
+				missingRepoSidings = append(missingRepoSidings, ps)
+			}
+		}
+	}
+	fallbackRepo := selectedSidingRepo
+	if fallbackRepo == "" && source == "" {
+		fallbackRepo = firstSidingRepo
+	}
+	fallbackURL := githubsync.PrefilledIssueURL(fallbackRepo, "", "")
+
 	var buf bytes.Buffer
 	if err := s.web.RenderExternal(&buf, web.ExternalData{
-		Sources:           sources,
-		SelectedSource:    source,
-		SelectedStatus:    status,
-		Query:             search,
-		Statuses:          bt.Statuses,
-		Tickets:           rows,
-		Summary:           extSummary,
-		ActiveSurveyCount: activeSurveyCount,
+		Sources:            sources,
+		SelectedSource:     source,
+		SelectedStatus:     status,
+		Query:              search,
+		Statuses:           bt.Statuses,
+		Tickets:            rows,
+		Summary:            extSummary,
+		ActiveSurveyCount:  activeSurveyCount,
+		GitHubStatus:       &ghStatus,
+		SelectedSidingRepo: selectedSidingRepo,
+		MissingRepoSidings: missingRepoSidings,
+		FallbackIssueURL:   fallbackURL,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1888,6 +1930,8 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 
 	var dbFlowDur time.Duration
 
+	ghStatus := s.probeGitHubStatus(r.Context())
+
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderTicketDetail(&buf, t, comments, summaries, outgoingCounts, web.TicketRenderOptions{
@@ -1897,6 +1941,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		FromSurvey:        fromSurvey,
 		DependsOnRefs:     dependsOnRefs,
 		BlocksRefs:        blocksRefs,
+		GitHubStatus:      &ghStatus,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -2207,15 +2252,18 @@ func isHumanActor(actor string) bool {
 	return true
 }
 
-func (s *Server) handleGitHubStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) probeGitHubStatus(ctx context.Context) githubsync.GitHubStatus {
 	runner := s.opts.GitHubRunner
 	if runner == nil {
 		runner = githubsync.ExecRunner{}
 	}
 	cfg := s.hub.Config()
 	enabled := cfg != nil && cfg.GitHubUpstream.Enabled
-	st := githubsync.ProbeStatus(r.Context(), runner, enabled, s.opts.ReadOnly)
-	writeJSON(w, http.StatusOK, st)
+	return githubsync.ProbeStatus(ctx, runner, enabled, s.opts.ReadOnly)
+}
+
+func (s *Server) handleGitHubStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.probeGitHubStatus(r.Context()))
 }
 
 func (s *Server) handleUpstreamTicket(w http.ResponseWriter, r *http.Request) {
@@ -2293,6 +2341,11 @@ func (s *Server) handleUpstreamTicket(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		}
+		return
+	}
+	if strings.HasPrefix(ct, "application/x-www-form-urlencoded") && !prefersJSON(r) {
+		redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/tickets/"+ticket.DisplayID())
+		http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

@@ -2723,7 +2723,133 @@ a.external-badge:hover { border-color: var(--amber); color: var(--amber); }
   justify-content: flex-end;
 }
 .btn:disabled,
-.outbox-edit-textarea:disabled {
+.outbox-edit-textarea:disabled,
+.upstream-input:disabled,
+.is-disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.upstream-banner {
+  padding: 0.9rem 1rem;
+  margin-bottom: 1rem;
+  background: var(--amber-dim);
+  border: 1px solid var(--amber);
+  border-radius: 8px;
+}
+.upstream-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin-bottom: 0.45rem;
+}
+.upstream-pill {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  background: var(--amber);
+  color: #1a1405;
+}
+.upstream-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+}
+.upstream-rung {
+  margin: 0;
+}
+.upstream-ro-note {
+  margin: 0.25rem 0 0;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+.upstream-inline-form,
+.upstream-repo-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.upstream-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.65rem;
+}
+.github-recheck-msg {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+.upstream-input {
+  padding: 0.45rem 0.6rem;
+  font-size: 0.88rem;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.upstream-review-card {
+  margin-top: 1rem;
+}
+.upstream-review-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin-bottom: 0.75rem;
+}
+.upstream-review-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+.upstream-review-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+.upstream-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+.upstream-field label,
+.upstream-field-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.upstream-comment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.5rem 0.65rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.upstream-comment-opt {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+.upstream-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.upstream-sync-tip {
+  padding: 0.65rem 0.9rem;
+  margin-top: 0.85rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.86rem;
+  color: var(--text-secondary);
 }

@@ -3095,3 +3095,243 @@ func TestGitHubStatusAndUpstreamEndpoints(t *testing.T) {
 		t.Fatalf("duplicate POST /upstream = %d, want 409", code)
 	}
 }
+
+func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+
+	cfgYAML := "bind_addr: 127.0.0.1:8311\nstore_dir: " + storeDir + "\ndb_path: " + dbPath + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "ext-lib", Type: model.BoardTypeExternal, Actor: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	sidingTk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "ext-lib",
+		Kind:    "bug",
+		Title:   "Crash on empty config",
+		Body:    "Repro: run with empty config.",
+		Actor:   "project:tillr/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := h.AddComment(sidingTk.ID, hub.AddCommentInput{
+		Actor:      "project:tillr/agent",
+		Visibility: model.VisibilityInternal,
+		Body:       "INTERNAL_AGENT_TRACE",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ghInstalled := false
+	ghAuthed := false
+	var createdRepo, createdTitle, createdBody string
+	runner := fakeServerGHRunner{fn: func(args ...string) ([]byte, error) {
+		switch {
+		case len(args) == 1 && args[0] == "--version":
+			if !ghInstalled {
+				return nil, io.EOF
+			}
+			return []byte("gh version 2.60.0\n"), nil
+		case len(args) >= 2 && args[0] == "auth" && args[1] == "status":
+			if !ghAuthed {
+				return nil, io.EOF
+			}
+			return []byte("github.com\n  Logged in to github.com account octocat (keyring)\n"), nil
+		case len(args) >= 2 && args[0] == "issue" && args[1] == "create":
+			for i := 0; i < len(args)-1; i++ {
+				switch args[i] {
+				case "--repo":
+					createdRepo = args[i+1]
+				case "--title":
+					createdTitle = args[i+1]
+				case "--body":
+					createdBody = args[i+1]
+				}
+			}
+			return []byte("https://github.com/owner/ext-lib/issues/77\n"), nil
+		default:
+			return nil, io.EOF
+		}
+	}}
+	pub := &ghsync.Publisher{Runner: runner}
+	h.SetIssueCreator(hub.CreateIssueFunc(func(ctx context.Context, repo, title, body string) (hub.IssueResult, error) {
+		res, err := pub.CreateIssue(ctx, repo, title, body)
+		if err != nil {
+			return hub.IssueResult{}, err
+		}
+		return hub.IssueResult{Number: res.Number, URL: res.URL, Key: res.Key}, nil
+	}))
+
+	getHTML := func(t *testing.T, urlStr string) string {
+		t.Helper()
+		resp, err := http.Get(urlStr)
+		if err != nil {
+			t.Fatalf("GET %s: %v", urlStr, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d", urlStr, resp.StatusCode)
+		}
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	srv, err := New(h, Options{ConfigPath: cfgPath, GitHubRunner: runner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Rung 1: gh missing.
+	for _, u := range []string{ts.URL + "/sidings", ts.URL + "/tickets/" + sidingTk.DisplayID()} {
+		body := getHTML(t, u)
+		if !strings.Contains(body, "Install it on the host:") || !strings.Contains(body, "Re-check") || !strings.Contains(body, "Open pre-filled issue in GitHub") {
+			t.Fatalf("rung 1 missing expected text on %s", u)
+		}
+	}
+
+	// Rung 2: gh installed, not authenticated.
+	ghInstalled = true
+	for _, u := range []string{ts.URL + "/sidings", ts.URL + "/tickets/" + sidingTk.DisplayID()} {
+		body := getHTML(t, u)
+		if !strings.Contains(body, "gh auth login") || !strings.Contains(body, "Re-check") {
+			t.Fatalf("rung 2 missing expected text on %s", u)
+		}
+	}
+
+	// Rung 3: gh authenticated, github_upstream.enabled == false.
+	ghAuthed = true
+	for _, u := range []string{ts.URL + "/sidings", ts.URL + "/tickets/" + sidingTk.DisplayID()} {
+		body := getHTML(t, u)
+		if !strings.Contains(body, `action="/ui/github/enable"`) || !strings.Contains(body, "Enable GitHub Upstream Feedback") {
+			t.Fatalf("rung 3 missing 1-click enable form on %s", u)
+		}
+	}
+
+	// Read-only server on Rung 3 & Rung 4 disables mutations.
+	srvRO, err := New(h, Options{ReadOnly: true, ConfigPath: cfgPath, GitHubRunner: runner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srvRO.Close() }()
+	tsRO := httptest.NewServer(srvRO.Handler())
+	defer tsRO.Close()
+
+	roBody := getHTML(t, tsRO.URL+"/tickets/"+sidingTk.DisplayID())
+	if !strings.Contains(roBody, "flapboard github enable") || !strings.Contains(roBody, `<button type="submit" class="btn" disabled>Save Repo</button>`) {
+		t.Fatalf("read-only ticket page missing flapboard github enable notice or disabled Save Repo button")
+	}
+
+	// Enable github_upstream via UI form.
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	enResp, err := noRedirect.PostForm(ts.URL+"/ui/github/enable", url.Values{"redirect": {"/sidings"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = enResp.Body.Close()
+	if enResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /ui/github/enable = %d, want 303", enResp.StatusCode)
+	}
+
+	// Rung 4: ready == true, but siding missing repo.
+	for _, u := range []string{ts.URL + "/sidings", ts.URL + "/tickets/" + sidingTk.DisplayID()} {
+		body := getHTML(t, u)
+		if !strings.Contains(body, `action="/ui/sidings/ext-lib/repo"`) || !strings.Contains(body, "Save Repo") {
+			t.Fatalf("rung 4 missing inline repo setter on %s", u)
+		}
+	}
+
+	// Set siding repo via UI form.
+	repoResp, err := noRedirect.PostForm(ts.URL+"/ui/sidings/ext-lib/repo", url.Values{"repo": {"owner/ext-lib"}, "redirect": {"/tickets/" + sidingTk.DisplayID()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = repoResp.Body.Close()
+	if repoResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /ui/sidings/ext-lib/repo = %d, want 303", repoResp.StatusCode)
+	}
+
+	// Now ticket page shows Review & Submit Upstream form, excluding internal comments by default.
+	revHTML := getHTML(t, ts.URL+"/tickets/"+sidingTk.DisplayID())
+	if !strings.Contains(revHTML, `Review &amp; Submit Upstream to <code>owner/ext-lib</code>`) || !strings.Contains(revHTML, "Approve &amp; Create GitHub Issue") {
+		t.Fatalf("ticket page missing Review & Submit Upstream form")
+	}
+	taStart := strings.Index(revHTML, `<textarea id="upstream-body"`)
+	taEnd := strings.Index(revHTML[taStart:], `</textarea>`)
+	taContent := revHTML[taStart : taStart+taEnd]
+	if strings.Contains(taContent, "INTERNAL_AGENT_TRACE") {
+		t.Fatalf("preview body unexpectedly includes internal comment: %s", taContent)
+	}
+	if !strings.Contains(taContent, "Repro: run with empty config.") {
+		t.Fatalf("preview body missing ticket body: %s", taContent)
+	}
+
+	// Read-only server disables Approve & Create GitHub Issue.
+	roRevHTML := getHTML(t, tsRO.URL+"/tickets/"+sidingTk.DisplayID())
+	if !strings.Contains(roRevHTML, `<button type="submit" class="btn btn-approve" disabled>Approve &amp; Create GitHub Issue</button>`) {
+		t.Fatalf("read-only ticket page should disable Approve & Create GitHub Issue")
+	}
+
+	// End-to-end UI form submission to POST /v1/tickets/{id}/upstream.
+	subResp, err := noRedirect.PostForm(ts.URL+"/v1/tickets/"+sidingTk.DisplayID()+"/upstream", url.Values{
+		"repo":        {"owner/ext-lib"},
+		"title":       {"Edited title: Crash on empty config"},
+		"body":        {"Edited body without internal notes"},
+		"approved_by": {"human"},
+		"redirect":    {"/tickets/" + sidingTk.DisplayID()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = subResp.Body.Close()
+	if subResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("form POST /v1/tickets/{id}/upstream = %d, want 303", subResp.StatusCode)
+	}
+	if createdRepo != "owner/ext-lib" || createdTitle != "Edited title: Crash on empty config" || createdBody != "Edited body without internal notes" {
+		t.Fatalf("gh issue create args = (%q, %q, %q)", createdRepo, createdTitle, createdBody)
+	}
+
+	// Post-submission /tickets/{id} renders clickable GITHUB #77 badge + Phase 1 sync.github tip.
+	afterHTML := getHTML(t, ts.URL+"/tickets/"+sidingTk.DisplayID())
+	for _, want := range []string{
+		`href="https://github.com/owner/ext-lib/issues/77"`,
+		`GITHUB #77`,
+		`sync.github`,
+		`issues: true`,
+	} {
+		if !strings.Contains(afterHTML, want) {
+			t.Fatalf("post-submission ticket page missing %q", want)
+		}
+	}
+	if strings.Contains(afterHTML, "Approve &amp; Create GitHub Issue") {
+		t.Fatalf("post-submission ticket page should no longer show Review & Submit form")
+	}
+}

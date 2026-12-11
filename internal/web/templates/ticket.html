@@ -140,6 +140,105 @@
           </div>
         </article>
 
+        {{if .ShowUpstreamSyncTip}}
+        <div class="upstream-sync-tip" role="note">
+          <strong>Tip:</strong> This issue is linked to GitHub. Enable Phase 1 <code>sync.github</code> (<code>issues: true</code>) in <code>{{.Ticket.Project}}/project.yaml</code> to sync replies back into Flapboard.
+        </div>
+        {{end}}
+
+        {{if .ShowUpstreamHappyPath}}
+        <section class="upstream-banner" aria-label="GitHub Upstream Happy Path">
+          <div class="upstream-banner-head">
+            <span class="upstream-pill">GITHUB UPSTREAM</span>
+            <strong>Setup required before submitting {{.Ticket.ID}} upstream</strong>
+          </div>
+          <div class="upstream-banner-body">
+            {{if and .GitHubStatus (not .GitHubStatus.GHInstalled)}}
+            <p class="upstream-rung">Flapboard uses the host <code>gh</code> CLI (no separate tokens stored). Install it on the host: <code>{{if .GitHubStatus.InstallHint}}{{.GitHubStatus.InstallHint}}{{else}}brew install gh{{end}}</code></p>
+            {{else if and .GitHubStatus (not .GitHubStatus.GHAuthenticated)}}
+            <p class="upstream-rung"><code>gh</code> is installed, but not authenticated. Run in a host terminal: <code>{{if .GitHubStatus.AuthHint}}{{.GitHubStatus.AuthHint}}{{else}}gh auth login{{end}}</code></p>
+            {{else if and .GitHubStatus (not .GitHubStatus.UpstreamEnabled)}}
+            <p class="upstream-rung"><code>gh</code> is authenticated{{if .GitHubStatus.GHUser}} as <strong>{{.GitHubStatus.GHUser}}</strong>{{end}}, but <code>github_upstream.enabled</code> is <code>false</code>. Opt-in only: nothing is ever posted without your explicit review and click on each ticket.</p>
+            {{if .ReadOnly}}
+            <p class="upstream-ro-note">Read-only mode: run <code>flapboard github enable</code> on the host to opt in.</p>
+            {{else}}
+            <form method="post" action="/ui/github/enable" class="upstream-inline-form">
+              <input type="hidden" name="redirect" value="/tickets/{{.DisplayID}}">
+              <button type="submit" class="btn btn-primary">Enable GitHub Upstream Feedback</button>
+            </form>
+            {{end}}
+            {{end}}
+
+            {{if not .SidingRepo}}
+            <form method="post" action="/ui/sidings/{{.Ticket.Project}}/repo" class="upstream-repo-form">
+              <label for="siding-repo-{{.Ticket.Project}}">Target repo for <strong>{{.Ticket.Project}}</strong>:</label>
+              <input id="siding-repo-{{.Ticket.Project}}" type="text" name="repo" placeholder="owner/repo" class="upstream-input" required{{if .ReadOnly}} disabled{{end}}>
+              <input type="hidden" name="redirect" value="/tickets/{{.DisplayID}}">
+              <button type="submit" class="btn"{{if .ReadOnly}} disabled{{end}}>Save Repo</button>
+            </form>
+            {{end}}
+          </div>
+          <div class="upstream-banner-actions">
+            <button type="button" class="btn btn-muted github-recheck-btn" data-status-url="/v1/github/status">Re-check</button>
+            {{if .FallbackIssueURL}}
+            <a href="{{.FallbackIssueURL}}" class="btn btn-muted" target="_blank" rel="noopener noreferrer">Open pre-filled issue in GitHub</a>
+            {{else}}
+            <span class="btn btn-muted is-disabled" aria-disabled="true" title="Set a siding owner/repo to enable the pre-filled GitHub link">Open pre-filled issue in GitHub</span>
+            {{end}}
+            <span class="github-recheck-msg" aria-live="polite"></span>
+          </div>
+        </section>
+        {{end}}
+
+        {{if .CanReviewUpstream}}
+        <section class="card upstream-review-card" aria-label="Review and Submit Upstream">
+          <div class="upstream-review-head">
+            <span class="upstream-pill">HUMAN REVIEW</span>
+            <h2>Review &amp; Submit Upstream to <code>{{.SidingRepo}}</code></h2>
+          </div>
+          {{if .ReadOnly}}
+          <div class="outbox-readonly-notice" role="status">
+            <strong>Read-only mode:</strong> Approve &amp; Create GitHub Issue is disabled.
+          </div>
+          {{end}}
+          <form method="post" action="/v1/tickets/{{.DisplayID}}/upstream" class="upstream-review-form">
+            <input type="hidden" name="approved_by" value="human">
+            <input type="hidden" name="redirect" value="/tickets/{{.DisplayID}}">
+            <div class="upstream-field">
+              <label for="upstream-repo">Target Repo</label>
+              <input id="upstream-repo" type="text" name="repo" value="{{.SidingRepo}}" class="upstream-input" required{{if .ReadOnly}} disabled{{end}}>
+            </div>
+            <div class="upstream-field">
+              <label for="upstream-title">Title</label>
+              <input id="upstream-title" type="text" name="title" value="{{.UpstreamTitle}}" class="upstream-input" required{{if .ReadOnly}} disabled{{end}}>
+            </div>
+            {{if .UpstreamComments}}
+            <div class="upstream-field">
+              <span class="upstream-field-label">Include Comments (internal notes excluded by default)</span>
+              <div class="upstream-comment-list">
+                {{range .UpstreamComments}}
+                <label class="upstream-comment-opt">
+                  <input type="checkbox" class="upstream-comment-toggle" data-comment-id="{{.ID}}" data-comment-author="{{.Author}}" data-comment-body="{{.Body}}"{{if .Selected}} checked{{end}}{{if $.ReadOnly}} disabled{{end}}>
+                  <span><strong>{{.ID}}</strong> ({{.Visibility}}{{if .Author}} · {{.Author}}{{end}})</span>
+                </label>
+                {{end}}
+              </div>
+            </div>
+            {{end}}
+            <div class="upstream-field">
+              <label for="upstream-body">Body</label>
+              <textarea id="upstream-body" name="body" rows="8" class="outbox-edit-textarea" data-base-body="{{.Ticket.Body}}"{{if .ReadOnly}} disabled{{end}}>{{.UpstreamBody}}</textarea>
+            </div>
+            <div class="upstream-review-actions">
+              <button type="submit" class="btn btn-approve"{{if .ReadOnly}} disabled{{end}}>Approve &amp; Create GitHub Issue</button>
+              {{if .FallbackIssueURL}}
+              <a href="{{.FallbackIssueURL}}" class="btn btn-muted" target="_blank" rel="noopener noreferrer">Open pre-filled issue in GitHub</a>
+              {{end}}
+            </div>
+          </form>
+        </section>
+        {{end}}
+
         {{if .SurveyStatus}}
         <section class="card survey-scorecard" aria-label="Survey responses">
           <div class="survey-scorecard-head">
@@ -749,6 +848,59 @@
       document.documentElement.addEventListener("pointerleave", () => {
         waveArmed = true;
       });
+    })();
+    (function () {
+      document.querySelectorAll(".github-recheck-btn").forEach(function (btn) {
+        btn.addEventListener("click", async function () {
+          const url = btn.getAttribute("data-status-url") || "/v1/github/status";
+          const msg = btn.parentElement && btn.parentElement.querySelector(".github-recheck-msg");
+          btn.disabled = true;
+          if (msg) msg.textContent = "Checking…";
+          try {
+            const resp = await fetch(url, { headers: { "Accept": "application/json" } });
+            if (!resp.ok) throw new Error("HTTP " + resp.status);
+            const st = await resp.json();
+            if (st.ready) {
+              window.location.reload();
+              return;
+            }
+            if (!st.gh_installed) {
+              if (msg) msg.textContent = "Still missing: install gh (" + (st.install_hint || "gh") + ")";
+            } else if (!st.gh_authenticated) {
+              if (msg) msg.textContent = "Still waiting: run gh auth login";
+            } else if (!st.upstream_enabled) {
+              if (msg) msg.textContent = "gh ready; enable github_upstream to continue";
+            } else {
+              window.location.reload();
+            }
+          } catch (err) {
+            if (msg) msg.textContent = "Re-check failed: " + err.message;
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+      const bodyEl = document.getElementById("upstream-body");
+      const toggles = document.querySelectorAll(".upstream-comment-toggle");
+      if (bodyEl && toggles.length > 0) {
+        toggles.forEach(function (cb) {
+          cb.addEventListener("change", function () {
+            const parts = [];
+            const base = (bodyEl.getAttribute("data-base-body") || "").trim();
+            if (base) parts.push(base);
+            toggles.forEach(function (item) {
+              if (!item.checked) return;
+              const id = item.getAttribute("data-comment-id") || "";
+              const author = item.getAttribute("data-comment-author") || "";
+              const cbody = (item.getAttribute("data-comment-body") || "").trim();
+              if (!cbody) return;
+              const label = author ? id + " · " + author : id;
+              parts.push("Comment (" + label + "):\n" + cbody);
+            });
+            bodyEl.value = parts.join("\n\n---\n\n");
+          });
+        });
+      }
     })();
   </script>
 </body>

@@ -19,6 +19,7 @@ import (
 	"github.com/yuin/goldmark/extension"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 )
 
 //go:embed templates/*.html static/*.css static/*.svg
@@ -255,16 +256,20 @@ type BoardData struct {
 
 // ExternalData is the template model for GET /external (walled-off external feedback shelf).
 type ExternalData struct {
-	Sources           []model.ProjectSummary
-	SelectedSource    string
-	SelectedStatus    string
-	Query             string
-	Statuses          []string
-	Tickets           []BoardRow
-	Summary           model.ExternalSummary
-	ActiveSurveyCount int
-	DevMode           bool
-	ReadOnly          bool
+	Sources            []model.ProjectSummary
+	SelectedSource     string
+	SelectedStatus     string
+	Query              string
+	Statuses           []string
+	Tickets            []BoardRow
+	Summary            model.ExternalSummary
+	ActiveSurveyCount  int
+	GitHubStatus       *githubsync.GitHubStatus
+	SelectedSidingRepo string
+	MissingRepoSidings []model.ProjectSummary
+	FallbackIssueURL   string
+	DevMode            bool
+	ReadOnly           bool
 }
 
 // SurveyProgress holds precomputed segmented bar counts and percentages.
@@ -402,6 +407,15 @@ type FromSurveyRef struct {
 	Title     string
 }
 
+// UpstreamCommentOption represents a ticket comment selectable in the Review & Submit Upstream form.
+type UpstreamCommentOption struct {
+	ID         string
+	Author     string
+	Visibility string
+	Body       string
+	Selected   bool
+}
+
 // TicketRenderOptions supplies optional cross-ticket survey and dependency metadata to RenderTicketDetail.
 type TicketRenderOptions struct {
 	ActiveSurveyCount int
@@ -410,27 +424,38 @@ type TicketRenderOptions struct {
 	FromSurvey        *model.Ticket
 	DependsOnRefs     []model.DependencyRef
 	BlocksRefs        []model.DependencyRef
+	GitHubStatus      *githubsync.GitHubStatus
 }
 
 // TicketPageData is the template model for GET /tickets/{id}.
 type TicketPageData struct {
-	Sidebar              SidebarData
-	ProjectInfo          *ProjectNavItem
-	Ticket               model.Ticket
-	DisplayID            string
-	BodyHTML             template.HTML
-	ContextItems         []ContextItem
-	SurveyStatus         *model.SurveyStatus
-	SurveyProgress       SurveyProgress
-	SurveyRespondedChips []SurveyChip
-	SurveyFollowups      []SurveyFollowupItem
-	FromSurvey           *FromSurveyRef
-	DependsOnRefs        []model.DependencyRef
-	BlocksRefs           []model.DependencyRef
-	CommentCount         int
-	CommentTree          []*RenderedCommentNode
-	DevMode              bool
-	ReadOnly             bool
+	Sidebar               SidebarData
+	ProjectInfo           *ProjectNavItem
+	Ticket                model.Ticket
+	DisplayID             string
+	BodyHTML              template.HTML
+	ContextItems          []ContextItem
+	SurveyStatus          *model.SurveyStatus
+	SurveyProgress        SurveyProgress
+	SurveyRespondedChips  []SurveyChip
+	SurveyFollowups       []SurveyFollowupItem
+	FromSurvey            *FromSurveyRef
+	DependsOnRefs         []model.DependencyRef
+	BlocksRefs            []model.DependencyRef
+	CommentCount          int
+	CommentTree           []*RenderedCommentNode
+	GitHubStatus          *githubsync.GitHubStatus
+	IsSidingTicket        bool
+	SidingRepo            string
+	ShowUpstreamHappyPath bool
+	CanReviewUpstream     bool
+	ShowUpstreamSyncTip   bool
+	UpstreamTitle         string
+	UpstreamBody          string
+	UpstreamComments      []UpstreamCommentOption
+	FallbackIssueURL      string
+	DevMode               bool
+	ReadOnly              bool
 }
 
 // RenderedCommentNode pairs a comment tree node with its safely rendered Markdown HTML.
@@ -660,10 +685,12 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 
 	var repo string
 	var meta map[string]string
-	for _, s := range summaries {
-		if s.Slug == t.Project {
-			repo = s.Repo
-			meta = s.Metadata
+	var projSummary *model.ProjectSummary
+	for i := range summaries {
+		if summaries[i].Slug == t.Project {
+			projSummary = &summaries[i]
+			repo = summaries[i].Repo
+			meta = summaries[i].Metadata
 			break
 		}
 	}
@@ -771,25 +798,79 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		}
 	}
 
+	isSiding := (projSummary != nil && projSummary.EffectiveType() == model.BoardTypeExternal) || strings.EqualFold(t.Project, "flapboard-feedback")
+	sidingRepo := strings.TrimSpace(repo)
+	upstreamBody, upstreamComments := buildUpstreamPreview(t.Body, comments)
+	fallbackIssueURL := githubsync.PrefilledIssueURL(sidingRepo, t.Title, upstreamBody)
+	isOpen := t.Status == "open"
+	hasExtRef := t.ExternalRef != nil
+	ghReady := opts.GitHubStatus != nil && opts.GitHubStatus.Ready
+	showHappyPath := isSiding && isOpen && !hasExtRef && opts.GitHubStatus != nil && (!ghReady || sidingRepo == "")
+	canReviewUpstream := isSiding && isOpen && !hasExtRef && ghReady && sidingRepo != ""
+	syncIssuesOn := projSummary != nil && projSummary.GitHubSyncEnabled() && projSummary.Sync.GitHub.Issues
+	showUpstreamSyncTip := isSiding && t.IsGitHub() && !syncIssuesOn
+
 	return tmpl.Execute(w, TicketPageData{
-		Sidebar:              sb,
-		ProjectInfo:          projInfo,
-		Ticket:               t,
-		DisplayID:            t.DisplayID(),
-		BodyHTML:             r.RenderMarkdown(t.Body, lctx),
-		ContextItems:         contextItems,
-		SurveyStatus:         ss,
-		SurveyProgress:       BuildSurveyProgress(ss),
-		SurveyRespondedChips: respondedChips,
-		SurveyFollowups:      followupItems,
-		FromSurvey:           fromSurvey,
-		DependsOnRefs:        opts.DependsOnRefs,
-		BlocksRefs:           opts.BlocksRefs,
-		CommentCount:         len(comments),
-		CommentTree:          buildRendered(model.BuildCommentTree(comments)),
-		DevMode:              r.devMode,
-		ReadOnly:             r.readOnly,
+		Sidebar:               sb,
+		ProjectInfo:           projInfo,
+		Ticket:                t,
+		DisplayID:             t.DisplayID(),
+		BodyHTML:              r.RenderMarkdown(t.Body, lctx),
+		ContextItems:          contextItems,
+		SurveyStatus:          ss,
+		SurveyProgress:        BuildSurveyProgress(ss),
+		SurveyRespondedChips:  respondedChips,
+		SurveyFollowups:       followupItems,
+		FromSurvey:            fromSurvey,
+		DependsOnRefs:         opts.DependsOnRefs,
+		BlocksRefs:            opts.BlocksRefs,
+		CommentCount:          len(comments),
+		CommentTree:           buildRendered(model.BuildCommentTree(comments)),
+		GitHubStatus:          opts.GitHubStatus,
+		IsSidingTicket:        isSiding,
+		SidingRepo:            sidingRepo,
+		ShowUpstreamHappyPath: showHappyPath,
+		CanReviewUpstream:     canReviewUpstream,
+		ShowUpstreamSyncTip:   showUpstreamSyncTip,
+		UpstreamTitle:         t.Title,
+		UpstreamBody:          upstreamBody,
+		UpstreamComments:      upstreamComments,
+		FallbackIssueURL:      fallbackIssueURL,
+		DevMode:               r.devMode,
+		ReadOnly:              r.readOnly,
 	})
+}
+
+func buildUpstreamPreview(ticketBody string, comments []model.Comment) (string, []UpstreamCommentOption) {
+	var parts []string
+	if b := strings.TrimSpace(model.NormalizeEscapedNewlines(ticketBody)); b != "" {
+		parts = append(parts, b)
+	}
+	var opts []UpstreamCommentOption
+	for _, c := range comments {
+		cBody := strings.TrimSpace(model.NormalizeEscapedNewlines(c.Body))
+		if cBody == "" {
+			continue
+		}
+		vis := c.EffectiveVisibility()
+		isPublic := vis == model.VisibilityPublic
+		author := strings.TrimSpace(c.Author)
+		opts = append(opts, UpstreamCommentOption{
+			ID:         c.ID,
+			Author:     author,
+			Visibility: vis,
+			Body:       cBody,
+			Selected:   isPublic,
+		})
+		if isPublic {
+			label := c.ID
+			if author != "" {
+				label += " · " + author
+			}
+			parts = append(parts, fmt.Sprintf("Comment (%s):\n%s", label, cBody))
+		}
+	}
+	return strings.Join(parts, "\n\n---\n\n"), opts
 }
 
 // ReadCSS returns the stylesheet bytes (from disk in --dev mode, embedded otherwise).

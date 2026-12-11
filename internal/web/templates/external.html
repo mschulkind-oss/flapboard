@@ -132,6 +132,50 @@
         <span class="section-count">{{len .Tickets}} matching · {{.Summary.SourceCount}} sidings</span>
       </div>
 
+      {{if or (and .GitHubStatus (not .GitHubStatus.Ready)) (gt (len .MissingRepoSidings) 0)}}
+      <section class="upstream-banner" aria-label="GitHub Upstream Happy Path">
+        <div class="upstream-banner-head">
+          <span class="upstream-pill">GITHUB UPSTREAM</span>
+          <strong>{{if and .GitHubStatus (not .GitHubStatus.Ready)}}Setup required to submit Siding tickets upstream{{else}}Set target GitHub repo on Sidings{{end}}</strong>
+        </div>
+        <div class="upstream-banner-body">
+          {{if and .GitHubStatus (not .GitHubStatus.GHInstalled)}}
+          <p class="upstream-rung">Flapboard uses the host <code>gh</code> CLI (no separate tokens stored). Install it on the host: <code>{{if .GitHubStatus.InstallHint}}{{.GitHubStatus.InstallHint}}{{else}}brew install gh{{end}}</code></p>
+          {{else if and .GitHubStatus (not .GitHubStatus.GHAuthenticated)}}
+          <p class="upstream-rung"><code>gh</code> is installed, but not authenticated. Run in a host terminal: <code>{{if .GitHubStatus.AuthHint}}{{.GitHubStatus.AuthHint}}{{else}}gh auth login{{end}}</code></p>
+          {{else if and .GitHubStatus (not .GitHubStatus.UpstreamEnabled)}}
+          <p class="upstream-rung"><code>gh</code> is authenticated{{if .GitHubStatus.GHUser}} as <strong>{{.GitHubStatus.GHUser}}</strong>{{end}}, but <code>github_upstream.enabled</code> is <code>false</code>. Opt-in only: nothing is ever posted without your explicit review and click on each ticket.</p>
+          {{if .ReadOnly}}
+          <p class="upstream-ro-note">Read-only mode: run <code>flapboard github enable</code> on the host to opt in.</p>
+          {{else}}
+          <form method="post" action="/ui/github/enable" class="upstream-inline-form">
+            <input type="hidden" name="redirect" value="/sidings{{if .SelectedSource}}?source={{.SelectedSource}}{{end}}">
+            <button type="submit" class="btn btn-primary">Enable GitHub Upstream Feedback</button>
+          </form>
+          {{end}}
+          {{end}}
+
+          {{range .MissingRepoSidings}}
+          <form method="post" action="/ui/sidings/{{.Slug}}/repo" class="upstream-repo-form">
+            <label for="siding-repo-{{.Slug}}">Target repo for <strong>{{.Slug}}</strong>:</label>
+            <input id="siding-repo-{{.Slug}}" type="text" name="repo" placeholder="owner/repo" class="upstream-input" required{{if $.ReadOnly}} disabled{{end}}>
+            <input type="hidden" name="redirect" value="/sidings{{if $.SelectedSource}}?source={{$.SelectedSource}}{{end}}">
+            <button type="submit" class="btn"{{if $.ReadOnly}} disabled{{end}}>Save Repo</button>
+          </form>
+          {{end}}
+        </div>
+        <div class="upstream-banner-actions">
+          <button type="button" class="btn btn-muted github-recheck-btn" data-status-url="/v1/github/status">Re-check</button>
+          {{if .FallbackIssueURL}}
+          <a href="{{.FallbackIssueURL}}" class="btn btn-muted" target="_blank" rel="noopener noreferrer">Open pre-filled issue in GitHub</a>
+          {{else}}
+          <span class="btn btn-muted is-disabled" aria-disabled="true" title="Set a siding owner/repo to enable the pre-filled GitHub link">Open pre-filled issue in GitHub</span>
+          {{end}}
+          <span class="github-recheck-msg" aria-live="polite"></span>
+        </div>
+      </section>
+      {{end}}
+
       <section class="board">
         <div class="board-head">
           <span>ID / SOURCE</span>
@@ -213,7 +257,39 @@
         apply(cur);
       });
       window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
-        if (cur === "auto") apply("auto");
+        if (cur === "auto") apply(cur);
+      });
+    })();
+    (function () {
+      document.querySelectorAll(".github-recheck-btn").forEach(function (btn) {
+        btn.addEventListener("click", async function () {
+          const url = btn.getAttribute("data-status-url") || "/v1/github/status";
+          const msg = btn.parentElement && btn.parentElement.querySelector(".github-recheck-msg");
+          btn.disabled = true;
+          if (msg) msg.textContent = "Checking…";
+          try {
+            const resp = await fetch(url, { headers: { "Accept": "application/json" } });
+            if (!resp.ok) throw new Error("HTTP " + resp.status);
+            const st = await resp.json();
+            if (st.ready) {
+              window.location.reload();
+              return;
+            }
+            if (!st.gh_installed) {
+              if (msg) msg.textContent = "Still missing: install gh (" + (st.install_hint || "gh") + ")";
+            } else if (!st.gh_authenticated) {
+              if (msg) msg.textContent = "Still waiting: run gh auth login";
+            } else if (!st.upstream_enabled) {
+              if (msg) msg.textContent = "gh ready; enable github_upstream to continue";
+            } else {
+              window.location.reload();
+            }
+          } catch (err) {
+            if (msg) msg.textContent = "Re-check failed: " + err.message;
+          } finally {
+            btn.disabled = false;
+          }
+        });
       });
     })();
   </script>

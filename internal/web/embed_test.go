@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 )
 
 func TestRenderer_CachesTemplatesWhenNotDevMode(t *testing.T) {
@@ -499,6 +500,262 @@ func TestOutboxTemplatesAndReadOnly(t *testing.T) {
 	} {
 		if !strings.Contains(tkRO.String(), want) {
 			t.Errorf("ticket.html read-only missing %q", want)
+		}
+	}
+}
+
+func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
+	rw := NewRenderer(false, "")
+	ro := NewRenderer(false, "", WithReadOnly(true))
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	sidingNoRepo := model.ProjectSummary{
+		Project: model.Project{Slug: "ext-norepo", Type: model.BoardTypeExternal, DisplayName: "Ext NoRepo"},
+	}
+	sidingWithRepo := model.ProjectSummary{
+		Project: model.Project{Slug: "ext-lib", Type: model.BoardTypeExternal, DisplayName: "Ext Lib", Repo: "owner/ext-lib"},
+	}
+	sidingTicket := model.Ticket{
+		ID:        "EXT-LIB-1",
+		Slug:      "crash-on-startup",
+		Project:   "ext-lib",
+		Title:     "Crash on startup",
+		Body:      "Steps to reproduce the crash.",
+		Kind:      "bug",
+		Status:    "open",
+		Priority:  "high",
+		Reporter:  "project:tillr/agent",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	sidingNoRepoTicket := model.Ticket{
+		ID:        "EXT-NOREPO-1",
+		Slug:      "missing-repo",
+		Project:   "ext-norepo",
+		Title:     "Missing repo ticket",
+		Body:      "Body text",
+		Kind:      "bug",
+		Status:    "open",
+		Reporter:  "project:tillr/agent",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	// 1. All 4 Happy Path rungs on /sidings (external.html).
+	extCases := []struct {
+		name     string
+		renderer *Renderer
+		data     ExternalData
+		wants    []string
+		forbids  []string
+	}{
+		{
+			name:     "rung1_gh_missing",
+			renderer: rw,
+			data: ExternalData{
+				Sources:          []model.ProjectSummary{sidingWithRepo},
+				GitHubStatus:     &githubsync.GitHubStatus{GHInstalled: false, InstallHint: "brew install gh"},
+				FallbackIssueURL: "https://github.com/owner/ext-lib/issues/new",
+			},
+			wants: []string{"brew install gh", "Re-check", "/v1/github/status", "Open pre-filled issue in GitHub", "https://github.com/owner/ext-lib/issues/new"},
+		},
+		{
+			name:     "rung2_gh_unauthenticated",
+			renderer: rw,
+			data: ExternalData{
+				Sources:          []model.ProjectSummary{sidingWithRepo},
+				GitHubStatus:     &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: false, AuthHint: "gh auth login"},
+				FallbackIssueURL: "https://github.com/owner/ext-lib/issues/new",
+			},
+			wants: []string{"gh auth login", "Re-check", "/v1/github/status", "Open pre-filled issue in GitHub"},
+		},
+		{
+			name:     "rung3_upstream_disabled_writable",
+			renderer: rw,
+			data: ExternalData{
+				Sources:          []model.ProjectSummary{sidingWithRepo},
+				GitHubStatus:     &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, GHUser: "octocat", UpstreamEnabled: false},
+				FallbackIssueURL: "https://github.com/owner/ext-lib/issues/new",
+			},
+			wants: []string{`action="/ui/github/enable"`, "Enable GitHub Upstream Feedback", "Re-check", "Open pre-filled issue in GitHub"},
+		},
+		{
+			name:     "rung3_upstream_disabled_readonly",
+			renderer: ro,
+			data: ExternalData{
+				Sources:          []model.ProjectSummary{sidingWithRepo},
+				GitHubStatus:     &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: false, ReadOnly: true},
+				FallbackIssueURL: "https://github.com/owner/ext-lib/issues/new",
+			},
+			wants:   []string{"flapboard github enable", "Re-check", "Open pre-filled issue in GitHub"},
+			forbids: []string{`action="/ui/github/enable"`},
+		},
+		{
+			name:     "rung4_missing_repo_writable",
+			renderer: rw,
+			data: ExternalData{
+				Sources:            []model.ProjectSummary{sidingNoRepo},
+				MissingRepoSidings: []model.ProjectSummary{sidingNoRepo},
+				GitHubStatus:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true},
+			},
+			wants: []string{`action="/ui/sidings/ext-norepo/repo"`, `name="repo"`, "Save Repo", "Re-check", "Open pre-filled issue in GitHub"},
+		},
+		{
+			name:     "rung4_missing_repo_readonly",
+			renderer: ro,
+			data: ExternalData{
+				Sources:            []model.ProjectSummary{sidingNoRepo},
+				MissingRepoSidings: []model.ProjectSummary{sidingNoRepo},
+				GitHubStatus:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true, ReadOnly: true},
+			},
+			wants: []string{`action="/ui/sidings/ext-norepo/repo"`, `required disabled`, `<button type="submit" class="btn" disabled>Save Repo</button>`},
+		},
+	}
+
+	for _, tc := range extCases {
+		t.Run("external_"+tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := tc.renderer.RenderExternal(&buf, tc.data); err != nil {
+				t.Fatalf("RenderExternal: %v", err)
+			}
+			html := buf.String()
+			for _, w := range tc.wants {
+				if !strings.Contains(html, w) {
+					t.Errorf("%s: missing %q", tc.name, w)
+				}
+			}
+			for _, f := range tc.forbids {
+				if strings.Contains(html, f) {
+					t.Errorf("%s: unexpectedly contains %q", tc.name, f)
+				}
+			}
+		})
+	}
+
+	// 2. Happy Path rungs on /tickets/{id}.
+	for _, tc := range []struct {
+		name     string
+		renderer *Renderer
+		ticket   model.Ticket
+		sums     []model.ProjectSummary
+		st       *githubsync.GitHubStatus
+		wants    []string
+	}{
+		{
+			name:     "ticket_rung1_gh_missing",
+			renderer: rw,
+			ticket:   sidingTicket,
+			sums:     []model.ProjectSummary{sidingWithRepo},
+			st:       &githubsync.GitHubStatus{GHInstalled: false, InstallHint: "pacman -S github-cli / apt install gh"},
+			wants:    []string{"pacman -S github-cli / apt install gh", "Re-check", "Open pre-filled issue in GitHub", "https://github.com/owner/ext-lib/issues/new?"},
+		},
+		{
+			name:     "ticket_rung2_gh_unauth",
+			renderer: rw,
+			ticket:   sidingTicket,
+			sums:     []model.ProjectSummary{sidingWithRepo},
+			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: false, AuthHint: "gh auth login"},
+			wants:    []string{"gh auth login", "Re-check", "Open pre-filled issue in GitHub"},
+		},
+		{
+			name:     "ticket_rung3_disabled_ro",
+			renderer: ro,
+			ticket:   sidingTicket,
+			sums:     []model.ProjectSummary{sidingWithRepo},
+			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: false, ReadOnly: true},
+			wants:    []string{"flapboard github enable", "Re-check", "Open pre-filled issue in GitHub"},
+		},
+		{
+			name:     "ticket_rung4_missing_repo",
+			renderer: rw,
+			ticket:   sidingNoRepoTicket,
+			sums:     []model.ProjectSummary{sidingNoRepo},
+			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true},
+			wants:    []string{`action="/ui/sidings/ext-norepo/repo"`, "Save Repo", "Re-check"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := tc.renderer.RenderTicketDetail(&buf, tc.ticket, nil, tc.sums, nil, TicketRenderOptions{GitHubStatus: tc.st}); err != nil {
+				t.Fatalf("RenderTicketDetail: %v", err)
+			}
+			html := buf.String()
+			for _, w := range tc.wants {
+				if !strings.Contains(html, w) {
+					t.Errorf("%s: missing %q", tc.name, w)
+				}
+			}
+		})
+	}
+
+	// 3. Review & Submit Upstream form: excludes internal comments by default, includes public comments, respects --read-only.
+	comments := []model.Comment{
+		{ID: "c1", Author: "project:tillr/agent", Visibility: model.VisibilityInternal, Body: "SECRET_INTERNAL_AGENT_NOTE", CreatedAt: now},
+		{ID: "c2", Author: "project:tillr/agent", Visibility: "", Body: "DEFAULT_INTERNAL_NOTE", CreatedAt: now},
+		{ID: "c3", Author: "human:matt", Visibility: model.VisibilityPublic, Body: "PUBLIC_REPRO_COMMENT", CreatedAt: now},
+	}
+	readySt := &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, GHUser: "octocat", UpstreamEnabled: true, Ready: true}
+
+	var revRW, revRO bytes.Buffer
+	if err := rw.RenderTicketDetail(&revRW, sidingTicket, comments, []model.ProjectSummary{sidingWithRepo}, nil, TicketRenderOptions{GitHubStatus: readySt}); err != nil {
+		t.Fatalf("RenderTicketDetail review rw: %v", err)
+	}
+	revRWHTML := revRW.String()
+	for _, want := range []string{
+		`Review &amp; Submit Upstream to <code>owner/ext-lib</code>`,
+		`action="/v1/tickets/EXT-LIB-1-crash-on-startup/upstream"`,
+		`name="repo" value="owner/ext-lib"`,
+		`name="title" value="Crash on startup"`,
+		`Approve &amp; Create GitHub Issue`,
+		`Steps to reproduce the crash.`,
+		`PUBLIC_REPRO_COMMENT`,
+	} {
+		if !strings.Contains(revRWHTML, want) {
+			t.Errorf("review writable missing %q", want)
+		}
+	}
+	// Verify internal comments are excluded from the textarea body by default.
+	taStart := strings.Index(revRWHTML, `<textarea id="upstream-body"`)
+	taEnd := strings.Index(revRWHTML[taStart:], `</textarea>`)
+	taContent := revRWHTML[taStart : taStart+taEnd]
+	for _, secret := range []string{"SECRET_INTERNAL_AGENT_NOTE", "DEFAULT_INTERNAL_NOTE"} {
+		if strings.Contains(taContent, secret) {
+			t.Errorf("textarea body should exclude internal comment %q by default, got: %s", secret, taContent)
+		}
+	}
+	if !strings.Contains(taContent, "PUBLIC_REPRO_COMMENT") {
+		t.Errorf("textarea body should include public comment, got: %s", taContent)
+	}
+
+	if err := ro.RenderTicketDetail(&revRO, sidingTicket, comments, []model.ProjectSummary{sidingWithRepo}, nil, TicketRenderOptions{GitHubStatus: readySt}); err != nil {
+		t.Fatalf("RenderTicketDetail review ro: %v", err)
+	}
+	if !strings.Contains(revRO.String(), `<button type="submit" class="btn btn-approve" disabled>Approve &amp; Create GitHub Issue</button>`) {
+		t.Errorf("read-only review form should disable Approve & Create GitHub Issue button")
+	}
+
+	// 4. Post-submission state: GITHUB #42 badge + Phase 1 sync.github tip.
+	upstreamedTicket := sidingTicket
+	upstreamedTicket.Status = "upstreamed"
+	upstreamedTicket.ExternalRef = &model.ExternalRef{
+		Adapter: "github",
+		Key:     "owner/ext-lib#42",
+		URL:     "https://github.com/owner/ext-lib/issues/42",
+		Kind:    "issue",
+	}
+	var upBuf bytes.Buffer
+	if err := rw.RenderTicketDetail(&upBuf, upstreamedTicket, nil, []model.ProjectSummary{sidingWithRepo}, nil, TicketRenderOptions{GitHubStatus: readySt}); err != nil {
+		t.Fatalf("RenderTicketDetail upstreamed: %v", err)
+	}
+	upHTML := upBuf.String()
+	for _, want := range []string{
+		`href="https://github.com/owner/ext-lib/issues/42"`,
+		`GITHUB #42`,
+		`sync.github`,
+		`issues: true`,
+	} {
+		if !strings.Contains(upHTML, want) {
+			t.Errorf("upstreamed ticket missing %q", want)
 		}
 	}
 }
