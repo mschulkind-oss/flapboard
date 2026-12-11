@@ -2490,6 +2490,242 @@ func TestScopedTokenMultiProject(t *testing.T) {
 	}
 }
 
+func TestScopedTokenAllowCrossProjectFile(t *testing.T) {
+	const (
+		adminTok       = "fb_admin_cross"
+		alphaCrossTok  = "fb_alpha_cross"
+		alphaStrictTok = "fb_alpha_strict"
+		multiCrossTok  = "fb_multi_cross"
+	)
+	ts, _ := newScopedTestServer(t, []config.TokenEntry{
+		{Name: "admin", Value: adminTok},
+		{Name: "alpha-cross", Value: alphaCrossTok, Project: "alpha", AllowCrossProjectFile: true},
+		{Name: "alpha-strict", Value: alphaStrictTok, Project: "alpha"},
+		{Name: "multi-cross", Value: multiCrossTok, Projects: []string{"alpha", "beta"}, AllowCrossProjectFile: true},
+	})
+	client := ts.Client()
+
+	for _, slug := range []string{"alpha", "beta", "gamma"} {
+		code, body := doReq(t, client, "POST", ts.URL+"/v1/projects", adminTok, "human:admin", "", map[string]any{"slug": slug})
+		if code != http.StatusCreated {
+			t.Fatalf("adopt %s: status=%d body=%s", slug, code, body)
+		}
+	}
+
+	// Default (allow_cross_project_file: false) still rejects cross-project POST /v1/tickets.
+	for _, payload := range []map[string]any{
+		{"project": "beta", "kind": "bug", "title": "strict beta"},
+		{"project": "inbox", "kind": "bug", "title": "strict inbox"},
+		{"project": "git", "board_type": "external", "kind": "bug", "title": "strict siding"},
+	} {
+		code, _ := doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaStrictTok, "project:alpha/agent", "", payload)
+		if code != http.StatusForbidden {
+			t.Errorf("strict token cross-project create %v status=%d, want 403", payload["project"], code)
+		}
+	}
+
+	// Opted-in single-project token can file into adopted project, inbox, and siding.
+	code, body := doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaCrossTok, "project:alpha/agent", "", map[string]any{
+		"project": "beta",
+		"kind":    "bug",
+		"title":   "cross filed beta ticket",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("cross create beta: status=%d body=%s", code, body)
+	}
+	betaTicket := decodeJSONMap(t, body)
+	if betaTicket["project"] != "beta" || betaTicket["reporter"] != "project:alpha/agent" {
+		t.Fatalf("betaTicket = %v, want project=beta reporter=project:alpha/agent", betaTicket)
+	}
+	betaID := betaTicket["id"].(string)
+
+	// Omitted X-Actor on single-project token still defaults to project:alpha/agent even for cross-project filing.
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaCrossTok, "", "", map[string]any{
+		"project": "inbox",
+		"kind":    "idea",
+		"title":   "cross filed inbox ticket",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("cross create inbox: status=%d body=%s", code, body)
+	}
+	inboxTicket := decodeJSONMap(t, body)
+	if inboxTicket["project"] != "inbox" || inboxTicket["reporter"] != "project:alpha/agent" {
+		t.Fatalf("inboxTicket = %v, want project=inbox reporter=project:alpha/agent", inboxTicket)
+	}
+
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaCrossTok, "project:alpha/agent", "", map[string]any{
+		"project":    "git",
+		"board_type": "external",
+		"kind":       "bug",
+		"title":      "cross filed siding ticket",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("cross create siding: status=%d body=%s", code, body)
+	}
+	sidingTicket := decodeJSONMap(t, body)
+	if sidingTicket["project"] != "git" || sidingTicket["reporter"] != "project:alpha/agent" {
+		t.Fatalf("sidingTicket = %v, want project=git reporter=project:alpha/agent", sidingTicket)
+	}
+
+	// Omitted project on single-project token still defaults to alpha.
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaCrossTok, "", "", map[string]any{
+		"kind":  "task",
+		"title": "alpha local ticket",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("alpha default create: status=%d body=%s", code, body)
+	}
+	alphaTicket := decodeJSONMap(t, body)
+	if alphaTicket["project"] != "alpha" {
+		t.Fatalf("alphaTicket project = %v, want alpha", alphaTicket["project"])
+	}
+	alphaID := alphaTicket["id"].(string)
+
+	// Strict X-Actor enforcement still holds.
+	for _, badActor := range []string{"project:beta/agent", "human:alice"} {
+		code, _ = doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaCrossTok, badActor, "", map[string]any{
+			"project": "beta",
+			"kind":    "bug",
+			"title":   "spoofed actor",
+		})
+		if code != http.StatusForbidden {
+			t.Errorf("X-Actor=%q status=%d, want 403", badActor, code)
+		}
+	}
+
+	// Strict read/list/search/show/watch/attention/update/move/comment/adopt isolation holds.
+	if code, _ := doReq(t, client, "GET", ts.URL+"/v1/tickets/"+betaID, alphaCrossTok, "", "", nil); code != http.StatusNotFound {
+		t.Errorf("GET foreign ticket status=%d, want 404", code)
+	}
+	if code, _ := doReq(t, client, "GET", ts.URL+"/v1/tickets?project=beta", alphaCrossTok, "", "", nil); code != http.StatusForbidden {
+		t.Errorf("GET /v1/tickets?project=beta status=%d, want 403", code)
+	}
+	if code, _ := doReq(t, client, "GET", ts.URL+"/v1/search?q=cross&project=beta", alphaCrossTok, "", "", nil); code != http.StatusForbidden {
+		t.Errorf("GET /v1/search?project=beta status=%d, want 403", code)
+	}
+	if code, _ := doReq(t, client, "GET", ts.URL+"/v1/attention?for=beta", alphaCrossTok, "", "", nil); code != http.StatusForbidden {
+		t.Errorf("GET /v1/attention?for=beta status=%d, want 403", code)
+	}
+	if code, _ := doReq(t, client, "GET", ts.URL+"/v1/events?project=beta", alphaCrossTok, "", "", nil); code != http.StatusForbidden {
+		t.Errorf("GET /v1/events?project=beta status=%d, want 403", code)
+	}
+	if code, _ := doReq(t, client, "PATCH", ts.URL+"/v1/tickets/"+betaID, alphaCrossTok, "project:alpha/agent", "", map[string]any{"status": "triaged"}); code != http.StatusNotFound {
+		t.Errorf("PATCH foreign ticket status=%d, want 404", code)
+	}
+	if code, _ := doReq(t, client, "POST", ts.URL+"/v1/tickets/"+betaID+"/comments", alphaCrossTok, "project:alpha/agent", "", map[string]any{"body": "nope"}); code != http.StatusNotFound {
+		t.Errorf("POST foreign comment status=%d, want 404", code)
+	}
+	if code, _ := doReq(t, client, "POST", ts.URL+"/v1/tickets/"+alphaID+"/move", alphaCrossTok, "project:alpha/agent", "", map[string]any{"project": "beta"}); code != http.StatusForbidden {
+		t.Errorf("move alpha->beta status=%d, want 403", code)
+	}
+	if code, _ := doReq(t, client, "POST", ts.URL+"/v1/projects", alphaCrossTok, "project:alpha/agent", "", map[string]any{"slug": "delta"}); code != http.StatusForbidden {
+		t.Errorf("adopt foreign project status=%d, want 403", code)
+	}
+	code, body = doReq(t, client, "GET", ts.URL+"/v1/tickets", alphaCrossTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/tickets status=%d body=%s", code, body)
+	}
+	listed := decodeJSONMap(t, body)["tickets"].([]any)
+	if len(listed) != 1 || listed[0].(map[string]any)["project"] != "alpha" {
+		t.Fatalf("GET /v1/tickets = %v, want only alpha ticket", listed)
+	}
+
+	// Multi-project token with allow_cross_project_file: true can file into gamma and inbox,
+	// while still enforcing X-Actor and read isolation.
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/tickets", multiCrossTok, "project:alpha/agent", "", map[string]any{
+		"project": "gamma",
+		"kind":    "bug",
+		"title":   "multi cross gamma",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("multi cross create gamma: status=%d body=%s", code, body)
+	}
+	gammaID := decodeJSONMap(t, body)["id"].(string)
+
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/tickets", multiCrossTok, "project:beta/agent", "", map[string]any{
+		"kind":  "idea",
+		"title": "multi cross omitted project goes to inbox",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("multi cross create omitted project: status=%d body=%s", code, body)
+	}
+	if got := decodeJSONMap(t, body)["project"]; got != "inbox" {
+		t.Fatalf("multi cross omitted project = %v, want inbox", got)
+	}
+
+	if code, _ := doReq(t, client, "POST", ts.URL+"/v1/tickets", multiCrossTok, "project:gamma/agent", "", map[string]any{
+		"project": "gamma",
+		"kind":    "bug",
+		"title":   "bad actor",
+	}); code != http.StatusForbidden {
+		t.Errorf("multi cross bad actor status=%d, want 403", code)
+	}
+	if code, _ := doReq(t, client, "GET", ts.URL+"/v1/tickets/"+gammaID, multiCrossTok, "", "", nil); code != http.StatusForbidden {
+		t.Errorf("GET foreign gamma ticket with multi token status=%d, want 403", code)
+	}
+}
+
+func TestScopedTokenAllowCrossProjectFileRespectsAllowProjects(t *testing.T) {
+	const (
+		adminTok      = "fb_admin_allow"
+		alphaCrossTok = "fb_alpha_allow"
+	)
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir:      filepath.Join(dir, "store"),
+		DBPath:        filepath.Join(dir, "flapboard.db"),
+		AllowProjects: []string{"alpha", "beta"},
+		Tokens: []config.TokenEntry{
+			{Name: "admin", Value: adminTok},
+			{Name: "alpha-cross", Value: alphaCrossTok, Project: "alpha", AllowCrossProjectFile: true},
+		},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	client := ts.Client()
+
+	for _, slug := range []string{"alpha", "beta"} {
+		if code, body := doReq(t, client, "POST", ts.URL+"/v1/projects", adminTok, "human:admin", "", map[string]any{"slug": slug}); code != http.StatusCreated {
+			t.Fatalf("adopt %s: status=%d body=%s", slug, code, body)
+		}
+	}
+
+	// Project in allow_projects succeeds.
+	if code, body := doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaCrossTok, "project:alpha/agent", "", map[string]any{
+		"project": "beta",
+		"kind":    "bug",
+		"title":   "allowed cross project",
+	}); code != http.StatusCreated {
+		t.Fatalf("allowed cross project status=%d body=%s", code, body)
+	}
+
+	// Project outside allow_projects is still rejected by ValidateProject.
+	if code, _ := doReq(t, client, "POST", ts.URL+"/v1/tickets", alphaCrossTok, "project:alpha/agent", "", map[string]any{
+		"project": "gamma",
+		"kind":    "bug",
+		"title":   "disallowed cross project",
+	}); code != http.StatusBadRequest {
+		t.Errorf("disallowed cross project status=%d, want 400", code)
+	}
+}
+
 type mockGHRunner struct {
 	fn func(ctx context.Context, args ...string) ([]byte, error)
 }

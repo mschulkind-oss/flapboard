@@ -77,7 +77,7 @@ allowed_hosts:
   - board.internal:8443
 ```
 
-To restrict a bearer token (such as a per-jail token) to one or more projects, add `project` or `projects` to its `tokens:` entry in `config.yaml`. Unscoped entries keep full hub access; scoped entries reject `X-Actor` values outside their bound project(s) with `403 Forbidden` (defaulting `X-Actor` to `project:<slug>/agent` when omitted on a single-project token) and restrict project mutations, `/v1/attention`, and `/v1/events` (`watch`) reads to the bound project(s):
+To restrict a bearer token (such as a per-jail token) to one or more projects, add `project` or `projects` to its `tokens:` entry in `config.yaml`. Unscoped entries keep full hub access; scoped entries reject `X-Actor` values outside their bound project(s) with `403 Forbidden` (defaulting `X-Actor` to `project:<slug>/agent` when omitted on a single-project token) and restrict project mutations, `/v1/attention`, and `/v1/events` (`watch`) reads to the bound project(s). Set `allow_cross_project_file: true` (default `false`) on a project-bound entry to allow `POST /v1/tickets` (`flapboard file`) into other adopted projects, sidings, or `inbox` (still subject to `allow_projects` and `X-Actor` enforcement) while keeping all read, search, list, and other write endpoints isolated:
 
 ```yaml
 tokens:
@@ -86,6 +86,7 @@ tokens:
   - name: beacon-jail
     file: beacon.token
     project: beacon-cli
+    allow_cross_project_file: true
   - name: shared-jail
     value: fb_example_multi
     projects: [beacon-cli, orbit-ui]
