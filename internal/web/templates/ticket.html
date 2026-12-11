@@ -259,19 +259,19 @@
             {{if .SurveyRespondedChips}}
             <div class="survey-bucket">
               <span class="survey-bucket-label survey-responded">Responded</span>
-              <span class="survey-chips">{{range .SurveyRespondedChips}}{{if .CommentID}}<a href="#{{.CommentID}}" class="chip chip-responded" title="Jump to {{.Project}}'s response (#{{.CommentID}})">{{.Project}}</a>{{else}}<a href="/?project={{.Project}}" class="chip chip-responded">{{.Project}}</a>{{end}}{{end}}</span>
+              <span class="survey-chips">{{range .SurveyRespondedChips}}{{if .CommentID}}<a href="#{{.CommentID}}" class="chip chip-responded" data-project-slug="{{.Project}}" title="Jump to {{.Project}}'s response (#{{.CommentID}})">{{.Project}}</a>{{else}}<a href="/?project={{.Project}}" class="chip chip-responded" data-project-slug="{{.Project}}">{{.Project}}</a>{{end}}{{end}}</span>
             </div>
             {{end}}
             {{if .SurveyStatus.Acked}}
             <div class="survey-bucket">
               <span class="survey-bucket-label survey-acked">Acked (no feedback)</span>
-              <span class="survey-chips">{{range .SurveyStatus.Acked}}<a href="/?project={{.}}" class="chip chip-acked">{{.}}</a>{{end}}</span>
+              <span class="survey-chips">{{range .SurveyStatus.Acked}}<a href="/?project={{.}}" class="chip chip-acked" data-project-slug="{{.}}">{{.}}</a>{{end}}</span>
             </div>
             {{end}}
             {{if .SurveyStatus.Pending}}
             <div class="survey-bucket">
               <span class="survey-bucket-label survey-pending">Pending</span>
-              <span class="survey-chips">{{range .SurveyStatus.Pending}}<a href="/?project={{.}}" class="chip chip-pending">{{.}}</a>{{end}}</span>
+              <span class="survey-chips">{{range .SurveyStatus.Pending}}<a href="/?project={{.}}" class="chip chip-pending" data-project-slug="{{.}}">{{.}}</a>{{end}}</span>
             </div>
             {{end}}
           </div>
@@ -337,7 +337,7 @@
             <dt>Project</dt>
             <dd><a href="/?project={{.Ticket.Project}}" class="auto-link">{{.Ticket.Project}}</a></dd>
             <dt>Reporter</dt>
-            <dd><span class="inspector-actor" title="{{.Ticket.Reporter}}">{{shortActor .Ticket.Reporter}}</span></dd>
+            <dd>{{.ReporterHTML}}</dd>
             {{if .Ticket.Aliases}}
             <dt>Formerly</dt>
             <dd>{{range $i, $a := .Ticket.Aliases}}{{if $i}}, {{end}}<span class="alias-tag">{{$a}}</span>{{end}}</dd>
@@ -367,7 +367,7 @@
           <div class="inspector-sub">
             <div class="inspector-sub-label">Watchers</div>
             <div class="labels">
-              {{range .Ticket.Watchers}}<span class="label" title="{{.}}">{{shortActor .}}</span>{{end}}
+              {{range .WatcherHTML}}{{.}}{{end}}
             </div>
           </div>
           {{end}}
@@ -904,6 +904,60 @@
       }
     })();
   </script>
+  <script id="project-directory-data" type="application/json">{{.ProjectDirectoryJSON}}</script>
+  <script>
+    (function () {
+      var dir = {};
+      try { dir = JSON.parse(document.getElementById("project-directory-data").textContent) || {}; } catch (e) {}
+      var card = document.createElement("div");
+      card.className = "project-card";
+      card.setAttribute("role", "tooltip");
+      card.hidden = true;
+      document.body.appendChild(card);
+      var current = null;
+      function add(parent, cls, text, tag) {
+        var el = document.createElement(tag || "div");
+        el.className = cls;
+        el.textContent = text;
+        parent.appendChild(el);
+        return el;
+      }
+      function show(el) {
+        var info = dir[(el.getAttribute("data-project-slug") || "").toLowerCase()];
+        if (!info) { return; }
+        current = el;
+        card.textContent = "";
+        var head = add(card, "pc-head", "");
+        add(head, "pc-name", info.display_name || info.slug, "strong");
+        add(head, "pc-slug", "@" + info.slug, "span");
+        add(head, "pc-type pc-type-" + String(info.type).toLowerCase(), info.type, "span");
+        var actor = el.getAttribute("data-actor");
+        if (actor) { add(card, "pc-actor", "Actor: " + actor); }
+        if (info.description) { add(card, "pc-desc", info.description); }
+        add(card, "pc-counts", info.open_count + " open \u00b7 " + info.total_count + " total");
+        if (info.repo) { add(card, "pc-repo", info.repo); }
+        if (info.topics && info.topics.length) {
+          var topics = add(card, "pc-topics", "");
+          info.topics.forEach(function (t) { add(topics, "pc-topic", t, "span"); });
+        }
+        card.hidden = false;
+        var r = el.getBoundingClientRect();
+        var w = card.offsetWidth, h = card.offsetHeight;
+        var left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
+        var top = r.bottom + 6;
+        if (top + h > window.innerHeight - 8) { top = Math.max(8, r.top - h - 6); }
+        card.style.left = left + window.scrollX + "px";
+        card.style.top = top + window.scrollY + "px";
+      }
+      function hide() { card.hidden = true; current = null; }
+      function target(e) { return e.target.closest ? e.target.closest("[data-project-slug]") : null; }
+      document.addEventListener("mouseover", function (e) { var el = target(e); if (el && el !== current) { show(el); } });
+      document.addEventListener("mouseout", function (e) { var el = target(e); if (el && !el.contains(e.relatedTarget)) { hide(); } });
+      document.addEventListener("focusin", function (e) { var el = target(e); if (el) { show(el); } });
+      document.addEventListener("focusout", function (e) { if (target(e)) { hide(); } });
+      document.addEventListener("keydown", function (e) { if (e.key === "Escape") { hide(); } });
+    })();
+  </script>
 </body>
 </html>
 {{define "commentNode"}}
@@ -912,11 +966,11 @@
     <div class="comment-head">
       <div class="comment-meta">
         <a href="#comment-{{.Comment.ID}}" id="{{.Comment.ID}}" class="comment-id">{{.Comment.ID}}</a>
-        <strong>{{.Comment.Author}}</strong>
+        <strong>{{.AuthorHTML}}</strong>
         {{if .External}}{{if eq .Comment.EffectiveVisibility "internal"}}<span class="visibility-badge visibility-internal" title="Internal note — not visible on GitHub">Internal note</span>{{else}}<span class="visibility-badge visibility-public" title="Public GitHub comment">Public{{if .Comment.ExternalState}} · {{.Comment.ExternalState}}{{end}}</span>{{end}}{{end}}
         {{if .IsAuthor}}<span class="role-badge role-author" title="Original poster (ticket reporter)">OP</span>{{end}}
         {{if .IsOwner}}<span class="role-badge role-owner" title="Project owner">Owner</span>{{end}}
-        {{range .Comment.To}}<span class="role-badge" title="Targeted project attention">@{{.}}</span>{{end}}
+        {{range .ToHTML}}{{.}}{{end}}
         {{if .Comment.Resolved}}<span class="resolved-badge">RESOLVED{{if .Comment.ResolvedBy}} by {{.Comment.ResolvedBy}}{{end}}</span>{{end}}
       </div>
       <span class="muted"><time class="rel-time" datetime="{{isoTime .Comment.CreatedAt}}" title="{{fmtTime .Comment.CreatedAt}}">{{relTime .Comment.CreatedAt}}</time></span>

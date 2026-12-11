@@ -1,10 +1,15 @@
 package web
 
 import (
+	"encoding/json"
 	"html"
 	"html/template"
+	neturl "net/url"
 	"regexp"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
 // DefaultVantageDocPattern is the default URL template used when vantage_url is configured.
@@ -33,6 +38,100 @@ type LinkContext struct {
 	VantageIsPerProj  bool   // true when VantageURL is already scoped to this project
 	VantageDocPattern string
 	KnownProjects     map[string]bool // optional set of known project prefixes for ticket ID linking
+	// ProjectDirectory maps lower-cased project slugs to board metadata used for @mention links and hover cards.
+	ProjectDirectory map[string]ProjectInfo
+}
+
+// ProjectInfo describes a known project/board for mention links and hover cards.
+type ProjectInfo struct {
+	Slug        string   `json:"slug"`
+	DisplayName string   `json:"display_name"`
+	Type        string   `json:"type"` // "Concourse" or "Siding"
+	Description string   `json:"description,omitempty"`
+	Repo        string   `json:"repo,omitempty"`
+	Topics      []string `json:"topics,omitempty"`
+	OpenCount   int      `json:"open_count"`
+	TotalCount  int      `json:"total_count"`
+	BoardURL    string   `json:"board_url"`
+}
+
+// BuildProjectDirectory builds the slug-keyed (lower-case) project directory from summaries.
+// Managed projects link to /?project=<slug>; Sidings (external/inbox) to /sidings?project=<slug>.
+func BuildProjectDirectory(summaries []model.ProjectSummary) map[string]ProjectInfo {
+	dir := make(map[string]ProjectInfo, len(summaries))
+	for _, ps := range summaries {
+		slug := strings.TrimSpace(ps.Slug)
+		if slug == "" {
+			continue
+		}
+		siding := ps.EffectiveType() == model.BoardTypeExternal || slug == "inbox"
+		typ, url := "Concourse", "/?project="+neturl.QueryEscape(slug)
+		if siding {
+			typ, url = "Siding", "/sidings?project="+neturl.QueryEscape(slug)
+		}
+		name := strings.TrimSpace(ps.DisplayName)
+		if name == "" {
+			name = slug
+		}
+		dir[strings.ToLower(slug)] = ProjectInfo{
+			Slug: slug, DisplayName: name, Type: typ, Description: strings.TrimSpace(ps.Description),
+			Repo: strings.TrimSpace(ps.Repo), Topics: ps.Topics,
+			OpenCount: ps.OpenCount, TotalCount: ps.TotalCount, BoardURL: url,
+		}
+	}
+	return dir
+}
+
+// ProjectLink renders name as a link to the board of slug (looked up case-insensitively),
+// carrying data-project-slug (and data-actor when actor is set) for the hover card.
+// Unknown slugs render as escaped plain text wrapped in a span of class cls.
+func (c LinkContext) ProjectLink(slug, label, cls, actor string) template.HTML {
+	info, ok := c.ProjectDirectory[strings.ToLower(strings.TrimSpace(slug))]
+	if !ok {
+		return template.HTML(`<span class="` + html.EscapeString(cls) + `">` + html.EscapeString(label) + `</span>`)
+	}
+	attrs := ` data-project-slug="` + html.EscapeString(info.Slug) + `"`
+	if actor != "" {
+		attrs += ` data-actor="` + html.EscapeString(actor) + `"`
+	}
+	return template.HTML(`<a class="` + html.EscapeString(cls) + ` project-ref" href="` + html.EscapeString(info.BoardURL) + `"` + attrs + `>` + html.EscapeString(label) + `</a>`)
+}
+
+// ActorSlug extracts <slug> from "project:<slug>/...", or "" when actor is not a project actor.
+func ActorSlug(actor string) string {
+	a := strings.TrimSpace(actor)
+	if !strings.HasPrefix(a, "project:") {
+		return ""
+	}
+	a = strings.TrimPrefix(a, "project:")
+	if i := strings.IndexByte(a, '/'); i >= 0 {
+		a = a[:i]
+	}
+	return a
+}
+
+// ActorLink renders a project:<slug>/... actor as a board link labeled with label (or the actor when empty).
+func (c LinkContext) ActorLink(actor, label, cls string) template.HTML {
+	if label == "" {
+		label = actor
+	}
+	slug := ActorSlug(actor)
+	if slug == "" {
+		return actorSpan(actor, label, cls)
+	}
+	if _, ok := c.ProjectDirectory[strings.ToLower(slug)]; !ok {
+		return actorSpan(actor, label, cls)
+	}
+	return c.ProjectLink(slug, label, cls, strings.TrimSpace(actor))
+}
+
+// DirectoryJSON returns the project directory as JSON safe to embed in a script tag.
+func (c LinkContext) DirectoryJSON() template.JS {
+	b, err := json.Marshal(c.ProjectDirectory)
+	if err != nil || c.ProjectDirectory == nil {
+		return template.JS("{}")
+	}
+	return template.JS(b)
 }
 
 // ResolveLinkContext builds a LinkContext for a project given its repo, metadata, and global LinkConfig.
@@ -177,7 +276,8 @@ var (
 			`|((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:md|go|toml|yaml|yml|json|sh|css|html|js|ts|py|rs|txt|service)(?:#[A-Za-z0-9_.-]+)?)` +
 			`|(\b(?:README|AGENTS|CHANGELOG|LICENSE|CLAUDE)\.md(?:#[A-Za-z0-9_.-]+)?|\bJustfile\b)` +
 			`|(\b[A-Z][A-Z0-9_]*(?:-[A-Z0-9_]+)*-[0-9]+\b)` +
-			`|(\b[0-9a-f]{7,40}\b)`,
+			`|(\b[0-9a-f]{7,40}\b)` +
+			`|((?:^|[^A-Za-z0-9_.@+\-/])@[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)`,
 	)
 )
 
@@ -195,6 +295,7 @@ func LinkifyHTML(input string, ctx LinkContext) string {
 
 	inAnchor := 0
 	inPre := 0
+	inCode := 0
 	i := 0
 	for i < len(input) {
 		if input[i] == '<' {
@@ -213,6 +314,12 @@ func LinkifyHTML(input string, ctx LinkContext) string {
 				}
 			} else if strings.HasPrefix(lower, "<pre ") || lower == "<pre>" {
 				inPre++
+			} else if strings.HasPrefix(lower, "<code ") || lower == "<code>" {
+				inCode++
+			} else if strings.HasPrefix(lower, "</code") {
+				if inCode > 0 {
+					inCode--
+				}
 			} else if strings.HasPrefix(lower, "</pre") {
 				if inPre > 0 {
 					inPre--
@@ -236,7 +343,11 @@ func LinkifyHTML(input string, ctx LinkContext) string {
 		if inAnchor > 0 || inPre > 0 || strings.TrimSpace(seg) == "" {
 			out.WriteString(seg)
 		} else {
-			out.WriteString(linkifyPlainSegment(seg, ctx, false))
+			segCtx := ctx
+			if inCode > 0 {
+				segCtx.ProjectDirectory = nil // @mentions are never linked inside code spans
+			}
+			out.WriteString(linkifyPlainSegment(seg, segCtx, false))
 		}
 	}
 	return out.String()
@@ -244,6 +355,18 @@ func LinkifyHTML(input string, ctx LinkContext) string {
 
 func linkifyPlainSegment(seg string, ctx LinkContext, linkURLs bool) string {
 	return reAutoToken.ReplaceAllStringFunc(seg, func(tok string) string {
+		// 0. @project mention (the match may carry one leading boundary char)
+		if i := strings.IndexByte(tok, '@'); i >= 0 && utf8.RuneCountInString(tok[:i]) <= 1 && !strings.HasPrefix(tok, "http") {
+			lead, rest := tok[:i], tok[i+1:]
+			clean, _ := trimTrailingPunct(rest)
+			clean = strings.TrimRight(clean, "-_")
+			trail := rest[len(clean):]
+			if info, ok := ctx.ProjectDirectory[strings.ToLower(clean)]; ok && clean != "" {
+				return lead + `<a class="auto-link link-mention project-ref" href="` + html.EscapeString(info.BoardURL) + `" data-project-slug="` + html.EscapeString(info.Slug) + `">@` + clean + `</a>` + trail
+			}
+			// Unknown slug: keep the '@' plain but still linkify what follows (ticket IDs, SHAs).
+			return lead + "@" + linkifyPlainSegment(rest, ctx, linkURLs)
+		}
 		// 1. Raw http(s) URL (used in context values; goldmark GFM already handles Markdown URLs)
 		if strings.HasPrefix(tok, "http://") || strings.HasPrefix(tok, "https://") {
 			if !linkURLs {
@@ -381,4 +504,8 @@ func isCommitSHA(tok string) bool {
 		}
 	}
 	return hasDigit && hasHexAlpha
+}
+
+func actorSpan(actor, label, cls string) template.HTML {
+	return template.HTML(`<span class="` + html.EscapeString(cls) + `" title="` + html.EscapeString(strings.TrimSpace(actor)) + `">` + html.EscapeString(label) + `</span>`)
 }

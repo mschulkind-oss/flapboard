@@ -3629,3 +3629,58 @@ func TestEventsBareSinceBeyondHeadReplaysNewEpoch(t *testing.T) {
 	}
 	t.Fatalf("resync=%v replay=%v err=%v", sawResync, sawReplay, sc.Err())
 }
+
+func TestTicketPageProjectMentionsAndHoverMetadata(t *testing.T) {
+	ts, token, _ := newTestServer(t, false)
+	for _, slug := range []string{"tillr", "yolo-jail"} {
+		code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "human:matt", "", map[string]any{
+			"slug": slug, "description": "desc of " + slug, "repo": "github.com/o/" + slug, "topics": []string{"loop"},
+		})
+		if code != http.StatusCreated {
+			t.Fatalf("adopt %s status = %d", slug, code)
+		}
+	}
+	code, body := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:tillr/agent", "", map[string]any{
+		"project": "yolo-jail", "kind": "task", "title": "Mentions", "body": "cc @tillr and @nobody, `@tillr` in code, a@tillr.io",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create status = %d (%s)", code, body)
+	}
+	var tk model.Ticket
+	_ = json.Unmarshal(body, &tk)
+	code, b := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+tk.ID+"/comments", token, "project:yolo-jail/agent", "", map[string]any{
+		"body": "hi", "to": []string{"TILLR"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("comment status = %d (%s)", code, b)
+	}
+	resp, err := ts.Client().Get(ts.URL + "/tickets/" + tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	page := string(raw)
+	for _, want := range []string{
+		`<a class="auto-link link-mention project-ref" href="/?project=tillr" data-project-slug="tillr">@tillr</a>`,
+		`data-project-slug="tillr"`,
+		`data-actor="project:yolo-jail/agent"`,
+		`class="role-badge role-target project-ref" href="/?project=tillr" data-project-slug="tillr">@tillr</a>`,
+		`data-actor="project:tillr/agent"`,
+		`<script id="project-directory-data" type="application/json">`,
+		`"description":"desc of tillr"`,
+		`"type":"Concourse"`,
+		`"open_count"`,
+		`"topics":["loop"]`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("ticket page missing %q", want)
+		}
+	}
+	if strings.Contains(page, `data-project-slug="nobody"`) {
+		t.Error("unknown slug was linked")
+	}
+	if strings.Count(page, `link-mention project-ref" href="/?project=tillr"`) != 1 {
+		t.Error("code span or email was linkified")
+	}
+}

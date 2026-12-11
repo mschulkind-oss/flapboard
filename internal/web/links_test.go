@@ -1,6 +1,7 @@
 package web
 
 import (
+	"github.com/mschulkind-oss/flapboard/internal/model"
 	"strings"
 	"testing"
 )
@@ -59,5 +60,66 @@ func TestLinkifyHTML(t *testing.T) {
 		if !strings.Contains(out, w) {
 			t.Errorf("LinkifyHTML output missing %q\ngot: %s", w, out)
 		}
+	}
+}
+
+func mentionCtx() LinkContext {
+	return LinkContext{ProjectDirectory: BuildProjectDirectory([]model.ProjectSummary{
+		{Project: model.Project{Slug: "tillr", DisplayName: "Tillr", Topics: []string{"loop"}}, OpenCount: 2, TotalCount: 5},
+		{Project: model.Project{Slug: "curl", Type: model.BoardTypeExternal}},
+	})}
+}
+
+func TestLinkifyHTML_ProjectMentions(t *testing.T) {
+	ctx := mentionCtx()
+	got := LinkifyHTML("<p>ping @tillr, and @CURL.</p>", ctx)
+	for _, want := range []string{
+		`<a class="auto-link link-mention project-ref" href="/?project=tillr" data-project-slug="tillr">@tillr</a>,`,
+		`href="/sidings?project=curl" data-project-slug="curl">@CURL</a>.`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %s", want, got)
+		}
+	}
+	for _, in := range []string{
+		"<p>mail a@tillr.com now</p>",
+		"<p>@unknown stays</p>",
+		"<p><code>@tillr</code></p>",
+		"<pre>@tillr</pre>",
+	} {
+		if out := LinkifyHTML(in, ctx); strings.Contains(out, "link-mention") {
+			t.Errorf("unexpected mention link in %s -> %s", in, out)
+		}
+	}
+}
+
+func TestProjectLinkAndActorLink(t *testing.T) {
+	ctx := mentionCtx()
+	if got := string(ctx.ActorLink("project:tillr/agent", "tillr", "label")); !strings.Contains(got, `data-project-slug="tillr"`) || !strings.Contains(got, `data-actor="project:tillr/agent"`) || !strings.Contains(got, `href="/?project=tillr"`) {
+		t.Errorf("actor link = %s", got)
+	}
+	if got := string(ctx.ActorLink("human:matt", "", "label")); strings.Contains(got, "<a") {
+		t.Errorf("human actor linked: %s", got)
+	}
+	if got := string(ctx.ProjectLink("nope", "@nope", "x", "")); strings.Contains(got, "<a") {
+		t.Errorf("unknown slug linked: %s", got)
+	}
+	info := ctx.ProjectDirectory["tillr"]
+	if info.Type != "Concourse" || info.OpenCount != 2 || info.TotalCount != 5 || info.DisplayName != "Tillr" {
+		t.Errorf("info = %+v", info)
+	}
+	if ctx.ProjectDirectory["curl"].Type != "Siding" {
+		t.Errorf("curl type = %q", ctx.ProjectDirectory["curl"].Type)
+	}
+}
+
+func TestLinkifyHTML_MentionDoesNotSuppressIDsOrUnicodeLead(t *testing.T) {
+	ctx := mentionCtx()
+	ctx.KnownProjects = map[string]bool{"TILLR": true}
+	if out := LinkifyHTML("<p>see @TILLR-14 now</p>", ctx); !strings.Contains(out, "TILLR-14</a>") || strings.Contains(out, "link-mention") {
+		t.Errorf("ticket ID after @ not linked: %s", out)
+	}
+	if out := LinkifyHTML("<p>a @tillr and b—@tillr</p>", ctx); strings.Count(out, "link-mention") != 2 {
+		t.Errorf("mention after non-ASCII lead not linked: %s", out)
 	}
 }

@@ -450,6 +450,9 @@ type TicketPageData struct {
 	ProjectInfo           *ProjectNavItem
 	Ticket                model.Ticket
 	DisplayID             string
+	ReporterHTML          template.HTML
+	WatcherHTML           []template.HTML
+	ProjectDirectoryJSON  template.JS
 	BodyHTML              template.HTML
 	ContextItems          []ContextItem
 	SurveyStatus          *model.SurveyStatus
@@ -486,6 +489,8 @@ type RenderedCommentNode struct {
 	// External is true when the ticket is sourced from an external tracker, so the
 	// template shows explicit internal/public visibility labels.
 	External           bool
+	AuthorHTML         template.HTML   // author name, linked to the project board when known
+	ToHTML             []template.HTML // @target pills, linked when known
 	TicketDisplayID    string
 	IsOutboxActionable bool
 	ReadOnly           bool
@@ -738,6 +743,7 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		}
 	}
 	lctx := ResolveLinkContext(t.Project, repo, meta, r.linkCfg)
+	lctx.ProjectDirectory = BuildProjectDirectory(summaries)
 
 	var keys []string
 	for k := range t.Context {
@@ -776,7 +782,13 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		out := make([]*RenderedCommentNode, 0, len(nodes))
 		for _, n := range nodes {
 			author := strings.TrimSpace(n.Comment.Author)
+			toHTML := make([]template.HTML, 0, len(n.Comment.To))
+			for _, to := range n.Comment.To {
+				toHTML = append(toHTML, lctx.ProjectLink(to, "@"+to, "role-badge role-target", ""))
+			}
 			out = append(out, &RenderedCommentNode{
+				AuthorHTML:         lctx.ActorLink(n.Comment.Author, "", "comment-author"),
+				ToHTML:             toHTML,
 				External:           t.ExternalRef != nil && t.ExternalRef.Adapter != "",
 				TicketDisplayID:    t.DisplayID(),
 				IsOutboxActionable: t.IsGitHub() && n.Comment.EffectiveVisibility() == model.VisibilityPublic && (n.Comment.ExternalState == model.ExternalStatePendingApproval || n.Comment.ExternalState == model.ExternalStateFailed),
@@ -839,6 +851,11 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 	syncIssuesOn := projSummary != nil && projSummary.GitHubSyncEnabled() && projSummary.Sync.GitHub.Issues
 	showUpstreamSyncTip := isSiding && t.IsGitHub() && !syncIssuesOn
 
+	watcherHTML := make([]template.HTML, 0, len(t.Watchers))
+	for _, wa := range t.Watchers {
+		watcherHTML = append(watcherHTML, lctx.ActorLink(wa, shortActorName(wa), "label"))
+	}
+
 	return tmpl.Execute(w, TicketPageData{
 		Sidebar:               sb,
 		ProjectInfo:           projInfo,
@@ -865,9 +882,18 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		UpstreamBody:          upstreamBody,
 		UpstreamComments:      upstreamComments,
 		FallbackIssueURL:      fallbackIssueURL,
+		ReporterHTML:          lctx.ActorLink(t.Reporter, shortActorName(t.Reporter), "inspector-actor"),
+		WatcherHTML:           watcherHTML,
+		ProjectDirectoryJSON:  lctx.DirectoryJSON(),
 		DevMode:               r.devMode,
 		ReadOnly:              r.readOnly,
 	})
+}
+
+func shortActorName(a string) string {
+	a = strings.TrimSpace(a)
+	a = strings.TrimPrefix(a, "project:")
+	return strings.TrimSuffix(a, "/agent")
 }
 
 func buildUpstreamPreview(ticketBody string, comments []model.Comment) (string, []UpstreamCommentOption) {
