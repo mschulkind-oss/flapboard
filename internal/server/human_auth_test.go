@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -400,6 +401,143 @@ func TestHumanGatesRejectAgentTokensAndTailscaleHeader(t *testing.T) {
 	_ = enResp.Body.Close()
 	if enResp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("POST /ui/github/enable with human session = %d, want 303", enResp.StatusCode)
+	}
+}
+
+func TestHumanAuthPrefetchSignedInRedirectAndHTMLRecovery(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+	h, err := hub.New(&config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	mintCode := func() string {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/human-code", nil)
+		req.Header.Set("Authorization", "Bearer "+srv.humanToken)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/auth/human-code: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var body map[string]string
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("decode code: %v", err)
+		}
+		return body["code"]
+	}
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	code := mintCode()
+
+	// 1. HEAD and prefetch requests must NOT consume the single-use code.
+	for _, tc := range []struct {
+		name    string
+		method  string
+		headers map[string]string
+	}{
+		{name: "HEAD", method: http.MethodHead},
+		{name: "Sec-Purpose prefetch", method: http.MethodGet, headers: map[string]string{"Sec-Purpose": "prefetch"}},
+		{name: "Purpose prefetch", method: http.MethodGet, headers: map[string]string{"Purpose": "prefetch"}},
+	} {
+		req, _ := http.NewRequest(tc.method, ts.URL+"/auth/human?code="+url.QueryEscape(code), nil)
+		for k, v := range tc.headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := noRedirect.Do(req)
+		if err != nil {
+			t.Fatalf("%s /auth/human: %v", tc.name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("%s /auth/human = %d, want 204", tc.name, resp.StatusCode)
+		}
+	}
+
+	// 2. Real browser GET now succeeds with 303 -> /outbox and sets cookie.
+	resp, err := noRedirect.Get(ts.URL + "/auth/human?code=" + url.QueryEscape(code))
+	if err != nil {
+		t.Fatalf("GET /auth/human: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/outbox" {
+		t.Fatalf("GET /auth/human = %d loc=%q, want 303 /outbox", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == humanSessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatal("expected flapboard_human_session cookie")
+	}
+
+	// 3. Repeat GET /auth/human with the same code from an already signed-in browser redirects 303 -> /outbox.
+	repeatReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/auth/human?code="+url.QueryEscape(code), nil)
+	repeatReq.AddCookie(sessionCookie)
+	repeatResp, err := noRedirect.Do(repeatReq)
+	if err != nil {
+		t.Fatalf("repeat GET /auth/human with cookie: %v", err)
+	}
+	_ = repeatResp.Body.Close()
+	if repeatResp.StatusCode != http.StatusSeeOther || repeatResp.Header.Get("Location") != "/outbox" {
+		t.Fatalf("repeat GET /auth/human with cookie = %d loc=%q, want 303 /outbox", repeatResp.StatusCode, repeatResp.Header.Get("Location"))
+	}
+
+	// 4. Expired/used code without cookie: Accept: text/html returns readable 401 HTML recovery page;
+	// non-HTML returns JSON 401 invalid_code.
+	htmlReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/auth/human?code="+url.QueryEscape(code), nil)
+	htmlReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	htmlResp, err := noRedirect.Do(htmlReq)
+	if err != nil {
+		t.Fatalf("GET /auth/human HTML error: %v", err)
+	}
+	htmlBody, _ := io.ReadAll(htmlResp.Body)
+	_ = htmlResp.Body.Close()
+	if htmlResp.StatusCode != http.StatusUnauthorized || !strings.Contains(htmlResp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("HTML recovery = %d ct=%q, want 401 text/html", htmlResp.StatusCode, htmlResp.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(string(htmlBody), "flapboard auth browser") {
+		t.Fatalf("HTML recovery missing flapboard auth browser guidance: %s", string(htmlBody))
+	}
+
+	apiResp, err := noRedirect.Get(ts.URL + "/auth/human?code=" + url.QueryEscape(code))
+	if err != nil {
+		t.Fatalf("GET /auth/human JSON error: %v", err)
+	}
+	var errPayload map[string]any
+	_ = json.NewDecoder(apiResp.Body).Decode(&errPayload)
+	_ = apiResp.Body.Close()
+	if apiResp.StatusCode != http.StatusUnauthorized || errPayload["code"] != "invalid_code" {
+		t.Fatalf("JSON error = %d %v, want 401 invalid_code", apiResp.StatusCode, errPayload)
 	}
 }
 

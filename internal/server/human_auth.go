@@ -159,10 +159,37 @@ func (s *Server) handleCreateHumanCode(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func isPrefetchRequest(r *http.Request) bool {
+	if r.Method == http.MethodHead {
+		return true
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Sec-Purpose")), "prefetch") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Purpose")), "prefetch") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Purpose")), "preview") {
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleHumanCodeExchange(w http.ResponseWriter, r *http.Request) {
+	if isPrefetchRequest(r) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	code := strings.TrimSpace(r.URL.Query().Get("code"))
 	if code == "" {
-		writeError(w, http.StatusUnauthorized, "invalid_code", "missing human auth code")
+		if s.hasValidHumanSession(r) {
+			s.setHumanSessionCookie(w, r)
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, "/outbox", http.StatusSeeOther)
+			return
+		}
+		writeHumanAuthCodeError(w, r, "missing human auth code")
 		return
 	}
 	now := s.now()
@@ -175,13 +202,38 @@ func (s *Server) handleHumanCodeExchange(w http.ResponseWriter, r *http.Request)
 	s.humanCodesMu.Unlock()
 
 	if !ok || !now.Before(exp) {
-		writeError(w, http.StatusUnauthorized, "invalid_code", "human auth code is invalid or expired")
+		if s.hasValidHumanSession(r) {
+			s.setHumanSessionCookie(w, r)
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, "/outbox", http.StatusSeeOther)
+			return
+		}
+		writeHumanAuthCodeError(w, r, "human auth code is invalid or expired")
 		return
 	}
 
 	s.setHumanSessionCookie(w, r)
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, "/outbox", http.StatusSeeOther)
+}
+
+func writeHumanAuthCodeError(w http.ResponseWriter, r *http.Request, msg string) {
+	if strings.Contains(r.Header.Get("Accept"), "text/html") {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Flapboard Sign-In Link Expired</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem; line-height: 1.5;">
+  <h1>Sign-in link already used or expired</h1>
+  <p>This one-time sign-in link has expired or was already redeemed.</p>
+  <p>If you already signed in from this browser, <a href="/outbox">open Outbox</a>. Otherwise, run <code>flapboard auth browser</code> on the host to mint a fresh link.</p>
+</body>
+</html>`))
+		return
+	}
+	writeError(w, http.StatusUnauthorized, "invalid_code", msg)
 }
 
 func checkSameOriginCSRF(r *http.Request) bool {
