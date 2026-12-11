@@ -3854,3 +3854,126 @@ func TestCLIFileStdinAutoRead(t *testing.T) {
 		}
 	})
 }
+
+func TestPathsCommand(t *testing.T) {
+	t.Run("explicit config human and json", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		storeDir := filepath.Join(dir, "custom-store")
+		dbPath := filepath.Join(dir, "state", "flapboard.db")
+		if _, _, _, err := config.Init(cfgPath, storeDir, dbPath, "127.0.0.1:0"); err != nil {
+			t.Fatalf("config.Init: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"paths", "--config", cfgPath}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("paths rc=%d stderr=%q", rc, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{cfgPath, storeDir, dbPath, dbPath + "-wal"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("human output missing %q:\n%s", want, out)
+			}
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		rc = Run([]string{"paths", "--config", cfgPath, "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("paths --json rc=%d stderr=%q", rc, stderr.String())
+		}
+		var got struct {
+			ConfigPath string `json:"config_path"`
+			StoreDir   string `json:"store_dir"`
+			DBPath     string `json:"db_path"`
+			WALPath    string `json:"wal_path"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("invalid json: %v\n%s", err, stdout.String())
+		}
+		if got.ConfigPath != cfgPath || got.StoreDir != storeDir || got.DBPath != dbPath || got.WALPath != dbPath+"-wal" {
+			t.Fatalf("got %+v, want config=%q store=%q db=%q wal=%q", got, cfgPath, storeDir, dbPath, dbPath+"-wal")
+		}
+	})
+
+	t.Run("missing config falls back to XDG defaults", func(t *testing.T) {
+		base := t.TempDir()
+		cfgHome := filepath.Join(base, "cfg")
+		dataHome := filepath.Join(base, "data")
+		stateHome := filepath.Join(base, "state")
+		t.Setenv("XDG_CONFIG_HOME", cfgHome)
+		t.Setenv("XDG_DATA_HOME", dataHome)
+		t.Setenv("XDG_STATE_HOME", stateHome)
+
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"paths", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("paths --json rc=%d stderr=%q", rc, stderr.String())
+		}
+		var got map[string]string
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("invalid json: %v\n%s", err, stdout.String())
+		}
+		wantCfg := filepath.Join(cfgHome, "flapboard", "config.yaml")
+		wantStore := filepath.Join(dataHome, "flapboard", "store")
+		wantDB := filepath.Join(stateHome, "flapboard", "flapboard.db")
+		wantWAL := wantDB + "-wal"
+		if got["config_path"] != wantCfg || got["store_dir"] != wantStore || got["db_path"] != wantDB || got["wal_path"] != wantWAL {
+			t.Fatalf("got %+v, want config=%q store=%q db=%q wal=%q", got, wantCfg, wantStore, wantDB, wantWAL)
+		}
+	})
+
+	t.Run("config omitting store_dir falls back to XDG store_dir", func(t *testing.T) {
+		base := t.TempDir()
+		cfgHome := filepath.Join(base, "cfg")
+		dataHome := filepath.Join(base, "data")
+		stateHome := filepath.Join(base, "state")
+		t.Setenv("XDG_CONFIG_HOME", cfgHome)
+		t.Setenv("XDG_DATA_HOME", dataHome)
+		t.Setenv("XDG_STATE_HOME", stateHome)
+
+		cfgPath := filepath.Join(cfgHome, "flapboard", "config.yaml")
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"paths", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("paths --json rc=%d stderr=%q", rc, stderr.String())
+		}
+		var got map[string]string
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("invalid json: %v\n%s", err, stdout.String())
+		}
+		wantStore := filepath.Join(dataHome, "flapboard", "store")
+		wantDB := filepath.Join(stateHome, "flapboard", "flapboard.db")
+		if got["config_path"] != cfgPath || got["store_dir"] != wantStore || got["db_path"] != wantDB || got["wal_path"] != wantDB+"-wal" {
+			t.Fatalf("got %+v, want config=%q store=%q db=%q wal=%q", got, cfgPath, wantStore, wantDB, wantDB+"-wal")
+		}
+	})
+
+	t.Run("invalid config returns error", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "bad.yaml")
+		if err := os.WriteFile(cfgPath, []byte(":::not yaml"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"paths", "--config", cfgPath}, strings.NewReader(""), &stdout, &stderr)
+		if rc == 0 {
+			t.Fatalf("expected non-zero exit code for invalid config")
+		}
+	})
+
+	t.Run("positional args return error", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"paths", "extra"}, strings.NewReader(""), &stdout, &stderr)
+		if rc == 0 {
+			t.Fatalf("expected non-zero exit code for positional arg")
+		}
+	})
+}

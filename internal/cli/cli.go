@@ -69,6 +69,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdDoctor(rest, stdout, stderr)
 	case "github":
 		err = cmdGithub(rest, stdout, stderr)
+	case "paths":
+		err = cmdPaths(rest, stdout, stderr)
 	case "seed-demo":
 		err = cmdSeedDemo(rest, stdout, stderr)
 	case "adopt":
@@ -136,6 +138,7 @@ Host / admin commands:
   reindex    Rebuild SQLite + FTS5 index from canonical Markdown files
   doctor     Verify config, store, token permissions, and SQLite/FTS5 health (or hub reachability with --client)
   github     Check GitHub upstream readiness or enable opt-in ('github status|enable')
+  paths      Print resolved config, canonical store, and ephemeral index/WAL paths
   seed-demo  Populate a store with a fictional demo dataset for local dev
 
 Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
@@ -186,6 +189,81 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	_, _ = fmt.Fprintf(stdout, "\nExport for clients:\n")
 	_, _ = fmt.Fprintf(stdout, "  export FLAPBOARD_URL=http://%s\n", cfg.BindAddr)
 	_, _ = fmt.Fprintf(stdout, "  export FLAPBOARD_TOKEN=%s\n", tok)
+	return nil
+}
+
+type resolvedPaths struct {
+	ConfigPath string `json:"config_path"`
+	StoreDir   string `json:"store_dir"`
+	DBPath     string `json:"db_path"`
+	WALPath    string `json:"wal_path"`
+}
+
+func cmdPaths(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("paths", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("paths accepts no positional arguments (got %d)", fs.NArg())
+	}
+
+	resolvedCfg := strings.TrimSpace(*cfgPath)
+	if resolvedCfg == "" {
+		var err error
+		resolvedCfg, err = config.DefaultConfigPath()
+		if err != nil {
+			return err
+		}
+	}
+
+	var storeDir, dbPath string
+	cfg, err := config.Load(resolvedCfg)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		storeDir, err = config.DefaultStoreDir()
+		if err != nil {
+			return err
+		}
+		dbPath, err = config.DefaultDBPath()
+		if err != nil {
+			return err
+		}
+	} else {
+		storeDir = cfg.StoreDir
+		if storeDir == "" {
+			storeDir, err = config.DefaultStoreDir()
+			if err != nil {
+				return err
+			}
+		}
+		dbPath = cfg.DBPath
+		if dbPath == "" {
+			dbPath, err = config.DefaultDBPath()
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	out := resolvedPaths{
+		ConfigPath: resolvedCfg,
+		StoreDir:   storeDir,
+		DBPath:     dbPath,
+		WALPath:    dbPath + "-wal",
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintf(stdout, "config: %s\n", out.ConfigPath)
+	_, _ = fmt.Fprintf(stdout, "store:  %s\n", out.StoreDir)
+	_, _ = fmt.Fprintf(stdout, "db:     %s\n", out.DBPath)
+	_, _ = fmt.Fprintf(stdout, "wal:    %s\n", out.WALPath)
 	return nil
 }
 
