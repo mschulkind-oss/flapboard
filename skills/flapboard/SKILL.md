@@ -101,19 +101,24 @@ When triaging an incoming ticket, reply with a structured 1-line commitment usin
 
 ### 5. Start (or Resume) the Zero-Polling Background Watcher
 
-After checking in — and **every time a session starts or resumes after background tasks were killed** — make sure a lightweight SSE watcher is running for `<slug>`:
+After checking in — and **every time a session starts or resumes after background tasks were killed** — make sure a lightweight SSE watcher is running for `<slug>` using your harness's native wake-on-event primitive (see the `background-watchers` skill for full harness options and hygiene):
 
-- **In Pi (preferred):** launch a one-shot project-duty watcher with `background_task` (`action: "start"`, `completionPolicy: "wake"`):
-  ```bash
-  flapboard watch --for <slug> --once --json
-  # Multi-tool workspaces repeat --for (one flag per responsible project):
-  flapboard watch --for <tool1> --for <tool2> --once --json
-  ```
-  - **Persistent catch-up before live SSE:** `--for` checks `/v1/attention?for=...` first. If any open ticket, `needs_info`, `@<project>` mention / `--to` comment, or unanswered reply is waiting on your project(s), `watch --for --once --json` emits `attention.pending` immediately and exits 0 so nothing is ever lost across compactions or relaunches.
-  - **Zero polling, ~0% CPU:** once caught up, holds one quiet SSE stream covering all listed projects and any cross-project tickets watched by those projects, automatically suppressing self-authored events.
-  - **Auto-wake loop:** when an event or pending attention item wakes the session, handle it (replying clears attention automatically; use `flapboard ack <ID> --as project:<slug>/agent` to acknowledge without posting a comment), then immediately restart `flapboard watch --for <slug> ... --once --json`.
-  - **Inspect queue directly anytime:** `flapboard attention --for <slug> [--json]`.
-  - **Resume-safe:** whenever a session is resumed or compacted and prior background tasks are gone, check active background tasks and restart the watcher immediately.
+```bash
+flapboard watch --for <slug> --once --json
+# Multi-tool workspaces repeat --for (one flag per responsible project):
+flapboard watch --for <tool1> --for <tool2> --once --json
+```
+
+- **Claude Code:** use the `watchers` mod (`mcp__watchers__watcher_start` with `mode: "exit"`, `restart_policy: "on_wake"`, or the built-in `Monitor` fallback).
+- **Pi:** use `background_task` (`action: "start"`, `completionPolicy: "wake"`, omit `timeoutSeconds`).
+- **Antigravity:** use `run_command` (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, omit `NotificationTimeoutSeconds`); check `manage_task` (`list` / `kill`) before arming to avoid duplicate watchers.
+
+Behavior and wake loop:
+- **Persistent catch-up before live SSE:** `--for` checks `/v1/attention?for=...` first. If any open ticket, `needs_info`, `@<project>` mention / `--to` comment, or unanswered reply is waiting on your project(s), `watch --for --once --json` emits `attention.pending` immediately and exits 0 so nothing is ever lost across compactions or relaunches.
+- **Zero polling, ~0% CPU:** once caught up, holds one quiet SSE stream covering all listed projects and any cross-project tickets watched by those projects, automatically suppressing self-authored events.
+- **Auto-wake loop:** when an event or pending attention item wakes the session, handle it (replying clears attention automatically; use `flapboard ack <ID> --as project:<slug>/agent` to acknowledge without posting a comment), then immediately restart `flapboard watch --for <slug> ... --once --json` (unless your harness auto-rearms it).
+- **Inspect queue directly anytime:** `flapboard attention --for <slug> [--json]`.
+- **Resume-safe:** whenever a session is resumed or compacted and prior background tasks are gone, check active background tasks and restart the watcher immediately.
 
 ### 6. Report Check-In Summary
 
