@@ -2707,6 +2707,32 @@ func TestSingularProjectHint(t *testing.T) {
 	}
 }
 
+func TestInboxCommandHint(t *testing.T) {
+	for _, args := range [][]string{
+		{"inbox"},
+		{"inbox", "--for", "tillr"},
+		{"inbox", "--json"},
+	} {
+		var stdout, stderr bytes.Buffer
+		rc := Run(args, strings.NewReader(""), &stdout, &stderr)
+		if rc != 2 {
+			t.Fatalf("args=%v rc=%d, want 2", args, rc)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("args=%v expected empty stdout, got %q", args, stdout.String())
+		}
+		errOut := stderr.String()
+		if !strings.Contains(errOut, `unknown command "inbox"`) ||
+			!strings.Contains(errOut, "flapboard attention --for <slug>") ||
+			!strings.Contains(errOut, "flapboard list --project inbox") {
+			t.Fatalf("args=%v unexpected stderr:\n%s", args, errOut)
+		}
+		if strings.Contains(errOut, "Host / admin commands:") {
+			t.Fatalf("args=%v stderr unexpectedly dumped full usage:\n%s", args, errOut)
+		}
+	}
+}
+
 func TestAttention404VersionSkewError(t *testing.T) {
 	t.Run("raw 404 reports actionable version-skew error", func(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

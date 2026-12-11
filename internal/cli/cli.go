@@ -113,6 +113,11 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "unknown command %q — did you mean \"flapboard projects\"?\n\n", cmd)
 		printUsage(stderr)
 		return 2
+	case "inbox":
+		_, _ = fmt.Fprint(stderr, "unknown command \"inbox\" — use:\n"+
+			"  flapboard attention --for <slug>   check pending unanswered attention for your project(s)\n"+
+			"  flapboard list --project inbox     list tickets in the untargeted inbox holding queue\n")
+		return 2
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
 		printUsage(stderr)
