@@ -190,6 +190,7 @@ fuzz time="5s":
     go test -run=^$ -fuzz=^FuzzHumanSessionCookie$ -fuzztime={{time}} ./internal/server
     go test -run=^$ -fuzz=^FuzzParseListFilterAndSince$ -fuzztime={{time}} ./internal/server
     go test -run=^$ -fuzz=^FuzzParseGitHubOutputs$ -fuzztime={{time}} ./internal/sync/github
+    go test -run=^$ -fuzz=^FuzzPolicyEvaluate$ -fuzztime={{time}} ./internal/policy
 
 done: check-ci
     git status --short
