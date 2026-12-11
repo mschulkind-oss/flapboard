@@ -1,0 +1,355 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/lifecycle"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+func newOutboxGateTestServer(t *testing.T) (*hub.Hub, *Server, *httptest.Server) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	st, err := store.NewMarkdownStore(storeDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(dbPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+
+	h, err := hub.New(&config.Config{
+		StoreDir: storeDir,
+		DBPath:   dbPath,
+		Tokens:   []config.TokenEntry{{Name: "agent", Value: "agent-tok"}},
+	}, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
+		Slug:        "proj",
+		DisplayName: "Proj",
+		IDPrefix:    "PROJ",
+		Actor:       "human",
+	}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	return h, srv, ts
+}
+
+func createGateTicket(t *testing.T, h *hub.Hub, key, kind, title, body, actor, lc string) model.Ticket {
+	t.Helper()
+	tk, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project:        "proj",
+		Actor:          actor,
+		Ref:            model.ExternalRef{Adapter: "github", Key: key, Kind: "issue", URL: "https://github.com/" + strings.Replace(key, "#", "/issues/", 1)},
+		Kind:           kind,
+		Title:          title,
+		Body:           body,
+		Provenance:     "github:o/r",
+		Trust:          model.TrustUntrusted,
+		Sensitivity:    model.SensitivityPublic,
+		SourceRef:      key,
+		LifecycleState: lc,
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket %s: %v", key, err)
+	}
+	return tk
+}
+
+func TestOutboxGatesHumanAuthEnforcement(t *testing.T) {
+	h, srv, ts := newOutboxGateTestServer(t)
+
+	tk := createGateTicket(t, h, "o/r#1", "bug", "External issue", "Details", "github:ext", string(lifecycle.StateQuarantined))
+	prop, err := h.CreatePolicyProposal(hub.CreatePolicyProposalInput{
+		Project:    "proj",
+		Title:      "Trust alice",
+		ProposedBy: "project:proj/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreatePolicyProposal: %v", err)
+	}
+
+	routes := []string{
+		"/ui/outbox/tickets/" + tk.DisplayID() + "/admit",
+		"/ui/outbox/tickets/" + tk.DisplayID() + "/decline",
+		"/ui/outbox/tickets/" + tk.DisplayID() + "/approve-build",
+		"/ui/outbox/tickets/" + tk.DisplayID() + "/decline-build",
+		"/ui/outbox/tickets/" + tk.DisplayID() + "/skip",
+		"/ui/outbox/proposals/" + prop.ID + "/approve",
+		"/ui/outbox/proposals/" + prop.ID + "/reject",
+	}
+
+	for _, route := range routes {
+		t.Run("unauth_"+route, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+route, strings.NewReader(""))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Authorization", "Bearer agent-tok")
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Fatalf("POST %s: %v", route, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("POST %s status = %d, want 403", route, resp.StatusCode)
+			}
+			var errResp struct {
+				Code string `json:"code"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&errResp); err != nil {
+				t.Fatalf("decode error: %v", err)
+			}
+			if errResp.Code != "human_approval_required" {
+				t.Fatalf("code = %q, want human_approval_required", errResp.Code)
+			}
+		})
+	}
+
+	// Cross-origin CSRF rejection even with valid human cookie.
+	humanClient := mintHumanSessionClient(t, ts, srv)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/outbox/tickets/"+tk.DisplayID()+"/admit", strings.NewReader(""))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	resp, err := humanClient.Do(req)
+	if err != nil {
+		t.Fatalf("CSRF POST: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("CSRF status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestOutboxGatesLifecycleEditableDraftsAndProposals(t *testing.T) {
+	h, srv, ts := newOutboxGateTestServer(t)
+
+	var closedIssues []string
+	h.SetCommentPublisher(hub.PublishCommentFunc(func(_ context.Context, ref model.ExternalRef, body string) (hub.ExternalPublishResult, error) {
+		return hub.ExternalPublishResult{
+			ExternalID:  "999",
+			ExternalURL: "https://github.com/o/r/issues/42#issuecomment-999",
+		}, nil
+	}))
+	h.SetIssueCloser(hub.CloseIssueFunc(func(_ context.Context, repo string, issueNumber int) error {
+		closedIssues = append(closedIssues, repo+"#"+string(rune('0'+issueNumber/10))+string(rune('0'+issueNumber%10)))
+		return nil
+	}))
+
+	// 0. Unauthenticated /outbox shows unlock banner and empty state explaining all 4 gates.
+	code, htmlBytes := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/outbox", "", "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /outbox = %d, want 200", code)
+	}
+	for _, want := range []string{
+		"flapboard auth browser",
+		"Gate 1 (Inbound Admit)",
+		"Gate 3 (Build Approval)",
+		"Gate 5/6 (Outbound Replies &amp; Issue Close)",
+		"Policy Change Proposals",
+	} {
+		if !strings.Contains(string(htmlBytes), want) {
+			t.Errorf("GET /outbox missing %q", want)
+		}
+	}
+
+	// Mint human session cookie; banner should disappear.
+	humanClient := mintHumanSessionClient(t, ts, srv)
+	resp, err := humanClient.Get(ts.URL + "/outbox")
+	if err != nil {
+		t.Fatalf("GET /outbox (human): %v", err)
+	}
+	humanHTML := make([]byte, 0)
+	buf := make([]byte, 64*1024)
+	n, _ := resp.Body.Read(buf)
+	humanHTML = append(humanHTML, buf[:n]...)
+	_ = resp.Body.Close()
+	if strings.Contains(string(humanHTML), "Human approval locked:") {
+		t.Errorf("authenticated /outbox should not show unlock banner")
+	}
+
+	// 1. Gate 1: Quarantined tickets (admit + decline).
+	q1 := createGateTicket(t, h, "o/r#10", "bug", "Quarantined bug", "Repro steps", "github:stranger", string(lifecycle.StateQuarantined))
+	q2 := createGateTicket(t, h, "o/r#11", "feature", "Quarantined spam", "Spam", "github:spammer", string(lifecycle.StateQuarantined))
+
+	// Gate 3: Awaiting build approval (approve-build + decline-build).
+	b1 := createGateTicket(t, h, "o/r#20", "feature", "Feature needing build approval", "Spec", "github:user", string(lifecycle.StateAwaitingBuildApproval))
+	b2 := createGateTicket(t, h, "o/r#21", "idea", "Idea to decline", "Out of scope", "github:user", string(lifecycle.StateAwaitingBuildApproval))
+
+	// Gate 5/6: Outbox draft comment + editable draft + close_issue + skip outbox.
+	ghTk := createGateTicket(t, h, "o/r#42", "bug", "Fix ready for outbox", "Bug", "github:user", string(lifecycle.StateAwaitingOutbox))
+	_, draftComment, _, err := h.AddComment(ghTk.ID, hub.AddCommentInput{
+		Actor:      "project:proj/agent",
+		Body:       "Initial draft reply",
+		Visibility: model.VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+
+	// Edit the draft comment via PATCH /v1/tickets/{id}/comments/{cid}.
+	patchCode, patchBody := doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+ghTk.ID+"/comments/"+draftComment.ID, "agent-tok", "project:proj/agent", "", map[string]any{
+		"body": "Refined draft reply",
+	})
+	if patchCode != http.StatusOK {
+		t.Fatalf("PATCH comment = %d (%s), want 200", patchCode, string(patchBody))
+	}
+	var editedComment model.Comment
+	if err := json.Unmarshal(patchBody, &editedComment); err != nil {
+		t.Fatalf("unmarshal edited comment: %v", err)
+	}
+	if editedComment.Body != "Refined draft reply" || len(editedComment.EditHistory) != 1 || editedComment.EditHistory[0].Body != "Initial draft reply" {
+		t.Fatalf("unexpected edited comment: %+v", editedComment)
+	}
+
+	// Ticket in awaiting_outbox with no pending comments (for Skip Outbox).
+	skipTk := createGateTicket(t, h, "o/r#43", "bug", "Already handled externally", "Details", "github:user", string(lifecycle.StateAwaitingOutbox))
+
+	// Policy Change Proposals via POST /v1/policy/proposals.
+	propCode1, propBody1 := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/policy/proposals", "agent-tok", "project:proj/agent", "", map[string]any{
+		"project":   "proj",
+		"title":     "Add alice to trusted_authors",
+		"rationale": "Frequent contributor",
+		"changes":   map[string]any{"trusted_authors": []string{"alice"}},
+	})
+	if propCode1 != http.StatusCreated {
+		t.Fatalf("POST /v1/policy/proposals = %d (%s), want 201", propCode1, string(propBody1))
+	}
+	var pp1 model.PolicyProposal
+	_ = json.Unmarshal(propBody1, &pp1)
+
+	propCode2, propBody2 := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/policy/proposals", "agent-tok", "project:proj/agent", "", map[string]any{
+		"project":   "proj",
+		"title":     "Disable human approval",
+		"rationale": "Unsafe",
+	})
+	if propCode2 != http.StatusCreated {
+		t.Fatalf("POST /v1/policy/proposals 2 = %d, want 201", propCode2)
+	}
+	var pp2 model.PolicyProposal
+	_ = json.Unmarshal(propBody2, &pp2)
+
+	// Verify GET /outbox renders all 4 sections + collapsible edit history + close_issue checkbox.
+	outboxResp, err := humanClient.Get(ts.URL + "/outbox")
+	if err != nil {
+		t.Fatalf("GET /outbox: %v", err)
+	}
+	outboxBuf := make([]byte, 256*1024)
+	n, _ = outboxResp.Body.Read(outboxBuf)
+	_ = outboxResp.Body.Close()
+	outboxStr := string(outboxBuf[:n])
+	for _, want := range []string{
+		"Gate 1 · Inbound Admit",
+		"Gate 3 · Build Approval",
+		"Gate 5/6 · Outbound Replies &amp; Issue Close",
+		"Policy Change Proposals",
+		"Edit history (1 prior revision)",
+		"Initial draft reply",
+		"Refined draft reply",
+		"Also close GitHub issue",
+		pp1.ID,
+		"Add alice to trusted_authors",
+	} {
+		if !strings.Contains(outboxStr, want) {
+			t.Errorf("GET /outbox missing %q", want)
+		}
+	}
+
+	// Execute Gate 1 admit & decline.
+	postForm := func(path string, vals url.Values, wantCode int) {
+		t.Helper()
+		r, err := humanClient.PostForm(ts.URL+path, vals)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != wantCode {
+			t.Fatalf("POST %s = %d, want %d", path, r.StatusCode, wantCode)
+		}
+	}
+
+	postForm("/ui/outbox/tickets/"+q1.DisplayID()+"/admit", url.Values{}, http.StatusSeeOther)
+	postForm("/ui/outbox/tickets/"+q1.DisplayID()+"/admit", url.Values{}, http.StatusConflict)
+	postForm("/ui/outbox/tickets/"+q2.DisplayID()+"/decline", url.Values{}, http.StatusSeeOther)
+
+	gotQ1, _, _ := h.GetTicket(q1.ID, "")
+	if gotQ1.LifecycleState != string(lifecycle.StateTriaging) {
+		t.Errorf("q1 lifecycle = %q, want triaging", gotQ1.LifecycleState)
+	}
+	gotQ2, _, _ := h.GetTicket(q2.ID, "")
+	if gotQ2.LifecycleState != string(lifecycle.StateDeclined) || gotQ2.Status != "wontfix" {
+		t.Errorf("q2 lifecycle/status = %q/%q, want declined/wontfix", gotQ2.LifecycleState, gotQ2.Status)
+	}
+
+	// Execute Gate 3 approve-build & decline-build.
+	postForm("/ui/outbox/tickets/"+b1.DisplayID()+"/approve-build", url.Values{}, http.StatusSeeOther)
+	postForm("/ui/outbox/tickets/"+b2.DisplayID()+"/decline-build", url.Values{}, http.StatusSeeOther)
+
+	gotB1, _, _ := h.GetTicket(b1.ID, "")
+	if gotB1.LifecycleState != string(lifecycle.StateBuilding) {
+		t.Errorf("b1 lifecycle = %q, want building", gotB1.LifecycleState)
+	}
+	gotB2, _, _ := h.GetTicket(b2.ID, "")
+	if gotB2.LifecycleState != string(lifecycle.StateDeclined) {
+		t.Errorf("b2 lifecycle = %q, want declined", gotB2.LifecycleState)
+	}
+
+	// Execute Gate 5/6 approve + close_issue=1, and skip.
+	postForm("/ui/outbox/"+ghTk.DisplayID()+"/"+draftComment.ID+"/approve", url.Values{"close_issue": {"1"}}, http.StatusSeeOther)
+	if len(closedIssues) != 1 || closedIssues[0] != "o/r#42" {
+		t.Fatalf("closedIssues = %v, want [o/r#42]", closedIssues)
+	}
+	gotGhTk, _, _ := h.GetTicket(ghTk.ID, "")
+	if gotGhTk.LifecycleState != string(lifecycle.StateCleared) {
+		t.Errorf("ghTk lifecycle = %q, want cleared", gotGhTk.LifecycleState)
+	}
+
+	postForm("/ui/outbox/tickets/"+skipTk.DisplayID()+"/skip", url.Values{}, http.StatusSeeOther)
+	gotSkipTk, _, _ := h.GetTicket(skipTk.ID, "")
+	if gotSkipTk.LifecycleState != string(lifecycle.StateCleared) {
+		t.Errorf("skipTk lifecycle = %q, want cleared", gotSkipTk.LifecycleState)
+	}
+
+	// Execute Policy Proposal approve & reject.
+	postForm("/ui/outbox/proposals/"+pp1.ID+"/approve", url.Values{}, http.StatusSeeOther)
+	postForm("/ui/outbox/proposals/"+pp1.ID+"/approve", url.Values{}, http.StatusConflict)
+	postForm("/ui/outbox/proposals/"+pp2.ID+"/reject", url.Values{}, http.StatusSeeOther)
+
+	gotPP1, err := h.Store().GetPolicyProposal(pp1.ID)
+	if err != nil || gotPP1.Status != model.PolicyProposalApproved {
+		t.Errorf("pp1 = %+v err=%v, want approved", gotPP1, err)
+	}
+	gotPP2, err := h.Store().GetPolicyProposal(pp2.ID)
+	if err != nil || gotPP2.Status != model.PolicyProposalRejected {
+		t.Errorf("pp2 = %+v err=%v, want rejected", gotPP2, err)
+	}
+}

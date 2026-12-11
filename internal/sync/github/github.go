@@ -708,6 +708,11 @@ func (s *Syncer) PublishComment(ctx context.Context, ref model.ExternalRef, body
 	return (&Publisher{Runner: s.Runner}).PublishComment(ctx, ref, body)
 }
 
+// CloseIssue delegates to a Publisher backed by s.Runner.
+func (s *Syncer) CloseIssue(ctx context.Context, repo string, issueNumber int) error {
+	return (&Publisher{Runner: s.Runner}).CloseIssue(ctx, repo, issueNumber)
+}
+
 var issueCommentRe = regexp.MustCompile(`^issuecomment-(\d+)$`)
 
 // PublishComment posts body to the GitHub issue or pull request identified by ref.
@@ -877,6 +882,25 @@ func (p *Publisher) CreateIssue(ctx context.Context, repo, title, body string) (
 		return IssueResult{}, fmt.Errorf("gh issue create %s: %w", repo, err)
 	}
 	return parseCreatedIssueURL(repo, out)
+}
+
+// CloseIssue closes a GitHub issue via `gh issue close <num> --repo <owner/repo>`.
+// It validates repo and issueNumber before invoking `gh` and never retries failed calls.
+func (p *Publisher) CloseIssue(ctx context.Context, repo string, issueNumber int) error {
+	if p == nil || p.Runner == nil {
+		return errors.New("github publisher: runner is nil")
+	}
+	repo = strings.TrimSpace(repo)
+	if !repoRe.MatchString(repo) {
+		return fmt.Errorf("invalid github repo %q (want owner/repo)", repo)
+	}
+	if issueNumber <= 0 {
+		return fmt.Errorf("invalid github issue number %d (want > 0)", issueNumber)
+	}
+	if _, err := p.Runner.Run(ctx, "issue", "close", strconv.Itoa(issueNumber), "--repo", repo); err != nil {
+		return fmt.Errorf("gh issue close %s#%d: %w", repo, issueNumber, err)
+	}
+	return nil
 }
 
 func parseCreatedIssueURL(repo string, out []byte) (IssueResult, error) {

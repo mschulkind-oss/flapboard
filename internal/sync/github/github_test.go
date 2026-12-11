@@ -885,3 +885,50 @@ func TestSyncProjectSetsProvenanceAndQuarantinesUntrustedItems(t *testing.T) {
 		t.Fatalf("expected quarantined GitHub tickets to be excluded from attention, got %+v", att)
 	}
 }
+
+func TestPublisherCloseIssue(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		r := &recordRunner{}
+		p := &Publisher{Runner: r}
+		if err := p.CloseIssue(context.Background(), "o/r", 42); err != nil {
+			t.Fatalf("CloseIssue: %v", err)
+		}
+		if len(r.calls) != 1 {
+			t.Fatalf("calls = %d, want 1", len(r.calls))
+		}
+		want := []string{"issue", "close", "42", "--repo", "o/r"}
+		if !slices.Equal(r.calls[0], want) {
+			t.Fatalf("args = %v, want %v", r.calls[0], want)
+		}
+	})
+
+	t.Run("validation", func(t *testing.T) {
+		r := &recordRunner{}
+		p := &Publisher{Runner: r}
+		if err := p.CloseIssue(context.Background(), "invalid", 42); err == nil {
+			t.Fatal("expected error for invalid repo")
+		}
+		if err := p.CloseIssue(context.Background(), "o/r", 0); err == nil {
+			t.Fatal("expected error for issueNumber <= 0")
+		}
+		if err := (&Publisher{}).CloseIssue(context.Background(), "o/r", 42); err == nil {
+			t.Fatal("expected error for nil runner")
+		}
+		if len(r.calls) != 0 {
+			t.Fatalf("expected no runner calls on validation failure, got %d", len(r.calls))
+		}
+	})
+
+	t.Run("runner error not retried", func(t *testing.T) {
+		ghErr := errors.New("gh failed")
+		r := &recordRunner{err: ghErr}
+		p := &Publisher{Runner: r}
+		err := p.CloseIssue(context.Background(), "o/r", 42)
+		if !errors.Is(err, ghErr) {
+			t.Fatalf("got err = %v, want errors.Is(..., ghErr)", err)
+		}
+		if len(r.calls) != 1 {
+			t.Fatalf("calls = %d, want 1 (must not retry)", len(r.calls))
+		}
+	})
+}

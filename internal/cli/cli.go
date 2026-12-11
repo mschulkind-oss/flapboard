@@ -686,6 +686,7 @@ func startGitHubSync(ctx context.Context, h *hub.Hub, readOnly bool, runner gith
 			Key:    res.Key,
 		}, nil
 	}))
+	h.SetIssueCloser(hub.CloseIssueFunc(pub.CloseIssue))
 	syncer := githubsync.New(h, log.New(stderr, "", log.LstdFlags))
 	syncer.Runner = runner
 	go syncer.Run(ctx)
@@ -1612,7 +1613,7 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if len(args) > 0 && (args[0] == "resolve" || args[0] == "reopen") {
 		return cmdCommentResolve(args[0] == "resolve", args[1:], stdout, stderr)
 	}
-	usage := "usage: flapboard comment <id> [--reply-to <cid>] --body <text>"
+	usage := "usage: flapboard comment <id> [--reply-to <cid> | --edit <cid>] --body <text>"
 	id, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
 		return errors.New(usage)
@@ -1623,6 +1624,7 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity")
 	replyTo := fs.String("reply-to", "", "parent comment ID to reply to (e.g. c1)")
+	editCID := fs.String("edit", "", "edit an existing comment's body in place (e.g. c1)")
 	var toTargets stringSlice
 	fs.Var(&toTargets, "to", "target project(s) for explicit attention (repeatable; inline @project tags in body also work)")
 	body := fs.String("body", "", "comment Markdown body")
@@ -1646,6 +1648,20 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
+	}
+	if cid := strings.TrimSpace(*editCID); cid != "" {
+		if strings.TrimSpace(*replyTo) != "" || *public {
+			return errors.New("--edit cannot be combined with --reply-to or --public")
+		}
+		var out model.Comment
+		if err := c.doJSON(http.MethodPatch, "/v1/tickets/"+url.PathEscape(id)+"/comments/"+url.PathEscape(cid), map[string]any{"body": bodyText}, *idemKey, &out); err != nil {
+			return err
+		}
+		if *asJSON {
+			return writeIndentedJSON(stdout, out)
+		}
+		_, _ = fmt.Fprintf(stdout, "comment %s updated on %s\n", out.ID, out.TicketID)
+		return nil
 	}
 	payload := map[string]any{"body": bodyText}
 	if strings.TrimSpace(*replyTo) != "" {

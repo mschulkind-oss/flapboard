@@ -404,15 +404,23 @@ type Comment struct {
 	// Visibility is "internal" (default when empty) or "public".
 	Visibility string `yaml:"visibility,omitempty" json:"visibility,omitempty"`
 	// ExternalState is "", "pending_approval", "published", "rejected", or "failed".
-	ExternalState  string `yaml:"external_state,omitempty" json:"external_state,omitempty"`
-	ExternalID     string `yaml:"external_id,omitempty" json:"external_id,omitempty"`
-	ExternalURL    string `yaml:"external_url,omitempty" json:"external_url,omitempty"`
-	ApprovedBy     string `yaml:"approved_by,omitempty" json:"approved_by,omitempty"`
-	Provenance     string `yaml:"provenance,omitempty" json:"provenance,omitempty"`
-	Trust          string `yaml:"trust,omitempty" json:"trust,omitempty"`
-	Sensitivity    string `yaml:"sensitivity,omitempty" json:"sensitivity,omitempty"`
-	SourceRef      string `yaml:"source_ref,omitempty" json:"source_ref,omitempty"`
-	LifecycleState string `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
+	ExternalState  string            `yaml:"external_state,omitempty" json:"external_state,omitempty"`
+	ExternalID     string            `yaml:"external_id,omitempty" json:"external_id,omitempty"`
+	ExternalURL    string            `yaml:"external_url,omitempty" json:"external_url,omitempty"`
+	ApprovedBy     string            `yaml:"approved_by,omitempty" json:"approved_by,omitempty"`
+	Provenance     string            `yaml:"provenance,omitempty" json:"provenance,omitempty"`
+	Trust          string            `yaml:"trust,omitempty" json:"trust,omitempty"`
+	Sensitivity    string            `yaml:"sensitivity,omitempty" json:"sensitivity,omitempty"`
+	SourceRef      string            `yaml:"source_ref,omitempty" json:"source_ref,omitempty"`
+	LifecycleState string            `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
+	EditHistory    []CommentRevision `yaml:"edit_history,omitempty" json:"edit_history,omitempty"`
+}
+
+// CommentRevision records a prior body revision when a comment is edited in place.
+type CommentRevision struct {
+	Body     string    `yaml:"body" json:"body"`
+	EditedBy string    `yaml:"edited_by" json:"edited_by"`
+	EditedAt time.Time `yaml:"edited_at" json:"edited_at"`
 }
 
 // Comment visibility values.
@@ -1199,4 +1207,27 @@ func NormalizeEscapedNewlines(s string) string {
 		return s
 	}
 	return b.String()
+}
+
+// PolicyProposal status values.
+const (
+	PolicyProposalPending  = "pending"
+	PolicyProposalApproved = "approved"
+	PolicyProposalRejected = "rejected"
+)
+
+// PolicyProposal represents an agent-submitted request to update hub or project policy,
+// queued in /outbox for human cookie approval.
+type PolicyProposal struct {
+	ID         string         `yaml:"id" json:"id"`
+	Project    string         `yaml:"project,omitempty" json:"project,omitempty"`
+	Title      string         `yaml:"title" json:"title"`
+	Rationale  string         `yaml:"rationale,omitempty" json:"rationale,omitempty"`
+	ProposedBy string         `yaml:"proposed_by" json:"proposed_by"`
+	Status     string         `yaml:"status" json:"status"`
+	Changes    map[string]any `yaml:"changes,omitempty" json:"changes,omitempty"`
+	ReviewedBy string         `yaml:"reviewed_by,omitempty" json:"reviewed_by,omitempty"`
+	ReviewedAt *time.Time     `yaml:"reviewed_at,omitempty" json:"reviewed_at,omitempty"`
+	CreatedAt  time.Time      `yaml:"created_at" json:"created_at"`
+	UpdatedAt  time.Time      `yaml:"updated_at" json:"updated_at"`
 }

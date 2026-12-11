@@ -390,7 +390,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "15"
+	const targetSchemaVersion = "16"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -505,6 +505,7 @@ func (idx *Index) initSchema() error {
 		sensitivity TEXT NOT NULL DEFAULT '',
 		source_ref TEXT NOT NULL DEFAULT '',
 		lifecycle_state TEXT NOT NULL DEFAULT '',
+		edit_history_json TEXT NOT NULL DEFAULT '[]',
 		PRIMARY KEY (ticket_id, id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_comments_ticket_id ON comments(ticket_id, created_at ASC);
@@ -953,15 +954,15 @@ func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) 
 	norm := model.NormalizeCommentID(commentID)
 	var c model.Comment
 	var resolvedInt int
-	var toJSON, resolvedAtStr, ts string
+	var toJSON, resolvedAtStr, ts, editHistoryJSON string
 	err := idx.db.QueryRow(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 		       visibility, external_state, external_id, external_url, approved_by,
-		       provenance, trust, sensitivity, source_ref, lifecycle_state
+		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json
 		FROM comments WHERE ticket_id = ? AND id = ?`, ticketID, norm).
 		Scan(&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body, &resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts,
 			&c.Visibility, &c.ExternalState, &c.ExternalID, &c.ExternalURL, &c.ApprovedBy,
-			&c.Provenance, &c.Trust, &c.Sensitivity, &c.SourceRef, &c.LifecycleState)
+			&c.Provenance, &c.Trust, &c.Sensitivity, &c.SourceRef, &c.LifecycleState, &editHistoryJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Comment{}, store.ErrNotFound
 	}
@@ -978,6 +979,9 @@ func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) 
 		}
 	}
 	c.CreatedAt, _ = time.Parse(time.RFC3339, ts)
+	if editHistoryJSON != "" && editHistoryJSON != "null" && editHistoryJSON != "[]" {
+		_ = json.Unmarshal([]byte(editHistoryJSON), &c.EditHistory)
+	}
 	return c, nil
 }
 
@@ -1528,16 +1532,21 @@ func insertCommentTx(tx *sql.Tx, c model.Comment) error {
 		resolvedAtStr = c.ResolvedAt.UTC().Format(time.RFC3339)
 	}
 	toJSON, _ := json.Marshal(nonNilSlice(c.To))
+	editHistoryBytes := []byte("[]")
+	if len(c.EditHistory) > 0 {
+		editHistoryBytes, _ = json.Marshal(c.EditHistory)
+	}
+	editHistoryJSON := string(editHistoryBytes)
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO comments (
 			id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 			visibility, external_state, external_id, external_url, approved_by,
-			provenance, trust, sensitivity, source_ref, lifecycle_state
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.TicketID, c.ParentID, c.Author, string(toJSON), c.Body, resolvedInt, c.ResolvedBy, resolvedAtStr,
 		c.CreatedAt.UTC().Format(time.RFC3339),
 		c.EffectiveVisibility(), c.ExternalState, c.ExternalID, c.ExternalURL, c.ApprovedBy,
-		c.Provenance, c.Trust, c.Sensitivity, c.SourceRef, c.LifecycleState,
+		c.Provenance, c.Trust, c.Sensitivity, c.SourceRef, c.LifecycleState, editHistoryJSON,
 	)
 	return err
 }
@@ -1597,7 +1606,7 @@ func loadCommentsTx(tx *sql.Tx, ticketID string) ([]model.Comment, error) {
 	rows, err := tx.Query(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 		       visibility, external_state, external_id, external_url, approved_by,
-		       provenance, trust, sensitivity, source_ref, lifecycle_state
+		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json
 		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
@@ -1610,7 +1619,7 @@ func loadCommentsDB(db *sql.DB, ticketID string) ([]model.Comment, error) {
 	rows, err := db.Query(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 		       visibility, external_state, external_id, external_url, approved_by,
-		       provenance, trust, sensitivity, source_ref, lifecycle_state
+		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json
 		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
@@ -1624,12 +1633,12 @@ func scanComments(rows *sql.Rows) ([]model.Comment, error) {
 	for rows.Next() {
 		var c model.Comment
 		var resolvedInt int
-		var toJSON, resolvedAtStr, ts string
+		var toJSON, resolvedAtStr, ts, editHistoryJSON string
 		if err := rows.Scan(
 			&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body,
 			&resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts,
 			&c.Visibility, &c.ExternalState, &c.ExternalID, &c.ExternalURL, &c.ApprovedBy,
-			&c.Provenance, &c.Trust, &c.Sensitivity, &c.SourceRef, &c.LifecycleState,
+			&c.Provenance, &c.Trust, &c.Sensitivity, &c.SourceRef, &c.LifecycleState, &editHistoryJSON,
 		); err != nil {
 			return nil, err
 		}
@@ -1643,6 +1652,9 @@ func scanComments(rows *sql.Rows) ([]model.Comment, error) {
 			}
 		}
 		c.CreatedAt, _ = time.Parse(time.RFC3339, ts)
+		if editHistoryJSON != "" && editHistoryJSON != "null" && editHistoryJSON != "[]" {
+			_ = json.Unmarshal([]byte(editHistoryJSON), &c.EditHistory)
+		}
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -2373,7 +2385,7 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 		cRows, err := idx.db.Query(`
 			SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 			       visibility, external_state, external_id, external_url, approved_by,
-			       provenance, trust, sensitivity, source_ref, lifecycle_state
+			       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json
 			FROM comments WHERE ticket_id IN (`+placeholders(len(chunk))+`) ORDER BY created_at ASC, id ASC`, stringArgs(chunk)...)
 		if err != nil {
 			return nil, fmt.Errorf("list attention comments: %w", err)
@@ -2830,7 +2842,7 @@ func (idx *Index) ListCommentsForTickets(ticketIDs []string) (map[string][]model
 	query := fmt.Sprintf(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 		       visibility, external_state, external_id, external_url, approved_by,
-		       provenance, trust, sensitivity, source_ref, lifecycle_state
+		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json
 		FROM comments
 		WHERE ticket_id IN (%s)
 		ORDER BY created_at ASC, id ASC`, strings.Join(placeholders, ","))
@@ -2859,7 +2871,7 @@ func (idx *Index) ListOutboxComments(scopeProject string) ([]model.Comment, erro
 		SELECT c.id, c.ticket_id, c.parent_id, c.author, c.to_json, c.body,
 		       c.resolved, c.resolved_by, c.resolved_at, c.created_at,
 		       c.visibility, c.external_state, c.external_id, c.external_url, c.approved_by,
-		       c.provenance, c.trust, c.sensitivity, c.source_ref, c.lifecycle_state
+		       c.provenance, c.trust, c.sensitivity, c.source_ref, c.lifecycle_state, c.edit_history_json
 		FROM comments c
 		JOIN tickets t ON t.id = c.ticket_id
 		WHERE c.visibility = ? AND c.external_state IN (?, ?)`

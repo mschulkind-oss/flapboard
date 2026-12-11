@@ -270,6 +270,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/github/status", s.requireAuthOrWebSession(http.HandlerFunc(s.handleGitHubStatus)))
 	s.mux.Handle("GET /v1/policy/explain", s.requireAuthOrHumanSession(http.HandlerFunc(s.handlePolicyExplain)))
 	s.mux.Handle("GET /v1/policy/rules", s.requireAuthOrHumanSession(http.HandlerFunc(s.handlePolicyRules)))
+	s.mux.Handle("POST /v1/policy/proposals", s.requireAuth(http.HandlerFunc(s.handleCreatePolicyProposal)))
 	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
 	s.mux.Handle("GET /v1/events", s.requireAuth(http.HandlerFunc(s.handleEvents)))
 	s.mux.Handle("POST /v1/admin/reindex", s.requireAuth(http.HandlerFunc(s.handleReindex)))
@@ -297,6 +298,13 @@ func (s *Server) registerRoutes() {
 		protectedWebRoute("GET /outbox", s.handleWebOutbox, false)
 		humanGatedWebRoute("POST /ui/outbox/{ticket}/{cid}/approve", s.handleWebOutboxApprove)
 		humanGatedWebRoute("POST /ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject)
+		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/admit", s.handleWebOutboxAdmit)
+		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/decline", s.handleWebOutboxDecline)
+		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/approve-build", s.handleWebOutboxApproveBuild)
+		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/decline-build", s.handleWebOutboxDeclineBuild)
+		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/skip", s.handleWebOutboxSkip)
+		humanGatedWebRoute("POST /ui/outbox/proposals/{pid}/approve", s.handleWebOutboxProposalApprove)
+		humanGatedWebRoute("POST /ui/outbox/proposals/{pid}/reject", s.handleWebOutboxProposalReject)
 		protectedWebRoute("GET /sidings", s.handleWebExternal, false)
 		protectedWebRoute("GET /external", s.handleWebExternal, false)
 		protectedWebRoute("GET /feedback", s.handleWebFeedback, false)
@@ -1243,7 +1251,8 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateCommentReq struct {
-	Resolved *bool `json:"resolved"`
+	Resolved *bool   `json:"resolved,omitempty"`
+	Body     *string `json:"body,omitempty"`
 }
 
 func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
@@ -1252,30 +1261,54 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req updateCommentReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+16*1024)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if req.Resolved == nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "resolved field is required")
+	if req.Resolved == nil && req.Body == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "resolved or body field is required")
+		return
+	}
+	if req.Body != nil && strings.TrimSpace(*req.Body) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "body cannot be empty")
 		return
 	}
 	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
 	if !ok {
 		return
 	}
-	_, comment, err := s.hub.SetCommentResolved(r.PathValue("id"), r.PathValue("cid"), hub.ResolveCommentInput{
-		Resolved:     *req.Resolved,
-		Actor:        actor,
-		ScopeProject: scope,
-	})
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "not_found", err.Error())
-		return
+	var comment model.Comment
+	if req.Body != nil {
+		_, edited, err := s.hub.EditComment(r.PathValue("id"), r.PathValue("cid"), hub.EditCommentInput{
+			Body:         *req.Body,
+			Actor:        actor,
+			ScopeProject: scope,
+		})
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "update_comment_failed", err.Error())
+			return
+		}
+		comment = edited
 	}
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "update_comment_failed", err.Error())
-		return
+	if req.Resolved != nil {
+		_, resolved, err := s.hub.SetCommentResolved(r.PathValue("id"), r.PathValue("cid"), hub.ResolveCommentInput{
+			Resolved:     *req.Resolved,
+			Actor:        actor,
+			ScopeProject: scope,
+		})
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "update_comment_failed", err.Error())
+			return
+		}
+		comment = resolved
 	}
 	writeJSON(w, http.StatusOK, comment)
 }
@@ -2217,6 +2250,7 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 		lctx := web.ResolveLinkContext(tk.Project, repo, meta, s.opts.LinkConfig)
 
 		var extKey, extURL, extKind string
+		var canClose bool
 		if tk.ExternalRef != nil {
 			extKey = tk.ExternalRef.Key
 			extURL = tk.ExternalRef.URL
@@ -2225,20 +2259,86 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 				extKind = "PR"
 			case "issue":
 				extKind = "Issue"
+				canClose = tk.IsGitHub()
 			}
 		}
 
 		items = append(items, web.OutboxItem{
-			Ticket:       tk,
-			DisplayID:    tk.DisplayID(),
-			Comment:      c,
-			BodyHTML:     s.web.RenderMarkdown(c.Body, lctx),
-			ExternalKey:  extKey,
-			ExternalURL:  extURL,
-			ExternalKind: extKind,
-			IsFailed:     c.ExternalState == model.ExternalStateFailed,
+			Ticket:        tk,
+			DisplayID:     tk.DisplayID(),
+			Comment:       c,
+			BodyHTML:      s.web.RenderMarkdown(c.Body, lctx),
+			ExternalKey:   extKey,
+			ExternalURL:   extURL,
+			ExternalKind:  extKind,
+			IsFailed:      c.ExternalState == model.ExternalStateFailed,
+			CanCloseIssue: canClose,
 		})
 	}
+
+	outboxCommentTickets := make(map[string]bool, len(items))
+	for _, it := range items {
+		outboxCommentTickets[it.Ticket.ID] = true
+	}
+
+	var quarantinedItems, buildApprovalItems, skipOutboxItems []web.OutboxGateTicket
+	if allTickets, lerr := s.hub.ListTickets(index.ListFilter{Limit: 200}); lerr == nil {
+		for _, tk := range allTickets {
+			var repo string
+			var meta map[string]string
+			if ps, ok := summaryBySlug[tk.Project]; ok {
+				repo = ps.Repo
+				meta = ps.Metadata
+			}
+			lctx := web.ResolveLinkContext(tk.Project, repo, meta, s.opts.LinkConfig)
+			var extKey, extURL, extKind string
+			if tk.ExternalRef != nil {
+				extKey = tk.ExternalRef.Key
+				extURL = tk.ExternalRef.URL
+				switch strings.ToLower(strings.TrimSpace(tk.ExternalRef.Kind)) {
+				case "pr":
+					extKind = "PR"
+				case "issue":
+					extKind = "Issue"
+				}
+			}
+			gt := web.OutboxGateTicket{
+				Ticket:       tk,
+				DisplayID:    tk.DisplayID(),
+				BodyHTML:     s.web.RenderMarkdown(tk.Body, lctx),
+				ExternalKey:  extKey,
+				ExternalURL:  extURL,
+				ExternalKind: extKind,
+			}
+			switch tk.LifecycleState {
+			case "quarantined":
+				quarantinedItems = append(quarantinedItems, gt)
+			case "awaiting_build_approval":
+				buildApprovalItems = append(buildApprovalItems, gt)
+			case "awaiting_outbox":
+				if !outboxCommentTickets[tk.ID] {
+					skipOutboxItems = append(skipOutboxItems, gt)
+				}
+			}
+		}
+	}
+
+	rawProposals, _ := s.hub.ListPolicyProposals(model.PolicyProposalPending)
+	proposals := make([]web.OutboxProposalItem, 0, len(rawProposals))
+	for _, p := range rawProposals {
+		var changesJSON string
+		if len(p.Changes) > 0 {
+			if b, jerr := json.MarshalIndent(p.Changes, "", "  "); jerr == nil {
+				changesJSON = string(b)
+			}
+		}
+		proposals = append(proposals, web.OutboxProposalItem{
+			Proposal:    p,
+			ChangesJSON: changesJSON,
+		})
+	}
+
+	totalPending := len(items) + len(quarantinedItems) + len(buildApprovalItems) + len(skipOutboxItems) + len(proposals)
 
 	outgoingCounts, _ := s.hub.OutgoingCounts()
 	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
@@ -2251,8 +2351,14 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderOutbox(&buf, web.OutboxData{
-		Sidebar: sidebar,
-		Items:   items,
+		Sidebar:            sidebar,
+		HumanAuthenticated: s.hasValidHumanSession(r),
+		Items:              items,
+		QuarantinedItems:   quarantinedItems,
+		BuildApprovalItems: buildApprovalItems,
+		SkipOutboxItems:    skipOutboxItems,
+		PolicyProposals:    proposals,
+		TotalPending:       totalPending,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -2285,9 +2391,13 @@ func (s *Server) handleWebOutboxApprove(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	closeIssueVal := strings.TrimSpace(r.PostFormValue("close_issue"))
+	closeIssue := closeIssueVal == "1" || strings.EqualFold(closeIssueVal, "true") || strings.EqualFold(closeIssueVal, "on")
+
 	_, _, err := s.hub.ApproveOutboxComment(r.Context(), ticketID, cid, hub.ApproveOutboxCommentInput{
-		Body:  bodyPtr,
-		Actor: actor,
+		Body:       bodyPtr,
+		Actor:      actor,
+		CloseIssue: closeIssue,
 	})
 	if err != nil {
 		switch {
@@ -2295,7 +2405,7 @@ func (s *Server) handleWebOutboxApprove(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, err.Error(), http.StatusNotFound)
 		case errors.Is(err, hub.ErrOutboxConflict):
 			http.Error(w, err.Error(), http.StatusConflict)
-		case strings.Contains(err.Error(), "publish comment:"):
+		case strings.Contains(err.Error(), "publish comment:"), strings.Contains(err.Error(), "close issue:"):
 			http.Error(w, err.Error(), http.StatusBadGateway)
 		default:
 			http.Error(w, err.Error(), http.StatusBadRequest)

@@ -5076,3 +5076,82 @@ func TestCLIProvenanceBadgesAndQuarantineExclusion(t *testing.T) {
 		}
 	}
 }
+
+func TestCLICommentEditWithHistory(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "admin", Value: "tok-admin"}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
+		Slug:        "proj-a",
+		DisplayName: "Project A",
+		IDPrefix:    "PROJA",
+		Actor:       "human",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.New(h, server.Options{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	adminTok := "tok-admin"
+
+	tk, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "proj-a",
+		Actor:   "github:user",
+		Ref:     model.ExternalRef{Adapter: "github", Key: "o/r#1", Kind: "issue"},
+		Kind:    "bug",
+		Title:   "Draft edit test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	if rc := Run([]string{"comment", tk.ID, "--public", "--body", "Draft v1", "--as", "project:proj-a/agent", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("comment --public failed (%d): %s", rc, errBuf.String())
+	}
+
+	// Edit in place via --edit c1 --body "Draft v2".
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"comment", tk.ID, "--edit", "c1", "--body", "Draft v2", "--json", "--as", "project:proj-a/agent", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("comment --edit failed (%d): %s", rc, errBuf.String())
+	}
+	var updated model.Comment
+	if err := json.Unmarshal(outBuf.Bytes(), &updated); err != nil {
+		t.Fatalf("decode edited comment: %v\n%s", err, outBuf.String())
+	}
+	if updated.Body != "Draft v2" {
+		t.Fatalf("body = %q, want Draft v2", updated.Body)
+	}
+	if len(updated.EditHistory) != 1 || updated.EditHistory[0].Body != "Draft v1" {
+		t.Fatalf("edit_history = %+v, want 1 revision with Draft v1", updated.EditHistory)
+	}
+
+	// Reject combining --edit with --public or --reply-to.
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"comment", tk.ID, "--edit", "c1", "--public", "--body", "x", "--as", "project:proj-a/agent", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc == 0 {
+		t.Fatalf("expected non-zero exit when combining --edit and --public")
+	}
+}

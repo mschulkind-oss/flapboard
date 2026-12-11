@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/lifecycle"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
@@ -61,6 +63,19 @@ type CreateIssueFunc func(ctx context.Context, repo, title, body string) (IssueR
 // CreateIssue implements IssueCreator.
 func (f CreateIssueFunc) CreateIssue(ctx context.Context, repo, title, body string) (IssueResult, error) {
 	return f(ctx, repo, title, body)
+}
+
+// IssueCloser closes an issue on an external tracker (e.g. GitHub).
+type IssueCloser interface {
+	CloseIssue(ctx context.Context, repo string, issueNumber int) error
+}
+
+// CloseIssueFunc adapts a function to IssueCloser.
+type CloseIssueFunc func(ctx context.Context, repo string, issueNumber int) error
+
+// CloseIssue implements IssueCloser.
+func (f CloseIssueFunc) CloseIssue(ctx context.Context, repo string, issueNumber int) error {
+	return f(ctx, repo, issueNumber)
 }
 
 // UpstreamTicketInput holds parameters for human-approved upstream GitHub issue creation.
@@ -158,6 +173,7 @@ type AddCommentInput struct {
 type ApproveOutboxCommentInput struct {
 	Body         *string // optional edited Markdown body; nil keeps existing body
 	Actor        string  // defaults to "human" when empty
+	CloseIssue   bool    // when true, also close the linked GitHub issue after publishing
 	ScopeProject string
 }
 
@@ -170,6 +186,13 @@ type RejectOutboxCommentInput struct {
 // ResolveCommentInput holds parameters for resolving or reopening a comment branch.
 type ResolveCommentInput struct {
 	Resolved     bool
+	Actor        string
+	ScopeProject string
+}
+
+// EditCommentInput holds parameters for editing an existing comment's body in place.
+type EditCommentInput struct {
+	Body         string
 	Actor        string
 	ScopeProject string
 }
@@ -226,6 +249,7 @@ type Hub struct {
 	pubMu          sync.RWMutex
 	publisher      CommentPublisher
 	issueCreator   IssueCreator
+	issueCloser    IssueCloser
 	outboxMu       sync.Mutex
 	outboxInFlight map[string]bool
 }
@@ -254,6 +278,19 @@ func (h *Hub) issueCreatorOrNil() IssueCreator {
 	h.pubMu.RLock()
 	defer h.pubMu.RUnlock()
 	return h.issueCreator
+}
+
+// SetIssueCloser configures the outbound external issue closer (e.g. GitHub `gh`).
+func (h *Hub) SetIssueCloser(c IssueCloser) {
+	h.pubMu.Lock()
+	defer h.pubMu.Unlock()
+	h.issueCloser = c
+}
+
+func (h *Hub) issueCloserOrNil() IssueCloser {
+	h.pubMu.RLock()
+	defer h.pubMu.RUnlock()
+	return h.issueCloser
 }
 
 func (h *Hub) tryAcquireOutboxLock(key string) bool {
@@ -1199,7 +1236,7 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 				return updated, latest, false, fmt.Errorf("%w: comment %s is %s/%s", ErrOutboxConflict, lockKey, latest.EffectiveVisibility(), latest.ExternalState)
 			}
 
-			updated, comment, err = h.publishOutboxComment(context.Background(), updated, latest, latest.Body, "", pub)
+			updated, comment, err = h.publishOutboxComment(context.Background(), updated, latest, latest.Body, "", false, pub)
 			if err != nil {
 				return updated, comment, false, err
 			}
@@ -1272,10 +1309,10 @@ func (h *Hub) ApproveOutboxComment(ctx context.Context, ticketID, commentID stri
 		actor = "human"
 	}
 
-	return h.publishOutboxComment(ctx, existing, comment, finalBody, actor, pub)
+	return h.publishOutboxComment(ctx, existing, comment, finalBody, actor, in.CloseIssue, pub)
 }
 
-func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, comment model.Comment, finalBody, approvedBy string, pub CommentPublisher) (model.Ticket, model.Comment, error) {
+func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, comment model.Comment, finalBody, approvedBy string, closeIssue bool, pub CommentPublisher) (model.Ticket, model.Comment, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1321,6 +1358,13 @@ func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, com
 	}
 
 	updated, updatedComment, uerr := h.store.UpdateComment(ticket.ID, comment.ID, func(c *model.Comment) error {
+		if finalBody != c.Body {
+			c.EditHistory = append(c.EditHistory, model.CommentRevision{
+				Body:     c.Body,
+				EditedBy: approvedBy,
+				EditedAt: time.Now().UTC(),
+			})
+		}
 		c.Body = finalBody
 		c.Visibility = model.VisibilityPublic
 		c.ExternalState = model.ExternalStatePublished
@@ -1360,6 +1404,31 @@ func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, com
 		return updated, updatedComment, fmt.Errorf("index comment after disk write (run reindex): %w", ierr)
 	}
 	h.bus.TryPub(ev, eventTopic)
+
+	if closeIssue && updated.ExternalRef != nil {
+		closer := h.issueCloserOrNil()
+		if closer == nil {
+			return updated, updatedComment, errors.New("close issue: external issue closer is not configured")
+		}
+		repo, numStr, ok := strings.Cut(updated.ExternalRef.Key, "#")
+		num, convErr := strconv.Atoi(numStr)
+		if !ok || repo == "" || convErr != nil || num <= 0 {
+			return updated, updatedComment, fmt.Errorf("close issue: invalid external_ref key %q", updated.ExternalRef.Key)
+		}
+		if closeErr := closer.CloseIssue(pubCtx, repo, num); closeErr != nil {
+			return updated, updatedComment, fmt.Errorf("close issue: %w", closeErr)
+		}
+	}
+
+	if updated.LifecycleState == string(lifecycle.StateAwaitingOutbox) {
+		if cleared, cerr := h.transitionLifecycle(ctx, updated.ID, lifecycle.EventPublishOutbox, lifecycle.PublishOutboxInput{
+			TicketID:      updated.ID,
+			HumanActor:    actor,
+			CloseExternal: closeIssue,
+		}, actor, "ticket.cleared", ""); cerr == nil {
+			updated = cleared
+		}
+	}
 	return updated, updatedComment, nil
 }
 

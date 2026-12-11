@@ -403,22 +403,46 @@ type SurveysData struct {
 
 // OutboxItem represents one pending or failed public comment in the Web UI Outbox.
 type OutboxItem struct {
+	Ticket        model.Ticket
+	DisplayID     string
+	Comment       model.Comment
+	BodyHTML      template.HTML
+	ExternalKey   string
+	ExternalURL   string
+	ExternalKind  string // "Issue" or "PR"
+	IsFailed      bool
+	CanCloseIssue bool
+}
+
+// OutboxGateTicket represents a ticket awaiting Gate 1 (inbound admit),
+// Gate 3 (build approval), or Gate 5/6 (skip outbox) human action in /outbox.
+type OutboxGateTicket struct {
 	Ticket       model.Ticket
 	DisplayID    string
-	Comment      model.Comment
 	BodyHTML     template.HTML
 	ExternalKey  string
 	ExternalURL  string
-	ExternalKind string // "Issue" or "PR"
-	IsFailed     bool
+	ExternalKind string
+}
+
+// OutboxProposalItem represents a pending policy change proposal in /outbox.
+type OutboxProposalItem struct {
+	Proposal    model.PolicyProposal
+	ChangesJSON string
 }
 
 // OutboxData is the template model for GET /outbox.
 type OutboxData struct {
-	Sidebar  SidebarData
-	Items    []OutboxItem
-	DevMode  bool
-	ReadOnly bool
+	Sidebar            SidebarData
+	HumanAuthenticated bool
+	Items              []OutboxItem
+	QuarantinedItems   []OutboxGateTicket
+	BuildApprovalItems []OutboxGateTicket
+	SkipOutboxItems    []OutboxGateTicket
+	PolicyProposals    []OutboxProposalItem
+	TotalPending       int
+	DevMode            bool
+	ReadOnly           bool
 }
 
 // BoardRow represents a single row on the split-flap board.
