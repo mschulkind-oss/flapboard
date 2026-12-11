@@ -384,7 +384,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "13"
+	const targetSchemaVersion = "14"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -437,6 +437,11 @@ func (idx *Index) initSchema() error {
 		labels_json TEXT NOT NULL,
 		topics_json TEXT NOT NULL DEFAULT '[]',
 		targets_json TEXT NOT NULL DEFAULT '[]',
+		excluded_targets_json TEXT NOT NULL DEFAULT '[]',
+		follow_up_of TEXT NOT NULL DEFAULT '',
+		draft INTEGER NOT NULL DEFAULT 0,
+		survey_pinged_at TEXT NOT NULL DEFAULT '',
+		target_pinged_at_json TEXT NOT NULL DEFAULT '{}',
 		depends_on_json TEXT NOT NULL DEFAULT '[]',
 		reporter TEXT NOT NULL,
 		watchers_json TEXT NOT NULL DEFAULT '[]',
@@ -817,7 +822,8 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 	targetID := canonical
 	row := idx.db.QueryRow(`
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-		       labels_json, topics_json, targets_json, depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
+		       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 		       created_at, updated_at
 		FROM tickets WHERE id = ?`, targetID)
 
@@ -830,7 +836,8 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 		}
 		row = idx.db.QueryRow(`
 			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-			       labels_json, topics_json, targets_json, depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+			       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
+			       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 			       created_at, updated_at
 			FROM tickets WHERE id = ?`, resolvedID)
 		t, err = scanTicket(row)
@@ -945,7 +952,8 @@ func (idx *Index) listTicketsLocked(f ListFilter) ([]model.Ticket, error) {
 	where, args := buildFilterSQL(f, "t")
 	q := `
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
-		       t.labels_json, t.topics_json, t.targets_json, t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
+		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at
 		FROM tickets t`
 	if where != "" {
@@ -1005,7 +1013,8 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	allArgs := append([]any{ftsQuery}, args...)
 	q := `
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
-		       t.labels_json, t.topics_json, t.targets_json, t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
+		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at,
 		       COALESCE(
 		           NULLIF(snippet(tickets_fts, 2, '[', ']', '...', 18), ''),
@@ -1034,16 +1043,18 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 	var out []model.SearchResult
 	for rows.Next() {
 		var t model.Ticket
-		var aliasesJSON, labelsJSON, topicsJSON, targetsJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr, snip string
+		var aliasesJSON, labelsJSON, topicsJSON, targetsJSON, excludedTargetsJSON, surveyPingedAtStr, targetPingedAtJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr, snip string
+		var draftInt int
 		var rank float64
 		if err := rows.Scan(
 			&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
-			&labelsJSON, &topicsJSON, &targetsJSON, &dependsOnJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
+			&labelsJSON, &topicsJSON, &targetsJSON, &excludedTargetsJSON, &t.FollowUpOf, &draftInt, &surveyPingedAtStr, &targetPingedAtJSON,
+			&dependsOnJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
 			&createdStr, &updatedStr, &snip, &rank,
 		); err != nil {
 			return nil, err
 		}
-		hydrateTicketJSON(&t, aliasesJSON, labelsJSON, topicsJSON, targetsJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr)
+		hydrateTicketJSON(&t, aliasesJSON, labelsJSON, topicsJSON, targetsJSON, excludedTargetsJSON, draftInt, surveyPingedAtStr, targetPingedAtJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr)
 		if !hasAllLabels(t.Labels, f.Labels) {
 			continue
 		}
@@ -1283,6 +1294,19 @@ func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
 	labelsJSON, _ := json.Marshal(nonNilSlice(t.Labels))
 	topicsJSON, _ := json.Marshal(nonNilSlice(t.Topics))
 	targetsJSON, _ := json.Marshal(nonNilSlice(t.Targets))
+	excludedTargetsJSON, _ := json.Marshal(nonNilSlice(t.ExcludedTargets))
+	draftInt := 0
+	if t.Draft {
+		draftInt = 1
+	}
+	surveyPingedAtStr := ""
+	if t.SurveyPingedAt != nil && !t.SurveyPingedAt.IsZero() {
+		surveyPingedAtStr = t.SurveyPingedAt.UTC().Format(time.RFC3339Nano)
+	}
+	targetPingedAtJSON, _ := json.Marshal(t.TargetPingedAt)
+	if len(t.TargetPingedAt) == 0 {
+		targetPingedAtJSON = []byte("{}")
+	}
 	dependsOnJSON, _ := json.Marshal(nonNilSlice(t.DependsOn))
 	watchersJSON, _ := json.Marshal(nonNilSlice(t.Watchers))
 	ackedByJSON, _ := json.Marshal(t.AckedBy)
@@ -1295,11 +1319,13 @@ func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
 	_, err := tx.Exec(`
 		INSERT OR REPLACE INTO tickets (
 			id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-			labels_json, topics_json, targets_json, depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+			labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
+			depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.Slug, string(aliasesJSON), t.Project, t.Kind, t.Title, t.Body, t.Status, t.Priority, t.ProposedPriority, t.Severity, t.ProposedSeverity,
-		string(labelsJSON), string(topicsJSON), string(targetsJSON), string(dependsOnJSON), t.Reporter, string(watchersJSON), string(ackedByJSON), string(ctxJSON), string(extJSON),
+		string(labelsJSON), string(topicsJSON), string(targetsJSON), string(excludedTargetsJSON), t.FollowUpOf, draftInt, surveyPingedAtStr, string(targetPingedAtJSON),
+		string(dependsOnJSON), t.Reporter, string(watchersJSON), string(ackedByJSON), string(ctxJSON), string(extJSON),
 		t.CreatedAt.UTC().Format(time.RFC3339), t.UpdatedAt.UTC().Format(time.RFC3339),
 	)
 	if err != nil {
@@ -1461,19 +1487,21 @@ type scanner interface {
 
 func scanTicket(s scanner) (model.Ticket, error) {
 	var t model.Ticket
-	var aliasesJSON, labelsJSON, topicsJSON, targetsJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr string
+	var aliasesJSON, labelsJSON, topicsJSON, targetsJSON, excludedTargetsJSON, surveyPingedAtStr, targetPingedAtJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr string
+	var draftInt int
 	if err := s.Scan(
 		&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
-		&labelsJSON, &topicsJSON, &targetsJSON, &dependsOnJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
+		&labelsJSON, &topicsJSON, &targetsJSON, &excludedTargetsJSON, &t.FollowUpOf, &draftInt, &surveyPingedAtStr, &targetPingedAtJSON,
+		&dependsOnJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
 		&createdStr, &updatedStr,
 	); err != nil {
 		return model.Ticket{}, err
 	}
-	hydrateTicketJSON(&t, aliasesJSON, labelsJSON, topicsJSON, targetsJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr)
+	hydrateTicketJSON(&t, aliasesJSON, labelsJSON, topicsJSON, targetsJSON, excludedTargetsJSON, draftInt, surveyPingedAtStr, targetPingedAtJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr)
 	return t, nil
 }
 
-func hydrateTicketJSON(t *model.Ticket, aliasesJSON, labelsJSON, topicsJSON, targetsJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr string) {
+func hydrateTicketJSON(t *model.Ticket, aliasesJSON, labelsJSON, topicsJSON, targetsJSON, excludedTargetsJSON string, draftInt int, surveyPingedAtStr, targetPingedAtJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr string) {
 	if aliasesJSON != "" && aliasesJSON != "null" {
 		_ = json.Unmarshal([]byte(aliasesJSON), &t.Aliases)
 	}
@@ -1486,6 +1514,18 @@ func hydrateTicketJSON(t *model.Ticket, aliasesJSON, labelsJSON, topicsJSON, tar
 	}
 	if targetsJSON != "" && targetsJSON != "null" {
 		_ = json.Unmarshal([]byte(targetsJSON), &t.Targets)
+	}
+	if excludedTargetsJSON != "" && excludedTargetsJSON != "null" {
+		_ = json.Unmarshal([]byte(excludedTargetsJSON), &t.ExcludedTargets)
+	}
+	t.Draft = draftInt != 0
+	if surveyPingedAtStr != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, surveyPingedAtStr); err == nil {
+			t.SurveyPingedAt = &parsed
+		}
+	}
+	if targetPingedAtJSON != "" && targetPingedAtJSON != "null" && targetPingedAtJSON != "{}" {
+		_ = json.Unmarshal([]byte(targetPingedAtJSON), &t.TargetPingedAt)
 	}
 	if dependsOnJSON != "" && dependsOnJSON != "null" {
 		_ = json.Unmarshal([]byte(dependsOnJSON), &t.DependsOn)
@@ -2044,7 +2084,8 @@ func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]m
 
 	q := `
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
-		       labels_json, topics_json, targets_json, depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
+		       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 		       created_at, updated_at
 		FROM tickets`
 	var qargs []any
@@ -2256,7 +2297,36 @@ type blockerStatus struct {
 	UpdatedAt time.Time
 }
 
+func isExcludedTarget(excluded []string, p string) bool {
+	for _, ex := range excluded {
+		if strings.EqualFold(strings.TrimSpace(ex), p) {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveSurveyPingAt(t model.Ticket, target string) time.Time {
+	pingAt := t.CreatedAt
+	if t.SurveyPingedAt != nil && t.SurveyPingedAt.After(pingAt) {
+		pingAt = *t.SurveyPingedAt
+	}
+	if tp, ok := t.TargetPingedAt[target]; ok && tp.After(pingAt) {
+		pingAt = tp
+	} else {
+		for k, v := range t.TargetPingedAt {
+			if strings.EqualFold(strings.TrimSpace(k), target) && v.After(pingAt) {
+				pingAt = v
+			}
+		}
+	}
+	return pingAt
+}
+
 func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string, subscribedTopics []string, blockerInfo map[string]blockerStatus, includeResolved bool) (model.AttentionItem, bool) {
+	if t.Draft {
+		return model.AttentionItem{}, false
+	}
 	reporterProj := model.CanonicalProject(t.Reporter)
 
 	// Compute P's watermark: max of (ticket creation if P filed it, P's own comments, P's ack).
@@ -2339,9 +2409,9 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 		return makeItem("targeted_comment", latestTargeted.ID, latestTargeted.Author, latestTargeted.CreatedAt), true
 	}
 
-	// For terminal tickets (resolved/closed/wontfix/etc.), only explicit unanswered
-	// @project / --to mentions surface unless includeResolved is explicitly requested.
-	if !includeResolved && isTerminalAttentionStatus(t.Status) {
+	// For paused or terminal tickets (resolved/closed/wontfix/etc.), only explicit unanswered
+	// @project / --to mentions surface unless includeResolved is explicitly requested for terminal tickets.
+	if t.Status == "paused" || (!includeResolved && isTerminalAttentionStatus(t.Status)) {
 		return model.AttentionItem{}, false
 	}
 
@@ -2361,8 +2431,11 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 	}
 
 	// 2a. Targeted survey request awaiting P's response or ack.
-	if len(t.Targets) > 0 && slices.Contains(t.Targets, p) && reporterProj != p && t.CreatedAt.After(watermark) {
-		return makeItem("survey_requested", "", t.Reporter, t.CreatedAt), true
+	if len(t.Targets) > 0 && slices.Contains(t.Targets, p) && !isExcludedTarget(t.ExcludedTargets, p) && reporterProj != p {
+		effectivePingAt := effectiveSurveyPingAt(t, p)
+		if effectivePingAt.After(watermark) {
+			return makeItem("survey_requested", "", t.Reporter, effectivePingAt), true
+		}
 	}
 
 	// 2b. Unacknowledged new cross-project ticket tagging @P in title/body or explicitly watching P.
@@ -2588,6 +2661,7 @@ func (idx *Index) ActiveSurveyCount() (int, error) {
 		FROM tickets t
 		WHERE t.targets_json != '[]' AND t.targets_json != ''
 		  AND t.status IN ('open', 'triaged', 'in_progress', 'needs_info')
+		  AND t.draft = 0
 		  AND COALESCE((SELECT p.type FROM projects p WHERE p.slug = t.project), 'managed') != ?`,
 		model.BoardTypeExternal,
 	).Scan(&count)
@@ -2618,7 +2692,8 @@ func (idx *Index) ListSurveys(statuses []string, limit int) ([]model.Ticket, err
 	args = append(args, limit)
 	query := fmt.Sprintf(`
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
-		       t.labels_json, t.topics_json, t.targets_json, t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
+		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at
 		FROM tickets t
 		WHERE %s
@@ -2672,7 +2747,8 @@ func (idx *Index) ListSurveyFollowups(surveyID string) ([]model.Ticket, error) {
 
 	rows, err := idx.db.Query(`
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
-		       t.labels_json, t.topics_json, t.targets_json, t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
+		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at
 		FROM tickets t
 		WHERE json_extract(t.context_json, '$.survey') IS NOT NULL
@@ -2788,7 +2864,8 @@ func (idx *Index) DependentTickets(blockerID string) ([]model.Ticket, error) {
 
 	rows, err := idx.db.Query(`
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
-		       t.labels_json, t.topics_json, t.targets_json, t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
+		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.created_at, t.updated_at
 		FROM ticket_dependencies d
 		JOIN tickets t ON t.id = d.ticket_id

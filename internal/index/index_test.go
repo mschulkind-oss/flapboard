@@ -599,8 +599,8 @@ func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "13" {
-		t.Fatalf("schema_version = %q err=%v, want 13", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "14" {
+		t.Fatalf("schema_version = %q err=%v, want 14", ver, err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	tk := model.Ticket{
@@ -1273,5 +1273,346 @@ func TestPeriodicWALTruncateCheckpoint(t *testing.T) {
 	}
 	if info.Size() != 0 {
 		t.Fatalf("WAL size after explicit Checkpoint = %d, want 0", info.Size())
+	}
+}
+
+func TestSchemaV14LifecycleFieldsRoundTripAndReindex(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	pingAll := now.Add(2 * time.Minute)
+	pingAlpha := now.Add(5 * time.Minute)
+	proj := model.Project{
+		Slug:        "surv",
+		DisplayName: "Survey",
+		IDPrefix:    "SURV",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := idx.UpsertProject(proj); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+
+	tk := model.Ticket{
+		ID:              "SURV-2",
+		Slug:            "follow-up-round",
+		Project:         "surv",
+		Kind:            "discussion",
+		Title:           "Lifecycle roundtrip survey",
+		Body:            "roundtrip lifecycle body",
+		Status:          "paused",
+		Priority:        "normal",
+		Targets:         []string{"alpha", "beta", "charlie"},
+		ExcludedTargets: []string{"charlie"},
+		FollowUpOf:      "SURV-1",
+		Draft:           true,
+		SurveyPingedAt:  &pingAll,
+		TargetPingedAt:  map[string]time.Time{"alpha": pingAlpha},
+		Reporter:        "project:surv/agent",
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "surv", TicketID: "SURV-2", Actor: tk.Reporter}, ""); err != nil {
+		t.Fatalf("UpsertTicketAndEvent: %v", err)
+	}
+
+	assertTicket := func(label string, got model.Ticket) {
+		t.Helper()
+		if !got.Draft {
+			t.Fatalf("%s: Draft = false, want true", label)
+		}
+		if got.FollowUpOf != "SURV-1" {
+			t.Fatalf("%s: FollowUpOf = %q, want SURV-1", label, got.FollowUpOf)
+		}
+		if !slices.Equal(got.ExcludedTargets, []string{"charlie"}) {
+			t.Fatalf("%s: ExcludedTargets = %v, want [charlie]", label, got.ExcludedTargets)
+		}
+		if got.SurveyPingedAt == nil || !got.SurveyPingedAt.Equal(pingAll) {
+			t.Fatalf("%s: SurveyPingedAt = %v, want %v", label, got.SurveyPingedAt, pingAll)
+		}
+		if gotTP := got.TargetPingedAt["alpha"]; !gotTP.Equal(pingAlpha) {
+			t.Fatalf("%s: TargetPingedAt[alpha] = %v, want %v", label, gotTP, pingAlpha)
+		}
+	}
+
+	got, _, err := idx.GetTicket("SURV-2")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	assertTicket("GetTicket", got)
+
+	listed, err := idx.ListTickets(ListFilter{Projects: []string{"surv"}})
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListTickets = %d err=%v, want 1", len(listed), err)
+	}
+	assertTicket("ListTickets", listed[0])
+
+	searched, err := idx.SearchTickets("roundtrip", ListFilter{})
+	if err != nil || len(searched) != 1 {
+		t.Fatalf("Search = %d err=%v, want 1", len(searched), err)
+	}
+	assertTicket("Search", searched[0].Ticket)
+
+	surveys, err := idx.ListSurveys([]string{"paused"}, 10)
+	if err != nil || len(surveys) != 1 {
+		t.Fatalf("ListSurveys = %d err=%v, want 1", len(surveys), err)
+	}
+	assertTicket("ListSurveys", surveys[0])
+
+	// Rebuild (used by hub.Reindex) into a fresh DB must round-trip all v14 fields.
+	idx2, err := Open(filepath.Join(t.TempDir(), "reindexed.db"))
+	if err != nil {
+		t.Fatalf("Open idx2: %v", err)
+	}
+	defer func() { _ = idx2.Close() }()
+	if _, _, err := idx2.Rebuild([]model.Project{proj}, []store.TicketBundle{{Ticket: tk}}); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	rebuilt, _, err := idx2.GetTicket("SURV-2")
+	if err != nil {
+		t.Fatalf("GetTicket after Rebuild: %v", err)
+	}
+	assertTicket("Rebuild", rebuilt)
+}
+
+func TestEvaluateTicketAttentionDraftAndPaused(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, p := range []model.Project{
+		{Slug: "alpha", DisplayName: "alpha", IDPrefix: "ALPHA", CreatedAt: now, UpdatedAt: now},
+		{Slug: "beta", DisplayName: "beta", IDPrefix: "BETA", CreatedAt: now, UpdatedAt: now},
+		{Slug: "gamma", DisplayName: "gamma", IDPrefix: "GAMMA", Topics: []string{"ops"}, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := idx.UpsertProject(p); err != nil {
+			t.Fatalf("UpsertProject(%s): %v", p.Slug, err)
+		}
+	}
+
+	// Resolved blocker so dependency-resolved attention would otherwise fire for alpha.
+	if _, err := idx.UpsertTicketAndEvent(model.Ticket{
+		ID: "BETA-1", Slug: "blocker", Project: "beta", Kind: "task", Title: "Blocker",
+		Status: "resolved", Priority: "normal", Reporter: "project:beta/agent",
+		CreatedAt: now, UpdatedAt: now.Add(time.Minute),
+	}, model.Event{Type: "ticket.created", Project: "beta", TicketID: "BETA-1", Actor: "project:beta/agent"}, ""); err != nil {
+		t.Fatalf("UpsertTicket(BETA-1): %v", err)
+	}
+
+	// Draft ticket suppresses all attention including incoming_open, survey_requested,
+	// targeted_ticket, watched_new_ticket, topic_ticket, dependency_resolved, and targeted_comment.
+	draftTk := model.Ticket{
+		ID: "ALPHA-1", Slug: "draft-all", Project: "alpha", Kind: "discussion",
+		Title: "Draft @beta @gamma", Body: "body", Status: "open", Priority: "normal",
+		Draft: true, Targets: []string{"beta"}, Watchers: []string{"gamma"}, Topics: []string{"ops"},
+		DependsOn: []string{"BETA-1"}, Reporter: "project:alpha/agent",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if _, err := idx.UpsertTicketAndEvent(draftTk, model.Event{Type: "ticket.created", Project: "alpha", TicketID: "ALPHA-1", Actor: draftTk.Reporter}, ""); err != nil {
+		t.Fatalf("UpsertTicket(ALPHA-1): %v", err)
+	}
+	if _, err := idx.AddCommentAndEvent(draftTk, model.Comment{
+		ID: "c1", TicketID: "ALPHA-1", Author: "project:alpha/agent", To: []string{"beta"},
+		Body: "@beta please check draft", CreatedAt: now.Add(2 * time.Minute),
+	}, model.Event{Type: "comment.created", Project: "alpha", TicketID: "ALPHA-1", Actor: "project:alpha/agent"}, ""); err != nil {
+		t.Fatalf("AddComment(ALPHA-1): %v", err)
+	}
+
+	items, err := idx.ListAttention([]string{"alpha", "beta", "gamma"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention(draft): %v", err)
+	}
+	for _, it := range items {
+		if it.TicketID == "ALPHA-1" {
+			t.Fatalf("expected no attention for draft ticket ALPHA-1, got %+v", it)
+		}
+	}
+
+	// Paused non-draft ticket suppresses survey_requested, targeted_ticket, watched_new_ticket,
+	// topic_ticket, dependency_resolved, and non-targeted replies, while preserving targeted_comment.
+	pausedTk := model.Ticket{
+		ID: "ALPHA-2", Slug: "paused-thread", Project: "alpha", Kind: "discussion",
+		Title: "Paused @gamma", Body: "body", Status: "paused", Priority: "normal",
+		Targets: []string{"beta"}, Watchers: []string{"gamma"}, Topics: []string{"ops"},
+		DependsOn: []string{"BETA-1"}, Reporter: "project:alpha/agent",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if _, err := idx.UpsertTicketAndEvent(pausedTk, model.Event{Type: "ticket.created", Project: "alpha", TicketID: "ALPHA-2", Actor: pausedTk.Reporter}, ""); err != nil {
+		t.Fatalf("UpsertTicket(ALPHA-2): %v", err)
+	}
+	// Non-targeted comment should not wake watcher gamma on a paused ticket.
+	if _, err := idx.AddCommentAndEvent(pausedTk, model.Comment{
+		ID: "c1", TicketID: "ALPHA-2", Author: "project:alpha/agent",
+		Body: "general update while paused", CreatedAt: now.Add(2 * time.Minute),
+	}, model.Event{Type: "comment.created", Project: "alpha", TicketID: "ALPHA-2", Actor: "project:alpha/agent"}, ""); err != nil {
+		t.Fatalf("AddComment(ALPHA-2 c1): %v", err)
+	}
+	// Explicit targeted comment to beta MUST still surface via ListAttention candidate selection.
+	if _, err := idx.AddCommentAndEvent(pausedTk, model.Comment{
+		ID: "c2", TicketID: "ALPHA-2", Author: "project:alpha/agent", To: []string{"beta"},
+		Body: "@beta direct question while paused", CreatedAt: now.Add(3 * time.Minute),
+	}, model.Event{Type: "comment.created", Project: "alpha", TicketID: "ALPHA-2", Actor: "project:alpha/agent"}, ""); err != nil {
+		t.Fatalf("AddComment(ALPHA-2 c2): %v", err)
+	}
+
+	items, err = idx.ListAttention([]string{"alpha", "beta", "gamma"}, false)
+	if err != nil {
+		t.Fatalf("ListAttention(paused): %v", err)
+	}
+	var pausedItems []model.AttentionItem
+	for _, it := range items {
+		if it.TicketID == "ALPHA-2" {
+			pausedItems = append(pausedItems, it)
+		}
+	}
+	if len(pausedItems) != 1 || pausedItems[0].ForProject != "beta" || pausedItems[0].Reason != "targeted_comment" {
+		t.Fatalf("paused attention = %+v, want single targeted_comment for beta", pausedItems)
+	}
+}
+
+func TestEvaluateTicketAttentionSurveyExcludedResumeAndReping(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	t0 := time.Now().UTC().Truncate(time.Second)
+	t1 := t0.Add(time.Minute)
+	t2 := t0.Add(2 * time.Minute)
+	t3 := t0.Add(3 * time.Minute)
+
+	for _, slug := range []string{"alpha", "beta", "gamma", "delta", "epsilon"} {
+		if err := idx.UpsertProject(model.Project{Slug: slug, DisplayName: slug, IDPrefix: model.ProjectPrefix(slug), CreatedAt: t0, UpdatedAt: t0}); err != nil {
+			t.Fatalf("UpsertProject(%s): %v", slug, err)
+		}
+	}
+
+	tk := model.Ticket{
+		ID: "ALPHA-10", Slug: "fleet-survey", Project: "alpha", Kind: "discussion",
+		Title: "Fleet survey", Status: "in_progress", Priority: "normal",
+		Targets:         []string{"beta", "gamma", "delta", "epsilon"},
+		ExcludedTargets: []string{"epsilon"},
+		AckedBy:         map[string]string{"gamma": t1.Format(time.RFC3339Nano)},
+		Reporter:        "project:alpha/agent",
+		CreatedAt:       t0,
+		UpdatedAt:       t0,
+	}
+	if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "alpha", TicketID: tk.ID, Actor: tk.Reporter}, ""); err != nil {
+		t.Fatalf("UpsertTicket: %v", err)
+	}
+	// beta responds at t1.
+	if _, err := idx.AddCommentAndEvent(tk, model.Comment{
+		ID: "c1", TicketID: tk.ID, Author: "project:beta/agent", Body: "beta done", CreatedAt: t1,
+	}, model.Event{Type: "comment.created", Project: "alpha", TicketID: tk.ID, Actor: "project:beta/agent"}, ""); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+
+	surveyTargetsWaiting := func() map[string]time.Time {
+		items, err := idx.ListAttention([]string{"beta", "gamma", "delta", "epsilon"}, false)
+		if err != nil {
+			t.Fatalf("ListAttention: %v", err)
+		}
+		got := make(map[string]time.Time)
+		for _, it := range items {
+			if it.TicketID == tk.ID && it.Reason == "survey_requested" {
+				got[it.ForProject] = it.WaitingSince
+			}
+		}
+		return got
+	}
+
+	// Initially: beta responded, gamma acked, epsilon excluded -> only delta wakes.
+	if got := surveyTargetsWaiting(); len(got) != 1 || !got["delta"].Equal(t0) {
+		t.Fatalf("initial survey_requested = %v, want only delta@t0", got)
+	}
+
+	// Pause: nobody wakes.
+	tk.Status = "paused"
+	tk.UpdatedAt = t1
+	if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.updated", Project: "alpha", TicketID: tk.ID, Actor: tk.Reporter}, ""); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	if got := surveyTargetsWaiting(); len(got) != 0 {
+		t.Fatalf("paused survey_requested = %v, want empty", got)
+	}
+
+	// Plain resume (paused -> in_progress): only remaining pending target (delta) wakes.
+	tk.Status = "in_progress"
+	tk.UpdatedAt = t2
+	if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.updated", Project: "alpha", TicketID: tk.ID, Actor: tk.Reporter}, ""); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if got := surveyTargetsWaiting(); len(got) != 1 || !got["delta"].Equal(t0) {
+		t.Fatalf("plain resume survey_requested = %v, want only delta@t0", got)
+	}
+
+	// Reping selected target gamma at t2: gamma and delta wake; beta stays quiet; epsilon excluded.
+	tk.TargetPingedAt = map[string]time.Time{"gamma": t2}
+	if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.updated", Project: "alpha", TicketID: tk.ID, Actor: tk.Reporter}, ""); err != nil {
+		t.Fatalf("reping target gamma: %v", err)
+	}
+	got := surveyTargetsWaiting()
+	if len(got) != 2 || !got["gamma"].Equal(t2) || !got["delta"].Equal(t0) {
+		t.Fatalf("reping gamma survey_requested = %v, want gamma@t2 and delta@t0", got)
+	}
+
+	// Reping all at t3: beta, gamma, delta wake with WaitingSince == t3; epsilon still excluded.
+	tk.SurveyPingedAt = &t3
+	if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.updated", Project: "alpha", TicketID: tk.ID, Actor: tk.Reporter}, ""); err != nil {
+		t.Fatalf("reping all: %v", err)
+	}
+	got = surveyTargetsWaiting()
+	if len(got) != 3 || !got["beta"].Equal(t3) || !got["gamma"].Equal(t3) || !got["delta"].Equal(t3) {
+		t.Fatalf("reping all survey_requested = %v, want beta/gamma/delta@t3 (epsilon excluded)", got)
+	}
+}
+
+func TestActiveSurveyCountExcludesPausedAndDraft(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := idx.UpsertProject(model.Project{Slug: "alpha", DisplayName: "alpha", IDPrefix: "ALPHA", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+
+	cases := []struct {
+		id     string
+		status string
+		draft  bool
+	}{
+		{"ALPHA-1", "open", false},
+		{"ALPHA-2", "in_progress", false},
+		{"ALPHA-3", "paused", false},
+		{"ALPHA-4", "in_progress", true},
+		{"ALPHA-5", "resolved", false},
+	}
+	for _, tc := range cases {
+		if _, err := idx.UpsertTicketAndEvent(model.Ticket{
+			ID: tc.id, Slug: strings.ToLower(tc.id), Project: "alpha", Kind: "discussion",
+			Title: tc.id, Status: tc.status, Priority: "normal", Draft: tc.draft,
+			Targets: []string{"beta"}, Reporter: "project:alpha/agent", CreatedAt: now, UpdatedAt: now,
+		}, model.Event{Type: "ticket.created", Project: "alpha", TicketID: tc.id, Actor: "project:alpha/agent"}, ""); err != nil {
+			t.Fatalf("UpsertTicket(%s): %v", tc.id, err)
+		}
+	}
+
+	count, err := idx.ActiveSurveyCount()
+	if err != nil {
+		t.Fatalf("ActiveSurveyCount: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("ActiveSurveyCount() = %d, want 2 (open + in_progress non-draft)", count)
 	}
 }
