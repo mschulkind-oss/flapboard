@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -621,5 +622,230 @@ func TestPublishCommentErrorPropagatedWithoutRetry(t *testing.T) {
 	}
 	if len(r.calls) != 1 {
 		t.Fatalf("calls = %d, want 1 (must never automatically retry)", len(r.calls))
+	}
+}
+
+type scriptRunner struct {
+	calls [][]string
+	fn    func(args []string) ([]byte, error)
+}
+
+func (r *scriptRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string(nil), args...))
+	return r.fn(args)
+}
+
+func TestProbeStatus(t *testing.T) {
+	t.Run("gh missing", func(t *testing.T) {
+		r := &scriptRunner{fn: func(args []string) ([]byte, error) {
+			return nil, errors.New("exec: \"gh\": executable file not found in $PATH")
+		}}
+		st := ProbeStatus(context.Background(), r, true, false)
+		if st.GHInstalled || st.GHAuthenticated || st.Ready {
+			t.Fatalf("unexpected status = %+v", st)
+		}
+		if st.InstallHint == "" {
+			t.Fatal("expected non-empty InstallHint when gh is missing")
+		}
+		if !st.UpstreamEnabled {
+			t.Fatal("expected UpstreamEnabled=true")
+		}
+		if len(r.calls) != 1 || !slices.Equal(r.calls[0], []string{"--version"}) {
+			t.Fatalf("calls = %v, want [[--version]]", r.calls)
+		}
+	})
+
+	t.Run("gh unauthenticated", func(t *testing.T) {
+		r := &scriptRunner{fn: func(args []string) ([]byte, error) {
+			if slices.Equal(args, []string{"--version"}) {
+				return []byte("gh version 2.45.0 (2024-03-04)\nhttps://github.com/cli/cli/releases\n"), nil
+			}
+			return nil, errors.New("exit status 1: You are not logged into any GitHub hosts")
+		}}
+		st := ProbeStatus(context.Background(), r, true, false)
+		if !st.GHInstalled || st.GHAuthenticated || st.Ready {
+			t.Fatalf("unexpected status = %+v", st)
+		}
+		if st.GHVersion != "gh version 2.45.0 (2024-03-04)" {
+			t.Fatalf("GHVersion = %q", st.GHVersion)
+		}
+		if st.AuthHint != "gh auth login" {
+			t.Fatalf("AuthHint = %q, want %q", st.AuthHint, "gh auth login")
+		}
+		if len(r.calls) != 2 {
+			t.Fatalf("calls = %v, want 2 calls", r.calls)
+		}
+	})
+
+	t.Run("authenticated but upstream disabled", func(t *testing.T) {
+		r := &scriptRunner{fn: func(args []string) ([]byte, error) {
+			if slices.Equal(args, []string{"--version"}) {
+				return []byte("gh version 2.50.0\n"), nil
+			}
+			return []byte("github.com\n  ✓ Logged in to github.com account octocat (keyring)\n"), nil
+		}}
+		st := ProbeStatus(context.Background(), r, false, true)
+		if !st.GHInstalled || !st.GHAuthenticated || st.UpstreamEnabled || st.Ready || !st.ReadOnly {
+			t.Fatalf("unexpected status = %+v", st)
+		}
+		if st.GHUser != "octocat" {
+			t.Fatalf("GHUser = %q, want octocat", st.GHUser)
+		}
+	})
+
+	t.Run("ready (legacy auth format)", func(t *testing.T) {
+		r := &scriptRunner{fn: func(args []string) ([]byte, error) {
+			if slices.Equal(args, []string{"--version"}) {
+				return []byte("gh version 2.40.0\n"), nil
+			}
+			return []byte("github.com\n  ✓ Logged in to github.com as alice-dev (/home/u/.config/gh/hosts.yml)\n"), nil
+		}}
+		st := ProbeStatus(context.Background(), r, true, false)
+		if !st.GHInstalled || !st.GHAuthenticated || !st.UpstreamEnabled || !st.Ready || st.ReadOnly {
+			t.Fatalf("unexpected status = %+v", st)
+		}
+		if st.GHUser != "alice-dev" {
+			t.Fatalf("GHUser = %q, want alice-dev", st.GHUser)
+		}
+	})
+}
+
+func TestCreateIssueDispatchAndParsing(t *testing.T) {
+	cases := []struct {
+		name     string
+		repo     string
+		title    string
+		body     string
+		ghOut    string
+		wantArgs []string
+		wantNum  int
+		wantURL  string
+		wantKey  string
+	}{
+		{
+			name:     "direct url",
+			repo:     "owner/repo",
+			title:    "Bug report",
+			body:     "Steps to reproduce",
+			ghOut:    "https://github.com/owner/repo/issues/42\n",
+			wantArgs: []string{"issue", "create", "--repo", "owner/repo", "--title", "Bug report", "--body", "Steps to reproduce"},
+			wantNum:  42,
+			wantURL:  "https://github.com/owner/repo/issues/42",
+			wantKey:  "owner/repo#42",
+		},
+		{
+			name:     "preamble lines and empty body",
+			repo:     "my-org/my.repo",
+			title:    "Empty body issue",
+			body:     "",
+			ghOut:    "Creating issue in my-org/my.repo\n\nhttps://github.com/my-org/my.repo/issues/109\n",
+			wantArgs: []string{"issue", "create", "--repo", "my-org/my.repo", "--title", "Empty body issue", "--body", ""},
+			wantNum:  109,
+			wantURL:  "https://github.com/my-org/my.repo/issues/109",
+			wantKey:  "my-org/my.repo#109",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recordRunner{out: []byte(tc.ghOut)}
+			p := &Publisher{Runner: r}
+			res, err := p.CreateIssue(context.Background(), tc.repo, tc.title, tc.body)
+			if err != nil {
+				t.Fatalf("CreateIssue error: %v", err)
+			}
+			if res.Number != tc.wantNum || res.URL != tc.wantURL || res.Key != tc.wantKey {
+				t.Fatalf("got %+v, want Number=%d URL=%q Key=%q", res, tc.wantNum, tc.wantURL, tc.wantKey)
+			}
+			if len(r.calls) != 1 || !slices.Equal(r.calls[0], tc.wantArgs) {
+				t.Fatalf("calls = %v, want [%v]", r.calls, tc.wantArgs)
+			}
+		})
+	}
+}
+
+func TestCreateIssueValidationAndErrors(t *testing.T) {
+	badInputs := []struct {
+		name  string
+		repo  string
+		title string
+	}{
+		{name: "empty repo", repo: "", title: "hi"},
+		{name: "missing slash", repo: "flapboard", title: "hi"},
+		{name: "nested slash", repo: "a/b/c", title: "hi"},
+		{name: "repo with issue number", repo: "o/r#1", title: "hi"},
+		{name: "empty title", repo: "o/r", title: ""},
+		{name: "whitespace title", repo: "o/r", title: "  \t\n "},
+	}
+	for _, tc := range badInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recordRunner{out: []byte("https://github.com/o/r/issues/1\n")}
+			p := &Publisher{Runner: r}
+			if _, err := p.CreateIssue(context.Background(), tc.repo, tc.title, "body"); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if len(r.calls) != 0 {
+				t.Fatalf("runner invoked on validation failure: %v", r.calls)
+			}
+		})
+	}
+
+	if _, err := (&Publisher{}).CreateIssue(context.Background(), "o/r", "title", "body"); err == nil {
+		t.Fatal("expected error for nil Runner")
+	}
+
+	parseErrors := []struct {
+		name  string
+		ghOut string
+	}{
+		{name: "empty output", ghOut: " \n"},
+		{name: "not a url", ghOut: "created issue\n"},
+		{name: "pr url", ghOut: "https://github.com/o/r/pull/5\n"},
+		{name: "missing number", ghOut: "https://github.com/o/r/issues/\n"},
+	}
+	for _, tc := range parseErrors {
+		t.Run("parse_"+tc.name, func(t *testing.T) {
+			p := &Publisher{Runner: &recordRunner{out: []byte(tc.ghOut)}}
+			if _, err := p.CreateIssue(context.Background(), "o/r", "title", "body"); err == nil {
+				t.Fatalf("expected parse error for %q", tc.ghOut)
+			}
+		})
+	}
+
+	t.Run("runner error without retry", func(t *testing.T) {
+		ghErr := errors.New("exit status 1: HTTP 403")
+		r := &recordRunner{err: ghErr}
+		p := &Publisher{Runner: r}
+		_, err := p.CreateIssue(context.Background(), "o/r", "title", "body")
+		if !errors.Is(err, ghErr) {
+			t.Fatalf("got err = %v, want errors.Is(..., ghErr)", err)
+		}
+		if len(r.calls) != 1 {
+			t.Fatalf("calls = %d, want 1 (must not retry)", len(r.calls))
+		}
+	})
+}
+
+func TestPrefilledIssueURL(t *testing.T) {
+	for _, bad := range []string{"", "noslash", "a/b/c", "o/r#1", "o / r"} {
+		if got := PrefilledIssueURL(bad, "title", "body"); got != "" {
+			t.Fatalf("PrefilledIssueURL(%q) = %q, want empty", bad, got)
+		}
+	}
+
+	if got := PrefilledIssueURL("o/r", "", ""); got != "https://github.com/o/r/issues/new" {
+		t.Fatalf("empty title/body URL = %q", got)
+	}
+
+	got := PrefilledIssueURL("mschulkind-oss/flapboard", "Bug: crash & burn", "Line 1\nLine 2 & more=1")
+	u, err := url.Parse(got)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", got, err)
+	}
+	if u.Scheme != "https" || u.Host != "github.com" || u.Path != "/mschulkind-oss/flapboard/issues/new" {
+		t.Fatalf("unexpected URL parts: %+v", u)
+	}
+	q := u.Query()
+	if q.Get("title") != "Bug: crash & burn" || q.Get("body") != "Line 1\nLine 2 & more=1" {
+		t.Fatalf("unexpected query params: %v", q)
 	}
 }

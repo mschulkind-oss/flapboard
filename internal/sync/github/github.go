@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -763,4 +764,162 @@ func parseCommentPermalink(out []byte) (PublishResult, error) {
 		ExternalID:  m[1],
 		ExternalURL: permalink,
 	}, nil
+}
+
+// GitHubStatus describes the host's readiness for outbound GitHub issue creation.
+type GitHubStatus struct {
+	GHInstalled     bool   `json:"gh_installed"`
+	GHVersion       string `json:"gh_version,omitempty"`
+	InstallHint     string `json:"install_hint,omitempty"`
+	GHAuthenticated bool   `json:"gh_authenticated"`
+	GHUser          string `json:"gh_user,omitempty"`
+	AuthHint        string `json:"auth_hint,omitempty"`
+	UpstreamEnabled bool   `json:"upstream_enabled"`
+	Ready           bool   `json:"ready"`
+	ReadOnly        bool   `json:"read_only"`
+}
+
+var ghAuthUserRe = regexp.MustCompile(`(?i)Logged in to \S+ (?:account|as) ([^\s(]+)`)
+
+func ghInstallHint() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "brew install gh"
+	case "windows":
+		return "winget install --id GitHub.cli"
+	default:
+		return "pacman -S github-cli / apt install gh"
+	}
+}
+
+func firstNonEmptyLine(b []byte) string {
+	for _, line := range strings.Split(string(b), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func parseGHAuthUser(out []byte) string {
+	if m := ghAuthUserRe.FindSubmatch(out); len(m) > 1 {
+		return string(m[1])
+	}
+	return ""
+}
+
+// ProbeStatus checks `gh --version` and `gh auth status` via r and combines them with
+// upstreamEnabled and readOnly to report host readiness for upstream GitHub issue creation.
+func ProbeStatus(ctx context.Context, r Runner, upstreamEnabled, readOnly bool) GitHubStatus {
+	if r == nil {
+		r = ExecRunner{}
+	}
+	st := GitHubStatus{
+		UpstreamEnabled: upstreamEnabled,
+		ReadOnly:        readOnly,
+	}
+	verOut, err := r.Run(ctx, "--version")
+	if err != nil {
+		st.InstallHint = ghInstallHint()
+		return st
+	}
+	st.GHInstalled = true
+	st.GHVersion = firstNonEmptyLine(verOut)
+
+	authOut, err := r.Run(ctx, "auth", "status")
+	if err != nil {
+		st.AuthHint = "gh auth login"
+		return st
+	}
+	st.GHAuthenticated = true
+	st.GHUser = parseGHAuthUser(authOut)
+	st.Ready = st.GHInstalled && st.GHAuthenticated && st.UpstreamEnabled
+	return st
+}
+
+// IssueResult holds the created GitHub issue number, URL, and canonical external key.
+type IssueResult struct {
+	Number int
+	URL    string
+	Key    string
+}
+
+var createdIssueURLRe = regexp.MustCompile(`^/[^/]+/[^/]+/issues/(\d+)$`)
+
+// CreateIssue creates a new GitHub issue via `gh issue create --repo <owner/repo> --title <title> --body <body>`.
+// It validates repo and title before invoking `gh`, never retries failed calls, and parses
+// the created issue URL and number from `gh`'s output.
+func (p *Publisher) CreateIssue(ctx context.Context, repo, title, body string) (IssueResult, error) {
+	if p == nil || p.Runner == nil {
+		return IssueResult{}, errors.New("github publisher: runner is nil")
+	}
+	repo = strings.TrimSpace(repo)
+	if !repoRe.MatchString(repo) {
+		return IssueResult{}, fmt.Errorf("invalid github repo %q (want owner/repo)", repo)
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return IssueResult{}, errors.New("issue title cannot be empty")
+	}
+	out, err := p.Runner.Run(ctx, "issue", "create", "--repo", repo, "--title", title, "--body", body)
+	if err != nil {
+		return IssueResult{}, fmt.Errorf("gh issue create %s: %w", repo, err)
+	}
+	return parseCreatedIssueURL(repo, out)
+}
+
+func parseCreatedIssueURL(repo string, out []byte) (IssueResult, error) {
+	raw := strings.TrimSpace(string(out))
+	if raw == "" {
+		return IssueResult{}, errors.New("gh issue create returned empty output")
+	}
+	var issueURL string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "https://") || strings.HasPrefix(line, "http://") {
+			issueURL = line
+		}
+	}
+	if issueURL == "" {
+		return IssueResult{}, fmt.Errorf("unexpected gh issue create output %q: missing issue URL", raw)
+	}
+	u, err := url.Parse(issueURL)
+	if err != nil || u.Host == "" {
+		return IssueResult{}, fmt.Errorf("invalid gh issue URL %q", issueURL)
+	}
+	path := strings.TrimRight(u.Path, "/")
+	m := createdIssueURLRe.FindStringSubmatch(path)
+	if m == nil {
+		return IssueResult{}, fmt.Errorf("gh issue URL %q missing /<owner>/<repo>/issues/<number> path", issueURL)
+	}
+	num, err := strconv.Atoi(m[1])
+	if err != nil || num <= 0 {
+		return IssueResult{}, fmt.Errorf("invalid gh issue number in URL %q", issueURL)
+	}
+	return IssueResult{
+		Number: num,
+		URL:    issueURL,
+		Key:    fmt.Sprintf("%s#%d", repo, num),
+	}, nil
+}
+
+// PrefilledIssueURL returns a pre-filled GitHub new-issue URL for zero-dead-end browser fallback,
+// or "" if repo is not a valid owner/repo slug.
+func PrefilledIssueURL(repo, title, body string) string {
+	repo = strings.TrimSpace(repo)
+	if !repoRe.MatchString(repo) {
+		return ""
+	}
+	q := url.Values{}
+	if title != "" {
+		q.Set("title", title)
+	}
+	if body != "" {
+		q.Set("body", body)
+	}
+	u := "https://github.com/" + repo + "/issues/new"
+	if enc := q.Encode(); enc != "" {
+		u += "?" + enc
+	}
+	return u
 }
