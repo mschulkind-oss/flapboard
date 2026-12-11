@@ -151,7 +151,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   projects   List/search projects ('projects show <slug>', 'projects update <slug>')
   file       Create a new ticket
   feedback   File feedback for Flapboard into flapboard-feedback siding
-  survey     Create a targeted feedback survey (--to, --to-topic, --to-all)
+  survey     Create or manage a targeted feedback survey (--to, --to-topic, --to-all, 'pause|resume|publish|skip')
   comment    Add a comment/reply (--reply-to, --to, or inline @project), or 'comment resolve|reopen'
   show       Display one or more tickets and their branching comment threads (--thread <cid>)
   list       List tickets matching filters
@@ -1552,6 +1552,19 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 }
 
 func cmdSurvey(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "pause":
+			return cmdSurveyPause(args[1:], stdout, stderr)
+		case "resume":
+			return cmdSurveyResume(args[1:], stdout, stderr)
+		case "publish":
+			return cmdSurveyPublish(args[1:], stdout, stderr)
+		case "skip":
+			return cmdSurveySkip(args[1:], stdout, stderr)
+		}
+	}
+
 	fs := flag.NewFlagSet("survey", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	baseURL := fs.String("url", "", "hub URL")
@@ -1565,11 +1578,14 @@ func cmdSurvey(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	bodyFile := fs.String("body-file", "", "read survey body from file ('-' for stdin)")
 	priority := fs.String("priority", "normal", "priority: low|normal|high|urgent")
 	toAll := fs.Bool("to-all", false, "target all adopted managed Concourse projects (excluding sender)")
+	draft := fs.Bool("draft", false, "create survey as a draft (suppressed from attention and active list until published)")
+	followUp := fs.String("follow-up", "", "parent survey ticket ID to follow up on (inherits non-excluded targets when no --to/--to-topic/--to-all is given)")
 	idemKey := fs.String("idempotency-key", "", "idempotency key")
 	asJSON := fs.Bool("json", false, "output JSON (includes ticket ID and resolved targets)")
-	var targets, targetTopics, labels, topics stringSlice
+	var targets, targetTopics, excluded, labels, topics stringSlice
 	fs.Var(&targets, "to", "target project slug (repeatable or comma-separated)")
 	fs.Var(&targetTopics, "to-topic", "target all adopted projects subscribed to this topic (repeatable)")
+	fs.Var(&excluded, "exclude", "target project slug to exclude/skip (repeatable or comma-separated)")
 	fs.Var(&labels, "label", "ticket label (repeatable)")
 	fs.Var(&topics, "topic", "ticket topic (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -1578,8 +1594,10 @@ func cmdSurvey(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*title) == "" {
 		return errors.New("--title is required")
 	}
-	if len(targets) == 0 && len(targetTopics) == 0 && !*toAll {
-		return errors.New("at least one recipient selector is required: --to <project>, --to-topic <topic>, or --to-all")
+	followUpID := strings.TrimSpace(*followUp)
+	hasExplicitSelector := len(targets) > 0 || len(targetTopics) > 0 || *toAll
+	if !hasExplicitSelector && followUpID == "" {
+		return errors.New("at least one recipient selector is required: --to <project>, --to-topic <topic>, --to-all, or --follow-up <id>")
 	}
 
 	bodyText, err := resolveBody(*body, *bodyFile, stdin)
@@ -1599,6 +1617,18 @@ func cmdSurvey(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return errors.New("--project is required when --as does not specify a project actor")
 	}
 
+	var inheritedTargets []string
+	if followUpID != "" && !hasExplicitSelector {
+		var parent model.TicketDetail
+		if err := c.doJSON(http.MethodGet, "/v1/tickets/"+url.PathEscape(followUpID), nil, "", &parent); err != nil {
+			return fmt.Errorf("fetch follow-up survey %s: %w", followUpID, err)
+		}
+		inheritedTargets = filterFollowUpTargets(parent.Targets, parent.ExcludedTargets)
+		if len(inheritedTargets) == 0 {
+			return fmt.Errorf("follow-up survey %s has no remaining non-excluded targets", followUpID)
+		}
+	}
+
 	payload := map[string]any{
 		"project":  hostProject,
 		"kind":     *kind,
@@ -1609,14 +1639,25 @@ func cmdSurvey(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*slug) != "" {
 		payload["slug"] = strings.TrimSpace(*slug)
 	}
+	if *draft {
+		payload["draft"] = true
+	}
+	if followUpID != "" {
+		payload["follow_up_of"] = followUpID
+	}
 	if len(targets) > 0 {
 		payload["targets"] = []string(targets)
+	} else if len(inheritedTargets) > 0 {
+		payload["targets"] = inheritedTargets
 	}
 	if len(targetTopics) > 0 {
 		payload["target_topics"] = []string(targetTopics)
 	}
 	if *toAll {
 		payload["target_all"] = true
+	}
+	if excludedTargets := splitCommaList(excluded); len(excludedTargets) > 0 {
+		payload["excluded_targets"] = excludedTargets
 	}
 	if len(labels) > 0 {
 		payload["labels"] = []string(labels)
@@ -1646,6 +1687,180 @@ func cmdSurvey(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		_, _ = fmt.Fprintf(stdout, "%s (no matching targets)\n", out["display_id"])
 	}
 	return nil
+}
+
+func cmdSurveyPause(args []string, stdout, stderr io.Writer) error {
+	return runSurveySingleIDPatch(
+		"survey pause",
+		"usage: flapboard survey pause <id> [--as <actor>] [--json]",
+		args,
+		nil,
+		func() map[string]any { return map[string]any{"status": "paused"} },
+		stdout,
+		stderr,
+	)
+}
+
+func cmdSurveyResume(args []string, stdout, stderr io.Writer) error {
+	var reping *bool
+	var repingTargets stringSlice
+	return runSurveySingleIDPatch(
+		"survey resume",
+		"usage: flapboard survey resume <id> [--reping] [--reping-target <slug>...] [--as <actor>] [--json]",
+		args,
+		func(fs *flag.FlagSet) {
+			reping = fs.Bool("reping", false, "re-wake all non-excluded targets whose watermark is earlier than now")
+			fs.Var(&repingTargets, "reping-target", "specific target project slug to re-wake (repeatable or comma-separated)")
+		},
+		func() map[string]any {
+			payload := map[string]any{"status": "in_progress"}
+			if *reping {
+				payload["reping"] = true
+			}
+			if targets := splitCommaList(repingTargets); len(targets) > 0 {
+				payload["reping_targets"] = targets
+			}
+			return payload
+		},
+		stdout,
+		stderr,
+	)
+}
+
+func cmdSurveyPublish(args []string, stdout, stderr io.Writer) error {
+	return runSurveySingleIDPatch(
+		"survey publish",
+		"usage: flapboard survey publish <id> [--as <actor>] [--json]",
+		args,
+		nil,
+		func() map[string]any {
+			return map[string]any{"draft": false, "status": "in_progress"}
+		},
+		stdout,
+		stderr,
+	)
+}
+
+func runSurveySingleIDPatch(
+	name, usage string,
+	args []string,
+	registerFlags func(*flag.FlagSet),
+	buildPayload func() map[string]any,
+	stdout, stderr io.Writer,
+) error {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if registerFlags != nil {
+		registerFlags(fs)
+	}
+	positionals, err := parseVariadicFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(positionals) == 0 {
+		return errors.New(usage)
+	}
+	if len(positionals) > 1 {
+		return fmt.Errorf("unexpected argument(s): %s\n%s", strings.Join(positionals[1:], " "), usage)
+	}
+	id := strings.TrimSpace(positionals[0])
+	if id == "" {
+		return errors.New(usage)
+	}
+
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
+	if err != nil {
+		return err
+	}
+	var out map[string]any
+	if err := c.doJSON(http.MethodPatch, "/v1/tickets/"+url.PathEscape(id), buildPayload(), "", &out); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintf(stdout, "%s -> %s\n", out["display_id"], out["status"])
+	return nil
+}
+
+func cmdSurveySkip(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard survey skip <id> <slug>... [--as <actor>] [--json]"
+	fs := flag.NewFlagSet("survey skip", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	positionals, err := parseVariadicFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(positionals) < 2 {
+		return errors.New(usage)
+	}
+	id := strings.TrimSpace(positionals[0])
+	slugs := splitCommaList(positionals[1:])
+	if id == "" || len(slugs) == 0 {
+		return errors.New(usage)
+	}
+
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
+	if err != nil {
+		return err
+	}
+	var out map[string]any
+	if err := c.doJSON(http.MethodPatch, "/v1/tickets/"+url.PathEscape(id), map[string]any{"add_excluded_targets": slugs}, "", &out); err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintf(stdout, "%s: skipped %s\n", out["display_id"], strings.Join(slugs, ", "))
+	return nil
+}
+
+func splitCommaList(items []string) []string {
+	var out []string
+	for _, item := range items {
+		for _, part := range strings.Split(item, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func normalizeTargetSlug(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if cp := model.CanonicalProject(s); cp != "" {
+		return cp
+	}
+	return s
+}
+
+func filterFollowUpTargets(targets, excluded []string) []string {
+	exSet := make(map[string]bool, len(excluded))
+	for _, ex := range excluded {
+		if norm := normalizeTargetSlug(ex); norm != "" {
+			exSet[norm] = true
+		}
+	}
+	seen := make(map[string]bool, len(targets))
+	var out []string
+	for _, t := range targets {
+		norm := normalizeTargetSlug(t)
+		if norm == "" || exSet[norm] || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
 }
 
 func cmdCommentResolve(resolve bool, args []string, stdout, stderr io.Writer) error {

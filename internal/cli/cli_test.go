@@ -1842,6 +1842,369 @@ func TestCLISurveyTargetingWakeScorecardAndWebUI(t *testing.T) {
 	}
 }
 
+func setupSurveyCLITestHub(t *testing.T) (string, func(args ...string) (int, string, string)) {
+	t.Helper()
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var out, errBuf bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &out, &errBuf); rc != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil {
+		t.Fatalf("ResolveTokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	srv, err := server.New(h, server.Options{})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	runCLI := func(args ...string) (int, string, string) {
+		var o, e bytes.Buffer
+		full := append(append([]string(nil), args...), "--url", ts.URL, "--token", tokens[0])
+		rc := Run(full, strings.NewReader(""), &o, &e)
+		return rc, strings.TrimSpace(o.String()), strings.TrimSpace(e.String())
+	}
+
+	for _, cmd := range [][]string{
+		{"adopt", "tillr", "--as", "project:tillr/agent"},
+		{"adopt", "alpha", "--topic", "tool:tillr", "--as", "project:alpha/agent"},
+		{"adopt", "beta", "--topic", "tool:tillr", "--as", "project:beta/agent"},
+		{"adopt", "gamma", "--as", "project:gamma/agent"},
+	} {
+		if rc, _, e := runCLI(cmd...); rc != 0 {
+			t.Fatalf("adopt %v failed: %s", cmd, e)
+		}
+	}
+	return ts.URL, runCLI
+}
+
+func TestCLISurveyDraftAndPublish(t *testing.T) {
+	baseURL, runCLI := setupSurveyCLITestHub(t)
+
+	rc, jsonOut, e := runCLI("survey",
+		"--draft",
+		"--to", "alpha,beta",
+		"--title", "Draft survey",
+		"--body", "Draft body",
+		"--as", "project:tillr/agent",
+		"--json",
+	)
+	if rc != 0 {
+		t.Fatalf("survey --draft failed (%d): %s", rc, e)
+	}
+	var created struct {
+		DisplayID string `json:"display_id"`
+		Draft     bool   `json:"draft"`
+		Status    string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &created); err != nil {
+		t.Fatalf("unmarshal draft survey: %v (%s)", err, jsonOut)
+	}
+	if !created.Draft {
+		t.Fatalf("expected draft=true, got false (%s)", jsonOut)
+	}
+
+	// Draft survey must not ping targets or appear in active surveys.
+	_, alphaAtt, _ := runCLI("attention", "--for", "alpha")
+	if strings.Contains(alphaAtt, "TILLR-1") {
+		t.Fatalf("draft survey should not create attention for alpha: %q", alphaAtt)
+	}
+	resp, err := http.Get(baseURL + "/surveys?status=active")
+	if err != nil {
+		t.Fatalf("GET /surveys?status=active: %v", err)
+	}
+	activeHTML, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if strings.Contains(string(activeHTML), "Draft survey") {
+		t.Fatalf("draft survey should not appear in /surveys?status=active")
+	}
+
+	// Publish with flag before positional ID and --json output.
+	rc, pubOut, e := runCLI("survey", "publish", "--json", "TILLR-1", "--as", "project:tillr/agent")
+	if rc != 0 {
+		t.Fatalf("survey publish failed (%d): %s", rc, e)
+	}
+	var published struct {
+		DisplayID string `json:"display_id"`
+		Draft     bool   `json:"draft"`
+		Status    string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(pubOut), &published); err != nil {
+		t.Fatalf("unmarshal publish output: %v (%s)", err, pubOut)
+	}
+	if published.Draft {
+		t.Fatalf("expected draft=false after publish, got true")
+	}
+	if published.Status != "in_progress" {
+		t.Fatalf("expected status=in_progress after publish, got %q", published.Status)
+	}
+
+	// Publishing wakes targets.
+	_, alphaAttAfter, _ := runCLI("attention", "--for", "alpha")
+	if !strings.Contains(alphaAttAfter, "survey_requested") || !strings.Contains(alphaAttAfter, "TILLR-1") {
+		t.Fatalf("published survey should wake alpha: %q", alphaAttAfter)
+	}
+}
+
+func TestCLISurveyPauseResumeRepingAndSkip(t *testing.T) {
+	_, runCLI := setupSurveyCLITestHub(t)
+
+	rc, _, e := runCLI("survey",
+		"--to", "alpha,beta,gamma",
+		"--title", "Lifecycle survey",
+		"--body", "Please respond",
+		"--as", "project:tillr/agent",
+	)
+	if rc != 0 {
+		t.Fatalf("survey create failed (%d): %s", rc, e)
+	}
+
+	// alpha responds, beta acks, gamma stays pending.
+	if rc, _, e := runCLI("comment", "TILLR-1", "--body", "Alpha response", "--as", "project:alpha/agent"); rc != 0 {
+		t.Fatalf("alpha comment failed: %s", e)
+	}
+	if rc, _, e := runCLI("ack", "TILLR-1", "--as", "project:beta/agent"); rc != 0 {
+		t.Fatalf("beta ack failed: %s", e)
+	}
+
+	// Pause survey (positional ID before flags).
+	rc, pauseOut, e := runCLI("survey", "pause", "TILLR-1", "--as", "project:tillr/agent")
+	if rc != 0 {
+		t.Fatalf("survey pause failed (%d): %s", rc, e)
+	}
+	if !strings.Contains(pauseOut, "TILLR-1") || !strings.Contains(pauseOut, "paused") {
+		t.Fatalf("unexpected pause output: %q", pauseOut)
+	}
+	_, gammaPausedAtt, _ := runCLI("attention", "--for", "gamma")
+	if strings.Contains(gammaPausedAtt, "TILLR-1") {
+		t.Fatalf("paused survey should suppress gamma attention: %q", gammaPausedAtt)
+	}
+
+	// Plain resume wakes only remaining pending target (gamma).
+	rc, resumeOut, e := runCLI("survey", "resume", "--json", "TILLR-1", "--as", "project:tillr/agent")
+	if rc != 0 {
+		t.Fatalf("survey resume failed (%d): %s", rc, e)
+	}
+	var resumed struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(resumeOut), &resumed); err != nil {
+		t.Fatalf("unmarshal resume output: %v (%s)", err, resumeOut)
+	}
+	if resumed.Status != "in_progress" {
+		t.Fatalf("expected status=in_progress after resume, got %q", resumed.Status)
+	}
+	_, gammaResumedAtt, _ := runCLI("attention", "--for", "gamma")
+	if !strings.Contains(gammaResumedAtt, "survey_requested") {
+		t.Fatalf("plain resume should re-wake pending gamma: %q", gammaResumedAtt)
+	}
+	_, alphaAfterPlainResume, _ := runCLI("attention", "--for", "alpha")
+	if strings.Contains(alphaAfterPlainResume, "TILLR-1") {
+		t.Fatalf("plain resume should not re-wake responded alpha: %q", alphaAfterPlainResume)
+	}
+	_, betaAfterPlainResume, _ := runCLI("attention", "--for", "beta")
+	if strings.Contains(betaAfterPlainResume, "TILLR-1") {
+		t.Fatalf("plain resume should not re-wake acked beta: %q", betaAfterPlainResume)
+	}
+
+	// Wait >1s so reping timestamp advances past prior comment/ack second-granularity timestamps.
+	time.Sleep(1100 * time.Millisecond)
+
+	// Resume with --reping-target beta wakes beta without waking alpha.
+	if rc, _, e := runCLI("survey", "resume", "TILLR-1", "--reping-target", "beta", "--as", "project:tillr/agent"); rc != 0 {
+		t.Fatalf("survey resume --reping-target failed (%d): %s", rc, e)
+	}
+	_, betaAfterRepingTarget, _ := runCLI("attention", "--for", "beta")
+	if !strings.Contains(betaAfterRepingTarget, "survey_requested") {
+		t.Fatalf("--reping-target beta should wake beta: %q", betaAfterRepingTarget)
+	}
+	_, alphaAfterRepingTarget, _ := runCLI("attention", "--for", "alpha")
+	if strings.Contains(alphaAfterRepingTarget, "TILLR-1") {
+		t.Fatalf("--reping-target beta should not wake alpha: %q", alphaAfterRepingTarget)
+	}
+
+	// Resume with --reping wakes alpha too.
+	if rc, _, e := runCLI("survey", "resume", "--reping", "TILLR-1", "--as", "project:tillr/agent"); rc != 0 {
+		t.Fatalf("survey resume --reping failed (%d): %s", rc, e)
+	}
+	_, alphaAfterReping, _ := runCLI("attention", "--for", "alpha")
+	if !strings.Contains(alphaAfterReping, "survey_requested") {
+		t.Fatalf("--reping should wake alpha: %q", alphaAfterReping)
+	}
+
+	// Skip comma-separated and multi-positional targets.
+	rc, skipOut, e := runCLI("survey", "skip", "--json", "TILLR-1", "beta,gamma", "--as", "project:tillr/agent")
+	if rc != 0 {
+		t.Fatalf("survey skip failed (%d): %s", rc, e)
+	}
+	var skipped struct {
+		ExcludedTargets []string `json:"excluded_targets"`
+	}
+	if err := json.Unmarshal([]byte(skipOut), &skipped); err != nil {
+		t.Fatalf("unmarshal skip output: %v (%s)", err, skipOut)
+	}
+	if strings.Join(skipped.ExcludedTargets, ",") != "beta,gamma" {
+		t.Fatalf("excluded_targets = %v, want [beta gamma]", skipped.ExcludedTargets)
+	}
+	_, gammaAfterSkip, _ := runCLI("attention", "--for", "gamma")
+	if strings.Contains(gammaAfterSkip, "TILLR-1") {
+		t.Fatalf("skipped target gamma should have no attention: %q", gammaAfterSkip)
+	}
+}
+
+func TestCLISurveyCreationExcludeAndFollowUp(t *testing.T) {
+	_, runCLI := setupSurveyCLITestHub(t)
+
+	// Creation with repeatable + comma-separated --exclude.
+	rc, jsonOut, e := runCLI("survey",
+		"--to", "alpha,beta,gamma",
+		"--exclude", "gamma",
+		"--exclude", "beta",
+		"--title", "Round 1",
+		"--body", "Initial questions",
+		"--as", "project:tillr/agent",
+		"--json",
+	)
+	if rc != 0 {
+		t.Fatalf("survey with --exclude failed (%d): %s", rc, e)
+	}
+	var parent struct {
+		DisplayID       string   `json:"display_id"`
+		Targets         []string `json:"targets"`
+		ExcludedTargets []string `json:"excluded_targets"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &parent); err != nil {
+		t.Fatalf("unmarshal parent survey: %v (%s)", err, jsonOut)
+	}
+	if strings.Join(parent.ExcludedTargets, ",") != "gamma,beta" && strings.Join(parent.ExcludedTargets, ",") != "beta,gamma" {
+		t.Fatalf("excluded_targets = %v, want beta & gamma", parent.ExcludedTargets)
+	}
+	_, betaAtt, _ := runCLI("attention", "--for", "beta")
+	if strings.Contains(betaAtt, "TILLR-1") {
+		t.Fatalf("excluded target beta should not receive attention: %q", betaAtt)
+	}
+
+	// Follow-up without explicit selector copies non-excluded targets (only alpha).
+	rc, followOut, e := runCLI("survey",
+		"--follow-up", "TILLR-1",
+		"--title", "Round 2",
+		"--body", "Follow-up questions",
+		"--as", "project:tillr/agent",
+		"--json",
+	)
+	if rc != 0 {
+		t.Fatalf("survey --follow-up failed (%d): %s", rc, e)
+	}
+	var followUp struct {
+		FollowUpOf string   `json:"follow_up_of"`
+		Targets    []string `json:"targets"`
+	}
+	if err := json.Unmarshal([]byte(followOut), &followUp); err != nil {
+		t.Fatalf("unmarshal follow-up survey: %v (%s)", err, followOut)
+	}
+	if followUp.FollowUpOf != "TILLR-1" {
+		t.Fatalf("follow_up_of = %q, want TILLR-1", followUp.FollowUpOf)
+	}
+	if strings.Join(followUp.Targets, ",") != "alpha" {
+		t.Fatalf("follow-up inherited targets = %v, want [alpha]", followUp.Targets)
+	}
+
+	// Follow-up WITH explicit --to overrides inherited targets while preserving follow_up_of.
+	rc, explicitOut, e := runCLI("survey",
+		"--follow-up", "TILLR-1",
+		"--to", "gamma",
+		"--title", "Round 2 explicit",
+		"--body", "Explicit target",
+		"--as", "project:tillr/agent",
+		"--json",
+	)
+	if rc != 0 {
+		t.Fatalf("survey --follow-up --to failed (%d): %s", rc, e)
+	}
+	var explicitFollowUp struct {
+		FollowUpOf string   `json:"follow_up_of"`
+		Targets    []string `json:"targets"`
+	}
+	if err := json.Unmarshal([]byte(explicitOut), &explicitFollowUp); err != nil {
+		t.Fatalf("unmarshal explicit follow-up: %v (%s)", err, explicitOut)
+	}
+	if explicitFollowUp.FollowUpOf != "TILLR-1" {
+		t.Fatalf("follow_up_of = %q, want TILLR-1", explicitFollowUp.FollowUpOf)
+	}
+	if strings.Join(explicitFollowUp.Targets, ",") != "gamma" {
+		t.Fatalf("explicit follow-up targets = %v, want [gamma]", explicitFollowUp.Targets)
+	}
+
+	// Exclude remaining target alpha from TILLR-1, then verify --follow-up fails clearly.
+	if rc, _, e := runCLI("survey", "skip", "TILLR-1", "alpha", "--as", "project:tillr/agent"); rc != 0 {
+		t.Fatalf("skip alpha failed: %s", e)
+	}
+	rc, _, errOut := runCLI("survey",
+		"--follow-up", "TILLR-1",
+		"--title", "Round 3 empty",
+		"--as", "project:tillr/agent",
+	)
+	if rc == 0 || !strings.Contains(errOut, "no remaining non-excluded targets") {
+		t.Fatalf("expected error for follow-up with all targets excluded, got rc=%d err=%q", rc, errOut)
+	}
+}
+
+func TestCLISurveySubcommandErrors(t *testing.T) {
+	_, runCLI := setupSurveyCLITestHub(t)
+
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "pause missing id", args: []string{"survey", "pause"}, want: "usage: flapboard survey pause"},
+		{name: "pause extra arg", args: []string{"survey", "pause", "TILLR-1", "extra"}, want: "unexpected argument"},
+		{name: "resume missing id", args: []string{"survey", "resume"}, want: "usage: flapboard survey resume"},
+		{name: "resume extra arg", args: []string{"survey", "resume", "TILLR-1", "extra"}, want: "unexpected argument"},
+		{name: "publish missing id", args: []string{"survey", "publish"}, want: "usage: flapboard survey publish"},
+		{name: "publish extra arg", args: []string{"survey", "publish", "TILLR-1", "extra"}, want: "unexpected argument"},
+		{name: "skip missing all", args: []string{"survey", "skip"}, want: "usage: flapboard survey skip"},
+		{name: "skip missing slug", args: []string{"survey", "skip", "TILLR-1"}, want: "usage: flapboard survey skip"},
+		{name: "create missing selector", args: []string{"survey", "--title", "No target", "--as", "project:tillr/agent"}, want: "recipient selector is required"},
+		{name: "follow-up missing parent", args: []string{"survey", "--follow-up", "TILLR-999", "--title", "Missing", "--as", "project:tillr/agent"}, want: "fetch follow-up survey TILLR-999"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, _, errOut := runCLI(tc.args...)
+			if rc == 0 {
+				t.Fatalf("%s: expected non-zero exit code", tc.name)
+			}
+			if !strings.Contains(errOut, tc.want) {
+				t.Fatalf("%s: expected %q in error %q", tc.name, tc.want, errOut)
+			}
+		})
+	}
+}
+
 func TestCLIUnwatchAndBroadcastDiscussionSuppression(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.yaml")
