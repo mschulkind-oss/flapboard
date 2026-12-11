@@ -1621,7 +1621,14 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	dbListDur := time.Since(tList)
 
 	// Enrich survey rows with response counts and build the Active Surveys strip.
-	activeSurveyTickets, _ := s.hub.ListSurveys([]string{"open", "triaged", "in_progress", "needs_info"}, 50)
+	rawActiveSurveys, _ := s.hub.ListSurveys([]string{"open", "triaged", "in_progress", "needs_info"}, 50)
+	activeSurveyTickets := make([]model.Ticket, 0, len(rawActiveSurveys))
+	for _, tk := range rawActiveSurveys {
+		if tk.Draft || tk.Status == "paused" || model.IsTerminalStatusForType(model.BoardTypeManaged, tk.Status) {
+			continue
+		}
+		activeSurveyTickets = append(activeSurveyTickets, tk)
+	}
 	surveyTicketIDs := make([]string, 0, len(activeSurveyTickets))
 	seenSurveyID := make(map[string]bool)
 	addSurveyID := func(tk model.Ticket) {
@@ -1993,7 +2000,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
 	switch status {
-	case "active", "completed", "all":
+	case "active", "paused", "completed", "all":
 	default:
 		status = "active"
 	}
@@ -2006,18 +2013,26 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var activeCount, completedCount int
+	var activeCount, pausedCount, completedCount int
 	var filtered []model.Ticket
 	for _, tk := range allSurveys {
 		isTerminal := model.IsTerminalStatusForType(model.BoardTypeManaged, tk.Status)
-		if isTerminal {
+		isPaused := !isTerminal && (tk.Status == "paused" || tk.Draft)
+		switch {
+		case isTerminal:
 			completedCount++
-		} else {
+		case isPaused:
+			pausedCount++
+		default:
 			activeCount++
 		}
 		switch status {
 		case "active":
-			if !isTerminal {
+			if !isTerminal && !isPaused {
+				filtered = append(filtered, tk)
+			}
+		case "paused":
+			if isPaused {
 				filtered = append(filtered, tk)
 			}
 		case "completed":
@@ -2078,6 +2093,7 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 		Sidebar:        sidebar,
 		SelectedStatus: status,
 		ActiveCount:    activeCount,
+		PausedCount:    pausedCount,
 		CompletedCount: completedCount,
 		AllCount:       len(allSurveys),
 		Surveys:        items,

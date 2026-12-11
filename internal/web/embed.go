@@ -294,6 +294,7 @@ type SurveyProgress struct {
 	RespondedCount int
 	AckedCount     int
 	PendingCount   int
+	SkippedCount   int
 	TotalTargets   int
 	RespondedPct   int
 	AckedPct       int
@@ -313,6 +314,7 @@ func BuildSurveyProgress(ss *model.SurveyStatus) SurveyProgress {
 		RespondedCount: r,
 		AckedCount:     a,
 		PendingCount:   p,
+		SkippedCount:   len(ss.Skipped),
 		TotalTargets:   total,
 	}
 	if total == 0 {
@@ -368,6 +370,7 @@ type SurveysData struct {
 	Sidebar        SidebarData
 	SelectedStatus string
 	ActiveCount    int
+	PausedCount    int
 	CompletedCount int
 	AllCount       int
 	Surveys        []SurveyListItem

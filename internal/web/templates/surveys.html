@@ -121,12 +121,13 @@
       <section class="band band-dispatch" aria-label="Fleet Surveys">
         <div class="band-head">
           <h1 class="band-title">Fleet Surveys</h1>
-          <span class="band-meta">{{.ActiveCount}} active · {{.CompletedCount}} completed · {{.AllCount}} total</span>
+          <span class="band-meta">{{.ActiveCount}} active · {{.PausedCount}} paused · {{.CompletedCount}} completed · {{.AllCount}} total</span>
         </div>
 
         <div class="toolbar">
           <div class="status-tabs" role="tablist">
             <a href="/surveys?status=active" class="tab{{if eq .SelectedStatus "active"}} active{{end}}">Active <span class="tab-count">{{.ActiveCount}}</span></a>
+            <a href="/surveys?status=paused" class="tab{{if eq .SelectedStatus "paused"}} active{{end}}">Paused <span class="tab-count">{{.PausedCount}}</span></a>
             <a href="/surveys?status=completed" class="tab{{if eq .SelectedStatus "completed"}} active{{end}}">Completed <span class="tab-count">{{.CompletedCount}}</span></a>
             <a href="/surveys?status=all" class="tab{{if eq .SelectedStatus "all"}} active{{end}}">All <span class="tab-count">{{.AllCount}}</span></a>
           </div>
@@ -141,6 +142,7 @@
                 <span class="survey-pill">SURVEY</span>
                 <a href="/tickets/{{.DisplayID}}" class="survey-card-link">{{.DisplayID}}</a>
                 <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+                {{if .Ticket.Draft}}<span class="pill pill-draft">DRAFT</span>{{end}}
               </div>
               <div class="survey-card-meta">
                 <span>Sponsored by</span>
@@ -155,7 +157,7 @@
             </h2>
 
             <div class="survey-progress-row">
-              <div class="survey-progress-bar" role="progressbar" aria-valuenow="{{.Progress.RespondedPct}}" aria-valuemin="0" aria-valuemax="100" title="{{.Progress.RespondedCount}} responded · {{.Progress.AckedCount}} acked · {{.Progress.PendingCount}} pending">
+              <div class="survey-progress-bar" role="progressbar" aria-valuenow="{{.Progress.RespondedPct}}" aria-valuemin="0" aria-valuemax="100" title="{{.Progress.RespondedCount}} responded · {{.Progress.AckedCount}} acked · {{.Progress.PendingCount}} pending{{if gt .Progress.SkippedCount 0}} · {{.Progress.SkippedCount}} skipped{{end}}">
                 {{if gt .Progress.RespondedPct 0}}<span class="sp-seg sp-responded" style="width:{{.Progress.RespondedPct}}%"></span>{{end}}
                 {{if gt .Progress.AckedPct 0}}<span class="sp-seg sp-acked" style="width:{{.Progress.AckedPct}}%"></span>{{end}}
                 {{if gt .Progress.PendingPct 0}}<span class="sp-seg sp-pending" style="width:{{.Progress.PendingPct}}%"></span>{{end}}
@@ -163,7 +165,7 @@
               <span class="survey-tally tabular-nums">
                 <strong>{{.Progress.RespondedCount}}/{{.Progress.TotalTargets}}</strong> responded ·
                 <strong>{{.Progress.AckedCount}}</strong> acked ·
-                <strong>{{.Progress.PendingCount}}</strong> pending
+                <strong>{{.Progress.PendingCount}}</strong> pending{{if gt .Progress.SkippedCount 0}} · <strong>{{.Progress.SkippedCount}}</strong> skipped{{end}}
               </span>
             </div>
 
@@ -182,6 +184,7 @@
                   {{range .SurveyStatus.Responded}}<a href="/tickets/{{$item.DisplayID}}" class="chip chip-responded" title="Responded">{{.}}</a>{{end}}
                   {{range .SurveyStatus.Acked}}<a href="/?project={{.}}" class="chip chip-acked" title="Acked (no feedback)">{{.}}</a>{{end}}
                   {{range .SurveyStatus.Pending}}<a href="/?project={{.}}" class="chip chip-pending" title="Awaiting response">{{.}}</a>{{end}}
+                  {{range .SurveyStatus.Skipped}}<a href="/?project={{.}}" class="chip chip-skipped" title="Skipped (non-blocking)">{{.}}</a>{{end}}
                 </div>
               </details>
               {{else}}
@@ -189,6 +192,7 @@
                 {{range .SurveyStatus.Responded}}<a href="/tickets/{{$item.DisplayID}}" class="chip chip-responded" title="Responded">{{.}}</a>{{end}}
                 {{range .SurveyStatus.Acked}}<a href="/?project={{.}}" class="chip chip-acked" title="Acked (no feedback)">{{.}}</a>{{end}}
                 {{range .SurveyStatus.Pending}}<a href="/?project={{.}}" class="chip chip-pending" title="Awaiting response">{{.}}</a>{{end}}
+                {{range .SurveyStatus.Skipped}}<a href="/?project={{.}}" class="chip chip-skipped" title="Skipped (non-blocking)">{{.}}</a>{{end}}
               </div>
               {{end}}
             </div>

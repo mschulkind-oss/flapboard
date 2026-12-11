@@ -816,3 +816,89 @@ func TestSurveysVerticalAlignmentMarkupAndCSS(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderSurveysPausedDraftAndSkipped(t *testing.T) {
+	r := NewRenderer(false, "")
+
+	ss := &model.SurveyStatus{
+		Responded: []string{"alpha"},
+		Acked:     []string{"beta"},
+		Pending:   []string{"delta"},
+		Skipped:   []string{"gamma"},
+	}
+	prog := BuildSurveyProgress(ss)
+	if prog.TotalTargets != 3 || prog.SkippedCount != 1 {
+		t.Fatalf("BuildSurveyProgress = %+v, want TotalTargets=3 SkippedCount=1", prog)
+	}
+
+	var buf bytes.Buffer
+	if err := r.RenderSurveys(&buf, SurveysData{
+		Sidebar:        SidebarData{SurveysActive: true, ActiveSurveyCount: 1},
+		SelectedStatus: "paused",
+		ActiveCount:    1,
+		PausedCount:    2,
+		CompletedCount: 1,
+		AllCount:       4,
+		Surveys: []SurveyListItem{
+			{
+				Ticket: model.Ticket{
+					ID:        "GOLD-4",
+					Slug:      "paused-survey",
+					Project:   "goldfish",
+					Title:     "Paused survey",
+					Status:    "paused",
+					Targets:   []string{"alpha", "beta", "delta", "gamma"},
+					UpdatedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+				},
+				DisplayID:    "GOLD-4-paused-survey",
+				SurveyStatus: ss,
+				Progress:     prog,
+			},
+			{
+				Ticket: model.Ticket{
+					ID:        "GOLD-5",
+					Slug:      "draft-survey",
+					Project:   "goldfish",
+					Title:     "Draft survey",
+					Status:    "open",
+					Draft:     true,
+					Targets:   []string{"alpha"},
+					UpdatedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+				},
+				DisplayID:    "GOLD-5-draft-survey",
+				SurveyStatus: &model.SurveyStatus{Pending: []string{"alpha"}},
+				Progress:     BuildSurveyProgress(&model.SurveyStatus{Pending: []string{"alpha"}}),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RenderSurveys paused: %v", err)
+	}
+	html := buf.String()
+	for _, want := range []string{
+		`1 active · 2 paused · 1 completed · 4 total`,
+		`href="/surveys?status=paused" class="tab active">Paused <span class="tab-count">2</span>`,
+		`class="pill status-paused">PAUSED</span>`,
+		`class="pill pill-draft">DRAFT</span>`,
+		`class="chip chip-skipped" title="Skipped (non-blocking)">gamma</a>`,
+		`<strong>1</strong> skipped`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("surveys.html missing %q", want)
+		}
+	}
+
+	cssBytes, err := r.ReadCSS()
+	if err != nil {
+		t.Fatalf("ReadCSS: %v", err)
+	}
+	css := string(cssBytes)
+	for _, wantCSS := range []string{
+		".status-paused",
+		".pill-draft",
+		".chip-skipped",
+	} {
+		if !strings.Contains(css, wantCSS) {
+			t.Errorf("style.css missing %q", wantCSS)
+		}
+	}
+}

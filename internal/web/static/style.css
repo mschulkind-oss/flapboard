@@ -1777,8 +1777,10 @@ body {
 .status-triaged { background: rgba(93, 166, 245, 0.14); color: var(--blue); border-color: rgba(93, 166, 245, 0.35); }
 .status-in-progress { background: var(--amber-dim); color: var(--amber); border-color: rgba(234, 179, 70, 0.42); }
 .status-needs-info { background: rgba(177, 140, 245, 0.15); color: var(--purple); border-color: rgba(177, 140, 245, 0.35); }
+.status-paused { background: rgba(148, 163, 184, 0.12); color: var(--muted); border-color: var(--border-strong); }
 .status-resolved, .status-closed { background: var(--chip-bg); color: var(--muted); }
 .status-wontfix { background: rgba(232, 111, 111, 0.14); color: var(--red); border-color: rgba(232, 111, 111, 0.35); }
+.pill-draft { background: rgba(177, 140, 245, 0.12); color: var(--purple); border-color: rgba(177, 140, 245, 0.35); border-style: dashed; }
 
 .cell-kind {
   display: flex;
@@ -2249,6 +2251,7 @@ body {
 .chip-responded { background: rgba(56, 193, 114, 0.14); border-color: rgba(56, 193, 114, 0.38); color: var(--text); }
 .chip-acked { background: var(--amber-dim); border-color: rgba(234, 179, 70, 0.38); color: var(--text); }
 .chip-pending { background: rgba(148, 163, 184, 0.10); border-color: var(--border-strong); color: var(--muted); }
+.chip-skipped { background: var(--chip-bg); border-color: var(--border); color: var(--muted); text-decoration: line-through; opacity: 0.78; }
 .chip-target { background: var(--chip-bg); border-color: var(--border); color: var(--text-secondary); }
 
 /* Restrained SURVEY pill & From Survey back-link */

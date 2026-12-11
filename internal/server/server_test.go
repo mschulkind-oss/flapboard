@@ -3964,3 +3964,157 @@ func TestSurveyLifecycleHTTPAPI(t *testing.T) {
 		t.Fatalf("SurveyStatus = %+v, want Skipped=[beta]", detail.SurveyStatus)
 	}
 }
+
+func TestWebSurveysPausedDraftAndActiveStrip(t *testing.T) {
+	ts, token, h := newTestServer(t, false)
+
+	for _, slug := range []string{"goldfish", "alpha", "beta", "gamma"} {
+		if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: slug, Actor: "project:" + slug + "/agent"}); err != nil {
+			t.Fatalf("adopt %s: %v", slug, err)
+		}
+	}
+
+	activeTk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "goldfish",
+		Kind:    "question",
+		Title:   "Active survey",
+		Targets: []string{"alpha", "beta"},
+		Actor:   "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket active: %v", err)
+	}
+
+	pausedTk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "goldfish",
+		Kind:    "question",
+		Title:   "Paused survey",
+		Targets: []string{"alpha", "beta"},
+		Actor:   "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket paused: %v", err)
+	}
+	pausedStatus := "paused"
+	if _, err := h.UpdateTicket(pausedTk.ID, hub.UpdateTicketInput{
+		Status: &pausedStatus,
+		Actor:  "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("UpdateTicket paused: %v", err)
+	}
+
+	draftTk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project:         "goldfish",
+		Kind:            "question",
+		Title:           "Draft survey",
+		Targets:         []string{"alpha", "gamma"},
+		ExcludedTargets: []string{"gamma"},
+		Draft:           true,
+		Actor:           "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket draft: %v", err)
+	}
+
+	doneTk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "goldfish",
+		Kind:    "question",
+		Title:   "Completed survey",
+		Targets: []string{"alpha"},
+		Actor:   "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket completed: %v", err)
+	}
+	resolvedStatus := "resolved"
+	if _, err := h.UpdateTicket(doneTk.ID, hub.UpdateTicketInput{
+		Status: &resolvedStatus,
+		Actor:  "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("UpdateTicket resolved: %v", err)
+	}
+
+	getHTML := func(path string) string {
+		t.Helper()
+		code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+path, token, "", "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET %s status = %d: %s", path, code, body)
+		}
+		return string(body)
+	}
+
+	// 1. "/" Active Surveys strip & sidebar ActiveSurveyCount exclude paused, draft, and completed.
+	indexHTML := getHTML("/")
+	if !strings.Contains(indexHTML, "1 active") {
+		t.Errorf("GET / sidebar missing '1 active' survey count")
+	}
+	stripIdx := strings.Index(indexHTML, `class="active-surveys-strip"`)
+	if stripIdx < 0 {
+		t.Fatalf("GET / missing active-surveys-strip")
+	}
+	stripEnd := strings.Index(indexHTML[stripIdx:], `</section>`)
+	stripSection := indexHTML[stripIdx : stripIdx+stripEnd]
+	if !strings.Contains(stripSection, activeTk.DisplayID()) {
+		t.Errorf("GET / Active Surveys strip missing %s", activeTk.DisplayID())
+	}
+	for _, excluded := range []string{pausedTk.DisplayID(), draftTk.DisplayID(), doneTk.DisplayID()} {
+		if strings.Contains(stripSection, excluded) {
+			t.Errorf("GET / Active Surveys strip should not contain %s", excluded)
+		}
+	}
+
+	// 2. "/surveys?status=active" shows only active survey and accurate tab counts.
+	activeHTML := getHTML("/surveys?status=active")
+	for _, want := range []string{
+		activeTk.DisplayID(),
+		`1 active · 2 paused · 1 completed · 4 total`,
+		`href="/surveys?status=paused" class="tab">Paused <span class="tab-count">2</span>`,
+	} {
+		if !strings.Contains(activeHTML, want) {
+			t.Errorf("GET /surveys?status=active missing %q", want)
+		}
+	}
+	for _, excluded := range []string{pausedTk.DisplayID(), draftTk.DisplayID(), doneTk.DisplayID()} {
+		if strings.Contains(activeHTML, excluded) {
+			t.Errorf("GET /surveys?status=active should not contain %s", excluded)
+		}
+	}
+
+	// 3. "/surveys?status=paused" shows paused and draft surveys with badges and skipped chip.
+	pausedHTML := getHTML("/surveys?status=paused")
+	for _, want := range []string{
+		pausedTk.DisplayID(),
+		draftTk.DisplayID(),
+		`class="pill status-paused">PAUSED</span>`,
+		`class="pill pill-draft">DRAFT</span>`,
+		`class="chip chip-skipped" title="Skipped (non-blocking)">gamma</a>`,
+	} {
+		if !strings.Contains(pausedHTML, want) {
+			t.Errorf("GET /surveys?status=paused missing %q", want)
+		}
+	}
+	for _, excluded := range []string{activeTk.DisplayID(), doneTk.DisplayID()} {
+		if strings.Contains(pausedHTML, excluded) {
+			t.Errorf("GET /surveys?status=paused should not contain %s", excluded)
+		}
+	}
+
+	// 4. "/surveys?status=completed" shows only completed survey.
+	completedHTML := getHTML("/surveys?status=completed")
+	if !strings.Contains(completedHTML, doneTk.DisplayID()) {
+		t.Errorf("GET /surveys?status=completed missing %s", doneTk.DisplayID())
+	}
+	for _, excluded := range []string{activeTk.DisplayID(), pausedTk.DisplayID(), draftTk.DisplayID()} {
+		if strings.Contains(completedHTML, excluded) {
+			t.Errorf("GET /surveys?status=completed should not contain %s", excluded)
+		}
+	}
+
+	// 5. "/surveys?status=all" shows all 4 surveys.
+	allHTML := getHTML("/surveys?status=all")
+	for _, want := range []string{activeTk.DisplayID(), pausedTk.DisplayID(), draftTk.DisplayID(), doneTk.DisplayID()} {
+		if !strings.Contains(allHTML, want) {
+			t.Errorf("GET /surveys?status=all missing %s", want)
+		}
+	}
+}
