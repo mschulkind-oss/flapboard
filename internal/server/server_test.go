@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -3782,5 +3783,184 @@ func TestWebSurveysWontfixIsCompleted(t *testing.T) {
 	}
 	if !strings.Contains(string(completedBody), tk.DisplayID()) {
 		t.Fatalf("wontfix survey %s should appear in /surveys?status=completed", tk.DisplayID())
+	}
+}
+
+func TestSurveyLifecycleHTTPAPI(t *testing.T) {
+	ts, token, h := newTestServer(t, false)
+
+	for _, slug := range []string{"goldfish", "alpha", "beta", "gamma"} {
+		code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "human:matt", "", map[string]any{
+			"slug": slug,
+		})
+		if code != http.StatusCreated {
+			t.Fatalf("adopt %s status = %d", slug, code)
+		}
+	}
+
+	hasAttentionKind := func(project, ticketID, kind string) bool {
+		t.Helper()
+		code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/attention?for="+project, token, "", "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET /v1/attention?for=%s status = %d: %s", project, code, body)
+		}
+		var res struct {
+			Items []model.AttentionItem `json:"items"`
+		}
+		if err := json.Unmarshal(body, &res); err != nil {
+			t.Fatalf("unmarshal attention: %v", err)
+		}
+		for _, item := range res.Items {
+			if item.TicketID == ticketID && item.Reason == kind {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Backwards-compatible legacy POST /v1/tickets payload omits new fields.
+	code, legacyBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:goldfish/agent", "", map[string]any{
+		"project": "goldfish",
+		"kind":    "discussion",
+		"title":   "Legacy survey",
+		"targets": []string{"alpha"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("legacy POST /v1/tickets status = %d: %s", code, legacyBody)
+	}
+	var legacyMap map[string]any
+	if err := json.Unmarshal(legacyBody, &legacyMap); err != nil {
+		t.Fatalf("unmarshal legacy: %v", err)
+	}
+	for _, key := range []string{"draft", "excluded_targets", "follow_up_of", "survey_pinged_at", "target_pinged_at"} {
+		if _, exists := legacyMap[key]; exists {
+			t.Fatalf("legacy response should omit %q, got %v", key, legacyMap)
+		}
+	}
+	legacyID, _ := legacyMap["id"].(string)
+
+	// 2. Additive POST /v1/tickets with draft, excluded_targets, and follow_up_of.
+	code, draftBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:goldfish/agent", "", map[string]any{
+		"project":          "goldfish",
+		"kind":             "discussion",
+		"title":            "Lifecycle survey",
+		"targets":          []string{"alpha", "beta", "gamma"},
+		"excluded_targets": []string{"Project:Gamma/agent"},
+		"follow_up_of":     strings.ToLower(legacyID),
+		"draft":            true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("draft POST /v1/tickets status = %d: %s", code, draftBody)
+	}
+	var draftTk model.Ticket
+	if err := json.Unmarshal(draftBody, &draftTk); err != nil {
+		t.Fatalf("unmarshal draft: %v", err)
+	}
+	if !draftTk.Draft || draftTk.FollowUpOf != legacyID || !slices.Equal(draftTk.ExcludedTargets, []string{"gamma"}) {
+		t.Fatalf("draftTk = %+v", draftTk)
+	}
+	if hasAttentionKind("alpha", draftTk.ID, "survey_requested") || hasAttentionKind("beta", draftTk.ID, "survey_requested") {
+		t.Fatalf("draft survey should not wake targets")
+	}
+
+	// 3. Backwards-compatible PATCH /v1/tickets/{id} without new fields.
+	code, _ = doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+legacyID, token, "project:goldfish/agent", "", map[string]any{
+		"priority": "high",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("legacy PATCH status = %d", code)
+	}
+
+	// 4. Publish draft survey via PATCH.
+	code, pubBody := doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+draftTk.ID, token, "project:goldfish/agent", "", map[string]any{
+		"draft": false,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("publish PATCH status = %d: %s", code, pubBody)
+	}
+	if !hasAttentionKind("alpha", draftTk.ID, "survey_requested") || !hasAttentionKind("beta", draftTk.ID, "survey_requested") {
+		t.Fatalf("published survey should wake alpha and beta")
+	}
+	if hasAttentionKind("gamma", draftTk.ID, "survey_requested") {
+		t.Fatalf("excluded gamma should not wake")
+	}
+
+	// 5. Alpha responds, then pause and resume: only pending beta wakes.
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+draftTk.ID+"/comments", token, "project:alpha/agent", "", map[string]any{
+		"body": "alpha reply",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("alpha comment status = %d", code)
+	}
+	code, _ = doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+draftTk.ID, token, "project:goldfish/agent", "", map[string]any{
+		"status": "paused",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("pause PATCH status = %d", code)
+	}
+	if hasAttentionKind("beta", draftTk.ID, "survey_requested") {
+		t.Fatalf("paused survey should suppress beta")
+	}
+	code, _ = doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+draftTk.ID, token, "project:goldfish/agent", "", map[string]any{
+		"status": "in_progress",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("resume PATCH status = %d", code)
+	}
+	if hasAttentionKind("alpha", draftTk.ID, "survey_requested") {
+		t.Fatalf("resume should not re-wake alpha")
+	}
+	if !hasAttentionKind("beta", draftTk.ID, "survey_requested") {
+		t.Fatalf("resume should wake pending beta")
+	}
+
+	// 6. Reping selected target alpha, then ack and reping all.
+	code, repingSelBody := doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+draftTk.ID, token, "project:goldfish/agent", "", map[string]any{
+		"reping_targets": []string{"alpha"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("reping_targets PATCH status = %d: %s", code, repingSelBody)
+	}
+	if !hasAttentionKind("alpha", draftTk.ID, "survey_requested") {
+		t.Fatalf("reping_targets should wake alpha")
+	}
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+draftTk.ID+"/ack", token, "project:alpha/agent", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("ack status = %d", code)
+	}
+	code, repingAllBody := doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+draftTk.ID, token, "project:goldfish/agent", "", map[string]any{
+		"reping": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("reping PATCH status = %d: %s", code, repingAllBody)
+	}
+	if !hasAttentionKind("alpha", draftTk.ID, "survey_requested") {
+		t.Fatalf("reping all should wake alpha")
+	}
+
+	// 7. Skip beta and unskip gamma, then verify GET detail & reindex round-trip.
+	code, _ = doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+draftTk.ID, token, "project:goldfish/agent", "", map[string]any{
+		"add_excluded_targets":    []string{"beta"},
+		"remove_excluded_targets": []string{"gamma"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("skip/unskip PATCH status = %d", code)
+	}
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	code, detailBody := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/tickets/"+draftTk.ID, token, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET detail status = %d: %s", code, detailBody)
+	}
+	var detail model.TicketDetail
+	if err := json.Unmarshal(detailBody, &detail); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if !slices.Equal(detail.ExcludedTargets, []string{"beta"}) || detail.FollowUpOf != legacyID || detail.SurveyPingedAt == nil || detail.TargetPingedAt["alpha"].IsZero() {
+		t.Fatalf("detail after reindex = %+v", detail.Ticket)
+	}
+	if detail.SurveyStatus == nil || !slices.Equal(detail.SurveyStatus.Skipped, []string{"beta"}) {
+		t.Fatalf("SurveyStatus = %+v, want Skipped=[beta]", detail.SurveyStatus)
 	}
 }

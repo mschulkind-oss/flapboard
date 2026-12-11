@@ -93,44 +93,53 @@ func (f PublishCommentFunc) PublishComment(ctx context.Context, ref model.Extern
 
 // CreateTicketInput holds parameters for filing a new ticket.
 type CreateTicketInput struct {
-	Project        string
-	BoardType      string // optional: e.g. "external" for auto-created external feedback boards
-	Repo           string // optional: upstream repo/URL when auto-creating an external board
-	Kind           string
-	Title          string
-	Slug           string
-	Body           string
-	Priority       string
-	Severity       string
-	Labels         []string
-	Topics         []string
-	Targets        []string // explicit survey/feedback target project slugs
-	TargetTopics   []string // expand targets to all adopted managed projects subscribed to any of these topics
-	TargetAll      bool     // expand targets to all adopted managed Concourse projects (excluding sender)
-	DependsOn      []string // canonical or slugged blocker ticket IDs
-	Context        map[string]string
-	Actor          string
-	IdempotencyKey string
+	Project         string
+	BoardType       string // optional: e.g. "external" for auto-created external feedback boards
+	Repo            string // optional: upstream repo/URL when auto-creating an external board
+	Kind            string
+	Title           string
+	Slug            string
+	Body            string
+	Priority        string
+	Severity        string
+	Labels          []string
+	Topics          []string
+	Targets         []string // explicit survey/feedback target project slugs
+	TargetTopics    []string // expand targets to all adopted managed projects subscribed to any of these topics
+	TargetAll       bool     // expand targets to all adopted managed Concourse projects (excluding sender)
+	ExcludedTargets []string // target project slugs marked non-blocking/skipped
+	FollowUpOf      string   // optional parent survey ID
+	Draft           bool     // when true, suppress attention and hide from Active surveys
+	DependsOn       []string // canonical or slugged blocker ticket IDs
+	Context         map[string]string
+	Actor           string
+	IdempotencyKey  string
 }
 
 // UpdateTicketInput holds partial update fields for a ticket.
 type UpdateTicketInput struct {
-	Status          *string
-	Priority        *string
-	Severity        *string
-	Title           *string
-	Slug            *string
-	Body            *string
-	AddLabels       []string
-	RemoveLabels    []string
-	AddTopics       []string
-	RemoveTopics    []string
-	AddWatchers     []string
-	RemoveWatchers  []string
-	AddDependsOn    []string
-	RemoveDependsOn []string
-	Actor           string
-	ScopeProject    string
+	Status                *string
+	Priority              *string
+	Severity              *string
+	Title                 *string
+	Slug                  *string
+	Body                  *string
+	AddLabels             []string
+	RemoveLabels          []string
+	AddTopics             []string
+	RemoveTopics          []string
+	AddWatchers           []string
+	RemoveWatchers        []string
+	AddDependsOn          []string
+	RemoveDependsOn       []string
+	Draft                 *bool
+	AddExcludedTargets    []string
+	RemoveExcludedTargets []string
+	FollowUpOf            *string
+	Reping                bool
+	RepingTargets         []string
+	Actor                 string
+	ScopeProject          string
 }
 
 // AddCommentInput holds parameters for appending a comment (optionally replying to a parent comment).
@@ -465,6 +474,8 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
+	excludedTargets := normalizeTargetSlugs(in.ExcludedTargets)
+	followUpOf := h.normalizeFollowUpOf(in.FollowUpOf)
 	status := "open"
 	if len(resolvedTargets) > 0 {
 		status = "in_progress"
@@ -483,6 +494,9 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Labels:           dedupeStrings(in.Labels),
 		Topics:           normTopics,
 		Targets:          resolvedTargets,
+		ExcludedTargets:  excludedTargets,
+		FollowUpOf:       followUpOf,
+		Draft:            in.Draft,
 		DependsOn:        resolvedDeps,
 		Reporter:         in.Actor,
 		Watchers:         dedupeStrings(watchers),
@@ -490,6 +504,15 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	})
 	if err != nil {
 		return model.Ticket{}, false, err
+	}
+
+	eventWatchers := created.Watchers
+	eventTopics := created.Topics
+	eventTargets := activeEventTargets(created, proj.EffectiveType())
+	if created.Draft {
+		eventWatchers = nil
+		eventTopics = nil
+		eventTargets = nil
 	}
 
 	ev, err := h.index.UpsertTicketAndEvent(created, model.Event{
@@ -500,9 +523,9 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Status:    created.Status,
 		Kind:      created.Kind,
 		Actor:     in.Actor,
-		Watchers:  created.Watchers,
-		Topics:    created.Topics,
-		Targets:   created.Targets,
+		Watchers:  eventWatchers,
+		Topics:    eventTopics,
+		Targets:   eventTargets,
 		Payload: map[string]any{
 			"title":    created.Title,
 			"priority": created.Priority,
@@ -592,6 +615,70 @@ func (h *Hub) resolveSurveyTargets(explicit, targetTopics []string, targetAll bo
 	return out, nil
 }
 
+// activeEventTargets returns non-excluded targets for an active, non-draft,
+// non-paused ticket so SSE subscribers watching --for <target> are only woken
+// when a survey is live and the target is not excluded.
+func activeEventTargets(t model.Ticket, btype string) []string {
+	if t.Draft || t.Status == "paused" || model.IsTerminalStatusForType(btype, t.Status) || len(t.Targets) == 0 {
+		return nil
+	}
+	if len(t.ExcludedTargets) == 0 {
+		return slices.Clone(t.Targets)
+	}
+	excluded := make(map[string]bool, len(t.ExcludedTargets))
+	for _, ex := range normalizeTargetSlugs(t.ExcludedTargets) {
+		excluded[ex] = true
+	}
+	var out []string
+	for _, target := range t.Targets {
+		if !excluded[target] {
+			out = append(out, target)
+		}
+	}
+	return out
+}
+
+// normalizeTargetSlugs trims, lowercases, resolves "project:<slug>/..." actors,
+// deduplicates, and sorts target project slugs.
+func normalizeTargetSlugs(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	var out []string
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			slug := strings.ToLower(strings.TrimSpace(part))
+			if slug == "" {
+				continue
+			}
+			if cp := model.CanonicalProject(slug); cp != "" {
+				slug = cp
+			}
+			if !seen[slug] {
+				seen[slug] = true
+				out = append(out, slug)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (h *Hub) normalizeFollowUpOf(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if tk, _, err := h.index.GetTicket(trimmed); err == nil {
+		return tk.ID
+	}
+	if canonical, _, _, err := model.ParseTicketID(trimmed); err == nil {
+		return canonical
+	}
+	return trimmed
+}
+
 // UpdateTicket mutates canonical Markdown first, updates SQLite + FTS5, and publishes an event.
 func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error) {
 	if strings.TrimSpace(in.Actor) == "" {
@@ -649,6 +736,7 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		}
 	}
 	oldStatus := existing.Status
+	oldDraft := existing.Draft
 
 	updated, err := h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
 		if in.Status != nil {
@@ -735,6 +823,39 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 			}
 			t.DependsOn = filtered
 		}
+		if in.Draft != nil {
+			t.Draft = *in.Draft
+		}
+		if in.FollowUpOf != nil {
+			t.FollowUpOf = h.normalizeFollowUpOf(*in.FollowUpOf)
+		}
+		if len(in.AddExcludedTargets) > 0 {
+			t.ExcludedTargets = normalizeTargetSlugs(append(t.ExcludedTargets, in.AddExcludedTargets...))
+		}
+		if len(in.RemoveExcludedTargets) > 0 {
+			rmEx := normalizeTargetSlugs(in.RemoveExcludedTargets)
+			var filtered []string
+			for _, ex := range normalizeTargetSlugs(t.ExcludedTargets) {
+				if !slices.Contains(rmEx, ex) {
+					filtered = append(filtered, ex)
+				}
+			}
+			t.ExcludedTargets = filtered
+		}
+		if in.Reping || len(in.RepingTargets) > 0 {
+			now := time.Now().UTC()
+			if in.Reping {
+				t.SurveyPingedAt = &now
+			}
+			if repingTargets := normalizeTargetSlugs(in.RepingTargets); len(repingTargets) > 0 {
+				if t.TargetPingedAt == nil {
+					t.TargetPingedAt = make(map[string]time.Time, len(repingTargets))
+				}
+				for _, slug := range repingTargets {
+					t.TargetPingedAt[slug] = now
+				}
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -747,10 +868,16 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		in.Title == nil &&
 		in.Slug == nil &&
 		in.Body == nil &&
+		in.Draft == nil &&
+		in.FollowUpOf == nil &&
+		!in.Reping &&
+		len(in.RepingTargets) == 0 &&
 		len(in.AddLabels) == 0 &&
 		len(in.RemoveLabels) == 0 &&
 		len(in.AddTopics) == 0 &&
 		len(in.RemoveTopics) == 0 &&
+		len(in.AddExcludedTargets) == 0 &&
+		len(in.RemoveExcludedTargets) == 0 &&
 		len(in.AddDependsOn) == 0 &&
 		len(in.RemoveDependsOn) == 0 &&
 		(len(in.AddWatchers) > 0 || len(in.RemoveWatchers) > 0)
@@ -765,6 +892,41 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		evType = "ticket.watchers_changed"
 	}
 
+	eventWatchers := updated.Watchers
+	eventTopics := updated.Topics
+	var eventTargets []string
+	if updated.Draft || updated.Status == "paused" {
+		eventWatchers = nil
+		eventTopics = nil
+	} else if !model.IsTerminalStatusForType(btype, updated.Status) {
+		active := activeEventTargets(updated, btype)
+		if in.Reping {
+			eventTargets = active
+		} else {
+			var wake []string
+			if (oldDraft && !updated.Draft) || (oldStatus == "paused" && updated.Status != "paused") {
+				if _, comments, gerr := h.index.GetTicket(updated.ID); gerr == nil {
+					if ss := model.ComputeSurveyStatus(updated, comments); ss != nil {
+						wake = append(wake, ss.Pending...)
+					}
+				} else {
+					wake = append(wake, active...)
+				}
+			}
+			for _, s := range normalizeTargetSlugs(in.RepingTargets) {
+				if slices.Contains(active, s) && !slices.Contains(wake, s) {
+					wake = append(wake, s)
+				}
+			}
+			for _, s := range normalizeTargetSlugs(in.RemoveExcludedTargets) {
+				if slices.Contains(active, s) && !slices.Contains(wake, s) {
+					wake = append(wake, s)
+				}
+			}
+			eventTargets = wake
+		}
+	}
+
 	ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
 		Type:      evType,
 		Project:   updated.Project,
@@ -773,8 +935,9 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		Status:    updated.Status,
 		Kind:      updated.Kind,
 		Actor:     in.Actor,
-		Watchers:  updated.Watchers,
-		Topics:    updated.Topics,
+		Watchers:  eventWatchers,
+		Topics:    eventTopics,
+		Targets:   eventTargets,
 		Payload:   payload,
 	}, "")
 	if err != nil {

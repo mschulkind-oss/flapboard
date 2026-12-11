@@ -815,22 +815,25 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 }
 
 type createTicketReq struct {
-	Project      string            `json:"project"`
-	BoardType    string            `json:"board_type"`
-	Repo         string            `json:"repo"`
-	Kind         string            `json:"kind"`
-	Title        string            `json:"title"`
-	Slug         string            `json:"slug"`
-	Body         string            `json:"body"`
-	Priority     string            `json:"priority"`
-	Severity     string            `json:"severity"`
-	Labels       []string          `json:"labels"`
-	Topics       []string          `json:"topics"`
-	Targets      []string          `json:"targets"`
-	TargetTopics []string          `json:"target_topics"`
-	TargetAll    bool              `json:"target_all"`
-	DependsOn    []string          `json:"depends_on"`
-	Context      map[string]string `json:"context"`
+	Project         string            `json:"project"`
+	BoardType       string            `json:"board_type"`
+	Repo            string            `json:"repo"`
+	Kind            string            `json:"kind"`
+	Title           string            `json:"title"`
+	Slug            string            `json:"slug"`
+	Body            string            `json:"body"`
+	Priority        string            `json:"priority"`
+	Severity        string            `json:"severity"`
+	Labels          []string          `json:"labels"`
+	Topics          []string          `json:"topics"`
+	Targets         []string          `json:"targets"`
+	TargetTopics    []string          `json:"target_topics"`
+	TargetAll       bool              `json:"target_all"`
+	ExcludedTargets []string          `json:"excluded_targets"`
+	FollowUpOf      string            `json:"follow_up_of"`
+	Draft           bool              `json:"draft"`
+	DependsOn       []string          `json:"depends_on"`
+	Context         map[string]string `json:"context"`
 }
 
 func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
@@ -858,24 +861,27 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	created, replayed, err := s.hub.CreateTicket(hub.CreateTicketInput{
-		Project:        req.Project,
-		BoardType:      req.BoardType,
-		Repo:           req.Repo,
-		Kind:           req.Kind,
-		Title:          req.Title,
-		Slug:           req.Slug,
-		Body:           req.Body,
-		Priority:       req.Priority,
-		Severity:       req.Severity,
-		Labels:         req.Labels,
-		Topics:         req.Topics,
-		Targets:        req.Targets,
-		TargetTopics:   req.TargetTopics,
-		TargetAll:      req.TargetAll,
-		DependsOn:      req.DependsOn,
-		Context:        req.Context,
-		Actor:          actor,
-		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+		Project:         req.Project,
+		BoardType:       req.BoardType,
+		Repo:            req.Repo,
+		Kind:            req.Kind,
+		Title:           req.Title,
+		Slug:            req.Slug,
+		Body:            req.Body,
+		Priority:        req.Priority,
+		Severity:        req.Severity,
+		Labels:          req.Labels,
+		Topics:          req.Topics,
+		Targets:         req.Targets,
+		TargetTopics:    req.TargetTopics,
+		TargetAll:       req.TargetAll,
+		ExcludedTargets: req.ExcludedTargets,
+		FollowUpOf:      req.FollowUpOf,
+		Draft:           req.Draft,
+		DependsOn:       req.DependsOn,
+		Context:         req.Context,
+		Actor:           actor,
+		IdempotencyKey:  strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 	})
 	if errors.Is(err, store.ErrProjectNotAdopted) {
 		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
@@ -945,20 +951,26 @@ func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateTicketReq struct {
-	Status          *string  `json:"status"`
-	Priority        *string  `json:"priority"`
-	Severity        *string  `json:"severity"`
-	Title           *string  `json:"title"`
-	Slug            *string  `json:"slug"`
-	Body            *string  `json:"body"`
-	AddLabels       []string `json:"add_labels"`
-	RemoveLabels    []string `json:"remove_labels"`
-	AddTopics       []string `json:"add_topics"`
-	RemoveTopics    []string `json:"remove_topics"`
-	AddWatchers     []string `json:"add_watchers"`
-	RemoveWatchers  []string `json:"remove_watchers"`
-	AddDependsOn    []string `json:"add_depends_on"`
-	RemoveDependsOn []string `json:"remove_depends_on"`
+	Status                *string  `json:"status"`
+	Priority              *string  `json:"priority"`
+	Severity              *string  `json:"severity"`
+	Title                 *string  `json:"title"`
+	Slug                  *string  `json:"slug"`
+	Body                  *string  `json:"body"`
+	Draft                 *bool    `json:"draft"`
+	FollowUpOf            *string  `json:"follow_up_of"`
+	AddLabels             []string `json:"add_labels"`
+	RemoveLabels          []string `json:"remove_labels"`
+	AddTopics             []string `json:"add_topics"`
+	RemoveTopics          []string `json:"remove_topics"`
+	AddWatchers           []string `json:"add_watchers"`
+	RemoveWatchers        []string `json:"remove_watchers"`
+	AddExcludedTargets    []string `json:"add_excluded_targets"`
+	RemoveExcludedTargets []string `json:"remove_excluded_targets"`
+	AddDependsOn          []string `json:"add_depends_on"`
+	RemoveDependsOn       []string `json:"remove_depends_on"`
+	Reping                bool     `json:"reping"`
+	RepingTargets         []string `json:"reping_targets"`
 }
 
 func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
@@ -976,22 +988,28 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
-		Status:          req.Status,
-		Priority:        req.Priority,
-		Severity:        req.Severity,
-		Title:           req.Title,
-		Slug:            req.Slug,
-		Body:            req.Body,
-		AddLabels:       req.AddLabels,
-		RemoveLabels:    req.RemoveLabels,
-		AddTopics:       req.AddTopics,
-		RemoveTopics:    req.RemoveTopics,
-		AddWatchers:     req.AddWatchers,
-		RemoveWatchers:  req.RemoveWatchers,
-		AddDependsOn:    req.AddDependsOn,
-		RemoveDependsOn: req.RemoveDependsOn,
-		Actor:           actor,
-		ScopeProject:    scope,
+		Status:                req.Status,
+		Priority:              req.Priority,
+		Severity:              req.Severity,
+		Title:                 req.Title,
+		Slug:                  req.Slug,
+		Body:                  req.Body,
+		Draft:                 req.Draft,
+		FollowUpOf:            req.FollowUpOf,
+		AddLabels:             req.AddLabels,
+		RemoveLabels:          req.RemoveLabels,
+		AddTopics:             req.AddTopics,
+		RemoveTopics:          req.RemoveTopics,
+		AddWatchers:           req.AddWatchers,
+		RemoveWatchers:        req.RemoveWatchers,
+		AddExcludedTargets:    req.AddExcludedTargets,
+		RemoveExcludedTargets: req.RemoveExcludedTargets,
+		AddDependsOn:          req.AddDependsOn,
+		RemoveDependsOn:       req.RemoveDependsOn,
+		Reping:                req.Reping,
+		RepingTargets:         req.RepingTargets,
+		Actor:                 actor,
+		ScopeProject:          scope,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
@@ -3039,6 +3057,21 @@ func ticketResponse(t model.Ticket) map[string]any {
 	}
 	if len(t.Targets) > 0 {
 		resp["targets"] = t.Targets
+	}
+	if len(t.ExcludedTargets) > 0 {
+		resp["excluded_targets"] = t.ExcludedTargets
+	}
+	if t.FollowUpOf != "" {
+		resp["follow_up_of"] = t.FollowUpOf
+	}
+	if t.Draft {
+		resp["draft"] = true
+	}
+	if t.SurveyPingedAt != nil {
+		resp["survey_pinged_at"] = t.SurveyPingedAt
+	}
+	if len(t.TargetPingedAt) > 0 {
+		resp["target_pinged_at"] = t.TargetPingedAt
 	}
 	return resp
 }

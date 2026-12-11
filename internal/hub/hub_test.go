@@ -2090,3 +2090,388 @@ func TestSubscribeBareCursorBeyondHeadIsEpochReset(t *testing.T) {
 		t.Fatalf("unexpected resync/replay at head: %+v", sub2)
 	}
 }
+
+func TestSurveyLifecyclePauseResumeRepingAndReindex(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer idx.Close()
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("New hub: %v", err)
+	}
+	defer h.Close()
+
+	for _, slug := range []string{"goldfish", "alpha", "beta", "gamma"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, Actor: "human:matt"}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+
+	hasAttentionKind := func(project, ticketID, kind string) bool {
+		t.Helper()
+		items, err := h.ListAttention([]string{project}, false)
+		if err != nil {
+			t.Fatalf("ListAttention(%s): %v", project, err)
+		}
+		for _, item := range items {
+			if item.TicketID == ticketID && item.Reason == kind {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Create a draft survey with normalized excluded targets.
+	survey, _, err := h.CreateTicket(CreateTicketInput{
+		Project:         "goldfish",
+		Kind:            "discussion",
+		Title:           "Goldfish v2 survey",
+		Targets:         []string{"alpha", "beta", "gamma"},
+		ExcludedTargets: []string{" project:Gamma/agent ", "gamma"},
+		Draft:           true,
+		Actor:           "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket draft survey: %v", err)
+	}
+	if !survey.Draft || survey.Status != "in_progress" {
+		t.Fatalf("draft survey = %+v, want Draft=true Status=in_progress", survey)
+	}
+	if !slices.Equal(survey.ExcludedTargets, []string{"gamma"}) {
+		t.Fatalf("ExcludedTargets = %v, want [gamma]", survey.ExcludedTargets)
+	}
+	if cnt, err := h.ActiveSurveyCount(); err != nil || cnt != 0 {
+		t.Fatalf("ActiveSurveyCount (draft) = %d, err=%v, want 0", cnt, err)
+	}
+	for _, target := range []string{"alpha", "beta", "gamma"} {
+		if hasAttentionKind(target, survey.ID, "survey_requested") {
+			t.Fatalf("draft survey should not wake %s", target)
+		}
+	}
+
+	// 2. Publish the draft survey: alpha and beta wake, gamma (excluded) does not.
+	falseVal := false
+	published, err := h.UpdateTicket(survey.ID, UpdateTicketInput{
+		Draft: &falseVal,
+		Actor: "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("publish UpdateTicket: %v", err)
+	}
+	if published.Draft {
+		t.Fatalf("expected Draft=false after publish")
+	}
+	if cnt, err := h.ActiveSurveyCount(); err != nil || cnt != 1 {
+		t.Fatalf("ActiveSurveyCount (published) = %d, err=%v, want 1", cnt, err)
+	}
+	if !hasAttentionKind("alpha", survey.ID, "survey_requested") || !hasAttentionKind("beta", survey.ID, "survey_requested") {
+		t.Fatalf("expected alpha and beta to have survey_requested after publish")
+	}
+	if hasAttentionKind("gamma", survey.ID, "survey_requested") {
+		t.Fatalf("excluded target gamma should not have survey_requested")
+	}
+
+	// 3. Alpha responds; then pause the survey.
+	if _, _, _, err := h.AddComment(survey.ID, AddCommentInput{
+		Body:  "alpha response",
+		Actor: "project:alpha/agent",
+	}); err != nil {
+		t.Fatalf("alpha AddComment: %v", err)
+	}
+	pausedStatus := "paused"
+	if _, err := h.UpdateTicket(survey.ID, UpdateTicketInput{
+		Status: &pausedStatus,
+		Actor:  "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("pause UpdateTicket: %v", err)
+	}
+	if cnt, err := h.ActiveSurveyCount(); err != nil || cnt != 0 {
+		t.Fatalf("ActiveSurveyCount (paused) = %d, err=%v, want 0", cnt, err)
+	}
+	if hasAttentionKind("beta", survey.ID, "survey_requested") {
+		t.Fatalf("paused survey should suppress survey_requested for beta")
+	}
+
+	// 4. Resume the survey: only pending target beta wakes; alpha (responded) and gamma (excluded) stay quiet.
+	inProgStatus := "in_progress"
+	if _, err := h.UpdateTicket(survey.ID, UpdateTicketInput{
+		Status: &inProgStatus,
+		Actor:  "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("resume UpdateTicket: %v", err)
+	}
+	if hasAttentionKind("alpha", survey.ID, "survey_requested") {
+		t.Fatalf("plain resume should not re-wake prior respondent alpha")
+	}
+	if !hasAttentionKind("beta", survey.ID, "survey_requested") {
+		t.Fatalf("resume should wake pending target beta")
+	}
+	if hasAttentionKind("gamma", survey.ID, "survey_requested") {
+		t.Fatalf("resume should not wake excluded target gamma")
+	}
+
+	// 5. Reping selected target alpha: alpha wakes via TargetPingedAt.
+	repingAlpha, err := h.UpdateTicket(survey.ID, UpdateTicketInput{
+		RepingTargets: []string{" project:Alpha/agent "},
+		Actor:         "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("reping_targets UpdateTicket: %v", err)
+	}
+	if repingAlpha.TargetPingedAt["alpha"].IsZero() {
+		t.Fatalf("expected TargetPingedAt[alpha] to be set")
+	}
+	if !hasAttentionKind("alpha", survey.ID, "survey_requested") {
+		t.Fatalf("reping_targets should re-wake alpha")
+	}
+
+	// 6. Alpha acks, then reping all: SurveyPingedAt wakes alpha again.
+	if _, err := h.AckTicket(survey.ID, "project:alpha/agent", ""); err != nil {
+		t.Fatalf("alpha AckTicket: %v", err)
+	}
+	if hasAttentionKind("alpha", survey.ID, "survey_requested") {
+		t.Fatalf("alpha should not have survey_requested immediately after ack")
+	}
+	repingAll, err := h.UpdateTicket(survey.ID, UpdateTicketInput{
+		Reping: true,
+		Actor:  "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("reping all UpdateTicket: %v", err)
+	}
+	if repingAll.SurveyPingedAt == nil || repingAll.SurveyPingedAt.IsZero() {
+		t.Fatalf("expected SurveyPingedAt to be set")
+	}
+	if !hasAttentionKind("alpha", survey.ID, "survey_requested") {
+		t.Fatalf("reping all should re-wake alpha after earlier ack")
+	}
+
+	// 7. Skip beta and unskip gamma.
+	skipped, err := h.UpdateTicket(survey.ID, UpdateTicketInput{
+		AddExcludedTargets:    []string{"Beta"},
+		RemoveExcludedTargets: []string{"project:gamma/agent"},
+		Actor:                 "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("skip/unskip UpdateTicket: %v", err)
+	}
+	if !slices.Equal(skipped.ExcludedTargets, []string{"beta"}) {
+		t.Fatalf("ExcludedTargets = %v, want [beta]", skipped.ExcludedTargets)
+	}
+	if hasAttentionKind("beta", survey.ID, "survey_requested") {
+		t.Fatalf("skipped target beta should not have survey_requested")
+	}
+	if !hasAttentionKind("gamma", survey.ID, "survey_requested") {
+		t.Fatalf("unskipped target gamma should now have survey_requested")
+	}
+
+	// 8. Follow-up survey normalizes FollowUpOf and survives Reindex round-trip.
+	followUp, _, err := h.CreateTicket(CreateTicketInput{
+		Project:    "goldfish",
+		Kind:       "discussion",
+		Title:      "Goldfish v2 follow-up",
+		Targets:    []string{"alpha"},
+		FollowUpOf: strings.ToLower(survey.DisplayID()),
+		Actor:      "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket follow-up: %v", err)
+	}
+	if followUp.FollowUpOf != survey.ID {
+		t.Fatalf("FollowUpOf = %q, want %q", followUp.FollowUpOf, survey.ID)
+	}
+
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	gotSurvey, _, err := h.GetTicket(survey.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket survey after reindex: %v", err)
+	}
+	if !slices.Equal(gotSurvey.ExcludedTargets, []string{"beta"}) || gotSurvey.SurveyPingedAt == nil || gotSurvey.TargetPingedAt["alpha"].IsZero() {
+		t.Fatalf("survey after reindex = %+v", gotSurvey)
+	}
+	gotFollowUp, _, err := h.GetTicket(followUp.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket followUp after reindex: %v", err)
+	}
+	if gotFollowUp.FollowUpOf != survey.ID {
+		t.Fatalf("followUp.FollowUpOf after reindex = %q, want %q", gotFollowUp.FollowUpOf, survey.ID)
+	}
+}
+
+func TestSurveyLifecycleSSEEvents(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer idx.Close()
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("New hub: %v", err)
+	}
+	defer h.Close()
+
+	for _, slug := range []string{"goldfish", "alpha", "beta", "gamma"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, Actor: "human:matt"}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	subAlpha, err := h.Subscribe(ctx, index.EventFilter{ForProjects: []string{"alpha"}}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe alpha: %v", err)
+	}
+	defer subAlpha.Cancel()
+	subBeta, err := h.Subscribe(ctx, index.EventFilter{ForProjects: []string{"beta"}}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe beta: %v", err)
+	}
+	defer subBeta.Cancel()
+	subGamma, err := h.Subscribe(ctx, index.EventFilter{ForProjects: []string{"gamma"}}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe gamma: %v", err)
+	}
+	defer subGamma.Cancel()
+
+	expectEvent := func(ch <-chan model.Event, name, wantType, wantTicket string) {
+		t.Helper()
+		select {
+		case ev := <-ch:
+			if ev.Type != wantType || ev.TicketID != wantTicket {
+				t.Fatalf("%s got event (%s, %s), want (%s, %s)", name, ev.Type, ev.TicketID, wantType, wantTicket)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s timed out waiting for %s on %s", name, wantType, wantTicket)
+		}
+	}
+	expectNoEvent := func(ch <-chan model.Event, name string) {
+		t.Helper()
+		select {
+		case ev := <-ch:
+			t.Fatalf("%s unexpectedly received event %+v", name, ev)
+		case <-time.After(40 * time.Millisecond):
+		}
+	}
+
+	// 1. Draft survey with @beta mention and ExcludedTargets must NOT wake alpha, beta, or gamma.
+	draftTk, _, err := h.CreateTicket(CreateTicketInput{
+		Project:         "goldfish",
+		Kind:            "discussion",
+		Title:           "Draft survey @beta",
+		Topics:          []string{"ops"},
+		Targets:         []string{"alpha", "beta", "gamma"},
+		ExcludedTargets: []string{"gamma"},
+		Draft:           true,
+		Actor:           "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket draft: %v", err)
+	}
+	expectNoEvent(subAlpha.Live, "alpha-draft")
+	expectNoEvent(subBeta.Live, "beta-draft")
+	expectNoEvent(subGamma.Live, "gamma-draft")
+
+	// 2. Active survey with ExcludedTargets wakes alpha and beta, never gamma.
+	activeTk, _, err := h.CreateTicket(CreateTicketInput{
+		Project:         "goldfish",
+		Kind:            "discussion",
+		Title:           "Active survey",
+		Targets:         []string{"alpha", "beta", "gamma"},
+		ExcludedTargets: []string{"gamma"},
+		Actor:           "project:goldfish/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket active: %v", err)
+	}
+	expectEvent(subAlpha.Live, "alpha-active", "ticket.created", activeTk.ID)
+	expectEvent(subBeta.Live, "beta-active", "ticket.created", activeTk.ID)
+	expectNoEvent(subGamma.Live, "gamma-excluded")
+
+	// 3. Publish draft survey: wakes alpha and beta, not gamma.
+	falseVal := false
+	if _, err := h.UpdateTicket(draftTk.ID, UpdateTicketInput{
+		Draft: &falseVal,
+		Actor: "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("publish draft: %v", err)
+	}
+	expectEvent(subAlpha.Live, "alpha-publish", "ticket.updated", draftTk.ID)
+	expectEvent(subBeta.Live, "beta-publish", "ticket.updated", draftTk.ID)
+	expectNoEvent(subGamma.Live, "gamma-publish")
+
+	// 4. Alpha responds to activeTk (where beta is a target, not an @mention watcher), then pause and resume: only pending beta wakes.
+	if _, _, _, err := h.AddComment(activeTk.ID, AddCommentInput{
+		Body:  "alpha done",
+		Actor: "project:alpha/agent",
+	}); err != nil {
+		t.Fatalf("alpha AddComment: %v", err)
+	}
+	expectNoEvent(subBeta.Live, "beta-comment-not-watcher")
+	pausedStatus := "paused"
+	if _, err := h.UpdateTicket(activeTk.ID, UpdateTicketInput{
+		Status: &pausedStatus,
+		Actor:  "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	expectNoEvent(subAlpha.Live, "alpha-pause")
+	expectNoEvent(subBeta.Live, "beta-pause")
+	expectNoEvent(subGamma.Live, "gamma-pause")
+
+	inProgStatus := "in_progress"
+	if _, err := h.UpdateTicket(activeTk.ID, UpdateTicketInput{
+		Status: &inProgStatus,
+		Actor:  "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	expectNoEvent(subAlpha.Live, "alpha-resume-already-responded")
+	expectEvent(subBeta.Live, "beta-resume-pending", "ticket.status_changed", activeTk.ID)
+	expectNoEvent(subGamma.Live, "gamma-resume-excluded")
+
+	// 5. Reping selected target alpha: wakes alpha only.
+	if _, err := h.UpdateTicket(activeTk.ID, UpdateTicketInput{
+		RepingTargets: []string{"alpha"},
+		Actor:         "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("reping alpha: %v", err)
+	}
+	expectEvent(subAlpha.Live, "alpha-reping-target", "ticket.updated", activeTk.ID)
+	expectNoEvent(subBeta.Live, "beta-reping-other")
+	expectNoEvent(subGamma.Live, "gamma-reping-excluded")
+
+	// 6. Reping all: wakes alpha and beta, not gamma.
+	if _, err := h.UpdateTicket(activeTk.ID, UpdateTicketInput{
+		Reping: true,
+		Actor:  "project:goldfish/agent",
+	}); err != nil {
+		t.Fatalf("reping all: %v", err)
+	}
+	expectEvent(subAlpha.Live, "alpha-reping-all", "ticket.updated", activeTk.ID)
+	expectEvent(subBeta.Live, "beta-reping-all", "ticket.updated", activeTk.ID)
+	expectNoEvent(subGamma.Live, "gamma-reping-all-excluded")
+}
