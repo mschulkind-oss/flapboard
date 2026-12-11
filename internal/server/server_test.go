@@ -2834,12 +2834,8 @@ func TestServerCommentVisibilityAndOutbox(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Disable automatic redirect following so we can assert 303 See Other.
-	noRedirectClient := &http.Client{
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	// Disable automatic redirect following so we can assert 303 See Other (and carry human session cookie for /ui/outbox/*).
+	noRedirectClient := mintHumanSessionClient(t, ts, srv)
 
 	// 1. Default visibility is internal (even on GitHub tickets).
 	code, body := doReq(t, noRedirectClient, "POST", ts.URL+"/v1/tickets/"+ghTk.ID+"/comments", "test-tok", "project:flap/agent", "", map[string]any{
@@ -3245,10 +3241,10 @@ func TestGitHubStatusAndUpstreamEndpoints(t *testing.T) {
 	defer func() { _ = srv.Close() }()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	noRedirect := mintHumanSessionClient(t, ts, srv)
 
 	// POST /v1/tickets/{id}/upstream rejects when github_upstream.enabled == false.
-	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"repo": "owner/ext-lib", "approved_by": "human:matt"})
+	code, _ = doReq(t, noRedirect, http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"repo": "owner/ext-lib", "approved_by": "human:matt"})
 	if code != http.StatusForbidden {
 		t.Fatalf("disabled POST /upstream = %d, want 403", code)
 	}
@@ -3303,13 +3299,13 @@ func TestGitHubStatusAndUpstreamEndpoints(t *testing.T) {
 	}
 
 	// Reject non-siding ticket.
-	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+managedTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"repo": "owner/ext-lib", "approved_by": "human:matt"})
+	code, _ = doReq(t, noRedirect, http.MethodPost, ts.URL+"/v1/tickets/"+managedTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"repo": "owner/ext-lib", "approved_by": "human:matt"})
 	if code != http.StatusBadRequest {
 		t.Fatalf("non-siding POST /upstream = %d, want 400", code)
 	}
 
 	// Success on siding ticket (uses project repo from project.yaml).
-	code, raw = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"approved_by": "human:matt"})
+	code, raw = doReq(t, noRedirect, http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"approved_by": "human:matt"})
 	if code != http.StatusOK {
 		t.Fatalf("success POST /upstream = %d: %s", code, raw)
 	}
@@ -3328,7 +3324,7 @@ func TestGitHubStatusAndUpstreamEndpoints(t *testing.T) {
 	}
 
 	// Already-upstreamed conflict returns 409.
-	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"approved_by": "human:matt"})
+	code, _ = doReq(t, noRedirect, http.MethodPost, ts.URL+"/v1/tickets/"+sidingTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"approved_by": "human:matt"})
 	if code != http.StatusConflict {
 		t.Fatalf("duplicate POST /upstream = %d, want 409", code)
 	}
@@ -3489,7 +3485,7 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 	}
 
 	// Enable github_upstream via UI form.
-	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	noRedirect := mintHumanSessionClient(t, ts, srv)
 	enResp, err := noRedirect.PostForm(ts.URL+"/ui/github/enable", url.Values{"redirect": {"/sidings"}})
 	if err != nil {
 		t.Fatal(err)
@@ -3705,7 +3701,7 @@ func TestWebUISendFeedbackAndSelfFeedbackIsolation(t *testing.T) {
 	}
 
 	// 3. Enable github_upstream via UI form -> GET /feedback shows ready == true composer.
-	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	noRedirect := mintHumanSessionClient(t, ts, srv)
 	enResp, err := noRedirect.PostForm(ts.URL+"/ui/github/enable", url.Values{"redirect": {"/feedback"}})
 	if err != nil {
 		t.Fatal(err)

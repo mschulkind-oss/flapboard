@@ -22,6 +22,7 @@ import (
 const (
 	DefaultBindAddr          = "127.0.0.1:8311"
 	DefaultWebAuthCookieName = "flapboard_web_token"
+	DefaultHumanTokenFile    = "human.token"
 )
 
 // Config holds the host daemon configuration (config.yaml).
@@ -154,6 +155,83 @@ func xdgFlapboardDir(envVar string, fallbackSubdirs ...string) (string, error) {
 		base = filepath.Join(append([]string{home}, fallbackSubdirs...)...)
 	}
 	return filepath.Join(base, "flapboard"), nil
+}
+
+// HumanTokenPath returns the host-only human.token path alongside configPath
+// (falling back to DefaultConfigPath()'s directory when configPath is empty).
+func HumanTokenPath(configPath string) string {
+	trimmed := strings.TrimSpace(configPath)
+	if trimmed == "" {
+		defCfg, err := DefaultConfigPath()
+		if err != nil {
+			return DefaultHumanTokenFile
+		}
+		trimmed = defCfg
+	}
+	return filepath.Join(filepath.Dir(trimmed), DefaultHumanTokenFile)
+}
+
+// LoadHumanToken reads and trims the host-only human.token file at path.
+func LoadHumanToken(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read human token %s: %w (run 'flapboard serve' on the host to initialize it)", path, err)
+	}
+	tok := strings.TrimSpace(string(raw))
+	if tok == "" {
+		return "", fmt.Errorf("human token %s is empty", path)
+	}
+	return tok, nil
+}
+
+// EnsureHumanToken reads an existing non-empty human.token at path, or creates it
+// atomically with 32 random bytes (hex-encoded, mode 0600) in a 0700 parent directory.
+func EnsureHumanToken(path string) (string, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		if tok := strings.TrimSpace(string(raw)); tok != "" {
+			return tok, nil
+		}
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("read human token %s: %w", path, err)
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create human token dir %s: %w", dir, err)
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate human token: %w", err)
+	}
+	tok := hex.EncodeToString(buf)
+
+	tmp, err := os.CreateTemp(dir, ".human.token-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp human token: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("chmod temp human token: %w", err)
+	}
+	if _, err := tmp.WriteString(tok + "\n"); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("write temp human token: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close temp human token: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return "", fmt.Errorf("rename human token %s: %w", path, err)
+	}
+	cleanup = false
+	return tok, nil
 }
 
 // DefaultConfigPath returns ~/.config/flapboard/config.yaml (respecting XDG_CONFIG_HOME).

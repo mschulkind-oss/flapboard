@@ -42,6 +42,7 @@ type Options struct {
 	DisableWebUI      bool
 	ReadOnly          bool
 	ConfigPath        string
+	HumanToken        string
 	GitHubRunner      githubsync.Runner
 	LinkConfig        web.LinkConfig
 	HeartbeatInterval time.Duration
@@ -63,6 +64,10 @@ type Server struct {
 	logger         *slog.Logger
 	slowThreshold  time.Duration
 	bootID         string
+	humanToken     string
+	humanCodesMu   sync.Mutex
+	humanCodes     map[string]time.Time
+	humanClock     func() time.Time
 	devBus         *pubsub.PubSub[string, string]
 	devWatchCancel context.CancelFunc
 	devWatchDone   chan struct{}
@@ -82,6 +87,10 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 	for _, t := range tokens {
 		tokenValues = append(tokenValues, t.Value)
 	}
+	humanToken, err := initHumanToken(opts)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &Server{
 		hub:           h,
@@ -94,6 +103,8 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 		logger:        opts.Logger,
 		slowThreshold: 50 * time.Millisecond,
 		bootID:        fmt.Sprintf("%d", time.Now().UnixNano()),
+		humanToken:    humanToken,
+		humanCodes:    make(map[string]time.Time),
 	}
 	if opts.DevMode {
 		s.devBus = pubsub.New[string, string](16)
@@ -254,7 +265,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
 	s.mux.Handle("PATCH /v1/tickets/{id}/comments/{cid}", s.requireAuth(http.HandlerFunc(s.handleUpdateComment)))
-	s.mux.Handle("POST /v1/tickets/{id}/upstream", s.requireAuthOrWebSession(http.HandlerFunc(s.handleUpstreamTicket)))
+	s.mux.Handle("POST /v1/auth/human-code", http.HandlerFunc(s.handleCreateHumanCode))
+	s.mux.Handle("POST /v1/tickets/{id}/upstream", s.requireHumanApproval(http.HandlerFunc(s.handleUpstreamTicket)))
 	s.mux.Handle("GET /v1/github/status", s.requireAuthOrWebSession(http.HandlerFunc(s.handleGitHubStatus)))
 	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
 	s.mux.Handle("GET /v1/events", s.requireAuth(http.HandlerFunc(s.handleEvents)))
@@ -266,18 +278,28 @@ func (s *Server) registerRoutes() {
 			s.mux.Handle(pattern, webSecurityHeaders(fn))
 		}
 		protectedWebRoute := func(pattern string, fn http.HandlerFunc, isSSE bool) {
-			s.mux.Handle(pattern, webSecurityHeaders(s.requireWebAuth(fn, isSSE)))
+			wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !isSSE && s.hasValidHumanSession(r) {
+					s.setHumanSessionCookie(w, r)
+				}
+				fn(w, r)
+			})
+			s.mux.Handle(pattern, webSecurityHeaders(s.requireWebAuth(wrapped, isSSE)))
 		}
+		humanGatedWebRoute := func(pattern string, fn http.HandlerFunc) {
+			s.mux.Handle(pattern, webSecurityHeaders(s.requireWebAuth(s.requireHumanApproval(fn), false)))
+		}
+		webRoute("GET /auth/human", s.handleHumanCodeExchange)
 		protectedWebRoute("GET /{$}", s.handleWebBoard, false)
 		protectedWebRoute("GET /surveys", s.handleWebSurveys, false)
 		protectedWebRoute("GET /outbox", s.handleWebOutbox, false)
-		protectedWebRoute("POST /ui/outbox/{ticket}/{cid}/approve", s.handleWebOutboxApprove, false)
-		protectedWebRoute("POST /ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject, false)
+		humanGatedWebRoute("POST /ui/outbox/{ticket}/{cid}/approve", s.handleWebOutboxApprove)
+		humanGatedWebRoute("POST /ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject)
 		protectedWebRoute("GET /sidings", s.handleWebExternal, false)
 		protectedWebRoute("GET /external", s.handleWebExternal, false)
 		protectedWebRoute("GET /feedback", s.handleWebFeedback, false)
 		protectedWebRoute("POST /ui/feedback", s.handleWebFeedbackSubmit, false)
-		protectedWebRoute("POST /ui/github/enable", s.handleWebGitHubEnable, false)
+		humanGatedWebRoute("POST /ui/github/enable", s.handleWebGitHubEnable)
 		protectedWebRoute("POST /ui/sidings/{slug}/repo", s.handleWebSidingRepo, false)
 		protectedWebRoute("GET /tickets/{id}", s.handleWebTicket, false)
 		webRoute("GET /static/style.css", s.handleWebCSS)
@@ -417,6 +439,9 @@ func (s *Server) webAuthCookieName() string {
 
 func (s *Server) isWebAuthenticated(r *http.Request) bool {
 	if !s.webAuthEnabled() {
+		return true
+	}
+	if s.hasValidHumanSession(r) {
 		return true
 	}
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
@@ -2378,6 +2403,9 @@ func (s *Server) handleUpstreamTicket(w http.ResponseWriter, r *http.Request) {
 	approvedBy := strings.TrimSpace(req.ApprovedBy)
 	if approvedBy == "" {
 		approvedBy = hdrActor
+	}
+	if approvedBy == "" && s.hasValidHumanSession(r) {
+		approvedBy = "human:browser"
 	}
 	if approvedBy == "" {
 		writeError(w, http.StatusBadRequest, "missing_approved_by", "approved_by or human X-Actor header is required")

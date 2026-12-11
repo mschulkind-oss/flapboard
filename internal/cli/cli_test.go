@@ -4862,3 +4862,71 @@ func TestCLIFileCrossProjectScopedToken(t *testing.T) {
 		t.Fatalf("expected show BETA-2 to fail for alpha-bound token")
 	}
 }
+
+func TestCLIAuthBrowser(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+
+	var outBuf, errBuf bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath, "--bind", "127.0.0.1:0"}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("init failed (%d): %s", rc, errBuf.String())
+	}
+
+	// Missing human.token fails cleanly before serve creates it.
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"auth", "browser", "--config", cfgPath, "--url", "http://127.0.0.1:1", "--no-open"}, &bytes.Buffer{}, &outBuf, &errBuf); rc == 0 {
+		t.Fatalf("expected auth browser without human.token to fail")
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := server.New(h, server.Options{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Human output prints single-use login URL.
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"auth", "browser", "--config", cfgPath, "--url", ts.URL, "--no-open"}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("auth browser failed (%d): %s", rc, errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), ts.URL+"/auth/human?code=") {
+		t.Fatalf("auth browser output = %q, want %s/auth/human?code=...", outBuf.String(), ts.URL)
+	}
+
+	// JSON output returns url and expires_at.
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"auth", "browser", "--config", cfgPath, "--url", ts.URL, "--no-open", "--json"}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("auth browser --json failed (%d): %s", rc, errBuf.String())
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(outBuf.Bytes(), &payload); err != nil {
+		t.Fatalf("decode auth browser --json: %v (%s)", err, outBuf.String())
+	}
+	if !strings.HasPrefix(payload["url"], ts.URL+"/auth/human?code=") || payload["expires_at"] == "" {
+		t.Fatalf("unexpected json payload: %v", payload)
+	}
+}

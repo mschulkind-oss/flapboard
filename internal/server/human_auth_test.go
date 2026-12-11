@@ -1,0 +1,430 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+func mintHumanSessionClient(t *testing.T, ts *httptest.Server, srv *Server) *http.Client {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/human-code", nil)
+	if err != nil {
+		t.Fatalf("new human-code request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+srv.HumanToken())
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/auth/human-code: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/auth/human-code = %d, want 200", resp.StatusCode)
+	}
+	var out struct {
+		Code string `json:"code"`
+		URL  string `json:"url"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode human-code response: %v", err)
+	}
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar.New: %v", err)
+	}
+	client := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	exResp, err := client.Get(ts.URL + out.URL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", out.URL, err)
+	}
+	_ = exResp.Body.Close()
+	if exResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET %s = %d, want 303", out.URL, exResp.StatusCode)
+	}
+	return client
+}
+
+func TestHumanAuthTokenFileCreation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	st, err := store.NewMarkdownStore(storeDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(dbPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+	h, err := hub.New(&config.Config{
+		StoreDir: storeDir,
+		DBPath:   dbPath,
+		Tokens:   []config.TokenEntry{{Name: "agent", Value: "agent-tok"}},
+	}, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	tokPath := config.HumanTokenPath(cfgPath)
+	info, err := os.Stat(tokPath)
+	if err != nil {
+		t.Fatalf("stat human.token: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("human.token mode = %o, want 0600", perm)
+	}
+	loaded, err := config.LoadHumanToken(tokPath)
+	if err != nil {
+		t.Fatalf("LoadHumanToken: %v", err)
+	}
+	if loaded != srv.HumanToken() || len(loaded) != 64 {
+		t.Fatalf("loaded token mismatch or unexpected len %d", len(loaded))
+	}
+}
+
+func TestHumanAuthCodeExchangeRollingCookieAndCSRF(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	tok := "fb_test_secret_token"
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+	h, err := hub.New(&config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "test", Value: tok}},
+	}, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{ConfigPath: cfgPath, TrustActorHeader: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Agent bearer token cannot mint a human code.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/human-code", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/auth/human-code with agent token: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("agent token POST /v1/auth/human-code = %d, want 401", resp.StatusCode)
+	}
+
+	// Valid human.token mints single-use code.
+	now := time.Unix(1700000000, 0)
+	srv.humanClock = func() time.Time { return now }
+
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/human-code", nil)
+	req.Header.Set("Authorization", "Bearer "+srv.HumanToken())
+	resp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/auth/human-code: %v", err)
+	}
+	var codeResp struct {
+		Code string `json:"code"`
+		URL  string `json:"url"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&codeResp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || codeResp.Code == "" || !strings.HasPrefix(codeResp.URL, "/auth/human?code=") {
+		t.Fatalf("unexpected human-code response: status=%d %+v", resp.StatusCode, codeResp)
+	}
+
+	// Exchange sets permanent rolling HttpOnly SameSite=Strict cookie and redirects 303 to /outbox.
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	exResp, err := noRedirect.Get(ts.URL + codeResp.URL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", codeResp.URL, err)
+	}
+	_ = exResp.Body.Close()
+	if exResp.StatusCode != http.StatusSeeOther || exResp.Header.Get("Location") != "/outbox" {
+		t.Fatalf("exchange = %d loc=%q, want 303 /outbox", exResp.StatusCode, exResp.Header.Get("Location"))
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range exResp.Cookies() {
+		if c.Name == humanSessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("missing %s cookie", humanSessionCookieName)
+	}
+	if !sessionCookie.HttpOnly || sessionCookie.SameSite != http.SameSiteStrictMode || sessionCookie.MaxAge != humanSessionMaxAgeSecs {
+		t.Fatalf("cookie attrs unexpected: %+v", sessionCookie)
+	}
+
+	// Code replay fails with 401.
+	replayResp, err := noRedirect.Get(ts.URL + codeResp.URL)
+	if err != nil {
+		t.Fatalf("replay GET: %v", err)
+	}
+	_ = replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replay = %d, want 401", replayResp.StatusCode)
+	}
+
+	// Expired code fails with 401.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/human-code", nil)
+	req.Header.Set("Authorization", "Bearer "+srv.HumanToken())
+	resp, _ = ts.Client().Do(req)
+	_ = json.NewDecoder(resp.Body).Decode(&codeResp)
+	_ = resp.Body.Close()
+	now = now.Add(humanCodeTTL + time.Second)
+	expResp, _ := noRedirect.Get(ts.URL + codeResp.URL)
+	_ = expResp.Body.Close()
+	if expResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired code = %d, want 401", expResp.StatusCode)
+	}
+
+	// Rolling cookie refresh on GET /outbox after time advances.
+	now = now.Add(24 * time.Hour)
+	outboxReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/outbox", nil)
+	outboxReq.AddCookie(sessionCookie)
+	outboxResp, err := noRedirect.Do(outboxReq)
+	if err != nil {
+		t.Fatalf("GET /outbox: %v", err)
+	}
+	_ = outboxResp.Body.Close()
+	if outboxResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /outbox = %d, want 200", outboxResp.StatusCode)
+	}
+	var refreshed *http.Cookie
+	for _, c := range outboxResp.Cookies() {
+		if c.Name == humanSessionCookieName {
+			refreshed = c
+		}
+	}
+	if refreshed == nil || refreshed.Value == sessionCookie.Value {
+		t.Fatalf("expected refreshed %s cookie with updated timestamp, got %+v", humanSessionCookieName, refreshed)
+	}
+
+	// CSRF guard rejects cross-site Sec-Fetch-Site and mismatched Origin.
+	csrfReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/github/enable", strings.NewReader("redirect=/sidings"))
+	csrfReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfReq.AddCookie(refreshed)
+	csrfResp, _ := noRedirect.Do(csrfReq)
+	var errPayload map[string]any
+	_ = json.NewDecoder(csrfResp.Body).Decode(&errPayload)
+	_ = csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden || errPayload["code"] != "human_approval_required" {
+		t.Fatalf("cross-site CSRF = %d %v, want 403 human_approval_required", csrfResp.StatusCode, errPayload)
+	}
+
+	originReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/github/enable", strings.NewReader("redirect=/sidings"))
+	originReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	originReq.Header.Set("Origin", "https://evil.example")
+	originReq.AddCookie(refreshed)
+	originResp, _ := noRedirect.Do(originReq)
+	_ = originResp.Body.Close()
+	if originResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("mismatched Origin = %d, want 403", originResp.StatusCode)
+	}
+}
+
+func TestHumanGatesRejectAgentTokensAndTailscaleHeader(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+	h, err := hub.New(&config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens: []config.TokenEntry{
+			{Name: "unscoped", Value: "unscoped-tok"},
+			{Name: "scoped", Value: "scoped-tok", Project: "ext-lib"},
+		},
+		WebAuth: config.WebAuthConfig{
+			Enabled:               true,
+			TrustTailscaleHeader:  true,
+			TailscaleAllowedUsers: []string{"matt@example.com"},
+		},
+		GitHubUpstream: config.GitHubUpstreamConfig{Enabled: true},
+	}, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{ConfigPath: cfgPath, TrustActorHeader: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	_, _, _ = h.AdoptProject(hub.AdoptProjectInput{
+		Slug:        "ext-lib",
+		Type:        model.BoardTypeExternal,
+		Repo:        "owner/ext-lib",
+		DisplayName: "ext-lib",
+	})
+	tk, _, _ := h.CreateTicket(hub.CreateTicketInput{
+		Project: "ext-lib",
+		Kind:    "bug",
+		Title:   "Gate test",
+		Actor:   "project:ext-lib/agent",
+	})
+
+	routes := []struct {
+		method string
+		path   string
+		body   string
+		ct     string
+	}{
+		{http.MethodPost, "/ui/outbox/" + tk.DisplayID() + "/c1/approve", "", "application/x-www-form-urlencoded"},
+		{http.MethodPost, "/ui/outbox/" + tk.DisplayID() + "/c1/reject", "", "application/x-www-form-urlencoded"},
+		{http.MethodPost, "/ui/github/enable", "redirect=/sidings", "application/x-www-form-urlencoded"},
+		{http.MethodPost, "/v1/tickets/" + tk.DisplayID() + "/upstream", `{"approved_by":"human:matt"}`, "application/json"},
+	}
+
+	for _, rt := range routes {
+		for _, tc := range []struct {
+			name    string
+			headers map[string]string
+			cookie  *http.Cookie
+		}{
+			{
+				name:    "unscoped agent bearer + human X-Actor",
+				headers: map[string]string{"Authorization": "Bearer unscoped-tok", "X-Actor": "human:matt"},
+			},
+			{
+				name:    "project-scoped token + X-Scope-Project",
+				headers: map[string]string{"Authorization": "Bearer scoped-tok", "X-Scope-Project": "ext-lib"},
+			},
+			{
+				name:    "Tailscale-User-Login without human cookie",
+				headers: map[string]string{"Tailscale-User-Login": "matt@example.com"},
+			},
+			{
+				name:   "read-only web login cookie without human cookie",
+				cookie: &http.Cookie{Name: config.DefaultWebAuthCookieName, Value: "unscoped-tok"},
+			},
+		} {
+			req, _ := http.NewRequest(rt.method, ts.URL+rt.path, bytes.NewBufferString(rt.body))
+			req.Header.Set("Content-Type", rt.ct)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			if tc.cookie != nil {
+				req.AddCookie(tc.cookie)
+			}
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Fatalf("%s %s (%s): %v", rt.method, rt.path, tc.name, err)
+			}
+			var payload map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&payload)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden || payload["code"] != "human_approval_required" {
+				t.Fatalf("%s %s (%s) = %d %v, want 403 human_approval_required", rt.method, rt.path, tc.name, resp.StatusCode, payload)
+			}
+		}
+	}
+
+	// Confirm the /outbox page itself still loads with the human session cookie under web_auth.
+	humanClient := mintHumanSessionClient(t, ts, srv)
+	resp, err := humanClient.Get(ts.URL + "/outbox")
+	if err != nil {
+		t.Fatalf("GET /outbox with human session: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /outbox with human session = %d, want 200", resp.StatusCode)
+	}
+
+	// Sanity check form submit with human cookie on /ui/github/enable.
+	enResp, err := humanClient.PostForm(ts.URL+"/ui/github/enable", url.Values{"redirect": {"/sidings"}})
+	if err != nil {
+		t.Fatalf("POST /ui/github/enable with human session: %v", err)
+	}
+	_ = enResp.Body.Close()
+	if enResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /ui/github/enable with human session = %d, want 303", enResp.StatusCode)
+	}
+}
+
+func FuzzHumanSessionCookie(f *testing.F) {
+	srv := &Server{
+		humanToken: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}
+	now := time.Unix(1700000000, 0)
+	valid := srv.signHumanSessionCookie(now)
+
+	f.Add(valid)
+	f.Add("")
+	f.Add("v1.0.deadbeef")
+	f.Add("v2.1700000000.deadbeef")
+	f.Add("v1.notanumber.deadbeef")
+	f.Add(valid + "x")
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		ok := srv.verifyHumanSessionValue(raw, now)
+		if ok && raw != valid {
+			// Any other valid string must have a valid v1.<ts>.<hmac> for this token.
+			parts := strings.Split(raw, ".")
+			if len(parts) != 3 || parts[0] != humanCookieVersion {
+				t.Fatalf("accepted malformed cookie %q", raw)
+			}
+		}
+	})
+}

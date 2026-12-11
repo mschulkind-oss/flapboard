@@ -15,8 +15,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,6 +71,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdDoctor(rest, stdout, stderr)
 	case "github":
 		err = cmdGithub(rest, stdout, stderr)
+	case "auth":
+		err = cmdAuth(rest, stdout, stderr)
 	case "paths":
 		err = cmdPaths(rest, stdout, stderr)
 	case "seed-demo":
@@ -143,6 +147,7 @@ Host / admin commands:
   reindex    Rebuild SQLite + FTS5 index from canonical Markdown files
   doctor     Verify config, store, token permissions, and SQLite/FTS5 health (or hub reachability with --client)
   github     Check GitHub upstream readiness or enable opt-in ('github status|enable')
+  auth       Mint a single-use human browser login URL ('auth browser')
   paths      Print resolved config, canonical store, and ephemeral index/WAL paths
   seed-demo  Populate a store with a fictional demo dataset for local dev
 
@@ -414,6 +419,125 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	}
 
 	return serveListeners(ctx, listeners, srv.Handler())
+}
+
+func cmdAuth(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		_, _ = fmt.Fprintln(stdout, "usage: flapboard auth browser [flags]")
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "browser":
+		return cmdAuthBrowser(rest, stdout, stderr)
+	case "help", "-h", "--help":
+		_, _ = fmt.Fprintln(stdout, "usage: flapboard auth browser [flags]")
+		return nil
+	default:
+		return fmt.Errorf("unknown auth subcommand %q (expected browser)", sub)
+	}
+}
+
+func cmdAuthBrowser(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("auth browser", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	baseURL := fs.String("url", "", "hub base URL (defaults to FLAPBOARD_URL, client_url, or http://<bind_addr>)")
+	noOpen := fs.Bool("no-open", false, "print the login URL without launching a browser")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	resolvedCfg := strings.TrimSpace(*cfgPath)
+	if resolvedCfg == "" {
+		var err error
+		resolvedCfg, err = config.DefaultConfigPath()
+		if err != nil {
+			return err
+		}
+	}
+	humanTok, err := config.LoadHumanToken(config.HumanTokenPath(resolvedCfg))
+	if err != nil {
+		return err
+	}
+
+	hubURL := strings.TrimSpace(*baseURL)
+	if hubURL == "" {
+		hubURL = strings.TrimSpace(os.Getenv("FLAPBOARD_URL"))
+	}
+	if hubURL == "" {
+		if cfg, err := config.Load(resolvedCfg); err == nil {
+			if cfg.ClientURL != "" {
+				hubURL = cfg.ClientURL
+			} else if cfg.BindAddr != "" {
+				hubURL = "http://" + cfg.BindAddr
+			}
+		}
+	}
+	if hubURL == "" {
+		hubURL = "http://" + config.DefaultBindAddr
+	}
+	hubURL = strings.TrimRight(hubURL, "/")
+
+	req, err := http.NewRequest(http.MethodPost, hubURL+"/v1/auth/human-code", nil)
+	if err != nil {
+		return fmt.Errorf("build human-code request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+humanTok)
+
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("request human auth code from %s: %w", hubURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return fmt.Errorf("read human-code response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("human-code request failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	}
+
+	var out struct {
+		Code      string `json:"code"`
+		URL       string `json:"url"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := json.Unmarshal(bodyBytes, &out); err != nil {
+		return fmt.Errorf("decode human-code response: %w", err)
+	}
+	fullURL := hubURL + out.URL
+
+	if !*noOpen {
+		openBrowserBestEffort(fullURL)
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{
+			"url":        fullURL,
+			"expires_at": out.ExpiresAt,
+		})
+	}
+	_, _ = fmt.Fprintf(stdout, "Open in browser (single-use, expires %s):\n%s\n", out.ExpiresAt, fullURL)
+	return nil
+}
+
+func openBrowserBestEffort(targetURL string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", targetURL)
+	case "linux":
+		cmd = exec.Command("xdg-open", targetURL)
+	default:
+		return
+	}
+	_ = cmd.Start()
 }
 
 // githubProbeRunner is used by `flapboard github status` and overridden in tests.
