@@ -27,6 +27,8 @@ type ListFilter struct {
 	ExcludeProject string
 	Statuses       []string
 	Kinds          []string
+	Priorities     []string
+	Severities     []string
 	Labels         []string
 	Topics         []string
 	Reporter       string
@@ -1663,8 +1665,28 @@ func buildFilterSQL(f ListFilter, alias string) (string, []any) {
 		clauses = append(clauses, fmt.Sprintf("%s.project != ?", alias))
 		args = append(args, f.ExcludeProject)
 	}
+	addLowerIn := func(col string, vals []string) {
+		var clean []string
+		for _, v := range vals {
+			if s := strings.ToLower(strings.TrimSpace(v)); s != "" {
+				clean = append(clean, s)
+			}
+		}
+		if len(clean) == 0 {
+			return
+		}
+		placeholders := make([]string, len(clean))
+		for i, v := range clean {
+			placeholders[i] = "?"
+			args = append(args, v)
+		}
+		clauses = append(clauses, fmt.Sprintf("LOWER(%s.%s) IN (%s)", alias, col, strings.Join(placeholders, ",")))
+	}
+
 	addIn("status", f.Statuses)
 	addIn("kind", f.Kinds)
+	addLowerIn("priority", f.Priorities)
+	addLowerIn("severity", f.Severities)
 	if f.Reporter != "" {
 		clauses = append(clauses, fmt.Sprintf("%s.reporter = ?", alias))
 		args = append(args, f.Reporter)

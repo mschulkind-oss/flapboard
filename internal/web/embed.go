@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"io"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -230,28 +231,50 @@ type WaitingProject struct {
 
 // BoardData is the template model for GET /.
 type BoardData struct {
-	Sidebar         SidebarData
-	SelectedDetail  *ProjectNavItem
-	Flow            FlowOverview
-	Projects        []string
-	Statuses        []string
-	Kinds           []string
-	SelectedProj    string
-	SelectedStatus  string
-	SelectedKind    string
-	SelectedTopic   string
-	SelectedWindow  string
-	Query           string
-	ActiveSurveys   []ActiveSurveyStripItem
-	Tickets         []BoardRow
-	RecentlyCleared []BoardRow
-	FiledByTickets  []BoardRow
-	TickerTickets   []BoardRow
-	DevMode         bool
-	ReadOnly        bool
-	TotalCount      int
-	FiledByCount    int
-	ExternalSummary model.ExternalSummary
+	Sidebar          SidebarData
+	SelectedDetail   *ProjectNavItem
+	Flow             FlowOverview
+	Projects         []string
+	Statuses         []string
+	Kinds            []string
+	SelectedProj     string
+	SelectedStatus   string
+	SelectedKind     string
+	SelectedPriority string
+	SelectedSeverity string
+	SelectedTopic    string
+	SelectedLabel    string
+	SelectedWindow   string
+	Query            string
+	ActiveSurveys    []ActiveSurveyStripItem
+	Tickets          []BoardRow
+	RecentlyCleared  []BoardRow
+	FiledByTickets   []BoardRow
+	TickerTickets    []BoardRow
+	DevMode          bool
+	ReadOnly         bool
+	TotalCount       int
+	FiledByCount     int
+	ExternalSummary  model.ExternalSummary
+	FilterURLs       BoardFilterURLs
+}
+
+// BoardFilterURLs holds precomputed base/clear URLs for clickable board filter chips.
+type BoardFilterURLs struct {
+	SetProject    string
+	ClearProject  string
+	SetStatus     string
+	ResetStatus   string
+	SetKind       string
+	ClearKind     string
+	SetPriority   string
+	ClearPriority string
+	SetSeverity   string
+	ClearSeverity string
+	SetTopic      string
+	ClearTopic    string
+	SetLabel      string
+	ClearLabel    string
 }
 
 // ExternalData is the template model for GET /external (walled-off external feedback shelf).
@@ -400,12 +423,15 @@ type OutboxData struct {
 
 // BoardRow represents a single row on the split-flap board.
 type BoardRow struct {
-	Ticket          model.Ticket
-	DisplayID       string
-	Snippet         string
-	CommentCount    int
-	SurveyResponded int
-	SurveyTotal     int
+	Ticket           model.Ticket
+	DisplayID        string
+	Snippet          string
+	CommentCount     int
+	SurveyResponded  int
+	SurveyTotal      int
+	ReporterDisplay  string
+	ReporterTitle    string
+	ExternalShortRef string
 }
 
 // SurveyChip represents a responded target chip with an optional #cN jump-link anchor.
@@ -545,6 +571,10 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 			"statusClass": func(s string) string {
 				return "status-" + strings.ReplaceAll(strings.ToLower(s), "_", "-")
 			},
+			"boardFilterURL":   buildBoardFilterURL,
+			"displayReporter":  displayReporter,
+			"reporterTitle":    reporterTitle,
+			"externalShortRef": externalShortRef,
 		},
 	}
 	for _, opt := range opts {
@@ -657,7 +687,19 @@ func (r *Renderer) RenderBoard(w io.Writer, data BoardData) error {
 	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
-	return tmpl.Execute(w, data)
+	data.FilterURLs = buildBoardFilterURLs(&data)
+	enrichBoardRowDisplay(data.Tickets)
+	enrichBoardRowDisplay(data.RecentlyCleared)
+	enrichBoardRowDisplay(data.FiledByTickets)
+	return tmpl.Execute(w, &data)
+}
+
+func enrichBoardRowDisplay(rows []BoardRow) {
+	for i := range rows {
+		rows[i].ReporterDisplay = displayReporter(rows[i].Ticket)
+		rows[i].ReporterTitle = reporterTitle(rows[i].Ticket)
+		rows[i].ExternalShortRef = externalShortRef(rows[i].Ticket)
+	}
 }
 
 // RenderExternal renders the walled-off External Feedback shelf (GET /external).
@@ -668,7 +710,7 @@ func (r *Renderer) RenderExternal(w io.Writer, data ExternalData) error {
 	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
-	return tmpl.Execute(w, data)
+	return tmpl.Execute(w, &data)
 }
 
 // RenderSurveys renders the Concourse /surveys directory page.
@@ -679,7 +721,7 @@ func (r *Renderer) RenderSurveys(w io.Writer, data SurveysData) error {
 	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
-	return tmpl.Execute(w, data)
+	return tmpl.Execute(w, &data)
 }
 
 // RenderOutbox renders the Pending External Outbox page (GET /outbox).
@@ -690,7 +732,7 @@ func (r *Renderer) RenderOutbox(w io.Writer, data OutboxData) error {
 	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
-	return tmpl.Execute(w, data)
+	return tmpl.Execute(w, &data)
 }
 
 // RenderFeedback renders the "Send Feedback to Flapboard" page (GET /feedback).
@@ -701,7 +743,7 @@ func (r *Renderer) RenderFeedback(w io.Writer, data FeedbackData) error {
 	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
-	return tmpl.Execute(w, data)
+	return tmpl.Execute(w, &data)
 }
 
 // RenderTicket renders a single ticket detail page.
@@ -885,7 +927,7 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		UpstreamBody:          upstreamBody,
 		UpstreamComments:      upstreamComments,
 		FallbackIssueURL:      fallbackIssueURL,
-		ReporterHTML:          lctx.ActorLink(t.Reporter, shortActorName(t.Reporter), "inspector-actor"),
+		ReporterHTML:          renderReporterHTML(lctx, t),
 		WatcherHTML:           watcherHTML,
 		ProjectDirectoryJSON:  lctx.DirectoryJSON(),
 		DevMode:               r.devMode,
@@ -897,6 +939,155 @@ func shortActorName(a string) string {
 	a = strings.TrimSpace(a)
 	a = strings.TrimPrefix(a, "project:")
 	return strings.TrimSuffix(a, "/agent")
+}
+
+func buildBoardFilterURLs(data *BoardData) BoardFilterURLs {
+	encodeWithout := func(omit string) string {
+		var b strings.Builder
+		b.Grow(48)
+		add := func(k, v string) {
+			if k == omit {
+				return
+			}
+			v = strings.TrimSpace(v)
+			if v == "" {
+				return
+			}
+			if b.Len() > 0 {
+				b.WriteByte('&')
+			}
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.WriteString(url.QueryEscape(v))
+		}
+		add("project", data.SelectedProj)
+		add("status", data.SelectedStatus)
+		add("kind", data.SelectedKind)
+		add("priority", data.SelectedPriority)
+		add("severity", data.SelectedSeverity)
+		add("topic", data.SelectedTopic)
+		add("label", data.SelectedLabel)
+		add("q", data.Query)
+		if w := strings.TrimSpace(data.SelectedWindow); w != "" && w != "24h" {
+			add("window", w)
+		}
+		return b.String()
+	}
+	mkPair := func(key string) (setPrefix, clearURL string) {
+		p := encodeWithout(key)
+		if p == "" {
+			return "/?" + key + "=", "/"
+		}
+		return "/?" + p + "&" + key + "=", "/?" + p
+	}
+	setProj, clearProj := mkPair("project")
+	setStat, clearStat := mkPair("status")
+	resetStat := "/?status=active"
+	if clearStat != "/" {
+		resetStat = setStat + "active"
+	}
+	setKind, clearKind := mkPair("kind")
+	setPrio, clearPrio := mkPair("priority")
+	setSev, clearSev := mkPair("severity")
+	setTopic, clearTopic := mkPair("topic")
+	setLabel, clearLabel := mkPair("label")
+	return BoardFilterURLs{
+		SetProject:    setProj,
+		ClearProject:  clearProj,
+		SetStatus:     setStat,
+		ResetStatus:   resetStat,
+		SetKind:       setKind,
+		ClearKind:     clearKind,
+		SetPriority:   setPrio,
+		ClearPriority: clearPrio,
+		SetSeverity:   setSev,
+		ClearSeverity: clearSev,
+		SetTopic:      setTopic,
+		ClearTopic:    clearTopic,
+		SetLabel:      setLabel,
+		ClearLabel:    clearLabel,
+	}
+}
+
+func buildBoardFilterURL(data *BoardData, key, val string) string {
+	val = strings.TrimSpace(val)
+	if data.FilterURLs.SetStatus == "" {
+		data.FilterURLs = buildBoardFilterURLs(data)
+	}
+	u := data.FilterURLs
+	var setPrefix, clearURL, cur string
+	switch key {
+	case "project":
+		setPrefix, clearURL, cur = u.SetProject, u.ClearProject, data.SelectedProj
+	case "status":
+		if strings.EqualFold(strings.TrimSpace(data.SelectedStatus), val) && val != "active" {
+			return u.ResetStatus
+		}
+		if val == "" {
+			return u.ResetStatus
+		}
+		return u.SetStatus + url.QueryEscape(val)
+	case "kind":
+		setPrefix, clearURL, cur = u.SetKind, u.ClearKind, data.SelectedKind
+	case "priority":
+		setPrefix, clearURL, cur = u.SetPriority, u.ClearPriority, data.SelectedPriority
+	case "severity":
+		setPrefix, clearURL, cur = u.SetSeverity, u.ClearSeverity, data.SelectedSeverity
+	case "topic":
+		setPrefix, clearURL, cur = u.SetTopic, u.ClearTopic, data.SelectedTopic
+	case "label":
+		setPrefix, clearURL, cur = u.SetLabel, u.ClearLabel, data.SelectedLabel
+	}
+	if val == "" || strings.EqualFold(strings.TrimSpace(cur), val) {
+		return clearURL
+	}
+	return setPrefix + url.QueryEscape(val)
+}
+
+func githubAuthor(t model.Ticket) string {
+	if t.Context == nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.TrimSpace(t.Context["author"]), "@")
+}
+
+func displayReporter(t model.Ticket) string {
+	if author := githubAuthor(t); author != "" && t.IsGitHub() {
+		return "@" + author
+	}
+	return shortActorName(t.Reporter)
+}
+
+func reporterTitle(t model.Ticket) string {
+	if author := githubAuthor(t); author != "" && t.IsGitHub() {
+		return fmt.Sprintf("GitHub author: @%s (synced via %s)", author, t.Reporter)
+	}
+	return "Reporter: " + t.Reporter
+}
+
+func externalShortRef(t model.Ticket) string {
+	if t.ExternalRef == nil {
+		return ""
+	}
+	if i := strings.LastIndex(t.ExternalRef.Key, "#"); i >= 0 {
+		num := t.ExternalRef.Key[i+1:]
+		if t.ExternalRef.Kind == "pr" {
+			return "PR #" + num
+		}
+		return "#" + num
+	}
+	return t.ExternalBadge()
+}
+
+func renderReporterHTML(lctx LinkContext, t model.Ticket) template.HTML {
+	if author := githubAuthor(t); author != "" && t.IsGitHub() {
+		esc := template.HTMLEscapeString(author)
+		return template.HTML(fmt.Sprintf(
+			`<a class="inspector-actor" href="https://github.com/%s" target="_blank" rel="noopener noreferrer">@%s</a> <span class="muted">(via GitHub sync)</span>`,
+			esc, esc,
+		))
+	}
+	return lctx.ActorLink(t.Reporter, shortActorName(t.Reporter), "inspector-actor")
 }
 
 func buildUpstreamPreview(ticketBody string, comments []model.Comment) (string, []UpstreamCommentOption) {

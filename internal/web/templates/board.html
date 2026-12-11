@@ -157,9 +157,9 @@
               {{if .SelectedDetail}}{{.SelectedDetail.DisplayName}} · Line Health{{else}}Concourse Telemetry{{end}}
             </span>
             <div class="window-switcher" role="group" aria-label="Activity window">
-              <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=6h" class="win-btn{{if eq .SelectedWindow "6h"}} active{{end}}" title="Last 6 hours (30m buckets)">6h</a>
-              <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=24h" class="win-btn{{if eq .SelectedWindow "24h"}} active{{end}}" title="Last 24 hours (hourly buckets)">24h</a>
-              <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=7d" class="win-btn{{if eq .SelectedWindow "7d"}} active{{end}}" title="Last 7 days (daily buckets)">7d</a>
+              <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .SelectedPriority}}priority={{.SelectedPriority}}&amp;{{end}}{{if .SelectedSeverity}}severity={{.SelectedSeverity}}&amp;{{end}}{{if .SelectedTopic}}topic={{.SelectedTopic}}&amp;{{end}}{{if .SelectedLabel}}label={{.SelectedLabel}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=6h" class="win-btn{{if eq .SelectedWindow "6h"}} active{{end}}" title="Last 6 hours (30m buckets)">6h</a>
+              <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .SelectedPriority}}priority={{.SelectedPriority}}&amp;{{end}}{{if .SelectedSeverity}}severity={{.SelectedSeverity}}&amp;{{end}}{{if .SelectedTopic}}topic={{.SelectedTopic}}&amp;{{end}}{{if .SelectedLabel}}label={{.SelectedLabel}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=24h" class="win-btn{{if eq .SelectedWindow "24h"}} active{{end}}" title="Last 24 hours (hourly buckets)">24h</a>
+              <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .SelectedPriority}}priority={{.SelectedPriority}}&amp;{{end}}{{if .SelectedSeverity}}severity={{.SelectedSeverity}}&amp;{{end}}{{if .SelectedTopic}}topic={{.SelectedTopic}}&amp;{{end}}{{if .SelectedLabel}}label={{.SelectedLabel}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=7d" class="win-btn{{if eq .SelectedWindow "7d"}} active{{end}}" title="Last 7 days (daily buckets)">7d</a>
             </div>
           </div>
           <div class="flow-bar-wrap" title="All-time flow mix: {{.Flow.DoneCount}} cleared, {{.Flow.InTransitCount}} in transit, {{.Flow.WaitingCount}} waiting">
@@ -401,12 +401,12 @@
 
         <div class="toolbar">
         <div class="status-tabs" role="tablist">
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=active{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "active"}} active{{end}}">Active <span class="tab-count">{{.Flow.ActiveCount}}</span></a>
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=all{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "all"}} active{{end}}">All <span class="tab-count">{{.Flow.TotalCount}}</span></a>
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=open{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "open"}} active{{end}}">Open <span class="tab-count">{{.Flow.WaitingCount}}</span></a>
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=triaged{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "triaged"}} active{{end}}">Triaged <span class="tab-count">{{.Flow.TriagedCount}}</span></a>
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "in_progress"}} active{{end}}">In Progress <span class="tab-count">{{.Flow.InProgressCount}}</span></a>
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=resolved{{if .SelectedKind}}&amp;kind={{.SelectedKind}}{{end}}{{if .Query}}&amp;q={{.Query}}{{end}}" class="tab{{if eq .SelectedStatus "resolved"}} active{{end}}">Resolved <span class="tab-count">{{.Flow.DoneCount}}</span></a>
+          <a href="{{boardFilterURL $ "status" "active"}}" class="tab{{if eq .SelectedStatus "active"}} active{{end}}">Active <span class="tab-count">{{.Flow.ActiveCount}}</span></a>
+          <a href="{{boardFilterURL $ "status" "all"}}" class="tab{{if eq .SelectedStatus "all"}} active{{end}}">All <span class="tab-count">{{.Flow.TotalCount}}</span></a>
+          <a href="{{boardFilterURL $ "status" "open"}}" class="tab{{if eq .SelectedStatus "open"}} active{{end}}">Open <span class="tab-count">{{.Flow.WaitingCount}}</span></a>
+          <a href="{{boardFilterURL $ "status" "triaged"}}" class="tab{{if eq .SelectedStatus "triaged"}} active{{end}}">Triaged <span class="tab-count">{{.Flow.TriagedCount}}</span></a>
+          <a href="{{boardFilterURL $ "status" "in_progress"}}" class="tab{{if eq .SelectedStatus "in_progress"}} active{{end}}">In Progress <span class="tab-count">{{.Flow.InProgressCount}}</span></a>
+          <a href="{{boardFilterURL $ "status" "resolved"}}" class="tab{{if eq .SelectedStatus "resolved"}} active{{end}}">Resolved <span class="tab-count">{{.Flow.DoneCount}}</span></a>
         </div>
 
         <form class="filters" method="get" action="/">
@@ -419,13 +419,35 @@
             <option value="{{.}}" {{if eq . $.SelectedKind}}selected{{end}}>{{.}}</option>
             {{end}}
           </select>
+          {{if .SelectedPriority}}<input type="hidden" name="priority" value="{{.SelectedPriority}}">{{end}}
+          {{if .SelectedSeverity}}<input type="hidden" name="severity" value="{{.SelectedSeverity}}">{{end}}
           {{if .SelectedTopic}}<input type="hidden" name="topic" value="{{.SelectedTopic}}">{{end}}
+          {{if .SelectedLabel}}<input type="hidden" name="label" value="{{.SelectedLabel}}">{{end}}
+          {{if and .SelectedWindow (ne .SelectedWindow "24h")}}<input type="hidden" name="window" value="{{.SelectedWindow}}">{{end}}
           <button type="submit" class="btn">Search</button>
-          {{if or .Query .SelectedStatus .SelectedKind .SelectedTopic}}
-          <a href="/{{if .SelectedProj}}?project={{.SelectedProj}}{{end}}" class="btn btn-muted">Clear{{if .SelectedTopic}} (#{{.SelectedTopic}}){{end}}</a>
+          {{if or .Query (and .SelectedStatus (ne .SelectedStatus "active")) .SelectedKind .SelectedPriority .SelectedSeverity .SelectedTopic .SelectedLabel}}
+          <a href="/{{if .SelectedProj}}?project={{.SelectedProj}}{{end}}" class="btn btn-muted">Clear</a>
           {{end}}
         </form>
         </div>
+
+        {{if or .SelectedPriority .SelectedSeverity .SelectedTopic .SelectedLabel}}
+        <div class="active-filters-bar" aria-label="Active filters">
+          <span class="active-filters-label">Filtered by:</span>
+          {{if .SelectedPriority}}
+          <a href="{{boardFilterURL $ "priority" .SelectedPriority}}" class="active-filter-pill" title="Remove priority filter">priority: {{.SelectedPriority}} <span aria-hidden="true">×</span></a>
+          {{end}}
+          {{if .SelectedSeverity}}
+          <a href="{{boardFilterURL $ "severity" .SelectedSeverity}}" class="active-filter-pill" title="Remove severity filter">severity: {{.SelectedSeverity}} <span aria-hidden="true">×</span></a>
+          {{end}}
+          {{if .SelectedTopic}}
+          <a href="{{boardFilterURL $ "topic" .SelectedTopic}}" class="active-filter-pill" title="Remove topic filter">#{{.SelectedTopic}} <span aria-hidden="true">×</span></a>
+          {{end}}
+          {{if .SelectedLabel}}
+          <a href="{{boardFilterURL $ "label" .SelectedLabel}}" class="active-filter-pill" title="Remove label filter">{{.SelectedLabel}} <span aria-hidden="true">×</span></a>
+          {{end}}
+        </div>
+        {{end}}
 
       {{if and .SelectedDetail (not .SelectedDetail.IsInbox)}}
       <div class="section-header" id="incoming">
@@ -443,36 +465,53 @@
         </div>
         {{if .Tickets}}
           {{range .Tickets}}
-          <a class="board-row" href="/tickets/{{.DisplayID}}">
+          <div class="board-row{{if .Ticket.IsGitHub}} row-linked{{end}}" data-href="/tickets/{{.DisplayID}}">
             <span class="cell-id">
-              <span class="ticket-id">{{.Ticket.ID}}</span>
-              <span class="proj-pill{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}">{{.Ticket.Project}}</span>
+              <a class="ticket-id row-link" href="/tickets/{{.DisplayID}}">{{.Ticket.ID}}</a>
+              <span class="id-subrow">
+                <a class="proj-pill filter-chip{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}{{if eq $.SelectedProj .Ticket.Project}} is-active-filter{{end}}" href="{{if eq $.SelectedProj .Ticket.Project}}{{$.FilterURLs.ClearProject}}{{else}}{{$.FilterURLs.SetProject}}{{.Ticket.Project}}{{end}}" title="Filter by line: {{.Ticket.Project}}">{{.Ticket.Project}}</a>
+                {{if .Ticket.ExternalBadge}}
+                  {{if .Ticket.ExternalRef.URL}}
+                  <a class="external-id-link" href="{{.Ticket.ExternalRef.URL}}" target="_blank" rel="noopener noreferrer" aria-label="Linked {{.Ticket.ExternalBadge}}" title="Linked to GitHub ({{.Ticket.ExternalRef.Key}}) · Internal notes stay local; use --public to draft a GitHub reply">
+                    <svg class="gh-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+                    <span>{{.ExternalShortRef}}</span>
+                    <span class="link-glyph" aria-hidden="true">🔗</span>
+                  </a>
+                  {{else}}
+                  <span class="external-id-link" aria-label="Linked {{.Ticket.ExternalBadge}}" title="Linked to GitHub ({{.Ticket.ExternalRef.Key}}) · Internal notes stay local; use --public to draft a GitHub reply">
+                    <svg class="gh-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+                    <span>{{.ExternalShortRef}}</span>
+                    <span class="link-glyph" aria-hidden="true">🔗</span>
+                  </span>
+                  {{end}}
+                {{end}}
+              </span>
             </span>
             <span class="cell-meta-col">
-              <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+              <a class="pill {{statusClass .Ticket.Status}} filter-chip{{if eq $.SelectedStatus .Ticket.Status}} is-active-filter{{end}}" href="{{if and (eq $.SelectedStatus .Ticket.Status) (ne .Ticket.Status "active")}}{{$.FilterURLs.ResetStatus}}{{else}}{{$.FilterURLs.SetStatus}}{{.Ticket.Status}}{{end}}" title="Filter by status: {{.Ticket.Status}}">{{upper .Ticket.Status}}</a>
               <span class="cell-kind">
-                <span class="kind-chip">{{.Ticket.Kind}}</span>{{if .Ticket.ExternalBadge}}<span class="external-badge" title="{{.Ticket.ExternalRef.Key}}">{{.Ticket.ExternalBadge}}</span>{{end}}
+                <a class="kind-chip filter-chip{{if eq $.SelectedKind .Ticket.Kind}} is-active-filter{{end}}" href="{{if eq $.SelectedKind .Ticket.Kind}}{{$.FilterURLs.ClearKind}}{{else}}{{$.FilterURLs.SetKind}}{{.Ticket.Kind}}{{end}}" title="Filter by kind: {{.Ticket.Kind}}">{{.Ticket.Kind}}</a>
                 {{if gt .SurveyTotal 0}}
                 <span class="survey-pill" title="Survey: {{.SurveyResponded}}/{{.SurveyTotal}} responded">SURVEY <span class="survey-frac">{{.SurveyResponded}}/{{.SurveyTotal}}</span></span>
                 {{end}}
                 {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
-                <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+                <a class="priority-chip prio-{{.Ticket.Priority}} filter-chip{{if eq $.SelectedPriority .Ticket.Priority}} is-active-filter{{end}}" href="{{if eq $.SelectedPriority .Ticket.Priority}}{{$.FilterURLs.ClearPriority}}{{else}}{{$.FilterURLs.SetPriority}}{{.Ticket.Priority}}{{end}}" title="Filter by priority: {{.Ticket.Priority}}">{{.Ticket.Priority}}</a>
                 {{end}}
                 {{if .Ticket.Severity}}
-                <span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>
+                <a class="sev-chip sev-{{.Ticket.Severity}} filter-chip{{if eq $.SelectedSeverity .Ticket.Severity}} is-active-filter{{end}}" href="{{if eq $.SelectedSeverity .Ticket.Severity}}{{$.FilterURLs.ClearSeverity}}{{else}}{{$.FilterURLs.SetSeverity}}{{.Ticket.Severity}}{{end}}" title="Filter by severity: {{.Ticket.Severity}}">{{.Ticket.Severity}}</a>
                 {{end}}
               </span>
             </span>
             <span class="cell-title">
               <span class="title-line">
-                <span class="title-text">{{.Ticket.Title}}</span>
+                <a class="title-text row-link" href="/tickets/{{.DisplayID}}">{{.Ticket.Title}}</a>
                 {{if gt .CommentCount 0}}
                 <span class="comment-count" title="{{.CommentCount}} comments">💬 {{.CommentCount}}</span>
                 {{end}}
                 {{if or .Ticket.Topics .Ticket.Labels}}
                 <span class="labels inline-labels">
-                  {{range .Ticket.Topics}}<span class="label topic-chip" title="Topic: #{{.}}">#{{.}}</span>{{end}}
-                  {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+                  {{range .Ticket.Topics}}<a class="label topic-chip filter-chip{{if eq $.SelectedTopic .}} is-active-filter{{end}}" href="{{if eq $.SelectedTopic .}}{{$.FilterURLs.ClearTopic}}{{else}}{{$.FilterURLs.SetTopic}}{{.}}{{end}}" title="Filter by topic: #{{.}}">#{{.}}</a>{{end}}
+                  {{range .Ticket.Labels}}<a class="label filter-chip{{if eq $.SelectedLabel .}} is-active-filter{{end}}" href="{{if eq $.SelectedLabel .}}{{$.FilterURLs.ClearLabel}}{{else}}{{$.FilterURLs.SetLabel}}{{.}}{{end}}" title="Filter by label: {{.}}">{{.}}</a>{{end}}
                 </span>
                 {{end}}
               </span>
@@ -480,11 +519,11 @@
             </span>
             <span class="cell-activity">
               <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
-              <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}">
-                {{shortActor .Ticket.Reporter}}
+              <span class="actor-line{{if .Ticket.IsGitHub}} actor-linked{{end}}" title="{{.ReporterTitle}}">
+                {{.ReporterDisplay}}
               </span>
             </span>
-          </a>
+          </div>
           {{end}}
         {{else}}
           <div class="empty">
@@ -510,46 +549,64 @@
           <span class="head-right">CLEARED</span>
         </div>
         {{range .RecentlyCleared}}
-        <a class="board-row row-cleared" href="/tickets/{{.DisplayID}}">
+        <div class="board-row row-cleared{{if .Ticket.IsGitHub}} row-linked{{end}}" data-href="/tickets/{{.DisplayID}}">
           <span class="cell-id">
-            <span class="ticket-id">{{.Ticket.ID}}</span>
-            <span class="proj-pill{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}">{{.Ticket.Project}}</span>
+            <a class="ticket-id row-link" href="/tickets/{{.DisplayID}}">{{.Ticket.ID}}</a>
+            <span class="id-subrow">
+              <a class="proj-pill filter-chip{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}{{if eq $.SelectedProj .Ticket.Project}} is-active-filter{{end}}" href="{{if eq $.SelectedProj .Ticket.Project}}{{$.FilterURLs.ClearProject}}{{else}}{{$.FilterURLs.SetProject}}{{.Ticket.Project}}{{end}}" title="Filter by line: {{.Ticket.Project}}">{{.Ticket.Project}}</a>
+              {{if .Ticket.ExternalBadge}}
+                {{if .Ticket.ExternalRef.URL}}
+                <a class="external-id-link" href="{{.Ticket.ExternalRef.URL}}" target="_blank" rel="noopener noreferrer" aria-label="Linked {{.Ticket.ExternalBadge}}" title="Linked to GitHub ({{.Ticket.ExternalRef.Key}}) · Internal notes stay local; use --public to draft a GitHub reply">
+                  <svg class="gh-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+                  <span>{{.ExternalShortRef}}</span>
+                  <span class="link-glyph" aria-hidden="true">🔗</span>
+                </a>
+                {{else}}
+                <span class="external-id-link" aria-label="Linked {{.Ticket.ExternalBadge}}" title="Linked to GitHub ({{.Ticket.ExternalRef.Key}}) · Internal notes stay local; use --public to draft a GitHub reply">
+                  <svg class="gh-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+                  <span>{{.ExternalShortRef}}</span>
+                  <span class="link-glyph" aria-hidden="true">🔗</span>
+                </span>
+                {{end}}
+              {{end}}
+            </span>
           </span>
           <span class="cell-meta-col">
-            <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+            <a class="pill {{statusClass .Ticket.Status}} filter-chip{{if eq $.SelectedStatus .Ticket.Status}} is-active-filter{{end}}" href="{{if and (eq $.SelectedStatus .Ticket.Status) (ne .Ticket.Status "active")}}{{$.FilterURLs.ResetStatus}}{{else}}{{$.FilterURLs.SetStatus}}{{.Ticket.Status}}{{end}}" title="Filter by status: {{.Ticket.Status}}">{{upper .Ticket.Status}}</a>
             <span class="cell-kind">
-              <span class="kind-chip">{{.Ticket.Kind}}</span>{{if .Ticket.ExternalBadge}}<span class="external-badge" title="{{.Ticket.ExternalRef.Key}}">{{.Ticket.ExternalBadge}}</span>{{end}}
+              <a class="kind-chip filter-chip{{if eq $.SelectedKind .Ticket.Kind}} is-active-filter{{end}}" href="{{if eq $.SelectedKind .Ticket.Kind}}{{$.FilterURLs.ClearKind}}{{else}}{{$.FilterURLs.SetKind}}{{.Ticket.Kind}}{{end}}" title="Filter by kind: {{.Ticket.Kind}}">{{.Ticket.Kind}}</a>
               {{if gt .SurveyTotal 0}}
               <span class="survey-pill" title="Survey: {{.SurveyResponded}}/{{.SurveyTotal}} responded">SURVEY <span class="survey-frac">{{.SurveyResponded}}/{{.SurveyTotal}}</span></span>
               {{end}}
               {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
-              <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+              <a class="priority-chip prio-{{.Ticket.Priority}} filter-chip{{if eq $.SelectedPriority .Ticket.Priority}} is-active-filter{{end}}" href="{{if eq $.SelectedPriority .Ticket.Priority}}{{$.FilterURLs.ClearPriority}}{{else}}{{$.FilterURLs.SetPriority}}{{.Ticket.Priority}}{{end}}" title="Filter by priority: {{.Ticket.Priority}}">{{.Ticket.Priority}}</a>
               {{end}}
               {{if .Ticket.Severity}}
-              <span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>
+              <a class="sev-chip sev-{{.Ticket.Severity}} filter-chip{{if eq $.SelectedSeverity .Ticket.Severity}} is-active-filter{{end}}" href="{{if eq $.SelectedSeverity .Ticket.Severity}}{{$.FilterURLs.ClearSeverity}}{{else}}{{$.FilterURLs.SetSeverity}}{{.Ticket.Severity}}{{end}}" title="Filter by severity: {{.Ticket.Severity}}">{{.Ticket.Severity}}</a>
               {{end}}
             </span>
           </span>
           <span class="cell-title">
             <span class="title-line">
-              <span class="title-text">{{.Ticket.Title}}</span>
+              <a class="title-text row-link" href="/tickets/{{.DisplayID}}">{{.Ticket.Title}}</a>
               {{if gt .CommentCount 0}}
               <span class="comment-count" title="{{.CommentCount}} comments">💬 {{.CommentCount}}</span>
               {{end}}
-              {{if .Ticket.Labels}}
+              {{if or .Ticket.Topics .Ticket.Labels}}
               <span class="labels inline-labels">
-                {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+                {{range .Ticket.Topics}}<a class="label topic-chip filter-chip{{if eq $.SelectedTopic .}} is-active-filter{{end}}" href="{{if eq $.SelectedTopic .}}{{$.FilterURLs.ClearTopic}}{{else}}{{$.FilterURLs.SetTopic}}{{.}}{{end}}" title="Filter by topic: #{{.}}">#{{.}}</a>{{end}}
+                {{range .Ticket.Labels}}<a class="label filter-chip{{if eq $.SelectedLabel .}} is-active-filter{{end}}" href="{{if eq $.SelectedLabel .}}{{$.FilterURLs.ClearLabel}}{{else}}{{$.FilterURLs.SetLabel}}{{.}}{{end}}" title="Filter by label: {{.}}">{{.}}</a>{{end}}
               </span>
               {{end}}
             </span>
           </span>
           <span class="cell-activity">
             <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="Cleared {{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
-            <span class="actor-line" title="Reporter: {{.Ticket.Reporter}}">
-              {{shortActor .Ticket.Reporter}}
+            <span class="actor-line{{if .Ticket.IsGitHub}} actor-linked{{end}}" title="{{.ReporterTitle}}">
+              {{.ReporterDisplay}}
             </span>
           </span>
-        </a>
+        </div>
         {{end}}
       </section>
       {{end}}
@@ -569,29 +626,46 @@
         </div>
         {{if .FiledByTickets}}
           {{range .FiledByTickets}}
-          <a class="board-row" href="/tickets/{{.DisplayID}}">
+          <div class="board-row{{if .Ticket.IsGitHub}} row-linked{{end}}" data-href="/tickets/{{.DisplayID}}">
             <span class="cell-id">
-              <span class="ticket-id">{{.Ticket.ID}}</span>
-              <span class="proj-pill{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}">→ {{.Ticket.Project}}</span>
+              <a class="ticket-id row-link" href="/tickets/{{.DisplayID}}">{{.Ticket.ID}}</a>
+              <span class="id-subrow">
+                <a class="proj-pill filter-chip{{if eq .Ticket.Project "inbox"}} proj-inbox{{end}}{{if eq $.SelectedProj .Ticket.Project}} is-active-filter{{end}}" href="{{if eq $.SelectedProj .Ticket.Project}}{{$.FilterURLs.ClearProject}}{{else}}{{$.FilterURLs.SetProject}}{{.Ticket.Project}}{{end}}" title="Filter by line: {{.Ticket.Project}}">→ {{.Ticket.Project}}</a>
+                {{if .Ticket.ExternalBadge}}
+                  {{if .Ticket.ExternalRef.URL}}
+                  <a class="external-id-link" href="{{.Ticket.ExternalRef.URL}}" target="_blank" rel="noopener noreferrer" aria-label="Linked {{.Ticket.ExternalBadge}}" title="Linked to GitHub ({{.Ticket.ExternalRef.Key}}) · Internal notes stay local; use --public to draft a GitHub reply">
+                    <svg class="gh-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+                    <span>{{.ExternalShortRef}}</span>
+                    <span class="link-glyph" aria-hidden="true">🔗</span>
+                  </a>
+                  {{else}}
+                  <span class="external-id-link" aria-label="Linked {{.Ticket.ExternalBadge}}" title="Linked to GitHub ({{.Ticket.ExternalRef.Key}}) · Internal notes stay local; use --public to draft a GitHub reply">
+                    <svg class="gh-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+                    <span>{{.ExternalShortRef}}</span>
+                    <span class="link-glyph" aria-hidden="true">🔗</span>
+                  </span>
+                  {{end}}
+                {{end}}
+              </span>
             </span>
             <span class="cell-meta-col">
-              <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
+              <a class="pill {{statusClass .Ticket.Status}} filter-chip{{if eq $.SelectedStatus .Ticket.Status}} is-active-filter{{end}}" href="{{if and (eq $.SelectedStatus .Ticket.Status) (ne .Ticket.Status "active")}}{{$.FilterURLs.ResetStatus}}{{else}}{{$.FilterURLs.SetStatus}}{{.Ticket.Status}}{{end}}" title="Filter by status: {{.Ticket.Status}}">{{upper .Ticket.Status}}</a>
               <span class="cell-kind">
-                <span class="kind-chip">{{.Ticket.Kind}}</span>{{if .Ticket.ExternalBadge}}<span class="external-badge" title="{{.Ticket.ExternalRef.Key}}">{{.Ticket.ExternalBadge}}</span>{{end}}
+                <a class="kind-chip filter-chip{{if eq $.SelectedKind .Ticket.Kind}} is-active-filter{{end}}" href="{{if eq $.SelectedKind .Ticket.Kind}}{{$.FilterURLs.ClearKind}}{{else}}{{$.FilterURLs.SetKind}}{{.Ticket.Kind}}{{end}}" title="Filter by kind: {{.Ticket.Kind}}">{{.Ticket.Kind}}</a>
                 {{if gt .SurveyTotal 0}}
                 <span class="survey-pill" title="Survey: {{.SurveyResponded}}/{{.SurveyTotal}} responded">SURVEY <span class="survey-frac">{{.SurveyResponded}}/{{.SurveyTotal}}</span></span>
                 {{end}}
                 {{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}
-                <span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>
+                <a class="priority-chip prio-{{.Ticket.Priority}} filter-chip{{if eq $.SelectedPriority .Ticket.Priority}} is-active-filter{{end}}" href="{{if eq $.SelectedPriority .Ticket.Priority}}{{$.FilterURLs.ClearPriority}}{{else}}{{$.FilterURLs.SetPriority}}{{.Ticket.Priority}}{{end}}" title="Filter by priority: {{.Ticket.Priority}}">{{.Ticket.Priority}}</a>
                 {{end}}
                 {{if .Ticket.Severity}}
-                <span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>
+                <a class="sev-chip sev-{{.Ticket.Severity}} filter-chip{{if eq $.SelectedSeverity .Ticket.Severity}} is-active-filter{{end}}" href="{{if eq $.SelectedSeverity .Ticket.Severity}}{{$.FilterURLs.ClearSeverity}}{{else}}{{$.FilterURLs.SetSeverity}}{{.Ticket.Severity}}{{end}}" title="Filter by severity: {{.Ticket.Severity}}">{{.Ticket.Severity}}</a>
                 {{end}}
               </span>
             </span>
             <span class="cell-title">
               <span class="title-line">
-                <span class="title-text">{{.Ticket.Title}}</span>
+                <a class="title-text row-link" href="/tickets/{{.DisplayID}}">{{.Ticket.Title}}</a>
                 {{if gt .CommentCount 0}}
                 <span class="comment-count" title="{{.CommentCount}} comments">💬 {{.CommentCount}}</span>
                 {{end}}
@@ -599,7 +673,7 @@
               {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
               {{if .Ticket.Labels}}
               <span class="labels">
-                {{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}
+                {{range .Ticket.Labels}}<a class="label filter-chip{{if eq $.SelectedLabel .}} is-active-filter{{end}}" href="{{if eq $.SelectedLabel .}}{{$.FilterURLs.ClearLabel}}{{else}}{{$.FilterURLs.SetLabel}}{{.}}{{end}}" title="Filter by label: {{.}}">{{.}}</a>{{end}}
               </span>
               {{end}}
             </span>
@@ -609,7 +683,7 @@
                 → {{.Ticket.Project}}
               </span>
             </span>
-          </a>
+          </div>
           {{end}}
         {{else}}
           <div class="empty">
@@ -1309,6 +1383,17 @@
           showIndex(idx);
         });
         wrap.addEventListener("pointerleave", reset);
+      });
+
+      document.addEventListener("click", (e) => {
+        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        if (e.target.closest("a, button, input, select, textarea, label")) return;
+        const sel = window.getSelection ? window.getSelection().toString() : "";
+        if (sel) return;
+        const row = e.target.closest(".board-row[data-href]");
+        if (row) {
+          window.location.href = row.getAttribute("data-href");
+        }
       });
     })();
   </script>

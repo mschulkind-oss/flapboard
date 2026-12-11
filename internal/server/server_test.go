@@ -4354,3 +4354,43 @@ func TestWebSurveysPausedDraftAndActiveStrip(t *testing.T) {
 		}
 	}
 }
+
+func TestWebBoardPrioritySeverityLabelFilters(t *testing.T) {
+	ts, _, h := newTestServer(t, false)
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "alpha", DisplayName: "Alpha", Actor: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "alpha", Kind: "bug", Title: "Urgent auth issue", Body: "body",
+		Priority: "high", Severity: "major", Labels: []string{"security"}, Actor: "project:alpha/agent",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "alpha", Kind: "bug", Title: "Cosmetic tweak", Body: "body",
+		Priority: "low", Severity: "papercut", Labels: []string{"ui"}, Actor: "project:alpha/agent",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.Get(ts.URL + "/?priority=high&severity=major&label=security")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(resp.Body)
+	html := string(raw)
+
+	if !strings.Contains(html, "Urgent auth issue") {
+		t.Errorf("filtered board missing Urgent auth issue")
+	}
+	if strings.Contains(html, "Cosmetic tweak") {
+		t.Errorf("filtered board should exclude Cosmetic tweak")
+	}
+	for _, want := range []string{"active-filters-bar", "priority: high", "severity: major", "security"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("filtered board missing %q", want)
+		}
+	}
+}

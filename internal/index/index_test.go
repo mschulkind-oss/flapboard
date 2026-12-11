@@ -1688,3 +1688,41 @@ func TestActiveSurveyCountExcludesPausedAndDraft(t *testing.T) {
 		t.Fatalf("ActiveSurveyCount() = %d, want 2 (open + in_progress non-draft)", count)
 	}
 }
+
+func TestListAndSearchFilterByPriorityAndSeverity(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	if err := idx.UpsertProject(model.Project{Slug: "alpha", DisplayName: "Alpha", Type: model.BoardTypeManaged}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	tickets := []model.Ticket{
+		{ID: "ALPHA-1", Slug: "a1", Project: "alpha", Kind: "bug", Title: "Token auth bug", Status: "open", Priority: "high", Severity: "major", Reporter: "project:alpha/agent", CreatedAt: now, UpdatedAt: now},
+		{ID: "ALPHA-2", Slug: "a2", Project: "alpha", Kind: "bug", Title: "Token auth minor", Status: "open", Priority: "low", Severity: "minor", Reporter: "project:alpha/agent", CreatedAt: now, UpdatedAt: now},
+	}
+	for _, tk := range tickets {
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "alpha", TicketID: tk.ID, Actor: "project:alpha/agent"}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := idx.ListTickets(ListFilter{Priorities: []string{"HIGH"}, Severities: []string{"Major"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "ALPHA-1" {
+		t.Fatalf("ListTickets priority+severity = %+v, want [ALPHA-1]", got)
+	}
+
+	sr, err := idx.SearchTickets("Token", ListFilter{Priorities: []string{"low"}, Severities: []string{"minor"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sr) != 1 || sr[0].ID != "ALPHA-2" {
+		t.Fatalf("SearchTickets priority+severity = %+v, want [ALPHA-2]", sr)
+	}
+}

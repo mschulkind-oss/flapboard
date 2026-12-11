@@ -1518,7 +1518,10 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		status = "active"
 	}
 	kind := strings.TrimSpace(q.Get("kind"))
+	priority := strings.TrimSpace(q.Get("priority"))
+	severity := strings.TrimSpace(q.Get("severity"))
 	topic := model.NormalizeTopic(q.Get("topic"))
+	label := strings.TrimSpace(q.Get("label"))
 	search := strings.TrimSpace(q.Get("q"))
 	window := index.NormalizeFlowWindow(q.Get("window"))
 
@@ -1537,8 +1540,17 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	if kind != "" {
 		f.Kinds = []string{kind}
 	}
+	if priority != "" {
+		f.Priorities = []string{priority}
+	}
+	if severity != "" {
+		f.Severities = []string{severity}
+	}
 	if topic != "" {
 		f.Topics = []string{topic}
+	}
+	if label != "" {
+		f.Labels = []string{label}
 	}
 
 	tCounts := time.Now()
@@ -1600,6 +1612,10 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 			ProjectType: f.ProjectType,
 			Statuses:    []string{"resolved", "closed"},
 			Kinds:       f.Kinds,
+			Priorities:  f.Priorities,
+			Severities:  f.Severities,
+			Labels:      f.Labels,
+			Topics:      f.Topics,
 			Limit:       12,
 		}
 		recentlyCleared, _, _ = fetchRows(clearedFilter)
@@ -1612,6 +1628,10 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 			ProjectType:    model.BoardTypeManaged,
 			Statuses:       f.Statuses,
 			Kinds:          f.Kinds,
+			Priorities:     f.Priorities,
+			Severities:     f.Severities,
+			Labels:         f.Labels,
+			Topics:         f.Topics,
 			ReporterPrefix: "project:" + proj,
 			Limit:          200,
 		}
@@ -1771,26 +1791,29 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderBoard(&buf, web.BoardData{
-		Sidebar:         sidebar,
-		SelectedDetail:  bySlug[proj],
-		Flow:            flow,
-		Projects:        projects,
-		Statuses:        model.ValidStatuses,
-		Kinds:           kinds,
-		SelectedProj:    proj,
-		SelectedStatus:  status,
-		SelectedKind:    kind,
-		SelectedTopic:   topic,
-		SelectedWindow:  window,
-		Query:           search,
-		ActiveSurveys:   activeSurveys,
-		Tickets:         rows,
-		RecentlyCleared: recentlyCleared,
-		FiledByTickets:  filedByRows,
-		TickerTickets:   tickerRows,
-		TotalCount:      len(rows),
-		FiledByCount:    len(filedByRows),
-		ExternalSummary: extSummary,
+		Sidebar:          sidebar,
+		SelectedDetail:   bySlug[proj],
+		Flow:             flow,
+		Projects:         projects,
+		Statuses:         model.ValidStatuses,
+		Kinds:            kinds,
+		SelectedProj:     proj,
+		SelectedStatus:   status,
+		SelectedKind:     kind,
+		SelectedPriority: priority,
+		SelectedSeverity: severity,
+		SelectedTopic:    topic,
+		SelectedLabel:    label,
+		SelectedWindow:   window,
+		Query:            search,
+		ActiveSurveys:    activeSurveys,
+		Tickets:          rows,
+		RecentlyCleared:  recentlyCleared,
+		FiledByTickets:   filedByRows,
+		TickerTickets:    tickerRows,
+		TotalCount:       len(rows),
+		FiledByCount:     len(filedByRows),
+		ExternalSummary:  extSummary,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
