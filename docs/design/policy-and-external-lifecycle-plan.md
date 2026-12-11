@@ -46,6 +46,9 @@ depends-on:
   - `go test -race ./internal/server/... ./internal/cli/...`
   - `just check-fast`
 - **Commit message:** `feat(auth): add host-only human.token, rolling browser cookie, and human-gate enforcement`
+- **Criteria:**
+  - **c1:** `flapboard serve` ensures `<config-dir>/human.token` (`0600`) exists and `POST /v1/auth/human-code` + `GET /auth/human?code=...` set a rolling 400-day `flapboard_human_session` cookie.
+  - **c2:** All human-gated routes enforce `flapboard_human_session` + CSRF check (`403 human_approval_required` otherwise), `flapboard auth browser` works, and `go test -race ./internal/server/... ./internal/cli/...` + `just check-fast` pass.
 
 ### Task pe-2: Add repo-wide Go fuzzing targets (`testing.F`) and `just fuzz` recipe
 
@@ -61,14 +64,17 @@ depends-on:
   - `just fuzz`
   - `just check-fast`
 - **Commit message:** `test(fuzz): add repo-wide Go fuzz targets and just fuzz recipe`
+- **Criteria:**
+  - **c1:** `Fuzz*` targets exist in `internal/model`, `internal/store`, `internal/index`, `internal/server`, and `internal/sync/github` and pass `just fuzz`.
+  - **c2:** All `Fuzz*` seed corpora pass under `go test -short -race ./...` and `just check-fast`.
 
-### Task pe-3: Generate `internal/lifecycle/` from `external-lifecycle.sm` and add provenance/trust/sensitivity + Gate 1 quarantine
+### Task pe-3: Generate `internal/lifecycle/` from the external lifecycle state machine and add provenance/trust/sensitivity + Gate 1 quarantine
 
 - **After:** pe-1
 - **Seat:** build
 - **Waits on questions:** none
 - **Settled (do not re-open):**
-  - Run `statemap gen --go --out internal/lifecycle docs/design/external-lifecycle.sm` and add `statemap check docs/design/external-lifecycle.sm` + `statemap gen --go --check --out internal/lifecycle docs/design/external-lifecycle.sm` to `Justfile` `lint-ci`.
+  - Run `statemap gen --go --out internal/lifecycle docs/design/external-lifecycle.sm` and add `statemap check docs/design/external-lifecycle.sm` + `statemap gen --go --check --out internal/lifecycle docs/design/external-lifecycle.sm` to `Justfile` `lint-ci` (per [`external-lifecycle.sm`](./external-lifecycle.sm)).
   - Add additive `Provenance`, `Trust`, `Sensitivity`, `SourceRef`, and `LifecycleState` fields on `model.Ticket` / `model.Comment` (backwards-compatible YAML/JSON, SQLite index schema bump).
   - Surface provenance/trust/sensitivity badges in CLI (`show`, `list`, `watch --json`) and Web UI.
   - Gate 1 quarantine: `quarantined` tickets are excluded from `flapboard attention` and `flapboard watch --for` until admitted.
@@ -77,6 +83,9 @@ depends-on:
   - `statemap check docs/design/external-lifecycle.sm`
   - `just check-fast`
 - **Commit message:** `feat(lifecycle): generate statemap router, add provenance metadata, and enforce Gate 1 quarantine`
+- **Criteria:**
+  - **c1:** `internal/lifecycle/` is generated from `docs/design/external-lifecycle.sm` via `statemap gen --go` and `Justfile` `lint-ci` enforces `statemap check` + `statemap gen --go --check`.
+  - **c2:** `Provenance`, `Trust`, `Sensitivity`, `SourceRef`, and `LifecycleState` are stored/indexed/surfaced, Gate 1 quarantine excludes `quarantined` tickets from `attention`/`watch`, and `just check-fast` passes.
 
 ### Task pe-4: Implement `internal/policy` core, authoritative principals, and `flapboard policy explain|rules`
 
@@ -94,6 +103,9 @@ depends-on:
   - `go test -race ./internal/policy/... ./internal/server/... ./internal/cli/...`
   - `just check-fast`
 - **Commit message:** `feat(policy): add default-deny policy engine, authoritative principals, and policy explain CLI`
+- **Criteria:**
+  - **c1:** `internal/policy` implements default-deny `forbid > require_human > allow` evaluation with authoritative principals and hub/project rules (`N x N` filing, `trusted_authors`, `auto_build_kinds`, `require_human_approval`, `close_on_publish`).
+  - **c2:** `GET /v1/policy/explain`, `GET /v1/policy/rules`, and `flapboard policy explain|rules` work, `FuzzPolicyEvaluate` + property/server/CLI tests pass, and `just check-fast` passes.
 
 ### Task pe-5: Unify `/outbox` gates (Admit, Build Approval, Reply + Close GitHub Issue, Policy Proposals)
 
@@ -112,3 +124,6 @@ depends-on:
 - **Gates:**
   - `just check-fast`
 - **Commit message:** `feat(outbox): unify inbound admit, build approval, GitHub issue close, and policy proposals`
+- **Criteria:**
+  - **c1:** `/outbox` supports Gate 1 Admit/Decline, Gate 3 Approve Build/Decline, Gate 5/6 Approve & Post with optional "Also close GitHub issue" checkbox + Skip Outbox, and Policy Change Proposals, all protected by `human_approval_required`.
+  - **c2:** Linked tickets remain `awaiting_outbox` until published or skipped, trust-source onboarding defaults are surfaced, and `just check-fast` passes.
