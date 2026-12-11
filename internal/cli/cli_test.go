@@ -3578,3 +3578,78 @@ func TestAckVariadic(t *testing.T) {
 		}
 	})
 }
+
+func TestRejectExtraPositionalArgs(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "http://127.0.0.1:1")
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "update leading id with extra arg",
+			args: []string{"update", "TILLR-1", "TILLR-2", "--status", "triaged"},
+		},
+		{
+			name: "update flag first with extra arg",
+			args: []string{"update", "--status", "triaged", "TILLR-1", "TILLR-2"},
+		},
+		{
+			name: "move leading id with extra arg",
+			args: []string{"move", "TILLR-1", "TILLR-2", "--to", "other"},
+		},
+		{
+			name: "move flag first with extra arg",
+			args: []string{"move", "--to", "other", "TILLR-1", "extra"},
+		},
+		{
+			name: "comment leading id with extra arg",
+			args: []string{"comment", "TILLR-1", "TILLR-2", "--body", "hi"},
+		},
+		{
+			name: "comment flag first with extra arg",
+			args: []string{"comment", "--body", "hi", "TILLR-1", "extra"},
+		},
+		{
+			name: "comment resolve with extra arg",
+			args: []string{"comment", "resolve", "TILLR-1", "c1", "c2"},
+		},
+		{
+			name: "comment resolve flag first with extra arg",
+			args: []string{"comment", "resolve", "--as", "project:tillr/agent", "TILLR-1", "c1", "extra"},
+		},
+		{
+			name: "comment reopen with extra arg",
+			args: []string{"comment", "reopen", "TILLR-1", "c1", "c2"},
+		},
+		{
+			name: "unwatch with extra arg",
+			args: []string{"unwatch", "TILLR-1", "TILLR-2"},
+		},
+		{
+			name: "mute alias with extra arg",
+			args: []string{"mute", "TILLR-1", "TILLR-2"},
+		},
+		{
+			name: "adopt with extra arg",
+			args: []string{"adopt", "proj-a", "proj-b"},
+		},
+		{
+			name: "projects update with extra arg",
+			args: []string{"projects", "update", "proj-a", "proj-b", "--description", "desc"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			rc := Run(tc.args, strings.NewReader(""), &stdout, &stderr)
+			if rc == 0 {
+				t.Fatalf("expected non-zero exit for %v, got rc=0 (stdout=%q stderr=%q)", tc.args, stdout.String(), stderr.String())
+			}
+			errOut := stderr.String()
+			if !strings.Contains(errOut, "unexpected argument") || !strings.Contains(errOut, "usage: flapboard ") {
+				t.Fatalf("expected unexpected-argument usage error for %v, got stderr=%q", tc.args, errOut)
+			}
+		})
+	}
+}

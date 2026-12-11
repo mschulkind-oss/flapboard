@@ -1404,9 +1404,10 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if len(args) > 0 && (args[0] == "resolve" || args[0] == "reopen") {
 		return cmdCommentResolve(args[0] == "resolve", args[1:], stdout, stderr)
 	}
+	usage := "usage: flapboard comment <id> [--reply-to <cid>] --body <text>"
 	id, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard comment <id> [--reply-to <cid>] --body <text>")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("comment", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -1425,11 +1426,9 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
-		return errors.New("ticket ID is required")
+	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
+	if err != nil {
+		return err
 	}
 
 	bodyText, err := resolveBody(*body, *bodyFile, stdin)
@@ -1592,8 +1591,12 @@ func cmdCommentResolve(resolve bool, args []string, stdout, stderr io.Writer) er
 		return err
 	}
 	positionals = append(positionals, fs.Args()...)
+	usage := fmt.Sprintf("usage: flapboard comment %s <ticket-id> <comment-id> [--as <actor>]", verb)
 	if len(positionals) < 2 {
-		return fmt.Errorf("usage: flapboard comment %s <ticket-id> <comment-id> [--as <actor>]", verb)
+		return errors.New(usage)
+	}
+	if len(positionals) > 2 {
+		return fmt.Errorf("unexpected argument(s): %s\n%s", strings.Join(positionals[2:], " "), usage)
 	}
 	ticketID, commentID := positionals[0], positionals[1]
 
@@ -1888,9 +1891,10 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard update <id> [flags]"
 	id, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard update <id> [flags]")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -1920,11 +1924,9 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
-		return errors.New("ticket ID is required")
+	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
+	if err != nil {
+		return err
 	}
 
 	payload := map[string]any{}
@@ -2010,9 +2012,10 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 }
 
 func cmdAdopt(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard adopt <slug> [flags]"
 	slug, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard adopt <slug> [flags]")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("adopt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2033,11 +2036,9 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if slug == "" && fs.NArg() > 0 {
-		slug = fs.Arg(0)
-	}
-	if slug == "" {
-		return errors.New("project slug is required")
+	slug, err = resolveSinglePositional(slug, fs, "project slug is required", usage)
+	if err != nil {
+		return err
 	}
 
 	metaMap, err := parseContextPairs(metaPairs)
@@ -2235,9 +2236,10 @@ func cmdProjectShow(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard projects update <slug> [flags]"
 	slug, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard projects update <slug> [flags]")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("projects update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2260,11 +2262,9 @@ func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if slug == "" && fs.NArg() > 0 {
-		slug = fs.Arg(0)
-	}
-	if slug == "" {
-		return errors.New("project slug is required")
+	slug, err = resolveSinglePositional(slug, fs, "project slug is required", usage)
+	if err != nil {
+		return err
 	}
 
 	payload := map[string]any{}
@@ -2321,9 +2321,10 @@ func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdMove(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard move <id> --to <project>"
 	id, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard move <id> --to <project>")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("move", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2335,11 +2336,9 @@ func cmdMove(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
-		return errors.New("ticket ID is required")
+	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
+	if err != nil {
+		return err
 	}
 	if strings.TrimSpace(*to) == "" {
 		return errors.New("--to project is required")
@@ -2513,9 +2512,10 @@ func cmdAck(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdUnwatch(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard unwatch <id> [--as project:<slug>/agent]"
 	id, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard unwatch <id> [--as project:<slug>/agent]")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("unwatch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2526,11 +2526,9 @@ func cmdUnwatch(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
-		return errors.New("ticket ID is required")
+	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
+	if err != nil {
+		return err
 	}
 
 	c, err := newClient(*baseURL, *token, *actor)
@@ -3211,6 +3209,24 @@ func parseVariadicFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 		remaining = rest[1:]
 	}
 	return positionals, nil
+}
+
+// resolveSinglePositional resolves the single required positional argument
+// after extractLeadingPositional and flag parsing, rejecting unexpected extras.
+func resolveSinglePositional(leading string, fs *flag.FlagSet, missingMsg, usage string) (string, error) {
+	if leading != "" {
+		if fs.NArg() > 0 {
+			return "", fmt.Errorf("unexpected argument(s): %s\n%s", strings.Join(fs.Args(), " "), usage)
+		}
+		return leading, nil
+	}
+	if fs.NArg() == 0 {
+		return "", errors.New(missingMsg)
+	}
+	if fs.NArg() > 1 {
+		return "", fmt.Errorf("unexpected argument(s): %s\n%s", strings.Join(fs.Args()[1:], " "), usage)
+	}
+	return fs.Arg(0), nil
 }
 
 func writeIndentedJSON(w io.Writer, v any) error {
