@@ -1,0 +1,96 @@
+# Registry publisher for PyPI (uvx / pipx).
+# Filename publish.yml + environment pypi must match the PyPI Trusted Publisher registration.
+name: Publish
+run-name: Publish v${{ inputs.version }} @ ${{ inputs.sha }} (req ${{ inputs.request_run_id }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without v prefix)"
+        required: true
+        type: string
+      sha:
+        description: "Exact full commit SHA tagged for this release"
+        required: true
+        type: string
+      request_run_id:
+        description: "Originating release-request.yml run ID"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-publish-pypi
+  cancel-in-progress: false
+
+jobs:
+  build-wheels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse rerun before publication
+        if: github.run_attempt != 1
+        run: |
+          echo "::error::Publication reruns are refused; inspect partial state read-only with the owner."
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v${{ inputs.version }}
+          fetch-depth: 0
+
+      - name: Verify immutable tag resolves to requested SHA
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse "refs/tags/v${RELEASE_VERSION}^{commit}")
+          if [ "$actual" != "$RELEASE_SHA" ]; then
+            echo "::error::Tag v${RELEASE_VERSION} resolves to ${actual}, expected ${RELEASE_SHA}."
+            exit 1
+          fi
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build per-platform binary wheels
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: go run ./tools/build-wheels --version "$RELEASE_VERSION" --output-dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flapboard-wheels
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish-pypi:
+    needs: build-wheels
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Refuse rerun before publication
+        if: github.run_attempt != 1
+        run: |
+          echo "::error::Publication reruns are refused; inspect partial state read-only with the owner."
+          exit 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: flapboard-wheels
+          path: dist
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Publish wheels to PyPI via Trusted Publishing
+        run: uv publish dist/*.whl --check-url https://pypi.org/simple/ --trusted-publishing always

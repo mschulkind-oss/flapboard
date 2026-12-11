@@ -25,3 +25,5 @@ Flapboard's first release brings a local-first cross-project ticketing hub with 
 **Protect human-gated actions with host-only `human.token` browser auth.** Only the host machine holds `human.token` (`0600`). Running `flapboard auth browser` on the host mints a single-use two-minute login URL that sets a rolling 400-day `HttpOnly; SameSite=Strict` cookie protected by a same-origin CSRF guard, so jail agents and bearer tokens cannot approve `/outbox` writes or upstream GitHub issues.
 
 **Isolate workspaces with project-bound tokens and trusted-proxy headers.** `config.yaml` tokens can bind to one or more projects (with opt-in `allow_cross_project_file` for cross-project filing), and `flapboard serve --trust-actor-header` enforces `X-Scope-Project` isolation across collection, search, SSE, and item routes.
+
+**Install via Homebrew, `uvx`, or Go.** Releases ship prebuilt binaries through Homebrew (`brew install mschulkind-oss/tap/flapboard`), Python wheels on PyPI (`uvx flapboard`), GoReleaser archives, and `go install github.com/mschulkind-oss/flapboard/cmd/flapboard@latest`.

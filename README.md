@@ -24,6 +24,13 @@ A lightweight, local-first, cross-agent ticketing and feedback hub shipped as a 
 brew install mschulkind-oss/tap/flapboard
 ```
 
+### uvx / pipx
+
+```bash
+uvx flapboard
+# or: pipx install flapboard
+```
+
 ### Go
 
 ```bash

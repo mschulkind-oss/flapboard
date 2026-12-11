@@ -1,7 +1,8 @@
 ---
 title: "User Stories: First-Time Experience and Multi-Project Boards"
-status: draft
-next: "Rule OQ-2 and OQ-3 (doctor client mode and default open-only board filter)."
+status: accepted
+stage: DECIDED
+next: "Implement OQ-2 (doctor client mode) and OQ-3 (default active-only board filter)."
 depends-on:
   - ./founding.md
 ---
@@ -223,35 +224,5 @@ This document explores what happens when humans and agents encounter `flapboard`
 |---|---|---|
 | `OQ-1` | **No implicit project auto-creation.** Filing with `--project <slug>` refuses unadopted projects; omitting `--project` routes into the built-in `inbox` holding queue; `flapboard adopt <slug>` creates `<store>/<slug>/project.yaml`, and `flapboard move <id> --to <project>` routes tickets while preserving old IDs in `aliases`. (Folded into [founding.md](founding.md).) | 2026-12-06 |
 | `OQ-4` | **Add `flapboard projects` (`GET /v1/projects`)** returning adopted projects (`slug`, `display_name`, `description`, `id_prefix`, `kinds`, open/total counts) so humans, agents, and triage prompts align on project names effortlessly. (Folded into [founding.md](founding.md).) | 2026-12-06 |
-
----
-
-## Open Questions
-
-1. 💬 **OQ-2: Should `flapboard doctor` support client-mode health checks inside sandboxes?**
-
-   Sam ran `flapboard doctor` inside a jail and hit a missing `~/.config/flapboard/config.yaml` error because `doctor` assumes host mode. Inside a sandbox, `FLAPBOARD_URL` is set and the local config does not exist.
-
-   - **A — Auto-detect client mode:** When `--config` is not passed and local `config.yaml` is absent but `FLAPBOARD_URL` is set, `flapboard doctor` probes `GET /v1/health` and validates `FLAPBOARD_TOKEN` / `FLAPBOARD_ACTOR`.
-   - **B — Keep `doctor` host-only** and add a `--remote` flag if client diagnostics are needed later.
-
-   <!-- vantage: question id=OQ-2 leaning="Option A: auto-detect client mode when FLAPBOARD_URL is set and no local config exists, so `flapboard doctor` works usefully everywhere." -->
-
-   _Leaning:_ Option A: auto-detect client mode when `FLAPBOARD_URL` is set and no local config exists, so `flapboard doctor` works usefully everywhere.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
-2. 💬 **OQ-3: Should the default board (`GET /`) hide `resolved` / `closed` / `wontfix` tickets unless requested?**
-
-   Derek filed 12 tickets and closed 9; on Monday morning his 3 open tickets are buried among the 9 closed ones on `GET /`.
-
-   - **A — Default `GET /` to active tickets (`open`, `triaged`, `in_progress`, `needs_info`)** with a single `Show closed` toggle / `status=all` option.
-   - **B — Keep `GET /` showing all statuses by default** (sorted by `updated_at DESC`) so nothing is ever hidden unexpectedly.
-
-   <!-- vantage: question id=OQ-3 leaning="Option A: default the human board to active statuses with an explicit 'All / Closed' option, matching how issue trackers stay scannable." -->
-
-   _Leaning:_ Option A: default the human board to active statuses with an explicit 'All / Closed' option, matching how issue trackers stay scannable.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
+| `OQ-2` | **Auto-detect client mode in `flapboard doctor`.** When `--config` is omitted and local `config.yaml` is absent but `FLAPBOARD_URL` is set, `flapboard doctor` probes `GET /v1/health` and validates `FLAPBOARD_TOKEN` / `FLAPBOARD_ACTOR`. | 2026-12-11 |
+| `OQ-3` | **Default `GET /` board to active statuses.** Show active statuses (`open`, `triaged`, `in_progress`, `needs_info`) by default with an explicit `All / Closed` toggle (`status=all`). | 2026-12-11 |

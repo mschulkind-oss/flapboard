@@ -131,6 +131,7 @@ jobs:
           fi
           sh scripts/changelog-section.sh "$RELEASE_VERSION" >/dev/null
           go build -trimpath -ldflags "-s -w -X github.com/mschulkind-oss/flapboard/internal/cli.Version=${RELEASE_VERSION}" -o /dev/null ./cmd/flapboard
+          go run ./tools/build-wheels --version "$RELEASE_VERSION" --output-dir "$RUNNER_TEMP/wheels"
 
   tag-and-release:
     needs: [eligibility, prepare-target]
