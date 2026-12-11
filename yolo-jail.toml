@@ -20,3 +20,6 @@ git = "https://github.com/pbakaus/impeccable"
 ref = "main"
 path = ".claude/skills"
 only = ["impeccable"]
+
+[requests.github]
+runs = ["release-request.yml"]
