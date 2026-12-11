@@ -174,6 +174,7 @@ lint-ci:
     test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
     go vet ./...
     staticcheck ./...
+    sh scripts/test-changelog-section.sh
 
 test *args:
     go test -race ./... {{args}}
@@ -181,21 +182,68 @@ test *args:
 done: check-ci
     git status --short
 
-last-release:
-    @git tag -l 'v*' --sort=-v:refname | head -n 1
-
-release version:
+# Request a release of CHANGELOG.md's newest dated section, for this exact commit.
+# Takes no version argument: renames [Unreleased] -> [X.Y.Z] - YYYY-MM-DD in CHANGELOG.md,
+# commits, pushes to main, and runs `just release`. See docs/reference/release-process.md.
+release *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    tag="v{{version}}"
-    just check-ci
-    if [ -n "$(git status --porcelain)" ]; then
-        echo "Working tree is not clean; commit or stash changes first." >&2
+    if [ -n {{ quote(args) }} ]; then
+        if v="$(sh scripts/release-version.sh 2>/dev/null)"; then
+            echo "✗ 'just release' takes no version; it releases $v from CHANGELOG.md — run 'just release' with no argument." >&2
+        else
+            echo "✗ 'just release' takes no version; it reads it from CHANGELOG.md's newest dated section — run 'just release' with no argument." >&2
+        fi
+        exit 2
+    fi
+    if ! v="$(sh scripts/release-version.sh)"; then
+        echo "  No release request was sent." >&2
         exit 1
     fi
-    git tag -a "$tag" -m "Release $tag"
-    git push origin "$tag"
-    echo "Tagged and pushed $tag"
+    echo "Releasing v$v, CHANGELOG.md's newest dated section."
+    if [ -n "$(git status --porcelain)" ]; then
+        echo "✗ the working tree is dirty — commit or stash first. No release request was sent." >&2
+        git status --short >&2
+        exit 1
+    fi
+    sha="$(git rev-parse HEAD)"
+    if ! git fetch --quiet --prune origin main; then
+        echo "✗ could not refresh origin/main — restore connectivity and retry. No release request was sent." >&2
+        exit 1
+    fi
+    if ! git merge-base --is-ancestor "$sha" FETCH_HEAD; then
+        echo "✗ HEAD ($sha) is not contained in origin/main — push/merge this exact commit first." >&2
+        echo "  No release request was sent and no newer main commit will be substituted." >&2
+        exit 1
+    fi
+    if ! refs="$(git ls-remote origin "refs/tags/v$v" "refs/tags/v$v^{}")"; then
+        echo "✗ could not ask origin whether v$v is already tagged — restore connectivity and retry. No release request was sent." >&2
+        exit 1
+    fi
+    if [ -n "$refs" ]; then
+        tagged="$(printf '%s\n' "$refs" | awk -v peeled="refs/tags/v$v^{}" '$2 == peeled { print $1 }')"
+        [ -n "$tagged" ] || tagged="$(printf '%s\n' "$refs" | awk 'NR == 1 { print $1 }')"
+        if [ "$tagged" = "$sha" ]; then
+            echo "v$v is already tagged at HEAD; requesting it again, which only a tag-only release can resume (docs/reference/release-process.md)."
+        elif [ "$(sh scripts/release-version.sh --unreleased)" = content ]; then
+            echo "✗ v$v, CHANGELOG.md's newest dated section, is already tagged at $tagged, and [Unreleased] holds the changes since — rename '## [Unreleased]' to '## [X.Y.Z] - $(date -u +%Y-%m-%d)' for the next version, commit, and run 'just release' again. No release request was sent." >&2
+            exit 1
+        else
+            echo "✗ v$v, CHANGELOG.md's newest dated section, is already tagged at $tagged, and nothing is under [Unreleased] — there is nothing new to release. No release request was sent." >&2
+            exit 1
+        fi
+    fi
+    if ! sh scripts/changelog-section.sh "$v" >/dev/null; then
+        echo "✗ CHANGELOG.md has no usable section for $v — write and commit it, then retry. No release request was sent." >&2
+        exit 1
+    fi
+    repo="$(sh scripts/github-repo-of.sh)"
+    if ! gh workflow run release-request.yml ${repo:+--repo "$repo"} --ref main -f "version=$v" -f "sha=$sha"; then
+        echo "✗ could not submit the release request — check gh authentication and Actions permissions, then retry. No tag was created by this command." >&2
+        exit 1
+    fi
+    echo "Release request submitted for v$v at $sha."
+    echo "Inspect Actions: gh run list ${repo:+--repo "$repo" }--workflow release-request.yml --limit 5"
 
 # Opt-in scale spot-check (tier: 10k, 100k, or 1m); see docs/design/scale-spot-check-harness.md.
 scale-check tier="10k":
