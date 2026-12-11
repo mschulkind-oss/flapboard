@@ -1,0 +1,138 @@
+machine external_lifecycle
+  package lifecycle
+  rationale:
+    Verified 6-gate lifecycle for externally linked Flapboard tickets (e.g. GitHub issues and PRs).
+    Guarantees that untrusted inbound items are quarantined unless trusted/admitted, that feature
+    builds require explicit human authorization when configured, that linked tickets never silently
+    clear without an outbox/reply resolution, and that all human-gated transitions require host-only
+    human authentication.
+
+state inbound_received initial
+  rationale: Newly synced external ticket before Gate 1 (inbound quarantine vs auto-admit) evaluation.
+
+state quarantined human_wait
+  owner human
+  rationale: Inbound external ticket from an untrusted or unknown author, hidden from agent watch/attention until admitted by a human.
+
+state triaging
+  rationale: Admitted ticket undergoing read-only classification (bug vs feature/discussion) and internal triage notes.
+
+state awaiting_build_approval human_wait
+  owner human
+  rationale: Triaged external feature or discussion awaiting explicit human authorization in /outbox before code changes may be queued.
+
+state building
+  rationale: Authorized work (auto-approved bug or human-approved feature) draining through tillr until verified and pushed.
+
+state awaiting_outbox human_wait
+  owner human
+  rationale: Implementation landed/pushed or decline drafted; outbound public reply (and optional GitHub close) awaits human approval in /outbox.
+
+state cleared terminal
+  rationale: Ticket is resolved locally and its outbound external action has been published or explicitly dismissed by a human.
+
+state declined terminal
+  rationale: Ticket was rejected or declined by a human (with optional public explanation published).
+
+event ingest
+  input  { TicketID string, Author string, Trusted bool }
+  output { NextState string }
+  rationale: Evaluate Gate 1 policy on a newly synced (or reopened) external ticket.
+
+event admit
+  input  { TicketID string, HumanActor string }
+  output { NextState string }
+  rationale: Human admits a quarantined external ticket into agent-visible triage.
+
+event triage_complete
+  input  { TicketID string, Kind string, AutoBuild bool }
+  output { NextState string }
+  rationale: Agent finishes classification and internal triage brief; routes to building or awaiting_build_approval.
+
+event approve_build
+  input  { TicketID string, HumanActor string }
+  output { NextState string }
+  rationale: Human approves building an external feature/discussion in /outbox.
+
+event decline
+  input  { TicketID string, HumanActor string, Reason string }
+  output { NextState string }
+  rationale: Human declines an external ticket at quarantine or build-approval.
+
+event build_pushed
+  input  { TicketID string, CommitSHA string, AutoPublish bool }
+  output { NextState string }
+  rationale: Verified implementation pushed to origin/main; queues outbound reply for human approval (or auto-publishes if configured).
+
+event publish_outbox
+  input  { TicketID string, HumanActor string, CloseExternal bool }
+  output { NextState string }
+  rationale: Human approves and publishes the outbound reply (and optionally closes the external issue) from /outbox.
+
+event skip_outbox
+  input  { TicketID string, HumanActor string, Reason string }
+  output { NextState string }
+  rationale: Human explicitly dismisses the outbound reply requirement so the ticket can clear locally.
+
+subsystem inbound
+  rationale: Gate 1 (inbound quarantine) and Gate 2 (read-only classification).
+
+  from inbound_received on ingest -> triaging
+    guard  IsInboundAutoAdmitted
+    effect AdmitToTriage
+    actor  poller
+
+  from inbound_received on ingest -> quarantined
+    guard  RequiresInboundAdmit
+    effect QuarantineTicket
+    actor  poller
+
+  from quarantined on admit -> triaging
+    effect HumanAdmitToTriage
+    actor  human
+
+  from quarantined on decline -> declined
+    effect DeclineQuarantined
+    actor  human
+
+  from triaging on triage_complete -> building
+    guard  IsAutoBuildAllowed
+    effect QueueAutoBuild
+    actor  agent
+
+  from triaging on triage_complete -> awaiting_build_approval
+    guard  RequiresBuildApproval
+    effect QueueBuildApproval
+    actor  agent
+
+subsystem build_gate
+  rationale: Gate 3 (build authorization) and Gate 4 (verified push).
+
+  from awaiting_build_approval on approve_build -> building
+    effect QueueApprovedBuild
+    actor  human
+
+  from awaiting_build_approval on decline -> declined
+    effect DeclineBuild
+    actor  human
+
+  from building on build_pushed -> awaiting_outbox
+    guard  RequiresOutboxApproval
+    effect DraftOutboxReply
+    actor  bridge
+
+  from building on build_pushed -> cleared
+    guard  IsAutoOutboxAllowed
+    effect AutoPublishAndClear
+    actor  bridge
+
+subsystem outbound_gate
+  rationale: Gate 5 (outbound reply) and Gate 6 (external state sync / close).
+
+  from awaiting_outbox on publish_outbox -> cleared
+    effect HumanPublishAndClear
+    actor  human
+
+  from awaiting_outbox on skip_outbox -> cleared
+    effect DismissOutboxAndClear
+    actor  human
