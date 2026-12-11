@@ -49,7 +49,7 @@ var builtinBoardTypes = map[string]BoardType{
 		Name:                    BoardTypeManaged,
 		Section:                 SectionConcourse,
 		IncludeInConcourseStats: true,
-		Statuses:                []string{"open", "triaged", "in_progress", "needs_info", "resolved", "closed", "wontfix"},
+		Statuses:                []string{"open", "triaged", "in_progress", "needs_info", "paused", "resolved", "closed", "wontfix"},
 		TerminalStatuses:        []string{"resolved", "closed", "wontfix"},
 		AutoCreate:              false,
 	},
@@ -240,6 +240,7 @@ var ValidStatuses = []string{
 	"triaged",
 	"in_progress",
 	"needs_info",
+	"paused",
 	"resolved",
 	"closed",
 	"wontfix",
@@ -263,29 +264,34 @@ type ExternalRef struct {
 
 // Ticket is the canonical work item stored in <store>/<project>/<ID>-<slug>/ticket.md.
 type Ticket struct {
-	ID               string            `yaml:"id" json:"id"`
-	Slug             string            `yaml:"slug" json:"slug"`
-	Aliases          []string          `yaml:"aliases,omitempty" json:"aliases,omitempty"`
-	Project          string            `yaml:"project" json:"project"`
-	Kind             string            `yaml:"kind" json:"kind"`
-	Title            string            `yaml:"title" json:"title"`
-	Body             string            `yaml:"-" json:"body"`
-	Status           string            `yaml:"status" json:"status"`
-	Priority         string            `yaml:"priority" json:"priority"`
-	ProposedPriority string            `yaml:"proposed_priority,omitempty" json:"proposed_priority,omitempty"`
-	Severity         string            `yaml:"severity,omitempty" json:"severity,omitempty"`
-	ProposedSeverity string            `yaml:"proposed_severity,omitempty" json:"proposed_severity,omitempty"`
-	Labels           []string          `yaml:"labels,omitempty" json:"labels"`
-	Topics           []string          `yaml:"topics,omitempty" json:"topics,omitempty"`
-	Targets          []string          `yaml:"targets,omitempty" json:"targets,omitempty"`
-	DependsOn        []string          `yaml:"depends_on,omitempty" json:"depends_on,omitempty"`
-	Reporter         string            `yaml:"reporter" json:"reporter"`
-	Watchers         []string          `yaml:"watchers,omitempty" json:"watchers,omitempty"`
-	AckedBy          map[string]string `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
-	Context          map[string]string `yaml:"context,omitempty" json:"context,omitempty"`
-	ExternalRef      *ExternalRef      `yaml:"external_ref,omitempty" json:"external_ref,omitempty"`
-	CreatedAt        time.Time         `yaml:"created_at" json:"created_at"`
-	UpdatedAt        time.Time         `yaml:"updated_at" json:"updated_at"`
+	ID               string               `yaml:"id" json:"id"`
+	Slug             string               `yaml:"slug" json:"slug"`
+	Aliases          []string             `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	Project          string               `yaml:"project" json:"project"`
+	Kind             string               `yaml:"kind" json:"kind"`
+	Title            string               `yaml:"title" json:"title"`
+	Body             string               `yaml:"-" json:"body"`
+	Status           string               `yaml:"status" json:"status"`
+	Priority         string               `yaml:"priority" json:"priority"`
+	ProposedPriority string               `yaml:"proposed_priority,omitempty" json:"proposed_priority,omitempty"`
+	Severity         string               `yaml:"severity,omitempty" json:"severity,omitempty"`
+	ProposedSeverity string               `yaml:"proposed_severity,omitempty" json:"proposed_severity,omitempty"`
+	Labels           []string             `yaml:"labels,omitempty" json:"labels"`
+	Topics           []string             `yaml:"topics,omitempty" json:"topics,omitempty"`
+	Targets          []string             `yaml:"targets,omitempty" json:"targets,omitempty"`
+	ExcludedTargets  []string             `yaml:"excluded_targets,omitempty" json:"excluded_targets,omitempty"`
+	FollowUpOf       string               `yaml:"follow_up_of,omitempty" json:"follow_up_of,omitempty"`
+	Draft            bool                 `yaml:"draft,omitempty" json:"draft,omitempty"`
+	SurveyPingedAt   *time.Time           `yaml:"survey_pinged_at,omitempty" json:"survey_pinged_at,omitempty"`
+	TargetPingedAt   map[string]time.Time `yaml:"target_pinged_at,omitempty" json:"target_pinged_at,omitempty"`
+	DependsOn        []string             `yaml:"depends_on,omitempty" json:"depends_on,omitempty"`
+	Reporter         string               `yaml:"reporter" json:"reporter"`
+	Watchers         []string             `yaml:"watchers,omitempty" json:"watchers,omitempty"`
+	AckedBy          map[string]string    `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
+	Context          map[string]string    `yaml:"context,omitempty" json:"context,omitempty"`
+	ExternalRef      *ExternalRef         `yaml:"external_ref,omitempty" json:"external_ref,omitempty"`
+	CreatedAt        time.Time            `yaml:"created_at" json:"created_at"`
+	UpdatedAt        time.Time            `yaml:"updated_at" json:"updated_at"`
 }
 
 // DisplayID returns the human-readable "<ID>-<slug>" form (or ID if slug is empty).
@@ -373,9 +379,21 @@ type SurveyStatus struct {
 	Responded []string `json:"responded"`
 	Acked     []string `json:"acked"`
 	Pending   []string `json:"pending"`
+	Skipped   []string `json:"skipped,omitempty"`
 }
 
-// ComputeSurveyStatus computes the Responded / Acked / Pending breakdown for a ticket with Targets.
+func effectiveSurveyPingAt(t Ticket, target string) time.Time {
+	pingAt := t.CreatedAt
+	if t.SurveyPingedAt != nil && t.SurveyPingedAt.After(pingAt) {
+		pingAt = *t.SurveyPingedAt
+	}
+	if tp, ok := t.TargetPingedAt[target]; ok && tp.After(pingAt) {
+		pingAt = tp
+	}
+	return pingAt
+}
+
+// ComputeSurveyStatus computes the Responded / Acked / Pending / Skipped breakdown for a ticket with Targets.
 // Returns nil if t has no Targets.
 func ComputeSurveyStatus(t Ticket, comments []Comment) *SurveyStatus {
 	if len(t.Targets) == 0 {
@@ -385,6 +403,12 @@ func ComputeSurveyStatus(t Ticket, comments []Comment) *SurveyStatus {
 	for _, c := range comments {
 		if cp := CanonicalProject(c.Author); cp != "" {
 			respondedSet[cp] = true
+		}
+	}
+	excludedSet := make(map[string]bool, len(t.ExcludedTargets))
+	for _, ex := range t.ExcludedTargets {
+		if norm := strings.ToLower(strings.TrimSpace(ex)); norm != "" {
+			excludedSet[norm] = true
 		}
 	}
 	out := &SurveyStatus{
@@ -397,13 +421,18 @@ func ComputeSurveyStatus(t Ticket, comments []Comment) *SurveyStatus {
 		if p == "" {
 			continue
 		}
+		if excludedSet[p] {
+			out.Skipped = append(out.Skipped, p)
+			continue
+		}
 		if respondedSet[p] {
 			out.Responded = append(out.Responded, p)
 			continue
 		}
 		acked := false
+		pingAt := effectiveSurveyPingAt(t, p)
 		if rawAck, ok := t.AckedBy[p]; ok && rawAck != "" {
-			if parsed, err := time.Parse(time.RFC3339Nano, rawAck); err == nil && !parsed.Before(t.CreatedAt) {
+			if parsed, err := time.Parse(time.RFC3339Nano, rawAck); err == nil && !parsed.Before(pingAt) {
 				acked = true
 			}
 		}
