@@ -9,15 +9,15 @@ depends-on:
 
 # Survey Pause, Lifecycle Fields, and `/surveys` Paused Tab — Companion Build Plan
 
-**Status:** 2026-12-11. Ready to build against `7d65dba`.
+**Status:** 2026-12-11. Completed against `9ec5836` (Tasks `sp1-1` through `sp1-4` shipped in `072faa2`, `e2b5bef`, `c58bc69`, and `1a06fd1`).
 
-> **Precedence.** [`survey-pause-and-lifecycle.md`](./survey-pause-and-lifecycle.md) ([§2](./survey-pause-and-lifecycle.md#2-general-paused-status-managed-boards), [§3](./survey-pause-and-lifecycle.md#3-survey-lifecycle-fields--resume--reping-semantics), [§5](./survey-pause-and-lifecycle.md#5-safe-client--server-transitions-agentsmd)) owns all behavioral decisions, invariants, and state transitions. The tree wins on cosmetic fact; this plan is advice and is the first thing to be wrong.
+> **Precedence.** [`survey-pause-and-lifecycle.md`](./survey-pause-and-lifecycle.md) ([§2](./survey-pause-and-lifecycle.md#2-general-paused-status-managed-boards), [§3](./survey-pause-and-lifecycle.md#3-survey-lifecycle-fields--resume--reping-semantics), [§5](./survey-pause-and-lifecycle.md#5-safe-client--server-transitions)) owns all behavioral decisions, invariants, and state transitions. The tree wins on cosmetic fact; this plan is advice and is the first thing to be wrong.
 
 ---
 
 ## 1. Scope and Acceptance Criteria
 
-This slice implements [§2](./survey-pause-and-lifecycle.md#2-general-paused-status-managed-boards) and [§3](./survey-pause-and-lifecycle.md#3-survey-lifecycle-fields--resume--reping-semantics) of [`survey-pause-and-lifecycle.md`](./survey-pause-and-lifecycle.md) ([§1](./survey-pause-and-lifecycle.md#1-immediate-bugfixes) already shipped in `7d65dba`):
+This slice implements [§2](./survey-pause-and-lifecycle.md#2-general-paused-status-managed-boards) and [§3](./survey-pause-and-lifecycle.md#3-survey-lifecycle-fields--resume--reping-semantics) of [`survey-pause-and-lifecycle.md`](./survey-pause-and-lifecycle.md) ([§1](./survey-pause-and-lifecycle.md#1-immediate-bugfixes) already shipped in `d8ff16f` and `243390c`):
 
 1. **Model (`internal/model`):**
    - Add `"paused"` to `BoardTypeManaged.Statuses` (non-terminal; `TerminalStatuses` remains `resolved`, `closed`, `wontfix`).
@@ -46,7 +46,7 @@ This slice implements [§2](./survey-pause-and-lifecycle.md#2-general-paused-sta
 
 ## 2. File Map and Existing Code to Reuse
 
-All paths are relative to the repository root (verified at `7d65dba`):
+All paths are relative to the repository root (verified at `9ec5836`):
 
 ```text
 internal/model/model.go              # Add "paused" status, 5 Ticket fields, SurveyStatus.Skipped, ComputeSurveyStatus
@@ -70,7 +70,7 @@ internal/web/static/style.css        # .status-paused, .pill-draft, .chip-skippe
 - **Trap (`paused` tickets with `targeted_comment` in `ListAttention`):** `idx_tickets_attention_cand` only indexes `status IN ('open','triaged','in_progress','needs_info')`. Verify `ListAttention` still fetches `paused` tickets that have recent targeted comments (the same candidate union path that fetches terminal tickets with targeted comments) so direct `@project` / `--to` questions on a paused thread are not dropped before `evaluateTicketAttention` runs.
 - **Trap (reping timestamp vs. watermark):** In `evaluateTicketAttention`, compute `effectivePingAt = max(t.CreatedAt, t.SurveyPingedAt, t.TargetPingedAt[p])` and compare `effectivePingAt.After(watermark)` (not `t.CreatedAt.After(watermark)`). Use `effectivePingAt` as `WaitingSince` for `survey_requested`. Keep `t.UpdatedAt` and `watermark` semantics untouched for plain `paused` -> `in_progress` resumes.
 - **Trap (write ordering):** Always persist `ticket.md` via `store.UpdateTicket` *before* updating SQLite and publishing SSE events.
-- **Reuse `model.IsTerminalStatusForType(model.BoardTypeManaged, tk.Status)`** in `handleWebSurveys` (already landed in `7d65dba`): classify each survey into `completed` (terminal), `paused` (`!terminal && (tk.Status == "paused" || tk.Draft)`), or `active` (`!terminal && tk.Status != "paused" && !tk.Draft`).
+- **Reuse `model.IsTerminalStatusForType(model.BoardTypeManaged, tk.Status)`** in `handleWebSurveys` (already landed in `d8ff16f`): classify each survey into `completed` (terminal), `paused` (`!terminal && (tk.Status == "paused" || tk.Draft)`), or `active` (`!terminal && tk.Status != "paused" && !tk.Draft`).
 
 ---
 
