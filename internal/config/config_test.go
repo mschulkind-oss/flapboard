@@ -215,6 +215,11 @@ func TestHostAllowlist(t *testing.T) {
 			"127.0.0.1:54321",
 			"[::1]",
 			"[::1]:8311",
+			"host.containers.internal",
+			"host.containers.internal:8311",
+			"HOST.CONTAINERS.INTERNAL:8311",
+			"host.docker.internal",
+			"host.docker.internal:8311",
 		}
 		for _, h := range allowed {
 			if !al.IsAllowed(h) {

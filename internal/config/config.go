@@ -567,9 +567,11 @@ type HostAllowlist struct {
 func (c *Config) BuildHostAllowlist() *HostAllowlist {
 	al := &HostAllowlist{
 		hosts: map[string]struct{}{
-			"localhost": {},
-			"127.0.0.1": {},
-			"::1":       {},
+			"localhost":                {},
+			"127.0.0.1":                {},
+			"::1":                      {},
+			"host.containers.internal": {},
+			"host.docker.internal":     {},
 		},
 		hostPorts: make(map[string]struct{}),
 	}
