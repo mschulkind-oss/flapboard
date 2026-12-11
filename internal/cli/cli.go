@@ -151,7 +151,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   update     Update ticket status, priority, severity, labels, or title
   move       Move a ticket to another adopted project
   attention  Show persistent unanswered tickets & replies waiting on your project(s) (--for)
-  ack        Acknowledge a ticket's latest activity without posting a comment (--as)
+  ack        Acknowledge one or more tickets' latest activity without posting a comment (--as)
   unwatch    Remove your project from a ticket's watchers and ack (alias: mute)
   watch      Catch up on pending attention (--for) and stream live SSE events
   version    Print version
@@ -2467,9 +2467,8 @@ func attentionVersionSkewError(projs []string) error {
 }
 
 func cmdAck(args []string, stdout, stderr io.Writer) error {
-	id, flagArgs, err := extractLeadingPositional(args)
-	if err != nil {
-		return errors.New("usage: flapboard ack <id> --as project:<slug>/agent")
+	if len(args) == 0 {
+		return errors.New("usage: flapboard ack <id> [<id>...] --as project:<slug>/agent")
 	}
 	fs := flag.NewFlagSet("ack", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2477,27 +2476,39 @@ func cmdAck(args []string, stdout, stderr io.Writer) error {
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity (e.g. project:<slug>/agent)")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(flagArgs); err != nil {
+	ids, err := parseVariadicFlags(fs, args)
+	if err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
+	if len(ids) == 0 {
 		return errors.New("ticket ID is required")
+	}
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			return errors.New("ticket ID is required")
+		}
 	}
 	c, err := newClient(*baseURL, *token, *actor)
 	if err != nil {
 		return err
 	}
-	var out map[string]any
-	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/ack", nil, "", &out); err != nil {
-		return err
+	results := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		var out map[string]any
+		if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/ack", nil, "", &out); err != nil {
+			return err
+		}
+		results = append(results, out)
+		if !*asJSON {
+			_, _ = fmt.Fprintf(stdout, "acknowledged %v\n", out["display_id"])
+		}
 	}
 	if *asJSON {
-		return writeIndentedJSON(stdout, out)
+		if len(results) == 1 {
+			return writeIndentedJSON(stdout, results[0])
+		}
+		return writeIndentedJSON(stdout, results)
 	}
-	_, _ = fmt.Fprintf(stdout, "acknowledged %v\n", out["display_id"])
 	return nil
 }
 

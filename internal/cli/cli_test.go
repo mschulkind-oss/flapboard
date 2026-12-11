@@ -3434,3 +3434,147 @@ func TestShowVariadic(t *testing.T) {
 		}
 	})
 }
+
+func TestAckVariadic(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
+	t.Setenv("FLAPBOARD_TOKEN", "")
+	t.Setenv("FLAPBOARD_ACTOR", "")
+
+	var mu sync.Mutex
+	var calls []string
+	var actors []string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/v1/tickets/") || !strings.HasSuffix(r.URL.Path, "/ack") {
+			http.NotFound(w, r)
+			return
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/tickets/"), "/ack")
+		if id == "MISSING-99" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"ticket not found"}`))
+			return
+		}
+		mu.Lock()
+		calls = append(calls, id)
+		actors = append(actors, r.Header.Get("X-Actor"))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":%q,"display_id":%q,"acked":true}`, id, id)
+	}))
+	defer ts.Close()
+
+	resetCalls := func() {
+		mu.Lock()
+		calls = nil
+		actors = nil
+		mu.Unlock()
+	}
+
+	t.Run("single ID human output", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "TILLR-1", "--as", "project:foo/agent", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("ack failed (%d): %s", rc, stderr.String())
+		}
+		if got := stdout.String(); got != "acknowledged TILLR-1\n" {
+			t.Fatalf("unexpected stdout: %q", got)
+		}
+		if len(calls) != 1 || calls[0] != "TILLR-1" || actors[0] != "project:foo/agent" {
+			t.Fatalf("unexpected calls=%v actors=%v", calls, actors)
+		}
+	})
+
+	t.Run("single ID json preserves object shape", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "--json", "TILLR-1", "--as", "project:foo/agent", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("ack --json failed (%d): %s", rc, stderr.String())
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &obj); err != nil {
+			t.Fatalf("expected single JSON object, got err=%v body=%q", err, stdout.String())
+		}
+		if obj["display_id"] != "TILLR-1" {
+			t.Fatalf("unexpected object: %#v", obj)
+		}
+	})
+
+	t.Run("multiple IDs human output with trailing flags", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "TILLR-1", "TILLR-2", "--as", "project:foo/agent", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("ack failed (%d): %s", rc, stderr.String())
+		}
+		if got := stdout.String(); got != "acknowledged TILLR-1\nacknowledged TILLR-2\n" {
+			t.Fatalf("unexpected stdout: %q", got)
+		}
+		if len(calls) != 2 || calls[0] != "TILLR-1" || calls[1] != "TILLR-2" {
+			t.Fatalf("unexpected calls=%v", calls)
+		}
+		if actors[0] != "project:foo/agent" || actors[1] != "project:foo/agent" {
+			t.Fatalf("unexpected actors=%v", actors)
+		}
+	})
+
+	t.Run("multiple IDs json with leading flags emits array", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "--as", "project:foo/agent", "--json", "--url", ts.URL, "--token", "tok", "TILLR-1", "TILLR-2"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("ack --json failed (%d): %s", rc, stderr.String())
+		}
+		var arr []map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &arr); err != nil {
+			t.Fatalf("expected JSON array, got err=%v body=%q", err, stdout.String())
+		}
+		if len(arr) != 2 || arr[0]["display_id"] != "TILLR-1" || arr[1]["display_id"] != "TILLR-2" {
+			t.Fatalf("unexpected array: %#v", arr)
+		}
+	})
+
+	t.Run("interleaved flags and double-dash", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "TILLR-1", "--json", "--as", "project:foo/agent", "--url", ts.URL, "--token", "tok", "--", "TILLR-2"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("ack failed (%d): %s", rc, stderr.String())
+		}
+		var arr []map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &arr); err != nil {
+			t.Fatalf("expected JSON array, got err=%v body=%q", err, stdout.String())
+		}
+		if len(arr) != 2 || arr[0]["display_id"] != "TILLR-1" || arr[1]["display_id"] != "TILLR-2" {
+			t.Fatalf("unexpected array: %#v", arr)
+		}
+	})
+
+	t.Run("missing ticket ID returns error", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"ack"},
+			{"ack", "--as", "project:foo/agent"},
+		} {
+			var stdout, stderr bytes.Buffer
+			if rc := Run(args, strings.NewReader(""), &stdout, &stderr); rc == 0 {
+				t.Fatalf("expected non-zero exit for %v, got 0", args)
+			}
+		}
+	})
+
+	t.Run("error on second ID in json mode emits no partial json", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "TILLR-1", "MISSING-99", "--json", "--as", "project:foo/agent", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc == 0 {
+			t.Fatalf("expected non-zero exit on 404, got 0")
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout on error, got %q", stdout.String())
+		}
+	})
+}
