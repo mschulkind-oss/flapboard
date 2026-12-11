@@ -3977,3 +3977,130 @@ func TestPathsCommand(t *testing.T) {
 		}
 	})
 }
+
+func TestCLISidingFilterAlias(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var outBuf, errBuf bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) string {
+		t.Helper()
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		var o, e bytes.Buffer
+		if rc := Run(full, strings.NewReader(""), &o, &e); rc != 0 {
+			t.Fatalf("cli %v failed (%d): %s", args, rc, e.String())
+		}
+		return strings.TrimSpace(o.String())
+	}
+
+	// Seed a managed project and two sidings, each with a "Slirp" ticket.
+	runCLI("adopt", "app", "--as", "human:matt")
+	runCLI("file", "--project", "app", "--kind", "bug", "--title", "Slirp in managed app", "--as", "project:app/agent")
+	runCLI("file", "--siding", "podman", "--kind", "bug", "--title", "Slirp reconnect drop", "--as", "project:yolo-jail/agent")
+	runCLI("file", "--siding", "yeet", "--kind", "bug", "--title", "Slirp timeout in yeet", "--as", "project:app/agent")
+
+	t.Run("list --siding matches list --project", func(t *testing.T) {
+		gotSiding := runCLI("list", "--siding", "podman")
+		gotProject := runCLI("list", "--project", "podman")
+		if gotSiding != gotProject {
+			t.Fatalf("list --siding podman = %q, want %q", gotSiding, gotProject)
+		}
+		if !strings.Contains(gotSiding, "PODMAN-1") || strings.Contains(gotSiding, "YEET-1") || strings.Contains(gotSiding, "APP-1") {
+			t.Fatalf("list --siding podman = %q, want only PODMAN-1", gotSiding)
+		}
+	})
+
+	t.Run("list --siding is repeatable", func(t *testing.T) {
+		got := runCLI("list", "--siding", "podman", "--siding", "yeet")
+		if !strings.Contains(got, "PODMAN-1") || !strings.Contains(got, "YEET-1") || strings.Contains(got, "APP-1") {
+			t.Fatalf("list --siding podman --siding yeet = %q, want PODMAN-1 and YEET-1 only", got)
+		}
+	})
+
+	t.Run("search --siding matches search --project in both arg orders", func(t *testing.T) {
+		want := runCLI("search", "Slirp", "--project", "podman")
+		gotQueryFirst := runCLI("search", "Slirp", "--siding", "podman")
+		if gotQueryFirst != want {
+			t.Fatalf("search query-first = %q, want %q", gotQueryFirst, want)
+		}
+
+		t.Setenv("FLAPBOARD_URL", ts.URL)
+		t.Setenv("FLAPBOARD_TOKEN", tokens[0])
+		var o, e bytes.Buffer
+		if rc := Run([]string{"search", "--siding", "podman", "Slirp"}, strings.NewReader(""), &o, &e); rc != 0 {
+			t.Fatalf("search flag-first failed (%d): %s", rc, e.String())
+		}
+		gotFlagFirst := strings.TrimSpace(o.String())
+		if gotFlagFirst != want {
+			t.Fatalf("search flag-first = %q, want %q", gotFlagFirst, want)
+		}
+		if !strings.Contains(gotQueryFirst, "PODMAN-1") || strings.Contains(gotQueryFirst, "YEET-1") || strings.Contains(gotQueryFirst, "APP-1") {
+			t.Fatalf("search --siding podman = %q, want only PODMAN-1", gotQueryFirst)
+		}
+
+		gotRepeat := runCLI("search", "Slirp", "--siding", "podman", "--siding", "yeet")
+		if !strings.Contains(gotRepeat, "PODMAN-1") || !strings.Contains(gotRepeat, "YEET-1") || strings.Contains(gotRepeat, "APP-1") {
+			t.Fatalf("search repeatable --siding = %q, want PODMAN-1 and YEET-1 only", gotRepeat)
+		}
+	})
+
+	t.Run("mutual exclusion rejects --project with --siding", func(t *testing.T) {
+		cases := [][]string{
+			{"list", "--project", "app", "--siding", "podman", "--url", "http://127.0.0.1:1", "--token", "tok"},
+			{"search", "Slirp", "--project", "app", "--siding", "podman", "--url", "http://127.0.0.1:1", "--token", "tok"},
+		}
+		for _, args := range cases {
+			var o, e bytes.Buffer
+			rc := Run(args, strings.NewReader(""), &o, &e)
+			if rc == 0 {
+				t.Fatalf("%v: expected non-zero exit code", args)
+			}
+			if !strings.Contains(e.String(), "cannot pass both --project and --siding") {
+				t.Fatalf("%v: stderr = %q, want 'cannot pass both --project and --siding'", args, e.String())
+			}
+		}
+	})
+
+	t.Run("help documents --siding", func(t *testing.T) {
+		for _, sub := range []string{"list", "search"} {
+			var o, e bytes.Buffer
+			_ = Run([]string{sub, "--help"}, strings.NewReader(""), &o, &e)
+			if !strings.Contains(e.String(), "-siding") {
+				t.Fatalf("%s --help stderr = %q, want -siding documented", sub, e.String())
+			}
+		}
+	})
+}

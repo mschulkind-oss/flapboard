@@ -1897,8 +1897,9 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 	updatedSince := fs.String("updated-since", "", "RFC3339 timestamp")
 	limit := fs.Int("limit", 0, "max results")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var projects, statuses, kinds, labels, topics stringSlice
+	var projects, sidings, statuses, kinds, labels, topics stringSlice
 	fs.Var(&projects, "project", "project filter (repeatable)")
+	fs.Var(&sidings, "siding", "siding filter, alias for --project (repeatable; mutually exclusive with --project)")
 	fs.Var(&statuses, "status", "status filter (repeatable)")
 	fs.Var(&kinds, "kind", "kind filter (repeatable)")
 	fs.Var(&labels, "label", "label filter (repeatable)")
@@ -1910,8 +1911,12 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 	if *all && len(statuses) > 0 {
 		return errors.New("cannot combine --all with --status")
 	}
+	boardFilters, err := resolveProjectOrSiding(projects, sidings)
+	if err != nil {
+		return err
+	}
 
-	q := buildFilterQuery(projects, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince, *limit)
+	q := buildFilterQuery(boardFilters, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince, *limit)
 	c, err := newClient(*baseURL, *token, "")
 	if err != nil {
 		return err
@@ -1947,8 +1952,9 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 	updatedSince := fs.String("updated-since", "", "RFC3339 timestamp")
 	limit := fs.Int("limit", 0, "max results")
 	asJSON := fs.Bool("json", false, "output JSON")
-	var projects, statuses, kinds, labels, topics stringSlice
+	var projects, sidings, statuses, kinds, labels, topics stringSlice
 	fs.Var(&projects, "project", "project filter (repeatable)")
+	fs.Var(&sidings, "siding", "siding filter, alias for --project (repeatable; mutually exclusive with --project)")
 	fs.Var(&statuses, "status", "status filter (repeatable)")
 	fs.Var(&kinds, "kind", "kind filter (repeatable)")
 	fs.Var(&labels, "label", "label filter (repeatable)")
@@ -1959,8 +1965,12 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 	if query == "" && fs.NArg() > 0 {
 		query = strings.Join(fs.Args(), " ")
 	}
+	boardFilters, err := resolveProjectOrSiding(projects, sidings)
+	if err != nil {
+		return err
+	}
 
-	q := buildFilterQuery(projects, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince, *limit)
+	q := buildFilterQuery(boardFilters, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince, *limit)
 	q.Set("q", query)
 	c, err := newClient(*baseURL, *token, "")
 	if err != nil {
@@ -3259,6 +3269,18 @@ func parseContextPairs(pairs []string) (map[string]string, error) {
 		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	return out, nil
+}
+
+// resolveProjectOrSiding enforces mutual exclusion between --project and --siding
+// and returns whichever slice was provided for forwarding to buildFilterQuery.
+func resolveProjectOrSiding(projects, sidings []string) ([]string, error) {
+	if len(projects) > 0 && len(sidings) > 0 {
+		return nil, errors.New("cannot pass both --project and --siding")
+	}
+	if len(sidings) > 0 {
+		return sidings, nil
+	}
+	return projects, nil
 }
 
 func buildFilterQuery(projects, statuses, kinds, labels, topics []string, reporter, boardType, updatedSince string, limit int) url.Values {
