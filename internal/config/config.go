@@ -76,12 +76,16 @@ func (w WebAuthConfig) EffectiveCookieName() string {
 // TokenEntry defines a named bearer token (inline or referenced from a 0600 file).
 // Project and Projects optionally bind the token to one or more project slugs;
 // tokens with neither are unscoped (legacy behavior).
+// AllowCrossProjectFile opts a project-bound token into filing new tickets
+// (POST /v1/tickets) into other adopted projects, sidings, or inbox while
+// keeping X-Actor and all read/list/search/other write endpoints bound.
 type TokenEntry struct {
-	Name     string   `yaml:"name"`
-	File     string   `yaml:"file,omitempty"`
-	Value    string   `yaml:"value,omitempty"`
-	Project  string   `yaml:"project,omitempty"`
-	Projects []string `yaml:"projects,omitempty"`
+	Name                  string   `yaml:"name"`
+	File                  string   `yaml:"file,omitempty"`
+	Value                 string   `yaml:"value,omitempty"`
+	Project               string   `yaml:"project,omitempty"`
+	Projects              []string `yaml:"projects,omitempty"`
+	AllowCrossProjectFile bool     `yaml:"allow_cross_project_file,omitempty"`
 }
 
 // Scoped reports whether the token entry sets project or projects.
@@ -105,9 +109,10 @@ func (e TokenEntry) BoundProjects() []string {
 
 // ResolvedToken is a resolved bearer token value with its optional bound project slugs (nil = unscoped).
 type ResolvedToken struct {
-	Name     string
-	Value    string
-	Projects []string
+	Name                  string
+	Value                 string
+	Projects              []string
+	AllowCrossProjectFile bool
 }
 
 // ValidateTokens checks token entry scope fields (slug format and allow_projects membership).
@@ -552,7 +557,12 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 		bound := entry.BoundProjects()
 		if entry.Value != "" {
 			if v := strings.TrimSpace(entry.Value); v != "" {
-				out = append(out, ResolvedToken{Name: entry.Name, Value: v, Projects: bound})
+				out = append(out, ResolvedToken{
+					Name:                  entry.Name,
+					Value:                 v,
+					Projects:              bound,
+					AllowCrossProjectFile: entry.AllowCrossProjectFile,
+				})
 			}
 		}
 		if entry.File != "" {
@@ -561,7 +571,12 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 				return nil, fmt.Errorf("read token %q (%s): %w", entry.Name, entry.File, err)
 			}
 			if v := strings.TrimSpace(string(b)); v != "" {
-				out = append(out, ResolvedToken{Name: entry.Name, Value: v, Projects: bound})
+				out = append(out, ResolvedToken{
+					Name:                  entry.Name,
+					Value:                 v,
+					Projects:              bound,
+					AllowCrossProjectFile: entry.AllowCrossProjectFile,
+				})
 			}
 		}
 	}

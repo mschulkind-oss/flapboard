@@ -310,8 +310,9 @@ type ctxKey int
 const tokenScopeKey ctxKey = 1
 
 type tokenScope struct {
-	bound        []string
-	scopeProject string
+	bound                 []string
+	scopeProject          string
+	allowCrossProjectFile bool
 }
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {
@@ -327,7 +328,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			return
 		}
 		if len(tok.Projects) > 0 {
-			ts, ok := s.enforceTokenScope(w, r, tok.Projects)
+			ts, ok := s.enforceTokenScope(w, r, tok.Projects, tok.AllowCrossProjectFile)
 			if !ok {
 				return
 			}
@@ -347,7 +348,7 @@ func (s *Server) requireAuthOrWebSession(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, bound []string) (tokenScope, bool) {
+func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, bound []string, allowCrossProjectFile bool) (tokenScope, bool) {
 	forbid := func(msg string) (tokenScope, bool) {
 		writeError(w, http.StatusForbidden, "project_out_of_scope", msg)
 		return tokenScope{}, false
@@ -391,8 +392,9 @@ func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, bound
 	}
 
 	return tokenScope{
-		bound:        bound,
-		scopeProject: effectiveScope,
+		bound:                 bound,
+		scopeProject:          effectiveScope,
+		allowCrossProjectFile: allowCrossProjectFile,
 	}, true
 }
 
@@ -847,14 +849,15 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if bound := s.boundProjects(r); len(bound) > 0 {
-		if req.Project == "" {
+		ts, _ := r.Context().Value(tokenScopeKey).(tokenScope)
+		if strings.TrimSpace(req.Project) == "" {
 			if len(bound) == 1 {
 				req.Project = bound[0]
-			} else {
+			} else if !ts.allowCrossProjectFile {
 				writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project is required for token bound to projects: %s", strings.Join(bound, ", ")))
 				return
 			}
-		} else if !slices.Contains(bound, strings.ToLower(strings.TrimSpace(req.Project))) {
+		} else if !ts.allowCrossProjectFile && !slices.Contains(bound, strings.ToLower(strings.TrimSpace(req.Project))) {
 			writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", req.Project, strings.Join(bound, ", ")))
 			return
 		}

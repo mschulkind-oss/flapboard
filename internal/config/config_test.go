@@ -361,20 +361,61 @@ tokens:
 	}
 
 	tok, ok := MatchTokenScope("fb_admin", resolved)
-	if !ok || len(tok.Projects) != 0 {
-		t.Fatalf("admin token = %+v (ok=%v), want unscoped", tok, ok)
+	if !ok || len(tok.Projects) != 0 || tok.AllowCrossProjectFile {
+		t.Fatalf("admin token = %+v (ok=%v), want unscoped with AllowCrossProjectFile=false", tok, ok)
 	}
 	tok, ok = MatchTokenScope("fb_alpha_file", resolved)
-	if !ok || !reflect.DeepEqual(tok.Projects, []string{"alpha"}) {
-		t.Fatalf("alpha token = %+v (ok=%v), want [alpha]", tok, ok)
+	if !ok || !reflect.DeepEqual(tok.Projects, []string{"alpha"}) || tok.AllowCrossProjectFile {
+		t.Fatalf("alpha token = %+v (ok=%v), want [alpha] with AllowCrossProjectFile=false", tok, ok)
 	}
 	tok, ok = MatchTokenScope("fb_multi", resolved)
-	if !ok || !reflect.DeepEqual(tok.Projects, []string{"beta", "alpha"}) {
-		t.Fatalf("multi token = %+v (ok=%v), want [beta alpha]", tok, ok)
+	if !ok || !reflect.DeepEqual(tok.Projects, []string{"beta", "alpha"}) || tok.AllowCrossProjectFile {
+		t.Fatalf("multi token = %+v (ok=%v), want [beta alpha] with AllowCrossProjectFile=false", tok, ok)
 	}
 	if _, ok := MatchTokenScope("wrong", resolved); ok {
 		t.Fatal("unexpected match for invalid token")
 	}
+
+	t.Run("allow_cross_project_file opt-in", func(t *testing.T) {
+		crossCfgPath := filepath.Join(dir, "cross-config.yaml")
+		crossYAML := `
+allow_projects:
+  - alpha
+  - beta
+tokens:
+  - name: alpha-cross-file
+    file: alpha.tok
+    project: alpha
+    allow_cross_project_file: true
+  - name: multi-cross
+    value: fb_multi_cross
+    projects: [alpha, beta]
+    allow_cross_project_file: true
+  - name: alpha-default
+    value: fb_alpha_default
+    project: alpha
+`
+		if err := os.WriteFile(crossCfgPath, []byte(crossYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		crossCfg, err := Load(crossCfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		crossResolved, err := crossCfg.ResolveTokenScopes()
+		if err != nil {
+			t.Fatalf("ResolveTokenScopes: %v", err)
+		}
+		if tok, ok := MatchTokenScope("fb_alpha_file", crossResolved); !ok || !tok.AllowCrossProjectFile || !reflect.DeepEqual(tok.Projects, []string{"alpha"}) {
+			t.Fatalf("alpha-cross-file = %+v (ok=%v), want AllowCrossProjectFile=true, [alpha]", tok, ok)
+		}
+		if tok, ok := MatchTokenScope("fb_multi_cross", crossResolved); !ok || !tok.AllowCrossProjectFile || !reflect.DeepEqual(tok.Projects, []string{"alpha", "beta"}) {
+			t.Fatalf("multi-cross = %+v (ok=%v), want AllowCrossProjectFile=true, [alpha beta]", tok, ok)
+		}
+		if tok, ok := MatchTokenScope("fb_alpha_default", crossResolved); !ok || tok.AllowCrossProjectFile {
+			t.Fatalf("alpha-default = %+v (ok=%v), want AllowCrossProjectFile=false", tok, ok)
+		}
+	})
 
 	t.Run("validation errors", func(t *testing.T) {
 		badSlug := &Config{Tokens: []TokenEntry{{Name: "bad", Value: "v", Project: "Not Valid!"}}}

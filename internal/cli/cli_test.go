@@ -4772,3 +4772,93 @@ func TestClientAuthResolution(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIFileCrossProjectScopedToken(t *testing.T) {
+	const (
+		adminTok       = "fb_cli_admin"
+		alphaCrossTok  = "fb_cli_alpha_cross"
+		alphaStrictTok = "fb_cli_alpha_strict"
+	)
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens: []config.TokenEntry{
+			{Name: "admin", Value: adminTok},
+			{Name: "alpha-cross", Value: alphaCrossTok, Project: "alpha", AllowCrossProjectFile: true},
+			{Name: "alpha-strict", Value: alphaStrictTok, Project: "alpha"},
+		},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runWithToken := func(tok string, args ...string) (int, string, string) {
+		t.Helper()
+		full := append(args, "--url", ts.URL, "--token", tok)
+		var o, e bytes.Buffer
+		rc := Run(full, strings.NewReader(""), &o, &e)
+		return rc, strings.TrimSpace(o.String()), strings.TrimSpace(e.String())
+	}
+
+	for _, slug := range []string{"alpha", "beta"} {
+		if rc, out, errOut := runWithToken(adminTok, "adopt", slug, "--as", "human:admin"); rc != 0 {
+			t.Fatalf("adopt %s failed (%d): out=%s err=%s", slug, rc, out, errOut)
+		}
+	}
+	// Seed a beta ticket with matching keywords so preflightFileCheck runs against a hub
+	// where the scoped token cannot search foreign projects.
+	if rc, out, errOut := runWithToken(adminTok, "file", "--project", "beta", "--kind", "bug", "--title", "existing beta issue", "--as", "human:admin"); rc != 0 {
+		t.Fatalf("seed beta ticket failed (%d): out=%s err=%s", rc, out, errOut)
+	}
+
+	// Cross-project file into adopted project succeeds without --force despite pre-file search 403.
+	rc, out, errOut := runWithToken(alphaCrossTok, "file", "--project", "beta", "--kind", "bug", "--title", "existing beta issue", "--as", "project:alpha/agent")
+	if rc != 0 {
+		t.Fatalf("cross-project file to beta failed (%d): out=%s err=%s", rc, out, errOut)
+	}
+	if !strings.HasPrefix(out, "BETA-2-") {
+		t.Fatalf("cross-project file output = %q, want BETA-2-*", out)
+	}
+
+	// Cross-project file into inbox and siding also succeeds.
+	rc, out, errOut = runWithToken(alphaCrossTok, "file", "--project", "inbox", "--kind", "idea", "--title", "cross inbox idea", "--as", "project:alpha/agent")
+	if rc != 0 || !strings.HasPrefix(out, "INBOX-1-") {
+		t.Fatalf("cross-project file to inbox rc=%d out=%q err=%q, want INBOX-1-*", rc, out, errOut)
+	}
+	rc, out, errOut = runWithToken(alphaCrossTok, "file", "--siding", "git", "--kind", "bug", "--title", "git siding friction", "--as", "project:alpha/agent")
+	if rc != 0 || !strings.HasPrefix(out, "GIT-1-") {
+		t.Fatalf("cross-project file to siding rc=%d out=%q err=%q, want GIT-1-*", rc, out, errOut)
+	}
+
+	// Foreign X-Actor is still rejected.
+	if rc, _, errOut = runWithToken(alphaCrossTok, "file", "--project", "beta", "--kind", "bug", "--title", "spoofed actor", "--as", "project:beta/agent"); rc == 0 || !strings.Contains(errOut, "outside token bound") {
+		t.Fatalf("expected foreign X-Actor rejection, rc=%d err=%q", rc, errOut)
+	}
+
+	// Token without allow_cross_project_file still rejects cross-project file.
+	if rc, _, errOut = runWithToken(alphaStrictTok, "file", "--project", "beta", "--kind", "bug", "--title", "strict rejected", "--as", "project:alpha/agent"); rc == 0 || !strings.Contains(errOut, "outside token bound") {
+		t.Fatalf("expected strict token rejection, rc=%d err=%q", rc, errOut)
+	}
+
+	// Read isolation remains enforced for foreign tickets.
+	if rc, _, _ = runWithToken(alphaCrossTok, "show", "BETA-2"); rc == 0 {
+		t.Fatalf("expected show BETA-2 to fail for alpha-bound token")
+	}
+}
