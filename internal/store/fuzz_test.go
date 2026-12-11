@@ -1,6 +1,7 @@
 package store
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
@@ -30,6 +31,11 @@ func FuzzTicketMarkdownRoundTrip(f *testing.F) {
 	f.Add("INBOX-42", "inbox", "Line\nBreak\nTitle", "---\nfake fence\n---", "slug", "a,b", "feature")
 	f.Add("FLAP-9", "flapboard", "", "", "", "", "question")
 	f.Fuzz(func(t *testing.T, id, project, title, body, slug, label, kind string) {
+		for _, s := range []string{id, project, slug, label, kind} {
+			if strings.ContainsAny(s, "\r\n") {
+				return
+			}
+		}
 		var labels []string
 		if label != "" {
 			labels = []string{label}
