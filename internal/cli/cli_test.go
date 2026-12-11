@@ -3653,3 +3653,196 @@ func TestRejectExtraPositionalArgs(t *testing.T) {
 		})
 	}
 }
+
+type ttyStubFileInfo struct {
+	mode os.FileMode
+}
+
+func (fi ttyStubFileInfo) Name() string       { return "stdin" }
+func (fi ttyStubFileInfo) Size() int64        { return 0 }
+func (fi ttyStubFileInfo) Mode() os.FileMode  { return fi.mode }
+func (fi ttyStubFileInfo) ModTime() time.Time { return time.Time{} }
+func (fi ttyStubFileInfo) IsDir() bool        { return false }
+func (fi ttyStubFileInfo) Sys() any           { return nil }
+
+type ttyStubReader struct {
+	r          io.Reader
+	mode       os.FileMode
+	readCalled bool
+}
+
+func (s *ttyStubReader) Read(p []byte) (int, error) {
+	s.readCalled = true
+	if s.r == nil {
+		return 0, io.EOF
+	}
+	return s.r.Read(p)
+}
+
+func (s *ttyStubReader) Stat() (os.FileInfo, error) {
+	return ttyStubFileInfo{mode: s.mode}, nil
+}
+
+func TestCLIFileStdinAutoRead(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
+	t.Setenv("FLAPBOARD_TOKEN", "")
+	t.Setenv("FLAPBOARD_ACTOR", "")
+
+	var lastPayload map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/tickets" {
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			lastPayload = payload
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"display_id": "TILLR-1-test-ticket",
+				"slug":       "test-ticket",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	runFile := func(stdin io.Reader, extraArgs ...string) (string, string, int) {
+		lastPayload = nil
+		args := append([]string{
+			"file",
+			"--project", "tillr",
+			"--title", "Test ticket",
+			"--force",
+			"--as", "project:tillr/agent",
+			"--url", ts.URL,
+			"--token", "tok",
+		}, extraArgs...)
+		var stdout, stderr bytes.Buffer
+		rc := Run(args, stdin, &stdout, &stderr)
+		return strings.TrimSpace(stdout.String()), stderr.String(), rc
+	}
+
+	t.Run("piped reader without body flags reads stdin", func(t *testing.T) {
+		want := "line 1\nline 2\\nliteral\n"
+		out, errOut, rc := runFile(strings.NewReader(want))
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if out != "TILLR-1-test-ticket" {
+			t.Fatalf("unexpected stdout: %q", out)
+		}
+		if got, _ := lastPayload["body"].(string); got != want {
+			t.Fatalf("body = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("real os.Pipe without body flags reads stdin", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		want := "heredoc line 1\nheredoc line 2\n"
+		go func() {
+			_, _ = io.WriteString(pw, want)
+			_ = pw.Close()
+		}()
+		defer func() { _ = pr.Close() }()
+
+		_, errOut, rc := runFile(pr)
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if got, _ := lastPayload["body"].(string); got != want {
+			t.Fatalf("body = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("empty piped stdin sends empty body", func(t *testing.T) {
+		_, errOut, rc := runFile(strings.NewReader(""))
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if got, _ := lastPayload["body"].(string); got != "" {
+			t.Fatalf("body = %q, want empty", got)
+		}
+	})
+
+	t.Run("piped stdin respects MaxBodyBytes+1 cap", func(t *testing.T) {
+		oversized := bytes.Repeat([]byte("a"), model.MaxBodyBytes+1024)
+		_, errOut, rc := runFile(bytes.NewReader(oversized))
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		got, _ := lastPayload["body"].(string)
+		if len(got) != model.MaxBodyBytes+1 {
+			t.Fatalf("len(body) = %d, want %d", len(got), model.MaxBodyBytes+1)
+		}
+	})
+
+	t.Run("TTY stdin without body flags does not read or block", func(t *testing.T) {
+		tty := &ttyStubReader{
+			r:    strings.NewReader("should never be read"),
+			mode: os.ModeCharDevice | 0o600,
+		}
+		_, errOut, rc := runFile(tty)
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if tty.readCalled {
+			t.Fatalf("expected TTY stdin not to be read when --body and --body-file are omitted")
+		}
+		if got, _ := lastPayload["body"].(string); got != "" {
+			t.Fatalf("body = %q, want empty", got)
+		}
+	})
+
+	t.Run("explicit --body overrides piped stdin", func(t *testing.T) {
+		_, errOut, rc := runFile(strings.NewReader("from stdin"), "--body", "from flag\\nline2")
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if got, _ := lastPayload["body"].(string); got != "from flag\nline2" {
+			t.Fatalf("body = %q, want %q", got, "from flag\nline2")
+		}
+	})
+
+	t.Run("explicit empty --body overrides piped stdin", func(t *testing.T) {
+		_, errOut, rc := runFile(strings.NewReader("from stdin"), "--body", "")
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if got, _ := lastPayload["body"].(string); got != "" {
+			t.Fatalf("body = %q, want empty", got)
+		}
+	})
+
+	t.Run("explicit --body-file - reads stdin even on TTY", func(t *testing.T) {
+		tty := &ttyStubReader{
+			r:    strings.NewReader("explicit stdin\n"),
+			mode: os.ModeCharDevice | 0o600,
+		}
+		_, errOut, rc := runFile(tty, "--body-file", "-")
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if !tty.readCalled {
+			t.Fatalf("expected --body-file - to read stdin")
+		}
+		if got, _ := lastPayload["body"].(string); got != "explicit stdin\n" {
+			t.Fatalf("body = %q, want %q", got, "explicit stdin\n")
+		}
+	})
+
+	t.Run("explicit --body-file - preserves precedence over --body", func(t *testing.T) {
+		_, errOut, rc := runFile(strings.NewReader("from dash"), "--body", "ignored", "--body-file", "-")
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if got, _ := lastPayload["body"].(string); got != "from dash" {
+			t.Fatalf("body = %q, want %q", got, "from dash")
+		}
+	})
+}

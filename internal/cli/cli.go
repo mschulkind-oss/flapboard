@@ -1061,6 +1061,15 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	var bodySet, bodyFileSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "body":
+			bodySet = true
+		case "body-file":
+			bodyFileSet = true
+		}
+	})
 	if strings.TrimSpace(*siding) != "" && strings.TrimSpace(*external) != "" {
 		return errors.New("cannot pass both --siding and --external")
 	}
@@ -1072,7 +1081,13 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return errors.New("cannot pass both --project and --siding/--external")
 	}
 
-	bodyText, err := resolveBody(*body, *bodyFile, stdin)
+	var bodyText string
+	var err error
+	if !bodySet && !bodyFileSet && !isTerminalReader(stdin) {
+		bodyText, err = readStdinBody(stdin)
+	} else {
+		bodyText, err = resolveBody(*body, *bodyFile, stdin)
+	}
 	if err != nil {
 		return err
 	}
@@ -3107,16 +3122,42 @@ func (c *apiClient) doJSON(method, path string, body any, idemKey string, out an
 	return nil
 }
 
+type statReader interface {
+	io.Reader
+	Stat() (os.FileInfo, error)
+}
+
+func isTerminalReader(r io.Reader) bool {
+	if r == nil {
+		return true
+	}
+	if f, ok := r.(*os.File); ok && f == nil {
+		return true
+	}
+	if sr, ok := r.(statReader); ok {
+		fi, err := sr.Stat()
+		return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+	}
+	return false
+}
+
+func readStdinBody(stdin io.Reader) (string, error) {
+	if stdin == nil {
+		return "", nil
+	}
+	b, err := io.ReadAll(io.LimitReader(stdin, model.MaxBodyBytes+1))
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 func resolveBody(inline, filePath string, stdin io.Reader) (string, error) {
 	if filePath == "" {
 		return model.NormalizeEscapedNewlines(inline), nil
 	}
 	if filePath == "-" {
-		b, err := io.ReadAll(io.LimitReader(stdin, model.MaxBodyBytes+1))
-		if err != nil {
-			return "", err
-		}
-		return string(b), nil
+		return readStdinBody(stdin)
 	}
 	b, err := os.ReadFile(filePath)
 	if err != nil {
