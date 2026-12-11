@@ -1135,6 +1135,224 @@ func TestCLIPreflightFileCheck(t *testing.T) {
 	}
 }
 
+func TestCLIPreflightBodyOnlyOverlapAndTitleRanking(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var initOut, initErr bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &initOut, &initErr); rc != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		rc := Run(full, strings.NewReader(""), &out, &errBuf)
+		return strings.TrimSpace(out.String()), errBuf.String(), rc
+	}
+
+	if _, errOut, rc := runCLI("adopt", "tillr", "--as", "project:tillr/agent"); rc != 0 {
+		t.Fatalf("adopt tillr (%d):\nstderr=%s", rc, errOut)
+	}
+
+	// Seed 12 tickets that only share the domain token "completes:hook" in their body.
+	for i := 1; i <= 12; i++ {
+		tid, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
+			"--title", fmt.Sprintf("Unrelated worker issue %d", i),
+			"--body", "When completes:hook runs, completes:hook fails under completes:hook load.",
+			"--force", "--as", "project:tillr/agent")
+		if rc != 0 {
+			t.Fatalf("seed file %d failed (%d):\nstderr=%s", i, rc, errOut)
+		}
+		if tid == "" {
+			t.Fatalf("empty ticket id on seed %d", i)
+		}
+	}
+
+	// 1. Distinct ticket sharing only the body domain token "completes:hook" must not be blocked.
+	tidBodyOnly, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
+		"--title", "Pipeline timeout on large diff",
+		"--body", "Observed completes:hook in logs during timeout.",
+		"--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("distinct ticket with body-only domain token was falsely blocked (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tidBodyOnly, "TILLR-13-") {
+		t.Fatalf("unexpected id %q", tidBodyOnly)
+	}
+
+	// 2. File a ticket with "completes:hook" in the title; it must not be crowded out by the 12 body-only hits.
+	tidTitle, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
+		"--title", "completes:hook registration drops events",
+		"--body", "Event dropped when queue is full.",
+		"--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("title ticket file failed (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tidTitle, "TILLR-14-") {
+		t.Fatalf("unexpected id %q", tidTitle)
+	}
+
+	// 3. Filing an overlapping title must be blocked by TILLR-14 even with 12 body-only hits present.
+	_, errOut, rc = runCLI("file", "--project", "tillr", "--kind", "bug",
+		"--title", "completes:hook registration drops payloads",
+		"--as", "project:other/agent")
+	if rc == 0 {
+		t.Fatalf("expected preflight to block overlapping title ticket despite 12 body-only hits")
+	}
+	if !strings.Contains(errOut, "TILLR-14") || !strings.Contains(errOut, "--force") {
+		t.Fatalf("preflight stderr missing TILLR-14 or --force:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "(matched: completes, hook, registration, drops)") {
+		t.Fatalf("preflight stderr missing matched terms for TILLR-14:\n%s", errOut)
+	}
+
+	// 4. --force still overrides the block.
+	tidForced, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
+		"--title", "completes:hook registration drops payloads",
+		"--force", "--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("file with --force failed (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tidForced, "TILLR-15-") {
+		t.Fatalf("unexpected forced id %q", tidForced)
+	}
+
+	// 5. Resolving TILLR-14 and TILLR-15 preserves non-blocking resolved-ticket behavior.
+	for _, id := range []string{"TILLR-14", "TILLR-15"} {
+		if _, errOut, rc := runCLI("update", id, "--status", "resolved", "--as", "project:tillr/agent"); rc != 0 {
+			t.Fatalf("resolve %s failed (%d):\nstderr=%s", id, rc, errOut)
+		}
+	}
+	tidAfterResolve, errOut, rc := runCLI("file", "--project", "tillr", "--kind", "bug",
+		"--title", "completes:hook registration drops again",
+		"--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("expected non-blocking resolved note, got rc=%d:\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tidAfterResolve, "TILLR-16-") {
+		t.Fatalf("unexpected id after resolve %q", tidAfterResolve)
+	}
+	if !strings.Contains(errOut, "not blocking") {
+		t.Fatalf("expected non-blocking resolved note on stderr, got:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "(matched: completes, hook, registration, drops)") {
+		t.Fatalf("expected matched terms in resolved note on stderr, got:\n%s", errOut)
+	}
+}
+
+func TestCLIPreflightMatchedTermsOutput(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var initOut, initErr bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &initOut, &initErr); rc != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runCLI := func(args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		full := append(args, "--url", ts.URL, "--token", tokens[0])
+		rc := Run(full, strings.NewReader(""), &out, &errBuf)
+		return strings.TrimSpace(out.String()), errBuf.String(), rc
+	}
+
+	if _, errOut, rc := runCLI("adopt", "yolo-jail", "--keyword", "mcp-auth", "--description", "Containerized agent jail", "--as", "project:yolo-jail/agent"); rc != 0 {
+		t.Fatalf("adopt yolo-jail (%d):\nstderr=%s", rc, errOut)
+	}
+
+	// 1. Managed project match in inbox prints both slug and keyword match reasons.
+	_, errOut, rc := runCLI("file", "--kind", "question",
+		"--title", "How does yolo-jail configure mcp-auth?",
+		"--as", "project:other/agent")
+	if rc == 0 {
+		t.Fatalf("expected preflight project check to block inbox filing")
+	}
+	if !strings.Contains(errOut, `matched: slug "yolo-jail", keyword "mcp-auth"`) {
+		t.Fatalf("expected project match reasons in stderr:\n%s", errOut)
+	}
+
+	// 2. Filing --external that overlaps an existing project slug prints the external match reason.
+	_, errOut, rc = runCLI("file", "--external", "yolo", "--kind", "bug",
+		"--title", "Container image build fails",
+		"--as", "project:other/agent")
+	if rc == 0 {
+		t.Fatalf("expected preflight external check to block overlapping project")
+	}
+	if !strings.Contains(errOut, `matched: slug matches "yolo"`) {
+		t.Fatalf("expected external project match reason in stderr:\n%s", errOut)
+	}
+
+	// 3. --force still bypasses the project match block.
+	tid, errOut, rc := runCLI("file", "--kind", "question",
+		"--title", "How does yolo-jail configure mcp-auth?",
+		"--force", "--as", "project:other/agent")
+	if rc != 0 {
+		t.Fatalf("expected --force to succeed (%d):\nstderr=%s", rc, errOut)
+	}
+	if !strings.HasPrefix(tid, "INBOX-1-") {
+		t.Fatalf("unexpected forced id %q", tid)
+	}
+}
+
 func TestCLIWatchAfterSeqPreventsBounce(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.yaml")
@@ -1251,6 +1469,155 @@ func TestCLIWatchAfterSeqPreventsBounce(t *testing.T) {
 	}
 	if !strings.Contains(secondOut.String(), `"type":"comment.created"`) {
 		t.Fatalf("expected comment.created wake, got %q", secondOut.String())
+	}
+}
+
+func TestCLIWatchSkipPendingAndAfterSeqZero(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	storeDir := filepath.Join(tmp, "store")
+	dbPath := filepath.Join(tmp, "flapboard.db")
+
+	var initOut, initErr bytes.Buffer
+	if rc := Run([]string{"init", "--config", cfgPath, "--store", storeDir, "--db", dbPath}, strings.NewReader(""), &initOut, &initErr); rc != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tokens, err := cfg.ResolveTokens()
+	if err != nil || len(tokens) == 0 {
+		t.Fatalf("resolve tokens: %v", err)
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	srv, err := server.New(h, server.Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
+		t.Fatalf("adopt tillr: %v", err)
+	}
+	tk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "tillr",
+		Kind:    "bug",
+		Title:   "Deferred seq zero ticket",
+		Actor:   "project:other/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	// Reindex clears the ephemeral events table so the pending ticket has latest_seq=0.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+
+	// 1. Default `attention --for tillr` still lists the seq:0 pending item.
+	var attOut, attErr bytes.Buffer
+	if rc := Run([]string{"attention", "--for", "tillr", "--json", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &attOut, &attErr); rc != 0 {
+		t.Fatalf("attention failed (%d): %s", rc, attErr.String())
+	}
+	if !strings.Contains(attOut.String(), tk.ID) {
+		t.Fatalf("expected attention --for to list %s, got %q", tk.ID, attOut.String())
+	}
+
+	// 2. Default `watch --for tillr --once --json` still emits attention.pending with seq:0.
+	var defOut, defErr bytes.Buffer
+	if rc := Run([]string{"watch", "--for", "tillr", "--once", "--json", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &defOut, &defErr); rc != 0 {
+		t.Fatalf("default watch failed (%d): %s", rc, defErr.String())
+	}
+	var defEv struct {
+		Type     string `json:"type"`
+		Seq      int64  `json:"seq"`
+		TicketID string `json:"ticket_id"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(defOut.String())), &defEv); err != nil {
+		t.Fatalf("unmarshal default watch output %q: %v", defOut.String(), err)
+	}
+	if defEv.Type != "attention.pending" || defEv.Seq != 0 || defEv.TicketID != tk.ID {
+		t.Fatalf("unexpected default watch event: %+v", defEv)
+	}
+
+	// 3. `watch --for tillr --skip-pending --once --json` skips the seq:0 pending item and waits for live events.
+	var skipOut, skipErr bytes.Buffer
+	skipDone := make(chan int, 1)
+	go func() {
+		skipDone <- Run([]string{"watch", "--for", "tillr", "--skip-pending", "--once", "--json", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &skipOut, &skipErr)
+	}()
+	select {
+	case rc := <-skipDone:
+		t.Fatalf("watch --skip-pending exited prematurely (%d): out=%q err=%q", rc, skipOut.String(), skipErr.String())
+	case <-time.After(250 * time.Millisecond):
+	}
+	if _, _, _, err := h.AddComment(tk.ID, hub.AddCommentInput{
+		Body:  "Live comment while skip-pending is armed",
+		Actor: "project:other/agent",
+	}); err != nil {
+		t.Fatalf("AddComment (skip-pending): %v", err)
+	}
+	select {
+	case rc := <-skipDone:
+		if rc != 0 {
+			t.Fatalf("watch --skip-pending failed (%d): %s", rc, skipErr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for watch --skip-pending to wake on live comment")
+	}
+	if strings.Contains(skipOut.String(), `"type":"attention.pending"`) {
+		t.Fatalf("watch --skip-pending emitted attention.pending: %q", skipOut.String())
+	}
+	if !strings.Contains(skipOut.String(), `"type":"comment.created"`) {
+		t.Fatalf("expected comment.created wake on --skip-pending, got %q", skipOut.String())
+	}
+
+	// 4. Reindex again so pending item is back to seq:0, then verify `--after-seq 0` also skips seq:0 pending items and wakes on live events.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex 2: %v", err)
+	}
+	var afterOut, afterErr bytes.Buffer
+	afterDone := make(chan int, 1)
+	go func() {
+		afterDone <- Run([]string{"watch", "--for", "tillr", "--after-seq", "0", "--once", "--json", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &afterOut, &afterErr)
+	}()
+	select {
+	case rc := <-afterDone:
+		t.Fatalf("watch --after-seq 0 exited prematurely (%d): out=%q err=%q", rc, afterOut.String(), afterErr.String())
+	case <-time.After(250 * time.Millisecond):
+	}
+	if _, _, _, err := h.AddComment(tk.ID, hub.AddCommentInput{
+		Body:  "Live comment while after-seq 0 is armed",
+		Actor: "project:other/agent",
+	}); err != nil {
+		t.Fatalf("AddComment (after-seq 0): %v", err)
+	}
+	select {
+	case rc := <-afterDone:
+		if rc != 0 {
+			t.Fatalf("watch --after-seq 0 failed (%d): %s", rc, afterErr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for watch --after-seq 0 to wake on live comment")
+	}
+	if strings.Contains(afterOut.String(), `"type":"attention.pending"`) {
+		t.Fatalf("watch --after-seq 0 emitted attention.pending: %q", afterOut.String())
+	}
+	if !strings.Contains(afterOut.String(), `"type":"comment.created"`) {
+		t.Fatalf("expected comment.created wake on --after-seq 0, got %q", afterOut.String())
 	}
 }
 
@@ -2902,4 +3269,711 @@ func TestCLIWatchAfterSeqEpochCursorAndReset(t *testing.T) {
 	if rc := Run([]string{"watch", "--for", "tillr", "--once", "--after-seq", "bogus:x", "--url", ts.URL, "--token", tokens[0]}, strings.NewReader(""), &out, &errOut); rc == 0 {
 		t.Fatal("expected invalid --after-seq to fail")
 	}
+}
+
+func TestShowVariadic(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	tickets := map[string]model.TicketDetail{
+		"TILLR-1": {
+			Ticket: model.Ticket{
+				ID:       "TILLR-1",
+				Project:  "tillr",
+				Kind:     "bug",
+				Status:   "open",
+				Priority: "high",
+				Title:    "First bug",
+				Reporter: "project:tillr/agent",
+				Body:     "Body one",
+			},
+			DisplayID: "TILLR-1-first-bug",
+			Comments: []model.Comment{
+				{
+					ID:        "c1",
+					TicketID:  "TILLR-1",
+					Author:    "project:tillr/agent",
+					Body:      "Comment one",
+					CreatedAt: now,
+				},
+			},
+		},
+		"TILLR-2": {
+			Ticket: model.Ticket{
+				ID:       "TILLR-2",
+				Project:  "tillr",
+				Kind:     "feature",
+				Status:   "triaged",
+				Priority: "normal",
+				Title:    "Second feature",
+				Reporter: "project:flapboard/agent",
+				Body:     "Body two",
+			},
+			DisplayID: "TILLR-2-second-feature",
+		},
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/v1/tickets/") {
+			http.NotFound(w, r)
+			return
+		}
+		id := strings.TrimPrefix(r.URL.Path, "/v1/tickets/")
+		detail, ok := tickets[id]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"ticket not found"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(detail)
+	}))
+	defer ts.Close()
+
+	runShow := func(args ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		full := append([]string{"show"}, args...)
+		full = append(full, "--url", ts.URL, "--token", "tok")
+		rc := Run(full, strings.NewReader(""), &stdout, &stderr)
+		return rc, stdout.String(), stderr.String()
+	}
+
+	t.Run("single ID human output preserves format without separator", func(t *testing.T) {
+		rc, out, errOut := runShow("TILLR-1")
+		if rc != 0 {
+			t.Fatalf("rc=%d stderr=%s", rc, errOut)
+		}
+		if !strings.Contains(out, "TILLR-1-first-bug [OPEN | bug | high]") ||
+			!strings.Contains(out, "Body one") ||
+			!strings.Contains(out, "Comment one") {
+			t.Fatalf("unexpected single human output:\n%s", out)
+		}
+		if strings.Contains(out, "========================================") {
+			t.Fatalf("single human output should not contain multi-ticket separator:\n%s", out)
+		}
+	})
+
+	t.Run("single ID json preserves single object shape", func(t *testing.T) {
+		for _, args := range [][]string{{"TILLR-1", "--json"}, {"--json", "TILLR-1"}} {
+			rc, out, errOut := runShow(args...)
+			if rc != 0 {
+				t.Fatalf("args=%v rc=%d stderr=%s", args, rc, errOut)
+			}
+			trimmed := strings.TrimSpace(out)
+			if !strings.HasPrefix(trimmed, "{") {
+				t.Fatalf("args=%v expected JSON object, got:\n%s", args, out)
+			}
+			var got model.TicketDetail
+			if err := json.Unmarshal([]byte(out), &got); err != nil {
+				t.Fatalf("args=%v unmarshal single object: %v\n%s", args, err, out)
+			}
+			if got.ID != "TILLR-1" || len(got.Comments) != 1 {
+				t.Fatalf("args=%v unexpected detail: %+v", args, got)
+			}
+		}
+	})
+
+	t.Run("multi ID human output renders all tickets with separator and trailing flags", func(t *testing.T) {
+		rc, out, errOut := runShow("TILLR-1", "TILLR-2", "--comments=false")
+		if rc != 0 {
+			t.Fatalf("rc=%d stderr=%s", rc, errOut)
+		}
+		if !strings.Contains(out, "TILLR-1-first-bug [OPEN | bug | high]") ||
+			!strings.Contains(out, "TILLR-2-second-feature [TRIAGED | feature | normal]") ||
+			!strings.Contains(out, "\n========================================\n\n") {
+			t.Fatalf("unexpected multi human output:\n%s", out)
+		}
+		if strings.Contains(out, "Comment one") {
+			t.Fatalf("expected --comments=false to suppress comments in multi-ID mode:\n%s", out)
+		}
+	})
+
+	t.Run("multi ID json emits JSON array with flags before or after IDs", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"TILLR-1", "TILLR-2", "--json"},
+			{"--json", "TILLR-1", "TILLR-2"},
+			{"TILLR-1", "--json", "TILLR-2"},
+		} {
+			rc, out, errOut := runShow(args...)
+			if rc != 0 {
+				t.Fatalf("args=%v rc=%d stderr=%s", args, rc, errOut)
+			}
+			trimmed := strings.TrimSpace(out)
+			if !strings.HasPrefix(trimmed, "[") {
+				t.Fatalf("args=%v expected JSON array, got:\n%s", args, out)
+			}
+			var got []model.TicketDetail
+			if err := json.Unmarshal([]byte(out), &got); err != nil {
+				t.Fatalf("args=%v unmarshal array: %v\n%s", args, err, out)
+			}
+			if len(got) != 2 || got[0].ID != "TILLR-1" || got[1].ID != "TILLR-2" {
+				t.Fatalf("args=%v unexpected details: %+v", args, got)
+			}
+		}
+	})
+
+	t.Run("error cases", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if rc := Run([]string{"show"}, strings.NewReader(""), &stdout, &stderr); rc == 0 {
+			t.Fatalf("expected non-zero exit for bare `show`")
+		}
+		if !strings.Contains(stderr.String(), "usage: flapboard show <id> [<id>...]") {
+			t.Fatalf("unexpected bare show stderr: %q", stderr.String())
+		}
+
+		rc, out, errOut := runShow("--json")
+		if rc == 0 || !strings.Contains(errOut, "ticket ID is required") {
+			t.Fatalf("expected ticket ID required error, rc=%d out=%q err=%q", rc, out, errOut)
+		}
+
+		rc, out, errOut = runShow("TILLR-1", "TILLR-999", "--json")
+		if rc == 0 {
+			t.Fatalf("expected failure when one ticket is missing, out=%q", out)
+		}
+		if out != "" || !strings.Contains(errOut, "not found") {
+			t.Fatalf("expected empty stdout and not found error, out=%q err=%q", out, errOut)
+		}
+	})
+}
+
+func TestAckVariadic(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
+	t.Setenv("FLAPBOARD_TOKEN", "")
+	t.Setenv("FLAPBOARD_ACTOR", "")
+
+	var mu sync.Mutex
+	var calls []string
+	var actors []string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/v1/tickets/") || !strings.HasSuffix(r.URL.Path, "/ack") {
+			http.NotFound(w, r)
+			return
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/tickets/"), "/ack")
+		if id == "MISSING-99" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"ticket not found"}`))
+			return
+		}
+		mu.Lock()
+		calls = append(calls, id)
+		actors = append(actors, r.Header.Get("X-Actor"))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":%q,"display_id":%q,"acked":true}`, id, id)
+	}))
+	defer ts.Close()
+
+	resetCalls := func() {
+		mu.Lock()
+		calls = nil
+		actors = nil
+		mu.Unlock()
+	}
+
+	t.Run("single ID human output", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "TILLR-1", "--as", "project:foo/agent", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("ack failed (%d): %s", rc, stderr.String())
+		}
+		if got := stdout.String(); got != "acknowledged TILLR-1\n" {
+			t.Fatalf("unexpected stdout: %q", got)
+		}
+		if len(calls) != 1 || calls[0] != "TILLR-1" || actors[0] != "project:foo/agent" {
+			t.Fatalf("unexpected calls=%v actors=%v", calls, actors)
+		}
+	})
+
+	t.Run("single ID json preserves object shape", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "--json", "TILLR-1", "--as", "project:foo/agent", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("ack --json failed (%d): %s", rc, stderr.String())
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &obj); err != nil {
+			t.Fatalf("expected single JSON object, got err=%v body=%q", err, stdout.String())
+		}
+		if obj["display_id"] != "TILLR-1" {
+			t.Fatalf("unexpected object: %#v", obj)
+		}
+	})
+
+	t.Run("multiple IDs human output with trailing flags", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "TILLR-1", "TILLR-2", "--as", "project:foo/agent", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("ack failed (%d): %s", rc, stderr.String())
+		}
+		if got := stdout.String(); got != "acknowledged TILLR-1\nacknowledged TILLR-2\n" {
+			t.Fatalf("unexpected stdout: %q", got)
+		}
+		if len(calls) != 2 || calls[0] != "TILLR-1" || calls[1] != "TILLR-2" {
+			t.Fatalf("unexpected calls=%v", calls)
+		}
+		if actors[0] != "project:foo/agent" || actors[1] != "project:foo/agent" {
+			t.Fatalf("unexpected actors=%v", actors)
+		}
+	})
+
+	t.Run("multiple IDs json with leading flags emits array", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "--as", "project:foo/agent", "--json", "--url", ts.URL, "--token", "tok", "TILLR-1", "TILLR-2"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("ack --json failed (%d): %s", rc, stderr.String())
+		}
+		var arr []map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &arr); err != nil {
+			t.Fatalf("expected JSON array, got err=%v body=%q", err, stdout.String())
+		}
+		if len(arr) != 2 || arr[0]["display_id"] != "TILLR-1" || arr[1]["display_id"] != "TILLR-2" {
+			t.Fatalf("unexpected array: %#v", arr)
+		}
+	})
+
+	t.Run("interleaved flags and double-dash", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "TILLR-1", "--json", "--as", "project:foo/agent", "--url", ts.URL, "--token", "tok", "--", "TILLR-2"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("ack failed (%d): %s", rc, stderr.String())
+		}
+		var arr []map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &arr); err != nil {
+			t.Fatalf("expected JSON array, got err=%v body=%q", err, stdout.String())
+		}
+		if len(arr) != 2 || arr[0]["display_id"] != "TILLR-1" || arr[1]["display_id"] != "TILLR-2" {
+			t.Fatalf("unexpected array: %#v", arr)
+		}
+	})
+
+	t.Run("missing ticket ID returns error", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"ack"},
+			{"ack", "--as", "project:foo/agent"},
+		} {
+			var stdout, stderr bytes.Buffer
+			if rc := Run(args, strings.NewReader(""), &stdout, &stderr); rc == 0 {
+				t.Fatalf("expected non-zero exit for %v, got 0", args)
+			}
+		}
+	})
+
+	t.Run("error on second ID in json mode emits no partial json", func(t *testing.T) {
+		resetCalls()
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"ack", "TILLR-1", "MISSING-99", "--json", "--as", "project:foo/agent", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr)
+		if rc == 0 {
+			t.Fatalf("expected non-zero exit on 404, got 0")
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout on error, got %q", stdout.String())
+		}
+	})
+}
+
+func TestRejectExtraPositionalArgs(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "http://127.0.0.1:1")
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "update leading id with extra arg",
+			args: []string{"update", "TILLR-1", "TILLR-2", "--status", "triaged"},
+		},
+		{
+			name: "update flag first with extra arg",
+			args: []string{"update", "--status", "triaged", "TILLR-1", "TILLR-2"},
+		},
+		{
+			name: "move leading id with extra arg",
+			args: []string{"move", "TILLR-1", "TILLR-2", "--to", "other"},
+		},
+		{
+			name: "move flag first with extra arg",
+			args: []string{"move", "--to", "other", "TILLR-1", "extra"},
+		},
+		{
+			name: "comment leading id with extra arg",
+			args: []string{"comment", "TILLR-1", "TILLR-2", "--body", "hi"},
+		},
+		{
+			name: "comment flag first with extra arg",
+			args: []string{"comment", "--body", "hi", "TILLR-1", "extra"},
+		},
+		{
+			name: "comment resolve with extra arg",
+			args: []string{"comment", "resolve", "TILLR-1", "c1", "c2"},
+		},
+		{
+			name: "comment resolve flag first with extra arg",
+			args: []string{"comment", "resolve", "--as", "project:tillr/agent", "TILLR-1", "c1", "extra"},
+		},
+		{
+			name: "comment reopen with extra arg",
+			args: []string{"comment", "reopen", "TILLR-1", "c1", "c2"},
+		},
+		{
+			name: "unwatch with extra arg",
+			args: []string{"unwatch", "TILLR-1", "TILLR-2"},
+		},
+		{
+			name: "mute alias with extra arg",
+			args: []string{"mute", "TILLR-1", "TILLR-2"},
+		},
+		{
+			name: "adopt with extra arg",
+			args: []string{"adopt", "proj-a", "proj-b"},
+		},
+		{
+			name: "projects update with extra arg",
+			args: []string{"projects", "update", "proj-a", "proj-b", "--description", "desc"},
+		},
+		{
+			name: "projects show leading slug with extra arg",
+			args: []string{"projects", "show", "proj-a", "proj-b", "--json"},
+		},
+		{
+			name: "projects show flag first with extra arg",
+			args: []string{"projects", "show", "--json", "proj-a", "proj-b"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			rc := Run(tc.args, strings.NewReader(""), &stdout, &stderr)
+			if rc == 0 {
+				t.Fatalf("expected non-zero exit for %v, got rc=0 (stdout=%q stderr=%q)", tc.args, stdout.String(), stderr.String())
+			}
+			errOut := stderr.String()
+			if !strings.Contains(errOut, "unexpected argument") || !strings.Contains(errOut, "usage: flapboard ") {
+				t.Fatalf("expected unexpected-argument usage error for %v, got stderr=%q", tc.args, errOut)
+			}
+		})
+	}
+}
+
+type ttyStubFileInfo struct {
+	mode os.FileMode
+}
+
+func (fi ttyStubFileInfo) Name() string       { return "stdin" }
+func (fi ttyStubFileInfo) Size() int64        { return 0 }
+func (fi ttyStubFileInfo) Mode() os.FileMode  { return fi.mode }
+func (fi ttyStubFileInfo) ModTime() time.Time { return time.Time{} }
+func (fi ttyStubFileInfo) IsDir() bool        { return false }
+func (fi ttyStubFileInfo) Sys() any           { return nil }
+
+type ttyStubReader struct {
+	r          io.Reader
+	mode       os.FileMode
+	readCalled bool
+}
+
+func (s *ttyStubReader) Read(p []byte) (int, error) {
+	s.readCalled = true
+	if s.r == nil {
+		return 0, io.EOF
+	}
+	return s.r.Read(p)
+}
+
+func (s *ttyStubReader) Stat() (os.FileInfo, error) {
+	return ttyStubFileInfo{mode: s.mode}, nil
+}
+
+func TestCLIFileStdinAutoRead(t *testing.T) {
+	t.Setenv("FLAPBOARD_URL", "")
+	t.Setenv("FLAPBOARD_TOKEN", "")
+	t.Setenv("FLAPBOARD_ACTOR", "")
+
+	var lastPayload map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/tickets" {
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			lastPayload = payload
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"display_id": "TILLR-1-test-ticket",
+				"slug":       "test-ticket",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	runFile := func(stdin io.Reader, extraArgs ...string) (string, string, int) {
+		lastPayload = nil
+		args := append([]string{
+			"file",
+			"--project", "tillr",
+			"--title", "Test ticket",
+			"--force",
+			"--as", "project:tillr/agent",
+			"--url", ts.URL,
+			"--token", "tok",
+		}, extraArgs...)
+		var stdout, stderr bytes.Buffer
+		rc := Run(args, stdin, &stdout, &stderr)
+		return strings.TrimSpace(stdout.String()), stderr.String(), rc
+	}
+
+	t.Run("piped reader without body flags reads stdin", func(t *testing.T) {
+		want := "line 1\nline 2\\nliteral\n"
+		out, errOut, rc := runFile(strings.NewReader(want))
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if out != "TILLR-1-test-ticket" {
+			t.Fatalf("unexpected stdout: %q", out)
+		}
+		if got, _ := lastPayload["body"].(string); got != want {
+			t.Fatalf("body = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("real os.Pipe without body flags reads stdin", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		want := "heredoc line 1\nheredoc line 2\n"
+		go func() {
+			_, _ = io.WriteString(pw, want)
+			_ = pw.Close()
+		}()
+		defer func() { _ = pr.Close() }()
+
+		_, errOut, rc := runFile(pr)
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if got, _ := lastPayload["body"].(string); got != want {
+			t.Fatalf("body = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("empty piped stdin sends empty body", func(t *testing.T) {
+		_, errOut, rc := runFile(strings.NewReader(""))
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if got, _ := lastPayload["body"].(string); got != "" {
+			t.Fatalf("body = %q, want empty", got)
+		}
+	})
+
+	t.Run("piped stdin respects MaxBodyBytes+1 cap", func(t *testing.T) {
+		oversized := bytes.Repeat([]byte("a"), model.MaxBodyBytes+1024)
+		_, errOut, rc := runFile(bytes.NewReader(oversized))
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		got, _ := lastPayload["body"].(string)
+		if len(got) != model.MaxBodyBytes+1 {
+			t.Fatalf("len(body) = %d, want %d", len(got), model.MaxBodyBytes+1)
+		}
+	})
+
+	t.Run("TTY stdin without body flags does not read or block", func(t *testing.T) {
+		tty := &ttyStubReader{
+			r:    strings.NewReader("should never be read"),
+			mode: os.ModeCharDevice | 0o600,
+		}
+		_, errOut, rc := runFile(tty)
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if tty.readCalled {
+			t.Fatalf("expected TTY stdin not to be read when --body and --body-file are omitted")
+		}
+		if got, _ := lastPayload["body"].(string); got != "" {
+			t.Fatalf("body = %q, want empty", got)
+		}
+	})
+
+	t.Run("explicit --body overrides piped stdin", func(t *testing.T) {
+		_, errOut, rc := runFile(strings.NewReader("from stdin"), "--body", "from flag\\nline2")
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if got, _ := lastPayload["body"].(string); got != "from flag\nline2" {
+			t.Fatalf("body = %q, want %q", got, "from flag\nline2")
+		}
+	})
+
+	t.Run("explicit empty --body overrides piped stdin", func(t *testing.T) {
+		_, errOut, rc := runFile(strings.NewReader("from stdin"), "--body", "")
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if got, _ := lastPayload["body"].(string); got != "" {
+			t.Fatalf("body = %q, want empty", got)
+		}
+	})
+
+	t.Run("explicit --body-file - reads stdin even on TTY", func(t *testing.T) {
+		tty := &ttyStubReader{
+			r:    strings.NewReader("explicit stdin\n"),
+			mode: os.ModeCharDevice | 0o600,
+		}
+		_, errOut, rc := runFile(tty, "--body-file", "-")
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if !tty.readCalled {
+			t.Fatalf("expected --body-file - to read stdin")
+		}
+		if got, _ := lastPayload["body"].(string); got != "explicit stdin\n" {
+			t.Fatalf("body = %q, want %q", got, "explicit stdin\n")
+		}
+	})
+
+	t.Run("explicit --body-file - preserves precedence over --body", func(t *testing.T) {
+		_, errOut, rc := runFile(strings.NewReader("from dash"), "--body", "ignored", "--body-file", "-")
+		if rc != 0 {
+			t.Fatalf("file failed (%d): %s", rc, errOut)
+		}
+		if got, _ := lastPayload["body"].(string); got != "from dash" {
+			t.Fatalf("body = %q, want %q", got, "from dash")
+		}
+	})
+}
+
+func TestPathsCommand(t *testing.T) {
+	t.Run("explicit config human and json", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		storeDir := filepath.Join(dir, "custom-store")
+		dbPath := filepath.Join(dir, "state", "flapboard.db")
+		if _, _, _, err := config.Init(cfgPath, storeDir, dbPath, "127.0.0.1:0"); err != nil {
+			t.Fatalf("config.Init: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"paths", "--config", cfgPath}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("paths rc=%d stderr=%q", rc, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{cfgPath, storeDir, dbPath, dbPath + "-wal"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("human output missing %q:\n%s", want, out)
+			}
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		rc = Run([]string{"paths", "--config", cfgPath, "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("paths --json rc=%d stderr=%q", rc, stderr.String())
+		}
+		var got struct {
+			ConfigPath string `json:"config_path"`
+			StoreDir   string `json:"store_dir"`
+			DBPath     string `json:"db_path"`
+			WALPath    string `json:"wal_path"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("invalid json: %v\n%s", err, stdout.String())
+		}
+		if got.ConfigPath != cfgPath || got.StoreDir != storeDir || got.DBPath != dbPath || got.WALPath != dbPath+"-wal" {
+			t.Fatalf("got %+v, want config=%q store=%q db=%q wal=%q", got, cfgPath, storeDir, dbPath, dbPath+"-wal")
+		}
+	})
+
+	t.Run("missing config falls back to XDG defaults", func(t *testing.T) {
+		base := t.TempDir()
+		cfgHome := filepath.Join(base, "cfg")
+		dataHome := filepath.Join(base, "data")
+		stateHome := filepath.Join(base, "state")
+		t.Setenv("XDG_CONFIG_HOME", cfgHome)
+		t.Setenv("XDG_DATA_HOME", dataHome)
+		t.Setenv("XDG_STATE_HOME", stateHome)
+
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"paths", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("paths --json rc=%d stderr=%q", rc, stderr.String())
+		}
+		var got map[string]string
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("invalid json: %v\n%s", err, stdout.String())
+		}
+		wantCfg := filepath.Join(cfgHome, "flapboard", "config.yaml")
+		wantStore := filepath.Join(dataHome, "flapboard", "store")
+		wantDB := filepath.Join(stateHome, "flapboard", "flapboard.db")
+		wantWAL := wantDB + "-wal"
+		if got["config_path"] != wantCfg || got["store_dir"] != wantStore || got["db_path"] != wantDB || got["wal_path"] != wantWAL {
+			t.Fatalf("got %+v, want config=%q store=%q db=%q wal=%q", got, wantCfg, wantStore, wantDB, wantWAL)
+		}
+	})
+
+	t.Run("config omitting store_dir falls back to XDG store_dir", func(t *testing.T) {
+		base := t.TempDir()
+		cfgHome := filepath.Join(base, "cfg")
+		dataHome := filepath.Join(base, "data")
+		stateHome := filepath.Join(base, "state")
+		t.Setenv("XDG_CONFIG_HOME", cfgHome)
+		t.Setenv("XDG_DATA_HOME", dataHome)
+		t.Setenv("XDG_STATE_HOME", stateHome)
+
+		cfgPath := filepath.Join(cfgHome, "flapboard", "config.yaml")
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"paths", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("paths --json rc=%d stderr=%q", rc, stderr.String())
+		}
+		var got map[string]string
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("invalid json: %v\n%s", err, stdout.String())
+		}
+		wantStore := filepath.Join(dataHome, "flapboard", "store")
+		wantDB := filepath.Join(stateHome, "flapboard", "flapboard.db")
+		if got["config_path"] != cfgPath || got["store_dir"] != wantStore || got["db_path"] != wantDB || got["wal_path"] != wantDB+"-wal" {
+			t.Fatalf("got %+v, want config=%q store=%q db=%q wal=%q", got, cfgPath, wantStore, wantDB, wantDB+"-wal")
+		}
+	})
+
+	t.Run("invalid config returns error", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "bad.yaml")
+		if err := os.WriteFile(cfgPath, []byte(":::not yaml"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"paths", "--config", cfgPath}, strings.NewReader(""), &stdout, &stderr)
+		if rc == 0 {
+			t.Fatalf("expected non-zero exit code for invalid config")
+		}
+	})
+
+	t.Run("positional args return error", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		rc := Run([]string{"paths", "extra"}, strings.NewReader(""), &stdout, &stderr)
+		if rc == 0 {
+			t.Fatalf("expected non-zero exit code for positional arg")
+		}
+	})
 }

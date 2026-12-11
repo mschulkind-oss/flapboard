@@ -1,9 +1,13 @@
 package model
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestParseTicketID(t *testing.T) {
@@ -230,5 +234,177 @@ func TestNormalizeEscapedNewlines(t *testing.T) {
 				t.Fatalf("NormalizeEscapedNewlines(%q)\n got: %q\nwant: %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPausedStatusValidationAndTerminality(t *testing.T) {
+	if !IsValidStatusForType(BoardTypeManaged, "paused") {
+		t.Fatalf("expected IsValidStatusForType(managed, paused) == true")
+	}
+	if IsTerminalStatusForType(BoardTypeManaged, "paused") {
+		t.Fatalf("expected IsTerminalStatusForType(managed, paused) == false")
+	}
+	if !IsValidStatus("paused") {
+		t.Fatalf("expected IsValidStatus(paused) == true")
+	}
+	if IsValidStatusForType(BoardTypeExternal, "paused") {
+		t.Fatalf("expected IsValidStatusForType(external, paused) == false")
+	}
+	bt, ok := LookupBoardType(BoardTypeManaged)
+	if !ok {
+		t.Fatalf("LookupBoardType(managed) failed")
+	}
+	wantTerminal := []string{"resolved", "closed", "wontfix"}
+	if !slices.Equal(bt.TerminalStatuses, wantTerminal) {
+		t.Fatalf("TerminalStatuses = %v, want %v", bt.TerminalStatuses, wantTerminal)
+	}
+}
+
+func TestTicketLifecycleFieldsOmitEmptyAndRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	base := Ticket{
+		ID:        "TILLR-1",
+		Slug:      "survey",
+		Project:   "tillr",
+		Kind:      "discussion",
+		Title:     "Survey",
+		Status:    "in_progress",
+		Priority:  "normal",
+		Reporter:  "project:tillr/agent",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	rawYAML, err := yaml.Marshal(base)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(base): %v", err)
+	}
+	for _, key := range []string{"draft:", "excluded_targets:", "follow_up_of:", "survey_pinged_at:", "target_pinged_at:"} {
+		if strings.Contains(string(rawYAML), key) {
+			t.Fatalf("expected %q to be omitted from zero-value YAML:\n%s", key, string(rawYAML))
+		}
+	}
+
+	rawJSON, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("json.Marshal(base): %v", err)
+	}
+	for _, key := range []string{`"draft"`, `"excluded_targets"`, `"follow_up_of"`, `"survey_pinged_at"`, `"target_pinged_at"`} {
+		if strings.Contains(string(rawJSON), key) {
+			t.Fatalf("expected %s to be omitted from zero-value JSON:\n%s", key, string(rawJSON))
+		}
+	}
+
+	var fromLegacyYAML Ticket
+	if err := yaml.Unmarshal(rawYAML, &fromLegacyYAML); err != nil {
+		t.Fatalf("yaml.Unmarshal legacy: %v", err)
+	}
+	if fromLegacyYAML.Draft || len(fromLegacyYAML.ExcludedTargets) != 0 || fromLegacyYAML.FollowUpOf != "" || fromLegacyYAML.SurveyPingedAt != nil || len(fromLegacyYAML.TargetPingedAt) != 0 {
+		t.Fatalf("expected zero lifecycle fields from legacy YAML, got %+v", fromLegacyYAML)
+	}
+
+	pingAt := now.Add(time.Hour)
+	targetPingAt := now.Add(2 * time.Hour)
+	populated := base
+	populated.Draft = true
+	populated.ExcludedTargets = []string{"mavor"}
+	populated.FollowUpOf = "GOLDFISH-1"
+	populated.SurveyPingedAt = &pingAt
+	populated.TargetPingedAt = map[string]time.Time{"flapboard": targetPingAt}
+
+	popYAML, err := yaml.Marshal(populated)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(populated): %v", err)
+	}
+	var roundYAML Ticket
+	if err := yaml.Unmarshal(popYAML, &roundYAML); err != nil {
+		t.Fatalf("yaml.Unmarshal(populated): %v", err)
+	}
+	if !roundYAML.Draft || !slices.Equal(roundYAML.ExcludedTargets, []string{"mavor"}) || roundYAML.FollowUpOf != "GOLDFISH-1" || roundYAML.SurveyPingedAt == nil || !roundYAML.SurveyPingedAt.Equal(pingAt) || !roundYAML.TargetPingedAt["flapboard"].Equal(targetPingAt) {
+		t.Fatalf("YAML round-trip mismatch: got %+v", roundYAML)
+	}
+
+	popJSON, err := json.Marshal(populated)
+	if err != nil {
+		t.Fatalf("json.Marshal(populated): %v", err)
+	}
+	var roundJSON Ticket
+	if err := json.Unmarshal(popJSON, &roundJSON); err != nil {
+		t.Fatalf("json.Unmarshal(populated): %v", err)
+	}
+	if !roundJSON.Draft || !slices.Equal(roundJSON.ExcludedTargets, []string{"mavor"}) || roundJSON.FollowUpOf != "GOLDFISH-1" || roundJSON.SurveyPingedAt == nil || !roundJSON.SurveyPingedAt.Equal(pingAt) || !roundJSON.TargetPingedAt["flapboard"].Equal(targetPingAt) {
+		t.Fatalf("JSON round-trip mismatch: got %+v", roundJSON)
+	}
+}
+
+func TestComputeSurveyStatusExcludedAndReping(t *testing.T) {
+	created := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	surveyPing := created.Add(2 * time.Hour)
+	targetPing := created.Add(4 * time.Hour)
+
+	tk := Ticket{
+		ID:              "GOLDFISH-2",
+		Targets:         []string{"alpha", "beta", "gamma", "delta", "epsilon"},
+		ExcludedTargets: []string{" Gamma ", "EPSILON"},
+		CreatedAt:       created,
+		SurveyPingedAt:  &surveyPing,
+		TargetPingedAt: map[string]time.Time{
+			"delta": targetPing,
+		},
+		AckedBy: map[string]string{
+			// Acked before surveyPing -> stale, becomes Pending.
+			"beta": created.Add(time.Hour).Format(time.RFC3339Nano),
+			// Acked at surveyPing -> valid against surveyPing, no target ping -> Acked.
+			"gamma": surveyPing.Format(time.RFC3339Nano),
+			// Acked after surveyPing but before delta's targetPing -> stale, becomes Pending.
+			"delta": created.Add(3 * time.Hour).Format(time.RFC3339Nano),
+			// Acked after surveyPing (and no targetPing) -> Acked.
+			"epsilon": created.Add(3 * time.Hour).Format(time.RFC3339Nano),
+		},
+	}
+	// Put an explicit acked target without targetPing that is NOT excluded.
+	tk.Targets = append(tk.Targets, "zeta")
+	tk.AckedBy["zeta"] = created.Add(3 * time.Hour).Format(time.RFC3339Nano)
+
+	comments := []Comment{
+		{Author: "project:alpha/agent", CreatedAt: created.Add(30 * time.Minute)},
+		// Excluded target with a comment still goes to Skipped.
+		{Author: "project:epsilon/agent", CreatedAt: created.Add(30 * time.Minute)},
+	}
+
+	got := ComputeSurveyStatus(tk, comments)
+	if got == nil {
+		t.Fatalf("expected non-nil SurveyStatus")
+	}
+	if !slices.Equal(got.Responded, []string{"alpha"}) {
+		t.Fatalf("Responded = %v, want [alpha]", got.Responded)
+	}
+	if !slices.Equal(got.Acked, []string{"zeta"}) {
+		t.Fatalf("Acked = %v, want [zeta]", got.Acked)
+	}
+	if !slices.Equal(got.Pending, []string{"beta", "delta"}) {
+		t.Fatalf("Pending = %v, want [beta delta]", got.Pending)
+	}
+	if !slices.Equal(got.Skipped, []string{"gamma", "epsilon"}) {
+		t.Fatalf("Skipped = %v, want [gamma epsilon]", got.Skipped)
+	}
+
+	// Now ack delta at targetPing -> moves from Pending to Acked.
+	tk.AckedBy["delta"] = targetPing.Format(time.RFC3339Nano)
+	got2 := ComputeSurveyStatus(tk, comments)
+	if !slices.Equal(got2.Acked, []string{"delta", "zeta"}) {
+		t.Fatalf("Acked after targetPing ack = %v, want [delta zeta]", got2.Acked)
+	}
+	if !slices.Equal(got2.Pending, []string{"beta"}) {
+		t.Fatalf("Pending after targetPing ack = %v, want [beta]", got2.Pending)
+	}
+
+	// Verify SurveyStatus.Skipped omitempty in JSON when empty.
+	noSkipJSON, err := json.Marshal(&SurveyStatus{Responded: []string{}, Acked: []string{}, Pending: []string{}})
+	if err != nil {
+		t.Fatalf("json.Marshal(SurveyStatus): %v", err)
+	}
+	if strings.Contains(string(noSkipJSON), `"skipped"`) {
+		t.Fatalf("expected skipped to be omitted when empty: %s", string(noSkipJSON))
 	}
 }

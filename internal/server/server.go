@@ -1254,6 +1254,7 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	incResolved := q.Get("include_resolved") == "1" || strings.EqualFold(q.Get("include_resolved"), "true")
 	var afterSeq int64
 	var afterEpoch string
+	hasAfterSeq := false
 	if rawAfter := strings.TrimSpace(q.Get("after_seq")); rawAfter != "" {
 		epoch, n, _, err := parseSince(rawAfter)
 		if err != nil {
@@ -1261,6 +1262,7 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		afterSeq, afterEpoch = n, epoch
+		hasAfterSeq = true
 	}
 	curEpoch := s.hub.Epoch()
 	items, err := s.hub.ListAttention(forProjs, incResolved)
@@ -1277,9 +1279,10 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 		// rebuilt: the cursor belongs to a previous epoch, so keep every pending item.
 		if headSeq, herr := s.hub.HeadSeq(); herr != nil || (afterEpoch != "" && afterEpoch != curEpoch) || afterSeq > headSeq {
 			afterSeq = 0
+			hasAfterSeq = false
 		}
 	}
-	if afterSeq > 0 {
+	if hasAfterSeq || afterSeq > 0 {
 		filtered := make([]model.AttentionItem, 0, len(items))
 		for _, it := range items {
 			if it.LatestSeq > afterSeq {
@@ -1988,7 +1991,7 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 	var activeCount, completedCount int
 	var filtered []model.Ticket
 	for _, tk := range allSurveys {
-		isTerminal := tk.Status == "resolved" || tk.Status == "closed"
+		isTerminal := model.IsTerminalStatusForType(model.BoardTypeManaged, tk.Status)
 		if isTerminal {
 			completedCount++
 		} else {

@@ -69,6 +69,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdDoctor(rest, stdout, stderr)
 	case "github":
 		err = cmdGithub(rest, stdout, stderr)
+	case "paths":
+		err = cmdPaths(rest, stdout, stderr)
 	case "seed-demo":
 		err = cmdSeedDemo(rest, stdout, stderr)
 	case "adopt":
@@ -136,6 +138,7 @@ Host / admin commands:
   reindex    Rebuild SQLite + FTS5 index from canonical Markdown files
   doctor     Verify config, store, token permissions, and SQLite/FTS5 health (or hub reachability with --client)
   github     Check GitHub upstream readiness or enable opt-in ('github status|enable')
+  paths      Print resolved config, canonical store, and ephemeral index/WAL paths
   seed-demo  Populate a store with a fictional demo dataset for local dev
 
 Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
@@ -145,13 +148,13 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   feedback   File feedback for Flapboard into flapboard-feedback siding
   survey     Create a targeted feedback survey (--to, --to-topic, --to-all)
   comment    Add a comment/reply (--reply-to, --to, or inline @project), or 'comment resolve|reopen'
-  show       Display a ticket and its branching comment threads (--thread <cid>)
+  show       Display one or more tickets and their branching comment threads (--thread <cid>)
   list       List tickets matching filters
   search     Full-text search across tickets and comments (FTS5)
   update     Update ticket status, priority, severity, labels, or title
   move       Move a ticket to another adopted project
   attention  Show persistent unanswered tickets & replies waiting on your project(s) (--for)
-  ack        Acknowledge a ticket's latest activity without posting a comment (--as)
+  ack        Acknowledge one or more tickets' latest activity without posting a comment (--as)
   unwatch    Remove your project from a ticket's watchers and ack (alias: mute)
   watch      Catch up on pending attention (--for) and stream live SSE events
   version    Print version
@@ -186,6 +189,81 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	_, _ = fmt.Fprintf(stdout, "\nExport for clients:\n")
 	_, _ = fmt.Fprintf(stdout, "  export FLAPBOARD_URL=http://%s\n", cfg.BindAddr)
 	_, _ = fmt.Fprintf(stdout, "  export FLAPBOARD_TOKEN=%s\n", tok)
+	return nil
+}
+
+type resolvedPaths struct {
+	ConfigPath string `json:"config_path"`
+	StoreDir   string `json:"store_dir"`
+	DBPath     string `json:"db_path"`
+	WALPath    string `json:"wal_path"`
+}
+
+func cmdPaths(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("paths", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("paths accepts no positional arguments (got %d)", fs.NArg())
+	}
+
+	resolvedCfg := strings.TrimSpace(*cfgPath)
+	if resolvedCfg == "" {
+		var err error
+		resolvedCfg, err = config.DefaultConfigPath()
+		if err != nil {
+			return err
+		}
+	}
+
+	var storeDir, dbPath string
+	cfg, err := config.Load(resolvedCfg)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		storeDir, err = config.DefaultStoreDir()
+		if err != nil {
+			return err
+		}
+		dbPath, err = config.DefaultDBPath()
+		if err != nil {
+			return err
+		}
+	} else {
+		storeDir = cfg.StoreDir
+		if storeDir == "" {
+			storeDir, err = config.DefaultStoreDir()
+			if err != nil {
+				return err
+			}
+		}
+		dbPath = cfg.DBPath
+		if dbPath == "" {
+			dbPath, err = config.DefaultDBPath()
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	out := resolvedPaths{
+		ConfigPath: resolvedCfg,
+		StoreDir:   storeDir,
+		DBPath:     dbPath,
+		WALPath:    dbPath + "-wal",
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	_, _ = fmt.Fprintf(stdout, "config: %s\n", out.ConfigPath)
+	_, _ = fmt.Fprintf(stdout, "store:  %s\n", out.StoreDir)
+	_, _ = fmt.Fprintf(stdout, "db:     %s\n", out.DBPath)
+	_, _ = fmt.Fprintf(stdout, "wal:    %s\n", out.WALPath)
 	return nil
 }
 
@@ -1061,6 +1139,15 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	var bodySet, bodyFileSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "body":
+			bodySet = true
+		case "body-file":
+			bodyFileSet = true
+		}
+	})
 	if strings.TrimSpace(*siding) != "" && strings.TrimSpace(*external) != "" {
 		return errors.New("cannot pass both --siding and --external")
 	}
@@ -1072,7 +1159,13 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return errors.New("cannot pass both --project and --siding/--external")
 	}
 
-	bodyText, err := resolveBody(*body, *bodyFile, stdin)
+	var bodyText string
+	var err error
+	if !bodySet && !bodyFileSet && !isTerminalReader(stdin) {
+		bodyText, err = readStdinBody(stdin)
+	} else {
+		bodyText, err = resolveBody(*body, *bodyFile, stdin)
+	}
 	if err != nil {
 		return err
 	}
@@ -1226,15 +1319,47 @@ func extractSearchKeywords(text string) []string {
 	return out
 }
 
-func countKeywordOverlap(title string, keywords []string) int {
-	lower := strings.ToLower(title)
-	hits := 0
+func matchedKeywords(text string, keywords []string) []string {
+	lower := strings.ToLower(text)
+	var matched []string
 	for _, kw := range keywords {
 		if strings.Contains(lower, kw) {
-			hits++
+			matched = append(matched, kw)
 		}
 	}
-	return hits
+	return matched
+}
+
+func matchProjectReason(p model.ProjectSummary, extSource string, keywords []string) string {
+	extLower := strings.ToLower(extSource)
+	if extLower != "" {
+		slugLower := strings.ToLower(p.Slug)
+		if strings.Contains(slugLower, extLower) || strings.Contains(extLower, slugLower) {
+			return fmt.Sprintf("slug matches %q", extSource)
+		}
+		if strings.Contains(strings.ToLower(p.DisplayName), extLower) {
+			return fmt.Sprintf("name matches %q", extSource)
+		}
+		for _, kw := range p.Keywords {
+			if strings.Contains(strings.ToLower(kw), extLower) {
+				return fmt.Sprintf("keyword matches %q", extSource)
+			}
+		}
+		return ""
+	}
+	if p.EffectiveType() != model.BoardTypeManaged {
+		return ""
+	}
+	var reasons []string
+	for _, kw := range keywords {
+		switch {
+		case p.Slug == kw:
+			reasons = append(reasons, fmt.Sprintf("slug %q", kw))
+		case slices.Contains(p.Keywords, kw):
+			reasons = append(reasons, fmt.Sprintf("keyword %q", kw))
+		}
+	}
+	return strings.Join(reasons, ", ")
 }
 
 func preflightFileCheck(c *apiClient, targetProject, extSource, title string, stderr io.Writer) error {
@@ -1243,8 +1368,12 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 		return nil
 	}
 
-	var matchedTickets []model.SearchResult
-	var resolvedTickets []model.SearchResult
+	type scoredResult struct {
+		res     model.SearchResult
+		matched []string
+	}
+	var matchedTickets []scoredResult
+	var resolvedTickets []scoredResult
 	if len(keywords) > 0 {
 		q := url.Values{}
 		q.Set("q", strings.Join(keywords, " OR "))
@@ -1264,26 +1393,43 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 			if len(keywords) == 1 {
 				minOverlap = 1
 			}
+			var openHits, resolvedHits []scoredResult
 			for _, r := range searchResp.Results {
-				overlap := countKeywordOverlap(r.Ticket.Title+" "+r.Ticket.Slug, keywords)
-				if overlap < minOverlap {
+				matched := matchedKeywords(r.Ticket.Title+" "+r.Ticket.Slug, keywords)
+				if len(matched) < minOverlap {
 					continue
 				}
 				if model.IsTerminalStatus(r.Ticket.Status) {
-					if len(resolvedTickets) < 3 {
-						resolvedTickets = append(resolvedTickets, r)
-					}
+					resolvedHits = append(resolvedHits, scoredResult{res: r, matched: matched})
 					continue
 				}
-				matchedTickets = append(matchedTickets, r)
-				if len(matchedTickets) >= 5 {
+				openHits = append(openHits, scoredResult{res: r, matched: matched})
+			}
+			byOverlapDesc := func(a, b scoredResult) int {
+				return len(b.matched) - len(a.matched)
+			}
+			slices.SortStableFunc(openHits, byOverlapDesc)
+			slices.SortStableFunc(resolvedHits, byOverlapDesc)
+			for i, h := range openHits {
+				if i >= 5 {
 					break
 				}
+				matchedTickets = append(matchedTickets, h)
+			}
+			for i, h := range resolvedHits {
+				if i >= 3 {
+					break
+				}
+				resolvedTickets = append(resolvedTickets, h)
 			}
 		}
 	}
 
-	var matchedProjects []model.ProjectSummary
+	type projectMatch struct {
+		proj   model.ProjectSummary
+		reason string
+	}
+	var matchedProjects []projectMatch
 	if targetProject == "" {
 		var projResp struct {
 			Projects []model.ProjectSummary `json:"projects"`
@@ -1299,24 +1445,8 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 				if extLower != "" && p.Slug == extLower && p.EffectiveType() == model.BoardTypeExternal {
 					continue
 				}
-				haystack := strings.ToLower(p.Slug + " " + p.DisplayName + " " + strings.Join(p.Keywords, " "))
-				matched := false
-				if extLower != "" && (strings.Contains(haystack, extLower) || strings.Contains(extLower, p.Slug)) {
-					matched = true
-				}
-				if !matched && extLower == "" {
-					// Filing into inbox: check if any adopted managed project's slug or keywords appear in the title.
-					if p.EffectiveType() == model.BoardTypeManaged {
-						for _, kw := range keywords {
-							if p.Slug == kw || slices.Contains(p.Keywords, kw) {
-								matched = true
-								break
-							}
-						}
-					}
-				}
-				if matched {
-					matchedProjects = append(matchedProjects, p)
+				if reason := matchProjectReason(p, extSource, keywords); reason != "" {
+					matchedProjects = append(matchedProjects, projectMatch{proj: p, reason: reason})
 					if len(matchedProjects) >= 5 {
 						break
 					}
@@ -1328,8 +1458,8 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 	if len(matchedTickets) == 0 && len(matchedProjects) == 0 {
 		if len(resolvedTickets) > 0 {
 			_, _ = fmt.Fprintln(stderr, "note: related resolved/closed tickets (not blocking):")
-			for _, r := range resolvedTickets {
-				_, _ = fmt.Fprintf(stderr, "  %-36s  [%-11s]  %s\n", r.DisplayID, r.Ticket.Status, r.Ticket.Title)
+			for _, m := range resolvedTickets {
+				_, _ = fmt.Fprintf(stderr, "  %-36s  [%-11s]  %s  (matched: %s)\n", m.res.DisplayID, m.res.Ticket.Status, m.res.Ticket.Title, strings.Join(m.matched, ", "))
 			}
 		}
 		return nil
@@ -1338,25 +1468,25 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 	_, _ = fmt.Fprintln(stderr, "pre-file check found related existing tickets or projects:")
 	if len(matchedTickets) > 0 {
 		_, _ = fmt.Fprintln(stderr, "\nRelated tickets:")
-		for _, r := range matchedTickets {
-			_, _ = fmt.Fprintf(stderr, "  %-36s  [%-11s]  %s\n", r.DisplayID, r.Ticket.Status, r.Ticket.Title)
+		for _, m := range matchedTickets {
+			_, _ = fmt.Fprintf(stderr, "  %-36s  [%-11s]  %s  (matched: %s)\n", m.res.DisplayID, m.res.Ticket.Status, m.res.Ticket.Title, strings.Join(m.matched, ", "))
 		}
 	}
 	if len(matchedProjects) > 0 {
 		_, _ = fmt.Fprintln(stderr, "\nMatching projects:")
-		for _, p := range matchedProjects {
-			_, _ = fmt.Fprintf(stderr, "  %-24s  (%s)  %s\n", p.Slug, p.EffectiveType(), p.Description)
+		for _, m := range matchedProjects {
+			_, _ = fmt.Fprintf(stderr, "  %-24s  (%s)  %s  (matched: %s)\n", m.proj.Slug, m.proj.EffectiveType(), m.proj.Description, m.reason)
 		}
 	}
 	_, _ = fmt.Fprintln(stderr, "\nNext steps:")
 	if len(matchedTickets) > 0 {
-		_, _ = fmt.Fprintf(stderr, "  • Comment on an existing ticket instead:  flapboard comment %s --body \"...\" --as <actor>\n", matchedTickets[0].Ticket.ID)
+		_, _ = fmt.Fprintf(stderr, "  • Comment on an existing ticket instead:  flapboard comment %s --body \"...\" --as <actor>\n", matchedTickets[0].res.Ticket.ID)
 	}
 	if len(matchedProjects) > 0 && targetProject == "" {
-		if matchedProjects[0].EffectiveType() == model.BoardTypeManaged {
-			_, _ = fmt.Fprintf(stderr, "  • File directly into matching project:    flapboard file --project %s ...\n", matchedProjects[0].Slug)
+		if matchedProjects[0].proj.EffectiveType() == model.BoardTypeManaged {
+			_, _ = fmt.Fprintf(stderr, "  • File directly into matching project:    flapboard file --project %s ...\n", matchedProjects[0].proj.Slug)
 		} else {
-			_, _ = fmt.Fprintf(stderr, "  • Reuse existing external source:         flapboard file --external %s ...\n", matchedProjects[0].Slug)
+			_, _ = fmt.Fprintf(stderr, "  • Reuse existing external source:         flapboard file --external %s ...\n", matchedProjects[0].proj.Slug)
 		}
 	}
 	_, _ = fmt.Fprintln(stderr, "  • File a new ticket anyway:               re-run with --force")
@@ -1367,9 +1497,10 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if len(args) > 0 && (args[0] == "resolve" || args[0] == "reopen") {
 		return cmdCommentResolve(args[0] == "resolve", args[1:], stdout, stderr)
 	}
+	usage := "usage: flapboard comment <id> [--reply-to <cid>] --body <text>"
 	id, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard comment <id> [--reply-to <cid>] --body <text>")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("comment", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -1388,11 +1519,9 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
-		return errors.New("ticket ID is required")
+	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
+	if err != nil {
+		return err
 	}
 
 	bodyText, err := resolveBody(*body, *bodyFile, stdin)
@@ -1555,8 +1684,12 @@ func cmdCommentResolve(resolve bool, args []string, stdout, stderr io.Writer) er
 		return err
 	}
 	positionals = append(positionals, fs.Args()...)
+	usage := fmt.Sprintf("usage: flapboard comment %s <ticket-id> <comment-id> [--as <actor>]", verb)
 	if len(positionals) < 2 {
-		return fmt.Errorf("usage: flapboard comment %s <ticket-id> <comment-id> [--as <actor>]", verb)
+		return errors.New(usage)
+	}
+	if len(positionals) > 2 {
+		return fmt.Errorf("unexpected argument(s): %s\n%s", strings.Join(positionals[2:], " "), usage)
 	}
 	ticketID, commentID := positionals[0], positionals[1]
 
@@ -1581,9 +1714,8 @@ func cmdCommentResolve(resolve bool, args []string, stdout, stderr io.Writer) er
 }
 
 func cmdShow(args []string, stdout, stderr io.Writer) error {
-	id, flagArgs, err := extractLeadingPositional(args)
-	if err != nil {
-		return errors.New("usage: flapboard show <id>")
+	if len(args) == 0 {
+		return errors.New("usage: flapboard show <id> [<id>...]")
 	}
 	fs := flag.NewFlagSet("show", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -1592,13 +1724,11 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	showComments := fs.Bool("comments", true, "include comments")
 	threadID := fs.String("thread", "", "show only the comment subtree rooted at <comment-id>")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(flagArgs); err != nil {
+	ids, err := parseVariadicFlags(fs, args)
+	if err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
+	if len(ids) == 0 {
 		return errors.New("ticket ID is required")
 	}
 
@@ -1606,23 +1736,41 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	var detail model.TicketDetail
-	if err := c.doJSON(http.MethodGet, "/v1/tickets/"+url.PathEscape(id), nil, "", &detail); err != nil {
-		return err
-	}
-	if strings.TrimSpace(*threadID) != "" {
-		sub, ok := model.FilterCommentSubtree(detail.Comments, *threadID)
-		if !ok {
-			return fmt.Errorf("comment %q not found on %s", *threadID, detail.ID)
+	details := make([]model.TicketDetail, 0, len(ids))
+	for _, id := range ids {
+		var detail model.TicketDetail
+		if err := c.doJSON(http.MethodGet, "/v1/tickets/"+url.PathEscape(id), nil, "", &detail); err != nil {
+			return err
 		}
-		detail.Comments = sub
-	}
-	if !*showComments {
-		detail.Comments = nil
+		if strings.TrimSpace(*threadID) != "" {
+			sub, ok := model.FilterCommentSubtree(detail.Comments, *threadID)
+			if !ok {
+				return fmt.Errorf("comment %q not found on %s", *threadID, detail.ID)
+			}
+			detail.Comments = sub
+		}
+		if !*showComments {
+			detail.Comments = nil
+		}
+		details = append(details, detail)
 	}
 	if *asJSON {
-		return writeIndentedJSON(stdout, detail)
+		if len(details) == 1 {
+			return writeIndentedJSON(stdout, details[0])
+		}
+		return writeIndentedJSON(stdout, details)
 	}
+
+	for i, detail := range details {
+		if i > 0 {
+			_, _ = fmt.Fprint(stdout, "\n========================================\n\n")
+		}
+		renderTicketDetail(stdout, detail, *showComments)
+	}
+	return nil
+}
+
+func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComments bool) {
 
 	_, _ = fmt.Fprintf(stdout, "%s [%s | %s | %s]\n", detail.DisplayID, strings.ToUpper(detail.Status), detail.Kind, detail.Priority)
 	if banner := externalBanner(detail.ExternalRef); banner != "" {
@@ -1672,7 +1820,7 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 	if detail.Body != "" {
 		_, _ = fmt.Fprintf(stdout, "\n%s\n", detail.Body)
 	}
-	if *showComments && len(detail.Comments) > 0 {
+	if showComments && len(detail.Comments) > 0 {
 		_, _ = fmt.Fprintf(stdout, "\n--- Discussion (%d) ---\n", len(detail.Comments))
 		external := detail.IsGitHub()
 		var renderNodes func(nodes []*model.CommentNode)
@@ -1708,7 +1856,6 @@ func cmdShow(args []string, stdout, stderr io.Writer) error {
 		}
 		renderNodes(model.BuildCommentTree(detail.Comments))
 	}
-	return nil
 }
 
 // externalBanner returns the "[EXTERNAL: github owner/repo#N]" banner for externally-sourced tickets.
@@ -1837,9 +1984,10 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard update <id> [flags]"
 	id, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard update <id> [flags]")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -1869,11 +2017,9 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
-		return errors.New("ticket ID is required")
+	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
+	if err != nil {
+		return err
 	}
 
 	payload := map[string]any{}
@@ -1959,9 +2105,10 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 }
 
 func cmdAdopt(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard adopt <slug> [flags]"
 	slug, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard adopt <slug> [flags]")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("adopt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -1982,11 +2129,9 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if slug == "" && fs.NArg() > 0 {
-		slug = fs.Arg(0)
-	}
-	if slug == "" {
-		return errors.New("project slug is required")
+	slug, err = resolveSinglePositional(slug, fs, "project slug is required", usage)
+	if err != nil {
+		return err
 	}
 
 	metaMap, err := parseContextPairs(metaPairs)
@@ -2090,9 +2235,10 @@ func cmdProjects(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdProjectShow(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard projects show <slug>"
 	slug, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard projects show <slug>")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("projects show", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2102,8 +2248,9 @@ func cmdProjectShow(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if slug == "" && fs.NArg() > 0 {
-		slug = fs.Arg(0)
+	slug, err = resolveSinglePositional(slug, fs, "project slug is required", usage)
+	if err != nil {
+		return err
 	}
 	slug = strings.TrimSpace(slug)
 	if slug == "" {
@@ -2184,9 +2331,10 @@ func cmdProjectShow(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard projects update <slug> [flags]"
 	slug, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard projects update <slug> [flags]")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("projects update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2209,11 +2357,9 @@ func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if slug == "" && fs.NArg() > 0 {
-		slug = fs.Arg(0)
-	}
-	if slug == "" {
-		return errors.New("project slug is required")
+	slug, err = resolveSinglePositional(slug, fs, "project slug is required", usage)
+	if err != nil {
+		return err
 	}
 
 	payload := map[string]any{}
@@ -2270,9 +2416,10 @@ func cmdProjectUpdate(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdMove(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard move <id> --to <project>"
 	id, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard move <id> --to <project>")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("move", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2284,11 +2431,9 @@ func cmdMove(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
-		return errors.New("ticket ID is required")
+	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
+	if err != nil {
+		return err
 	}
 	if strings.TrimSpace(*to) == "" {
 		return errors.New("--to project is required")
@@ -2416,9 +2561,8 @@ func attentionVersionSkewError(projs []string) error {
 }
 
 func cmdAck(args []string, stdout, stderr io.Writer) error {
-	id, flagArgs, err := extractLeadingPositional(args)
-	if err != nil {
-		return errors.New("usage: flapboard ack <id> --as project:<slug>/agent")
+	if len(args) == 0 {
+		return errors.New("usage: flapboard ack <id> [<id>...] --as project:<slug>/agent")
 	}
 	fs := flag.NewFlagSet("ack", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2426,34 +2570,47 @@ func cmdAck(args []string, stdout, stderr io.Writer) error {
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity (e.g. project:<slug>/agent)")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(flagArgs); err != nil {
+	ids, err := parseVariadicFlags(fs, args)
+	if err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
+	if len(ids) == 0 {
 		return errors.New("ticket ID is required")
+	}
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			return errors.New("ticket ID is required")
+		}
 	}
 	c, err := newClient(*baseURL, *token, *actor)
 	if err != nil {
 		return err
 	}
-	var out map[string]any
-	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/ack", nil, "", &out); err != nil {
-		return err
+	results := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		var out map[string]any
+		if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/ack", nil, "", &out); err != nil {
+			return err
+		}
+		results = append(results, out)
+		if !*asJSON {
+			_, _ = fmt.Fprintf(stdout, "acknowledged %v\n", out["display_id"])
+		}
 	}
 	if *asJSON {
-		return writeIndentedJSON(stdout, out)
+		if len(results) == 1 {
+			return writeIndentedJSON(stdout, results[0])
+		}
+		return writeIndentedJSON(stdout, results)
 	}
-	_, _ = fmt.Fprintf(stdout, "acknowledged %v\n", out["display_id"])
 	return nil
 }
 
 func cmdUnwatch(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard unwatch <id> [--as project:<slug>/agent]"
 	id, flagArgs, err := extractLeadingPositional(args)
 	if err != nil {
-		return errors.New("usage: flapboard unwatch <id> [--as project:<slug>/agent]")
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("unwatch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2464,11 +2621,9 @@ func cmdUnwatch(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if id == "" && fs.NArg() > 0 {
-		id = fs.Arg(0)
-	}
-	if id == "" {
-		return errors.New("ticket ID is required")
+	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
+	if err != nil {
+		return err
 	}
 
 	c, err := newClient(*baseURL, *token, *actor)
@@ -2509,6 +2664,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	token := fs.String("token", "", "bearer token")
 	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'")
 	afterSeqRaw := fs.String("after-seq", "", "skip attention items and events at or below this cursor '<epoch>:<seq>' or '<seq>' (prevents parallel ack/update + re-arm bounce)")
+	skipPending := fs.Bool("skip-pending", false, "with --for, skip attention.pending catch-up and wait for live events only")
 	once := fs.Bool("once", false, "exit after first matching event or pending attention item")
 	all := fs.Bool("all", false, "allow unscoped watch across all projects")
 	includeSelf := fs.Bool("include-self", false, "with --for, also emit events authored by your own duty projects")
@@ -2529,6 +2685,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 
 	var afterEpoch string
 	var afterSeq int64
+	hasAfterSeq := false
 	if raw := strings.TrimSpace(*afterSeqRaw); raw != "" {
 		if i := strings.Index(raw, ":"); i >= 0 {
 			afterEpoch, raw = raw[:i], raw[i+1:]
@@ -2538,6 +2695,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("invalid --after-seq %q: want '<epoch>:<seq>' or '<seq>'", *afterSeqRaw)
 		}
 		afterSeq = n
+		hasAfterSeq = true
 	}
 
 	dutyProjs := parseForProjects(forProjs)
@@ -2586,7 +2744,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	defer stop()
 
 	effectiveSince := strings.TrimSpace(*since)
-	if effectiveSince == "" && afterSeq > 0 {
+	if effectiveSince == "" && (hasAfterSeq || afterSeq > 0) {
 		if afterEpoch != "" {
 			effectiveSince = fmt.Sprintf("%s:%d", afterEpoch, afterSeq)
 		} else {
@@ -2601,6 +2759,8 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		since:          effectiveSince,
 		afterSeq:       afterSeq,
 		afterEpoch:     afterEpoch,
+		hasAfterSeq:    hasAfterSeq,
+		skipPending:    *skipPending,
 		stderr:         stderr,
 		once:           *once,
 		asJSON:         *asJSON,
@@ -2617,6 +2777,8 @@ type watchConfig struct {
 	since          string
 	afterSeq       int64
 	afterEpoch     string // optional epoch half of an '<epoch>:<seq>' --after-seq cursor
+	hasAfterSeq    bool
+	skipPending    bool
 	stderr         io.Writer
 	once           bool
 	asJSON         bool
@@ -2670,13 +2832,14 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			return nil
 		}
 
-		// Forced attention catch-up on every initial connect AND reconnect (e.g. after hub restart).
-		if len(cfg.forProjects) > 0 {
+		// Forced attention catch-up on every initial connect AND reconnect (e.g. after hub restart),
+		// unless --skip-pending is set.
+		if len(cfg.forProjects) > 0 && !cfg.skipPending {
 			aq := url.Values{}
 			for _, p := range cfg.forProjects {
 				aq.Add("for", p)
 			}
-			if cfg.afterSeq > 0 {
+			if cfg.hasAfterSeq || cfg.afterSeq > 0 {
 				if cfg.afterEpoch != "" {
 					aq.Set("after_seq", fmt.Sprintf("%s:%d", cfg.afterEpoch, cfg.afterSeq))
 				} else {
@@ -3039,16 +3202,42 @@ func (c *apiClient) doJSON(method, path string, body any, idemKey string, out an
 	return nil
 }
 
+type statReader interface {
+	io.Reader
+	Stat() (os.FileInfo, error)
+}
+
+func isTerminalReader(r io.Reader) bool {
+	if r == nil {
+		return true
+	}
+	if f, ok := r.(*os.File); ok && f == nil {
+		return true
+	}
+	if sr, ok := r.(statReader); ok {
+		fi, err := sr.Stat()
+		return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+	}
+	return false
+}
+
+func readStdinBody(stdin io.Reader) (string, error) {
+	if stdin == nil {
+		return "", nil
+	}
+	b, err := io.ReadAll(io.LimitReader(stdin, model.MaxBodyBytes+1))
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 func resolveBody(inline, filePath string, stdin io.Reader) (string, error) {
 	if filePath == "" {
 		return model.NormalizeEscapedNewlines(inline), nil
 	}
 	if filePath == "-" {
-		b, err := io.ReadAll(io.LimitReader(stdin, model.MaxBodyBytes+1))
-		if err != nil {
-			return "", err
-		}
-		return string(b), nil
+		return readStdinBody(stdin)
 	}
 	b, err := os.ReadFile(filePath)
 	if err != nil {
@@ -3117,6 +3306,48 @@ func extractLeadingPositional(args []string) (string, []string, error) {
 		return args[0], args[1:], nil
 	}
 	return "", args, nil
+}
+
+// parseVariadicFlags parses flags from args even when interspersed with or
+// following positional arguments, returning the positional arguments in order.
+func parseVariadicFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positionals []string
+	remaining := args
+	for len(remaining) > 0 {
+		if err := fs.Parse(remaining); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		rest := fs.Args()
+		consumed := len(remaining) - len(rest)
+		if consumed > 0 && remaining[consumed-1] == "--" {
+			positionals = append(positionals, rest...)
+			break
+		}
+		positionals = append(positionals, rest[0])
+		remaining = rest[1:]
+	}
+	return positionals, nil
+}
+
+// resolveSinglePositional resolves the single required positional argument
+// after extractLeadingPositional and flag parsing, rejecting unexpected extras.
+func resolveSinglePositional(leading string, fs *flag.FlagSet, missingMsg, usage string) (string, error) {
+	if leading != "" {
+		if fs.NArg() > 0 {
+			return "", fmt.Errorf("unexpected argument(s): %s\n%s", strings.Join(fs.Args(), " "), usage)
+		}
+		return leading, nil
+	}
+	if fs.NArg() == 0 {
+		return "", errors.New(missingMsg)
+	}
+	if fs.NArg() > 1 {
+		return "", fmt.Errorf("unexpected argument(s): %s\n%s", strings.Join(fs.Args()[1:], " "), usage)
+	}
+	return fs.Arg(0), nil
 }
 
 func writeIndentedJSON(w io.Writer, v any) error {

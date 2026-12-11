@@ -759,3 +759,60 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 		}
 	}
 }
+
+func TestSurveysVerticalAlignmentMarkupAndCSS(t *testing.T) {
+	r := NewRenderer(false, "")
+
+	var buf bytes.Buffer
+	if err := r.RenderSurveys(&buf, SurveysData{
+		Sidebar:        SidebarData{SurveysActive: true, ActiveSurveyCount: 1},
+		SelectedStatus: "active",
+		ActiveCount:    1,
+		AllCount:       1,
+		Surveys: []SurveyListItem{
+			{
+				Ticket: model.Ticket{
+					ID:        "GOLD-3",
+					Slug:      "batch-cli-survey",
+					Project:   "goldfish",
+					Title:     "Batch CLI survey",
+					Status:    "in_progress",
+					UpdatedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+				},
+				DisplayID: "GOLD-3-batch-cli-survey",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RenderSurveys: %v", err)
+	}
+	html := buf.String()
+
+	// "Sponsored by" and sponsor .proj-pill must be direct flex children of .survey-card-meta,
+	// not wrapped together in a plain inline <span>.
+	if strings.Contains(html, `<span>Sponsored by <a`) {
+		t.Errorf("surveys.html still wraps Sponsored by and .proj-pill in a single inline span")
+	}
+	for _, wantHTML := range []string{
+		`<span>Sponsored by</span>`,
+		`<a href="/?project=goldfish" class="proj-pill">goldfish</a>`,
+	} {
+		if !strings.Contains(html, wantHTML) {
+			t.Errorf("surveys.html missing %q", wantHTML)
+		}
+	}
+
+	cssBytes, err := r.ReadCSS()
+	if err != nil {
+		t.Fatalf("ReadCSS: %v", err)
+	}
+	css := string(cssBytes)
+
+	for _, wantCSS := range []string{
+		"vertical-align: middle;",
+		".survey-card-id .survey-pill,\n.survey-card-id .pill",
+	} {
+		if !strings.Contains(css, wantCSS) {
+			t.Errorf("style.css missing %q", wantCSS)
+		}
+	}
+}
