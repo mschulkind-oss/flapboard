@@ -2475,3 +2475,62 @@ func TestSurveyLifecycleSSEEvents(t *testing.T) {
 	expectEvent(subBeta.Live, "beta-reping-all", "ticket.updated", activeTk.ID)
 	expectNoEvent(subGamma.Live, "gamma-reping-all-excluded")
 }
+
+func TestDraftCommentProposedCloseIssueAndReindex(t *testing.T) {
+	h, _, ghTk := setupOutboxTestHub(t, nil)
+
+	// Internal comment with CloseIssue must be rejected.
+	if _, _, _, err := h.AddComment(ghTk.ID, AddCommentInput{
+		Body:       "internal note",
+		CloseIssue: true,
+		Actor:      "project:proj/agent",
+	}); err == nil {
+		t.Fatalf("expected error for CloseIssue on internal comment")
+	}
+
+	// Public draft comment with CloseIssue=true persists across Reindex.
+	_, c1, _, err := h.AddComment(ghTk.ID, AddCommentInput{
+		Body:       "Fixed in main.",
+		Visibility: model.VisibilityPublic,
+		CloseIssue: true,
+		Actor:      "project:proj/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c1.CloseIssue {
+		t.Fatalf("expected c1.CloseIssue = true")
+	}
+
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	reloaded, err := h.index.GetComment(ghTk.ID, c1.ID)
+	if err != nil {
+		t.Fatalf("GetComment after Reindex: %v", err)
+	}
+	if !reloaded.CloseIssue {
+		t.Fatalf("expected reloaded.CloseIssue = true after Reindex")
+	}
+
+	var published []string
+	var closed []string
+	h.SetCommentPublisher(PublishCommentFunc(func(_ context.Context, ref model.ExternalRef, body string) (ExternalPublishResult, error) {
+		published = append(published, ref.Key+":"+body)
+		return ExternalPublishResult{ExternalID: "c100", ExternalURL: ref.URL + "#c100"}, nil
+	}))
+	h.SetIssueCloser(CloseIssueFunc(func(_ context.Context, repo string, num int) error {
+		closed = append(closed, fmt.Sprintf("%s#%d", repo, num))
+		return nil
+	}))
+
+	// Approving with CloseIssueOverride=nil honors c1.CloseIssue == true.
+	if _, _, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, c1.ID, ApproveOutboxCommentInput{
+		Actor: "human:matt",
+	}); err != nil {
+		t.Fatalf("ApproveOutboxComment: %v", err)
+	}
+	if len(published) != 1 || len(closed) != 1 || closed[0] != "o/r#42" {
+		t.Fatalf("published=%v closed=%v, want 1 publish and [o/r#42]", published, closed)
+	}
+}

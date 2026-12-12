@@ -251,6 +251,9 @@
               <div class="outbox-card-meta">
                 <span class="outbox-author"><strong>{{.Comment.Author}}</strong> · <span class="comment-id">{{.Comment.ID}}</span></span>
                 <span class="outbox-meta-right">
+                  {{if and .CanCloseIssue .Comment.CloseIssue}}
+                    <span class="outbox-state-badge outbox-state-pending">CLOSES ISSUE</span>
+                  {{end}}
                   {{if .IsFailed}}
                     <span class="outbox-state-badge outbox-state-failed">FAILED</span>
                   {{else}}
@@ -278,12 +281,7 @@
 
               <div class="outbox-actions">
                 <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/approve" class="outbox-action-form">
-                  {{if .CanCloseIssue}}
-                  <label class="outbox-close-check">
-                    <input type="checkbox" name="close_issue" value="1"{{if $.ReadOnly}} disabled{{end}}> Also close GitHub issue
-                  </label>
-                  {{end}}
-                  <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Approve &amp; Post</button>
+                  <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>{{if and .CanCloseIssue .Comment.CloseIssue}}Approve, Post &amp; Close Issue{{else}}Approve &amp; Post{{end}}</button>
                 </form>
 
                 <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/reject" class="outbox-action-form">
@@ -301,8 +299,9 @@
                   <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/approve" class="outbox-edit-form">
                     <textarea name="body" rows="5" class="outbox-edit-textarea"{{if $.ReadOnly}} disabled{{end}}>{{.Comment.Body}}</textarea>
                     {{if .CanCloseIssue}}
+                    <input type="hidden" name="close_issue_present" value="1">
                     <label class="outbox-close-check">
-                      <input type="checkbox" name="close_issue" value="1"{{if $.ReadOnly}} disabled{{end}}> Also close GitHub issue
+                      <input type="checkbox" name="close_issue" value="1"{{if .Comment.CloseIssue}} checked{{end}}{{if $.ReadOnly}} disabled{{end}}> Also close GitHub issue
                     </label>
                     {{end}}
                     <div class="outbox-edit-submit">

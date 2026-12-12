@@ -164,6 +164,7 @@ type AddCommentInput struct {
 	To             []string
 	NoWatch        bool
 	Visibility     string // "" or "internal" (default), or "public" (GitHub-sourced tickets only)
+	CloseIssue     bool   // when true, propose closing the linked GitHub issue upon approval
 	Actor          string
 	IdempotencyKey string
 	ScopeProject   string
@@ -171,10 +172,11 @@ type AddCommentInput struct {
 
 // ApproveOutboxCommentInput holds parameters for approving (and optionally editing) an outbox comment.
 type ApproveOutboxCommentInput struct {
-	Body         *string // optional edited Markdown body; nil keeps existing body
-	Actor        string  // defaults to "human" when empty
-	CloseIssue   bool    // when true, also close the linked GitHub issue after publishing
-	ScopeProject string
+	Body               *string // optional edited Markdown body; nil keeps existing body
+	Actor              string  // defaults to "human" when empty
+	CloseIssue         bool    // when true, also close the linked GitHub issue after publishing
+	CloseIssueOverride *bool   // when non-nil, explicitly overrides comment.CloseIssue (e.g. Edit & Post)
+	ScopeProject       string
 }
 
 // RejectOutboxCommentInput holds parameters for rejecting an outbox comment (converting it to internal).
@@ -193,6 +195,7 @@ type ResolveCommentInput struct {
 // EditCommentInput holds parameters for editing an existing comment's body in place.
 type EditCommentInput struct {
 	Body         string
+	CloseIssue   *bool
 	Actor        string
 	ScopeProject string
 }
@@ -1115,6 +1118,9 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		}
 	}
 
+	if in.CloseIssue && vis != model.VisibilityPublic {
+		return model.Ticket{}, model.Comment{}, false, errors.New("close_issue requires visibility=public")
+	}
 	if vis == model.VisibilityPublic && !existing.IsGitHub() {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("public comments are only supported on GitHub-sourced tickets")
 	}
@@ -1172,6 +1178,7 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	if vis == model.VisibilityPublic {
 		tmpl.Visibility = model.VisibilityPublic
 		tmpl.ExternalState = model.ExternalStatePendingApproval
+		tmpl.CloseIssue = in.CloseIssue
 	} else if existing.IsGitHub() || in.Visibility != "" {
 		// Never leak triage notes to a public tracker: GitHub-sourced tickets default to internal.
 		tmpl.Visibility = model.VisibilityInternal
@@ -1236,7 +1243,7 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 				return updated, latest, false, fmt.Errorf("%w: comment %s is %s/%s", ErrOutboxConflict, lockKey, latest.EffectiveVisibility(), latest.ExternalState)
 			}
 
-			updated, comment, err = h.publishOutboxComment(context.Background(), updated, latest, latest.Body, "", false, pub)
+			updated, comment, err = h.publishOutboxComment(context.Background(), updated, latest, latest.Body, "", latest.CloseIssue, pub)
 			if err != nil {
 				return updated, comment, false, err
 			}
@@ -1309,7 +1316,14 @@ func (h *Hub) ApproveOutboxComment(ctx context.Context, ticketID, commentID stri
 		actor = "human"
 	}
 
-	return h.publishOutboxComment(ctx, existing, comment, finalBody, actor, in.CloseIssue, pub)
+	closeIssue := comment.CloseIssue
+	if in.CloseIssueOverride != nil {
+		closeIssue = *in.CloseIssueOverride
+	} else if in.CloseIssue {
+		closeIssue = true
+	}
+
+	return h.publishOutboxComment(ctx, existing, comment, finalBody, actor, closeIssue, pub)
 }
 
 func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, comment model.Comment, finalBody, approvedBy string, closeIssue bool, pub CommentPublisher) (model.Ticket, model.Comment, error) {

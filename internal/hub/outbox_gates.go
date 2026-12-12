@@ -18,8 +18,9 @@ func (h *Hub) EditComment(ticketID, commentID string, in EditCommentInput) (mode
 	if actor == "" {
 		return model.Ticket{}, model.Comment{}, errors.New("actor is required")
 	}
-	if strings.TrimSpace(in.Body) == "" {
-		return model.Ticket{}, model.Comment{}, errors.New("comment body cannot be empty")
+	hasBody := strings.TrimSpace(in.Body) != ""
+	if !hasBody && in.CloseIssue == nil {
+		return model.Ticket{}, model.Comment{}, errors.New("comment body or close_issue is required")
 	}
 	if len(in.Body) > model.MaxBodyBytes {
 		return model.Ticket{}, model.Comment{}, fmt.Errorf("comment body exceeds %d bytes", model.MaxBodyBytes)
@@ -32,12 +33,20 @@ func (h *Hub) EditComment(ticketID, commentID string, in EditCommentInput) (mode
 
 	now := time.Now().UTC()
 	updated, comment, err := h.store.UpdateComment(existing.ID, commentID, func(c *model.Comment) error {
-		c.EditHistory = append(c.EditHistory, model.CommentRevision{
-			Body:     c.Body,
-			EditedBy: actor,
-			EditedAt: now,
-		})
-		c.Body = in.Body
+		if in.CloseIssue != nil {
+			if *in.CloseIssue && c.EffectiveVisibility() != model.VisibilityPublic {
+				return errors.New("close_issue requires visibility=public")
+			}
+			c.CloseIssue = *in.CloseIssue
+		}
+		if hasBody && in.Body != c.Body {
+			c.EditHistory = append(c.EditHistory, model.CommentRevision{
+				Body:     c.Body,
+				EditedBy: actor,
+				EditedAt: now,
+			})
+			c.Body = in.Body
+		}
 		return nil
 	})
 	if err != nil {

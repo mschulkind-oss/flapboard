@@ -5154,4 +5154,38 @@ func TestCLICommentEditWithHistory(t *testing.T) {
 	if rc := Run([]string{"comment", tk.ID, "--edit", "c1", "--public", "--body", "x", "--as", "project:proj-a/agent", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc == 0 {
 		t.Fatalf("expected non-zero exit when combining --edit and --public")
 	}
+
+	// Reject --close-issue without --public on create.
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"comment", tk.ID, "--close-issue", "--body", "x", "--as", "project:proj-a/agent", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc == 0 {
+		t.Fatalf("expected non-zero exit for --close-issue without --public")
+	}
+
+	// Create public draft with --close-issue, then toggle it off via --edit --close-issue=false.
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"comment", tk.ID, "--public", "--close-issue", "--body", "Closing draft", "--json", "--as", "project:proj-a/agent", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("comment --public --close-issue failed (%d): %s", rc, errBuf.String())
+	}
+	var c2 model.Comment
+	if err := json.Unmarshal(outBuf.Bytes(), &c2); err != nil {
+		t.Fatalf("decode c2: %v", err)
+	}
+	if !c2.CloseIssue {
+		t.Fatalf("c2.CloseIssue = false, want true")
+	}
+
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"comment", tk.ID, "--edit", c2.ID, "--close-issue=false", "--json", "--as", "project:proj-a/agent", "--url", ts.URL, "--token", adminTok}, &bytes.Buffer{}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("comment --edit --close-issue=false failed (%d): %s", rc, errBuf.String())
+	}
+	var c2Edited model.Comment
+	if err := json.Unmarshal(outBuf.Bytes(), &c2Edited); err != nil {
+		t.Fatalf("decode c2Edited: %v", err)
+	}
+	if c2Edited.CloseIssue {
+		t.Fatalf("c2Edited.CloseIssue = true, want false")
+	}
 }

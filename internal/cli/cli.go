@@ -1631,11 +1631,18 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	bodyFile := fs.String("body-file", "", "read body from file ('-' for stdin)")
 	noWatch := fs.Bool("no-watch", false, "do not auto-add actor to ticket watchers")
 	public := fs.Bool("public", false, "queue a public reply on a GitHub-sourced ticket (requires Web UI approval)")
+	closeIssue := fs.Bool("close-issue", false, "propose closing the linked GitHub issue when this public draft is approved")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
+	closeIssueSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "close-issue" {
+			closeIssueSet = true
+		}
+	})
 	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
 	if err != nil {
 		return err
@@ -1653,8 +1660,18 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		if strings.TrimSpace(*replyTo) != "" || *public {
 			return errors.New("--edit cannot be combined with --reply-to or --public")
 		}
+		patch := map[string]any{}
+		if bodyText != "" || *body != "" || *bodyFile != "" {
+			patch["body"] = bodyText
+		}
+		if closeIssueSet {
+			patch["close_issue"] = *closeIssue
+		}
+		if len(patch) == 0 {
+			return errors.New("--edit requires --body, --body-file, or --close-issue")
+		}
 		var out model.Comment
-		if err := c.doJSON(http.MethodPatch, "/v1/tickets/"+url.PathEscape(id)+"/comments/"+url.PathEscape(cid), map[string]any{"body": bodyText}, *idemKey, &out); err != nil {
+		if err := c.doJSON(http.MethodPatch, "/v1/tickets/"+url.PathEscape(id)+"/comments/"+url.PathEscape(cid), patch, *idemKey, &out); err != nil {
 			return err
 		}
 		if *asJSON {
@@ -1662,6 +1679,9 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		}
 		_, _ = fmt.Fprintf(stdout, "comment %s updated on %s\n", out.ID, out.TicketID)
 		return nil
+	}
+	if *closeIssue && !*public {
+		return errors.New("--close-issue requires --public")
 	}
 	payload := map[string]any{"body": bodyText}
 	if strings.TrimSpace(*replyTo) != "" {
@@ -1676,6 +1696,9 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if *public {
 		payload["visibility"] = model.VisibilityPublic
 	}
+	if *closeIssue {
+		payload["close_issue"] = true
+	}
 	var out model.Comment
 	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/comments", payload, *idemKey, &out); err != nil {
 		return err
@@ -1689,7 +1712,11 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		_, _ = fmt.Fprintf(stdout, "comment %s added to %s\n", out.ID, out.TicketID)
 	}
 	if out.ExternalState == model.ExternalStatePendingApproval {
-		_, _ = fmt.Fprintf(stdout, "queued for human approval in the Flapboard Web UI (/outbox)\n")
+		if out.CloseIssue {
+			_, _ = fmt.Fprintf(stdout, "queued for human approval in the Flapboard Web UI (/outbox) (proposes closing GitHub issue)\n")
+		} else {
+			_, _ = fmt.Fprintf(stdout, "queued for human approval in the Flapboard Web UI (/outbox)\n")
+		}
 	}
 	return nil
 }

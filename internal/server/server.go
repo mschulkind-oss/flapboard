@@ -1209,6 +1209,7 @@ type addCommentReq struct {
 	To         []string `json:"to"`
 	NoWatch    bool     `json:"no_watch"`
 	Visibility string   `json:"visibility"`
+	CloseIssue bool     `json:"close_issue"`
 }
 
 func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
@@ -1231,6 +1232,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		To:             req.To,
 		NoWatch:        req.NoWatch,
 		Visibility:     req.Visibility,
+		CloseIssue:     req.CloseIssue,
 		Actor:          actor,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		ScopeProject:   scope,
@@ -1251,8 +1253,9 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateCommentReq struct {
-	Resolved *bool   `json:"resolved,omitempty"`
-	Body     *string `json:"body,omitempty"`
+	Resolved   *bool   `json:"resolved,omitempty"`
+	Body       *string `json:"body,omitempty"`
+	CloseIssue *bool   `json:"close_issue,omitempty"`
 }
 
 func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
@@ -1265,8 +1268,8 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if req.Resolved == nil && req.Body == nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "resolved or body field is required")
+	if req.Resolved == nil && req.Body == nil && req.CloseIssue == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "resolved, body, or close_issue field is required")
 		return
 	}
 	if req.Body != nil && strings.TrimSpace(*req.Body) == "" {
@@ -1278,9 +1281,14 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var comment model.Comment
-	if req.Body != nil {
+	if req.Body != nil || req.CloseIssue != nil {
+		var body string
+		if req.Body != nil {
+			body = *req.Body
+		}
 		_, edited, err := s.hub.EditComment(r.PathValue("id"), r.PathValue("cid"), hub.EditCommentInput{
-			Body:         *req.Body,
+			Body:         body,
+			CloseIssue:   req.CloseIssue,
 			Actor:        actor,
 			ScopeProject: scope,
 		})
@@ -2391,13 +2399,17 @@ func (s *Server) handleWebOutboxApprove(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	closeIssueVal := strings.TrimSpace(r.PostFormValue("close_issue"))
-	closeIssue := closeIssueVal == "1" || strings.EqualFold(closeIssueVal, "true") || strings.EqualFold(closeIssueVal, "on")
+	var closeIssueOverride *bool
+	if r.PostForm.Has("close_issue_present") || r.PostForm.Has("close_issue") {
+		closeIssueVal := strings.TrimSpace(r.PostFormValue("close_issue"))
+		v := closeIssueVal == "1" || strings.EqualFold(closeIssueVal, "true") || strings.EqualFold(closeIssueVal, "on")
+		closeIssueOverride = &v
+	}
 
 	_, _, err := s.hub.ApproveOutboxComment(r.Context(), ticketID, cid, hub.ApproveOutboxCommentInput{
-		Body:       bodyPtr,
-		Actor:      actor,
-		CloseIssue: closeIssue,
+		Body:               bodyPtr,
+		Actor:              actor,
+		CloseIssueOverride: closeIssueOverride,
 	})
 	if err != nil {
 		switch {

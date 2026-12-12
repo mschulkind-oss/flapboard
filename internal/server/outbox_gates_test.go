@@ -3,7 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -351,5 +354,114 @@ func TestOutboxGatesLifecycleEditableDraftsAndProposals(t *testing.T) {
 	gotPP2, err := h.Store().GetPolicyProposal(pp2.ID)
 	if err != nil || gotPP2.Status != model.PolicyProposalRejected {
 		t.Errorf("pp2 = %+v err=%v, want rejected", gotPP2, err)
+	}
+}
+
+func TestOutboxDraftProposedCloseIssueAndOverride(t *testing.T) {
+	h, srv, ts := newOutboxGateTestServer(t)
+
+	var closedIssues []string
+	h.SetCommentPublisher(hub.PublishCommentFunc(func(_ context.Context, ref model.ExternalRef, _ string) (hub.ExternalPublishResult, error) {
+		return hub.ExternalPublishResult{ExternalID: "gh-1", ExternalURL: ref.URL + "#issuecomment-1"}, nil
+	}))
+	h.SetIssueCloser(hub.CloseIssueFunc(func(_ context.Context, repo string, issueNumber int) error {
+		closedIssues = append(closedIssues, fmt.Sprintf("%s#%d", repo, issueNumber))
+		return nil
+	}))
+
+	tkClose := createGateTicket(t, h, "o/r#101", "bug", "Issue #101", "body", "alice", string(lifecycle.StateAwaitingOutbox))
+	tkOverride := createGateTicket(t, h, "o/r#102", "bug", "Issue #102", "body", "alice", string(lifecycle.StateAwaitingOutbox))
+	tkReplyOnly := createGateTicket(t, h, "o/r#103", "bug", "Issue #103", "body", "alice", string(lifecycle.StateAwaitingOutbox))
+
+	_, cClose, _, err := h.AddComment(tkClose.ID, hub.AddCommentInput{
+		Body:       "Fixed, closing.",
+		Visibility: model.VisibilityPublic,
+		CloseIssue: true,
+		Actor:      "project:proj/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cOverride, _, err := h.AddComment(tkOverride.ID, hub.AddCommentInput{
+		Body:       "Maybe fixed, closing?",
+		Visibility: model.VisibilityPublic,
+		CloseIssue: true,
+		Actor:      "project:proj/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cReplyOnly, _, err := h.AddComment(tkReplyOnly.ID, hub.AddCommentInput{
+		Body:       "Need more info.",
+		Visibility: model.VisibilityPublic,
+		CloseIssue: false,
+		Actor:      "project:proj/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCode, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/human-code", nil)
+	reqCode.Header.Set("Authorization", "Bearer "+srv.HumanToken())
+	codeRespRaw, err := http.DefaultClient.Do(reqCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var codeResp struct {
+		URL string `json:"url"`
+	}
+	_ = json.NewDecoder(codeRespRaw.Body).Decode(&codeResp)
+	_ = codeRespRaw.Body.Close()
+
+	jar, _ := cookiejar.New(nil)
+	humanClient := &http.Client{Jar: jar}
+	resp, err := humanClient.Get(ts.URL + codeResp.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	outboxResp, err := humanClient.Get(ts.URL + "/outbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outboxBytes, _ := io.ReadAll(outboxResp.Body)
+	_ = outboxResp.Body.Close()
+	outboxHTML := string(outboxBytes)
+	for _, want := range []string{
+		"CLOSES ISSUE",
+		"Approve, Post &amp; Close Issue",
+		"Approve &amp; Post",
+		`name="close_issue_present"`,
+	} {
+		if !strings.Contains(outboxHTML, want) {
+			t.Errorf("GET /outbox missing %q", want)
+		}
+	}
+
+	postForm := func(path string, vals url.Values) {
+		t.Helper()
+		r, err := humanClient.PostForm(ts.URL+path, vals)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s final status = %d, want 200", path, r.StatusCode)
+		}
+	}
+
+	// 1. One-click Approve on tkClose (no close_issue field): closes o/r#101.
+	postForm("/ui/outbox/"+tkClose.DisplayID()+"/"+cClose.ID+"/approve", url.Values{})
+	// 2. Edit & Post on tkOverride with close_issue_present=1 and close_issue unchecked: does NOT close o/r#102.
+	postForm("/ui/outbox/"+tkOverride.DisplayID()+"/"+cOverride.ID+"/approve", url.Values{
+		"body":                {"Keep open for verification."},
+		"close_issue_present": {"1"},
+	})
+	// 3. One-click Approve on tkReplyOnly (close_issue=false): does NOT close o/r#103.
+	postForm("/ui/outbox/"+tkReplyOnly.DisplayID()+"/"+cReplyOnly.ID+"/approve", url.Values{})
+
+	if len(closedIssues) != 1 || closedIssues[0] != "o/r#101" {
+		t.Fatalf("closedIssues = %v, want [o/r#101]", closedIssues)
 	}
 }

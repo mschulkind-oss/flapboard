@@ -414,6 +414,7 @@ type Comment struct {
 	SourceRef      string            `yaml:"source_ref,omitempty" json:"source_ref,omitempty"`
 	LifecycleState string            `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
 	EditHistory    []CommentRevision `yaml:"edit_history,omitempty" json:"edit_history,omitempty"`
+	CloseIssue     bool              `yaml:"close_issue,omitempty" json:"close_issue,omitempty"`
 }
 
 // CommentRevision records a prior body revision when a comment is edited in place.
