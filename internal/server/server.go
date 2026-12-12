@@ -332,7 +332,7 @@ func webSecurityHeaders(next http.Handler) http.Handler {
 		h.Set("Content-Security-Policy", defaultWebCSP)
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Referrer-Policy", "same-origin")
 		next.ServeHTTP(w, r)
 	})
 }

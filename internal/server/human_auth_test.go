@@ -566,3 +566,74 @@ func FuzzHumanSessionCookie(f *testing.F) {
 		}
 	})
 }
+
+func TestCheckSameOriginCSRF(t *testing.T) {
+	cases := []struct {
+		name   string
+		host   string
+		sfs    string
+		origin string
+		want   bool
+	}{
+		{
+			name:   "same-origin with Origin null (no-referrer form POST)",
+			host:   "127.0.0.1:8311",
+			sfs:    "same-origin",
+			origin: "null",
+			want:   true,
+		},
+		{
+			name:   "Origin null without Sec-Fetch-Site",
+			host:   "127.0.0.1:8311",
+			origin: "null",
+			want:   false,
+		},
+		{
+			name:   "Origin null with Sec-Fetch-Site none",
+			host:   "127.0.0.1:8311",
+			sfs:    "none",
+			origin: "null",
+			want:   false,
+		},
+		{
+			name:   "Origin null with Sec-Fetch-Site cross-site",
+			host:   "127.0.0.1:8311",
+			sfs:    "cross-site",
+			origin: "null",
+			want:   false,
+		},
+		{
+			name:   "same-origin with mismatched Origin",
+			host:   "127.0.0.1:8311",
+			sfs:    "same-origin",
+			origin: "https://evil.example",
+			want:   false,
+		},
+		{
+			name:   "same-origin with matching Origin",
+			host:   "127.0.0.1:8311",
+			sfs:    "same-origin",
+			origin: "http://127.0.0.1:8311",
+			want:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, "http://"+tc.host+"/ui/outbox/FLAPBOARD-10/c4/approve", nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Host = tc.host
+			if tc.sfs != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.sfs)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if got := checkSameOriginCSRF(req); got != tc.want {
+				t.Fatalf("checkSameOriginCSRF() = %v, want %v (sfs=%q origin=%q host=%q)", got, tc.want, tc.sfs, tc.origin, tc.host)
+			}
+		})
+	}
+}

@@ -1507,8 +1507,8 @@ func assertWebSecurityHeaders(t *testing.T, h http.Header, route string) {
 	if got := h.Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Errorf("%s: X-Content-Type-Options = %q, want %q", route, got, "nosniff")
 	}
-	if got := h.Get("Referrer-Policy"); got != "no-referrer" {
-		t.Errorf("%s: Referrer-Policy = %q, want %q", route, got, "no-referrer")
+	if got := h.Get("Referrer-Policy"); got != "same-origin" {
+		t.Errorf("%s: Referrer-Policy = %q, want %q", route, got, "same-origin")
 	}
 }
 

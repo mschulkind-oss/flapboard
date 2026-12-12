@@ -237,12 +237,20 @@ func writeHumanAuthCodeError(w http.ResponseWriter, r *http.Request, msg string)
 }
 
 func checkSameOriginCSRF(r *http.Request) bool {
-	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+	sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	if sfs != "" {
 		if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
 			return false
 		}
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if strings.EqualFold(origin, "null") {
+			// Browsers (e.g. Chromium under Referrer-Policy: no-referrer or
+			// privacy extensions) can send "Origin: null" on same-origin form
+			// POSTs. Trust it only when the forbidden Fetch Metadata header
+			// explicitly attests same-origin.
+			return strings.EqualFold(sfs, "same-origin")
+		}
 		u, err := url.Parse(origin)
 		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
 			return false
@@ -265,6 +273,16 @@ func (s *Server) requireHumanApproval(next http.Handler) http.Handler {
 			return
 		}
 		if !checkSameOriginCSRF(r) {
+			if s.logger != nil {
+				s.logger.Warn("csrf guard rejected human approval request",
+					"method", r.Method,
+					"path", r.URL.Path,
+					"host", r.Host,
+					"sec_fetch_site", r.Header.Get("Sec-Fetch-Site"),
+					"origin", r.Header.Get("Origin"),
+					"referer", r.Header.Get("Referer"),
+				)
+			}
 			writeError(w, http.StatusForbidden, "human_approval_required", "cross-origin request rejected by CSRF guard")
 			return
 		}
