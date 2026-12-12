@@ -7,7 +7,7 @@ summary: "Milestone-ordered design and build queue for flapboard, routing active
 
 # Roadmap — flapboard
 
-This roadmap orders active design documents and companion build plans by milestone for `flapboard`. For the high-level product overview and shipped baseline, see [`ROADMAP.md`](../../ROADMAP.md).
+This roadmap orders active design documents and companion build plans by milestone for `flapboard`. For the high-level product overview and shipped baseline, see [`docs/roadmap.md`](../roadmap.md).
 
 ## Milestone: GitHub Sync Phase 2 — Outbound Outbox and Approval Gate
 
