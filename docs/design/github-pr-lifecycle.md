@@ -4,7 +4,7 @@ stage: DESIGN
 next: "Rule OQ-PR1, OQ-PR2, and OQ-PR3 to finalize PR discovery scope, work-org approval presets, and Create PR branch gating"
 ---
 
-# Transactional GitHub PR Lifecycle and External Adapter Seam
+# Tracking every GitHub PR through one SHA-pinned lifecycle without coupling Flapboard to tillr
 
 **Status:** 2026-12-11. Nothing built. Grounded at `b145747`.
 
@@ -34,7 +34,15 @@ Flapboard and `tillr` remain strictly independent. Flapboard owns **PR discovery
 - **P4. SHA-pinned `/outbox` mutations.** Every outbound PR action (`Review`, `Merge`, `Close`, `Approve CI`, `Reply`, `Create PR`) is agent-proposed and pinned to the reviewed `head_sha`. A force-push invalidates stale proposals before a human can accidentally approve unreviewed code.
 - **P5. Pluggable external-adapter seam.** GitHub (personal and Enterprise) ships first; future adapters (such as work Jira) plug into the same external-ref and `/outbox` contract without changing core lifecycle rules.
 
-## 2. Current State and Gap
+## 2. Vocabulary, Current State, and Gap
+
+### 2.1 Vocabulary and Boundary Exclusions
+
+- **PR direction** (`incoming` | `outgoing` | `review_requested`): Classifies why Flapboard is tracking a PR (authored by someone else targeting your adopted repo, authored by you elsewhere, or requesting your review). It is **not** a separate ticket `kind`; all three share `kind: pr`.
+- **`head_sha` pinning** *(coined here)*: Binding every proposed outbound PR mutation (`Review`, `Merge`, `Close`, `Approve CI`) to the exact Git commit SHA the agent reviewed, so any subsequent push invalidates the proposal with `409 head_sha_changed`. It is **not** an optimistic lock on ticket prose comments.
+- **PR-attached CI** *(coined here)*: Rollup of GitHub Check Runs and Commit Statuses (including GitHub Actions and CircleCI) stored on the PR ticket's `ci_status` and `ci_sha` fields. It is **not** a standalone CI-run ticket stream.
+
+### 2.2 Current State and Gap
 
 Flapboard's `internal/sync/github` already polls `repos/{owner}/{repo}/pulls?state=all`, computes `ci_status` and `review_decision`, tracks `ExternalRef.State` (`open` | `closed` | `merged`), and routes outbound issue comments through `/outbox` under [`external-lifecycle.sm`](./external-lifecycle.sm).
 
@@ -51,7 +59,7 @@ Four gaps prevent end-to-end PR workflows:
 | :--- | :--- | :--- | :--- |
 | `incoming` | `repos/{owner}/{repo}/pulls` on adopted repos | Owning adopted project | Untrusted unless `trusted_authors`; `Merge`/`Reply` gated |
 | `outgoing` | `author:@me` search, `flapboard pr track <url>`, or `/outbox` `Create PR` | Owning project or siding | Self-authored; `Create PR` / public replies policy-gated |
-| `review_requested` | `review-requested:@me` search across configured scope | Configured target project (e.g., `code-review`) | Routes straight to review workspace; `Submit Review` gated |
+| `review_requested` | `review-requested:@me` search across configured scope ([OQ-PR1](#OQ-PR1)) | Configured target project (e.g., `code-review`) | Routes straight to review workspace; `Submit Review` gated |
 
 Personal and work GitHub identities remain isolated on their respective hubs (using each host's `gh` broker/token and compartment rules from [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md)).
 
@@ -72,12 +80,23 @@ stateDiagram-v2
     OutboxPending --> Cleared: "Human approves Merge or Close"
 ```
 
-### 4.1 Inline Review Threads and `head_sha` Tracking
+### 4.1 Pure Lifecycle vs. Effectful GitHub Shell and One-Writer Ownership
 
-- **Synced review data:** `internal/sync/github` polls `pulls/{n}/comments` and `pulls/{n}/reviews` alongside `issues/comments`, storing `source_ref` (e.g., `path/to/file.go:42`) on mirrored comments and waking project watchers on new entries.
-- **`head_sha` & `ci_sha`:** `ExternalRef` (or PR context) persists `head_sha` and `ci_sha`. When a poll sees `head_sha` change, Flapboard updates the ticket, emits `ticket.updated` (`reason: head_sha_changed`) to wake the watcher, and invalidates any pending SHA-pinned `/outbox` actions.
+- **Pure decision core:** `internal/lifecycle` (generated from [`external-lifecycle.sm`](./external-lifecycle.sm)) and `internal/policy` evaluate state transitions, `proposed_head_sha == current_head_sha` eligibility, and gate requirements without calling `gh` or SQLite.
+- **Effectful shell:** `internal/sync/github` polls GitHub, and the `/outbox` executor runs `gh` mutations only after human approval (or explicit policy allow) and persists canonical Markdown before updating SQLite.
 
-### 4.2 Structured `/outbox` PR Actions
+| State | Sole Writer | Notes |
+| :--- | :--- | :--- |
+| `head_sha`, `ci_sha`, `ci_status`, `review_decision`, mirrored inline comments | `internal/sync/github` | Populated from GitHub poll responses; never edited by agents |
+| `/outbox` PR mutation proposals (`pending_approval`) | Project agents / CLI | Created via API/CLI; invalidated automatically when `head_sha` changes |
+| `/outbox` mutation execution (`published` / `failed` / `rejected`) | Host `/outbox` executor | Runs only on valid human auth cookie (`human.token`) or explicit policy rule |
+
+### 4.2 Inline Review Threads and `head_sha` Tracking
+
+- **Synced review data:** `internal/sync/github` polls `pulls/{n}/comments` and `pulls/{n}/reviews` alongside `issues/comments` (`100` comments/page), storing `source_ref` (e.g., `path/to/file.go:42`) on mirrored comments and waking project watchers on new entries.
+- **`head_sha` & `ci_sha`:** `ExternalRef` persists `head_sha` and `ci_sha`. When a poll sees `head_sha` change, Flapboard updates the ticket, emits `ticket.updated` (`reason: head_sha_changed`) to wake the watcher, and marks any pending SHA-pinned `/outbox` actions stale (`409 head_sha_changed`).
+
+### 4.3 Structured `/outbox` PR Actions
 
 Agents propose PR actions directly on the ticket (via CLI/API), which appear in `/outbox` for one-click approval or in-place editing:
 
@@ -85,11 +104,11 @@ Agents propose PR actions directly on the ticket (via CLI/API), which appear in 
 - **Submit Review:** `COMMENT`, `APPROVE`, or `REQUEST_CHANGES` with optional body, pinned to `head_sha`.
 - **Merge PR:** Strategy (`squash` | `merge` | `rebase`) + `head_sha`, blocked if `ci_status != success` unless explicitly overridden. Passed to GitHub's merge API `sha` parameter so GitHub rejects races atomically.
 - **Close PR / Approve Fork CI:** Explicit `/outbox` buttons with `head_sha` verification.
-- **Create PR (outgoing):** Agent-drafted title, body, base/head branches; executes `gh pr create` on approval and links the resulting PR URL/number to the ticket.
+- **Create PR (outgoing):** Agent-drafted title, body, base/head branches; executes `gh pr create` on approval and links the resulting PR URL/number to the ticket ([OQ-PR3](#OQ-PR3)).
 
 ## 5. Edge Cases, Failure Modes, Concurrency, and Defaults
 
-- **Poll cadence & rate limits:** Default `60s` poll interval per syncer; uses conditional `ETag` requests and honors `Retry-After` / secondary rate-limit backoff without dropping state.
+- **Poll cadence & rate limits:** Default `60s` poll interval per syncer; uses conditional `ETag` requests and honors `Retry-After` / secondary rate-limit backoff capped at `15m` without dropping state.
 - **Concurrent force-push vs. human click:** Both Flapboard's pre-check (`proposed_head_sha == current_head_sha`) and GitHub's `sha` parameter on `PUT /pulls/{n}/merge` reject stale merges with `409 head_sha_changed`; the human sees a clear stale notice and the watcher is re-woken.
 - **Non-idempotent API failures:** Failed `Merge` or `Create PR` calls transition the outbox item to `failed` with the verbatim GitHub error and never auto-retry without human action.
 - **Draft PRs:** Synced with `pr_draft: true`; agents may inspect them, but `Merge` proposals are disallowed while `pr_draft` is true.
@@ -102,7 +121,7 @@ Agents propose PR actions directly on the ticket (via CLI/API), which appear in 
 | :--- | :--- |
 | Embed `pr-triage` / `tillr` execution inside Flapboard | Rejected — couples Flapboard to `tillr` and violates single-responsibility ([§1](#1-verdict-and-core-principles), P1). |
 | Create a Flapboard ticket for every CircleCI / Actions run | Rejected — floods the board; PR-attached `ci_status` covers CircleCI via GitHub statuses ([§1](#1-verdict-and-core-principles), P3). |
-| Unpinned `/outbox` Merge button (merges whatever is on `HEAD`) | Rejected — a force-push between agent review and human click could merge unreviewed code ([§4.2](#42-structured-outbox-pr-actions)). |
+| Unpinned `/outbox` Merge button (merges whatever is on `HEAD`) | Rejected — a force-push between agent review and human click could merge unreviewed code ([§4.3](#43-structured-outbox-pr-actions)). |
 
 ## 7. Risks and Mitigations
 
@@ -110,35 +129,58 @@ Agents propose PR actions directly on the ticket (via CLI/API), which appear in 
 | :--- | :--- |
 | GitHub Search API rate limits on `author:@me` / `review-requested:@me` | Scope search queries by configured org/repo allowlist ([OQ-PR1](#OQ-PR1)) and poll with conditional headers + backoff ([§5](#5-edge-cases-failure-modes-concurrency-and-defaults)). |
 | Inline review comment storm from noisy bots | Reuse Gate 1 quarantine / author filtering so bot chatter does not spam `attention`. |
-| Stale `/outbox` merge after force-push | Enforce `head_sha` equality locally and via GitHub's `sha` merge parameter ([§4.2](#42-structured-outbox-pr-actions)). |
+| Stale `/outbox` merge after force-push | Enforce `head_sha` equality locally and via GitHub's `sha` merge parameter ([§4.3](#43-structured-outbox-pr-actions)). |
 
-## 8. Open Questions and Decision Ledger
+## 8. What Done Looks Like
+
+- `flapboard show <id>` displays `direction` (`incoming` | `outgoing` | `review_requested`), short `head_sha`, `ci_status`, `external_state` (`open` | `closed` | `merged`), and inline review comments with `path:line` `source_ref`s.
+- Pushing a new commit to a tracked PR wakes the project's `flapboard watch` loop with `reason: head_sha_changed`, and clicking a previously queued `/outbox` Merge or Review returns `409 head_sha_changed` instead of mutating the new commit.
+- Both GitHub Actions and CircleCI checks roll up into the PR ticket's `ci_status` without spawning standalone CI tickets.
+
+## 9. Open Questions and Decision Ledger
 
 ### Open Questions
 
-1. 💬 **OQ-PR1: How should `review_requested` and `outgoing` PR discovery be scoped?**
+1. 💬 **OQ-PR1: How should Flapboard decide which repos to scan for your outgoing PRs and review requests?**
 
-   <!-- vantage: question id=OQ-PR1 leaning="Explicit org/repo allowlist in config.yaml (with optional wildcard per host) so personal and work hubs never accidentally pull unrelated repos." -->
+   A developer runs a personal Flapboard hub and a separate work Flapboard hub, while their GitHub account has access to dozens of unrelated orgs and forked repos. They enable `outgoing` and `review_requested` PR syncing in `config.yaml`. Today `internal/sync/github` only polls adopted repos with `pull_requests: true`, so neither outgoing PRs on external repos nor incoming review requests are discovered automatically. We need to choose how discovery scopes GitHub Search queries without pulling noise or leaking across hubs.
 
-   _Leaning:_ Explicit org/repo allowlist in `config.yaml` (with optional wildcard per host) so personal and work hubs never accidentally pull unrelated repos.
+   - **A — Explicit org/repo allowlist in `config.yaml` (with optional `*` wildcard per host), plus `flapboard pr track <url>` for one-offs.** Keeps personal and work hubs strictly separated while auto-discovering PRs across chosen orgs/repos; requires adding an org or repo pattern once during setup.
+   - **B — Unfiltered `author:@me` and `review-requested:@me` across the token's entire GitHub account.** Zero allowlist config, but pulls unrelated orgs and risks hitting GitHub Search rate limits on busy accounts.
+   - **C — Adopted repos only, plus manual `flapboard pr track <url>`.** Zero search queries, but review requests on un-adopted work repos are missed until someone manually tracks each URL.
 
-   **Answer:**
-   > _(empty — fill in when decided)_
+   <!-- vantage: question id=OQ-PR1 leaning="A (Explicit org/repo allowlist with optional wildcard) — keeps personal and work hubs cleanly scoped while still auto-discovering review requests." -->
 
-2. 💬 **OQ-PR2: What should the default `/outbox` gate preset be for internal work-org PRs?**
-
-   <!-- vantage: question id=OQ-PR2 leaning="Keep all outbound PR mutations (Reply, Review, Merge, Close) human-gated by default, with an opt-in preset to auto-post non-approving comments on internal work repos." -->
-
-   _Leaning:_ Keep all outbound PR mutations (`Reply`, `Review`, `Merge`, `Close`) human-gated by default, with an opt-in preset to auto-post non-approving comments on internal work repos.
+   _Leaning:_ A (Explicit org/repo allowlist with optional wildcard) — keeps personal and work hubs cleanly scoped while still auto-discovering review requests.
 
    **Answer:**
    > _(empty — fill in when decided)_
 
-3. 💬 **OQ-PR3: For outgoing `Create PR` proposals, should `/outbox` gate only PR creation or branch push too?**
+2. 💬 **OQ-PR2: Should internal work-org PRs use the same human `/outbox` gates as public OSS PRs?**
 
-   <!-- vantage: question id=OQ-PR3 leaning="Agent pushes the feature branch (or prepares a local ref) and /outbox gates gh pr create, keeping git credentials in the repo's broker." -->
+   An agent reviewing an internal work-org PR (or fixing CI on its own draft) drafts a non-approving reply comment explaining a test failure. It runs `flapboard comment --public` on the PR ticket. Today all outbound GitHub writes wait in `/outbox` for a human click (`403 human_approval_required` otherwise). We need to choose the default `/outbox` gate preset for internal work-org PRs versus public OSS PRs.
 
-   _Leaning:_ Agent pushes the feature branch (or prepares a local ref) and `/outbox` gates `gh pr create`, keeping git credentials in the repo's broker.
+   - **A — Human-gate all outbound PR actions by default, with an opt-in policy preset to auto-post non-approving comments on configured internal orgs.** Preserves safe defaults everywhere while letting a work hub opt into frictionless comment replies in one config line.
+   - **B — Always require human `/outbox` approval for every PR action everywhere.** Maximum consistency, but slows down routine back-and-forth replies on internal work PRs.
+   - **C — Auto-post plain comments on internal orgs by default; only gate `APPROVE`, `REQUEST_CHANGES`, `Merge`, and `Close`.** Faster on day one for internal repos, but risks posting unreviewed agent comments if an org is misclassified as internal.
+
+   <!-- vantage: question id=OQ-PR2 leaning="A (Human-gate all by default + opt-in internal comment preset) — preserves safe defaults everywhere while making internal work-org automation one policy line away." -->
+
+   _Leaning:_ A (Human-gate all by default + opt-in internal comment preset) — preserves safe defaults everywhere while making internal work-org automation one policy line away.
+
+   **Answer:**
+   > _(empty — fill in when decided)_
+
+3. 💬 **OQ-PR3: When an agent proposes a new outgoing PR, should `/outbox` gate only `gh pr create` or the `git push` too?**
+
+   A workspace agent finishes a fix on a local feature branch and wants to open a PR against an upstream or work repository. It prepares a `Create PR` proposal for Flapboard's `/outbox`. Today the workspace jail already has a `git-broker` for branch pushes, whereas Flapboard's hub holds the GitHub issue/PR API token and no local repo clone. We need to choose whether `/outbox` gates only `gh pr create` or also transports and pushes the Git commits.
+
+   - **A — Agent pushes the feature branch via its own `git` broker; `/outbox` gates only `gh pr create`.** Keeps git credentials in the workspace broker and avoids giving Flapboard's hub git push access or bundle storage; pushing a branch creates no PR until the human approves `/outbox`.
+   - **B — Agent submits a patch/bundle to Flapboard; `/outbox` runs both `git push` and `gh pr create` on approval.** Delays even the branch push until human approval, but requires Flapboard's hub to hold git push credentials and clone/push arbitrary repos.
+
+   <!-- vantage: question id=OQ-PR3 leaning="A (Agent pushes branch; /outbox gates gh pr create) — keeps git credentials in the workspace broker and avoids giving Flapboard's hub direct git push access." -->
+
+   _Leaning:_ A (Agent pushes branch; /outbox gates gh pr create) — keeps git credentials in the workspace broker and avoids giving Flapboard's hub direct git push access.
 
    **Answer:**
    > _(empty — fill in when decided)_
