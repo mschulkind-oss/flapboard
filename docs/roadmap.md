@@ -1,21 +1,20 @@
 # Flapboard Roadmap
 
-Living roadmap for Flapboard. Active design work lives in `docs/design/`.
+**Reconciled:** 2026-12-11
 
-## Active / In Progress
+Prioritize the shared compartment, doc-sync, and PR lifecycle designs ahead of deferred icebox work, keeping the policy engine and `/outbox` gates as the common foundation.
 
-- **Policy Engine, Human Auth, Provenance & External Lifecycle (`pe-1`..`pe-5`)** — [`docs/design/policy-and-external-lifecycle.md`](./design/policy-and-external-lifecycle.md) / [`policy-and-external-lifecycle-plan.md`](./design/policy-and-external-lifecycle-plan.md)
-  - `pe-1`..`pe-5`: Landed on `main`.
+## Next up: Scoped Docs, Roadmaps, and GitHub PR Lifecycle
 
-## Planned / Brainstorming
+Settle open design rulings before planning and implementation; both designs share the same `internal/policy` compartments and `/outbox` human gates.
 
-- **Scoped Project Docs & Roadmap Exposure** *(brainstorming)* — Expose adopted projects' roadmaps, design docs, plans, and user guides at the right granularity and access level so peer agents can discover priorities, statuses, and plans without leaking restricted details.
-- **GitHub PR Syncing, Triage & Permissioning** *(brainstorming)* — Integrate incoming and outgoing GitHub PRs (personal and professional repos) with `pr-triage` stages, current-head CI & attribution verification, and `/outbox` human gates.
+1. [Settle scoped docs, network-synced roadmaps, and compartments](design/scoped-docs-and-roadmaps.md) — defines read/discover boundaries, lazy roadmap materialization, single-admin family access, and bounded instance bridging.
+2. [Settle transactional GitHub PR lifecycle](design/github-pr-lifecycle.md) — defines incoming, outgoing, and review-requested PR tracking, PR-attached CI, inline review sync, and SHA-pinned `/outbox` actions.
 
-## Icebox (Future Backlog)
+## Future / Icebox
 
-Harvested from retiring `mailroom` (no immediate implementation scheduled):
+Harvested from retiring `mailroom` and deferred until the active designs above are settled.
 
-- **Read/Discover Boundary Scoping (`FLAPBOARD-17`):** First-class `boundary` attribute (`oss`, `personal`, `family`, `work`) and `read` / `discover` policy actions in `internal/policy`, enforcing deny-by-default cross-boundary visibility (`404` on unreadable boards; `send` never implies `read`).
-- **Multi-Human Principals & Scoped External-Peer Onboarding (`FLAPBOARD-18`):** Named human principals (`human:matt`, `human:hayley`) with per-board maintainer/approver roles, plus scoped external-peer tokens (`peer:<name>`) over Tailscale/HTTPS.
-- **Tiered `inbox` Auto-Router & `ntfy`/Webhook Escalation (`FLAPBOARD-19`):** Opt-in `T0 -> T1 -> T2` `inbox` classifier confined strictly to the sender's policy-permitted target set, plus configurable `ntfy`/webhook escalation timers for unaddressed `/outbox` or `urgent` items.
+3. [Read/Discover Boundary Scoping (`FLAPBOARD-17`)](design/scoped-docs-and-roadmaps.md#31-compartments-and-read--discover-policy) — deny-by-default `boundary` (`oss`, `personal`, `family`, `work`) and `read` / `discover` policy actions.
+4. [Multi-Human Principals & Scoped External-Peer Onboarding (`FLAPBOARD-18`)](design/scoped-docs-and-roadmaps.md#32-single-admin-family-access-and-bounded-bridging) — named human principals (`human:matt`, `human:hayley`) and scoped peer tokens.
+5. **Tiered `inbox` Auto-Router & `ntfy`/Webhook Escalation (`FLAPBOARD-19`)** — opt-in `T0 -> T1 -> T2` `inbox` classifier confined to the sender's permitted target set, plus configurable `ntfy`/webhook escalation timers.
