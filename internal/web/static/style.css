@@ -2695,6 +2695,35 @@ a.external-id-link:hover {
 }
 a.external-badge:hover { border-color: var(--amber); color: var(--amber); background: var(--amber-dim); }
 
+.ext-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.06rem 0.38rem;
+  border-radius: 4px;
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+.ext-state-open {
+  border-color: rgba(63, 185, 80, 0.45);
+  background: rgba(63, 185, 80, 0.12);
+  color: #3fb950;
+}
+.ext-state-closed {
+  border-color: rgba(148, 163, 184, 0.4);
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--text-muted);
+}
+.ext-state-merged {
+  border-color: rgba(163, 113, 247, 0.45);
+  background: rgba(163, 113, 247, 0.12);
+  color: #a371f7;
+}
+
 .linked-ticket-banner {
   display: flex;
   flex-wrap: wrap;

@@ -155,6 +155,7 @@
                   {{else if .ExternalKey}}
                     <span class="external-badge">{{.ExternalKey}}</span>
                   {{end}}
+                  {{if .Ticket.ExternalState}}<span class="ext-state ext-state-{{.Ticket.ExternalState}}" title="GitHub state: {{.Ticket.ExternalState}}">{{.Ticket.ExternalState}}</span>{{end}}
                 </div>
               </div>
               <div class="outbox-card-meta">
@@ -200,6 +201,7 @@
                   {{else if .ExternalKey}}
                     <span class="external-badge">{{.ExternalKey}}</span>
                   {{end}}
+                  {{if .Ticket.ExternalState}}<span class="ext-state ext-state-{{.Ticket.ExternalState}}" title="GitHub state: {{.Ticket.ExternalState}}">{{.Ticket.ExternalState}}</span>{{end}}
                 </div>
               </div>
               <div class="outbox-card-meta">
@@ -245,6 +247,7 @@
                   {{else if .ExternalKey}}
                     <span class="external-badge">{{.ExternalKey}}</span>
                   {{end}}
+                  {{if .Ticket.ExternalState}}<span class="ext-state ext-state-{{.Ticket.ExternalState}}" title="GitHub state: {{.Ticket.ExternalState}}">{{.Ticket.ExternalState}}</span>{{end}}
                 </div>
               </div>
 
@@ -328,6 +331,7 @@
                   {{else if .ExternalKey}}
                     <span class="external-badge">{{.ExternalKey}}</span>
                   {{end}}
+                  {{if .Ticket.ExternalState}}<span class="ext-state ext-state-{{.Ticket.ExternalState}}" title="GitHub state: {{.Ticket.ExternalState}}">{{.Ticket.ExternalState}}</span>{{end}}
                 </div>
               </div>
               <div class="outbox-card-meta">

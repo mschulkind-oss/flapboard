@@ -134,6 +134,9 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 	if newRef.Kind == "" && existing.ExternalRef != nil {
 		newRef.Kind = existing.ExternalRef.Kind
 	}
+	if newRef.State == "" && existing.ExternalRef != nil {
+		newRef.State = existing.ExternalRef.State
+	}
 	// SyncedAt changes on every poll; compare everything else to avoid noisy rewrites.
 	same := existing.ExternalRef != nil
 	if same {

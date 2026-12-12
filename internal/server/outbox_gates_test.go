@@ -74,7 +74,7 @@ func createGateTicket(t *testing.T, h *hub.Hub, key, kind, title, body, actor, l
 	tk, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
 		Project:        "proj",
 		Actor:          actor,
-		Ref:            model.ExternalRef{Adapter: "github", Key: key, Kind: "issue", URL: "https://github.com/" + strings.Replace(key, "#", "/issues/", 1)},
+		Ref:            model.ExternalRef{Adapter: "github", Key: key, Kind: "issue", State: "open", URL: "https://github.com/" + strings.Replace(key, "#", "/issues/", 1)},
 		Kind:           kind,
 		Title:          title,
 		Body:           body,
@@ -433,9 +433,23 @@ func TestOutboxDraftProposedCloseIssueAndOverride(t *testing.T) {
 		"Approve, Post &amp; Close Issue",
 		"Approve &amp; Post",
 		`name="close_issue_present"`,
+		"ext-state-open",
 	} {
 		if !strings.Contains(outboxHTML, want) {
 			t.Errorf("GET /outbox missing %q", want)
+		}
+	}
+
+	// Verify / and /tickets/{id} show ext-state-open before close.
+	for _, route := range []string{"/", "/tickets/" + tkClose.DisplayID()} {
+		r, err := humanClient.Get(ts.URL + route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if !strings.Contains(string(b), "ext-state-open") {
+			t.Errorf("GET %s missing ext-state-open", route)
 		}
 	}
 
@@ -463,5 +477,14 @@ func TestOutboxDraftProposedCloseIssueAndOverride(t *testing.T) {
 
 	if len(closedIssues) != 1 || closedIssues[0] != "o/r#101" {
 		t.Fatalf("closedIssues = %v, want [o/r#101]", closedIssues)
+	}
+	tkResp, err := humanClient.Get(ts.URL + "/tickets/" + tkClose.DisplayID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tkBytes, _ := io.ReadAll(tkResp.Body)
+	_ = tkResp.Body.Close()
+	if !strings.Contains(string(tkBytes), "ext-state-closed") {
+		t.Errorf("GET /tickets/%s after close missing ext-state-closed", tkClose.DisplayID())
 	}
 }

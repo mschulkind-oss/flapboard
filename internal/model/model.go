@@ -340,6 +340,7 @@ type ExternalRef struct {
 	Key      string `yaml:"key,omitempty" json:"key,omitempty"`
 	URL      string `yaml:"url,omitempty" json:"url,omitempty"`
 	ETag     string `yaml:"etag,omitempty" json:"etag,omitempty"`
+	State    string `yaml:"state,omitempty" json:"state,omitempty"` // "open", "closed", or "merged"
 	SyncedAt string `yaml:"synced_at,omitempty" json:"synced_at,omitempty"`
 }
 
@@ -559,6 +560,15 @@ func (c Comment) IsQuarantined() bool {
 // IsGitHub reports whether the ticket is backed by a GitHub issue or PR.
 func (t Ticket) IsGitHub() bool {
 	return t.ExternalRef != nil && t.ExternalRef.Adapter == "github"
+}
+
+// ExternalState returns the normalized external tracker state ("open", "closed",
+// or "merged") when known, or "" otherwise.
+func (t Ticket) ExternalState() string {
+	if t.ExternalRef == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(t.ExternalRef.State))
 }
 
 // ExternalBadge returns a short label such as "GITHUB #42" or "GITHUB PR #43" for externally

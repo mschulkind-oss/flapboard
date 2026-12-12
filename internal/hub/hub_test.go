@@ -2525,12 +2525,16 @@ func TestDraftCommentProposedCloseIssueAndReindex(t *testing.T) {
 	}))
 
 	// Approving with CloseIssueOverride=nil honors c1.CloseIssue == true.
-	if _, _, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, c1.ID, ApproveOutboxCommentInput{
+	closedTk, _, err := h.ApproveOutboxComment(context.Background(), ghTk.ID, c1.ID, ApproveOutboxCommentInput{
 		Actor: "human:matt",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("ApproveOutboxComment: %v", err)
 	}
 	if len(published) != 1 || len(closed) != 1 || closed[0] != "o/r#42" {
 		t.Fatalf("published=%v closed=%v, want 1 publish and [o/r#42]", published, closed)
+	}
+	if closedTk.ExternalState() != "closed" {
+		t.Fatalf("ExternalState = %q, want closed", closedTk.ExternalState())
 	}
 }

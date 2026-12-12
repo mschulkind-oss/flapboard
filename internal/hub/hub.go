@@ -1432,6 +1432,30 @@ func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, com
 		if closeErr := closer.CloseIssue(pubCtx, repo, num); closeErr != nil {
 			return updated, updatedComment, fmt.Errorf("close issue: %w", closeErr)
 		}
+		if closedTk, uerr := h.store.UpdateTicket(updated.ID, func(t *model.Ticket) error {
+			if t.ExternalRef != nil {
+				r := *t.ExternalRef
+				r.State = "closed"
+				t.ExternalRef = &r
+			}
+			return nil
+		}); uerr == nil {
+			updated = closedTk
+			if ev, ierr := h.index.UpsertTicketAndEvent(updated, model.Event{
+				Type:      "ticket.updated",
+				Project:   updated.Project,
+				TicketID:  updated.ID,
+				DisplayID: updated.DisplayID(),
+				Status:    updated.Status,
+				Kind:      updated.Kind,
+				Actor:     actor,
+				Watchers:  updated.Watchers,
+				Topics:    updated.Topics,
+				Payload:   map[string]any{"external_state": "closed"},
+			}, ""); ierr == nil {
+				h.bus.TryPub(ev, eventTopic)
+			}
+		}
 	}
 
 	if updated.LifecycleState == string(lifecycle.StateAwaitingOutbox) {
@@ -2194,6 +2218,7 @@ func (h *Hub) UpstreamTicket(ctx context.Context, ticketID string, in UpstreamTi
 		Kind:    "issue",
 		Key:     key,
 		URL:     strings.TrimSpace(res.URL),
+		State:   "open",
 	}
 
 	if _, err := h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {

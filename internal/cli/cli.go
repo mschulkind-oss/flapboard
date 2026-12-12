@@ -2243,8 +2243,12 @@ func externalBanner(ref *model.ExternalRef) string {
 		return ""
 	}
 	b := fmt.Sprintf("[EXTERNAL: %s %s]", ref.Adapter, ref.Key)
-	if ref.Kind != "" {
+	if ref.Kind != "" && ref.State != "" {
+		b += " (" + ref.Kind + ", " + ref.State + ")"
+	} else if ref.Kind != "" {
 		b += " (" + ref.Kind + ")"
+	} else if ref.State != "" {
+		b += " (" + ref.State + ")"
 	}
 	if ref.URL != "" {
 		b += " " + ref.URL

@@ -287,7 +287,7 @@ func (s *Syncer) syncIssues(ctx context.Context, p model.Project, repo string, s
 				status = "closed"
 			}
 			labels := labelNames(it.Labels)
-			if err := s.upsert(p, repo, "issue", it.Number, it.HTMLURL, it.Title, it.Body, labels, status, it.CreatedAt, map[string]string{
+			if err := s.upsert(p, repo, "issue", it.Number, it.HTMLURL, it.Title, it.Body, labels, status, strings.ToLower(strings.TrimSpace(it.State)), it.CreatedAt, map[string]string{
 				"author": it.User.Login,
 				"labels": strings.Join(labels, ","),
 			}, issueKind(labels)); err != nil {
@@ -356,7 +356,11 @@ func (s *Syncer) upsertPull(ctx context.Context, p model.Project, repo string, i
 	if status == "" { // CI and reviews only matter while the PR is open
 		s.prChecks(ctx, repo, it, cx)
 	}
-	return s.upsert(p, repo, "pr", it.Number, it.HTMLURL, it.Title, it.Body, labels, status, it.CreatedAt, cx, "pr")
+	extState := strings.ToLower(strings.TrimSpace(it.State))
+	if it.MergedAt != nil && *it.MergedAt != "" {
+		extState = "merged"
+	}
+	return s.upsert(p, repo, "pr", it.Number, it.HTMLURL, it.Title, it.Body, labels, status, extState, it.CreatedAt, cx, "pr")
 }
 
 // prChecks fills ci_status and review_decision for an open PR. Lookup failures are logged
@@ -476,7 +480,7 @@ func (s *Syncer) reviewDecision(ctx context.Context, repo string, number int) (s
 	return "review_required", nil
 }
 
-func (s *Syncer) upsert(p model.Project, repo, refKind string, number int, url, title, body string, labels []string, status string, created time.Time, ctxMap map[string]string, kind string) error {
+func (s *Syncer) upsert(p model.Project, repo, refKind string, number int, url, title, body string, labels []string, status, extState string, created time.Time, ctxMap map[string]string, kind string) error {
 	if kind != "" && !contains(s.Hub.AllowedKinds(p.Slug), kind) {
 		kind = "" // fall back to the project's default kind
 	}
@@ -491,6 +495,7 @@ func (s *Syncer) upsert(p model.Project, repo, refKind string, number int, url, 
 			Key:      fmt.Sprintf("%s#%d", repo, number),
 			URL:      url,
 			Kind:     refKind,
+			State:    extState,
 			SyncedAt: s.now().UTC().Format(time.RFC3339),
 		},
 		Kind:           kind,

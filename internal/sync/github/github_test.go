@@ -168,16 +168,16 @@ func TestSyncProjectImportsIssuesPRsAndComments(t *testing.T) {
 		return tk
 	}
 	i1, i2, p3, p4 := get("o/r#1"), get("o/r#2"), get("o/r#3"), get("o/r#4")
-	if i1.Kind != "bug" || i1.Status != "open" || i1.ExternalRef.Kind != "issue" || i1.Context["author"] != "alice" {
+	if i1.Kind != "bug" || i1.Status != "open" || i1.ExternalRef.Kind != "issue" || i1.ExternalRef.State != "open" || i1.Context["author"] != "alice" {
 		t.Fatalf("issue 1 = %+v", i1)
 	}
-	if i2.Kind != "discussion" || i2.Status != "closed" {
+	if i2.Kind != "discussion" || i2.Status != "closed" || i2.ExternalRef.State != "closed" {
 		t.Fatalf("closed issue 2 = %+v", i2)
 	}
-	if p3.Kind != "pr" || p3.ExternalRef.Kind != "pr" || p3.Context["pr_head"] != "feat" || p3.Context["pr_base"] != "main" || p3.Context["pr_draft"] != "true" || p3.Context["ci_status"] != "failure" || p3.Context["review_decision"] != "changes_requested" {
+	if p3.Kind != "pr" || p3.ExternalRef.Kind != "pr" || p3.ExternalRef.State != "open" || p3.Context["pr_head"] != "feat" || p3.Context["pr_base"] != "main" || p3.Context["pr_draft"] != "true" || p3.Context["ci_status"] != "failure" || p3.Context["review_decision"] != "changes_requested" {
 		t.Fatalf("pr 3 = %+v", p3)
 	}
-	if p4.Kind != "pr" || p4.Status != "resolved" {
+	if p4.Kind != "pr" || p4.Status != "resolved" || p4.ExternalRef.State != "merged" {
 		t.Fatalf("merged pr 4 = %+v", p4)
 	}
 	all, _ := h.ListTickets(index.ListFilter{Projects: []string{"proj"}})
