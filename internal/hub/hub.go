@@ -368,6 +368,9 @@ func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, e
 			}
 		}
 	}
+	if _, err := h.PromoteQuarantinedTrustedTickets("", "hub:startup"); err != nil {
+		return nil, fmt.Errorf("promote quarantined trusted tickets: %w", err)
+	}
 	return h, nil
 }
 

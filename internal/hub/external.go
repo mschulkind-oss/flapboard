@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/policy"
 	"github.com/mschulkind-oss/flapboard/internal/store"
@@ -325,6 +326,96 @@ func contains(xs []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// PromoteQuarantinedTrustedTickets promotes existing quarantined tickets whose
+// external author now matches policy.trusted_authors or project trusted_authors
+// to admitted. When project is non-empty, only that project is scanned.
+func (h *Hub) PromoteQuarantinedTrustedTickets(project, actor string) (int, error) {
+	f := index.ListFilter{
+		LifecycleStates: []string{model.LifecycleQuarantined},
+		IncludeRoadmap:  true,
+	}
+	if project != "" {
+		f.Projects = []string{project}
+	}
+	tickets, err := h.index.ListTickets(f)
+	if err != nil {
+		return 0, err
+	}
+	if len(tickets) == 0 {
+		return 0, nil
+	}
+	projCache := map[string]model.Project{}
+	promoted := 0
+	for _, tk := range tickets {
+		if tk.LifecycleState != model.LifecycleQuarantined {
+			continue
+		}
+		proj, ok := projCache[tk.Project]
+		if !ok {
+			p, perr := h.store.GetProject(tk.Project)
+			if perr != nil {
+				continue
+			}
+			proj = p
+			projCache[tk.Project] = proj
+		}
+		trust := tk.Trust
+		if trust == "" && tk.Provenance != "" {
+			trust = model.DefaultTrustForProvenance(tk.Provenance)
+		}
+		evActor := strings.TrimSpace(actor)
+		if evActor == "" {
+			evActor = tk.Reporter
+		}
+		if evActor == "" {
+			evActor = "hub"
+		}
+		if h.resolveExternalLifecycleState(proj, evActor, tk.Context["author"], tk.Provenance, trust, "") != model.LifecycleAdmitted {
+			continue
+		}
+		updated, err := h.store.UpdateTicket(tk.ID, func(t *model.Ticket) error {
+			if t.LifecycleState != model.LifecycleQuarantined {
+				return nil
+			}
+			t.LifecycleState = model.LifecycleAdmitted
+			return nil
+		})
+		if err != nil {
+			return promoted, err
+		}
+		if updated.LifecycleState != model.LifecycleAdmitted {
+			continue
+		}
+		payload := map[string]any{
+			"title":           updated.Title,
+			"status":          updated.Status,
+			"lifecycle_state": updated.LifecycleState,
+			"reason":          "trusted_author_promoted",
+		}
+		if updated.ExternalRef != nil && updated.ExternalRef.Key != "" {
+			payload["external_key"] = updated.ExternalRef.Key
+		}
+		ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+			Type:      "ticket.updated",
+			Project:   updated.Project,
+			TicketID:  updated.ID,
+			DisplayID: updated.DisplayID(),
+			Status:    updated.Status,
+			Kind:      updated.Kind,
+			Actor:     evActor,
+			Watchers:  updated.Watchers,
+			Topics:    updated.Topics,
+			Payload:   payload,
+		}, "")
+		if err != nil {
+			return promoted, fmt.Errorf("index ticket after disk write (run reindex): %w", err)
+		}
+		h.bus.TryPub(ev, eventTopic)
+		promoted++
+	}
+	return promoted, nil
 }
 
 func (h *Hub) resolveExternalLifecycleState(proj model.Project, actor, githubAuthor, provenance, trust, explicitState string) string {

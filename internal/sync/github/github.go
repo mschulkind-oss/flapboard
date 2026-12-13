@@ -164,6 +164,11 @@ func (s *Syncer) Run(ctx context.Context) {
 }
 
 func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
+	if s.Hub != nil {
+		if _, err := s.Hub.PromoteQuarantinedTrustedTickets("", s.actor()); err != nil {
+			s.logf("promote quarantined trusted tickets: %v", err)
+		}
+	}
 	projects, err := s.Hub.Store().ListProjects()
 	if err != nil {
 		s.logf("list projects: %v", err)
@@ -555,6 +560,11 @@ func (s *Syncer) SyncProject(ctx context.Context, p model.Project) error {
 	st := s.state(p.Slug)
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if s.Hub != nil {
+		if _, err := s.Hub.PromoteQuarantinedTrustedTickets(p.Slug, s.actor()); err != nil {
+			s.logf("project %s: promote quarantined trusted tickets: %v", p.Slug, err)
+		}
+	}
 	return s.syncRepo(ctx, p, repo, cfg.Issues, cfg.PullRequests, st)
 }
 

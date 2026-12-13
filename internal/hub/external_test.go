@@ -266,3 +266,135 @@ func TestRefreshExternalTicketHeadSHAChangeStalesPRActionsAndEmitsReason(t *test
 		t.Fatalf("PRAction status = %q, want %q", gotAction.Status, model.PRActionStale)
 	}
 }
+
+func TestStartupPromotesQuarantinedTrustedTickets(t *testing.T) {
+	dir := t.TempDir()
+	storeDir := filepath.Join(dir, "store")
+	dbPath := filepath.Join(dir, "flapboard.db")
+
+	st, err := store.NewMarkdownStore(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{StoreDir: storeDir, DBPath: dbPath}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "proj-a", DisplayName: "proj-a", Repo: "o/a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "proj-b", DisplayName: "proj-b", Repo: "o/b"}); err != nil {
+		t.Fatal(err)
+	}
+
+	depTk, _, _, err := h.UpsertExternalTicket(ExternalTicketInput{
+		Project:     "proj-a",
+		Actor:       "github",
+		Kind:        "bug",
+		Title:       "Closed dependabot PR",
+		Status:      "closed",
+		Context:     map[string]string{"author": "dependabot[bot]"},
+		Ref:         model.ExternalRef{Adapter: "github", Key: "o/a#9", Kind: "pr", State: "closed"},
+		Provenance:  "github:o/a",
+		Trust:       model.TrustUntrusted,
+		Sensitivity: model.SensitivityPublic,
+		SourceRef:   "o/a#9",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobTk, _, _, err := h.UpsertExternalTicket(ExternalTicketInput{
+		Project:     "proj-b",
+		Actor:       "github",
+		Kind:        "bug",
+		Title:       "Bob issue",
+		Context:     map[string]string{"author": "bob"},
+		Ref:         model.ExternalRef{Adapter: "github", Key: "o/b#1", Kind: "issue", State: "open"},
+		Provenance:  "github:o/b",
+		Trust:       model.TrustUntrusted,
+		Sensitivity: model.SensitivityPublic,
+		SourceRef:   "o/b#1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	carolTk, _, _, err := h.UpsertExternalTicket(ExternalTicketInput{
+		Project:     "proj-a",
+		Actor:       "github",
+		Kind:        "bug",
+		Title:       "Carol issue",
+		Context:     map[string]string{"author": "carol"},
+		Ref:         model.ExternalRef{Adapter: "github", Key: "o/a#10", Kind: "issue", State: "open"},
+		Provenance:  "github:o/a",
+		Trust:       model.TrustUntrusted,
+		Sensitivity: model.SensitivityPublic,
+		SourceRef:   "o/a#10",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tk := range []model.Ticket{depTk, bobTk, carolTk} {
+		if tk.LifecycleState != model.LifecycleQuarantined {
+			t.Fatalf("%s initial LifecycleState = %q, want quarantined", tk.ID, tk.LifecycleState)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add dependabot[bot] to hub policy.trusted_authors and bob to proj-b's project trusted_authors.
+	if _, err := st.UpdateProject("proj-b", func(p *model.Project) error {
+		p.Policy = &model.PolicyConfig{TrustedAuthors: []string{"bob"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	idx2, err := index.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := &config.Config{
+		StoreDir: storeDir,
+		DBPath:   dbPath,
+		Policy: model.PolicyConfig{
+			TrustedAuthors: []string{"dependabot[bot]"},
+		},
+	}
+	h2, err := New(cfg2, st, idx2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h2.Close() })
+
+	gotDep, _, err := h2.GetTicket(depTk.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDep.LifecycleState != model.LifecycleAdmitted {
+		t.Fatalf("dependabot ticket LifecycleState = %q, want admitted", gotDep.LifecycleState)
+	}
+	if gotDep.Status != "closed" {
+		t.Fatalf("dependabot ticket Status = %q, want closed", gotDep.Status)
+	}
+
+	gotBob, _, err := h2.GetTicket(bobTk.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBob.LifecycleState != model.LifecycleAdmitted {
+		t.Fatalf("bob ticket LifecycleState = %q, want admitted", gotBob.LifecycleState)
+	}
+
+	gotCarol, _, err := h2.GetTicket(carolTk.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCarol.LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("carol ticket LifecycleState = %q, want quarantined", gotCarol.LifecycleState)
+	}
+}

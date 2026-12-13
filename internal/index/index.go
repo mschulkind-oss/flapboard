@@ -22,20 +22,21 @@ import (
 
 // ListFilter narrows ticket listings and FTS5 search results.
 type ListFilter struct {
-	Projects       []string
-	ProjectType    string
-	ExcludeProject string
-	Statuses       []string
-	Kinds          []string
-	Priorities     []string
-	Severities     []string
-	Labels         []string
-	Topics         []string
-	Reporter       string
-	ReporterPrefix string
-	UpdatedSince   *time.Time
-	IncludeRoadmap bool
-	Limit          int
+	Projects        []string
+	ProjectType     string
+	ExcludeProject  string
+	Statuses        []string
+	LifecycleStates []string
+	Kinds           []string
+	Priorities      []string
+	Severities      []string
+	Labels          []string
+	Topics          []string
+	Reporter        string
+	ReporterPrefix  string
+	UpdatedSince    *time.Time
+	IncludeRoadmap  bool
+	Limit           int
 }
 
 // EventFilter narrows event replay and live pub/sub subscriptions.
@@ -1874,6 +1875,7 @@ func buildFilterSQL(f ListFilter, alias string) (string, []any) {
 	}
 
 	addIn("status", f.Statuses)
+	addIn("lifecycle_state", f.LifecycleStates)
 	addIn("kind", f.Kinds)
 	if len(f.Kinds) == 0 && !f.IncludeRoadmap {
 		clauses = append(clauses, fmt.Sprintf("%s.kind != ?", alias))

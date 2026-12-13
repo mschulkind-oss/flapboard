@@ -1273,6 +1273,137 @@ func TestSyncHonorsPolicyTrustedAuthors(t *testing.T) {
 	}
 }
 
+func TestSyncPromotesQuarantinedTrustedAuthorsOn304(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "proj", DisplayName: "proj", Repo: "o/r"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := st.UpdateProject("proj", func(p *model.Project) error {
+		p.Sync = &model.ProjectSyncConfig{
+			GitHub: &model.GitHubSyncConfig{Enabled: true, Issues: true, PullRequests: true},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/issues?state=all&per_page=100&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"i1"`, "", `[
+				{"number":1,"title":"Alice issue","body":"hi","state":"open","html_url":"https://github.com/o/r/issues/1","user":{"login":"alice"},"labels":[],"created_at":"2026-01-01T00:00:00Z"},
+				{"number":2,"title":"Eve issue","body":"hi","state":"open","html_url":"https://github.com/o/r/issues/2","user":{"login":"eve"},"labels":[],"created_at":"2026-01-01T00:00:00Z"}
+			]`), nil
+		},
+		"repos/o/r/pulls?state=all&per_page=100&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"p1"`, "", `[
+				{"number":9,"title":"Bump dep","body":"deps","state":"closed","draft":false,"merged_at":"2026-01-02T00:00:00Z","html_url":"https://github.com/o/r/pull/9","user":{"login":"dependabot[bot]"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"dep","sha":"abc"},"base":{"ref":"main"}}
+			]`), nil
+		},
+		"repos/o/r/issues/comments?per_page=100&sort=created&direction=asc": func([]string) ([]byte, error) {
+			return ok(`"c1"`, "", `[]`), nil
+		},
+		"repos/o/r/pulls/comments?per_page=100&sort=created&direction=asc": func([]string) ([]byte, error) {
+			return ok(`"pc1"`, "", `[]`), nil
+		},
+	}}
+
+	now := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return now }}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatalf("SyncProject 1: %v", err)
+	}
+
+	for _, key := range []string{"o/r#1", "o/r#2", "o/r#9"} {
+		tk, err := h.Index().FindTicketByExternalRef(Adapter, key)
+		if err != nil {
+			t.Fatalf("FindTicketByExternalRef(%s): %v", key, err)
+		}
+		if tk.LifecycleState != model.LifecycleQuarantined {
+			t.Fatalf("%s initial LifecycleState = %q, want quarantined", key, tk.LifecycleState)
+		}
+	}
+
+	// Add dependabot[bot] to policy.trusted_authors and alice to project trusted_authors,
+	// while GitHub returns 304 Not Modified on every endpoint.
+	cfg.Policy.TrustedAuthors = []string{"dependabot[bot]"}
+	p, err = st.UpdateProject("proj", func(p *model.Project) error {
+		p.Policy = &model.PolicyConfig{TrustedAuthors: []string{"alice"}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notMod := func([]string) ([]byte, error) {
+		return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), errors.New("exit status 1")
+	}
+	r.resp["repos/o/r/issues?state=all&per_page=100&sort=updated&direction=desc"] = notMod
+	r.resp["repos/o/r/pulls?state=all&per_page=100&sort=updated&direction=desc"] = notMod
+	r.resp["repos/o/r/issues/comments?per_page=100&sort=created&direction=asc"] = notMod
+	r.resp["repos/o/r/pulls/comments?per_page=100&sort=created&direction=asc"] = notMod
+
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatalf("SyncProject 2 (304): %v", err)
+	}
+
+	gotDep, err := h.Index().FindTicketByExternalRef(Adapter, "o/r#9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDep.LifecycleState != model.LifecycleAdmitted {
+		t.Fatalf("dependabot PR after 304 sync LifecycleState = %q, want admitted", gotDep.LifecycleState)
+	}
+	if gotDep.Status != "resolved" {
+		t.Fatalf("dependabot PR Status = %q, want resolved", gotDep.Status)
+	}
+
+	gotAlice, err := h.Index().FindTicketByExternalRef(Adapter, "o/r#1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAlice.LifecycleState != model.LifecycleAdmitted {
+		t.Fatalf("alice issue after 304 sync LifecycleState = %q, want admitted", gotAlice.LifecycleState)
+	}
+
+	gotEve, err := h.Index().FindTicketByExternalRef(Adapter, "o/r#2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotEve.LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("eve issue after 304 sync LifecycleState = %q, want quarantined", gotEve.LifecycleState)
+	}
+
+	// Now trust eve in policy.trusted_authors and run a sync tick (runDue) while GitHub returns 304.
+	cfg.Policy.TrustedAuthors = append(cfg.Policy.TrustedAuthors, "eve")
+	now = now.Add(2 * time.Minute)
+	s.runDue(context.Background(), map[string]string{})
+
+	gotEveAfterTick, err := h.Index().FindTicketByExternalRef(Adapter, "o/r#2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotEveAfterTick.LifecycleState != model.LifecycleAdmitted {
+		t.Fatalf("eve issue after 304 runDue tick LifecycleState = %q, want admitted", gotEveAfterTick.LifecycleState)
+	}
+}
+
 func TestSyncPullsPopulatesHeadSHAAndCISHA(t *testing.T) {
 	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", PullRequests: true}, "")
 	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
