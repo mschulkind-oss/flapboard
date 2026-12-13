@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -266,10 +267,41 @@ func checkSameOriginCSRF(r *http.Request) bool {
 	return true
 }
 
+// wantsHTML reports whether the caller is a browser that prefers an HTML page
+// over JSON (an explicit text/html entry in Accept; "*/*" alone means API client).
+func wantsHTML(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+}
+
+// writeHumanApprovalRequired answers a human-gated request that lacks a human
+// session: friendly HTML with the exact command for browsers, JSON for APIs.
+func writeHumanApprovalRequired(w http.ResponseWriter, r *http.Request) {
+	if !wantsHTML(r) {
+		writeError(w, http.StatusForbidden, "human_approval_required", "human browser session required; run 'flapboard auth browser' on the host")
+		return
+	}
+	cmd := "flapboard auth browser --url " + requestOrigin(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write([]byte(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Flapboard: prove you are a human</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem; line-height: 1.5;">
+  <h1>Beep boop? Not so fast.</h1>
+  <p>This button is for humans only, and this browser has not shown it is one yet. Nothing was changed.</p>
+  <p>On the host machine, run this once to sign this browser in:</p>
+  <pre><code>` + html.EscapeString(cmd) + `</code></pre>
+  <p>Open the link it prints, then go back and click again. The sign-in lasts a long time.</p>
+  <p><a href="/outbox">Back to Outbox</a></p>
+</body>
+</html>`))
+}
+
 func (s *Server) requireHumanApproval(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.hasValidHumanSession(r) {
-			writeError(w, http.StatusForbidden, "human_approval_required", "human browser session required; run 'flapboard auth browser' on the host")
+			writeHumanApprovalRequired(w, r)
 			return
 		}
 		if !checkSameOriginCSRF(r) {

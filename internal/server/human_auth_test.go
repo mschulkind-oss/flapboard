@@ -767,3 +767,155 @@ func TestWebUIHumanAuthStatusBadge(t *testing.T) {
 		})
 	}
 }
+
+func TestHumanApprovalRequiredHTMLForBrowserAndJSONForAPI(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+	h, err := hub.New(&config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens: []config.TokenEntry{
+			{Name: "agent", Value: "agent-tok"},
+		},
+		GitHubUpstream: config.GitHubUpstreamConfig{Enabled: true},
+	}, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	_, _, _ = h.AdoptProject(hub.AdoptProjectInput{
+		Slug:        "ext-lib",
+		Type:        model.BoardTypeExternal,
+		Repo:        "owner/ext-lib",
+		DisplayName: "ext-lib",
+	})
+	tk, _, _ := h.CreateTicket(hub.CreateTicketInput{
+		Project: "ext-lib",
+		Kind:    "bug",
+		Title:   "Browser 403 test",
+		Actor:   "project:ext-lib/agent",
+	})
+
+	routes := []struct {
+		method string
+		path   string
+		body   string
+		ct     string
+	}{
+		{http.MethodPost, "/ui/outbox/tickets/" + tk.DisplayID() + "/admit", "", "application/x-www-form-urlencoded"},
+		{http.MethodPost, "/ui/outbox/" + tk.DisplayID() + "/c1/approve", "", "application/x-www-form-urlencoded"},
+		{http.MethodPost, "/ui/github/enable", "redirect=/sidings", "application/x-www-form-urlencoded"},
+		{http.MethodPost, "/v1/tickets/" + tk.DisplayID() + "/upstream", `{"approved_by":"human:matt"}`, "application/json"},
+	}
+
+	// Browser requests (Accept: text/html) get friendly HTML 403 with exact --url <origin>.
+	for _, rt := range routes {
+		for _, tc := range []struct {
+			name       string
+			host       string
+			proto      string
+			accept     string
+			wantOrigin string
+		}{
+			{
+				name:       "default test server origin",
+				accept:     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+				wantOrigin: ts.URL,
+			},
+			{
+				name:       "localhost origin",
+				host:       "localhost:8311",
+				accept:     "text/html",
+				wantOrigin: "http://localhost:8311",
+			},
+			{
+				name:       "https via X-Forwarded-Proto",
+				host:       "localhost:8443",
+				proto:      "https",
+				accept:     "text/html",
+				wantOrigin: "https://localhost:8443",
+			},
+		} {
+			req, err := http.NewRequest(rt.method, ts.URL+rt.path, bytes.NewBufferString(rt.body))
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Set("Content-Type", rt.ct)
+			req.Header.Set("Accept", tc.accept)
+			if tc.host != "" {
+				req.Host = tc.host
+			}
+			if tc.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.proto)
+			}
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Fatalf("%s %s (%s): %v", rt.method, rt.path, tc.name, err)
+			}
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s %s (%s) status = %d, want 403", rt.method, rt.path, tc.name, resp.StatusCode)
+			}
+			if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+				t.Fatalf("%s %s (%s) Content-Type = %q, want text/html", rt.method, rt.path, tc.name, ct)
+			}
+			wantCmd := "flapboard auth browser --url " + tc.wantOrigin
+			if !strings.Contains(string(bodyBytes), wantCmd) {
+				t.Fatalf("%s %s (%s) body missing %q:\n%s", rt.method, rt.path, tc.name, wantCmd, string(bodyBytes))
+			}
+		}
+	}
+
+	// JSON API callers (without Accept: text/html) still receive JSON 403 human_approval_required.
+	for _, rt := range routes {
+		for _, accept := range []string{"", "application/json", "*/*"} {
+			req, err := http.NewRequest(rt.method, ts.URL+rt.path, bytes.NewBufferString(rt.body))
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Set("Content-Type", rt.ct)
+			req.Header.Set("Authorization", "Bearer agent-tok")
+			if accept != "" {
+				req.Header.Set("Accept", accept)
+			}
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Fatalf("%s %s (accept=%q): %v", rt.method, rt.path, accept, err)
+			}
+			var payload map[string]any
+			decodeErr := json.NewDecoder(resp.Body).Decode(&payload)
+			_ = resp.Body.Close()
+
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s %s (accept=%q) status = %d, want 403", rt.method, rt.path, accept, resp.StatusCode)
+			}
+			if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+				t.Fatalf("%s %s (accept=%q) Content-Type = %q, want application/json", rt.method, rt.path, accept, ct)
+			}
+			if decodeErr != nil || payload["code"] != "human_approval_required" {
+				t.Fatalf("%s %s (accept=%q) payload = %v (err=%v), want code=human_approval_required", rt.method, rt.path, accept, payload, decodeErr)
+			}
+		}
+	}
+}
