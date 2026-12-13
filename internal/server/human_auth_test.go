@@ -637,3 +637,133 @@ func TestCheckSameOriginCSRF(t *testing.T) {
 		})
 	}
 }
+
+func TestWebUIHumanAuthStatusBadge(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+	h, err := hub.New(&config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   []config.TokenEntry{{Name: "test", Value: "agent-tok"}},
+	}, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	tk, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Actor: "human",
+		Title: "Badge test ticket",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	srv, err := New(h, Options{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	pages := []string{
+		"/",
+		"/tickets/" + tk.ID,
+		"/outbox",
+		"/sidings",
+		"/surveys",
+		"/feedback",
+	}
+
+	wantHint := "flapboard auth browser --url " + ts.URL
+
+	// 1. Unverified browser requests show "Allegedly a Bot (unverified)" and exact --url origin hint.
+	for _, path := range pages {
+		t.Run("unverified"+path, func(t *testing.T) {
+			resp, err := ts.Client().Get(ts.URL + path)
+			if err != nil {
+				t.Fatalf("GET %s: %v", path, err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read body %s: %v", path, err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200", path, resp.StatusCode)
+			}
+			htmlStr := string(body)
+			if !strings.Contains(htmlStr, "Allegedly a Bot (unverified)") {
+				t.Fatalf("GET %s missing unverified badge", path)
+			}
+			if !strings.Contains(htmlStr, wantHint) {
+				t.Fatalf("GET %s missing %q hint", path, wantHint)
+			}
+			if strings.Contains(htmlStr, "Certified Human") {
+				t.Fatalf("GET %s unexpectedly rendered Certified Human without session cookie", path)
+			}
+		})
+	}
+
+	// 2. Forwarded origin headers are reflected in the --url hint.
+	t.Run("forwarded_origin", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/outbox", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "flapboard.example.test:8443")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET /outbox forwarded: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		wantFwd := "flapboard auth browser --url https://flapboard.example.test:8443"
+		if !strings.Contains(string(body), wantFwd) {
+			t.Fatalf("forwarded GET /outbox missing %q", wantFwd)
+		}
+	})
+
+	// 3. Verified human session cookie renders "Certified Human" across all six pages.
+	humanClient := mintHumanSessionClient(t, ts, srv)
+	for _, path := range pages {
+		t.Run("verified"+path, func(t *testing.T) {
+			resp, err := humanClient.Get(ts.URL + path)
+			if err != nil {
+				t.Fatalf("GET %s with human cookie: %v", path, err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read body %s: %v", path, err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s with human cookie = %d, want 200", path, resp.StatusCode)
+			}
+			htmlStr := string(body)
+			if !strings.Contains(htmlStr, "Certified Human") {
+				t.Fatalf("GET %s with human cookie missing Certified Human badge", path)
+			}
+			if strings.Contains(htmlStr, "Allegedly a Bot (unverified)") {
+				t.Fatalf("GET %s with human cookie unexpectedly rendered unverified badge", path)
+			}
+			if strings.Contains(htmlStr, "flapboard auth browser --url") {
+				t.Fatalf("GET %s with human cookie unexpectedly rendered --url auth hint", path)
+			}
+		})
+	}
+}

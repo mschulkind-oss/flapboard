@@ -1835,6 +1835,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	sidebar, bySlug := s.web.BuildSidebar(managedSummaries, outgoingCounts, proj)
 	sidebar.ActiveSurveyCount = len(activeSurveyTickets)
 	sidebar.OutboxCount = s.outboxCount()
+	s.applyHumanAuthSidebar(&sidebar, r)
 	extSummary, _ := s.hub.ExternalSummary()
 	projects, _ := s.hub.ListProjects()
 	kinds := s.hub.AllowedKinds(proj)
@@ -2031,8 +2032,12 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 	}
 	fallbackURL := githubsync.PrefilledIssueURL(fallbackRepo, "", "")
 
+	var extSidebar web.SidebarData
+	s.applyHumanAuthSidebar(&extSidebar, r)
+
 	var buf bytes.Buffer
 	if err := s.web.RenderExternal(&buf, web.ExternalData{
+		Sidebar:            extSidebar,
 		Sources:            sources,
 		SelectedSource:     source,
 		SelectedStatus:     status,
@@ -2095,13 +2100,15 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderTicketDetail(&buf, t, comments, summaries, outgoingCounts, web.TicketRenderOptions{
-		ActiveSurveyCount: activeSurveyCount,
-		OutboxCount:       s.outboxCount(),
-		Followups:         followups,
-		FromSurvey:        fromSurvey,
-		DependsOnRefs:     dependsOnRefs,
-		BlocksRefs:        blocksRefs,
-		GitHubStatus:      &ghStatus,
+		ActiveSurveyCount:  activeSurveyCount,
+		OutboxCount:        s.outboxCount(),
+		Followups:          followups,
+		FromSurvey:         fromSurvey,
+		DependsOnRefs:      dependsOnRefs,
+		BlocksRefs:         blocksRefs,
+		GitHubStatus:       &ghStatus,
+		HumanAuthenticated: s.hasValidHumanSession(r),
+		HumanAuthOrigin:    requestOrigin(r),
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -2204,6 +2211,7 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 	sidebar.SurveysActive = true
 	sidebar.ActiveSurveyCount = activeCount
 	sidebar.OutboxCount = s.outboxCount()
+	s.applyHumanAuthSidebar(&sidebar, r)
 
 	dbDur := time.Since(tDB)
 
@@ -2380,13 +2388,14 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	sidebar.OutboxActive = true
 	sidebar.OutboxCount = len(items)
 	sidebar.ActiveSurveyCount = activeSurveyCount
+	s.applyHumanAuthSidebar(&sidebar, r)
 
 	dbDur := time.Since(tDB)
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderOutbox(&buf, web.OutboxData{
 		Sidebar:            sidebar,
-		HumanAuthenticated: s.hasValidHumanSession(r),
+		HumanAuthenticated: sidebar.HumanAuthenticated,
 		Items:              items,
 		QuarantinedItems:   quarantinedItems,
 		BuildApprovalItems: buildApprovalItems,
@@ -2728,6 +2737,7 @@ func (s *Server) handleWebFeedback(w http.ResponseWriter, r *http.Request) {
 	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
 	sidebar.ActiveSurveyCount = activeSurveyCount
 	sidebar.OutboxCount = s.outboxCount()
+	s.applyHumanAuthSidebar(&sidebar, r)
 	extSummary, _ := s.hub.ExternalSummary()
 
 	defaultTitle := strings.TrimSpace(r.URL.Query().Get("title"))
@@ -3322,4 +3332,38 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 		"code":  code,
 		"error": msg,
 	})
+}
+
+func requestOrigin(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+		if first, _, _ := strings.Cut(proto, ","); strings.TrimSpace(first) != "" {
+			scheme = strings.ToLower(strings.TrimSpace(first))
+		}
+	} else if r.URL != nil && r.URL.Scheme != "" {
+		scheme = strings.ToLower(r.URL.Scheme)
+	}
+	host := strings.TrimSpace(r.Host)
+	if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" {
+		if first, _, _ := strings.Cut(fwdHost, ","); strings.TrimSpace(first) != "" {
+			host = strings.TrimSpace(first)
+		}
+	}
+	if host == "" && r.URL != nil {
+		host = strings.TrimSpace(r.URL.Host)
+	}
+	if host == "" {
+		return ""
+	}
+	return scheme + "://" + host
+}
+
+func (s *Server) applyHumanAuthSidebar(sb *web.SidebarData, r *http.Request) {
+	sb.HumanAuthenticated = s.hasValidHumanSession(r)
+	sb.HumanAuthOrigin = requestOrigin(r)
 }

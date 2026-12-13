@@ -43,6 +43,7 @@
       {{if .ReadOnly}}<span class="badge ro-badge">READ-ONLY</span>{{end}}
     </div>
     <div class="topbar-right">
+      {{humanAuthBadge .Sidebar}}
       <a href="/" class="btn btn-muted">← Concourse</a>
       <a href="/feedback" class="btn btn-muted">Send Feedback</a>
       <button type="button" id="theme-toggle" class="theme-btn" title="Switch theme (Auto / Light / Dark)">

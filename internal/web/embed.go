@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"html"
 	"html/template"
 	"io"
 	"math"
@@ -60,16 +61,18 @@ type ContextItem struct {
 
 // SidebarData feeds the persistent left project navigation rail on board and ticket pages.
 type SidebarData struct {
-	InboxItem         *ProjectNavItem
-	AdoptedProjects   []ProjectNavItem
-	AllOpenCount      int
-	AllTotalCount     int
-	ActiveSurveyCount int
-	OutboxCount       int
-	SurveysActive     bool
-	OutboxActive      bool
-	SelectedProj      string
-	VantageActive     bool
+	InboxItem          *ProjectNavItem
+	AdoptedProjects    []ProjectNavItem
+	AllOpenCount       int
+	AllTotalCount      int
+	ActiveSurveyCount  int
+	OutboxCount        int
+	SurveysActive      bool
+	OutboxActive       bool
+	SelectedProj       string
+	VantageActive      bool
+	HumanAuthenticated bool
+	HumanAuthOrigin    string
 }
 
 // SparkPoint is a single serialized coordinate for interactive hover scrubbing on a sparkline.
@@ -279,6 +282,7 @@ type BoardFilterURLs struct {
 
 // ExternalData is the template model for GET /external (walled-off external feedback shelf).
 type ExternalData struct {
+	Sidebar            SidebarData
 	Sources            []model.ProjectSummary
 	SelectedSource     string
 	SelectedStatus     string
@@ -488,13 +492,15 @@ type UpstreamCommentOption struct {
 
 // TicketRenderOptions supplies optional cross-ticket survey and dependency metadata to RenderTicketDetail.
 type TicketRenderOptions struct {
-	ActiveSurveyCount int
-	OutboxCount       int
-	Followups         []model.Ticket
-	FromSurvey        *model.Ticket
-	DependsOnRefs     []model.DependencyRef
-	BlocksRefs        []model.DependencyRef
-	GitHubStatus      *githubsync.GitHubStatus
+	ActiveSurveyCount  int
+	OutboxCount        int
+	Followups          []model.Ticket
+	FromSurvey         *model.Ticket
+	DependsOnRefs      []model.DependencyRef
+	BlocksRefs         []model.DependencyRef
+	GitHubStatus       *githubsync.GitHubStatus
+	HumanAuthenticated bool
+	HumanAuthOrigin    string
 }
 
 // TicketPageData is the template model for GET /tickets/{id}.
@@ -600,6 +606,7 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 			"displayReporter":  displayReporter,
 			"reporterTitle":    reporterTitle,
 			"externalShortRef": externalShortRef,
+			"humanAuthBadge":   renderHumanAuthBadge,
 		},
 	}
 	for _, opt := range opts {
@@ -792,6 +799,8 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 	sb, bySlug := r.BuildSidebar(summaries, outgoing, t.Project)
 	sb.ActiveSurveyCount = opts.ActiveSurveyCount
 	sb.OutboxCount = opts.OutboxCount
+	sb.HumanAuthenticated = opts.HumanAuthenticated
+	sb.HumanAuthOrigin = opts.HumanAuthOrigin
 	projInfo := bySlug[t.Project]
 
 	var repo string
@@ -1264,4 +1273,19 @@ func describeFeedbackStyle(raw string) (string, string) {
 		}
 		return strings.Join(parts, " "), fmt.Sprintf("Custom project preference (%s) guiding agents and humans on what details to include when filing tickets.", raw)
 	}
+}
+
+func renderHumanAuthBadge(sb SidebarData) template.HTML {
+	if sb.HumanAuthenticated {
+		return template.HTML(`<span class="human-auth-badge human-verified" title="Valid host-signed human browser session">Certified Human</span>`)
+	}
+	cmd := "flapboard auth browser"
+	if origin := strings.TrimSpace(sb.HumanAuthOrigin); origin != "" {
+		cmd += " --url " + origin
+	}
+	escapedCmd := html.EscapeString(cmd)
+	return template.HTML(fmt.Sprintf(
+		`<details class="human-auth-badge human-unverified"><summary class="human-auth-summary" title="Human approval locked — click for unlock command">Allegedly a Bot (unverified)</summary><div class="human-auth-hint"><p>Human approvals require a host-signed session cookie. Run on the host:</p><code>%s</code></div></details>`,
+		escapedCmd,
+	))
 }
