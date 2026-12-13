@@ -20,12 +20,15 @@ const (
 	StateAwaitingOutbox        State = "awaiting_outbox"
 	StateCleared               State = "cleared"
 	StateDeclined              State = "declined"
+	StateReviewReady           State = "review_ready"
+	StateWaitingAuthor         State = "waiting_author"
+	StateOutboxPending         State = "outbox_pending"
 )
 
 // Valid reports whether s is a declared state.
 func (s State) Valid() bool {
 	switch s {
-	case StateInboundReceived, StateQuarantined, StateTriaging, StateAwaitingBuildApproval, StateBuilding, StateAwaitingOutbox, StateCleared, StateDeclined:
+	case StateInboundReceived, StateQuarantined, StateTriaging, StateAwaitingBuildApproval, StateBuilding, StateAwaitingOutbox, StateCleared, StateDeclined, StateReviewReady, StateWaitingAuthor, StateOutboxPending:
 		return true
 	default:
 		return false
@@ -46,20 +49,25 @@ func (s State) IsTerminal() bool {
 type Event string
 
 const (
-	EventIngest         Event = "ingest"
-	EventAdmit          Event = "admit"
-	EventTriageComplete Event = "triage_complete"
-	EventApproveBuild   Event = "approve_build"
-	EventDecline        Event = "decline"
-	EventBuildPushed    Event = "build_pushed"
-	EventPublishOutbox  Event = "publish_outbox"
-	EventSkipOutbox     Event = "skip_outbox"
+	EventIngest          Event = "ingest"
+	EventAdmit           Event = "admit"
+	EventTriageComplete  Event = "triage_complete"
+	EventApproveBuild    Event = "approve_build"
+	EventDecline         Event = "decline"
+	EventBuildPushed     Event = "build_pushed"
+	EventPublishOutbox   Event = "publish_outbox"
+	EventSkipOutbox      Event = "skip_outbox"
+	EventPrEvaluate      Event = "pr_evaluate"
+	EventPrProposeAction Event = "pr_propose_action"
+	EventHeadShaChanged  Event = "head_sha_changed"
+	EventPrApproveAction Event = "pr_approve_action"
+	EventPrRejectAction  Event = "pr_reject_action"
 )
 
 // Valid reports whether e is a declared event.
 func (e Event) Valid() bool {
 	switch e {
-	case EventIngest, EventAdmit, EventTriageComplete, EventApproveBuild, EventDecline, EventBuildPushed, EventPublishOutbox, EventSkipOutbox:
+	case EventIngest, EventAdmit, EventTriageComplete, EventApproveBuild, EventDecline, EventBuildPushed, EventPublishOutbox, EventSkipOutbox, EventPrEvaluate, EventPrProposeAction, EventHeadShaChanged, EventPrApproveAction, EventPrRejectAction:
 		return true
 	default:
 		return false
@@ -144,6 +152,63 @@ type SkipOutboxOutput struct {
 	NextState string
 }
 
+type PrEvaluateInput struct {
+	TicketID         string
+	HeadSHA          string
+	CIStatus         string
+	Draft            bool
+	ChangesRequested bool
+}
+
+type PrEvaluateOutput struct {
+	NextState string
+}
+
+type PrProposeActionInput struct {
+	TicketID   string
+	ActionID   string
+	ActionType string
+	HeadSHA    string
+}
+
+type PrProposeActionOutput struct {
+	NextState string
+}
+
+type HeadShaChangedInput struct {
+	TicketID   string
+	OldHeadSHA string
+	NewHeadSHA string
+}
+
+type HeadShaChangedOutput struct {
+	NextState string
+}
+
+type PrApproveActionInput struct {
+	TicketID      string
+	ActionID      string
+	ActionType    string
+	HeadSHA       string
+	HumanActor    string
+	CloseExternal bool
+}
+
+type PrApproveActionOutput struct {
+	NextState string
+}
+
+type PrRejectActionInput struct {
+	TicketID   string
+	ActionID   string
+	HumanActor string
+	Reason     string
+}
+
+type PrRejectActionOutput struct {
+	NextState string
+}
+
 // ErrUndeclaredTransition is returned when no declared transition or guard matches (state, event).
 var ErrUndeclaredTransition = errors.New("undeclared transition")
 
@@ -180,6 +245,10 @@ type Handlers interface {
 	RequiresBuildApproval(ctx context.Context, in TriageCompleteInput) (bool, error)
 	RequiresOutboxApproval(ctx context.Context, in BuildPushedInput) (bool, error)
 	IsAutoOutboxAllowed(ctx context.Context, in BuildPushedInput) (bool, error)
+	IsPRReviewReady(ctx context.Context, in PrEvaluateInput) (bool, error)
+	IsPRWaitingAuthor(ctx context.Context, in PrEvaluateInput) (bool, error)
+	KeepsPRActive(ctx context.Context, in PrApproveActionInput) (bool, error)
+	ClosesPR(ctx context.Context, in PrApproveActionInput) (bool, error)
 	AdmitToTriage(ctx context.Context, in IngestInput) (IngestOutput, error)
 	QuarantineTicket(ctx context.Context, in IngestInput) (IngestOutput, error)
 	HumanAdmitToTriage(ctx context.Context, in AdmitInput) (AdmitOutput, error)
@@ -192,6 +261,15 @@ type Handlers interface {
 	AutoPublishAndClear(ctx context.Context, in BuildPushedInput) (BuildPushedOutput, error)
 	HumanPublishAndClear(ctx context.Context, in PublishOutboxInput) (PublishOutboxOutput, error)
 	DismissOutboxAndClear(ctx context.Context, in SkipOutboxInput) (SkipOutboxOutput, error)
+	MarkPRReviewReady(ctx context.Context, in PrEvaluateInput) (PrEvaluateOutput, error)
+	MarkPRWaitingAuthor(ctx context.Context, in PrEvaluateInput) (PrEvaluateOutput, error)
+	QueuePRActionOutbox(ctx context.Context, in PrProposeActionInput) (PrProposeActionOutput, error)
+	StalePRActionsOnPush(ctx context.Context, in HeadShaChangedInput) (HeadShaChangedOutput, error)
+	RequeuePRReviewOnPush(ctx context.Context, in HeadShaChangedInput) (HeadShaChangedOutput, error)
+	ResetPRToTriagingOnPush(ctx context.Context, in HeadShaChangedInput) (HeadShaChangedOutput, error)
+	ExecutePRActionAndContinue(ctx context.Context, in PrApproveActionInput) (PrApproveActionOutput, error)
+	ExecutePRActionAndClear(ctx context.Context, in PrApproveActionInput) (PrApproveActionOutput, error)
+	RejectPRActionOutbox(ctx context.Context, in PrRejectActionInput) (PrRejectActionOutput, error)
 }
 
 func asIngestInput(input any) (IngestInput, error) {
@@ -330,6 +408,91 @@ func asSkipOutboxInput(input any) (SkipOutboxInput, error) {
 	}
 }
 
+func asPrEvaluateInput(input any) (PrEvaluateInput, error) {
+	if input == nil {
+		return PrEvaluateInput{}, nil
+	}
+	switch v := input.(type) {
+	case PrEvaluateInput:
+		return v, nil
+	case *PrEvaluateInput:
+		if v == nil {
+			return PrEvaluateInput{}, nil
+		}
+		return *v, nil
+	default:
+		return PrEvaluateInput{}, fmt.Errorf("event %q expects PrEvaluateInput, got %T", EventPrEvaluate, input)
+	}
+}
+
+func asPrProposeActionInput(input any) (PrProposeActionInput, error) {
+	if input == nil {
+		return PrProposeActionInput{}, nil
+	}
+	switch v := input.(type) {
+	case PrProposeActionInput:
+		return v, nil
+	case *PrProposeActionInput:
+		if v == nil {
+			return PrProposeActionInput{}, nil
+		}
+		return *v, nil
+	default:
+		return PrProposeActionInput{}, fmt.Errorf("event %q expects PrProposeActionInput, got %T", EventPrProposeAction, input)
+	}
+}
+
+func asHeadShaChangedInput(input any) (HeadShaChangedInput, error) {
+	if input == nil {
+		return HeadShaChangedInput{}, nil
+	}
+	switch v := input.(type) {
+	case HeadShaChangedInput:
+		return v, nil
+	case *HeadShaChangedInput:
+		if v == nil {
+			return HeadShaChangedInput{}, nil
+		}
+		return *v, nil
+	default:
+		return HeadShaChangedInput{}, fmt.Errorf("event %q expects HeadShaChangedInput, got %T", EventHeadShaChanged, input)
+	}
+}
+
+func asPrApproveActionInput(input any) (PrApproveActionInput, error) {
+	if input == nil {
+		return PrApproveActionInput{}, nil
+	}
+	switch v := input.(type) {
+	case PrApproveActionInput:
+		return v, nil
+	case *PrApproveActionInput:
+		if v == nil {
+			return PrApproveActionInput{}, nil
+		}
+		return *v, nil
+	default:
+		return PrApproveActionInput{}, fmt.Errorf("event %q expects PrApproveActionInput, got %T", EventPrApproveAction, input)
+	}
+}
+
+func asPrRejectActionInput(input any) (PrRejectActionInput, error) {
+	if input == nil {
+		return PrRejectActionInput{}, nil
+	}
+	switch v := input.(type) {
+	case PrRejectActionInput:
+		return v, nil
+	case *PrRejectActionInput:
+		if v == nil {
+			return PrRejectActionInput{}, nil
+		}
+		return *v, nil
+	default:
+		return PrRejectActionInput{}, fmt.Errorf("event %q expects PrRejectActionInput, got %T", EventPrRejectAction, input)
+	}
+}
+
 // Step evaluates declared guards and executes the matching transition for (state, event).
 func Step(ctx context.Context, state State, event Event, input any, h Handlers) (TransitionResult, error) {
 	if h == nil {
@@ -410,6 +573,39 @@ func Step(ctx context.Context, state State, event Event, input any, h Handlers) 
 				}
 				return TransitionResult{From: state, Event: event, To: StateAwaitingBuildApproval, Guard: "RequiresBuildApproval", Effect: "QueueBuildApproval", Actor: "agent", Output: out}, nil
 			}
+		case EventPrEvaluate:
+			in, err := asPrEvaluateInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			if ok, err := h.IsPRReviewReady(ctx, in); err != nil {
+				return TransitionResult{}, err
+			} else if ok {
+				out, err := h.MarkPRReviewReady(ctx, in)
+				if err != nil {
+					return TransitionResult{}, err
+				}
+				return TransitionResult{From: state, Event: event, To: StateReviewReady, Guard: "IsPRReviewReady", Effect: "MarkPRReviewReady", Actor: "poller", Output: out}, nil
+			}
+			if ok, err := h.IsPRWaitingAuthor(ctx, in); err != nil {
+				return TransitionResult{}, err
+			} else if ok {
+				out, err := h.MarkPRWaitingAuthor(ctx, in)
+				if err != nil {
+					return TransitionResult{}, err
+				}
+				return TransitionResult{From: state, Event: event, To: StateWaitingAuthor, Guard: "IsPRWaitingAuthor", Effect: "MarkPRWaitingAuthor", Actor: "poller", Output: out}, nil
+			}
+		case EventPrProposeAction:
+			in, err := asPrProposeActionInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			out, err := h.QueuePRActionOutbox(ctx, in)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			return TransitionResult{From: state, Event: event, To: StateOutboxPending, Guard: "", Effect: "QueuePRActionOutbox", Actor: "agent", Output: out}, nil
 		}
 	case StateAwaitingBuildApproval:
 		switch event {
@@ -482,6 +678,98 @@ func Step(ctx context.Context, state State, event Event, input any, h Handlers) 
 				return TransitionResult{}, err
 			}
 			return TransitionResult{From: state, Event: event, To: StateCleared, Guard: "", Effect: "DismissOutboxAndClear", Actor: "human", Output: out}, nil
+		}
+	case StateReviewReady:
+		switch event {
+		case EventPrProposeAction:
+			in, err := asPrProposeActionInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			out, err := h.QueuePRActionOutbox(ctx, in)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			return TransitionResult{From: state, Event: event, To: StateOutboxPending, Guard: "", Effect: "QueuePRActionOutbox", Actor: "agent", Output: out}, nil
+		case EventHeadShaChanged:
+			in, err := asHeadShaChangedInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			out, err := h.RequeuePRReviewOnPush(ctx, in)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			return TransitionResult{From: state, Event: event, To: StateWaitingAuthor, Guard: "", Effect: "RequeuePRReviewOnPush", Actor: "poller", Output: out}, nil
+		}
+	case StateWaitingAuthor:
+		switch event {
+		case EventPrProposeAction:
+			in, err := asPrProposeActionInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			out, err := h.QueuePRActionOutbox(ctx, in)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			return TransitionResult{From: state, Event: event, To: StateOutboxPending, Guard: "", Effect: "QueuePRActionOutbox", Actor: "agent", Output: out}, nil
+		case EventHeadShaChanged:
+			in, err := asHeadShaChangedInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			out, err := h.ResetPRToTriagingOnPush(ctx, in)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			return TransitionResult{From: state, Event: event, To: StateTriaging, Guard: "", Effect: "ResetPRToTriagingOnPush", Actor: "poller", Output: out}, nil
+		}
+	case StateOutboxPending:
+		switch event {
+		case EventHeadShaChanged:
+			in, err := asHeadShaChangedInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			out, err := h.StalePRActionsOnPush(ctx, in)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			return TransitionResult{From: state, Event: event, To: StateWaitingAuthor, Guard: "", Effect: "StalePRActionsOnPush", Actor: "poller", Output: out}, nil
+		case EventPrApproveAction:
+			in, err := asPrApproveActionInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			if ok, err := h.KeepsPRActive(ctx, in); err != nil {
+				return TransitionResult{}, err
+			} else if ok {
+				out, err := h.ExecutePRActionAndContinue(ctx, in)
+				if err != nil {
+					return TransitionResult{}, err
+				}
+				return TransitionResult{From: state, Event: event, To: StateTriaging, Guard: "KeepsPRActive", Effect: "ExecutePRActionAndContinue", Actor: "human", Output: out}, nil
+			}
+			if ok, err := h.ClosesPR(ctx, in); err != nil {
+				return TransitionResult{}, err
+			} else if ok {
+				out, err := h.ExecutePRActionAndClear(ctx, in)
+				if err != nil {
+					return TransitionResult{}, err
+				}
+				return TransitionResult{From: state, Event: event, To: StateCleared, Guard: "ClosesPR", Effect: "ExecutePRActionAndClear", Actor: "human", Output: out}, nil
+			}
+		case EventPrRejectAction:
+			in, err := asPrRejectActionInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			out, err := h.RejectPRActionOutbox(ctx, in)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			return TransitionResult{From: state, Event: event, To: StateReviewReady, Guard: "", Effect: "RejectPRActionOutbox", Actor: "human", Output: out}, nil
 		}
 	}
 	return TransitionResult{}, &UndeclaredTransitionError{State: state, Event: event}

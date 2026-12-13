@@ -34,6 +34,16 @@ state cleared terminal
 state declined terminal
   rationale: Ticket was rejected or declined by a human (with optional public explanation published).
 
+state review_ready
+  rationale: PR has passing CI (and is not draft), ready for agent review or outbound PR action proposal.
+
+state waiting_author
+  rationale: PR is waiting on author action (failing CI, changes requested, or invalidated outbox after head_sha change).
+
+state outbox_pending human_wait
+  owner human
+  rationale: Agent-proposed SHA-pinned PR action (reply, review, merge, close, approve CI, or create PR) awaiting human approval in /outbox.
+
 event ingest
   input  { TicketID string, Author string, Trusted bool }
   output { NextState string }
@@ -73,6 +83,31 @@ event skip_outbox
   input  { TicketID string, HumanActor string, Reason string }
   output { NextState string }
   rationale: Human explicitly dismisses the outbound reply requirement so the ticket can clear locally.
+
+event pr_evaluate
+  input  { TicketID string, HeadSHA string, CIStatus string, Draft bool, ChangesRequested bool }
+  output { NextState string }
+  rationale: Evaluate whether an active PR is ready for review/merge or waiting on author (CI failure, draft, or changes requested).
+
+event pr_propose_action
+  input  { TicketID string, ActionID string, ActionType string, HeadSHA string }
+  output { NextState string }
+  rationale: Agent proposes a SHA-pinned outbound PR action in /outbox for human approval.
+
+event head_sha_changed
+  input  { TicketID string, OldHeadSHA string, NewHeadSHA string }
+  output { NextState string }
+  rationale: Poller detected a new commit on the PR branch; invalidates pending SHA-pinned outbox actions and wakes watchers.
+
+event pr_approve_action
+  input  { TicketID string, ActionID string, ActionType string, HeadSHA string, HumanActor string, CloseExternal bool }
+  output { NextState string }
+  rationale: Human approves a pending PR action in /outbox; either returns PR to active tracking or clears it on merge/close.
+
+event pr_reject_action
+  input  { TicketID string, ActionID string, HumanActor string, Reason string }
+  output { NextState string }
+  rationale: Human rejects a pending PR action in /outbox, returning the PR to review_ready.
 
 subsystem inbound
   rationale: Gate 1 (inbound quarantine) and Gate 2 (read-only classification).
@@ -136,3 +171,59 @@ subsystem outbound_gate
   from awaiting_outbox on skip_outbox -> cleared
     effect DismissOutboxAndClear
     actor  human
+
+subsystem pr_lifecycle
+  rationale: Transactional PR lifecycle with head_sha pinning and /outbox human gates.
+
+  from triaging on pr_evaluate -> review_ready
+    guard  IsPRReviewReady
+    effect MarkPRReviewReady
+    actor  poller
+
+  from triaging on pr_evaluate -> waiting_author
+    guard  IsPRWaitingAuthor
+    effect MarkPRWaitingAuthor
+    actor  poller
+
+  from review_ready on pr_propose_action -> outbox_pending
+    effect QueuePRActionOutbox
+    actor  agent
+
+  from triaging on pr_propose_action -> outbox_pending
+    effect QueuePRActionOutbox
+    actor  agent
+
+  from waiting_author on pr_propose_action -> outbox_pending
+    effect QueuePRActionOutbox
+    actor  agent
+
+  from outbox_pending on head_sha_changed -> waiting_author
+    witness "head_sha_changed"
+    effect  StalePRActionsOnPush
+    actor   poller
+
+  from review_ready on head_sha_changed -> waiting_author
+    witness "head_sha_changed"
+    effect  RequeuePRReviewOnPush
+    actor   poller
+
+  from waiting_author on head_sha_changed -> triaging
+    witness "head_sha_changed"
+    effect  ResetPRToTriagingOnPush
+    actor   poller
+
+  from outbox_pending on pr_approve_action -> triaging
+    guard   KeepsPRActive
+    witness "pr_action_executed"
+    effect  ExecutePRActionAndContinue
+    actor   human
+
+  from outbox_pending on pr_approve_action -> cleared
+    guard  ClosesPR
+    effect ExecutePRActionAndClear
+    actor  human
+
+  from outbox_pending on pr_reject_action -> review_ready
+    witness "pr_action_rejected"
+    effect  RejectPRActionOutbox
+    actor   human

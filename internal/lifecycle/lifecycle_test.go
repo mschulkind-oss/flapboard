@@ -96,6 +96,67 @@ func (s *stubHandlers) DismissOutboxAndClear(_ context.Context, _ lifecycle.Skip
 	return lifecycle.SkipOutboxOutput{NextState: string(lifecycle.StateCleared)}, nil
 }
 
+func (s *stubHandlers) IsPRReviewReady(_ context.Context, in lifecycle.PrEvaluateInput) (bool, error) {
+	return in.CIStatus == "success" && !in.Draft && !in.ChangesRequested, nil
+}
+
+func (s *stubHandlers) IsPRWaitingAuthor(_ context.Context, in lifecycle.PrEvaluateInput) (bool, error) {
+	return !(in.CIStatus == "success" && !in.Draft && !in.ChangesRequested), nil
+}
+
+func (s *stubHandlers) KeepsPRActive(_ context.Context, in lifecycle.PrApproveActionInput) (bool, error) {
+	return !in.CloseExternal, nil
+}
+
+func (s *stubHandlers) ClosesPR(_ context.Context, in lifecycle.PrApproveActionInput) (bool, error) {
+	return in.CloseExternal, nil
+}
+
+func (s *stubHandlers) MarkPRReviewReady(_ context.Context, _ lifecycle.PrEvaluateInput) (lifecycle.PrEvaluateOutput, error) {
+	s.effects = append(s.effects, "MarkPRReviewReady")
+	return lifecycle.PrEvaluateOutput{NextState: string(lifecycle.StateReviewReady)}, nil
+}
+
+func (s *stubHandlers) MarkPRWaitingAuthor(_ context.Context, _ lifecycle.PrEvaluateInput) (lifecycle.PrEvaluateOutput, error) {
+	s.effects = append(s.effects, "MarkPRWaitingAuthor")
+	return lifecycle.PrEvaluateOutput{NextState: string(lifecycle.StateWaitingAuthor)}, nil
+}
+
+func (s *stubHandlers) QueuePRActionOutbox(_ context.Context, _ lifecycle.PrProposeActionInput) (lifecycle.PrProposeActionOutput, error) {
+	s.effects = append(s.effects, "QueuePRActionOutbox")
+	return lifecycle.PrProposeActionOutput{NextState: string(lifecycle.StateOutboxPending)}, nil
+}
+
+func (s *stubHandlers) StalePRActionsOnPush(_ context.Context, _ lifecycle.HeadShaChangedInput) (lifecycle.HeadShaChangedOutput, error) {
+	s.effects = append(s.effects, "StalePRActionsOnPush")
+	return lifecycle.HeadShaChangedOutput{NextState: string(lifecycle.StateWaitingAuthor)}, nil
+}
+
+func (s *stubHandlers) RequeuePRReviewOnPush(_ context.Context, _ lifecycle.HeadShaChangedInput) (lifecycle.HeadShaChangedOutput, error) {
+	s.effects = append(s.effects, "RequeuePRReviewOnPush")
+	return lifecycle.HeadShaChangedOutput{NextState: string(lifecycle.StateWaitingAuthor)}, nil
+}
+
+func (s *stubHandlers) ResetPRToTriagingOnPush(_ context.Context, _ lifecycle.HeadShaChangedInput) (lifecycle.HeadShaChangedOutput, error) {
+	s.effects = append(s.effects, "ResetPRToTriagingOnPush")
+	return lifecycle.HeadShaChangedOutput{NextState: string(lifecycle.StateTriaging)}, nil
+}
+
+func (s *stubHandlers) ExecutePRActionAndContinue(_ context.Context, _ lifecycle.PrApproveActionInput) (lifecycle.PrApproveActionOutput, error) {
+	s.effects = append(s.effects, "ExecutePRActionAndContinue")
+	return lifecycle.PrApproveActionOutput{NextState: string(lifecycle.StateTriaging)}, nil
+}
+
+func (s *stubHandlers) ExecutePRActionAndClear(_ context.Context, _ lifecycle.PrApproveActionInput) (lifecycle.PrApproveActionOutput, error) {
+	s.effects = append(s.effects, "ExecutePRActionAndClear")
+	return lifecycle.PrApproveActionOutput{NextState: string(lifecycle.StateCleared)}, nil
+}
+
+func (s *stubHandlers) RejectPRActionOutbox(_ context.Context, _ lifecycle.PrRejectActionInput) (lifecycle.PrRejectActionOutput, error) {
+	s.effects = append(s.effects, "RejectPRActionOutbox")
+	return lifecycle.PrRejectActionOutput{NextState: string(lifecycle.StateReviewReady)}, nil
+}
+
 func TestExternalLifecycleTransitions(t *testing.T) {
 	ctx := context.Background()
 
@@ -200,4 +261,71 @@ func TestExternalLifecycleTransitions(t *testing.T) {
 			t.Fatalf("cleared admit: got err=%v, want ErrUndeclaredTransition", err)
 		}
 	})
+}
+
+func TestPRLifecycleTransitions(t *testing.T) {
+	ctx := context.Background()
+	h := &stubHandlers{}
+
+	// triaging -> review_ready -> outbox_pending -> waiting_author (on head_sha_changed) -> triaging
+	res, err := lifecycle.Step(ctx, lifecycle.StateTriaging, lifecycle.EventPrEvaluate, lifecycle.PrEvaluateInput{
+		TicketID: "PR-1",
+		HeadSHA:  "sha-1",
+		CIStatus: "success",
+		Draft:    false,
+	}, h)
+	if err != nil || res.To != lifecycle.StateReviewReady {
+		t.Fatalf("pr_evaluate ready: res=%+v err=%v", res, err)
+	}
+
+	res, err = lifecycle.Step(ctx, res.To, lifecycle.EventPrProposeAction, lifecycle.PrProposeActionInput{
+		TicketID:   "PR-1",
+		ActionID:   "PA-1",
+		ActionType: "merge",
+		HeadSHA:    "sha-1",
+	}, h)
+	if err != nil || res.To != lifecycle.StateOutboxPending {
+		t.Fatalf("pr_propose_action: res=%+v err=%v", res, err)
+	}
+
+	res, err = lifecycle.Step(ctx, res.To, lifecycle.EventHeadShaChanged, lifecycle.HeadShaChangedInput{
+		TicketID:   "PR-1",
+		OldHeadSHA: "sha-1",
+		NewHeadSHA: "sha-2",
+	}, h)
+	if err != nil || res.To != lifecycle.StateWaitingAuthor {
+		t.Fatalf("head_sha_changed from outbox_pending: res=%+v err=%v", res, err)
+	}
+
+	res, err = lifecycle.Step(ctx, res.To, lifecycle.EventHeadShaChanged, lifecycle.HeadShaChangedInput{
+		TicketID:   "PR-1",
+		OldHeadSHA: "sha-2",
+		NewHeadSHA: "sha-3",
+	}, h)
+	if err != nil || res.To != lifecycle.StateTriaging {
+		t.Fatalf("head_sha_changed from waiting_author: res=%+v err=%v", res, err)
+	}
+
+	// triaging -> waiting_author on failing CI
+	res, err = lifecycle.Step(ctx, lifecycle.StateTriaging, lifecycle.EventPrEvaluate, lifecycle.PrEvaluateInput{
+		TicketID: "PR-1",
+		HeadSHA:  "sha-3",
+		CIStatus: "failure",
+	}, h)
+	if err != nil || res.To != lifecycle.StateWaitingAuthor {
+		t.Fatalf("pr_evaluate waiting_author: res=%+v err=%v", res, err)
+	}
+
+	// outbox_pending -> cleared on approved merge
+	res, err = lifecycle.Step(ctx, lifecycle.StateOutboxPending, lifecycle.EventPrApproveAction, lifecycle.PrApproveActionInput{
+		TicketID:      "PR-1",
+		ActionID:      "PA-2",
+		ActionType:    "merge",
+		HeadSHA:       "sha-3",
+		HumanActor:    "human:matt",
+		CloseExternal: true,
+	}, h)
+	if err != nil || res.To != lifecycle.StateCleared {
+		t.Fatalf("pr_approve_action merge: res=%+v err=%v", res, err)
+	}
 }

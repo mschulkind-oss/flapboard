@@ -149,6 +149,58 @@ func (hubLifecycleHandlers) DismissOutboxAndClear(_ context.Context, _ lifecycle
 	return lifecycle.SkipOutboxOutput{NextState: string(lifecycle.StateCleared)}, nil
 }
 
+func (hubLifecycleHandlers) IsPRReviewReady(_ context.Context, in lifecycle.PrEvaluateInput) (bool, error) {
+	return in.CIStatus == "success" && !in.Draft && !in.ChangesRequested, nil
+}
+
+func (hubLifecycleHandlers) IsPRWaitingAuthor(_ context.Context, in lifecycle.PrEvaluateInput) (bool, error) {
+	return !(in.CIStatus == "success" && !in.Draft && !in.ChangesRequested), nil
+}
+
+func (hubLifecycleHandlers) KeepsPRActive(_ context.Context, in lifecycle.PrApproveActionInput) (bool, error) {
+	return !in.CloseExternal, nil
+}
+
+func (hubLifecycleHandlers) ClosesPR(_ context.Context, in lifecycle.PrApproveActionInput) (bool, error) {
+	return in.CloseExternal, nil
+}
+
+func (hubLifecycleHandlers) MarkPRReviewReady(_ context.Context, _ lifecycle.PrEvaluateInput) (lifecycle.PrEvaluateOutput, error) {
+	return lifecycle.PrEvaluateOutput{NextState: string(lifecycle.StateReviewReady)}, nil
+}
+
+func (hubLifecycleHandlers) MarkPRWaitingAuthor(_ context.Context, _ lifecycle.PrEvaluateInput) (lifecycle.PrEvaluateOutput, error) {
+	return lifecycle.PrEvaluateOutput{NextState: string(lifecycle.StateWaitingAuthor)}, nil
+}
+
+func (hubLifecycleHandlers) QueuePRActionOutbox(_ context.Context, _ lifecycle.PrProposeActionInput) (lifecycle.PrProposeActionOutput, error) {
+	return lifecycle.PrProposeActionOutput{NextState: string(lifecycle.StateOutboxPending)}, nil
+}
+
+func (hubLifecycleHandlers) StalePRActionsOnPush(_ context.Context, _ lifecycle.HeadShaChangedInput) (lifecycle.HeadShaChangedOutput, error) {
+	return lifecycle.HeadShaChangedOutput{NextState: string(lifecycle.StateWaitingAuthor)}, nil
+}
+
+func (hubLifecycleHandlers) RequeuePRReviewOnPush(_ context.Context, _ lifecycle.HeadShaChangedInput) (lifecycle.HeadShaChangedOutput, error) {
+	return lifecycle.HeadShaChangedOutput{NextState: string(lifecycle.StateWaitingAuthor)}, nil
+}
+
+func (hubLifecycleHandlers) ResetPRToTriagingOnPush(_ context.Context, _ lifecycle.HeadShaChangedInput) (lifecycle.HeadShaChangedOutput, error) {
+	return lifecycle.HeadShaChangedOutput{NextState: string(lifecycle.StateTriaging)}, nil
+}
+
+func (hubLifecycleHandlers) ExecutePRActionAndContinue(_ context.Context, _ lifecycle.PrApproveActionInput) (lifecycle.PrApproveActionOutput, error) {
+	return lifecycle.PrApproveActionOutput{NextState: string(lifecycle.StateTriaging)}, nil
+}
+
+func (hubLifecycleHandlers) ExecutePRActionAndClear(_ context.Context, _ lifecycle.PrApproveActionInput) (lifecycle.PrApproveActionOutput, error) {
+	return lifecycle.PrApproveActionOutput{NextState: string(lifecycle.StateCleared)}, nil
+}
+
+func (hubLifecycleHandlers) RejectPRActionOutbox(_ context.Context, _ lifecycle.PrRejectActionInput) (lifecycle.PrRejectActionOutput, error) {
+	return lifecycle.PrRejectActionOutput{NextState: string(lifecycle.StateReviewReady)}, nil
+}
+
 func (h *Hub) transitionLifecycle(ctx context.Context, ticketID string, event lifecycle.Event, input any, actor, eventType, scopeProject string) (model.Ticket, error) {
 	if ctx == nil {
 		ctx = context.Background()
