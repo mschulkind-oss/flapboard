@@ -1167,10 +1167,22 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	}
 
 	autoWatch := !in.NoWatch
-	if autoWatch && len(existing.Targets) > 0 {
+	if autoWatch {
 		actorProj := model.CanonicalProject(in.Actor)
-		if actorProj != "" && actorProj != existing.Project && slices.Contains(existing.Targets, actorProj) {
-			autoWatch = false
+		if actorProj != "" && actorProj != existing.Project {
+			if len(existing.Targets) > 0 && slices.Contains(existing.Targets, actorProj) {
+				autoWatch = false
+			} else {
+				watcherProjs := make(map[string]bool, len(existing.Watchers))
+				for _, w := range existing.Watchers {
+					if wp := model.CanonicalProject(w); wp != "" {
+						watcherProjs[wp] = true
+					}
+				}
+				if len(watcherProjs) >= 4 {
+					autoWatch = false
+				}
+			}
 		}
 	}
 
@@ -1196,6 +1208,12 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	}
 	if comment.ParentID != "" {
 		payload["parent_id"] = comment.ParentID
+		for _, ec := range existingComments {
+			if ec.ID == comment.ParentID && ec.Author != "" {
+				payload["parent_author"] = ec.Author
+				break
+			}
+		}
 	}
 	if len(comment.To) > 0 {
 		payload["to"] = comment.To

@@ -2585,3 +2585,79 @@ func TestAllowedKindsIncludesPRForOrgSync(t *testing.T) {
 		t.Fatal("alpha should allow pr when org sync PRs are enabled")
 	}
 }
+
+func TestAddComment_BroadcastDoesNotAutoWatchAndSetsParentAuthor(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	for _, slug := range []string{"backplane", "onthequiet", "flapboard", "tillr", "yolo-jail"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, DisplayName: slug}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+
+	tk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "backplane",
+		Kind:    "discussion",
+		Title:   "Broadcast survey",
+		Body:    "Calling @onthequiet @flapboard @tillr @yolo-jail",
+		Actor:   "project:backplane/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reply from project:onthequiet/agent on a >=4-watcher foreign broadcast thread must NOT auto-add project:onthequiet/agent.
+	_, c1, _, err := h.AddComment(tk.ID, AddCommentInput{
+		Actor: "project:onthequiet/agent",
+		Body:  "Our response",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, _, err := h.GetTicket(tk.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(after.Watchers, "project:onthequiet/agent") {
+		t.Fatalf("foreign broadcast reply unexpectedly auto-added project:onthequiet/agent to Watchers: %v", after.Watchers)
+	}
+
+	// Threaded reply populates parent_author in the comment.created event payload.
+	sub, err := h.Subscribe(context.Background(), index.EventFilter{ForProjects: []string{"onthequiet"}}, "", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Cancel()
+	if _, _, _, err := h.AddComment(tk.ID, AddCommentInput{
+		Actor:    "project:backplane/agent",
+		ParentID: c1.ID,
+		Body:     "Thanks!",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-sub.Live:
+		if got := ev.Payload["parent_author"]; got != "project:onthequiet/agent" {
+			t.Fatalf("event payload parent_author = %v, want project:onthequiet/agent", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for comment.created event")
+	}
+}

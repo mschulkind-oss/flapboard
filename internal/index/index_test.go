@@ -1845,3 +1845,86 @@ func TestSchemaV15ProvenanceAndQuarantineExclusion(t *testing.T) {
 		t.Fatalf("Rebuild lost v15 fields: tk=%+v comments=%+v", rebuilt, rebuiltComments)
 	}
 }
+
+func TestEventFilterForProjects_ExplicitToNarrowing(t *testing.T) {
+	ev := model.Event{
+		Type:     "comment.created",
+		Project:  "backplane",
+		Actor:    "project:yolo-jail/agent",
+		Watchers: []string{"project:backplane", "project:yolo-jail", "project:onthequiet", "project:flapboard"},
+		Payload: map[string]any{
+			"comment_id": "c2",
+			"to":         []any{"backplane"},
+		},
+	}
+
+	if !(EventFilter{ForProjects: []string{"backplane"}}).Matches(ev) {
+		t.Fatal("owning/targeted project backplane should match")
+	}
+	if (EventFilter{ForProjects: []string{"onthequiet"}}).Matches(ev) {
+		t.Fatal("unrelated watcher onthequiet must NOT wake when comment explicitly targets to:[backplane]")
+	}
+	if (EventFilter{ForProjects: []string{"flapboard"}}).Matches(ev) {
+		t.Fatal("unrelated watcher flapboard must NOT wake when comment explicitly targets to:[backplane]")
+	}
+
+	// Direct reply to onthequiet's comment still wakes onthequiet even if to: names backplane.
+	replyEv := ev
+	replyEv.Payload = map[string]any{
+		"comment_id":    "c3",
+		"to":            []string{"backplane"},
+		"parent_author": "project:onthequiet/agent",
+	}
+	if !(EventFilter{ForProjects: []string{"onthequiet"}}).Matches(replyEv) {
+		t.Fatal("parent comment author onthequiet should wake on direct reply")
+	}
+}
+
+func TestEventFilterForProjects_BroadcastThreadNoCrossWake(t *testing.T) {
+	watchers := []string{"project:yolo-jail", "project:flapboard", "project:goldfish", "project:tillr"}
+	createdEv := model.Event{
+		Type:     "ticket.created",
+		Project:  "yolo-jail",
+		Kind:     "bug",
+		Actor:    "project:backplane/agent",
+		Watchers: watchers,
+	}
+	if !(EventFilter{ForProjects: []string{"flapboard"}}).Matches(createdEv) {
+		t.Fatal("broadcast watcher flapboard should wake on initial ticket.created")
+	}
+
+	siblingComment := model.Event{
+		Type:     "comment.created",
+		Project:  "yolo-jail",
+		Kind:     "bug",
+		Actor:    "project:tillr/agent",
+		Watchers: watchers,
+		Payload: map[string]any{
+			"comment_id": "c1",
+		},
+	}
+	if (EventFilter{ForProjects: []string{"flapboard"}}).Matches(siblingComment) {
+		t.Fatal("broadcast watcher flapboard must NOT cross-wake on unrelated sibling reply")
+	}
+	if !(EventFilter{ForProjects: []string{"yolo-jail"}}).Matches(siblingComment) {
+		t.Fatal("owning project yolo-jail must still wake on sibling reply")
+	}
+
+	targetedComment := siblingComment
+	targetedComment.Payload = map[string]any{
+		"comment_id": "c2",
+		"to":         []string{"flapboard"},
+	}
+	if !(EventFilter{ForProjects: []string{"flapboard"}}).Matches(targetedComment) {
+		t.Fatal("explicitly targeted watcher flapboard must wake")
+	}
+
+	replyToFlapboard := siblingComment
+	replyToFlapboard.Payload = map[string]any{
+		"comment_id":    "c3",
+		"parent_author": "project:flapboard/agent",
+	}
+	if !(EventFilter{ForProjects: []string{"flapboard"}}).Matches(replyToFlapboard) {
+		t.Fatal("parent author flapboard must wake on direct reply")
+	}
+}

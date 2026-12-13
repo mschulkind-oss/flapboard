@@ -81,7 +81,27 @@ func (f EventFilter) Matches(ev model.Event) bool {
 				return false
 			}
 		}
-		matched := slices.Contains(f.ForProjects, ev.Project)
+		ownerMatch := slices.Contains(f.ForProjects, ev.Project)
+		matched := ownerMatch
+		if ev.Type == "comment.created" {
+			toTargets := payloadStringSlice(ev.Payload, "to")
+			toMatch := projectsMatchAnyTarget(f.ForProjects, toTargets)
+			parentProj := model.CanonicalProject(payloadString(ev.Payload, "parent_author"))
+			parentMatch := parentProj != "" && slices.Contains(f.ForProjects, parentProj)
+			if len(toTargets) > 0 {
+				if !ownerMatch && !toMatch && !parentMatch {
+					return false
+				}
+				matched = true
+			} else if !ownerMatch && (len(ev.Targets) > 0 || distinctWatcherProjects(ev.Watchers) >= 4) {
+				if !toMatch && !parentMatch {
+					return false
+				}
+				matched = true
+			} else if toMatch || parentMatch {
+				matched = true
+			}
+		}
 		if !matched {
 			for _, w := range ev.Watchers {
 				if wp := model.CanonicalProject(w); wp != "" && slices.Contains(f.ForProjects, wp) {
@@ -703,11 +723,6 @@ func (idx *Index) MoveTicketAndEvent(oldID string, moved model.Ticket, comments 
 		return model.Event{}, err
 	}
 
-	ev.Epoch = idx.epoch
-	ev, err = appendEventTx(tx, ev)
-	if err != nil {
-		return model.Event{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return model.Event{}, err
 	}
@@ -2751,7 +2766,7 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 	// unwatched (not in Watchers and not board owner/reporter), ignore unrelated top-level peer
 	// replies — only direct threaded replies to P's comment (or explicit --to/@P in step 1) wake P.
 	isSurveyTarget := len(t.Targets) > 0 && slices.Contains(t.Targets, p) && t.Project != p && reporterProj != p
-	isBroadcastOrUnwatched := t.Project != p && reporterProj != p && ((t.Kind == "discussion" && len(watcherProjs) >= 4) || !watching)
+	isBroadcastOrUnwatched := t.Project != p && reporterProj != p && (len(watcherProjs) >= 4 || !watching)
 	if participated && !isSurveyTarget {
 		var latestReply *model.Comment
 		for i := range comments {
@@ -3162,4 +3177,70 @@ func (idx *Index) AppendEvent(ev model.Event) (model.Event, error) {
 	}
 	idx.maybeCheckpointLocked()
 	return ev, nil
+}
+
+func payloadString(payload map[string]any, key string) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	v, ok := payload[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s, _ := v.(string)
+	return strings.TrimSpace(s)
+}
+
+func payloadStringSlice(payload map[string]any, key string) []string {
+	if len(payload) == 0 {
+		return nil
+	}
+	v, ok := payload[key]
+	if !ok || v == nil {
+		return nil
+	}
+	switch xs := v.(type) {
+	case []string:
+		return xs
+	case []any:
+		out := make([]string, 0, len(xs))
+		for _, item := range xs {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func distinctWatcherProjects(watchers []string) int {
+	if len(watchers) == 0 {
+		return 0
+	}
+	seen := make(map[string]bool, len(watchers))
+	for _, w := range watchers {
+		if wp := model.CanonicalProject(w); wp != "" {
+			seen[wp] = true
+		} else if norm := strings.ToLower(strings.TrimSpace(w)); norm != "" {
+			seen[norm] = true
+		}
+	}
+	return len(seen)
+}
+
+func projectsMatchAnyTarget(forProjects, targets []string) bool {
+	if len(forProjects) == 0 || len(targets) == 0 {
+		return false
+	}
+	for _, tgt := range targets {
+		if tp := model.CanonicalProject(tgt); tp != "" && slices.Contains(forProjects, tp) {
+			return true
+		}
+		if slices.Contains(forProjects, strings.ToLower(strings.TrimSpace(tgt))) {
+			return true
+		}
+	}
+	return false
 }
