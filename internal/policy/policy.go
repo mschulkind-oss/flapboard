@@ -186,6 +186,11 @@ const (
 	ActionGatePublish       = "gate:publish"
 	ActionGateReply         = "gate:reply"
 	ActionGateCloseExternal = "gate:close_external"
+	ActionGatePRReview      = "gate:pr_review"
+	ActionGatePRMerge       = "gate:pr_merge"
+	ActionGatePRClose       = "gate:pr_close"
+	ActionGatePRApproveCI   = "gate:pr_approve_ci"
+	ActionGatePRCreate      = "gate:pr_create"
 	ActionPolicyPropose     = "policy:propose"
 	ActionPolicyApprove     = "policy:approve"
 	ActionGitHubEnable      = "github:enable"
@@ -228,6 +233,16 @@ func NormalizeAction(raw string) string {
 		return ActionGateReply
 	case "close_external", "close", "gate6":
 		return ActionGateCloseExternal
+	case "pr_review":
+		return ActionGatePRReview
+	case "pr_merge":
+		return ActionGatePRMerge
+	case "pr_close":
+		return ActionGatePRClose
+	case "pr_approve_ci":
+		return ActionGatePRApproveCI
+	case "pr_create":
+		return ActionGatePRCreate
 	case "propose_policy":
 		return ActionPolicyPropose
 	case "approve_policy":
@@ -251,6 +266,8 @@ type Resource struct {
 	Trust          string   `json:"trust,omitempty"`
 	Sensitivity    string   `json:"sensitivity,omitempty"`
 	GitHubAuthor   string   `json:"github_author,omitempty"`
+	GitHubRepo     string   `json:"github_repo,omitempty"`
+	PRReviewEvent  string   `json:"pr_review_event,omitempty"`
 	SourceRef      string   `json:"source_ref,omitempty"`
 }
 
@@ -559,6 +576,16 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 		}, true
 
 	case ActionGateReply:
+		if res.Kind == "pr" || res.PRReviewEvent != "" {
+			if origin, ok := e.isAutoPostNonApprovingCommentOrg(res); ok {
+				return RuleMatch{
+					ID:     "pr:auto-post-non-approving-comment",
+					Origin: origin,
+					Effect: EffectAllow,
+					Reason: fmt.Sprintf("repo %q matches auto_post_non_approving_comments_orgs", res.GitHubRepo),
+				}, true
+			}
+		}
 		reqHuman, origin := e.effectiveRequireHumanApproval(res.Project)
 		if reqHuman {
 			return RuleMatch{
@@ -573,6 +600,33 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 			Origin: origin,
 			Effect: EffectAllow,
 			Reason: "require_human_approval is false",
+		}, true
+
+	case ActionGatePRReview:
+		ev := strings.ToUpper(strings.TrimSpace(res.PRReviewEvent))
+		if ev == "COMMENT" || ev == "REQUEST_CHANGES" {
+			if origin, ok := e.isAutoPostNonApprovingCommentOrg(res); ok {
+				return RuleMatch{
+					ID:     "pr:auto-post-non-approving-comment",
+					Origin: origin,
+					Effect: EffectAllow,
+					Reason: fmt.Sprintf("non-approving PR review (%s) on %q matches auto_post_non_approving_comments_orgs", ev, res.GitHubRepo),
+				}, true
+			}
+		}
+		return RuleMatch{
+			ID:     "default:pr-gate:" + action,
+			Origin: "default",
+			Effect: EffectRequireHuman,
+			Reason: fmt.Sprintf("outbound PR action %q requires human approval in /outbox", action),
+		}, true
+
+	case ActionGatePRMerge, ActionGatePRClose, ActionGatePRApproveCI, ActionGatePRCreate:
+		return RuleMatch{
+			ID:     "default:pr-gate:" + action,
+			Origin: "default",
+			Effect: EffectRequireHuman,
+			Reason: fmt.Sprintf("outbound PR action %q requires human approval in /outbox", action),
 		}, true
 
 	case ActionGateCloseExternal:
@@ -742,6 +796,41 @@ func (e *Engine) isTrustedAuthor(projectSlug, author string) (string, bool) {
 				return "project.yaml:" + proj.Slug, true
 			}
 		}
+	}
+	return "", false
+}
+
+func (e *Engine) isAutoPostNonApprovingCommentOrg(res Resource) (string, bool) {
+	repo := strings.ToLower(strings.TrimSpace(res.GitHubRepo))
+	if repo == "" && strings.HasPrefix(res.Provenance, "github:") {
+		raw := strings.TrimPrefix(res.Provenance, "github:")
+		if base, _, ok := strings.Cut(raw, "#"); ok {
+			repo = base
+		} else {
+			repo = raw
+		}
+	}
+	org, _, ok := strings.Cut(repo, "/")
+	if !ok || org == "" {
+		return "", false
+	}
+	matchesOrg := func(entries []string) bool {
+		for _, entry := range entries {
+			entry = strings.ToLower(strings.TrimSpace(entry))
+			if entry == "" {
+				continue
+			}
+			if entry == org || entry == repo {
+				return true
+			}
+		}
+		return false
+	}
+	if proj, ok := e.projects[res.Project]; ok && proj.Policy != nil && matchesOrg(proj.Policy.AutoPostNonApprovingCommentsOrgs) {
+		return "project.yaml:" + proj.Slug, true
+	}
+	if matchesOrg(e.hubPolicy.AutoPostNonApprovingCommentsOrgs) {
+		return "config.yaml", true
 	}
 	return "", false
 }
@@ -1013,6 +1102,8 @@ func normalizeResource(r Resource) Resource {
 		Trust:          strings.ToLower(strings.TrimSpace(r.Trust)),
 		Sensitivity:    strings.ToLower(strings.TrimSpace(r.Sensitivity)),
 		GitHubAuthor:   strings.ToLower(strings.TrimSpace(r.GitHubAuthor)),
+		GitHubRepo:     strings.ToLower(strings.TrimSpace(r.GitHubRepo)),
+		PRReviewEvent:  strings.ToUpper(strings.TrimSpace(r.PRReviewEvent)),
 		SourceRef:      strings.TrimSpace(r.SourceRef),
 	}
 }

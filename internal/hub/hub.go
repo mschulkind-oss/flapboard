@@ -253,6 +253,7 @@ type Hub struct {
 	publisher      CommentPublisher
 	issueCreator   IssueCreator
 	issueCloser    IssueCloser
+	prMutator      PRMutator
 	outboxMu       sync.Mutex
 	outboxInFlight map[string]bool
 }
@@ -294,6 +295,19 @@ func (h *Hub) issueCloserOrNil() IssueCloser {
 	h.pubMu.RLock()
 	defer h.pubMu.RUnlock()
 	return h.issueCloser
+}
+
+// SetPRMutator configures the outbound GitHub PR mutator.
+func (h *Hub) SetPRMutator(m PRMutator) {
+	h.pubMu.Lock()
+	defer h.pubMu.Unlock()
+	h.prMutator = m
+}
+
+func (h *Hub) prMutatorOrNil() PRMutator {
+	h.pubMu.RLock()
+	defer h.pubMu.RUnlock()
+	return h.prMutator
 }
 
 func (h *Hub) tryAcquireOutboxLock(key string) bool {

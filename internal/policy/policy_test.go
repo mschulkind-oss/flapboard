@@ -716,3 +716,114 @@ func FuzzCompartmentVisibilityPolicy(f *testing.F) {
 		}
 	})
 }
+
+func TestPRMutationDefaultHumanGateAndInternalCommentPreset(t *testing.T) {
+	ctx := context.Background()
+	agent := PrincipalFromToken(config.ResolvedToken{Name: "agent", Projects: []string{"alpha"}}, "")
+	human := HumanPrincipal()
+
+	// Default engine: no AutoPostNonApprovingCommentsOrgs configured.
+	engDefault := NewEngine(model.PolicyConfig{}, []model.Project{
+		{Slug: "alpha"},
+	})
+
+	prActions := []string{
+		ActionGateReply,
+		ActionGatePRReview,
+		ActionGatePRMerge,
+		ActionGatePRClose,
+		ActionGatePRApproveCI,
+		ActionGatePRCreate,
+	}
+	for _, act := range prActions {
+		res := Resource{
+			Project:       "alpha",
+			Kind:          "pr",
+			Provenance:    "github:acme/repo#12",
+			GitHubRepo:    "acme/repo",
+			PRReviewEvent: "COMMENT",
+		}
+		dAgent := engDefault.Evaluate(ctx, Request{Principal: agent, Action: act, Resource: res})
+		if dAgent.Effect != EffectRequireHuman || dAgent.Allowed {
+			t.Fatalf("default %s for agent = (%s, allowed=%v), want (require_human, false)", act, dAgent.Effect, dAgent.Allowed)
+		}
+		dHuman := engDefault.Evaluate(ctx, Request{Principal: human, Action: act, Resource: res})
+		if dHuman.Effect != EffectRequireHuman || !dHuman.Allowed {
+			t.Fatalf("default %s for human = (%s, allowed=%v), want (require_human, true)", act, dHuman.Effect, dHuman.Allowed)
+		}
+	}
+
+	// Opt-in preset: AutoPostNonApprovingCommentsOrgs allows non-approving comments on configured orgs.
+	engPreset := NewEngine(model.PolicyConfig{
+		AutoPostNonApprovingCommentsOrgs: []string{"my-internal-org"},
+	}, []model.Project{
+		{Slug: "alpha"},
+		{
+			Slug: "beta",
+			Policy: &model.PolicyConfig{
+				AutoPostNonApprovingCommentsOrgs: []string{"beta-org"},
+			},
+		},
+	})
+
+	internalRes := Resource{
+		Project:    "alpha",
+		Kind:       "pr",
+		Provenance: "github:my-internal-org/service#42",
+		GitHubRepo: "my-internal-org/service",
+	}
+
+	// 1. Reply on internal org PR -> allow.
+	if d := engPreset.Evaluate(ctx, Request{Principal: agent, Action: ActionGateReply, Resource: internalRes}); d.Effect != EffectAllow || !d.Allowed {
+		t.Fatalf("internal org reply = (%s, allowed=%v), want (allow, true)", d.Effect, d.Allowed)
+	}
+
+	// 2. Non-approving reviews (COMMENT, REQUEST_CHANGES) on internal org PR -> allow.
+	for _, ev := range []string{"COMMENT", "REQUEST_CHANGES"} {
+		r := internalRes
+		r.PRReviewEvent = ev
+		if d := engPreset.Evaluate(ctx, Request{Principal: agent, Action: ActionGatePRReview, Resource: r}); d.Effect != EffectAllow || !d.Allowed {
+			t.Fatalf("internal org review %s = (%s, allowed=%v), want (allow, true)", ev, d.Effect, d.Allowed)
+		}
+	}
+
+	// 3. Approving review (APPROVE) on internal org PR -> still require_human!
+	approveRes := internalRes
+	approveRes.PRReviewEvent = "APPROVE"
+	if d := engPreset.Evaluate(ctx, Request{Principal: agent, Action: ActionGatePRReview, Resource: approveRes}); d.Effect != EffectRequireHuman || d.Allowed {
+		t.Fatalf("internal org APPROVE = (%s, allowed=%v), want (require_human, false)", d.Effect, d.Allowed)
+	}
+
+	// 4. Merge, Close, ApproveCI, CreatePR on internal org PR -> still require_human!
+	for _, act := range []string{ActionGatePRMerge, ActionGatePRClose, ActionGatePRApproveCI, ActionGatePRCreate} {
+		if d := engPreset.Evaluate(ctx, Request{Principal: agent, Action: act, Resource: internalRes}); d.Effect != EffectRequireHuman || d.Allowed {
+			t.Fatalf("internal org %s = (%s, allowed=%v), want (require_human, false)", act, d.Effect, d.Allowed)
+		}
+	}
+
+	// 5. External org PR -> still require_human even for COMMENT/reply!
+	extRes := Resource{
+		Project:       "alpha",
+		Kind:          "pr",
+		Provenance:    "github:external-org/lib#9",
+		GitHubRepo:    "external-org/lib",
+		PRReviewEvent: "COMMENT",
+	}
+	if d := engPreset.Evaluate(ctx, Request{Principal: agent, Action: ActionGateReply, Resource: extRes}); d.Effect != EffectRequireHuman || d.Allowed {
+		t.Fatalf("external org reply = (%s, allowed=%v), want (require_human, false)", d.Effect, d.Allowed)
+	}
+	if d := engPreset.Evaluate(ctx, Request{Principal: agent, Action: ActionGatePRReview, Resource: extRes}); d.Effect != EffectRequireHuman || d.Allowed {
+		t.Fatalf("external org COMMENT review = (%s, allowed=%v), want (require_human, false)", d.Effect, d.Allowed)
+	}
+
+	// 6. Project-level AutoPostNonApprovingCommentsOrgs on beta.
+	betaRes := Resource{
+		Project:       "beta",
+		Kind:          "pr",
+		GitHubRepo:    "beta-org/app",
+		PRReviewEvent: "COMMENT",
+	}
+	if d := engPreset.Evaluate(ctx, Request{Principal: agent, Action: ActionGatePRReview, Resource: betaRes}); d.Effect != EffectAllow || !d.Allowed {
+		t.Fatalf("project-level org COMMENT review = (%s, allowed=%v), want (allow, true)", d.Effect, d.Allowed)
+	}
+}

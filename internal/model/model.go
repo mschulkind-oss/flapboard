@@ -263,12 +263,13 @@ const (
 // PolicyConfig holds declarative hub-level or per-project policy settings
 // in config.yaml or <store>/<slug>/project.yaml.
 type PolicyConfig struct {
-	FilingRules          []FilingRule `yaml:"filing_rules,omitempty" json:"filing_rules,omitempty"`
-	Rules                []PolicyRule `yaml:"rules,omitempty" json:"rules,omitempty"`
-	TrustedAuthors       []string     `yaml:"trusted_authors,omitempty" json:"trusted_authors,omitempty"`
-	AutoBuildKinds       []string     `yaml:"auto_build_kinds,omitempty" json:"auto_build_kinds,omitempty"`
-	RequireHumanApproval *bool        `yaml:"require_human_approval,omitempty" json:"require_human_approval,omitempty"`
-	CloseOnPublish       string       `yaml:"close_on_publish,omitempty" json:"close_on_publish,omitempty"`
+	FilingRules                      []FilingRule `yaml:"filing_rules,omitempty" json:"filing_rules,omitempty"`
+	Rules                            []PolicyRule `yaml:"rules,omitempty" json:"rules,omitempty"`
+	TrustedAuthors                   []string     `yaml:"trusted_authors,omitempty" json:"trusted_authors,omitempty"`
+	AutoBuildKinds                   []string     `yaml:"auto_build_kinds,omitempty" json:"auto_build_kinds,omitempty"`
+	RequireHumanApproval             *bool        `yaml:"require_human_approval,omitempty" json:"require_human_approval,omitempty"`
+	CloseOnPublish                   string       `yaml:"close_on_publish,omitempty" json:"close_on_publish,omitempty"`
+	AutoPostNonApprovingCommentsOrgs []string     `yaml:"auto_post_non_approving_comments_orgs,omitempty" json:"auto_post_non_approving_comments_orgs,omitempty"`
 }
 
 // FilingRule controls N x N cross-project ticket filing between a source
