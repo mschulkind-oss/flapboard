@@ -488,3 +488,71 @@ func TestOutboxDraftProposedCloseIssueAndOverride(t *testing.T) {
 		t.Errorf("GET /tickets/%s after close missing ext-state-closed", tkClose.DisplayID())
 	}
 }
+
+func TestOutboxGate1ExcludesTerminalTickets(t *testing.T) {
+	h, srv, ts := newOutboxGateTestServer(t)
+
+	openTk := createGateTicket(t, h, "o/r#200", "bug", "Active quarantined ticket", "Still open", "github:stranger", string(lifecycle.StateQuarantined))
+
+	for _, tc := range []struct {
+		key    string
+		status string
+		title  string
+	}{
+		{key: "o/r#201", status: "resolved", title: "Already resolved quarantined ticket"},
+		{key: "o/r#202", status: "closed", title: "Already closed quarantined ticket"},
+		{key: "o/r#203", status: "wontfix", title: "Already wontfix quarantined ticket"},
+	} {
+		tk, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+			Project:        "proj",
+			Actor:          "github:stranger",
+			Ref:            model.ExternalRef{Adapter: "github", Key: tc.key, Kind: "issue", State: "closed", URL: "https://github.com/" + strings.Replace(tc.key, "#", "/issues/", 1)},
+			Kind:           "bug",
+			Status:         tc.status,
+			Title:          tc.title,
+			Body:           "Details",
+			Provenance:     "github:o/r",
+			Trust:          model.TrustUntrusted,
+			Sensitivity:    model.SensitivityPublic,
+			SourceRef:      tc.key,
+			LifecycleState: string(lifecycle.StateQuarantined),
+		})
+		if err != nil {
+			t.Fatalf("UpsertExternalTicket %s (%s): %v", tc.key, tc.status, err)
+		}
+		if tk.Status != tc.status {
+			t.Fatalf("%s status = %q, want %q", tc.key, tk.Status, tc.status)
+		}
+	}
+
+	humanClient := mintHumanSessionClient(t, ts, srv)
+	resp, err := humanClient.Get(ts.URL + "/outbox")
+	if err != nil {
+		t.Fatalf("GET /outbox: %v", err)
+	}
+	bodyBytes, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /outbox: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /outbox status = %d, want 200", resp.StatusCode)
+	}
+	html := string(bodyBytes)
+
+	if !strings.Contains(html, "Gate 1 · Inbound Admit (1)") {
+		t.Errorf("expected Gate 1 · Inbound Admit (1) in /outbox HTML")
+	}
+	if !strings.Contains(html, openTk.DisplayID()) || !strings.Contains(html, "Active quarantined ticket") {
+		t.Errorf("expected open quarantined ticket %s in /outbox HTML", openTk.DisplayID())
+	}
+	for _, excluded := range []string{
+		"Already resolved quarantined ticket",
+		"Already closed quarantined ticket",
+		"Already wontfix quarantined ticket",
+	} {
+		if strings.Contains(html, excluded) {
+			t.Errorf("unexpected terminal quarantined ticket %q in /outbox HTML", excluded)
+		}
+	}
+}

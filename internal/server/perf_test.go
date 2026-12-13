@@ -170,7 +170,7 @@ func seedLargeHub(tb testing.TB) (*Server, model.Ticket) {
 		tb.Fatalf("Reindex ticket count = %d, want %d", count, scaleTicketCount)
 	}
 
-	srv, err := New(h, Options{HeartbeatInterval: 5 * time.Second})
+	srv, err := New(h, Options{HeartbeatInterval: 5 * time.Second, GitHubRunner: fakeServerGHRunner{fn: func(args ...string) ([]byte, error) { return nil, fmt.Errorf("gh not available in perf test") }}})
 	if err != nil {
 		tb.Fatalf("server.New: %v", err)
 	}

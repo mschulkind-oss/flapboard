@@ -2354,7 +2354,9 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 			}
 			switch tk.LifecycleState {
 			case "quarantined":
-				quarantinedItems = append(quarantinedItems, gt)
+				if !model.IsTerminalStatus(tk.Status) {
+					quarantinedItems = append(quarantinedItems, gt)
+				}
 			case "awaiting_build_approval":
 				buildApprovalItems = append(buildApprovalItems, gt)
 			case "awaiting_outbox":
