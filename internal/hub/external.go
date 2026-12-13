@@ -77,6 +77,9 @@ func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, 
 		status = in.Status
 	}
 	ref := in.Ref
+	if ref.Kind == "pr" && ref.Direction == "" {
+		ref.Direction = model.PRDirectionIncoming
+	}
 	trust := in.Trust
 	if trust == "" && in.Provenance != "" {
 		trust = model.DefaultTrustForProvenance(in.Provenance)
@@ -130,12 +133,25 @@ func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, 
 
 func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInput) (model.Ticket, bool, bool, error) {
 	newRef := in.Ref
-	if newRef.Kind == "" && existing.ExternalRef != nil {
-		newRef.Kind = existing.ExternalRef.Kind
+	if existing.ExternalRef != nil {
+		if newRef.Kind == "" {
+			newRef.Kind = existing.ExternalRef.Kind
+		}
+		if newRef.State == "" {
+			newRef.State = existing.ExternalRef.State
+		}
+		if newRef.Direction == "" {
+			newRef.Direction = existing.ExternalRef.Direction
+		}
 	}
-	if newRef.State == "" && existing.ExternalRef != nil {
-		newRef.State = existing.ExternalRef.State
+	if newRef.Kind == "pr" && newRef.Direction == "" {
+		newRef.Direction = model.PRDirectionIncoming
 	}
+	oldHeadSHA := ""
+	if existing.ExternalRef != nil {
+		oldHeadSHA = existing.ExternalRef.HeadSHA
+	}
+	headSHAChanged := oldHeadSHA != "" && newRef.HeadSHA != "" && oldHeadSHA != newRef.HeadSHA
 	// SyncedAt changes on every poll; compare everything else to avoid noisy rewrites.
 	same := existing.ExternalRef != nil
 	if same {
@@ -176,6 +192,23 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 	if err != nil {
 		return model.Ticket{}, false, false, err
 	}
+	if headSHAChanged {
+		staled, err := h.store.StalePendingPRActions(existing.ID)
+		if err != nil {
+			return model.Ticket{}, false, false, fmt.Errorf("stale pending pr actions: %w", err)
+		}
+		for _, a := range staled {
+			if err := h.index.UpsertPRAction(a); err != nil {
+				return model.Ticket{}, false, false, fmt.Errorf("index pr action after disk write (run reindex): %w", err)
+			}
+		}
+	}
+	payload := map[string]any{"title": updated.Title, "external_key": newRef.Key, "status": oldStatus}
+	if headSHAChanged {
+		payload["reason"] = "head_sha_changed"
+		payload["old_head_sha"] = oldHeadSHA
+		payload["head_sha"] = newRef.HeadSHA
+	}
 	ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
 		Type:      "ticket.updated",
 		Project:   updated.Project,
@@ -186,7 +219,7 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 		Actor:     in.Actor,
 		Watchers:  updated.Watchers,
 		Topics:    updated.Topics,
-		Payload:   map[string]any{"title": updated.Title, "external_key": newRef.Key, "status": oldStatus},
+		Payload:   payload,
 	}, "")
 	if err != nil {
 		return model.Ticket{}, false, false, fmt.Errorf("index update after disk write (run reindex): %w", err)

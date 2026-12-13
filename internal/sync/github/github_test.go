@@ -128,6 +128,9 @@ func fullRunner() *fakeRunner {
 			}
 			return ok(`"c1"`, "", commentsJSON), nil
 		},
+		"repos/o/r/pulls/comments": func([]string) ([]byte, error) {
+			return ok(`"pc1"`, "", `[]`), nil
+		},
 		"repos/o/r/issues?": func(a []string) ([]byte, error) {
 			if hasHeader(a, `If-None-Match: "i1"`) {
 				return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), errors.New("exit status 1")
@@ -244,6 +247,7 @@ func TestPaginationAndErrorKeepsETag(t *testing.T) {
 	page2Fail := true
 	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
 		"repos/o/r/issues/comments": func([]string) ([]byte, error) { return ok(`"c"`, "", "[]"), nil },
+		"repos/o/r/pulls/comments":  func([]string) ([]byte, error) { return ok(`"pc"`, "", "[]"), nil },
 		"repos/o/r/issues?": func(a []string) ([]byte, error) {
 			path := a[len(a)-1]
 			if strings.Contains(path, "&page=2") {
@@ -369,6 +373,7 @@ func TestMultiPageETagDoesNotMissNewItems(t *testing.T) {
 	}
 	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
 		"repos/o/r/issues/comments": func([]string) ([]byte, error) { return ok(`"c"`, "", "[]"), nil },
+		"repos/o/r/pulls/comments":  func([]string) ([]byte, error) { return ok(`"pc"`, "", "[]"), nil },
 		"repos/o/r/issues?": func(a []string) ([]byte, error) {
 			path := a[len(a)-1]
 			if !strings.Contains(path, "sort=updated&direction=desc") {
@@ -421,6 +426,7 @@ func TestCIStatusRefreshesWhenPullsListing304(t *testing.T) {
 	state, review := "pending", "[]"
 	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
 		"repos/o/r/issues/comments": func([]string) ([]byte, error) { return ok(`"c"`, "", "[]"), nil },
+		"repos/o/r/pulls/comments":  func([]string) ([]byte, error) { return ok(`"pc"`, "", "[]"), nil },
 		"repos/o/r/pulls?": func(a []string) ([]byte, error) {
 			if hasHeader(a, `If-None-Match: "p1"`) {
 				return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), errors.New("exit status 1")
@@ -1210,6 +1216,9 @@ func TestSyncHonorsPolicyTrustedAuthors(t *testing.T) {
 				{"id":11,"body":"untrusted note","html_url":"https://github.com/o/r/issues/1#issuecomment-11","issue_url":"https://api.github.com/repos/o/r/issues/1","user":{"login":"alice"},"created_at":"2026-01-02T00:00:00Z"}
 			]`), nil
 		},
+		"repos/o/r/pulls/comments?per_page=100&sort=created&direction=asc": func([]string) ([]byte, error) {
+			return ok(`"pc1"`, "", `[]`), nil
+		},
 	}}
 
 	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }}
@@ -1261,5 +1270,315 @@ func TestSyncHonorsPolicyTrustedAuthors(t *testing.T) {
 	}
 	if promotedTk.LifecycleState != model.LifecycleAdmitted {
 		t.Fatalf("alice issue after trusting LifecycleState = %q, want admitted", promotedTk.LifecycleState)
+	}
+}
+
+func TestSyncPullsPopulatesHeadSHAAndCISHA(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", PullRequests: true}, "")
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/pulls?": func([]string) ([]byte, error) {
+			return ok(`"p1"`, "", `[{"number":3,"title":"Add thing","body":"pr","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/o/r/pull/3","user":{"login":"c"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"feat","sha":"sha111"},"base":{"ref":"main"}}]`), nil
+		},
+		"repos/o/r/commits/sha111/check-runs": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `{"check_runs":[{"status":"completed","conclusion":"success"}]}`), nil
+		},
+		"repos/o/r/commits/sha111/status": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `{"state":"success","total_count":1}`), nil
+		},
+		"repos/o/r/pulls/3/reviews": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `[]`), nil
+		},
+		"repos/o/r/pulls/comments": func([]string) ([]byte, error) {
+			return ok(`"pc1"`, "", `[]`), nil
+		},
+		"repos/o/r/issues/comments": func([]string) ([]byte, error) {
+			return ok(`"c1"`, "", `[]`), nil
+		},
+	}}
+	s := &Syncer{Hub: h, Runner: r}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatalf("SyncProject: %v", err)
+	}
+	tk, err := h.Index().FindTicketByExternalRef(Adapter, "o/r#3")
+	if err != nil {
+		t.Fatalf("FindTicketByExternalRef: %v", err)
+	}
+	if tk.ExternalRef == nil {
+		t.Fatalf("expected non-nil ExternalRef")
+	}
+	if tk.ExternalRef.HeadSHA != "sha111" {
+		t.Fatalf("HeadSHA = %q, want %q", tk.ExternalRef.HeadSHA, "sha111")
+	}
+	if tk.ExternalRef.CISHA != "sha111" {
+		t.Fatalf("CISHA = %q, want %q", tk.ExternalRef.CISHA, "sha111")
+	}
+	if tk.ExternalRef.Direction != model.PRDirectionIncoming {
+		t.Fatalf("Direction = %q, want %q", tk.ExternalRef.Direction, model.PRDirectionIncoming)
+	}
+	if tk.Context["ci_sha"] != "sha111" {
+		t.Fatalf("Context[ci_sha] = %q, want %q", tk.Context["ci_sha"], "sha111")
+	}
+}
+
+func TestSyncPullsHeadSHAChangeEmitsReasonAndStalesOutbox(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", PullRequests: true}, "")
+	currentSHA := "sha111"
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/pulls?": func([]string) ([]byte, error) {
+			body := fmt.Sprintf(`[{"number":3,"title":"Add thing","body":"pr","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/o/r/pull/3","user":{"login":"c"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"feat","sha":%q},"base":{"ref":"main"}}]`, currentSHA)
+			return ok(`"p-`+currentSHA+`"`, "", body), nil
+		},
+		"repos/o/r/commits/": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `{"check_runs":[{"status":"completed","conclusion":"success"}],"state":"success","total_count":1}`), nil
+		},
+		"repos/o/r/pulls/3/reviews": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `[]`), nil
+		},
+		"repos/o/r/pulls/comments": func([]string) ([]byte, error) {
+			return ok(`"pc1"`, "", `[]`), nil
+		},
+		"repos/o/r/issues/comments": func([]string) ([]byte, error) {
+			return ok(`"c1"`, "", `[]`), nil
+		},
+	}}
+	s := &Syncer{Hub: h, Runner: r}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatalf("SyncProject 1: %v", err)
+	}
+	tk, err := h.Index().FindTicketByExternalRef(Adapter, "o/r#3")
+	if err != nil {
+		t.Fatalf("FindTicketByExternalRef: %v", err)
+	}
+
+	pinned, err := h.Store().CreatePRAction(model.PRAction{
+		TicketID:    tk.ID,
+		Type:        model.PRActionMerge,
+		HeadSHA:     "sha111",
+		MergeMethod: "squash",
+		CreatedBy:   "proj/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreatePRAction pinned: %v", err)
+	}
+	if err := h.Index().UpsertPRAction(pinned); err != nil {
+		t.Fatalf("UpsertPRAction pinned: %v", err)
+	}
+
+	unpinned, err := h.Store().CreatePRAction(model.PRAction{
+		TicketID:   tk.ID,
+		Type:       model.PRActionCreatePR,
+		Title:      "Draft PR",
+		HeadBranch: "feat",
+		BaseBranch: "main",
+		CreatedBy:  "proj/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreatePRAction unpinned: %v", err)
+	}
+	if err := h.Index().UpsertPRAction(unpinned); err != nil {
+		t.Fatalf("UpsertPRAction unpinned: %v", err)
+	}
+
+	sub, err := h.Subscribe(context.Background(), index.EventFilter{}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Cancel()
+
+	currentSHA = "sha222"
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatalf("SyncProject 2: %v", err)
+	}
+
+	var sawReason bool
+	timeout := time.After(2 * time.Second)
+	for !sawReason {
+		select {
+		case ev := <-sub.Live:
+			if ev.Type == "ticket.updated" && ev.TicketID == tk.ID && ev.Payload["reason"] == "head_sha_changed" {
+				sawReason = true
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for ticket.updated with reason=head_sha_changed")
+		}
+	}
+
+	gotPinned, err := h.Store().GetPRAction(pinned.ID)
+	if err != nil {
+		t.Fatalf("GetPRAction pinned: %v", err)
+	}
+	if gotPinned.Status != model.PRActionStale {
+		t.Fatalf("pinned PRAction status = %q, want %q", gotPinned.Status, model.PRActionStale)
+	}
+	gotPinnedIdx, err := h.Index().GetPRAction(pinned.ID)
+	if err != nil {
+		t.Fatalf("Index.GetPRAction pinned: %v", err)
+	}
+	if gotPinnedIdx.Status != model.PRActionStale {
+		t.Fatalf("indexed pinned PRAction status = %q, want %q", gotPinnedIdx.Status, model.PRActionStale)
+	}
+
+	gotUnpinned, err := h.Store().GetPRAction(unpinned.ID)
+	if err != nil {
+		t.Fatalf("GetPRAction unpinned: %v", err)
+	}
+	if gotUnpinned.Status != model.PRActionPendingApproval {
+		t.Fatalf("unpinned CreatePR status = %q, want %q", gotUnpinned.Status, model.PRActionPendingApproval)
+	}
+}
+
+func TestSyncInlineReviewCommentsAndReviewsSourceRef(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", PullRequests: true}, "")
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/pulls?": func(a []string) ([]byte, error) {
+			if hasHeader(a, `If-None-Match: "p1"`) {
+				return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), errors.New("exit status 1")
+			}
+			return ok(`"p1"`, "", `[{"number":3,"title":"Add thing","body":"pr","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/o/r/pull/3","user":{"login":"c"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"feat","sha":"sha111"},"base":{"ref":"main"}}]`), nil
+		},
+		"repos/o/r/commits/sha111/check-runs": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `{"check_runs":[{"status":"completed","conclusion":"success"}]}`), nil
+		},
+		"repos/o/r/commits/sha111/status": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `{"state":"success","total_count":1}`), nil
+		},
+		"repos/o/r/pulls/3/reviews": func([]string) ([]byte, error) {
+			return ok(`"r1"`, "", `[
+				{"id":501,"state":"COMMENTED","body":"Looks mostly good, two nits","html_url":"https://github.com/o/r/pull/3#pullrequestreview-501","user":{"login":"rev1"},"submitted_at":"2026-01-02T00:00:00Z"},
+				{"id":502,"state":"APPROVED","body":"","html_url":"https://github.com/o/r/pull/3#pullrequestreview-502","user":{"login":"rev2"},"submitted_at":"2026-01-02T01:00:00Z"}
+			]`), nil
+		},
+		"repos/o/r/pulls/comments": func([]string) ([]byte, error) {
+			return ok(`"pc1"`, "", `[
+				{"id":201,"body":"use helper here","html_url":"https://github.com/o/r/pull/3#discussion_r201","pull_request_url":"https://api.github.com/repos/o/r/pulls/3","path":"path/to/file.go","line":42,"original_line":40,"user":{"login":"rev1"},"created_at":"2026-01-02T00:01:00Z"},
+				{"id":202,"body":"outdated nit","html_url":"https://github.com/o/r/pull/3#discussion_r202","pull_request_url":"https://api.github.com/repos/o/r/pulls/3","path":"other.go","line":0,"original_line":17,"user":{"login":"rev1"},"created_at":"2026-01-02T00:02:00Z"}
+			]`), nil
+		},
+		"repos/o/r/issues/comments": func([]string) ([]byte, error) {
+			return ok(`"c1"`, "", `[]`), nil
+		},
+	}}
+	s := &Syncer{Hub: h, Runner: r}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatalf("SyncProject 1: %v", err)
+	}
+	tk, err := h.Index().FindTicketByExternalRef(Adapter, "o/r#3")
+	if err != nil {
+		t.Fatalf("FindTicketByExternalRef: %v", err)
+	}
+	_, comments, err := h.GetTicket(tk.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if len(comments) != 3 {
+		t.Fatalf("comments len = %d, want 3 (1 review body + 2 inline comments): %+v", len(comments), comments)
+	}
+	byBody := map[string]model.Comment{}
+	for _, c := range comments {
+		byBody[c.Body] = c
+	}
+	if c, ok := byBody["use helper here"]; !ok || c.SourceRef != "path/to/file.go:42" {
+		t.Fatalf("inline comment 1 = %+v, want SourceRef=path/to/file.go:42", c)
+	}
+	if c, ok := byBody["outdated nit"]; !ok || c.SourceRef != "other.go:17" {
+		t.Fatalf("inline comment 2 = %+v, want SourceRef=other.go:17", c)
+	}
+	if c, ok := byBody["Looks mostly good, two nits"]; !ok || c.SourceRef != "o/r#3" {
+		t.Fatalf("review body = %+v, want SourceRef=o/r#3", c)
+	}
+
+	// Repoll must deduplicate by ExternalID.
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatalf("SyncProject 2: %v", err)
+	}
+	_, comments2, err := h.GetTicket(tk.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket 2: %v", err)
+	}
+	if len(comments2) != 3 {
+		t.Fatalf("comments len after repoll = %d, want 3", len(comments2))
+	}
+}
+
+func TestSyncPullsPreservesExistingNonIncomingDirection(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", PullRequests: true}, "")
+
+	// Pre-seed an outgoing PR and a review_requested PR.
+	if _, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: p.Slug,
+		Actor:   "github-sync",
+		Kind:    "pr",
+		Title:   "Outgoing PR",
+		Ref: model.ExternalRef{
+			Adapter:   Adapter,
+			Key:       "o/r#10",
+			Kind:      "pr",
+			State:     "open",
+			HeadSHA:   "sha10-old",
+			CISHA:     "sha10-old",
+			Direction: model.PRDirectionOutgoing,
+		},
+	}); err != nil {
+		t.Fatalf("seed outgoing PR: %v", err)
+	}
+	if _, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: p.Slug,
+		Actor:   "github-sync",
+		Kind:    "pr",
+		Title:   "Review Requested PR",
+		Ref: model.ExternalRef{
+			Adapter:   Adapter,
+			Key:       "o/r#11",
+			Kind:      "pr",
+			State:     "open",
+			HeadSHA:   "sha11",
+			CISHA:     "sha11",
+			Direction: model.PRDirectionReviewRequested,
+		},
+	}); err != nil {
+		t.Fatalf("seed review_requested PR: %v", err)
+	}
+
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/pulls?": func([]string) ([]byte, error) {
+			return ok(`"p1"`, "", `[
+				{"number":10,"title":"Outgoing PR","body":"pr","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/o/r/pull/10","user":{"login":"me"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"feat10","sha":"sha10-new"},"base":{"ref":"main"}},
+				{"number":11,"title":"Review Requested PR","body":"pr","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/o/r/pull/11","user":{"login":"other"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"feat11","sha":"sha11"},"base":{"ref":"main"}},
+				{"number":12,"title":"New Incoming PR","body":"pr","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/o/r/pull/12","user":{"login":"ext"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"feat12","sha":"sha12"},"base":{"ref":"main"}}
+			]`), nil
+		},
+		"repos/o/r/commits/": func([]string) ([]byte, error) {
+			return ok(`"x"`, "", `{"check_runs":[{"status":"completed","conclusion":"success"}],"state":"success","total_count":1}`), nil
+		},
+		"repos/o/r/pulls/10/reviews": func([]string) ([]byte, error) { return ok(`"x"`, "", `[]`), nil },
+		"repos/o/r/pulls/11/reviews": func([]string) ([]byte, error) { return ok(`"x"`, "", `[]`), nil },
+		"repos/o/r/pulls/12/reviews": func([]string) ([]byte, error) { return ok(`"x"`, "", `[]`), nil },
+		"repos/o/r/pulls/comments":   func([]string) ([]byte, error) { return ok(`"pc1"`, "", `[]`), nil },
+		"repos/o/r/issues/comments":  func([]string) ([]byte, error) { return ok(`"c1"`, "", `[]`), nil },
+	}}
+	s := &Syncer{Hub: h, Runner: r}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatalf("SyncProject: %v", err)
+	}
+
+	for _, tc := range []struct {
+		key     string
+		wantDir string
+		wantSHA string
+	}{
+		{"o/r#10", model.PRDirectionOutgoing, "sha10-new"},
+		{"o/r#11", model.PRDirectionReviewRequested, "sha11"},
+		{"o/r#12", model.PRDirectionIncoming, "sha12"},
+	} {
+		tk, err := h.Index().FindTicketByExternalRef(Adapter, tc.key)
+		if err != nil {
+			t.Fatalf("FindTicketByExternalRef(%s): %v", tc.key, err)
+		}
+		if tk.ExternalRef.Direction != tc.wantDir {
+			t.Fatalf("%s Direction = %q, want %q", tc.key, tk.ExternalRef.Direction, tc.wantDir)
+		}
+		if tk.ExternalRef.HeadSHA != tc.wantSHA {
+			t.Fatalf("%s HeadSHA = %q, want %q", tc.key, tk.ExternalRef.HeadSHA, tc.wantSHA)
+		}
 	}
 }

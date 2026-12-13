@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -179,5 +180,89 @@ func TestImportExternalCommentDedupAndDefaultInternal(t *testing.T) {
 	}
 	if comments[0].ExternalURL != "https://x/99" {
 		t.Fatalf("external_url lost via index: %+v", comments[0])
+	}
+}
+
+func TestRefreshExternalTicketHeadSHAChangeStalesPRActionsAndEmitsReason(t *testing.T) {
+	h := newSyncHub(t, true)
+	tk, created, _, err := h.UpsertExternalTicket(ExternalTicketInput{
+		Project: "proj",
+		Actor:   "github-sync",
+		Kind:    "pr",
+		Title:   "PR #1",
+		Ref: model.ExternalRef{
+			Adapter:   "github",
+			Key:       "o/r#1",
+			Kind:      "pr",
+			State:     "open",
+			HeadSHA:   "sha-1",
+			CISHA:     "sha-1",
+			Direction: model.PRDirectionOutgoing,
+		},
+	})
+	if err != nil || !created {
+		t.Fatalf("create PR ticket: created=%v err=%v", created, err)
+	}
+
+	pinned, err := h.Store().CreatePRAction(model.PRAction{
+		TicketID:    tk.ID,
+		Type:        model.PRActionReview,
+		HeadSHA:     "sha-1",
+		ReviewEvent: "APPROVE",
+		CreatedBy:   "proj/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreatePRAction: %v", err)
+	}
+	if err := h.Index().UpsertPRAction(pinned); err != nil {
+		t.Fatalf("UpsertPRAction: %v", err)
+	}
+
+	sub, err := h.Subscribe(context.Background(), index.EventFilter{}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Cancel()
+
+	// Refresh with new HeadSHA and empty Direction (should preserve existing Direction).
+	updated, _, changed, err := h.UpsertExternalTicket(ExternalTicketInput{
+		Project: "proj",
+		Actor:   "github-sync",
+		Kind:    "pr",
+		Title:   "PR #1",
+		Ref: model.ExternalRef{
+			Adapter: "github",
+			Key:     "o/r#1",
+			Kind:    "pr",
+			State:   "open",
+			HeadSHA: "sha-2",
+			CISHA:   "sha-2",
+		},
+	})
+	if err != nil || !changed {
+		t.Fatalf("refresh PR ticket: changed=%v err=%v", changed, err)
+	}
+	if updated.ExternalRef.Direction != model.PRDirectionOutgoing {
+		t.Fatalf("Direction = %q, want %q", updated.ExternalRef.Direction, model.PRDirectionOutgoing)
+	}
+
+	var sawReason bool
+	select {
+	case ev := <-sub.Live:
+		if ev.Type == "ticket.updated" && ev.TicketID == tk.ID && ev.Payload["reason"] == "head_sha_changed" {
+			sawReason = true
+		}
+	case <-time.After(2 * time.Second):
+	}
+	if !sawReason {
+		t.Fatalf("expected ticket.updated event with reason=head_sha_changed")
+	}
+
+	gotAction, err := h.Store().GetPRAction(pinned.ID)
+	if err != nil {
+		t.Fatalf("GetPRAction: %v", err)
+	}
+	if gotAction.Status != model.PRActionStale {
+		t.Fatalf("PRAction status = %q, want %q", gotAction.Status, model.PRActionStale)
 	}
 }

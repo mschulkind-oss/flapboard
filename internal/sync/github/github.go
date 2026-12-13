@@ -74,9 +74,10 @@ type orgState struct {
 }
 
 type projectState struct {
-	mu    sync.Mutex
-	etags map[string]string // endpoint -> last ETag of page 1
-	since string            // RFC3339 watermark for the comments endpoint
+	mu              sync.Mutex
+	etags           map[string]string // endpoint -> last ETag of page 1
+	since           string            // RFC3339 watermark for the issues/comments endpoint
+	prCommentsSince string            // RFC3339 watermark for the pulls/comments endpoint
 	// openPRs are the open pull requests seen on the last walked pulls listing. CI and review
 	// state change without touching the PR's updated_at, so they are re-checked even when the
 	// listing answers 304.
@@ -343,6 +344,27 @@ type ghComment struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type ghPullReviewComment struct {
+	ID             int64     `json:"id"`
+	Body           string    `json:"body"`
+	HTMLURL        string    `json:"html_url"`
+	PullRequestURL string    `json:"pull_request_url"`
+	Path           string    `json:"path"`
+	Line           int       `json:"line"`
+	OriginalLine   int       `json:"original_line"`
+	User           ghUser    `json:"user"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+type ghPullReview struct {
+	ID          int64     `json:"id"`
+	State       string    `json:"state"`
+	Body        string    `json:"body"`
+	HTMLURL     string    `json:"html_url"`
+	User        ghUser    `json:"user"`
+	SubmittedAt time.Time `json:"submitted_at"`
+}
+
 type ghRepo struct {
 	FullName string `json:"full_name"`
 	Archived bool   `json:"archived"`
@@ -380,6 +402,11 @@ func (s *Syncer) syncRepo(ctx context.Context, p model.Project, repo string, iss
 	if len(errs) == 0 {
 		if err := s.syncComments(ctx, p, repo, st, started); err != nil {
 			errs = append(errs, fmt.Errorf("comments: %w", err))
+		}
+		if prs {
+			if err := s.syncPullReviewComments(ctx, repo, st, started); err != nil {
+				errs = append(errs, fmt.Errorf("pr comments: %w", err))
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -535,6 +562,10 @@ func pullStatus(it ghPull) string {
 }
 
 func (s *Syncer) upsertPull(ctx context.Context, p model.Project, repo string, it ghPull) error {
+	return s.upsertPullWithDirection(ctx, p, repo, it, "")
+}
+
+func (s *Syncer) upsertPullWithDirection(ctx context.Context, p model.Project, repo string, it ghPull, direction string) error {
 	status := pullStatus(it)
 	labels := labelNames(it.Labels)
 	cx := map[string]string{
@@ -544,6 +575,9 @@ func (s *Syncer) upsertPull(ctx context.Context, p model.Project, repo string, i
 		"pr_base":  it.Base.Ref,
 		"pr_draft": strconv.FormatBool(it.Draft),
 	}
+	if it.Head.SHA != "" {
+		cx["ci_sha"] = it.Head.SHA
+	}
 	if status == "" { // CI and reviews only matter while the PR is open
 		s.prChecks(ctx, repo, it, cx)
 	}
@@ -551,7 +585,26 @@ func (s *Syncer) upsertPull(ctx context.Context, p model.Project, repo string, i
 	if it.MergedAt != nil && *it.MergedAt != "" {
 		extState = "merged"
 	}
-	return s.upsert(p, repo, "pr", it.Number, it.HTMLURL, it.Title, it.Body, labels, status, extState, it.CreatedAt, cx, "pr")
+	ref := model.ExternalRef{
+		Adapter:   Adapter,
+		Key:       fmt.Sprintf("%s#%d", repo, it.Number),
+		URL:       it.HTMLURL,
+		Kind:      "pr",
+		State:     extState,
+		HeadSHA:   it.Head.SHA,
+		CISHA:     it.Head.SHA,
+		Direction: direction,
+		SyncedAt:  s.now().UTC().Format(time.RFC3339),
+	}
+	if err := s.upsertWithRef(p, repo, it.Number, ref, it.Title, it.Body, labels, status, it.CreatedAt, cx, "pr"); err != nil {
+		return err
+	}
+	if status == "" {
+		if err := s.syncPullReviewBodies(ctx, repo, it.Number); err != nil {
+			s.logf("%s#%d review bodies: %v", repo, it.Number, err)
+		}
+	}
+	return nil
 }
 
 // prChecks fills ci_status and review_decision for an open PR. Lookup failures are logged
@@ -672,6 +725,18 @@ func (s *Syncer) reviewDecision(ctx context.Context, repo string, number int) (s
 }
 
 func (s *Syncer) upsert(p model.Project, repo, refKind string, number int, url, title, body string, labels []string, status, extState string, created time.Time, ctxMap map[string]string, kind string) error {
+	ref := model.ExternalRef{
+		Adapter:  Adapter,
+		Key:      fmt.Sprintf("%s#%d", repo, number),
+		URL:      url,
+		Kind:     refKind,
+		State:    extState,
+		SyncedAt: s.now().UTC().Format(time.RFC3339),
+	}
+	return s.upsertWithRef(p, repo, number, ref, title, body, labels, status, created, ctxMap, kind)
+}
+
+func (s *Syncer) upsertWithRef(p model.Project, repo string, number int, ref model.ExternalRef, title, body string, labels []string, status string, created time.Time, ctxMap map[string]string, kind string) error {
 	if kind != "" && !contains(s.Hub.AllowedKinds(p.Slug), kind) {
 		kind = "" // fall back to the project's default kind
 	}
@@ -679,16 +744,9 @@ func (s *Syncer) upsert(p model.Project, repo, refKind string, number int, url, 
 		title = fmt.Sprintf("%s#%d", repo, number)
 	}
 	_, _, _, err := s.Hub.UpsertExternalTicket(hub.ExternalTicketInput{
-		Project: p.Slug,
-		Actor:   s.actor(),
-		Ref: model.ExternalRef{
-			Adapter:  Adapter,
-			Key:      fmt.Sprintf("%s#%d", repo, number),
-			URL:      url,
-			Kind:     refKind,
-			State:    extState,
-			SyncedAt: s.now().UTC().Format(time.RFC3339),
-		},
+		Project:     p.Slug,
+		Actor:       s.actor(),
+		Ref:         ref,
 		Kind:        kind,
 		Title:       title,
 		Body:        body,
@@ -751,6 +809,96 @@ func (s *Syncer) syncComments(ctx context.Context, p model.Project, repo string,
 	// Overlap by a minute so slightly-late comments are not missed; dedup is by external_id.
 	st.since = started.Add(-time.Minute).Format(time.RFC3339)
 	return nil
+}
+
+func (s *Syncer) syncPullReviewComments(ctx context.Context, repo string, st *projectState, started time.Time) error {
+	path := fmt.Sprintf("repos/%s/pulls/comments?per_page=100&sort=created&direction=asc", repo)
+	if st.prCommentsSince != "" {
+		path += "&since=" + st.prCommentsSince
+	}
+	_, err := s.pages(ctx, st, path, false, func(body []byte) error {
+		var items []ghPullReviewComment
+		if err := json.Unmarshal(body, &items); err != nil {
+			return fmt.Errorf("decode pr comments: %w", err)
+		}
+		for _, c := range items {
+			m := issueNumRe.FindStringSubmatch(c.PullRequestURL)
+			if m == nil || strings.TrimSpace(c.Body) == "" {
+				continue
+			}
+			t, err := s.Hub.Index().FindTicketByExternalRef(Adapter, repo+"#"+m[1])
+			if err != nil {
+				continue // PR ticket not mirrored; skip
+			}
+			line := c.Line
+			if line <= 0 {
+				line = c.OriginalLine
+			}
+			sourceRef := fmt.Sprintf("%s#%s", repo, m[1])
+			if c.Path != "" {
+				if line > 0 {
+					sourceRef = fmt.Sprintf("%s:%d", c.Path, line)
+				} else {
+					sourceRef = c.Path
+				}
+			}
+			if _, _, err := s.Hub.ImportExternalComment(t.ID, hub.ExternalCommentInput{
+				Actor:       s.actor(),
+				Author:      "github:" + c.User.Login,
+				Body:        c.Body,
+				ExternalID:  "pr-comment:" + strconv.FormatInt(c.ID, 10),
+				ExternalURL: c.HTMLURL,
+				Provenance:  "github:" + repo,
+				Trust:       model.TrustUntrusted,
+				Sensitivity: model.SensitivityPublic,
+				SourceRef:   sourceRef,
+				CreatedAt:   c.CreatedAt,
+			}); err != nil {
+				return fmt.Errorf("pr comment %d: %w", c.ID, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	st.prCommentsSince = started.Add(-time.Minute).Format(time.RFC3339)
+	return nil
+}
+
+func (s *Syncer) syncPullReviewBodies(ctx context.Context, repo string, number int) error {
+	t, err := s.Hub.Index().FindTicketByExternalRef(Adapter, fmt.Sprintf("%s#%d", repo, number))
+	if err != nil {
+		return nil
+	}
+	path := fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", repo, number)
+	_, err = s.pagesWithETags(ctx, map[string]string{}, path, false, func(body []byte) error {
+		var reviews []ghPullReview
+		if err := json.Unmarshal(body, &reviews); err != nil {
+			return fmt.Errorf("decode pr reviews: %w", err)
+		}
+		for _, r := range reviews {
+			if strings.TrimSpace(r.Body) == "" || r.ID == 0 {
+				continue
+			}
+			if _, _, err := s.Hub.ImportExternalComment(t.ID, hub.ExternalCommentInput{
+				Actor:       s.actor(),
+				Author:      "github:" + r.User.Login,
+				Body:        r.Body,
+				ExternalID:  "pr-review:" + strconv.FormatInt(r.ID, 10),
+				ExternalURL: r.HTMLURL,
+				Provenance:  "github:" + repo,
+				Trust:       model.TrustUntrusted,
+				Sensitivity: model.SensitivityPublic,
+				SourceRef:   fmt.Sprintf("%s#%d", repo, number),
+				CreatedAt:   r.SubmittedAt,
+			}); err != nil {
+				return fmt.Errorf("pr review %d: %w", r.ID, err)
+			}
+		}
+		return nil
+	})
+	return err
 }
 
 // pages fetches path and follows Link rel="next". When conditional, page 1 sends
