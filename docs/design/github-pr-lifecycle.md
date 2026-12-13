@@ -57,11 +57,11 @@ Four gaps prevent end-to-end PR workflows:
 
 | Direction | Discovery source | Default routing | Typical trust / gate |
 | :--- | :--- | :--- | :--- |
-| `incoming` | `repos/{owner}/{repo}/pulls` on adopted repos | Owning adopted project | Untrusted unless `trusted_authors`; `Merge`/`Reply` gated |
+| `incoming` | `repos/{owner}/{repo}/pulls` (and `/issues`) on adopted repos or org-discovered repos ([OQ-PR1](#OQ-PR1)) | Matched adopted project (`repo:` URL/slug), else `inbox` | Untrusted unless `trusted_authors`; `Merge`/`Reply` gated |
 | `outgoing` | `author:@me` search, `flapboard pr track <url>`, or `/outbox` `Create PR` | Owning project or siding | Self-authored; `Create PR` / public replies policy-gated |
 | `review_requested` | `review-requested:@me` search across configured scope ([OQ-PR1](#OQ-PR1)) | Configured target project (e.g., `code-review`) | Routes straight to review workspace; `Submit Review` gated |
 
-Personal and work GitHub identities remain isolated on their respective hubs (using each host's `gh` broker/token and compartment rules from [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md)).
+Org-wide discovery polls `GET /orgs/{org}/repos` on a `15m` interval with `ETag` conditional requests so newly created repositories (for example across `mschulkind-oss/*`) are picked up automatically for both issues and PRs without per-repo config. Personal and work GitHub identities remain isolated on their respective hubs (using each host's `gh` broker/token and compartment rules from [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md)).
 
 ## 4. Transactional PR Lifecycle and `head_sha` Pinning
 
@@ -108,7 +108,7 @@ Agents propose PR actions directly on the ticket (via CLI/API), which appear in 
 
 ## 5. Edge Cases, Failure Modes, Concurrency, and Defaults
 
-- **Poll cadence & rate limits:** Default `60s` poll interval per syncer; uses conditional `ETag` requests and honors `Retry-After` / secondary rate-limit backoff capped at `15m` without dropping state.
+- **Poll cadence & rate limits:** Default `60s` poll interval per repo syncer (`15m` for org repo enumeration via `GET /orgs/{org}/repos`); uses conditional `ETag` requests and honors `Retry-After` / secondary rate-limit backoff capped at `15m` without dropping state.
 - **Concurrent force-push vs. human click:** Both Flapboard's pre-check (`proposed_head_sha == current_head_sha`) and GitHub's `sha` parameter on `PUT /pulls/{n}/merge` reject stale merges with `409 head_sha_changed`; the human sees a clear stale notice and the watcher is re-woken.
 - **Non-idempotent API failures:** Failed `Merge` or `Create PR` calls transition the outbox item to `failed` with the verbatim GitHub error and never auto-retry without human action.
 - **Draft PRs:** Synced with `pr_draft: true`; agents may inspect them, but `Merge` proposals are disallowed while `pr_draft` is true.
