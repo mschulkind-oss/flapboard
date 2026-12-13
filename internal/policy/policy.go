@@ -174,6 +174,12 @@ const (
 	ActionTicketRead        = "ticket:read"
 	ActionTicketUpdate      = "ticket:update"
 	ActionTicketMove        = "ticket:move"
+	ActionProjectDiscover   = "project:discover"
+	ActionDocRead           = "doc:read"
+	ActionRoadmapRead       = "roadmap:read"
+	ActionRoadmapSync       = "roadmap:sync"
+	ActionDocSync           = "doc:sync"
+	ActionBridgeSync        = "bridge:sync"
 	ActionGateAdmit         = "gate:admit"
 	ActionGateTriage        = "gate:triage"
 	ActionGateBuild         = "gate:build"
@@ -194,6 +200,18 @@ func NormalizeAction(raw string) string {
 		return ActionTicketFile
 	case "read", "list", "show", "search":
 		return ActionTicketRead
+	case "discover":
+		return ActionProjectDiscover
+	case "doc_read", "read_doc":
+		return ActionDocRead
+	case "roadmap_read", "read_roadmap":
+		return ActionRoadmapRead
+	case "roadmap_sync":
+		return ActionRoadmapSync
+	case "doc_sync":
+		return ActionDocSync
+	case "bridge_sync":
+		return ActionBridgeSync
 	case "update", "comment":
 		return ActionTicketUpdate
 	case "move":
@@ -223,14 +241,17 @@ func NormalizeAction(raw string) string {
 
 // Resource describes the target project or ticket for policy evaluation.
 type Resource struct {
-	Project      string `json:"project,omitempty"`
-	TicketID     string `json:"ticket_id,omitempty"`
-	Kind         string `json:"kind,omitempty"`
-	Provenance   string `json:"provenance,omitempty"`
-	Trust        string `json:"trust,omitempty"`
-	Sensitivity  string `json:"sensitivity,omitempty"`
-	GitHubAuthor string `json:"github_author,omitempty"`
-	SourceRef    string `json:"source_ref,omitempty"`
+	Project        string   `json:"project,omitempty"`
+	TargetBoundary string   `json:"target_boundary,omitempty"`
+	Visibility     string   `json:"visibility,omitempty"`
+	AudienceTags   []string `json:"audience_tags,omitempty"`
+	TicketID       string   `json:"ticket_id,omitempty"`
+	Kind           string   `json:"kind,omitempty"`
+	Provenance     string   `json:"provenance,omitempty"`
+	Trust          string   `json:"trust,omitempty"`
+	Sensitivity    string   `json:"sensitivity,omitempty"`
+	GitHubAuthor   string   `json:"github_author,omitempty"`
+	SourceRef      string   `json:"source_ref,omitempty"`
 }
 
 // Request is the input to Engine.Evaluate.
@@ -319,18 +340,23 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 	res := normalizeResource(req.Resource)
 
 	var matches []RuleMatch
+	srcBounds := e.principalBoundaries(req.Principal)
+	targetBound := e.effectiveTargetBoundary(res)
+	policyRuleMatched := false
 
 	// 1. Evaluate explicit policy rules from config.yaml and target project.yaml.
 	for i, r := range e.hubPolicy.Rules {
-		if m, ok := evalPolicyRule(fmt.Sprintf("hub:rule:%d", i+1), "config.yaml", r, req.Principal, action, res); ok {
+		if m, ok := evalPolicyRule(fmt.Sprintf("hub:rule:%d", i+1), "config.yaml", r, req.Principal, srcBounds, action, res, targetBound); ok {
 			matches = append(matches, m)
+			policyRuleMatched = true
 		}
 	}
 	if proj, ok := e.projects[res.Project]; ok && proj.Policy != nil {
 		origin := "project.yaml:" + proj.Slug
 		for i, r := range proj.Policy.Rules {
-			if m, ok := evalPolicyRule(fmt.Sprintf("project:%s:rule:%d", proj.Slug, i+1), origin, r, req.Principal, action, res); ok {
+			if m, ok := evalPolicyRule(fmt.Sprintf("project:%s:rule:%d", proj.Slug, i+1), origin, r, req.Principal, srcBounds, action, res, targetBound); ok {
 				matches = append(matches, m)
+				policyRuleMatched = true
 			}
 		}
 	}
@@ -378,7 +404,7 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 	}
 
 	// 4. Built-in defaults and trust/gate rules for authenticated principals.
-	if builtin, ok := e.evalBuiltin(action, res, filingRuleMatched); ok {
+	if builtin, ok := e.evalBuiltin(req.Principal, action, res, filingRuleMatched, policyRuleMatched); ok {
 		matches = append(matches, builtin)
 	}
 
@@ -428,7 +454,7 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 	}
 }
 
-func (e *Engine) evalBuiltin(action string, res Resource, filingRuleMatched bool) (RuleMatch, bool) {
+func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRuleMatched, policyRuleMatched bool) (RuleMatch, bool) {
 	switch action {
 	case ActionTicketFile:
 		if filingRuleMatched {
@@ -441,7 +467,37 @@ func (e *Engine) evalBuiltin(action string, res Resource, filingRuleMatched bool
 			Reason: "default internal cross-project filing policy: allow",
 		}, true
 
-	case ActionTicketRead, ActionTicketUpdate, ActionTicketMove, ActionGateTriage, ActionGatePublish, ActionPolicyPropose:
+	case ActionTicketRead, ActionProjectDiscover, ActionDocRead, ActionRoadmapRead:
+		return e.evalReadDiscover(p, action, res, policyRuleMatched)
+
+	case ActionRoadmapSync, ActionDocSync:
+		if isHubLevelPrincipal(p) || principalOwnsProject(p, res.Project) {
+			return RuleMatch{
+				ID:     "default:" + action,
+				Origin: "default",
+				Effect: EffectAllow,
+				Reason: fmt.Sprintf("default policy permits %s for owning project or hub principal", action),
+			}, true
+		}
+		return RuleMatch{
+			ID:     "default:sync-owner-only",
+			Origin: "default",
+			Effect: EffectDeny,
+			Reason: fmt.Sprintf("only owning project or hub principal may %s %q", action, res.Project),
+		}, true
+
+	case ActionBridgeSync:
+		if isHubLevelPrincipal(p) {
+			return RuleMatch{
+				ID:     "default:" + action,
+				Origin: "default",
+				Effect: EffectAllow,
+				Reason: "default policy permits bridge:sync for hub principals",
+			}, true
+		}
+		return RuleMatch{}, false
+
+	case ActionTicketUpdate, ActionTicketMove, ActionGateTriage, ActionGatePublish, ActionPolicyPropose:
 		return RuleMatch{
 			ID:     "default:" + action,
 			Origin: "default",
@@ -567,6 +623,102 @@ func (e *Engine) evalBuiltin(action string, res Resource, filingRuleMatched bool
 	}
 }
 
+func (e *Engine) evalReadDiscover(p Principal, action string, res Resource, policyRuleMatched bool) (RuleMatch, bool) {
+	if isHubLevelPrincipal(p) {
+		return RuleMatch{
+			ID:     "default:" + action,
+			Origin: "default",
+			Effect: EffectAllow,
+			Reason: fmt.Sprintf("hub principal permitted for %s", action),
+		}, true
+	}
+	if principalOwnsProject(p, res.Project) {
+		return RuleMatch{
+			ID:     "default:same-project-read",
+			Origin: "default",
+			Effect: EffectAllow,
+			Reason: fmt.Sprintf("owning project %q permitted for %s", res.Project, action),
+		}, true
+	}
+	vis := model.NormalizeVisibility(res.Visibility)
+	if vis == model.VisibilityPrivate {
+		return RuleMatch{
+			ID:     "default:visibility-private",
+			Origin: "default",
+			Effect: EffectDeny,
+			Reason: fmt.Sprintf("%s denied: item visibility is private (fail-closed)", action),
+		}, true
+	}
+	targetBound := e.effectiveTargetBoundary(res)
+	srcBounds := e.principalBoundaries(p)
+	if slices.Contains(srcBounds, targetBound) {
+		return RuleMatch{
+			ID:     "default:same-compartment",
+			Origin: "default",
+			Effect: EffectAllow,
+			Reason: fmt.Sprintf("same-compartment %s in %q (%s)", action, targetBound, vis),
+		}, true
+	}
+	if policyRuleMatched {
+		return RuleMatch{}, false
+	}
+	return RuleMatch{
+		ID:     "default:cross-compartment-deny",
+		Origin: "default",
+		Effect: EffectDeny,
+		Reason: fmt.Sprintf("cross-compartment %s from %v to %q is denied by default", action, srcBounds, targetBound),
+	}, true
+}
+
+func (e *Engine) effectiveTargetBoundary(res Resource) string {
+	if res.TargetBoundary != "" {
+		return model.NormalizeBoundary(res.TargetBoundary)
+	}
+	if proj, ok := e.projects[res.Project]; ok {
+		return proj.EffectiveBoundary()
+	}
+	return model.BoundaryPersonal
+}
+
+func (e *Engine) projectBoundary(slug string) string {
+	if proj, ok := e.projects[strings.ToLower(strings.TrimSpace(slug))]; ok {
+		return proj.EffectiveBoundary()
+	}
+	return model.BoundaryPersonal
+}
+
+func (e *Engine) principalBoundaries(p Principal) []string {
+	if p.ScopeProject != "" {
+		return []string{e.projectBoundary(p.ScopeProject)}
+	}
+	if len(p.Projects) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(p.Projects))
+	for _, proj := range p.Projects {
+		b := e.projectBoundary(proj)
+		if !slices.Contains(out, b) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func isHubLevelPrincipal(p Principal) bool {
+	return (p.Kind == PrincipalHuman || p.Kind == PrincipalHub || p.Kind == PrincipalPoller) &&
+		p.ScopeProject == "" && len(p.Projects) == 0
+}
+
+func principalOwnsProject(p Principal, projectSlug string) bool {
+	if projectSlug == "" {
+		return false
+	}
+	if p.ScopeProject != "" {
+		return p.ScopeProject == projectSlug
+	}
+	return slices.Contains(p.Projects, projectSlug)
+}
+
 func isExternalUntrusted(res Resource) bool {
 	if res.Trust == "untrusted" {
 		return true
@@ -635,8 +787,9 @@ func (e *Engine) RulesForPrincipal(p Principal, projectFilter string) []RuleSumm
 	projectFilter = strings.ToLower(strings.TrimSpace(projectFilter))
 	var out []RuleSummary
 
+	srcBounds := e.principalBoundaries(p)
 	for i, r := range e.hubPolicy.Rules {
-		if !ruleVisibleToPrincipal(r.Principals, p) {
+		if !ruleVisibleToPrincipal(r.Principals, p, srcBounds) {
 			continue
 		}
 		if projectFilter != "" && !listMatchesValue(r.Projects, projectFilter) {
@@ -711,7 +864,7 @@ func (e *Engine) RulesForPrincipal(p Principal, projectFilter string) []RuleSumm
 		}
 		origin := "project.yaml:" + slug
 		for i, r := range proj.Policy.Rules {
-			if !ruleVisibleToPrincipal(r.Principals, p) {
+			if !ruleVisibleToPrincipal(r.Principals, p, srcBounds) {
 				continue
 			}
 			eff, ok := NormalizeEffect(r.Effect)
@@ -811,7 +964,7 @@ func nonEmptySlice(s string) []string {
 	return []string{s}
 }
 
-func ruleVisibleToPrincipal(selectors []string, p Principal) bool {
+func ruleVisibleToPrincipal(selectors []string, p Principal, srcBounds []string) bool {
 	if p.Kind == PrincipalHuman || p.Kind == PrincipalHub {
 		return true
 	}
@@ -819,7 +972,7 @@ func ruleVisibleToPrincipal(selectors []string, p Principal) bool {
 		return true
 	}
 	for _, sel := range selectors {
-		if principalSelectorMatches(sel, p) {
+		if principalSelectorMatchesWithBoundaries(sel, p, srcBounds) {
 			return true
 		}
 	}
@@ -834,19 +987,37 @@ func projectVisibleToPrincipal(slug string, p Principal) bool {
 }
 
 func normalizeResource(r Resource) Resource {
+	var tags []string
+	for _, t := range r.AudienceTags {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t != "" && !slices.Contains(tags, t) {
+			tags = append(tags, t)
+		}
+	}
+	var tb string
+	if strings.TrimSpace(r.TargetBoundary) != "" {
+		tb = model.NormalizeBoundary(r.TargetBoundary)
+	}
+	var vis string
+	if strings.TrimSpace(r.Visibility) != "" {
+		vis = model.NormalizeVisibility(r.Visibility)
+	}
 	return Resource{
-		Project:      strings.ToLower(strings.TrimSpace(r.Project)),
-		TicketID:     strings.ToUpper(strings.TrimSpace(r.TicketID)),
-		Kind:         strings.ToLower(strings.TrimSpace(r.Kind)),
-		Provenance:   strings.ToLower(strings.TrimSpace(r.Provenance)),
-		Trust:        strings.ToLower(strings.TrimSpace(r.Trust)),
-		Sensitivity:  strings.ToLower(strings.TrimSpace(r.Sensitivity)),
-		GitHubAuthor: strings.ToLower(strings.TrimSpace(r.GitHubAuthor)),
-		SourceRef:    strings.TrimSpace(r.SourceRef),
+		Project:        strings.ToLower(strings.TrimSpace(r.Project)),
+		TargetBoundary: tb,
+		Visibility:     vis,
+		AudienceTags:   tags,
+		TicketID:       strings.ToUpper(strings.TrimSpace(r.TicketID)),
+		Kind:           strings.ToLower(strings.TrimSpace(r.Kind)),
+		Provenance:     strings.ToLower(strings.TrimSpace(r.Provenance)),
+		Trust:          strings.ToLower(strings.TrimSpace(r.Trust)),
+		Sensitivity:    strings.ToLower(strings.TrimSpace(r.Sensitivity)),
+		GitHubAuthor:   strings.ToLower(strings.TrimSpace(r.GitHubAuthor)),
+		SourceRef:      strings.TrimSpace(r.SourceRef),
 	}
 }
 
-func evalPolicyRule(defaultID, origin string, r model.PolicyRule, p Principal, action string, res Resource) (RuleMatch, bool) {
+func evalPolicyRule(defaultID, origin string, r model.PolicyRule, p Principal, srcBounds []string, action string, res Resource, targetBound string) (RuleMatch, bool) {
 	eff, ok := NormalizeEffect(r.Effect)
 	if !ok {
 		return RuleMatch{}, false
@@ -854,7 +1025,7 @@ func evalPolicyRule(defaultID, origin string, r model.PolicyRule, p Principal, a
 	if len(r.Principals) > 0 {
 		matched := false
 		for _, sel := range r.Principals {
-			if principalSelectorMatches(sel, p) {
+			if principalSelectorMatchesWithBoundaries(sel, p, srcBounds) {
 				matched = true
 				break
 			}
@@ -877,6 +1048,15 @@ func evalPolicyRule(defaultID, origin string, r model.PolicyRule, p Principal, a
 		}
 	}
 	if !listMatchesValue(r.Projects, res.Project) {
+		return RuleMatch{}, false
+	}
+	if !listMatchesValue(r.Boundaries, targetBound) {
+		return RuleMatch{}, false
+	}
+	if !listMatchesValue(r.Visibilities, model.NormalizeVisibility(res.Visibility)) {
+		return RuleMatch{}, false
+	}
+	if len(r.AudienceTags) > 0 && !listMatchesAny(r.AudienceTags, res.AudienceTags) {
 		return RuleMatch{}, false
 	}
 	if !listMatchesValue(r.Kinds, res.Kind) {
@@ -940,9 +1120,17 @@ func evalFilingRule(id, origin string, fr model.FilingRule, p Principal, res Res
 }
 
 func principalSelectorMatches(sel string, p Principal) bool {
+	return principalSelectorMatchesWithBoundaries(sel, p, nil)
+}
+
+func principalSelectorMatchesWithBoundaries(sel string, p Principal, srcBounds []string) bool {
 	s := strings.ToLower(strings.TrimSpace(sel))
 	if s == "" || s == "*" {
 		return true
+	}
+	if strings.HasPrefix(s, "boundary:") {
+		wantBound := strings.TrimPrefix(s, "boundary:")
+		return wantBound != "" && slices.Contains(srcBounds, wantBound)
 	}
 	if s == strings.ToLower(p.ID) {
 		return true
@@ -959,6 +1147,18 @@ func principalSelectorMatches(sel string, p Principal) bool {
 	}
 	if p.ScopeProject != "" && (s == p.ScopeProject || s == "project:"+p.ScopeProject) {
 		return true
+	}
+	return false
+}
+
+func listMatchesAny(allowed, vals []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, v := range vals {
+		if listMatchesValue(allowed, v) {
+			return true
+		}
 	}
 	return false
 }

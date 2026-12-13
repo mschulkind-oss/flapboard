@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -112,6 +113,7 @@ func IsTerminalStatusForType(boardType, status string) bool {
 type Project struct {
 	Slug        string             `yaml:"slug" json:"slug"`
 	Type        string             `yaml:"type,omitempty" json:"type,omitempty"`
+	Boundary    string             `yaml:"boundary,omitempty" json:"boundary,omitempty"`
 	DisplayName string             `yaml:"display_name,omitempty" json:"display_name,omitempty"`
 	Description string             `yaml:"description,omitempty" json:"description,omitempty"`
 	IDPrefix    string             `yaml:"id_prefix,omitempty" json:"id_prefix,omitempty"`
@@ -121,10 +123,80 @@ type Project struct {
 	Topics      []string           `yaml:"topics,omitempty" json:"topics,omitempty"`
 	Metadata    map[string]string  `yaml:"metadata,omitempty" json:"metadata,omitempty"`
 	Sync        *ProjectSyncConfig `yaml:"sync,omitempty" json:"sync,omitempty"`
+	Docs        *ProjectDocsConfig `yaml:"docs,omitempty" json:"docs,omitempty"`
 	Policy      *PolicyConfig      `yaml:"policy,omitempty" json:"policy,omitempty"`
 	BuiltIn     bool               `yaml:"-" json:"built_in,omitempty"`
 	CreatedAt   time.Time          `yaml:"created_at" json:"created_at"`
 	UpdatedAt   time.Time          `yaml:"updated_at,omitempty" json:"updated_at,omitempty"`
+}
+
+// Compartment boundary values for projects.
+const (
+	BoundaryOSS      = "oss"
+	BoundaryPersonal = "personal"
+	BoundaryFamily   = "family"
+	BoundaryWork     = "work"
+)
+
+// NormalizeBoundary normalizes a compartment boundary name, defaulting to "personal" when unset.
+func NormalizeBoundary(raw string) string {
+	b := strings.ToLower(strings.TrimSpace(raw))
+	if b == "" {
+		return BoundaryPersonal
+	}
+	return b
+}
+
+// EffectiveBoundary returns Boundary normalized, defaulting to "personal" when unset.
+func (p Project) EffectiveBoundary() string {
+	return NormalizeBoundary(p.Boundary)
+}
+
+// ProjectDocsConfig holds sidecar visibility and path settings for a project's
+// synced docs and roadmap in <store>/<slug>/project.yaml.
+type ProjectDocsConfig struct {
+	DefaultVisibility string              `yaml:"default_visibility,omitempty" json:"default_visibility,omitempty"`
+	Roadmap           string              `yaml:"roadmap,omitempty" json:"roadmap,omitempty"`
+	Paths             []string            `yaml:"paths,omitempty" json:"paths,omitempty"`
+	Rules             []DocVisibilityRule `yaml:"rules,omitempty" json:"rules,omitempty"`
+}
+
+// DocVisibilityRule assigns a visibility tier and optional audience tags to
+// repo-relative doc or roadmap paths matching a glob or exact pattern.
+type DocVisibilityRule struct {
+	Pattern    string   `yaml:"pattern" json:"pattern"`
+	Visibility string   `yaml:"visibility,omitempty" json:"visibility,omitempty"`
+	Audience   []string `yaml:"audience,omitempty" json:"audience,omitempty"`
+}
+
+// EffectiveDefaultVisibility returns the normalized default visibility, failing closed to "private".
+func (c *ProjectDocsConfig) EffectiveDefaultVisibility() string {
+	if c == nil {
+		return VisibilityPrivate
+	}
+	return NormalizeVisibility(c.DefaultVisibility)
+}
+
+// EffectiveVisibilityForPath resolves the visibility tier and audience tags for a
+// repo-relative path, failing closed to "private" when omitted or unmatched.
+func (c *ProjectDocsConfig) EffectiveVisibilityForPath(relPath string) (string, []string) {
+	if c == nil {
+		return VisibilityPrivate, nil
+	}
+	clean := path.Clean(strings.TrimSpace(relPath))
+	for _, r := range c.Rules {
+		pat := strings.TrimSpace(r.Pattern)
+		if pat == "" {
+			continue
+		}
+		if pat == clean {
+			return NormalizeVisibility(r.Visibility), slices.Clone(r.Audience)
+		}
+		if matched, err := path.Match(pat, clean); err == nil && matched {
+			return NormalizeVisibility(r.Visibility), slices.Clone(r.Audience)
+		}
+	}
+	return c.EffectiveDefaultVisibility(), nil
 }
 
 // ProjectSyncConfig holds opt-in external tracker sync settings for a project.
@@ -213,16 +285,19 @@ type FilingRule struct {
 
 // PolicyRule is a declarative rule over (Principal, Action, Resource).
 type PolicyRule struct {
-	ID          string   `yaml:"id,omitempty" json:"id,omitempty"`
-	Principals  []string `yaml:"principals,omitempty" json:"principals,omitempty"`
-	Actions     []string `yaml:"actions,omitempty" json:"actions,omitempty"`
-	Projects    []string `yaml:"projects,omitempty" json:"projects,omitempty"`
-	Kinds       []string `yaml:"kinds,omitempty" json:"kinds,omitempty"`
-	Provenances []string `yaml:"provenances,omitempty" json:"provenances,omitempty"`
-	Trusts      []string `yaml:"trusts,omitempty" json:"trusts,omitempty"`
-	Authors     []string `yaml:"authors,omitempty" json:"authors,omitempty"`
-	Effect      string   `yaml:"effect" json:"effect"`
-	Reason      string   `yaml:"reason,omitempty" json:"reason,omitempty"`
+	ID           string   `yaml:"id,omitempty" json:"id,omitempty"`
+	Principals   []string `yaml:"principals,omitempty" json:"principals,omitempty"`
+	Actions      []string `yaml:"actions,omitempty" json:"actions,omitempty"`
+	Projects     []string `yaml:"projects,omitempty" json:"projects,omitempty"`
+	Boundaries   []string `yaml:"boundaries,omitempty" json:"boundaries,omitempty"`
+	Visibilities []string `yaml:"visibilities,omitempty" json:"visibilities,omitempty"`
+	AudienceTags []string `yaml:"audience_tags,omitempty" json:"audience_tags,omitempty"`
+	Kinds        []string `yaml:"kinds,omitempty" json:"kinds,omitempty"`
+	Provenances  []string `yaml:"provenances,omitempty" json:"provenances,omitempty"`
+	Trusts       []string `yaml:"trusts,omitempty" json:"trusts,omitempty"`
+	Authors      []string `yaml:"authors,omitempty" json:"authors,omitempty"`
+	Effect       string   `yaml:"effect" json:"effect"`
+	Reason       string   `yaml:"reason,omitempty" json:"reason,omitempty"`
 }
 
 // EffectiveAutoBuildKinds returns the normalized auto_build_kinds list,
@@ -311,6 +386,9 @@ type ProjectSummary struct {
 	OpenCount  int `json:"open_count"`
 	TotalCount int `json:"total_count"`
 }
+
+// KindRoadmap is the reserved ticket kind for lazily materialized roadmap entries.
+const KindRoadmap = "roadmap"
 
 // DefaultKinds are allowed when a project does not configure custom kinds.
 var DefaultKinds = []string{"bug", "feature", "idea", "question", "task", "discussion"}
@@ -425,11 +503,28 @@ type CommentRevision struct {
 	EditedAt time.Time `yaml:"edited_at" json:"edited_at"`
 }
 
-// Comment visibility values.
+// Comment and doc/roadmap visibility values.
 const (
 	VisibilityInternal = "internal"
 	VisibilityPublic   = "public"
+	VisibilityPeers    = "peers"
+	VisibilityPrivate  = "private"
 )
+
+// NormalizeVisibility normalizes a visibility tier, failing closed to "private"
+// when empty or unrecognized.
+func NormalizeVisibility(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case VisibilityPublic:
+		return VisibilityPublic
+	case VisibilityPeers:
+		return VisibilityPeers
+	case VisibilityPrivate:
+		return VisibilityPrivate
+	default:
+		return VisibilityPrivate
+	}
+}
 
 // Comment external state values.
 const (

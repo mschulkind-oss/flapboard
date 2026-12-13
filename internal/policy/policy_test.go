@@ -3,6 +3,7 @@ package policy
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
@@ -435,6 +436,283 @@ func FuzzPolicyEvaluate(f *testing.F) {
 		// Invariant 3: anonymous principal is never allowed.
 		if p.Kind == PrincipalAnonymous && d1.Allowed {
 			t.Fatalf("anonymous principal was allowed: %+v", d1)
+		}
+	})
+}
+
+func TestCompartmentReadAndDiscoverPolicy(t *testing.T) {
+	ctx := context.Background()
+	workA := PrincipalFromToken(config.ResolvedToken{Name: "work-a", Projects: []string{"work-a"}}, "")
+	workB := PrincipalFromToken(config.ResolvedToken{Name: "work-b", Projects: []string{"work-b"}}, "")
+	ossProj := PrincipalFromToken(config.ResolvedToken{Name: "oss-p", Projects: []string{"oss-p"}}, "")
+	human := HumanPrincipal()
+
+	projects := []model.Project{
+		{Slug: "work-a", Boundary: model.BoundaryWork},
+		{Slug: "work-b", Boundary: model.BoundaryWork},
+		{Slug: "oss-p", Boundary: model.BoundaryOSS},
+		{Slug: "personal-p"}, // defaults to personal
+	}
+
+	// Configure work -> oss read/discover and work-a -> personal-p ticket:file.
+	hubCfg := model.PolicyConfig{
+		FilingRules: []model.FilingRule{
+			{From: "work-a", To: "personal-p", Effect: "allow", Reason: "allow filing only"},
+		},
+		Rules: []model.PolicyRule{
+			{
+				ID:         "work-reads-oss",
+				Principals: []string{"boundary:work"},
+				Actions:    []string{ActionProjectDiscover, ActionDocRead, ActionRoadmapRead, ActionTicketRead},
+				Boundaries: []string{model.BoundaryOSS},
+				Effect:     "allow",
+				Reason:     "work projects may read public/peers OSS items",
+			},
+		},
+	}
+
+	eng := NewEngine(hubCfg, projects)
+
+	// 1. Same-compartment read/discover allowed for peers/public items.
+	for _, act := range []string{ActionProjectDiscover, ActionDocRead, ActionRoadmapRead, ActionTicketRead} {
+		dec := eng.Evaluate(ctx, Request{
+			Principal: workA,
+			Action:    act,
+			Resource:  Resource{Project: "work-b", Visibility: model.VisibilityPeers},
+		})
+		if !dec.Allowed || dec.Effect != EffectAllow {
+			t.Fatalf("same-compartment %s should be allowed, got %+v", act, dec)
+		}
+	}
+
+	// 2. Cross-compartment read/discover denied by default (work -> personal, oss -> work).
+	for _, tc := range []struct {
+		p      Principal
+		target string
+	}{
+		{workA, "personal-p"},
+		{ossProj, "work-a"},
+	} {
+		for _, act := range []string{ActionProjectDiscover, ActionDocRead, ActionRoadmapRead, ActionTicketRead} {
+			dec := eng.Evaluate(ctx, Request{
+				Principal: tc.p,
+				Action:    act,
+				Resource:  Resource{Project: tc.target, Visibility: model.VisibilityPublic},
+			})
+			if dec.Allowed || dec.Effect != EffectDeny {
+				t.Fatalf("cross-compartment %s (%s -> %s) should be denied by default, got %+v", act, tc.p.ID, tc.target, dec)
+			}
+		}
+	}
+
+	// 3. Configured work -> oss allows reading public/peers items.
+	for _, vis := range []string{model.VisibilityPublic, model.VisibilityPeers} {
+		dec := eng.Evaluate(ctx, Request{
+			Principal: workA,
+			Action:    ActionDocRead,
+			Resource:  Resource{Project: "oss-p", Visibility: vis},
+		})
+		if !dec.Allowed || dec.Effect != EffectAllow {
+			t.Fatalf("configured work -> oss doc:read (%s) should be allowed, got %+v", vis, dec)
+		}
+	}
+
+	// 4. send (ticket:file) never implies read or discover.
+	fileDec := eng.Evaluate(ctx, Request{
+		Principal: workA,
+		Action:    ActionTicketFile,
+		Resource:  Resource{Project: "personal-p"},
+	})
+	if !fileDec.Allowed {
+		t.Fatalf("expected ticket:file work-a -> personal-p to be allowed, got %+v", fileDec)
+	}
+	for _, act := range []string{ActionTicketRead, ActionProjectDiscover, ActionDocRead, ActionRoadmapRead} {
+		dec := eng.Evaluate(ctx, Request{
+			Principal: workA,
+			Action:    act,
+			Resource:  Resource{Project: "personal-p", Visibility: model.VisibilityPublic},
+		})
+		if dec.Allowed || dec.Effect != EffectDeny {
+			t.Fatalf("ticket:file grant must never imply %s, got %+v", act, dec)
+		}
+	}
+
+	// 5. Hub human principal can read/discover across compartments on the single-operator hub.
+	if dec := eng.Evaluate(ctx, Request{
+		Principal: human,
+		Action:    ActionDocRead,
+		Resource:  Resource{Project: "work-a", Visibility: model.VisibilityPrivate},
+	}); !dec.Allowed {
+		t.Fatalf("human should read private doc on hub, got %+v", dec)
+	}
+	_ = workB
+}
+
+func TestVisibilityFailClosed(t *testing.T) {
+	ctx := context.Background()
+	workA := PrincipalFromToken(config.ResolvedToken{Name: "work-a", Projects: []string{"work-a"}}, "")
+	projects := []model.Project{
+		{Slug: "work-a", Boundary: model.BoundaryWork},
+		{Slug: "work-b", Boundary: model.BoundaryWork},
+		{Slug: "oss-p", Boundary: model.BoundaryOSS},
+	}
+
+	eng := NewEngine(model.PolicyConfig{
+		Rules: []model.PolicyRule{
+			{
+				ID:           "work-reads-oss-tagged",
+				Principals:   []string{"boundary:work"},
+				Actions:      []string{ActionDocRead, ActionRoadmapRead, ActionProjectDiscover},
+				Boundaries:   []string{model.BoundaryOSS},
+				AudienceTags: []string{"oss", "agents"},
+				Effect:       "allow",
+			},
+		},
+	}, projects)
+
+	// Omitted visibility ("") fails closed to private for cross-project callers, even in same compartment.
+	for _, act := range []string{ActionProjectDiscover, ActionDocRead, ActionRoadmapRead, ActionTicketRead} {
+		dec := eng.Evaluate(ctx, Request{
+			Principal: workA,
+			Action:    act,
+			Resource:  Resource{Project: "work-b"},
+		})
+		if dec.Allowed || dec.Effect != EffectDeny {
+			t.Fatalf("omitted visibility on cross-project %s must fail closed, got %+v", act, dec)
+		}
+	}
+
+	// Explicit private also fails closed even when work -> oss rule matches.
+	decOSSPriv := eng.Evaluate(ctx, Request{
+		Principal: workA,
+		Action:    ActionDocRead,
+		Resource:  Resource{Project: "oss-p", Visibility: model.VisibilityPrivate, AudienceTags: []string{"oss"}},
+	})
+	if decOSSPriv.Allowed || decOSSPriv.Effect != EffectDeny {
+		t.Fatalf("private visibility must fail closed even with compartment allow rule, got %+v", decOSSPriv)
+	}
+
+	// Audience tag mismatch fails closed when rule requires audience_tags.
+	decWrongTag := eng.Evaluate(ctx, Request{
+		Principal: workA,
+		Action:    ActionDocRead,
+		Resource:  Resource{Project: "oss-p", Visibility: model.VisibilityPublic, AudienceTags: []string{"internal-only"}},
+	})
+	if decWrongTag.Allowed || decWrongTag.Effect != EffectDeny {
+		t.Fatalf("mismatched audience tag should deny, got %+v", decWrongTag)
+	}
+
+	// Both compartment + audience tag + visibility permit -> allow.
+	decOK := eng.Evaluate(ctx, Request{
+		Principal: workA,
+		Action:    ActionDocRead,
+		Resource:  Resource{Project: "oss-p", Visibility: model.VisibilityPublic, AudienceTags: []string{"agents"}},
+	})
+	if !decOK.Allowed || decOK.Effect != EffectAllow {
+		t.Fatalf("matching compartment, visibility, and audience should allow, got %+v", decOK)
+	}
+
+	// Owning project can read its own omitted/private items.
+	decSelf := eng.Evaluate(ctx, Request{
+		Principal: workA,
+		Action:    ActionDocRead,
+		Resource:  Resource{Project: "work-a"},
+	})
+	if !decSelf.Allowed || decSelf.Effect != EffectAllow {
+		t.Fatalf("owning project should read its own private doc, got %+v", decSelf)
+	}
+}
+
+func TestPropertyCompartmentAndVisibilityFailClosed(t *testing.T) {
+	ctx := context.Background()
+	projects := []model.Project{
+		{Slug: "alpha", Boundary: model.BoundaryWork},
+		{Slug: "beta", Boundary: model.BoundaryPersonal},
+		{Slug: "gamma", Boundary: model.BoundaryFamily},
+	}
+	eng := NewEngine(model.PolicyConfig{
+		FilingRules: []model.FilingRule{
+			{From: "*", To: "*", Effect: "allow"},
+		},
+	}, projects)
+
+	principals := []Principal{
+		AnonymousPrincipal(),
+		PrincipalFromToken(config.ResolvedToken{Name: "a", Projects: []string{"alpha"}}, ""),
+		PrincipalFromToken(config.ResolvedToken{Name: "j", Projects: []string{"alpha"}, Jail: "j1"}, ""),
+	}
+	readActions := []string{ActionTicketRead, ActionProjectDiscover, ActionDocRead, ActionRoadmapRead}
+	visibilities := []string{"", model.VisibilityPrivate, model.VisibilityPeers, model.VisibilityPublic, "bogus"}
+
+	for _, p := range principals {
+		for _, act := range readActions {
+			for _, target := range []string{"beta", "gamma"} {
+				for _, vis := range visibilities {
+					dec := eng.Evaluate(ctx, Request{
+						Principal: p,
+						Action:    act,
+						Resource:  Resource{Project: target, Visibility: vis},
+					})
+					if dec.Allowed || dec.Effect != EffectDeny {
+						t.Fatalf("cross-compartment %s by %s on %s (vis=%q) must deny, got %+v", act, p.ID, target, vis, dec)
+					}
+				}
+			}
+		}
+	}
+}
+
+func FuzzCompartmentVisibilityPolicy(f *testing.F) {
+	f.Add(uint8(0), "doc:read", "alpha", "beta", "", "personal", "oss", "")
+	f.Add(uint8(1), "roadmap:read", "alpha", "alpha", "private", "work", "work", "agents")
+	f.Add(uint8(2), "project:discover", "alpha", "beta", "public", "work", "oss", "oss")
+	f.Add(uint8(3), "ticket:read", "alpha", "beta", "peers", "family", "family", "")
+	f.Add(uint8(4), "ticket:file", "alpha", "beta", "", "work", "personal", "")
+
+	f.Fuzz(func(t *testing.T, pKind uint8, action, srcProj, dstProj, vis, srcBound, dstBound, tag string) {
+		var p Principal
+		switch pKind % 4 {
+		case 0:
+			p = PrincipalFromToken(config.ResolvedToken{Name: "proj", Projects: []string{srcProj}}, "")
+		case 1:
+			p = PrincipalFromToken(config.ResolvedToken{Name: "jail", Projects: []string{srcProj}, Jail: "lane"}, "")
+		case 2:
+			p = HumanPrincipal()
+		default:
+			p = AnonymousPrincipal()
+		}
+
+		eng := NewEngine(model.PolicyConfig{}, []model.Project{
+			{Slug: srcProj, Boundary: srcBound},
+			{Slug: dstProj, Boundary: dstBound},
+		})
+		req := Request{
+			Principal: p,
+			Action:    action,
+			Resource: Resource{
+				Project:        dstProj,
+				TargetBoundary: dstBound,
+				Visibility:     vis,
+				AudienceTags:   []string{tag},
+			},
+		}
+		d1 := eng.Evaluate(context.Background(), req)
+		d2 := eng.Evaluate(context.Background(), req)
+		if !reflect.DeepEqual(d1, d2) {
+			t.Fatalf("non-deterministic decision: %+v vs %+v", d1, d2)
+		}
+		if p.Kind == PrincipalAnonymous && d1.Allowed {
+			t.Fatalf("anonymous allowed: %+v", d1)
+		}
+		normAct := NormalizeAction(action)
+		if (p.Kind == PrincipalProject || p.Kind == PrincipalJail) &&
+			(normAct == ActionTicketRead || normAct == ActionProjectDiscover || normAct == ActionDocRead || normAct == ActionRoadmapRead) {
+			normVis := model.NormalizeVisibility(vis)
+			normDst := strings.ToLower(strings.TrimSpace(req.Resource.Project))
+			sameProj := len(p.Projects) > 0 && p.Projects[0] != "" && p.Projects[0] == normDst
+			if !sameProj && normVis == model.VisibilityPrivate && d1.Allowed {
+				t.Fatalf("cross-project private %s must fail closed, got %+v", normAct, d1)
+			}
 		}
 	})
 }

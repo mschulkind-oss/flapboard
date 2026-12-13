@@ -495,3 +495,102 @@ func TestProvenanceDefaultsAndRoundTrip(t *testing.T) {
 		t.Fatalf("Comment JSON round-trip mismatch: %+v", decComment)
 	}
 }
+
+func TestBoundaryAndDocsVisibilityDefaults(t *testing.T) {
+	// Zero-value Project defaults boundary to "personal" and Docs visibility to "private".
+	var p Project
+	if got := p.EffectiveBoundary(); got != BoundaryPersonal {
+		t.Fatalf("Project{}.EffectiveBoundary() = %q, want %q", got, BoundaryPersonal)
+	}
+	if got := p.Docs.EffectiveDefaultVisibility(); got != VisibilityPrivate {
+		t.Fatalf("nil Project.Docs.EffectiveDefaultVisibility() = %q, want %q", got, VisibilityPrivate)
+	}
+
+	// Whitespace/case normalization and extensible custom boundary values.
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"", BoundaryPersonal},
+		{"   ", BoundaryPersonal},
+		{"OSS", BoundaryOSS},
+		{" Work ", BoundaryWork},
+		{"family", BoundaryFamily},
+		{"custom-team", "custom-team"},
+	} {
+		proj := Project{Slug: "demo", Boundary: tc.raw}
+		if got := proj.EffectiveBoundary(); got != tc.want {
+			t.Errorf("Boundary %q -> %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// NormalizeVisibility fails closed to "private" for empty or unknown values.
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"", VisibilityPrivate},
+		{"  ", VisibilityPrivate},
+		{"unknown", VisibilityPrivate},
+		{"internal", VisibilityPrivate},
+		{"PUBLIC", VisibilityPublic},
+		{" peers ", VisibilityPeers},
+		{"private", VisibilityPrivate},
+	} {
+		if got := NormalizeVisibility(tc.raw); got != tc.want {
+			t.Errorf("NormalizeVisibility(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// ProjectDocsConfig YAML round-trip and omitempty backwards compatibility.
+	plainProj := Project{Slug: "legacy", CreatedAt: time.Now().UTC()}
+	plainBytes, err := yaml.Marshal(plainProj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plainBytes), "boundary:") || strings.Contains(string(plainBytes), "docs:") {
+		t.Fatalf("expected omitempty for boundary and docs in YAML:\n%s", string(plainBytes))
+	}
+
+	configured := Project{
+		Slug:     "flapboard",
+		Boundary: BoundaryOSS,
+		Docs: &ProjectDocsConfig{
+			Roadmap: "docs/roadmap.md",
+			Paths:   []string{"docs/guides/*.md"},
+			Rules: []DocVisibilityRule{
+				{Pattern: "docs/guides/*.md", Visibility: VisibilityPublic, Audience: []string{"oss", "agents"}},
+				{Pattern: "docs/design/secret.md"},
+			},
+		},
+	}
+	rawYAML, err := yaml.Marshal(configured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Project
+	if err := yaml.Unmarshal(rawYAML, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.EffectiveBoundary() != BoundaryOSS {
+		t.Fatalf("decoded boundary = %q, want %q", decoded.EffectiveBoundary(), BoundaryOSS)
+	}
+	if decoded.Docs.EffectiveDefaultVisibility() != VisibilityPrivate {
+		t.Fatalf("decoded docs default visibility = %q, want %q", decoded.Docs.EffectiveDefaultVisibility(), VisibilityPrivate)
+	}
+	vis, aud := decoded.Docs.EffectiveVisibilityForPath("docs/guides/intro.md")
+	if vis != VisibilityPublic || !slices.Equal(aud, []string{"oss", "agents"}) {
+		t.Fatalf("EffectiveVisibilityForPath(intro) = (%q, %v), want (%q, [oss agents])", vis, aud, VisibilityPublic)
+	}
+	visSecret, _ := decoded.Docs.EffectiveVisibilityForPath("docs/design/secret.md")
+	if visSecret != VisibilityPrivate {
+		t.Fatalf("omitted rule visibility should fail closed to private, got %q", visSecret)
+	}
+	visOther, _ := decoded.Docs.EffectiveVisibilityForPath("docs/unlisted.md")
+	if visOther != VisibilityPrivate {
+		t.Fatalf("unmatched path should fail closed to private, got %q", visOther)
+	}
+	if KindRoadmap != "roadmap" {
+		t.Fatalf("KindRoadmap = %q, want roadmap", KindRoadmap)
+	}
+}
