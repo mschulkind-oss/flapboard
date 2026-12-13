@@ -171,7 +171,16 @@ lint:
     staticcheck ./...
 
 lint-ci:
-    test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mapfile -t go_files < <(git ls-files --cached --others --exclude-standard -- '*.go')
+    if [ "${#go_files[@]}" -gt 0 ]; then
+        unformatted="$(gofmt -l "${go_files[@]}")"
+        if [ -n "$unformatted" ]; then
+            echo "$unformatted"
+            exit 1
+        fi
+    fi
     go vet ./...
     staticcheck ./...
     statemap check docs/design/external-lifecycle.sm
