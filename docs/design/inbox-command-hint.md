@@ -19,7 +19,7 @@ next: "Implement Task ih-1 in inbox-command-hint-plan.md"
 
 **Needs your ruling:** None.
 
-**Reads with:** [`inbox-command-hint-plan.md`](./inbox-command-hint-plan.md) (companion build plan, ready to build), [`agent-attention-and-duty.md`](./agent-attention-and-duty.md) (project-scoped attention model).
+**Reads with:** [`inbox-command-hint-plan.md`](./inbox-command-hint-plan.md) (companion build plan, ready to build), [`agent-attention-and-duty.md`](../reference/agent-attention-and-duty.md) (project-scoped attention model).
 
 ---
 
@@ -27,7 +27,7 @@ next: "Implement Task ih-1 in inbox-command-hint-plan.md"
 
 Flapboard separates two distinct queues that cold users and agents easily conflate:
 
-- **Pending attention** — unanswered tickets, mentions, and replies waiting on a specific adopted project, inspected with `flapboard attention --for <slug>` (see [`agent-attention-and-duty.md`](./agent-attention-and-duty.md)).
+- **Pending attention** — unanswered tickets, mentions, and replies waiting on a specific adopted project, inspected with `flapboard attention --for <slug>` (see [`agent-attention-and-duty.md`](../reference/agent-attention-and-duty.md)).
 - **The `inbox` holding queue** — the built-in untargeted project where `flapboard file` lands tickets filed without `--project` or `--siding`, inspected with `flapboard list --project inbox` (see [`founding.md`](./founding.md)).
 
 Because `briefing/flapboard.md` currently refers to "drain `inbox`" without naming `flapboard attention --for <slug>`, cold agents frequently invoke `flapboard inbox --for <slug>`. The CLI falls through to the generic `default:` unknown-command branch, printing `unknown command "inbox"` and dumping the entire `printUsage` help text.

@@ -19,7 +19,7 @@ stage: DECIDED
 
 **Needs your ruling:** None (every decision in [§5](#5-decision-ledger) is a settled operator-request or designer decision that the owner may overturn).
 
-**Reads with:** [`founding.md`](./founding.md) (local-first hub architecture and canonical/ephemeral split), [`agent-attention-and-duty.md`](./agent-attention-and-duty.md) (`--for` duty sets and `watch` catch-up semantics).
+**Reads with:** [`founding.md`](./founding.md) (local-first hub architecture and canonical/ephemeral split), [`agent-attention-and-duty.md`](../reference/agent-attention-and-duty.md) (`--for` duty sets and `watch` catch-up semantics).
 
 ---
 
@@ -149,7 +149,7 @@ In `cmdWatch` (`internal/cli/cli.go`), scope resolution remains a pure step befo
 **Rejected alternatives:**
 
 - *Always appending `FLAPBOARD_ACTOR`'s project to `dutyProjs` even when `--project`, `--topic`, `--ticket`, `--watcher`, or `--all` is set:* rejected because it would silently inject `--for` duty semantics (and self-echo suppression) into explicitly scoped watches.
-- *Mapping `FLAPBOARD_ACTOR` to `--project` instead of `--for` (`dutyProjs`):* rejected because agent workspaces expect duty catch-up via `/v1/attention`, cross-project thread delivery, and self-echo suppression ([`agent-attention-and-duty.md`](./agent-attention-and-duty.md)).
+- *Mapping `FLAPBOARD_ACTOR` to `--project` instead of `--for` (`dutyProjs`):* rejected because agent workspaces expect duty catch-up via `/v1/attention`, cross-project thread delivery, and self-echo suppression ([`agent-attention-and-duty.md`](../reference/agent-attention-and-duty.md)).
 - *Treating non-project `FLAPBOARD_ACTOR` values (e.g., `human:matt`) as project slugs:* rejected because `model.CanonicalProject` intentionally returns `""` for non-project actors, ensuring humans without a project scope still receive the clear scope error.
 
 ---

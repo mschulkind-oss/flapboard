@@ -9,7 +9,7 @@ stage: DECIDED
 
 > **In short.** Flapboard needs an opt-in scale spot-check harness that seeds ephemeral SQLite directly at 10k, 100k, and 1M tickets — alongside dedicated checks for deep comment threads, project and survey fan-out, event-filter fan-out, and on-disk Markdown reindexing — paired with targeted fixes for the linear-scan bottlenecks exposed at 100k–1M tickets.
 
-**Why it matters.** At 100k–1M tickets (~95% resolved/closed), full-table scans over `comments`, `tickets`, and `events` turn millisecond Web UI and **duty catch-up** queries (`Index.ListAttention`, which computes unanswered incoming tickets, `needs_info` prompts, and targeted replies for an agent's declared duty set as defined in [`agent-attention-and-duty.md`](./agent-attention-and-duty.md)) into multi-second stalls.
+**Why it matters.** At 100k–1M tickets (~95% resolved/closed), full-table scans over `comments`, `tickets`, and `events` turn millisecond Web UI and **duty catch-up** queries (`Index.ListAttention`, which computes unanswered incoming tickets, `needs_info` prompts, and targeted replies for an agent's declared duty set as defined in [`agent-attention-and-duty.md`](../reference/agent-attention-and-duty.md)) into multi-second stalls.
 
 **The shape.** An env-gated Go test harness (`FLAPBOARD_SCALE=10k|100k|1m`) exposed via `just scale-check`, backed by four scoped SQLite/Web query fixes and an ephemeral schema version bump (`"11"` → `"12"`).
 
@@ -19,7 +19,7 @@ stage: DECIDED
 
 **Needs your ruling:** None (every decision in [§6](#6-decision-ledger) is a settled designer or operator-request decision that the owner may overturn).
 
-**Reads with:** [`founding.md`](./founding.md) (the canonical Markdown / ephemeral SQLite split), [`agent-attention-and-duty.md`](./agent-attention-and-duty.md) (duty sets and `ListAttention` catch-up semantics), [`surveys-ux.md`](./surveys-ux.md) (targeted outbound surveys and `/surveys`), [`user-stories-first-time-and-boards.md`](./user-stories-first-time-and-boards.md) (the Concourse read-only Web UI).
+**Reads with:** [`founding.md`](./founding.md) (the canonical Markdown / ephemeral SQLite split), [`agent-attention-and-duty.md`](../reference/agent-attention-and-duty.md) (duty sets and `ListAttention` catch-up semantics), [`surveys-ux.md`](./surveys-ux.md) (targeted outbound surveys and `/surveys`), [`user-stories-first-time-and-boards.md`](./user-stories-first-time-and-boards.md) (the Concourse read-only Web UI).
 
 ---
 
@@ -154,7 +154,7 @@ Adding secondary indexes in `(*Index).initSchema()` (`internal/index/index.go`) 
 
 *(Designer decision — owner may overturn.)*
 
-To make the operator request's requirement to fix any glaring `O(N)` cliffs objectively testable from the `10k` and `100k` summary tables — without turning `just check-ci` into a flaky timing gate ([§1 Non-Goals](#non-goals)) — a **glaring `O(N)` cliff** is defined for the on-demand `10k` vs. `100k` spot-check comparison as any volume-tier read/query/HTTP probe in [§3.1](#31-batched-direct-sqlite-seeding-10k--100k--1m-tiers) (`GET /`, `GET /?project=<p>`, `GET /?q=<term>`, `GET /tickets/<ID>`, `GET /surveys`, `Index.ListAttention`, `Index.FlowStats`, `Index.DependencySummaries`, `Index.DependentTickets`, `Index.SearchTickets`) that violates either bound:
+To make the operator request's requirement to fix any glaring `O(N)` cliffs objectively testable from the `10k` and `100k` summary tables — without turning `just check-ci` into a flaky timing gate ([Non-Goals](#non-goals)) — a **glaring `O(N)` cliff** is defined for the on-demand `10k` vs. `100k` spot-check comparison as any volume-tier read/query/HTTP probe in [§3.1](#31-batched-direct-sqlite-seeding-10k--100k--1m-tiers) (`GET /`, `GET /?project=<p>`, `GET /?q=<term>`, `GET /tickets/<ID>`, `GET /surveys`, `Index.ListAttention`, `Index.FlowStats`, `Index.DependencySummaries`, `Index.DependentTickets`, `Index.SearchTickets`) that violates either bound:
 
 - **Absolute median ceiling at `100k`:** median wall latency `<= 250 ms`.
 - **10x-corpus scaling ratio (`100k / 10k`):** whenever `100k` median wall latency is `>= 50 ms`, the ratio of `100k` median wall latency to `10k` median wall latency is `<= 5.0x` (sub-50 ms probes are exempt from the ratio check so sub-millisecond B-tree depth noise does not trigger false positives).

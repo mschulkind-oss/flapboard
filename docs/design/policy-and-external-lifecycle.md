@@ -8,7 +8,7 @@ next: "Build tasks pe-1 through pe-5 in docs/design/policy-and-external-lifecycl
 reads-with:
   - ./policy-and-external-lifecycle-plan.md
   - ./external-lifecycle.sm
-  - ./github-sync.md
+  - ../reference/github-sync.md
 ---
 
 # Policy Engine, Host-Only Human Auth, Provenance, and Verified External Lifecycle
@@ -49,7 +49,7 @@ Jailed agents can reach the host hub over `host.containers.internal:8311`, and n
 
 ## 3. Data Provenance, Trust, and Sensitivity Layer
 
-Aligned with Goldfish `SPEC.md §3.6` (`GOLDFISH-3`), Flapboard carries lightweight, non-cryptographic provenance metadata on tickets and comments as a defense-in-depth layer:
+Aligned with Goldfish `SPEC.md` section 3.6 (`GOLDFISH-3`), Flapboard carries lightweight, non-cryptographic provenance metadata on tickets and comments as a defense-in-depth layer:
 
 - **`provenance`** (string): origin identifier, e.g. `human`, `local:agent`, `github:issue`, `github:pr`, `github:comment`, `email:inbound`.
 - **`trust`** (`trusted` | `peer` | `untrusted`):

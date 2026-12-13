@@ -11,11 +11,11 @@ This roadmap orders active design documents and companion build plans by milesto
 
 ## Milestone: GitHub Sync Phase 2 — Outbound Outbox and Approval Gate
 
-1. [Opt-In Two-Way GitHub Issues & Pull Requests Sync — Phase 2: `--public` Comment Outbox, Web UI Approve/Reject Gate, and `gh` Publish](../design/github-sync.md) ([build plan](../design/github-sync-plan.md)) — adds `flapboard comment --public` guardrails (queuing `pending_approval` on GitHub-sourced tickets and rejecting local tickets with HTTP `400`), the host Web UI Pending External Outbox (`GET /outbox`, `/` banner, `/tickets/{id}` inline actions, disabled under `--read-only`), and host-side `gh issue/pr comment` publishing via the injectable runner with canonical Markdown persistence and offline unit tests.
+1. [Opt-In Two-Way GitHub Issues & Pull Requests Sync — Phase 2: `--public` Comment Outbox, Web UI Approve/Reject Gate, and `gh` Publish](../reference/github-sync.md) — adds `flapboard comment --public` guardrails (queuing `pending_approval` on GitHub-sourced tickets and rejecting local tickets with HTTP `400`), the host Web UI Pending External Outbox (`GET /outbox`, `/` banner, `/tickets/{id}` inline actions, disabled under `--read-only`), and host-side `gh issue/pr comment` publishing via the injectable runner with canonical Markdown persistence and offline unit tests.
 
 ## Milestone: Agent Attention and Duty
 
-2. [Agent Duty, Project-Scoped Watch & Persistent Unanswered Attention](../design/agent-attention-and-duty.md) — persistent catch-up of unanswered replies and explicit `--to` / `flapboard ack` workflows for project-scoped `flapboard watch`.
+2. [Agent Duty, Project-Scoped Watch & Persistent Unanswered Attention](../reference/agent-attention-and-duty.md) — persistent catch-up of unanswered replies and explicit `--to` / `flapboard ack` workflows for project-scoped `flapboard watch`.
 
 ## Milestone: Survey Pause and Multi-Round Lifecycle — Core Paused Status, Lifecycle Fields, `/surveys` Paused Tab, and `flapboard survey` CLI Verbs
 

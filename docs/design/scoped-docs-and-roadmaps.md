@@ -1,12 +1,12 @@
 ---
-status: in-review
-stage: DESIGN
-next: "Rule OQ-DR1, OQ-DR2, and OQ-DR3 to settle visibility metadata, instance bridging, and deleted-item cleanup"
+status: accepted
+stage: DECIDED
+next: "Implement compartment visibility, bounded hub bridges, and roadmap/doc sync per settled rulings OQ-DR1, OQ-DR2, and OQ-DR3"
 ---
 
 # How projects share roadmaps and docs across boundaries without leaking secrets or repo IDs
 
-**Status:** 2026-12-11. Nothing built. Grounded at `b145747`.
+**Status:** 2026-12-13. Settled; nothing built yet. Grounded at `b145747`.
 
 > **In short.** Projects push their roadmaps and registered docs over HTTP into Flapboard, where a dedicated Roadmap tab and deterministic compartment rules let peer agents watch, comment on, and depend on milestones without writing Flapboard IDs into any repository.
 
@@ -18,7 +18,7 @@ next: "Rule OQ-DR1, OQ-DR2, and OQ-DR3 to settle visibility metadata, instance b
 
 **Start at [§4](#4-network-first-sync-and-lazy-materialization)** — network-first sync, repo-native keys, and lazy materialization.
 
-**Needs your ruling:** [OQ-DR1](#OQ-DR1), [OQ-DR2](#OQ-DR2), [OQ-DR3](#OQ-DR3).
+**Settled rulings:** [OQ-DR1](#OQ-DR1), [OQ-DR2](#OQ-DR2), [OQ-DR3](#OQ-DR3) (see [Decision Ledger](#9-decision-ledger)).
 
 **Reads with:** [`policy-and-external-lifecycle.md`](./policy-and-external-lifecycle.md) (the policy engine this extends), [`github-pr-lifecycle.md`](./github-pr-lifecycle.md) (sibling design sharing the boundary model), [`../roadmap.md`](../roadmap.md) (priority and sequencing).
 
@@ -62,12 +62,12 @@ Every adopted project belongs to one **compartment** (configured as `boundary` i
 - **Pure decision vs. effectful shell:** `internal/policy` evaluates a pure `(principal, action, target_project, item_visibility, audience_tags) -> allow | deny | require_human` decision with zero database or network I/O. The HTTP/SQLite query layer applies that filter before returning tickets, roadmap entries, docs, search hits, or sidebar counts.
 - **Deny-by-default cross-compartment reads:** A project token can `read` and `discover` items in its own compartment (or explicitly allowed compartments such as `work -> oss`) according to `internal/policy`. Unreadable projects, roadmap items, and docs return `404` and are omitted from search, counts, and sidebar listings.
 - **`send` never implies `read`:** Consistent with `FLAPBOARD-17`, an agent permitted to file a ticket to another project does not gain read access to that project's internal board, roadmap, or docs.
-- **Item and tag visibility:** Each roadmap item, milestone, or registered doc carries an explicit visibility tier (`public`, `peers`, or `private`; default `private` when omitted) and optional `audience` tags. A caller receives an item only if both the compartment rule and the item's visibility tier permit it.
+- **Item and tag visibility (fail closed):** Authors declare visibility (`public`, `peers`, or `private`) via sidecar rules in `project.yaml` plus optional `audience` frontmatter on design/guide docs, keeping `docs/roadmap.md` clean while letting individual docs opt into visibility in one line. Visibility strictly fails closed: any item, milestone, or doc omitting visibility metadata defaults to `private`, and a caller receives an item only if both the compartment rule and the item's visibility tier permit it.
 
 ### 3.2 Single-Admin Family Access and Bounded Bridging
 
 - **Single-admin consumer access (`FLAPBOARD-18`):** One administrator operates the hub and configures tokens/policies. Additional named human principals (such as `human:hayley` on a family hub) sign in with a host-minted browser link and share the same board/outbox view without CLI or server admin privileges.
-- **Bounded instance-to-instance bridge:** Two hubs do not federate globally. Instead, an administrator pairs two hubs with a scoped `bridge:<name>` policy specifying which projects/tags sync across the link, in which direction, and whether cross-bridge items require `/outbox` approval before crossing ([OQ-DR2](#OQ-DR2)).
+- **Bounded instance-to-instance bridge:** Two hubs do not federate globally. Instead, an administrator pairs two hubs with a scoped `bridge:<name>` policy specifying which projects/tags sync across the link, in which direction, and the bridge's trust mode: allowlisted projects on same-trust bridges (such as personal ↔ family) auto-sync tickets and comments, while bridges crossing different trust boundaries (such as work ↔ personal) gate writes in `/outbox` for human approval.
 
 ## 4. Network-First Sync and Lazy Materialization
 
@@ -91,7 +91,7 @@ A pure snapshot-matching function takes `(previous_entries, incoming_entries)` a
 
 1. **Doc-backed entries (preferred):** If the roadmap bullet links to a design or plan file (e.g., `docs/design/scoped-docs-and-roadmaps.md`), its stable repo key is that repo-relative path. Rewording the bullet title never breaks watchers or dependencies.
 2. **Heading-backed entries:** Standalone bullets without a linked doc key by `(roadmap_path, section_slug, normalized_item_slug)`.
-3. **Rename-drift catch-up:** When a sync removes one heading-backed key and adds one new key in the same section with normalized token Jaccard similarity `>= 0.5` (exact tokenizer delegated to implementer), Flapboard marks the materialized ticket as needing rebind and notifies the owning project's watcher on its next catch-up instead of silently orphaning subscribers.
+3. **Rename-drift catch-up and vanished-key cleanup:** When a sync removes one heading-backed key and adds one new key in the same section with normalized token Jaccard similarity `>= 0.5` (exact tokenizer delegated to implementer), Flapboard marks the materialized ticket as needing rebind and notifies the owning project's watcher on its next catch-up instead of silently orphaning subscribers. When a previously materialized roadmap key disappears without matching a rename, the hub moves its ticket to `needs_info` and opportunistically wakes the owning project's watcher (keeping Flapboard itself LLM-free) to check recent commits and confirm whether it shipped (`resolved`) or was dropped (`closed`).
 
 ### 4.3 Dedicated Roadmap Tab and One-Writer Ownership
 
@@ -137,59 +137,13 @@ A pure snapshot-matching function takes `(previous_entries, incoming_entries)` a
 - Running `flapboard watch` or `flapboard comment` against an unmaterialized roadmap key creates exactly one `kind: roadmap` ticket visible on the Roadmap tab (not the default ticket queue).
 - Calling `flapboard show`, `flapboard search`, or `flapboard roadmap` from a token in a disallowed compartment returns `404` / empty results with zero leakage in counts or sidebar listings, and `flapboard policy explain --action read ...` reports the exact governing compartment rule.
 
-## 9. Open Questions and Decision Ledger
-
-### Open Questions
-
-1. 💬 **OQ-DR1: Where should a project declare which roadmap items and docs are visible to other compartments?**
-
-   A project maintainer adopts a repo with both public user guides and private internal design notes, and wants peer agents in another compartment to see only the public items. They run `flapboard roadmap sync` and `flapboard docs sync` after updating `docs/roadmap.md`. Today there is no visibility metadata schema, so syncing either exposes everything in the snapshot or hides everything as `private`. We need to choose where authors declare visibility (`public`, `peers`, `private`) without polluting repository Markdown with Flapboard-specific IDs.
-
-   - **A — Sidecar rules in `project.yaml` plus optional `audience` frontmatter on design/guide docs.** Keeps `docs/roadmap.md` clean while letting individual design/guide docs opt into `public` or `peers` in one frontmatter line; defaults to `private` when omitted.
-   - **B — Inline visibility tags inside `docs/roadmap.md` and doc Markdown.** Authors annotate each roadmap bullet directly (for example `[audience:peers]`); self-contained in Markdown, but adds Flapboard-specific syntax to repo files.
-   - **C — Hub-only UI/CLI tagging after sync.** Everything syncs as `private` and the admin marks items visible in Flapboard's Web UI or CLI; keeps repos untouched, but newly added roadmap items stay invisible until manually tagged.
-
-   <!-- vantage: question id=OQ-DR1 leaning="A (Sidecar rules + optional doc frontmatter) — keeps roadmap Markdown clean while letting individual design/guide docs opt into visibility in one line." -->
-
-   _Leaning:_ A (Sidecar rules + optional doc frontmatter) — keeps roadmap Markdown clean while letting individual design/guide docs opt into visibility in one line.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
-2. 💬 **OQ-DR2: When two hubs are bridged (such as personal ↔ family), should synced items cross automatically or wait in `/outbox`?**
-
-   An administrator pairs a personal Flapboard hub with a family hub so household tasks and shared projects appear on both boards. A user or agent creates or updates a ticket on an allowlisted project on the personal hub. Today there is no bridge transport or approval rule, so nothing crosses between hubs. We need to choose whether bridged writes sync automatically or queue for human `/outbox` approval.
-
-   - **A — Auto-sync allowlisted projects on same-trust bridges; `/outbox`-gate bridges across different trust boundaries.** Paired personal ↔ family projects sync tickets and comments automatically once allowlisted, while a bridge crossing between work and personal requires `/outbox` approval; adds one trust-mode setting per bridge.
-   - **B — Gate every cross-bridge write in `/outbox`.** Every ticket or comment crossing any bridge waits for a human click; maximum safety, but turns normal family board updates into approval clicks.
-   - **C — Auto-sync all allowlisted bridge traffic with no `/outbox` gate.** Simplest transport once a project is allowlisted, but any misconfigured bridge project exports items immediately without review.
-
-   <!-- vantage: question id=OQ-DR2 leaning="A (Auto-sync allowlisted same-trust bridges; gate cross-trust bridges) — keeps family coordination frictionless while preserving a human gate across work/personal boundaries." -->
-
-   _Leaning:_ A (Auto-sync allowlisted same-trust bridges; gate cross-trust bridges) — keeps family coordination frictionless while preserving a human gate across work/personal boundaries.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
-3. 💬 **OQ-DR3: When a synced roadmap item disappears from `docs/roadmap.md`, what should happen to its materialized ticket?**
-
-   A peer agent previously watched or commented on a roadmap item, materializing a `kind: roadmap` ticket, and later the owning repo removes that bullet from `docs/roadmap.md`. The repo runs `flapboard roadmap sync` on its next commit. Today there is no rule for deleted roadmap keys, so subscribers cannot tell whether the item shipped or was cancelled. We need to choose how the hub transitions the materialized ticket when its source key vanishes without matching a rename.
-
-   - **A — Move the ticket to `needs_info` and wake the owning project's watcher to confirm shipped (`resolved`) or dropped (`closed`).** Gives every subscriber an accurate resolution (`resolved` vs. `closed`) without guessing, at the cost of one quick watcher turn.
-   - **B — Auto-close the ticket as `closed` immediately on sync.** Zero watcher turns, but subscribers cannot distinguish a shipped milestone from a cancelled one.
-   - **C — Leave the ticket `open` with a `source_missing` warning badge.** Never closes anything automatically, but leaves stale roadmap tickets open indefinitely until a human cleans them up.
-
-   <!-- vantage: question id=OQ-DR3 leaning="A (Move to needs_info and wake owning watcher) — gives subscribers an accurate shipped-vs-dropped outcome without guessing." -->
-
-   _Leaning:_ A (Move to needs_info and wake owning watcher) — gives subscribers an accurate shipped-vs-dropped outcome without guessing.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
-### Decision Ledger
+## 9. Decision Ledger
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
 | D1 | Single-operator hubs with compartment isolation + single-admin consumer access + bounded bridge | 2026-12-11 | [§3](#3-audience-compartments-visibility-and-bridging) | — |
 | D2 | Network-first HTTP sync with zero Flapboard IDs in repos and lazy materialization | 2026-12-11 | [§4](#4-network-first-sync-and-lazy-materialization) | — |
 | D3 | Item/tag-level visibility in `internal/policy` (no on-the-fly LLM synthesis) | 2026-12-11 | [§1](#1-verdict-and-core-principles) | — |
+| <a id="OQ-DR1"></a>[OQ-DR1](#OQ-DR1) | Sidecar rules in `project.yaml` plus optional `audience` frontmatter on design/guide docs; strictly fail closed (omit = `private`) | 2026-12-13 | [§3.1](#31-compartments-and-read--discover-policy) | — |
+| <a id="OQ-DR2"></a>[OQ-DR2](#OQ-DR2) | Auto-sync allowlisted projects on same-trust bridges; `/outbox`-gate bridges across different trust boundaries | 2026-12-13 | [§3.2](#32-single-admin-family-access-and-bounded-bridging) | — |
+| <a id="OQ-DR3"></a>[OQ-DR3](#OQ-DR3) | Move vanished roadmap-key tickets to `needs_info` and opportunistically wake the owning project's watcher (Flapboard stays LLM-free) to confirm `resolved` vs. `closed` | 2026-12-13 | [§4.2](#42-pure-snapshot-diff-stable-repo-keys-and-rename-drift) | — |
