@@ -42,12 +42,36 @@ func newSyncHub(t *testing.T, prs bool) *Hub {
 }
 
 func TestAllowedKindsPRRequiresPullRequestSync(t *testing.T) {
-	if k := newSyncHub(t, false).AllowedKinds("proj"); slices.Contains(k, "pr") {
-		t.Fatalf("pr allowed without pull_requests: %v", k)
+	// "pr" is in model.DefaultKinds, so default projects allow it regardless of pull_requests sync.
+	kDisabled := newSyncHub(t, false).AllowedKinds("proj")
+	if !slices.Contains(kDisabled, "pr") || kDisabled[0] != "bug" {
+		t.Fatalf("default kinds = %v, want pr included with bug first", kDisabled)
 	}
-	k := newSyncHub(t, true).AllowedKinds("proj")
-	if !slices.Contains(k, "pr") || k[0] != "bug" {
-		t.Fatalf("kinds = %v, want pr appended with default first", k)
+	kEnabled := newSyncHub(t, true).AllowedKinds("proj")
+	if !slices.Contains(kEnabled, "pr") || kEnabled[0] != "bug" {
+		t.Fatalf("kinds = %v, want pr included with bug first", kEnabled)
+	}
+
+	// When a project configures custom kinds without "pr", pull_requests sync is required to append it.
+	hCustomDisabled := newSyncHub(t, false)
+	if _, err := hCustomDisabled.Store().UpdateProject("proj", func(p *model.Project) error {
+		p.Kinds = []string{"bug"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if k := hCustomDisabled.AllowedKinds("proj"); slices.Contains(k, "pr") {
+		t.Fatalf("custom kinds without pull_requests should not allow pr: %v", k)
+	}
+	hCustomEnabled := newSyncHub(t, true)
+	if _, err := hCustomEnabled.Store().UpdateProject("proj", func(p *model.Project) error {
+		p.Kinds = []string{"bug"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if k := hCustomEnabled.AllowedKinds("proj"); !slices.Contains(k, "pr") {
+		t.Fatalf("custom kinds with pull_requests should allow pr: %v", k)
 	}
 }
 
@@ -99,6 +123,13 @@ func TestUpsertExternalTicketIdempotentAndKeepsLocalState(t *testing.T) {
 
 func TestUpsertExternalTicketRejectsPRWhenDisabled(t *testing.T) {
 	h := newSyncHub(t, false)
+	// Restrict project kinds so "pr" is not allowed when pull_requests sync is disabled.
+	if _, err := h.Store().UpdateProject("proj", func(p *model.Project) error {
+		p.Kinds = []string{"bug"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	_, _, _, err := h.UpsertExternalTicket(ExternalTicketInput{
 		Project: "proj", Actor: "github-sync", Kind: "pr", Title: "x",
 		Ref: model.ExternalRef{Adapter: "github", Key: "o/r#1"},

@@ -594,3 +594,77 @@ func TestBoundaryAndDocsVisibilityDefaults(t *testing.T) {
 		t.Fatalf("KindRoadmap = %q, want roadmap", KindRoadmap)
 	}
 }
+
+func TestExternalRefPRFieldsYAMLRoundTrip(t *testing.T) {
+	ref := ExternalRef{
+		Adapter:   "github",
+		Kind:      "pr",
+		Key:       "owner/repo#42",
+		URL:       "https://github.com/owner/repo/pull/42",
+		State:     "open",
+		HeadSHA:   "deadbeef1234567890",
+		CISHA:     "deadbeef1234567890",
+		Direction: PRDirectionIncoming,
+	}
+	raw, err := yaml.Marshal(ref)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got ExternalRef
+	if err := yaml.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.HeadSHA != ref.HeadSHA || got.CISHA != ref.CISHA || got.Direction != ref.Direction {
+		t.Fatalf("round-trip mismatch: got=%+v want=%+v", got, ref)
+	}
+}
+
+func TestDefaultKindsIncludesPR(t *testing.T) {
+	if !slices.Contains(DefaultKinds, "pr") {
+		t.Fatalf("DefaultKinds = %v, want \"pr\" included", DefaultKinds)
+	}
+}
+
+func TestPRActionValidation(t *testing.T) {
+	valid := PRAction{
+		TicketID:    "PROJ-1",
+		Type:        PRActionMerge,
+		HeadSHA:     "abc1234",
+		MergeMethod: "squash",
+		CreatedBy:   "agent:reviewer",
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid merge action rejected: %v", err)
+	}
+
+	// Reject empty head_sha on SHA-pinned actions.
+	for _, typ := range []string{PRActionReply, PRActionReview, PRActionMerge, PRActionClose, PRActionApproveCI} {
+		a := PRAction{TicketID: "PROJ-1", Type: typ}
+		if err := a.Validate(); err == nil {
+			t.Fatalf("expected error for empty head_sha on %q", typ)
+		}
+	}
+
+	// create_pr is not SHA-pinned.
+	createPR := PRAction{
+		TicketID:   "PROJ-1",
+		Type:       PRActionCreatePR,
+		Title:      "feat: add thing",
+		HeadBranch: "feat/thing",
+		BaseBranch: "main",
+	}
+	if err := createPR.Validate(); err != nil {
+		t.Fatalf("valid create_pr rejected: %v", err)
+	}
+
+	// Reject invalid merge strategy.
+	badMerge := PRAction{
+		TicketID:    "PROJ-1",
+		Type:        PRActionMerge,
+		HeadSHA:     "abc1234",
+		MergeMethod: "fast-forward",
+	}
+	if err := badMerge.Validate(); err == nil {
+		t.Fatal("expected error for invalid merge_method")
+	}
+}

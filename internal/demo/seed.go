@@ -694,6 +694,21 @@ func demoTickets() []demoTicket {
 			CreatedAge:       10 * time.Hour,
 			UpdatedAge:       10 * time.Hour,
 		},
+		{
+			Project:          "beacon-cli",
+			Kind:             "pr",
+			Title:            "feat(cli): add --json output to beacon status",
+			Body:             "Adds structured JSON output and schema tests for `beacon status --json`.",
+			Status:           "open",
+			ProposedPriority: "normal",
+			Priority:         "normal",
+			ProposedSeverity: "minor",
+			Severity:         "minor",
+			Labels:           []string{"pr", "cli"},
+			Reporter:         "github:contributor",
+			CreatedAge:       6 * time.Hour,
+			UpdatedAge:       2 * time.Hour,
+		},
 	}
 }
 

@@ -599,8 +599,8 @@ func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "17" {
-		t.Fatalf("schema_version = %q err=%v, want 17", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "18" {
+		t.Fatalf("schema_version = %q err=%v, want 18", ver, err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	tk := model.Ticket{
@@ -1926,5 +1926,62 @@ func TestEventFilterForProjects_BroadcastThreadNoCrossWake(t *testing.T) {
 	}
 	if !(EventFilter{ForProjects: []string{"flapboard"}}).Matches(replyToFlapboard) {
 		t.Fatal("parent author flapboard must wake on direct reply")
+	}
+}
+
+func TestIndexPRActionsAndRebuild(t *testing.T) {
+	idx, err := Open(t.TempDir() + "/flapboard.db")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer idx.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	a1 := model.PRAction{
+		ID:          "PA-1",
+		TicketID:    "PROJ-1",
+		Type:        model.PRActionMerge,
+		HeadSHA:     "sha-1",
+		Status:      model.PRActionPendingApproval,
+		MergeMethod: "squash",
+		CreatedBy:   "agent:reviewer",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := idx.UpsertPRAction(a1); err != nil {
+		t.Fatalf("UpsertPRAction: %v", err)
+	}
+
+	got, err := idx.GetPRAction("PA-1")
+	if err != nil {
+		t.Fatalf("GetPRAction: %v", err)
+	}
+	if got.HeadSHA != "sha-1" || got.MergeMethod != "squash" {
+		t.Fatalf("GetPRAction mismatch: %+v", got)
+	}
+
+	list, err := idx.ListPRActions("PROJ-1", model.PRActionPendingApproval)
+	if err != nil || len(list) != 1 || list[0].ID != "PA-1" {
+		t.Fatalf("ListPRActions: list=%+v err=%v", list, err)
+	}
+
+	// Rebuild clears old pr_actions and RebuildPRActions repopulates them.
+	if _, _, err := idx.Rebuild(nil, nil); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	afterClear, err := idx.ListPRActions("", "")
+	if err != nil || len(afterClear) != 0 {
+		t.Fatalf("expected 0 pr_actions after Rebuild, got %d (err=%v)", len(afterClear), err)
+	}
+
+	a2 := a1
+	a2.ID = "PA-2"
+	a2.Status = model.PRActionStale
+	if err := idx.RebuildPRActions([]model.PRAction{a2}); err != nil {
+		t.Fatalf("RebuildPRActions: %v", err)
+	}
+	afterRebuild, err := idx.ListPRActions("PROJ-1", model.PRActionStale)
+	if err != nil || len(afterRebuild) != 1 || afterRebuild[0].ID != "PA-2" {
+		t.Fatalf("expected PA-2 after RebuildPRActions, got %+v (err=%v)", afterRebuild, err)
 	}
 }

@@ -391,7 +391,7 @@ type ProjectSummary struct {
 const KindRoadmap = "roadmap"
 
 // DefaultKinds are allowed when a project does not configure custom kinds.
-var DefaultKinds = []string{"bug", "feature", "idea", "question", "task", "discussion"}
+var DefaultKinds = []string{"bug", "feature", "idea", "question", "task", "discussion", "pr"}
 
 // ValidStatuses is the fixed v1 lifecycle status set.
 var ValidStatuses = []string{
@@ -411,15 +411,25 @@ var ValidPriorities = []string{"low", "normal", "high", "urgent"}
 // ValidSeverities is the optional impact severity set.
 var ValidSeverities = []string{"papercut", "minor", "major", "blocker"}
 
+// PR direction constants classifying why Flapboard tracks a PR.
+const (
+	PRDirectionIncoming        = "incoming"
+	PRDirectionOutgoing        = "outgoing"
+	PRDirectionReviewRequested = "review_requested"
+)
+
 // ExternalRef links a ticket to an external issue tracker (GitHub, Forgejo, Jira).
 type ExternalRef struct {
-	Adapter  string `yaml:"adapter,omitempty" json:"adapter,omitempty"`
-	Kind     string `yaml:"kind,omitempty" json:"kind,omitempty"` // "issue" or "pr"
-	Key      string `yaml:"key,omitempty" json:"key,omitempty"`
-	URL      string `yaml:"url,omitempty" json:"url,omitempty"`
-	ETag     string `yaml:"etag,omitempty" json:"etag,omitempty"`
-	State    string `yaml:"state,omitempty" json:"state,omitempty"` // "open", "closed", or "merged"
-	SyncedAt string `yaml:"synced_at,omitempty" json:"synced_at,omitempty"`
+	Adapter   string `yaml:"adapter,omitempty" json:"adapter,omitempty"`
+	Kind      string `yaml:"kind,omitempty" json:"kind,omitempty"` // "issue" or "pr"
+	Key       string `yaml:"key,omitempty" json:"key,omitempty"`
+	URL       string `yaml:"url,omitempty" json:"url,omitempty"`
+	ETag      string `yaml:"etag,omitempty" json:"etag,omitempty"`
+	State     string `yaml:"state,omitempty" json:"state,omitempty"` // "open", "closed", or "merged"
+	SyncedAt  string `yaml:"synced_at,omitempty" json:"synced_at,omitempty"`
+	HeadSHA   string `yaml:"head_sha,omitempty" json:"head_sha,omitempty"`
+	CISHA     string `yaml:"ci_sha,omitempty" json:"ci_sha,omitempty"`
+	Direction string `yaml:"direction,omitempty" json:"direction,omitempty"`
 }
 
 // Ticket is the canonical work item stored in <store>/<project>/<ID>-<slug>/ticket.md.
@@ -1339,4 +1349,88 @@ type PolicyProposal struct {
 	ReviewedAt *time.Time     `yaml:"reviewed_at,omitempty" json:"reviewed_at,omitempty"`
 	CreatedAt  time.Time      `yaml:"created_at" json:"created_at"`
 	UpdatedAt  time.Time      `yaml:"updated_at" json:"updated_at"`
+}
+
+// PRAction types for structured outbound GitHub PR mutations.
+const (
+	PRActionReply     = "reply"
+	PRActionReview    = "review"
+	PRActionMerge     = "merge"
+	PRActionClose     = "close"
+	PRActionApproveCI = "approve_ci"
+	PRActionCreatePR  = "create_pr"
+)
+
+// PRAction statuses in /outbox.
+const (
+	PRActionPendingApproval = "pending_approval"
+	PRActionPublished       = "published"
+	PRActionFailed          = "failed"
+	PRActionRejected        = "rejected"
+	PRActionStale           = "stale"
+)
+
+// PRAction represents an agent-proposed, SHA-pinned outbound GitHub PR mutation
+// queued in /outbox and persisted in <store>/.pr_actions/PA-<N>.yaml.
+type PRAction struct {
+	ID          string    `yaml:"id" json:"id"`
+	TicketID    string    `yaml:"ticket_id" json:"ticket_id"`
+	Type        string    `yaml:"type" json:"type"`
+	HeadSHA     string    `yaml:"head_sha,omitempty" json:"head_sha,omitempty"`
+	Status      string    `yaml:"status" json:"status"`
+	ReviewEvent string    `yaml:"review_event,omitempty" json:"review_event,omitempty"`
+	MergeMethod string    `yaml:"merge_method,omitempty" json:"merge_method,omitempty"`
+	Body        string    `yaml:"body,omitempty" json:"body,omitempty"`
+	Repo        string    `yaml:"repo,omitempty" json:"repo,omitempty"`
+	BaseBranch  string    `yaml:"base_branch,omitempty" json:"base_branch,omitempty"`
+	HeadBranch  string    `yaml:"head_branch,omitempty" json:"head_branch,omitempty"`
+	Title       string    `yaml:"title,omitempty" json:"title,omitempty"`
+	CreatedBy   string    `yaml:"created_by,omitempty" json:"created_by,omitempty"`
+	ApprovedBy  string    `yaml:"approved_by,omitempty" json:"approved_by,omitempty"`
+	Error       string    `yaml:"error,omitempty" json:"error,omitempty"`
+	CreatedAt   time.Time `yaml:"created_at" json:"created_at"`
+	UpdatedAt   time.Time `yaml:"updated_at" json:"updated_at"`
+}
+
+// IsSHAPinned reports whether this action type requires pinning to a PR head_sha.
+func (a PRAction) IsSHAPinned() bool {
+	return a.Type != PRActionCreatePR
+}
+
+// Validate checks PRAction fields, enforcing head_sha on SHA-pinned actions and
+// validating merge strategies and review events.
+func (a PRAction) Validate() error {
+	if strings.TrimSpace(a.TicketID) == "" {
+		return fmt.Errorf("ticket_id is required")
+	}
+	switch a.Type {
+	case PRActionReply, PRActionReview, PRActionMerge, PRActionClose, PRActionApproveCI, PRActionCreatePR:
+	default:
+		return fmt.Errorf("invalid pr action type %q", a.Type)
+	}
+	if a.IsSHAPinned() && strings.TrimSpace(a.HeadSHA) == "" {
+		return fmt.Errorf("head_sha is required for %s action", a.Type)
+	}
+	if a.Type == PRActionMerge && a.MergeMethod != "" {
+		switch strings.ToLower(strings.TrimSpace(a.MergeMethod)) {
+		case "squash", "merge", "rebase":
+		default:
+			return fmt.Errorf("invalid merge_method %q (want squash, merge, or rebase)", a.MergeMethod)
+		}
+	}
+	if a.Type == PRActionReview && a.ReviewEvent != "" {
+		switch strings.ToUpper(strings.TrimSpace(a.ReviewEvent)) {
+		case "APPROVE", "REQUEST_CHANGES", "COMMENT":
+		default:
+			return fmt.Errorf("invalid review_event %q (want APPROVE, REQUEST_CHANGES, or COMMENT)", a.ReviewEvent)
+		}
+	}
+	if a.Status != "" {
+		switch a.Status {
+		case PRActionPendingApproval, PRActionPublished, PRActionFailed, PRActionRejected, PRActionStale:
+		default:
+			return fmt.Errorf("invalid pr action status %q", a.Status)
+		}
+	}
+	return nil
 }

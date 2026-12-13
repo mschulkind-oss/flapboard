@@ -2569,17 +2569,34 @@ func TestAllowedKindsIncludesPRForOrgSync(t *testing.T) {
 		return h
 	}
 
+	// "pr" is in model.DefaultKinds, so default projects allow it even when org sync is disabled.
 	hDisabled := newHub(nil)
-	if slices.Contains(hDisabled.AllowedKinds(model.InboxProject), "pr") {
-		t.Fatal("inbox should not allow pr when org sync is disabled")
+	if !slices.Contains(hDisabled.AllowedKinds(model.InboxProject), "pr") {
+		t.Fatal("inbox should allow pr via DefaultKinds")
+	}
+	if !slices.Contains(hDisabled.AllowedKinds("alpha"), "pr") {
+		t.Fatal("alpha should allow pr via DefaultKinds")
+	}
+	// Custom kinds without "pr" still require org sync PRs to append "pr".
+	if _, err := hDisabled.Store().UpdateProject("alpha", func(p *model.Project) error {
+		p.Kinds = []string{"bug"}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
 	}
 	if slices.Contains(hDisabled.AllowedKinds("alpha"), "pr") {
-		t.Fatal("alpha should not allow pr when org sync is disabled")
+		t.Fatal("alpha with custom kinds should not allow pr when org sync is disabled")
 	}
 
 	hEnabled := newHub([]config.GitHubOrgConfig{{Org: "mschulkind-oss"}})
 	if !slices.Contains(hEnabled.AllowedKinds(model.InboxProject), "pr") {
 		t.Fatal("inbox should allow pr when org sync PRs are enabled")
+	}
+	if _, err := hEnabled.Store().UpdateProject("alpha", func(p *model.Project) error {
+		p.Kinds = []string{"bug"}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
 	}
 	if !slices.Contains(hEnabled.AllowedKinds("alpha"), "pr") {
 		t.Fatal("alpha should allow pr when org sync PRs are enabled")

@@ -410,7 +410,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "17"
+	const targetSchemaVersion = "18"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -423,6 +423,7 @@ func (idx *Index) initSchema() error {
 			`DROP TABLE IF EXISTS tickets_fts`,
 			`DROP TABLE IF EXISTS events`,
 			`DROP TABLE IF EXISTS idempotency_keys`,
+			`DROP TABLE IF EXISTS pr_actions`,
 		} {
 			if _, err := idx.db.Exec(stmt); err != nil {
 				return fmt.Errorf("reset ephemeral schema: %w", err)
@@ -580,6 +581,28 @@ func (idx *Index) initSchema() error {
 		PRIMARY KEY (ticket_id, depends_on_id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_ticket_deps_target ON ticket_dependencies(depends_on_id, ticket_id);
+
+	CREATE TABLE IF NOT EXISTS pr_actions (
+		id TEXT PRIMARY KEY,
+		ticket_id TEXT NOT NULL,
+		type TEXT NOT NULL,
+		head_sha TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL,
+		review_event TEXT NOT NULL DEFAULT '',
+		merge_method TEXT NOT NULL DEFAULT '',
+		body TEXT NOT NULL DEFAULT '',
+		repo TEXT NOT NULL DEFAULT '',
+		base_branch TEXT NOT NULL DEFAULT '',
+		head_branch TEXT NOT NULL DEFAULT '',
+		title TEXT NOT NULL DEFAULT '',
+		created_by TEXT NOT NULL DEFAULT '',
+		approved_by TEXT NOT NULL DEFAULT '',
+		error TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_pr_actions_ticket_status ON pr_actions(ticket_id, status, created_at ASC);
+	CREATE INDEX IF NOT EXISTS idx_pr_actions_status ON pr_actions(status, created_at ASC);
 	`
 	if _, err := idx.db.Exec(ddl); err != nil {
 		return fmt.Errorf("init schema: %w", err)
@@ -622,6 +645,7 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		`DELETE FROM tickets_fts`,
 		`DELETE FROM events`,
 		`DELETE FROM idempotency_keys`,
+		`DELETE FROM pr_actions`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return "", 0, fmt.Errorf("clear table: %w", err)
@@ -3243,4 +3267,168 @@ func projectsMatchAnyTarget(forProjects, targets []string) bool {
 		}
 	}
 	return false
+}
+
+// UpsertPRAction inserts or updates a PRAction row in SQLite.
+func (idx *Index) UpsertPRAction(a model.PRAction) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := upsertPRActionTx(tx, a); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	idx.maybeCheckpointLocked()
+	return nil
+}
+
+// RebuildPRActions replaces all pr_actions rows from canonical YAML records.
+func (idx *Index) RebuildPRActions(actions []model.PRAction) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM pr_actions`); err != nil {
+		return fmt.Errorf("clear pr_actions: %w", err)
+	}
+	for _, a := range actions {
+		if err := upsertPRActionTx(tx, a); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_ = idx.checkpointWALLocked()
+	return nil
+}
+
+func upsertPRActionTx(tx *sql.Tx, a model.PRAction) error {
+	_, err := tx.Exec(`
+		INSERT INTO pr_actions (
+			id, ticket_id, type, head_sha, status, review_event, merge_method,
+			body, repo, base_branch, head_branch, title, created_by, approved_by,
+			error, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			ticket_id = excluded.ticket_id,
+			type = excluded.type,
+			head_sha = excluded.head_sha,
+			status = excluded.status,
+			review_event = excluded.review_event,
+			merge_method = excluded.merge_method,
+			body = excluded.body,
+			repo = excluded.repo,
+			base_branch = excluded.base_branch,
+			head_branch = excluded.head_branch,
+			title = excluded.title,
+			created_by = excluded.created_by,
+			approved_by = excluded.approved_by,
+			error = excluded.error,
+			created_at = excluded.created_at,
+			updated_at = excluded.updated_at
+	`,
+		strings.ToUpper(strings.TrimSpace(a.ID)),
+		a.TicketID,
+		a.Type,
+		a.HeadSHA,
+		a.Status,
+		a.ReviewEvent,
+		a.MergeMethod,
+		a.Body,
+		a.Repo,
+		a.BaseBranch,
+		a.HeadBranch,
+		a.Title,
+		a.CreatedBy,
+		a.ApprovedBy,
+		a.Error,
+		a.CreatedAt.UTC().Format(time.RFC3339Nano),
+		a.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert pr_action %s: %w", a.ID, err)
+	}
+	return nil
+}
+
+// GetPRAction returns a single PRAction from the index by ID.
+func (idx *Index) GetPRAction(id string) (model.PRAction, error) {
+	norm := strings.ToUpper(strings.TrimSpace(id))
+	row := idx.db.QueryRow(`
+		SELECT id, ticket_id, type, head_sha, status, review_event, merge_method,
+		       body, repo, base_branch, head_branch, title, created_by, approved_by,
+		       error, created_at, updated_at
+		FROM pr_actions
+		WHERE id = ?
+	`, norm)
+	var a model.PRAction
+	var createdStr, updatedStr string
+	if err := row.Scan(
+		&a.ID, &a.TicketID, &a.Type, &a.HeadSHA, &a.Status, &a.ReviewEvent, &a.MergeMethod,
+		&a.Body, &a.Repo, &a.BaseBranch, &a.HeadBranch, &a.Title, &a.CreatedBy, &a.ApprovedBy,
+		&a.Error, &createdStr, &updatedStr,
+	); err != nil {
+		return model.PRAction{}, err
+	}
+	a.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+	a.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
+	return a, nil
+}
+
+// ListPRActions returns indexed PRActions, optionally filtered by ticketID and/or status.
+func (idx *Index) ListPRActions(ticketID, status string) ([]model.PRAction, error) {
+	var where []string
+	var args []any
+	if tid := strings.TrimSpace(ticketID); tid != "" {
+		where = append(where, "LOWER(ticket_id) = LOWER(?)")
+		args = append(args, tid)
+	}
+	if st := strings.TrimSpace(status); st != "" {
+		where = append(where, "LOWER(status) = LOWER(?)")
+		args = append(args, st)
+	}
+	q := `
+		SELECT id, ticket_id, type, head_sha, status, review_event, merge_method,
+		       body, repo, base_branch, head_branch, title, created_by, approved_by,
+		       error, created_at, updated_at
+		FROM pr_actions`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY created_at ASC, id ASC"
+
+	rows, err := idx.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.PRAction
+	for rows.Next() {
+		var a model.PRAction
+		var createdStr, updatedStr string
+		if err := rows.Scan(
+			&a.ID, &a.TicketID, &a.Type, &a.HeadSHA, &a.Status, &a.ReviewEvent, &a.MergeMethod,
+			&a.Body, &a.Repo, &a.BaseBranch, &a.HeadBranch, &a.Title, &a.CreatedBy, &a.ApprovedBy,
+			&a.Error, &createdStr, &updatedStr,
+		); err != nil {
+			return nil, err
+		}
+		a.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+		a.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }

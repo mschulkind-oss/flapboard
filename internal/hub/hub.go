@@ -341,6 +341,11 @@ func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, e
 			if _, _, err := idx.Rebuild(projects, bundles); err != nil {
 				return nil, fmt.Errorf("initial reindex: %w", err)
 			}
+			if actions, err := st.ListPRActions("", ""); err == nil && len(actions) > 0 {
+				if err := idx.RebuildPRActions(actions); err != nil {
+					return nil, fmt.Errorf("initial pr_actions reindex: %w", err)
+				}
+			}
 		}
 	} else {
 		for _, p := range projects {
@@ -1997,7 +2002,18 @@ func (h *Hub) Reindex() (string, int, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	return h.index.Rebuild(projects, bundles)
+	epoch, count, err := h.index.Rebuild(projects, bundles)
+	if err != nil {
+		return "", 0, err
+	}
+	actions, err := h.store.ListPRActions("", "")
+	if err != nil {
+		return "", 0, err
+	}
+	if err := h.index.RebuildPRActions(actions); err != nil {
+		return "", 0, err
+	}
+	return epoch, count, nil
 }
 
 // NotifyExternalChange reindexes from canonical disk files and broadcasts a
