@@ -36,16 +36,20 @@ import (
 
 // Options configures the HTTP + SSE server and embedded read-only Web UI.
 type Options struct {
-	TrustActorHeader  bool
-	DevMode           bool
-	DevWebDir         string
-	DisableWebUI      bool
-	ReadOnly          bool
-	ConfigPath        string
-	HumanToken        string
-	GitHubRunner      githubsync.Runner
-	LinkConfig        web.LinkConfig
-	HeartbeatInterval time.Duration
+	// CanonicalLocalhost redirects browser page loads that arrive on a loopback
+	// IP literal (127.0.0.1, [::1]) to localhost, so the human-login cookie
+	// (kept per host name) matches whichever address was typed.
+	CanonicalLocalhost bool
+	TrustActorHeader   bool
+	DevMode            bool
+	DevWebDir          string
+	DisableWebUI       bool
+	ReadOnly           bool
+	ConfigPath         string
+	HumanToken         string
+	GitHubRunner       githubsync.Runner
+	LinkConfig         web.LinkConfig
+	HeartbeatInterval  time.Duration
 	// Deprecated: dev live-reload now uses fsnotify; kept for backwards compatibility.
 	DevPollInterval time.Duration
 	Logger          *slog.Logger
@@ -136,6 +140,9 @@ func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
 	if s.opts.ReadOnly {
 		h = s.readOnlyMiddleware(h)
+	}
+	if s.opts.CanonicalLocalhost {
+		h = s.loopbackCanonicalMiddleware(h)
 	}
 	h = s.hostAllowlistMiddleware(h)
 	if s.logger != nil {

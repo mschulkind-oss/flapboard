@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"html"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -319,6 +320,49 @@ func (s *Server) requireHumanApproval(next http.Handler) http.Handler {
 			return
 		}
 		s.setHumanSessionCookie(w, r)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// canonicalLoopbackURL returns the localhost form of a browser request that
+// arrived on a loopback IP literal (127.0.0.1 or [::1]). Browsers keep cookies
+// per host name, so a human login on localhost is invisible on 127.0.0.1.
+// Redirecting every browser page load to one canonical name means the login
+// cookie always matches, whichever address the human typed.
+func canonicalLoopbackURL(r *http.Request) (string, bool) {
+	if r == nil || r.URL == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+		return "", false
+	}
+	if r.Header.Get("X-Forwarded-Host") != "" || strings.HasPrefix(r.URL.Path, "/v1/") {
+		return "", false
+	}
+	if !wantsHTML(r) {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host, port = strings.Trim(r.Host, "[]"), ""
+	}
+	if host != "127.0.0.1" && host != "::1" {
+		return "", false
+	}
+	target := "localhost"
+	if port != "" {
+		target = net.JoinHostPort("localhost", port)
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + target + r.URL.RequestURI(), true
+}
+
+func (s *Server) loopbackCanonicalMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, ok := canonicalLoopbackURL(r); ok {
+			http.Redirect(w, r, u, http.StatusTemporaryRedirect)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }

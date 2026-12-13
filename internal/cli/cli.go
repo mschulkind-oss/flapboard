@@ -381,15 +381,16 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	srv, err := server.New(h, server.Options{
-		TrustActorHeader: *trustActor,
-		DevMode:          *devMode,
-		DevWebDir:        *devWebDir,
-		DisableWebUI:     webDisabled,
-		ReadOnly:         *readOnly,
-		ConfigPath:       resolvedCfg,
-		LinkConfig:       linkCfg,
-		Logger:           logger,
-		Verbose:          isVerbose,
+		TrustActorHeader:   *trustActor,
+		DevMode:            *devMode,
+		DevWebDir:          *devWebDir,
+		DisableWebUI:       webDisabled,
+		ReadOnly:           *readOnly,
+		ConfigPath:         resolvedCfg,
+		LinkConfig:         linkCfg,
+		Logger:             logger,
+		Verbose:            isVerbose,
+		CanonicalLocalhost: anyLoopbackBind(bindAddrs),
 	})
 	if err != nil {
 		return err
@@ -475,12 +476,12 @@ func cmdAuthBrowser(args []string, stdout, stderr io.Writer) error {
 			if cfg.ClientURL != "" {
 				hubURL = cfg.ClientURL
 			} else if cfg.BindAddr != "" {
-				hubURL = "http://" + cfg.BindAddr
+				hubURL = "http://" + strings.Replace(cfg.BindAddr, "127.0.0.1", "localhost", 1)
 			}
 		}
 	}
 	if hubURL == "" {
-		hubURL = "http://" + config.DefaultBindAddr
+		hubURL = "http://" + strings.Replace(config.DefaultBindAddr, "127.0.0.1", "localhost", 1)
 	}
 	hubURL = strings.TrimRight(hubURL, "/")
 
@@ -4047,4 +4048,19 @@ func addWatchRecursive(watcher *fsnotify.Watcher, root string, logger *slog.Logg
 		}
 		return nil
 	})
+}
+
+// anyLoopbackBind reports whether any bind address is a loopback address, in
+// which case browsers reach the hub as localhost or 127.0.0.1 interchangeably.
+func anyLoopbackBind(addrs []string) bool {
+	for _, a := range addrs {
+		host, _, err := net.SplitHostPort(a)
+		if err != nil {
+			host = a
+		}
+		if host == "localhost" || host == "::1" || strings.HasPrefix(host, "127.") {
+			return true
+		}
+	}
+	return false
 }

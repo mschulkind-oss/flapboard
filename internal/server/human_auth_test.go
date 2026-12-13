@@ -919,3 +919,60 @@ func TestHumanApprovalRequiredHTMLForBrowserAndJSONForAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestLoopbackIPRedirectsBrowsersToLocalhost(t *testing.T) {
+	cases := []struct {
+		name, method, host, path, accept, xfh string
+		want                                  string
+	}{
+		{"ipv4 browser", "GET", "127.0.0.1:8311", "/auth/human?code=abc", "text/html", "", "http://localhost:8311/auth/human?code=abc"},
+		{"ipv6 browser", "GET", "[::1]:8311", "/outbox", "text/html,*/*", "", "http://localhost:8311/outbox"},
+		{"localhost untouched", "GET", "localhost:8311", "/", "text/html", "", ""},
+		{"api untouched", "GET", "127.0.0.1:8311", "/v1/tickets", "text/html", "", ""},
+		{"json client untouched", "GET", "127.0.0.1:8311", "/", "application/json", "", ""},
+		{"post untouched", "POST", "127.0.0.1:8311", "/outbox", "text/html", "", ""},
+		{"proxied untouched", "GET", "127.0.0.1:8311", "/", "text/html", "hub.example", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, tc.path, nil)
+			r.Host = tc.host
+			r.Header.Set("Accept", tc.accept)
+			if tc.xfh != "" {
+				r.Header.Set("X-Forwarded-Host", tc.xfh)
+			}
+			got, ok := canonicalLoopbackURL(r)
+			if tc.want == "" {
+				if ok {
+					t.Fatalf("unexpected redirect to %q", got)
+				}
+				return
+			}
+			if !ok || got != tc.want {
+				t.Fatalf("got (%q,%v), want %q", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestCanonicalLocalhostOptionGatesRedirect(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		ts, _, h := newTestServer(t, false)
+		ts.Close()
+		srv, err := New(h, Options{CanonicalLocalhost: on})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Host = "127.0.0.1:8311"
+		r.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+		if got := rec.Code == http.StatusTemporaryRedirect; got != on {
+			t.Fatalf("CanonicalLocalhost=%v: redirected=%v (code %d)", on, got, rec.Code)
+		}
+		if on && rec.Header().Get("Location") != "http://localhost:8311/" {
+			t.Fatalf("Location = %q", rec.Header().Get("Location"))
+		}
+	}
+}
