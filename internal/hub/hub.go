@@ -2027,6 +2027,22 @@ func (h *Hub) Reindex() (string, int, error) {
 	if err := h.index.RebuildPRActions(actions); err != nil {
 		return "", 0, err
 	}
+	for _, p := range projects {
+		if rsnap, err := h.store.LoadRoadmapSnapshot(p.Slug); err == nil {
+			if uerr := h.index.UpsertRoadmapSnapshot(rsnap); uerr != nil {
+				return "", 0, uerr
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return "", 0, err
+		}
+		if dsnap, err := h.store.LoadDocsSnapshot(p.Slug); err == nil {
+			if uerr := h.index.UpsertDocsSnapshot(dsnap); uerr != nil {
+				return "", 0, uerr
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return "", 0, err
+		}
+	}
 	return epoch, count, nil
 }
 
