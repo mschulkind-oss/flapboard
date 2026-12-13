@@ -668,3 +668,43 @@ func TestPRActionValidation(t *testing.T) {
 		t.Fatal("expected error for invalid merge_method")
 	}
 }
+
+func TestNormalizeRepoKeyAndAssignOrdinals(t *testing.T) {
+	if got := NormalizeRepoPath("./docs/design/../design/scoped.md"); got != "docs/design/scoped.md" {
+		t.Fatalf("NormalizeRepoPath = %q, want docs/design/scoped.md", got)
+	}
+	if got := NormalizeRepoPath("../outside.md"); got != "" {
+		t.Fatalf("NormalizeRepoPath traversal = %q, want empty", got)
+	}
+	if got := NormalizeRepoKey("docs/roadmap.md", "Now", "Add Roadmap Sync", "docs/design/scoped.md"); got != "docs/design/scoped.md" {
+		t.Fatalf("doc-backed NormalizeRepoKey = %q, want docs/design/scoped.md", got)
+	}
+	if got := NormalizeRepoKey("docs/roadmap.md", "Phase 1: Core", "Add Snapshot Diff!", ""); got != "docs/roadmap.md#phase-1-core/add-snapshot-diff" {
+		t.Fatalf("heading-backed NormalizeRepoKey = %q", got)
+	}
+
+	entries, warnings := AssignRoadmapRepoKeys([]RoadmapEntry{
+		{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Duplicate Item"},
+		{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Duplicate Item"},
+		{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Duplicate Item"},
+	})
+	if len(entries) != 3 {
+		t.Fatalf("len(entries) = %d, want 3", len(entries))
+	}
+	wantKeys := []string{
+		"docs/roadmap.md#now/duplicate-item",
+		"docs/roadmap.md#now/duplicate-item-2",
+		"docs/roadmap.md#now/duplicate-item-3",
+	}
+	for i, want := range wantKeys {
+		if entries[i].RepoKey != want {
+			t.Errorf("entries[%d].RepoKey = %q, want %q", i, entries[i].RepoKey, want)
+		}
+		if entries[i].Visibility != VisibilityPrivate {
+			t.Errorf("entries[%d].Visibility = %q, want private", i, entries[i].Visibility)
+		}
+	}
+	if len(warnings) != 2 {
+		t.Fatalf("len(warnings) = %d, want 2 (%v)", len(warnings), warnings)
+	}
+}

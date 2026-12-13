@@ -34,6 +34,7 @@ type ListFilter struct {
 	Reporter       string
 	ReporterPrefix string
 	UpdatedSince   *time.Time
+	IncludeRoadmap bool
 	Limit          int
 }
 
@@ -223,7 +224,7 @@ func (idx *Index) statusCounts() ([]countRow, error) {
 	if idx.aggTotal != nil && idx.aggStamp == stamp {
 		return idx.aggTotal, nil
 	}
-	rows, err := idx.db.Query(`SELECT project, status, COUNT(*) FROM tickets GROUP BY project, status`)
+	rows, err := idx.db.Query(`SELECT project, status, COUNT(*) FROM tickets WHERE kind != ? GROUP BY project, status`, model.KindRoadmap)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +258,7 @@ func (idx *Index) reporterCounts() ([]countRow, error) {
 	if idx.aggRep != nil && idx.aggStamp == stamp {
 		return idx.aggRep, nil
 	}
-	rows, err := idx.db.Query(`SELECT project, LOWER(TRIM(reporter)), status, COUNT(*) FROM tickets WHERE LOWER(TRIM(reporter)) >= 'project:' AND LOWER(TRIM(reporter)) < 'project;' GROUP BY project, LOWER(TRIM(reporter)), status`)
+	rows, err := idx.db.Query(`SELECT project, LOWER(TRIM(reporter)), status, COUNT(*) FROM tickets WHERE kind != ? AND LOWER(TRIM(reporter)) >= 'project:' AND LOWER(TRIM(reporter)) < 'project;' GROUP BY project, LOWER(TRIM(reporter)), status`, model.KindRoadmap)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +411,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "18"
+	const targetSchemaVersion = "19"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -424,6 +425,9 @@ func (idx *Index) initSchema() error {
 			`DROP TABLE IF EXISTS events`,
 			`DROP TABLE IF EXISTS idempotency_keys`,
 			`DROP TABLE IF EXISTS pr_actions`,
+			`DROP TABLE IF EXISTS roadmap_entries`,
+			`DROP TABLE IF EXISTS project_docs`,
+			`DROP TABLE IF EXISTS snapshot_state`,
 		} {
 			if _, err := idx.db.Exec(stmt); err != nil {
 				return fmt.Errorf("reset ephemeral schema: %w", err)
@@ -603,6 +607,50 @@ func (idx *Index) initSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_pr_actions_ticket_status ON pr_actions(ticket_id, status, created_at ASC);
 	CREATE INDEX IF NOT EXISTS idx_pr_actions_status ON pr_actions(status, created_at ASC);
+
+	CREATE TABLE IF NOT EXISTS roadmap_entries (
+		project TEXT NOT NULL,
+		repo_key TEXT NOT NULL,
+		roadmap_path TEXT NOT NULL DEFAULT '',
+		section TEXT NOT NULL DEFAULT '',
+		section_slug TEXT NOT NULL DEFAULT '',
+		title TEXT NOT NULL,
+		item_slug TEXT NOT NULL DEFAULT '',
+		doc_path TEXT NOT NULL DEFAULT '',
+		milestone TEXT NOT NULL DEFAULT '',
+		priority TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT '',
+		visibility TEXT NOT NULL DEFAULT 'private',
+		audience_tags_json TEXT NOT NULL DEFAULT '[]',
+		originating_tickets_json TEXT NOT NULL DEFAULT '[]',
+		body TEXT NOT NULL DEFAULT '',
+		materialized_ticket_id TEXT NOT NULL DEFAULT '',
+		needs_rebind INTEGER NOT NULL DEFAULT 0,
+		synced_at TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (project, repo_key)
+	);
+	CREATE INDEX IF NOT EXISTS idx_roadmap_entries_project ON roadmap_entries(project, section_slug, repo_key);
+
+	CREATE TABLE IF NOT EXISTS project_docs (
+		project TEXT NOT NULL,
+		repo_path TEXT NOT NULL,
+		title TEXT NOT NULL,
+		visibility TEXT NOT NULL DEFAULT 'private',
+		audience_tags_json TEXT NOT NULL DEFAULT '[]',
+		content_hash TEXT NOT NULL DEFAULT '',
+		body TEXT NOT NULL DEFAULT '',
+		synced_at TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (project, repo_path)
+	);
+	CREATE INDEX IF NOT EXISTS idx_project_docs_project ON project_docs(project, repo_path);
+
+	CREATE TABLE IF NOT EXISTS snapshot_state (
+		project TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		content_hash TEXT NOT NULL DEFAULT '',
+		synced_at TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (project, kind)
+	);
 	`
 	if _, err := idx.db.Exec(ddl); err != nil {
 		return fmt.Errorf("init schema: %w", err)
@@ -646,6 +694,9 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		`DELETE FROM events`,
 		`DELETE FROM idempotency_keys`,
 		`DELETE FROM pr_actions`,
+		`DELETE FROM roadmap_entries`,
+		`DELETE FROM project_docs`,
+		`DELETE FROM snapshot_state`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return "", 0, fmt.Errorf("clear table: %w", err)
@@ -1824,6 +1875,10 @@ func buildFilterSQL(f ListFilter, alias string) (string, []any) {
 
 	addIn("status", f.Statuses)
 	addIn("kind", f.Kinds)
+	if len(f.Kinds) == 0 && !f.IncludeRoadmap {
+		clauses = append(clauses, fmt.Sprintf("%s.kind != ?", alias))
+		args = append(args, model.KindRoadmap)
+	}
 	addLowerIn("priority", f.Priorities)
 	addLowerIn("severity", f.Severities)
 	if f.Reporter != "" {
@@ -3431,4 +3486,305 @@ func (idx *Index) ListPRActions(ticketID, status string) ([]model.PRAction, erro
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// GetSnapshotHash returns the last recorded content_hash and synced_at for a project's
+// snapshot kind ("roadmap" or "docs"), or ("", zero, nil) if none is recorded.
+func (idx *Index) GetSnapshotHash(project, kind string) (string, time.Time, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	var hash, ts string
+	err := idx.db.QueryRow(`SELECT content_hash, synced_at FROM snapshot_state WHERE project = ? AND kind = ?`, project, kind).Scan(&hash, &ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", time.Time{}, nil
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	var parsed time.Time
+	if ts != "" {
+		parsed, _ = time.Parse(time.RFC3339, ts)
+	}
+	return hash, parsed, nil
+}
+
+// UpsertRoadmapSnapshot replaces the indexed roadmap entries for snap.Project and
+// records the snapshot content_hash in snapshot_state.
+func (idx *Index) UpsertRoadmapSnapshot(snap model.RoadmapSnapshot) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Preserve existing materialized_ticket_id and needs_rebind for surviving keys unless explicitly provided.
+	existingMat := make(map[string]struct {
+		ticketID    string
+		needsRebind int
+	})
+	rows, err := tx.Query(`SELECT repo_key, materialized_ticket_id, needs_rebind FROM roadmap_entries WHERE project = ? AND (materialized_ticket_id != '' OR needs_rebind != 0)`, snap.Project)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var rk, tid string
+		var nr int
+		if err := rows.Scan(&rk, &tid, &nr); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existingMat[rk] = struct {
+			ticketID    string
+			needsRebind int
+		}{ticketID: tid, needsRebind: nr}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if _, err := tx.Exec(`DELETE FROM roadmap_entries WHERE project = ?`, snap.Project); err != nil {
+		return err
+	}
+
+	defaultSynced := ""
+	if !snap.SyncedAt.IsZero() {
+		defaultSynced = snap.SyncedAt.UTC().Format(time.RFC3339)
+	}
+
+	for _, e := range snap.Entries {
+		audJSON, _ := json.Marshal(nonNilSlice(e.AudienceTags))
+		origJSON, _ := json.Marshal(nonNilSlice(e.OriginatingTickets))
+		synced := defaultSynced
+		if !e.SyncedAt.IsZero() {
+			synced = e.SyncedAt.UTC().Format(time.RFC3339)
+		}
+		matID := e.MaterializedTicket
+		needsRebind := 0
+		if e.NeedsRebind {
+			needsRebind = 1
+		}
+		if prev, ok := existingMat[e.RepoKey]; ok {
+			if matID == "" {
+				matID = prev.ticketID
+			}
+			if needsRebind == 0 {
+				needsRebind = prev.needsRebind
+			}
+		}
+		vis := model.NormalizeVisibility(e.Visibility)
+		if _, err := tx.Exec(`
+			INSERT INTO roadmap_entries (
+				project, repo_key, roadmap_path, section, section_slug, title, item_slug,
+				doc_path, milestone, priority, status, visibility, audience_tags_json,
+				originating_tickets_json, body, materialized_ticket_id, needs_rebind, synced_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			snap.Project, e.RepoKey, e.RoadmapPath, e.Section, e.SectionSlug, e.Title, e.ItemSlug,
+			e.DocPath, e.Milestone, e.Priority, e.Status, vis, string(audJSON),
+			string(origJSON), e.Body, matID, needsRebind, synced,
+		); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO snapshot_state (project, kind, content_hash, synced_at)
+		VALUES (?, 'roadmap', ?, ?)
+		ON CONFLICT(project, kind) DO UPDATE SET
+			content_hash = excluded.content_hash,
+			synced_at = excluded.synced_at`,
+		snap.Project, snap.ContentHash, defaultSynced,
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+// ListRoadmapEntries returns all indexed roadmap entries for project.
+func (idx *Index) ListRoadmapEntries(project string) ([]model.RoadmapEntry, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	rows, err := idx.db.Query(`
+		SELECT repo_key, roadmap_path, section, section_slug, title, item_slug,
+		       doc_path, milestone, priority, status, visibility, audience_tags_json,
+		       originating_tickets_json, body, materialized_ticket_id, needs_rebind, synced_at
+		FROM roadmap_entries
+		WHERE project = ?
+		ORDER BY section_slug ASC, repo_key ASC`, project)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []model.RoadmapEntry
+	for rows.Next() {
+		e, err := scanRoadmapEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// GetRoadmapEntry returns one indexed roadmap entry by (project, repoKey).
+func (idx *Index) GetRoadmapEntry(project, repoKey string) (model.RoadmapEntry, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	row := idx.db.QueryRow(`
+		SELECT repo_key, roadmap_path, section, section_slug, title, item_slug,
+		       doc_path, milestone, priority, status, visibility, audience_tags_json,
+		       originating_tickets_json, body, materialized_ticket_id, needs_rebind, synced_at
+		FROM roadmap_entries
+		WHERE project = ? AND repo_key = ?`, project, repoKey)
+	e, err := scanRoadmapEntry(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.RoadmapEntry{}, store.ErrNotFound
+	}
+	return e, err
+}
+
+func scanRoadmapEntry(s scanner) (model.RoadmapEntry, error) {
+	var e model.RoadmapEntry
+	var audJSON, origJSON, syncedStr string
+	var needsRebind int
+	if err := s.Scan(
+		&e.RepoKey, &e.RoadmapPath, &e.Section, &e.SectionSlug, &e.Title, &e.ItemSlug,
+		&e.DocPath, &e.Milestone, &e.Priority, &e.Status, &e.Visibility, &audJSON,
+		&origJSON, &e.Body, &e.MaterializedTicket, &needsRebind, &syncedStr,
+	); err != nil {
+		return model.RoadmapEntry{}, err
+	}
+	e.Visibility = model.NormalizeVisibility(e.Visibility)
+	e.NeedsRebind = needsRebind != 0
+	if audJSON != "" && audJSON != "[]" {
+		_ = json.Unmarshal([]byte(audJSON), &e.AudienceTags)
+	}
+	if origJSON != "" && origJSON != "[]" {
+		_ = json.Unmarshal([]byte(origJSON), &e.OriginatingTickets)
+	}
+	if syncedStr != "" {
+		e.SyncedAt, _ = time.Parse(time.RFC3339, syncedStr)
+	}
+	return e, nil
+}
+
+// UpsertDocsSnapshot replaces the indexed docs for snap.Project and records the
+// snapshot content_hash in snapshot_state.
+func (idx *Index) UpsertDocsSnapshot(snap model.DocsSnapshot) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM project_docs WHERE project = ?`, snap.Project); err != nil {
+		return err
+	}
+
+	defaultSynced := ""
+	if !snap.SyncedAt.IsZero() {
+		defaultSynced = snap.SyncedAt.UTC().Format(time.RFC3339)
+	}
+
+	for _, d := range snap.Docs {
+		audJSON, _ := json.Marshal(nonNilSlice(d.AudienceTags))
+		synced := defaultSynced
+		if !d.SyncedAt.IsZero() {
+			synced = d.SyncedAt.UTC().Format(time.RFC3339)
+		}
+		vis := model.NormalizeVisibility(d.Visibility)
+		if _, err := tx.Exec(`
+			INSERT INTO project_docs (
+				project, repo_path, title, visibility, audience_tags_json,
+				content_hash, body, synced_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			snap.Project, d.RepoPath, d.Title, vis, string(audJSON),
+			d.ContentHash, d.Body, synced,
+		); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO snapshot_state (project, kind, content_hash, synced_at)
+		VALUES (?, 'docs', ?, ?)
+		ON CONFLICT(project, kind) DO UPDATE SET
+			content_hash = excluded.content_hash,
+			synced_at = excluded.synced_at`,
+		snap.Project, snap.ContentHash, defaultSynced,
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+// ListProjectDocs returns all indexed docs for project.
+func (idx *Index) ListProjectDocs(project string) ([]model.DocEntry, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	rows, err := idx.db.Query(`
+		SELECT repo_path, title, visibility, audience_tags_json, content_hash, body, synced_at
+		FROM project_docs
+		WHERE project = ?
+		ORDER BY repo_path ASC`, project)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []model.DocEntry
+	for rows.Next() {
+		d, err := scanProjectDoc(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// GetProjectDoc returns one indexed doc by (project, repoPath).
+func (idx *Index) GetProjectDoc(project, repoPath string) (model.DocEntry, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	row := idx.db.QueryRow(`
+		SELECT repo_path, title, visibility, audience_tags_json, content_hash, body, synced_at
+		FROM project_docs
+		WHERE project = ? AND repo_path = ?`, project, repoPath)
+	d, err := scanProjectDoc(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.DocEntry{}, store.ErrNotFound
+	}
+	return d, err
+}
+
+func scanProjectDoc(s scanner) (model.DocEntry, error) {
+	var d model.DocEntry
+	var audJSON, syncedStr string
+	if err := s.Scan(&d.RepoPath, &d.Title, &d.Visibility, &audJSON, &d.ContentHash, &d.Body, &syncedStr); err != nil {
+		return model.DocEntry{}, err
+	}
+	d.Visibility = model.NormalizeVisibility(d.Visibility)
+	if audJSON != "" && audJSON != "[]" {
+		_ = json.Unmarshal([]byte(audJSON), &d.AudienceTags)
+	}
+	if syncedStr != "" {
+		d.SyncedAt, _ = time.Parse(time.RFC3339, syncedStr)
+	}
+	return d, nil
 }

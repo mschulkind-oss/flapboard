@@ -1435,3 +1435,176 @@ func (a PRAction) Validate() error {
 	}
 	return nil
 }
+
+// MaxSnapshotBytes caps incoming roadmap and doc sync snapshot payloads (1 MiB).
+const MaxSnapshotBytes = 1024 * 1024
+
+// RoadmapEntry represents one parsed item in a project's synced roadmap snapshot.
+type RoadmapEntry struct {
+	RepoKey            string    `json:"repo_key"`
+	RoadmapPath        string    `json:"roadmap_path,omitempty"`
+	Section            string    `json:"section,omitempty"`
+	SectionSlug        string    `json:"section_slug,omitempty"`
+	Title              string    `json:"title"`
+	ItemSlug           string    `json:"item_slug,omitempty"`
+	DocPath            string    `json:"doc_path,omitempty"`
+	Milestone          string    `json:"milestone,omitempty"`
+	Priority           string    `json:"priority,omitempty"`
+	Status             string    `json:"status,omitempty"`
+	Visibility         string    `json:"visibility,omitempty"`
+	AudienceTags       []string  `json:"audience_tags,omitempty"`
+	OriginatingTickets []string  `json:"originating_tickets,omitempty"`
+	Body               string    `json:"body,omitempty"`
+	MaterializedTicket string    `json:"materialized_ticket_id,omitempty"`
+	NeedsRebind        bool      `json:"needs_rebind,omitempty"`
+	SyncedAt           time.Time `json:"synced_at,omitempty"`
+}
+
+// RoadmapSnapshot is the canonical hub-side snapshot of a project's roadmap.
+type RoadmapSnapshot struct {
+	Project     string         `json:"project"`
+	ContentHash string         `json:"content_hash"`
+	SyncedAt    time.Time      `json:"synced_at"`
+	Entries     []RoadmapEntry `json:"entries"`
+	Warnings    []string       `json:"warnings,omitempty"`
+}
+
+// DocEntry represents one synced documentation file in a project's docs snapshot.
+type DocEntry struct {
+	RepoPath     string    `json:"repo_path"`
+	Title        string    `json:"title"`
+	Visibility   string    `json:"visibility,omitempty"`
+	AudienceTags []string  `json:"audience_tags,omitempty"`
+	ContentHash  string    `json:"content_hash,omitempty"`
+	Body         string    `json:"body,omitempty"`
+	SyncedAt     time.Time `json:"synced_at,omitempty"`
+}
+
+// DocsSnapshot is the canonical hub-side snapshot of a project's registered docs.
+type DocsSnapshot struct {
+	Project     string     `json:"project"`
+	ContentHash string     `json:"content_hash"`
+	SyncedAt    time.Time  `json:"synced_at"`
+	Docs        []DocEntry `json:"docs"`
+}
+
+// SuspectedRename pairs a removed heading-backed key with a likely renamed entry in the same section.
+type SuspectedRename struct {
+	OldKey     string       `json:"old_key"`
+	NewKey     string       `json:"new_key"`
+	OldEntry   RoadmapEntry `json:"old_entry"`
+	NewEntry   RoadmapEntry `json:"new_entry"`
+	Similarity float64      `json:"similarity"`
+}
+
+// SnapshotDiff holds the pure diff between a previous and incoming roadmap snapshot.
+type SnapshotDiff struct {
+	Added            []RoadmapEntry    `json:"added,omitempty"`
+	Updated          []RoadmapEntry    `json:"updated,omitempty"`
+	Removed          []RoadmapEntry    `json:"removed,omitempty"`
+	SuspectedRenames []SuspectedRename `json:"suspected_renames,omitempty"`
+	Warnings         []string          `json:"warnings,omitempty"`
+}
+
+// NormalizeRepoPath cleans a repo-relative path and rejects traversal outside the repo.
+func NormalizeRepoPath(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	s = strings.TrimPrefix(s, "/")
+	if s == "" {
+		return ""
+	}
+	clean := path.Clean(s)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return ""
+	}
+	return clean
+}
+
+// NormalizeHeadingSlug normalizes a roadmap section or item heading into a deterministic lowercase slug.
+func NormalizeHeadingSlug(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = nonAlnumRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-")
+	if s == "" {
+		return ""
+	}
+	return slugifyWithLimits(s, 12, 80)
+}
+
+// NormalizeRepoKey computes the deterministic repo key for a roadmap entry.
+// Doc-backed entries key by normalized docPath; heading-backed entries key by
+// (roadmap_path, section_slug, normalized_item_slug).
+func NormalizeRepoKey(roadmapPath, section, title, docPath string) string {
+	if dp := NormalizeRepoPath(docPath); dp != "" {
+		return dp
+	}
+	rp := NormalizeRepoPath(roadmapPath)
+	if rp == "" {
+		rp = "docs/roadmap.md"
+	}
+	sec := NormalizeHeadingSlug(section)
+	if sec == "" {
+		sec = "default"
+	}
+	item := NormalizeHeadingSlug(title)
+	if item == "" {
+		item = "item"
+	}
+	return fmt.Sprintf("%s#%s/%s", rp, sec, item)
+}
+
+// AssignRoadmapRepoKeys normalizes entries, fails closed on visibility, and appends
+// deterministic ordinal suffixes (-2, -3, ...) when duplicate keys occur in a snapshot.
+func AssignRoadmapRepoKeys(entries []RoadmapEntry) ([]RoadmapEntry, []string) {
+	out := make([]RoadmapEntry, len(entries))
+	counts := make(map[string]int, len(entries))
+	used := make(map[string]bool, len(entries))
+	var warnings []string
+
+	for i, e := range entries {
+		e.DocPath = NormalizeRepoPath(e.DocPath)
+		e.RoadmapPath = NormalizeRepoPath(e.RoadmapPath)
+		if e.RoadmapPath == "" && e.DocPath == "" {
+			e.RoadmapPath = "docs/roadmap.md"
+		}
+		if e.SectionSlug == "" {
+			e.SectionSlug = NormalizeHeadingSlug(e.Section)
+			if e.SectionSlug == "" && e.DocPath == "" {
+				e.SectionSlug = "default"
+			}
+		}
+		if e.ItemSlug == "" {
+			e.ItemSlug = NormalizeHeadingSlug(e.Title)
+			if e.ItemSlug == "" && e.DocPath == "" {
+				e.ItemSlug = "item"
+			}
+		}
+		e.Visibility = NormalizeVisibility(e.Visibility)
+
+		baseKey := strings.TrimSpace(e.RepoKey)
+		if baseKey == "" {
+			baseKey = NormalizeRepoKey(e.RoadmapPath, e.Section, e.Title, e.DocPath)
+		}
+		counts[baseKey]++
+		key := baseKey
+		if counts[baseKey] > 1 || used[key] {
+			n := counts[baseKey]
+			if n < 2 {
+				n = 2
+			}
+			for {
+				candidate := fmt.Sprintf("%s-%d", baseKey, n)
+				if !used[candidate] {
+					key = candidate
+					break
+				}
+				n++
+			}
+			warnings = append(warnings, fmt.Sprintf("duplicate roadmap key %q; assigned %q", baseKey, key))
+		}
+		used[key] = true
+		e.RepoKey = key
+		out[i] = e
+	}
+	return out, warnings
+}

@@ -599,8 +599,8 @@ func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "18" {
-		t.Fatalf("schema_version = %q err=%v, want 18", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "19" {
+		t.Fatalf("schema_version = %q err=%v, want 19", ver, err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	tk := model.Ticket{
@@ -1983,5 +1983,102 @@ func TestIndexPRActionsAndRebuild(t *testing.T) {
 	afterRebuild, err := idx.ListPRActions("PROJ-1", model.PRActionStale)
 	if err != nil || len(afterRebuild) != 1 || afterRebuild[0].ID != "PA-2" {
 		t.Fatalf("expected PA-2 after RebuildPRActions, got %+v (err=%v)", afterRebuild, err)
+	}
+}
+
+func TestSchemaVersion18SnapshotsAndRoadmapQueueExclusion(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	var ver string
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "19" {
+		t.Fatalf("schema_version = %q err=%v, want 19", ver, err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	rsnap := model.RoadmapSnapshot{
+		Project:     "alpha",
+		ContentHash: "rhash-1",
+		SyncedAt:    now,
+		Entries: []model.RoadmapEntry{
+			{
+				RepoKey:            "docs/design/a.md",
+				RoadmapPath:        "docs/roadmap.md",
+				Section:            "Now",
+				SectionSlug:        "now",
+				Title:              "Design A",
+				ItemSlug:           "design-a",
+				DocPath:            "docs/design/a.md",
+				Milestone:          "M1",
+				Priority:           "high",
+				Status:             "planned",
+				Visibility:         model.VisibilityPublic,
+				AudienceTags:       []string{"oss"},
+				OriginatingTickets: []string{"ALPHA-1"},
+				SyncedAt:           now,
+			},
+		},
+	}
+	if err := idx.UpsertRoadmapSnapshot(rsnap); err != nil {
+		t.Fatalf("UpsertRoadmapSnapshot: %v", err)
+	}
+	entries, err := idx.ListRoadmapEntries("alpha")
+	if err != nil || len(entries) != 1 || entries[0].RepoKey != "docs/design/a.md" || entries[0].Milestone != "M1" {
+		t.Fatalf("ListRoadmapEntries = %+v err=%v", entries, err)
+	}
+	h, _, err := idx.GetSnapshotHash("alpha", "roadmap")
+	if err != nil || h != "rhash-1" {
+		t.Fatalf("GetSnapshotHash(roadmap) = %q err=%v", h, err)
+	}
+
+	dsnap := model.DocsSnapshot{
+		Project:     "alpha",
+		ContentHash: "dhash-1",
+		SyncedAt:    now,
+		Docs: []model.DocEntry{
+			{
+				RepoPath:     "docs/guides/intro.md",
+				Title:        "Intro Guide",
+				Visibility:   model.VisibilityPeers,
+				AudienceTags: []string{"agents"},
+				ContentHash:  "doc-1",
+				Body:         "# Intro",
+				SyncedAt:     now,
+			},
+		},
+	}
+	if err := idx.UpsertDocsSnapshot(dsnap); err != nil {
+		t.Fatalf("UpsertDocsSnapshot: %v", err)
+	}
+	docs, err := idx.ListProjectDocs("alpha")
+	if err != nil || len(docs) != 1 || docs[0].RepoPath != "docs/guides/intro.md" || docs[0].Visibility != model.VisibilityPeers {
+		t.Fatalf("ListProjectDocs = %+v err=%v", docs, err)
+	}
+
+	// Default ListTickets excludes kind: roadmap, while explicit Kinds: ["roadmap"] returns it.
+	normal := model.Ticket{
+		ID: "ALPHA-1", Slug: "normal", Project: "alpha", Kind: "task", Title: "Normal task",
+		Status: "open", Priority: "normal", Reporter: "r", CreatedAt: now, UpdatedAt: now,
+	}
+	roadmapTk := model.Ticket{
+		ID: "ALPHA-2", Slug: "rm", Project: "alpha", Kind: model.KindRoadmap, Title: "Roadmap item",
+		Status: "open", Priority: "normal", Reporter: "r", SourceRef: "docs/design/a.md", CreatedAt: now, UpdatedAt: now,
+	}
+	for _, tk := range []model.Ticket{normal, roadmapTk} {
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "alpha", TicketID: tk.ID}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	defaultList, err := idx.ListTickets(ListFilter{Projects: []string{"alpha"}})
+	if err != nil || len(defaultList) != 1 || defaultList[0].ID != "ALPHA-1" {
+		t.Fatalf("default ListTickets = %+v err=%v, want only ALPHA-1", defaultList, err)
+	}
+	roadmapList, err := idx.ListTickets(ListFilter{Projects: []string{"alpha"}, Kinds: []string{model.KindRoadmap}})
+	if err != nil || len(roadmapList) != 1 || roadmapList[0].ID != "ALPHA-2" {
+		t.Fatalf("explicit roadmap ListTickets = %+v err=%v, want ALPHA-2", roadmapList, err)
 	}
 }
