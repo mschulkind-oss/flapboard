@@ -827,3 +827,63 @@ func TestPRMutationDefaultHumanGateAndInternalCommentPreset(t *testing.T) {
 		t.Fatalf("project-level org COMMENT review = (%s, allowed=%v), want (allow, true)", d.Effect, d.Allowed)
 	}
 }
+
+func TestTrustedAuthorsWildcardAndDefaultGate1(t *testing.T) {
+	ctx := context.Background()
+	poller := PrincipalFromToken(config.ResolvedToken{Name: "github", Kind: "poller"}, "")
+
+	// 1. Default-on Gate 1 quarantine when trusted_authors is unset, empty, or blank.
+	for _, tc := range []struct {
+		name    string
+		trusted []string
+	}{
+		{name: "unset", trusted: nil},
+		{name: "empty", trusted: []string{}},
+		{name: "blank", trusted: []string{"  "}},
+	} {
+		eng := NewEngine(model.PolicyConfig{TrustedAuthors: tc.trusted}, nil)
+		for _, author := range []string{"stranger", "dependabot[bot]", ""} {
+			dec := eng.Evaluate(ctx, Request{
+				Principal: poller,
+				Action:    ActionGateAdmit,
+				Resource:  Resource{Project: "alpha", Provenance: "github:o/r#1", Trust: "untrusted", GitHubAuthor: author},
+			})
+			if dec.Effect != EffectRequireHuman || dec.Allowed {
+				t.Fatalf("%s trusted_authors with author %q: got (%s, allowed=%v), want (require_human, false)", tc.name, author, dec.Effect, dec.Allowed)
+			}
+		}
+	}
+
+	// 2. Hub-level wildcard '*' opts out of Gate 1 quarantine globally.
+	engWildcard := NewEngine(model.PolicyConfig{TrustedAuthors: []string{" * "}}, nil)
+	for _, author := range []string{"stranger", "dependabot[bot]", ""} {
+		dec := engWildcard.Evaluate(ctx, Request{
+			Principal: poller,
+			Action:    ActionGateAdmit,
+			Resource:  Resource{Project: "alpha", Provenance: "github:o/r#1", Trust: "untrusted", GitHubAuthor: author},
+		})
+		if dec.Effect != EffectAllow || !dec.Allowed || dec.Origin != "config.yaml" {
+			t.Fatalf("hub wildcard '*' with author %q: got %+v, want allow from config.yaml", author, dec)
+		}
+	}
+
+	// 3. Project-level wildcard '*' opts out only for that project; other projects stay quarantined.
+	engProjWildcard := NewEngine(model.PolicyConfig{}, []model.Project{
+		{Slug: "open", Policy: &model.PolicyConfig{TrustedAuthors: []string{"*"}}},
+		{Slug: "guarded"},
+	})
+	if dec := engProjWildcard.Evaluate(ctx, Request{
+		Principal: poller,
+		Action:    ActionGateAdmit,
+		Resource:  Resource{Project: "open", Provenance: "github:o/r#1", Trust: "untrusted", GitHubAuthor: "stranger"},
+	}); dec.Effect != EffectAllow || !dec.Allowed || dec.Origin != "project.yaml:open" {
+		t.Fatalf("project wildcard '*' on open: got %+v, want allow from project.yaml:open", dec)
+	}
+	if dec := engProjWildcard.Evaluate(ctx, Request{
+		Principal: poller,
+		Action:    ActionGateAdmit,
+		Resource:  Resource{Project: "guarded", Provenance: "github:o/r#1", Trust: "untrusted", GitHubAuthor: "stranger"},
+	}); dec.Effect != EffectRequireHuman || dec.Allowed {
+		t.Fatalf("guarded project without wildcard: got (%s, allowed=%v), want (require_human, false)", dec.Effect, dec.Allowed)
+	}
+}

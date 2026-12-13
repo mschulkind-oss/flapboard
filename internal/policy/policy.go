@@ -525,11 +525,17 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 	case ActionGateAdmit:
 		if isExternalUntrusted(res) {
 			if origin, ok := e.isTrustedAuthor(res.Project, res.GitHubAuthor); ok {
+				id := "trusted-author:" + res.GitHubAuthor
+				reason := fmt.Sprintf("author %q is in trusted_authors", res.GitHubAuthor)
+				if strings.TrimSpace(res.GitHubAuthor) == "" {
+					id = "trusted-author:*"
+					reason = "trusted_authors wildcard '*' opts out of Gate 1 quarantine"
+				}
 				return RuleMatch{
-					ID:     "trusted-author:" + res.GitHubAuthor,
+					ID:     id,
 					Origin: origin,
 					Effect: EffectAllow,
-					Reason: fmt.Sprintf("author %q is in trusted_authors", res.GitHubAuthor),
+					Reason: reason,
 				}, true
 			}
 			return RuleMatch{
@@ -782,20 +788,26 @@ func isExternalUntrusted(res Resource) bool {
 
 func (e *Engine) isTrustedAuthor(projectSlug, author string) (string, bool) {
 	author = strings.ToLower(strings.TrimSpace(author))
-	if author == "" {
-		return "", false
-	}
-	for _, a := range e.hubPolicy.TrustedAuthors {
-		if strings.ToLower(strings.TrimSpace(a)) == author {
-			return "config.yaml", true
-		}
-	}
-	if proj, ok := e.projects[projectSlug]; ok && proj.Policy != nil {
-		for _, a := range proj.Policy.TrustedAuthors {
-			if strings.ToLower(strings.TrimSpace(a)) == author {
-				return "project.yaml:" + proj.Slug, true
+	matches := func(entries []string) bool {
+		for _, a := range entries {
+			entry := strings.ToLower(strings.TrimSpace(a))
+			if entry == "" {
+				continue
+			}
+			if entry == "*" {
+				return true
+			}
+			if author != "" && entry == author {
+				return true
 			}
 		}
+		return false
+	}
+	if matches(e.hubPolicy.TrustedAuthors) {
+		return "config.yaml", true
+	}
+	if proj, ok := e.projects[projectSlug]; ok && proj.Policy != nil && matches(proj.Policy.TrustedAuthors) {
+		return "project.yaml:" + proj.Slug, true
 	}
 	return "", false
 }
