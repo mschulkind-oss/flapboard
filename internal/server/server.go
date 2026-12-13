@@ -60,6 +60,7 @@ type Server struct {
 	tokenValues    []string
 	hostAllowlist  *config.HostAllowlist
 	web            *web.Renderer
+	webCSP         string
 	mux            *http.ServeMux
 	logger         *slog.Logger
 	slowThreshold  time.Duration
@@ -92,13 +93,15 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 		return nil, err
 	}
 
+	allowedImgHosts := h.Config().WebImages.EffectiveAllowedHosts()
 	s := &Server{
 		hub:           h,
 		opts:          opts,
 		tokens:        tokens,
 		tokenValues:   tokenValues,
 		hostAllowlist: h.Config().BuildHostAllowlist(),
-		web:           web.NewRenderer(opts.DevMode, opts.DevWebDir, web.WithLinkConfig(opts.LinkConfig), web.WithReadOnly(opts.ReadOnly)),
+		web:           web.NewRenderer(opts.DevMode, opts.DevWebDir, web.WithLinkConfig(opts.LinkConfig), web.WithReadOnly(opts.ReadOnly), web.WithAllowedImageHosts(allowedImgHosts)),
+		webCSP:        buildWebCSP(allowedImgHosts),
 		mux:           http.NewServeMux(),
 		logger:        opts.Logger,
 		slowThreshold: 50 * time.Millisecond,
@@ -278,7 +281,7 @@ func (s *Server) registerRoutes() {
 	// Embedded read-only Web UI (enabled by default).
 	if !s.opts.DisableWebUI {
 		webRoute := func(pattern string, fn http.HandlerFunc) {
-			s.mux.Handle(pattern, webSecurityHeaders(fn))
+			s.mux.Handle(pattern, s.webSecurityHeaders(fn))
 		}
 		protectedWebRoute := func(pattern string, fn http.HandlerFunc, isSSE bool) {
 			wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -287,10 +290,10 @@ func (s *Server) registerRoutes() {
 				}
 				fn(w, r)
 			})
-			s.mux.Handle(pattern, webSecurityHeaders(s.requireWebAuth(wrapped, isSSE)))
+			s.mux.Handle(pattern, s.webSecurityHeaders(s.requireWebAuth(wrapped, isSSE)))
 		}
 		humanGatedWebRoute := func(pattern string, fn http.HandlerFunc) {
-			s.mux.Handle(pattern, webSecurityHeaders(s.requireWebAuth(s.requireHumanApproval(fn), false)))
+			s.mux.Handle(pattern, s.webSecurityHeaders(s.requireWebAuth(s.requireHumanApproval(fn), false)))
 		}
 		webRoute("GET /auth/human", s.handleHumanCodeExchange)
 		protectedWebRoute("GET /{$}", s.handleWebBoard, false)
@@ -326,10 +329,33 @@ func (s *Server) registerRoutes() {
 
 const defaultWebCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
+func buildWebCSP(allowedImageHosts []string) string {
+	if len(allowedImageHosts) == 0 {
+		return defaultWebCSP
+	}
+	var srcs []string
+	for _, h := range allowedImageHosts {
+		srcs = append(srcs, "https://"+h)
+	}
+	return strings.Replace(defaultWebCSP, "img-src 'self' data:", "img-src 'self' data: "+strings.Join(srcs, " "), 1)
+}
+
+func (s *Server) webSecurityHeaders(next http.Handler) http.Handler {
+	csp := s.webCSP
+	if csp == "" {
+		csp = defaultWebCSP
+	}
+	return webSecurityHeadersWithCSP(csp, next)
+}
+
 func webSecurityHeaders(next http.Handler) http.Handler {
+	return webSecurityHeadersWithCSP(defaultWebCSP, next)
+}
+
+func webSecurityHeadersWithCSP(csp string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("Content-Security-Policy", defaultWebCSP)
+		h.Set("Content-Security-Policy", csp)
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "same-origin")

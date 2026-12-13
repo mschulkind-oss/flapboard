@@ -464,6 +464,9 @@ const (
 // LifecycleQuarantined is the Gate 1 quarantine state before human admission.
 const LifecycleQuarantined = "quarantined"
 
+// LifecycleAdmitted is the Gate 1 admitted state (human-admitted or auto-admitted via policy).
+const LifecycleAdmitted = "admitted"
+
 // DefaultTrustForProvenance returns the default trust tier for a provenance identifier.
 func DefaultTrustForProvenance(provenance string) string {
 	p := strings.ToLower(strings.TrimSpace(provenance))

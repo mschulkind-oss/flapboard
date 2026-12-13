@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 )
@@ -901,4 +902,59 @@ func TestRenderSurveysPausedDraftAndSkipped(t *testing.T) {
 			t.Errorf("style.css missing %q", wantCSS)
 		}
 	}
+}
+
+func TestRenderMarkdown_ExternalImages(t *testing.T) {
+	t.Run("off by default renders subtle chips and disclosure", func(t *testing.T) {
+		r := NewRenderer(false, "")
+		md := "[![Dependabot compatibility score](https://dependabot-badges.githubapp.com/badges/compatibility_score?x=1)](https://docs.github.com/)\n\n![screenshot](https://user-images.githubusercontent.com/1/2.png)"
+		got := string(r.RenderMarkdown(md, LinkContext{}))
+
+		if strings.Contains(got, "<img") {
+			t.Fatalf("expected no <img> tags when web_images is off, got:\n%s", got)
+		}
+		if !strings.Contains(got, `<span class="ext-img-chip"`) {
+			t.Fatalf("expected linked badge to render as <span class=ext-img-chip> (no nested <a>), got:\n%s", got)
+		}
+		if !strings.Contains(got, `<a class="ext-img-chip" href="https://user-images.githubusercontent.com/1/2.png"`) {
+			t.Fatalf("expected standalone image to render as <a class=ext-img-chip>, got:\n%s", got)
+		}
+		if !strings.Contains(got, `<details class="ext-img-disclosure"><summary>2 external images hidden (dependabot-badges.githubapp.com, user-images.githubusercontent.com)</summary>`) {
+			t.Fatalf("expected collapsed disclosure listing hidden hosts, got:\n%s", got)
+		}
+		if !strings.Contains(got, `*.githubusercontent.com`) || !strings.Contains(got, `dependabot-badges.githubapp.com`) {
+			t.Fatalf("expected recommended GitHub image hosts in disclosure, got:\n%s", got)
+		}
+	})
+
+	t.Run("opt-in allowlist renders allowed hosts inline and still hides others", func(t *testing.T) {
+		r := NewRenderer(false, "", WithAllowedImageHosts(config.RecommendedGitHubImageHosts))
+		md := "[![Dependabot compatibility score](https://dependabot-badges.githubapp.com/badges/compatibility_score?x=1)](https://docs.github.com/)\n\n![screenshot](https://user-images.githubusercontent.com/1/2.png)\n\n![tracker](https://tracker.example.com/px.gif)"
+		got := string(r.RenderMarkdown(md, LinkContext{}))
+
+		if !strings.Contains(got, `src="https://dependabot-badges.githubapp.com/badges/compatibility_score?x=1"`) {
+			t.Fatalf("expected dependabot badge <img> to remain, got:\n%s", got)
+		}
+		if !strings.Contains(got, `src="https://user-images.githubusercontent.com/1/2.png"`) {
+			t.Fatalf("expected user-images.githubusercontent.com <img> to remain, got:\n%s", got)
+		}
+		if strings.Contains(got, `src="https://tracker.example.com/px.gif"`) {
+			t.Fatalf("expected unallowed tracker <img> to be replaced, got:\n%s", got)
+		}
+		if !strings.Contains(got, `1 external image hidden (tracker.example.com)`) {
+			t.Fatalf("expected disclosure only for tracker.example.com, got:\n%s", got)
+		}
+	})
+
+	t.Run("relative and data images always render inline", func(t *testing.T) {
+		r := NewRenderer(false, "")
+		md := "![local](/static/logo.png) ![inline](data:image/png;base64,AAAA)"
+		got := string(r.RenderMarkdown(md, LinkContext{}))
+		if !strings.Contains(got, `src="/static/logo.png"`) || !strings.Contains(got, `src="data:image/png;base64,AAAA"`) {
+			t.Fatalf("expected relative and data URIs to stay <img>, got:\n%s", got)
+		}
+		if strings.Contains(got, "ext-img-disclosure") {
+			t.Fatalf("unexpected disclosure for local/data images:\n%s", got)
+		}
+	})
 }

@@ -22,7 +22,6 @@ import (
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
-	"github.com/mschulkind-oss/flapboard/internal/lifecycle"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
@@ -690,18 +689,17 @@ func (s *Syncer) upsert(p model.Project, repo, refKind string, number int, url, 
 			State:    extState,
 			SyncedAt: s.now().UTC().Format(time.RFC3339),
 		},
-		Kind:           kind,
-		Title:          title,
-		Body:           body,
-		Labels:         labels,
-		Context:        ctxMap,
-		Status:         status,
-		Provenance:     "github:" + repo,
-		Trust:          model.TrustUntrusted,
-		Sensitivity:    model.SensitivityPublic,
-		SourceRef:      fmt.Sprintf("%s#%d", repo, number),
-		LifecycleState: string(lifecycle.StateQuarantined),
-		CreatedAt:      created,
+		Kind:        kind,
+		Title:       title,
+		Body:        body,
+		Labels:      labels,
+		Context:     ctxMap,
+		Status:      status,
+		Provenance:  "github:" + repo,
+		Trust:       model.TrustUntrusted,
+		Sensitivity: model.SensitivityPublic,
+		SourceRef:   fmt.Sprintf("%s#%d", repo, number),
+		CreatedAt:   created,
 	})
 	if err != nil {
 		return fmt.Errorf("%s#%d: %w", repo, number, err)
@@ -731,17 +729,16 @@ func (s *Syncer) syncComments(ctx context.Context, p model.Project, repo string,
 				continue // ticket not mirrored (e.g. PRs disabled); skip
 			}
 			if _, _, err := s.Hub.ImportExternalComment(t.ID, hub.ExternalCommentInput{
-				Actor:          s.actor(),
-				Author:         "github:" + c.User.Login,
-				Body:           c.Body,
-				ExternalID:     strconv.FormatInt(c.ID, 10),
-				ExternalURL:    c.HTMLURL,
-				Provenance:     "github:" + repo,
-				Trust:          model.TrustUntrusted,
-				Sensitivity:    model.SensitivityPublic,
-				SourceRef:      fmt.Sprintf("%s#%s", repo, m[1]),
-				LifecycleState: string(lifecycle.StateQuarantined),
-				CreatedAt:      c.CreatedAt,
+				Actor:       s.actor(),
+				Author:      "github:" + c.User.Login,
+				Body:        c.Body,
+				ExternalID:  strconv.FormatInt(c.ID, 10),
+				ExternalURL: c.HTMLURL,
+				Provenance:  "github:" + repo,
+				Trust:       model.TrustUntrusted,
+				Sensitivity: model.SensitivityPublic,
+				SourceRef:   fmt.Sprintf("%s#%s", repo, m[1]),
+				CreatedAt:   c.CreatedAt,
 			}); err != nil {
 				return fmt.Errorf("comment %d: %w", c.ID, err)
 			}

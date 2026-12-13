@@ -41,6 +41,7 @@ type Config struct {
 	Tokens            []TokenEntry             `yaml:"tokens,omitempty"`
 	Projects          map[string]ProjectConfig `yaml:"projects,omitempty"`
 	WebAuth           WebAuthConfig            `yaml:"web_auth,omitempty"`
+	WebImages         WebImagesConfig          `yaml:"web_images,omitempty"`
 	GitHubUpstream    GitHubUpstreamConfig     `yaml:"github_upstream,omitempty"`
 	GitHubSync        GitHubOrgSyncConfig      `yaml:"github_sync,omitempty"`
 	Policy            model.PolicyConfig       `yaml:"policy,omitempty"`
@@ -194,6 +195,100 @@ func (w WebAuthConfig) EffectiveCookieName() string {
 		return name
 	}
 	return DefaultWebAuthCookieName
+}
+
+// RecommendedGitHubImageHosts lists the GitHub image CDNs commonly needed to render
+// synced issue/PR screenshots and Dependabot badges when web_images.allowed_hosts is enabled.
+var RecommendedGitHubImageHosts = []string{
+	"github.com",
+	"*.githubusercontent.com",
+	"dependabot-badges.githubapp.com",
+}
+
+// WebImagesConfig configures opt-in external HTTPS image allowlisting in the Web UI.
+// Disabled by default (empty allowed_hosts keeps img-src 'self' data:).
+type WebImagesConfig struct {
+	AllowedHosts []string `yaml:"allowed_hosts,omitempty"`
+}
+
+// EffectiveAllowedHosts returns the normalized, validated, deduplicated host patterns.
+func (w WebImagesConfig) EffectiveAllowedHosts() []string {
+	var out []string
+	for _, raw := range w.AllowedHosts {
+		norm, ok := NormalizeImageHostPattern(raw)
+		if !ok || slices.Contains(out, norm) {
+			continue
+		}
+		out = append(out, norm)
+	}
+	return out
+}
+
+// NormalizeImageHostPattern validates and normalizes a CSP image host pattern
+// (e.g. "github.com", "*.githubusercontent.com", or "https://github.com/").
+func NormalizeImageHostPattern(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "", false
+	}
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimSuffix(s, "/")
+	if s == "" || s == "*" {
+		return "", false
+	}
+	if strings.ContainsAny(s, " \t\r\n/\\;'\"):?#") || strings.Contains(s, ":") {
+		return "", false
+	}
+	host := s
+	if strings.HasPrefix(s, "*.") {
+		host = s[2:]
+	} else if strings.Contains(s, "*") {
+		return "", false
+	}
+	if !isValidImageHostname(host) {
+		return "", false
+	}
+	return s, true
+}
+
+func isValidImageHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 || !strings.Contains(host, ".") {
+		return false
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// MatchesAllowedImageHost reports whether host matches any normalized pattern in patterns.
+func MatchesAllowedImageHost(host string, patterns []string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	if stripped, _, err := net.SplitHostPort(h); err == nil {
+		h = stripped
+	}
+	for _, pat := range patterns {
+		if strings.HasPrefix(pat, "*.") {
+			suffix := pat[1:] // ".domain.tld"
+			if len(h) > len(suffix) && strings.HasSuffix(h, suffix) {
+				return true
+			}
+			continue
+		}
+		if h == pat {
+			return true
+		}
+	}
+	return false
 }
 
 // TokenEntry defines a named bearer token (inline or referenced from a 0600 file).

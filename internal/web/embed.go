@@ -551,14 +551,15 @@ type RenderedCommentNode struct {
 
 // Renderer serves the embedded (or disk-reloaded in --dev) read-only Web UI.
 type Renderer struct {
-	devMode  bool
-	readOnly bool
-	devDir   string
-	linkCfg  LinkConfig
-	md       goldmark.Markdown
-	funcs    template.FuncMap
-	tmplMu   sync.RWMutex
-	tmpls    map[string]*template.Template
+	devMode           bool
+	readOnly          bool
+	devDir            string
+	linkCfg           LinkConfig
+	allowedImageHosts []string
+	md                goldmark.Markdown
+	funcs             template.FuncMap
+	tmplMu            sync.RWMutex
+	tmpls             map[string]*template.Template
 }
 
 // NewRenderer creates a Renderer. When devMode is true, templates and CSS are read
@@ -633,6 +634,13 @@ func WithReadOnly(ro bool) RendererOption {
 	}
 }
 
+// WithAllowedImageHosts configures opt-in external HTTPS image hosts rendered inline.
+func WithAllowedImageHosts(hosts []string) RendererOption {
+	return func(r *Renderer) {
+		r.allowedImageHosts = append([]string(nil), hosts...)
+	}
+}
+
 // BuildSidebar converts ProjectSummary rows and outgoing counts into sidebar and overview card models.
 func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, outgoing map[string][2]int, selectedProj string) (SidebarData, map[string]*ProjectNavItem) {
 	sb := SidebarData{
@@ -700,7 +708,7 @@ func (r *Renderer) RenderMarkdown(src string, ctx LinkContext) template.HTML {
 	if err := r.md.Convert([]byte(src), &buf); err != nil {
 		return template.HTML(template.HTMLEscapeString(src))
 	}
-	return template.HTML(LinkifyHTML(buf.String(), ctx))
+	return template.HTML(filterExternalImages(LinkifyHTML(buf.String(), ctx), r.allowedImageHosts))
 }
 
 // RenderBoard renders the split-flap board page.

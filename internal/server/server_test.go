@@ -4467,3 +4467,47 @@ func TestGate1QuarantineExclusionAndWebBadges(t *testing.T) {
 		}
 	}
 }
+
+func TestWebUISecurityHeaders_OptInExternalImages(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		WebImages: config.WebImagesConfig{
+			AllowedHosts: []string{
+				"github.com",
+				"*.githubusercontent.com",
+				"dependabot-badges.githubapp.com",
+			},
+		},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	srv, err := New(h, Options{HumanToken: "human_test_tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+	srv.Handler().ServeHTTP(rec, req)
+
+	csp := rec.Header().Get("Content-Security-Policy")
+	want := "img-src 'self' data: https://github.com https://*.githubusercontent.com https://dependabot-badges.githubapp.com;"
+	if !strings.Contains(csp, want) {
+		t.Fatalf("Content-Security-Policy = %q, want substring %q", csp, want)
+	}
+}

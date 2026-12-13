@@ -818,3 +818,44 @@ github_sync:
 		}
 	})
 }
+
+func TestWebImagesConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlBody := `store_dir: store
+db_path: flapboard.db
+web_images:
+  allowed_hosts:
+    - " https://GitHub.com/ "
+    - "*.githubusercontent.com"
+    - "github.com"
+    - "http://insecure.example.com"
+    - "bad; img-src *"
+    - "*"
+    - "dependabot-badges.githubapp.com"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"github.com", "*.githubusercontent.com", "dependabot-badges.githubapp.com"}
+	if got := loaded.WebImages.EffectiveAllowedHosts(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("EffectiveAllowedHosts = %v, want %v", got, want)
+	}
+
+	if !MatchesAllowedImageHost("user-images.githubusercontent.com", want) {
+		t.Fatal("expected subdomain to match *.githubusercontent.com")
+	}
+	if MatchesAllowedImageHost("githubusercontent.com", want) {
+		t.Fatal("bare domain should not match *.githubusercontent.com")
+	}
+	if !MatchesAllowedImageHost("GitHub.com", want) {
+		t.Fatal("expected case-insensitive exact match for github.com")
+	}
+	if MatchesAllowedImageHost("tracker.example.com", want) {
+		t.Fatal("unexpected match for tracker.example.com")
+	}
+}

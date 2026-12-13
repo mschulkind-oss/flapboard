@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
@@ -79,10 +81,7 @@ func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, 
 	if trust == "" && in.Provenance != "" {
 		trust = model.DefaultTrustForProvenance(in.Provenance)
 	}
-	lifecycleState := in.LifecycleState
-	if lifecycleState == "" && trust == model.TrustUntrusted {
-		lifecycleState = model.LifecycleQuarantined
-	}
+	lifecycleState := h.resolveExternalLifecycleState(proj, in.Actor, in.Context["author"], in.Provenance, trust, in.LifecycleState)
 	t := model.Ticket{
 		Project:          in.Project,
 		Kind:             kind,
@@ -151,7 +150,15 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 	for k, v := range in.Context {
 		mergedCtx[k] = v
 	}
-	if same && (len(mergedCtx) == len(existing.Context)) && reflect.DeepEqual(nonNil(existing.Context), mergedCtx) {
+	promoteAdmitted := false
+	if existing.LifecycleState == model.LifecycleQuarantined {
+		if proj, err := h.store.GetProject(existing.Project); err == nil {
+			if h.resolveExternalLifecycleState(proj, in.Actor, mergedCtx["author"], existing.Provenance, existing.Trust, "") == model.LifecycleAdmitted {
+				promoteAdmitted = true
+			}
+		}
+	}
+	if same && !promoteAdmitted && (len(mergedCtx) == len(existing.Context)) && reflect.DeepEqual(nonNil(existing.Context), mergedCtx) {
 		return existing, false, false, nil
 	}
 	oldStatus := existing.Status
@@ -160,6 +167,9 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 		t.ExternalRef = &r
 		if len(mergedCtx) > 0 {
 			t.Context = mergedCtx
+		}
+		if promoteAdmitted {
+			t.LifecycleState = model.LifecycleAdmitted
 		}
 		return nil
 	})
@@ -229,10 +239,11 @@ func (h *Hub) ImportExternalComment(ticketID string, in ExternalCommentInput) (m
 	if trust == "" && in.Provenance != "" {
 		trust = model.DefaultTrustForProvenance(in.Provenance)
 	}
-	lifecycleState := in.LifecycleState
-	if lifecycleState == "" && trust == model.TrustUntrusted {
-		lifecycleState = model.LifecycleQuarantined
+	var proj model.Project
+	if p, err := h.store.GetProject(existing.Project); err == nil {
+		proj = p
 	}
+	lifecycleState := h.resolveExternalLifecycleState(proj, in.Actor, strings.TrimPrefix(author, "github:"), in.Provenance, trust, in.LifecycleState)
 	updated, comment, err := h.store.AddCommentRecord(existing.ID, model.Comment{
 		Author:         author,
 		Body:           in.Body,
@@ -281,6 +292,38 @@ func contains(xs []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func (h *Hub) resolveExternalLifecycleState(proj model.Project, actor, githubAuthor, provenance, trust, explicitState string) string {
+	if explicitState != "" {
+		return explicitState
+	}
+	if trust != model.TrustUntrusted {
+		return ""
+	}
+	var hubPolicy model.PolicyConfig
+	if cfg := h.Config(); cfg != nil {
+		hubPolicy = cfg.Policy
+	}
+	var projects []model.Project
+	if proj.Slug != "" {
+		projects = []model.Project{proj}
+	}
+	eng := policy.NewEngine(hubPolicy, projects)
+	dec := eng.Evaluate(context.Background(), policy.Request{
+		Principal: policy.Principal{ID: actor, Kind: policy.PrincipalPoller},
+		Action:    policy.ActionGateAdmit,
+		Resource: policy.Resource{
+			Project:      proj.Slug,
+			Provenance:   provenance,
+			Trust:        trust,
+			GitHubAuthor: githubAuthor,
+		},
+	})
+	if dec.Effect == policy.EffectAllow {
+		return model.LifecycleAdmitted
+	}
+	return model.LifecycleQuarantined
 }
 
 func nonNil(m map[string]string) map[string]string {

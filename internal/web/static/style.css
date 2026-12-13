@@ -3358,3 +3358,59 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   background: rgba(168, 85, 247, 0.12);
   border-color: rgba(168, 85, 247, 0.4);
 }
+
+/* External images hidden by default (opt-in via web_images.allowed_hosts) */
+.markdown-body .ext-img-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45em;
+  padding: 0.16em 0.55em;
+  margin: 0.12em 0;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--chip-bg);
+  color: var(--text-secondary);
+  font-size: 0.85em;
+  line-height: 1.35;
+  text-decoration: none;
+  vertical-align: middle;
+}
+.markdown-body a.ext-img-chip:hover {
+  border-color: var(--blue);
+  color: var(--text);
+  text-decoration: none;
+}
+.markdown-body .ext-img-label {
+  font-weight: 500;
+}
+.markdown-body .ext-img-host {
+  color: var(--muted);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.9em;
+}
+.markdown-body .ext-img-disclosure {
+  margin-top: 0.65em;
+  padding: 0.38em 0.65em;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--chip-bg);
+  font-size: 0.82em;
+  color: var(--muted);
+}
+.markdown-body .ext-img-disclosure summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--text-secondary);
+}
+.markdown-body .ext-img-disclosure[open] summary {
+  margin-bottom: 0.45em;
+}
+.markdown-body .ext-img-disclosure p {
+  margin: 0.25em 0 0.45em;
+}
+.markdown-body .ext-img-disclosure pre {
+  margin: 0;
+  padding: 0.45em 0.6em;
+  background: var(--code-bg);
+  border-radius: 4px;
+}

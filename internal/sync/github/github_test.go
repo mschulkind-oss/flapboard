@@ -1161,3 +1161,105 @@ func TestOrgSyncSkipsInvalidConfig(t *testing.T) {
 		t.Fatalf("expected 0 runner calls for invalid/disabled orgs, got %d: %v", len(r.calls), r.calls)
 	}
 }
+
+func TestSyncHonorsPolicyTrustedAuthors(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "db"),
+		Policy: model.PolicyConfig{
+			TrustedAuthors: []string{"dependabot[bot]"},
+		},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "proj", DisplayName: "proj", Repo: "o/r"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := st.UpdateProject("proj", func(p *model.Project) error {
+		p.Sync = &model.ProjectSyncConfig{
+			GitHub: &model.GitHubSyncConfig{Enabled: true, Issues: true, PullRequests: true},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/issues?state=all&per_page=100&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"i1"`, "", `[{"number":1,"title":"Untrusted issue","body":"hi","state":"open","html_url":"https://github.com/o/r/issues/1","user":{"login":"alice"},"labels":[],"created_at":"2026-01-01T00:00:00Z"}]`), nil
+		},
+		"repos/o/r/pulls?state=all&per_page=100&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"p1"`, "", `[{"number":2,"title":"Bump foo","body":"deps","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/o/r/pull/2","user":{"login":"Dependabot[bot]"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"dep","sha":"abc"},"base":{"ref":"main"}}]`), nil
+		},
+		"repos/o/r/issues/comments?per_page=100&sort=created&direction=asc": func([]string) ([]byte, error) {
+			return ok(`"c1"`, "", `[
+				{"id":10,"body":"trusted note","html_url":"https://github.com/o/r/issues/1#issuecomment-10","issue_url":"https://api.github.com/repos/o/r/issues/1","user":{"login":"dependabot[bot]"},"created_at":"2026-01-02T00:00:00Z"},
+				{"id":11,"body":"untrusted note","html_url":"https://github.com/o/r/issues/1#issuecomment-11","issue_url":"https://api.github.com/repos/o/r/issues/1","user":{"login":"alice"},"created_at":"2026-01-02T00:00:00Z"}
+			]`), nil
+		},
+	}}
+
+	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatalf("SyncProject: %v", err)
+	}
+
+	untrustedTk, err := h.Index().FindTicketByExternalRef(Adapter, "o/r#1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if untrustedTk.LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("alice issue LifecycleState = %q, want quarantined", untrustedTk.LifecycleState)
+	}
+
+	trustedPR, err := h.Index().FindTicketByExternalRef(Adapter, "o/r#2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trustedPR.LifecycleState != model.LifecycleAdmitted {
+		t.Fatalf("dependabot PR LifecycleState = %q, want admitted", trustedPR.LifecycleState)
+	}
+
+	_, comments, err := h.GetTicket(untrustedTk.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(comments) != 2 {
+		t.Fatalf("comments len = %d, want 2", len(comments))
+	}
+	if comments[0].LifecycleState != model.LifecycleAdmitted {
+		t.Fatalf("dependabot comment LifecycleState = %q, want admitted", comments[0].LifecycleState)
+	}
+	if comments[1].LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("alice comment LifecycleState = %q, want quarantined", comments[1].LifecycleState)
+	}
+
+	// Now add alice to trusted_authors and re-sync (refreshExternalTicket promotes quarantined -> admitted).
+	cfg.Policy.TrustedAuthors = append(cfg.Policy.TrustedAuthors, "alice")
+	r.resp["repos/o/r/issues?state=all&per_page=100&sort=updated&direction=desc"] = func([]string) ([]byte, error) {
+		return ok(`"i2"`, "", `[{"number":1,"title":"Untrusted issue","body":"hi","state":"open","html_url":"https://github.com/o/r/issues/1","user":{"login":"alice"},"labels":[],"created_at":"2026-01-01T00:00:00Z"}]`), nil
+	}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatalf("SyncProject 2: %v", err)
+	}
+	promotedTk, err := h.Index().FindTicketByExternalRef(Adapter, "o/r#1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if promotedTk.LifecycleState != model.LifecycleAdmitted {
+		t.Fatalf("alice issue after trusting LifecycleState = %q, want admitted", promotedTk.LifecycleState)
+	}
+}
