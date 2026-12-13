@@ -54,20 +54,156 @@ const (
 
 var githubOrgNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
-// GitHubOrgSyncConfig configures optional org-wide GitHub repository auto-discovery.
-// Disabled by default when Orgs is empty.
+// GitHubOrgSyncConfig configures optional org-wide GitHub repository auto-discovery
+// and allowlisted outgoing/review-requested PR search discovery.
+// Disabled by default when Orgs and PRDiscovery.Allowlist are empty.
 type GitHubOrgSyncConfig struct {
-	Orgs []GitHubOrgConfig `yaml:"orgs,omitempty"`
+	Orgs        []GitHubOrgConfig       `yaml:"orgs,omitempty"`
+	PRDiscovery GitHubPRDiscoveryConfig `yaml:"pr_discovery,omitempty"`
 }
 
-// PullRequestsEnabled reports whether any enabled org sync entry polls pull requests.
+// PullRequestsEnabled reports whether any enabled org sync entry or PR discovery config polls pull requests.
 func (g GitHubOrgSyncConfig) PullRequestsEnabled() bool {
 	for _, org := range g.Orgs {
 		if org.EffectiveEnabled() && org.EffectivePullRequests() {
 			return true
 		}
 	}
+	return g.PRDiscovery.EffectiveEnabled() && len(g.PRDiscovery.EffectiveAllowlist()) > 0
+}
+
+// GitHubPRDiscoveryConfig configures allowlisted search discovery for outgoing
+// (author:@me) and review-requested (review-requested:@me) pull requests.
+type GitHubPRDiscoveryConfig struct {
+	Enabled                *bool    `yaml:"enabled,omitempty"`
+	Allowlist              []string `yaml:"allowlist,omitempty"`
+	OutgoingProject        string   `yaml:"outgoing_project,omitempty"`
+	ReviewRequestedProject string   `yaml:"review_requested_project,omitempty"`
+	PollInterval           string   `yaml:"poll_interval,omitempty"`
+}
+
+// EffectiveEnabled reports whether PR search discovery is enabled (default true when allowlist is non-empty).
+func (c GitHubPRDiscoveryConfig) EffectiveEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// EffectiveAllowlist returns trimmed, non-empty allowlist patterns.
+func (c GitHubPRDiscoveryConfig) EffectiveAllowlist() []string {
+	var out []string
+	for _, raw := range c.Allowlist {
+		if p := strings.TrimSpace(raw); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// EffectiveOutgoingProject returns the target project slug for outgoing PRs (default "inbox").
+func (c GitHubPRDiscoveryConfig) EffectiveOutgoingProject() string {
+	if p := strings.TrimSpace(c.OutgoingProject); p != "" {
+		return strings.ToLower(p)
+	}
+	return model.InboxProject
+}
+
+// EffectiveReviewRequestedProject returns the target project slug for review-requested PRs (default "inbox").
+func (c GitHubPRDiscoveryConfig) EffectiveReviewRequestedProject() string {
+	if p := strings.TrimSpace(c.ReviewRequestedProject); p != "" {
+		return strings.ToLower(p)
+	}
+	return model.InboxProject
+}
+
+// EffectivePollInterval returns the parsed PR search poll interval (default 60s).
+func (c GitHubPRDiscoveryConfig) EffectivePollInterval() (time.Duration, error) {
+	return parsePositiveDuration(c.PollInterval, DefaultGitHubOrgPollInterval, "poll_interval")
+}
+
+// Validate checks allowlist patterns (`*`, `<org>/*`, `<org>/<repo>`), target project slugs, and poll_interval.
+func (c GitHubPRDiscoveryConfig) Validate() error {
+	for _, raw := range c.Allowlist {
+		if err := validatePRAllowlistPattern(raw); err != nil {
+			return err
+		}
+	}
+	if p := strings.TrimSpace(c.OutgoingProject); p != "" {
+		if err := model.ValidateProjectSlug(strings.ToLower(p)); err != nil {
+			return fmt.Errorf("outgoing_project: %w", err)
+		}
+	}
+	if p := strings.TrimSpace(c.ReviewRequestedProject); p != "" {
+		if err := model.ValidateProjectSlug(strings.ToLower(p)); err != nil {
+			return fmt.Errorf("review_requested_project: %w", err)
+		}
+	}
+	if _, err := c.EffectivePollInterval(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// MatchesRepo reports whether an "owner/repo" slug matches any pattern in the allowlist.
+func (c GitHubPRDiscoveryConfig) MatchesRepo(repo string) bool {
+	owner, name, ok := strings.Cut(strings.ToLower(strings.TrimSpace(repo)), "/")
+	if !ok || owner == "" || name == "" {
+		return false
+	}
+	for _, raw := range c.Allowlist {
+		pat := strings.ToLower(strings.TrimSpace(raw))
+		if pat == "" {
+			continue
+		}
+		if pat == "*" {
+			return true
+		}
+		pOwner, pName, ok := strings.Cut(pat, "/")
+		if !ok {
+			continue
+		}
+		if pOwner == owner && (pName == "*" || pName == name) {
+			return true
+		}
+	}
 	return false
+}
+
+func validatePRAllowlistPattern(raw string) error {
+	pat := strings.TrimSpace(raw)
+	if pat == "" {
+		return fmt.Errorf("allowlist pattern must not be empty")
+	}
+	if pat == "*" {
+		return nil
+	}
+	org, repo, ok := strings.Cut(pat, "/")
+	if !ok || strings.Contains(repo, "/") {
+		return fmt.Errorf("invalid allowlist pattern %q (want '*', 'org/*', or 'org/repo')", raw)
+	}
+	if !githubOrgNameRe.MatchString(org) {
+		return fmt.Errorf("invalid org in allowlist pattern %q", raw)
+	}
+	if repo != "*" && !githubOrgNameRe.MatchString(repo) {
+		return fmt.Errorf("invalid repo in allowlist pattern %q", raw)
+	}
+	return nil
+}
+
+func parsePositiveDuration(raw string, def time.Duration, field string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", field, raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be positive (got %s)", field, d)
+	}
+	return d, nil
 }
 
 // GitHubOrgConfig configures polling of all repositories in a GitHub organization.

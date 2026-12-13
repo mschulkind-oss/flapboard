@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"os/exec"
 	"regexp"
@@ -84,6 +85,8 @@ type projectState struct {
 	openPRs map[int]ghPull
 	nextAt  time.Time
 }
+
+var _ hub.PRFetcher = (*Syncer)(nil)
 
 // New returns a Syncer using the real gh binary.
 func New(h *hub.Hub, logger *log.Logger) *Syncer {
@@ -191,11 +194,17 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 			continue
 		}
 		if err := s.SyncProject(ctx, p); err != nil && ctx.Err() == nil {
+			if d, ok := rateLimitBackoff(err, interval); ok {
+				s.logf("project %s rate-limited: %v (backing off %s)", p.Slug, err, d)
+				st.nextAt = s.now().Add(d)
+				continue
+			}
 			s.logf("project %s: %v (will retry in %s)", p.Slug, err, interval)
 		}
 		st.nextAt = s.now().Add(interval)
 	}
 	s.runDueOrgs(ctx, projects, coveredRepos, warned)
+	s.runDuePRSearch(ctx, warned)
 }
 
 func (s *Syncer) runDueOrgs(ctx context.Context, projects []model.Project, coveredRepos map[string]bool, warned map[string]string) {
@@ -267,11 +276,174 @@ func (s *Syncer) runDueOrgs(ctx context.Context, projects []model.Project, cover
 			err := s.syncRepo(ctx, targetProj, repo, orgCfg.EffectiveIssues(), orgCfg.EffectivePullRequests(), st)
 			st.mu.Unlock()
 			if err != nil && ctx.Err() == nil {
+				if d, ok := rateLimitBackoff(err, pollInterval); ok {
+					s.logf("org %s repo %s rate-limited: %v (backing off %s)", orgName, repo, err, d)
+					st.nextAt = s.now().Add(d)
+					continue
+				}
 				s.logf("org %s repo %s: %v (will retry in %s)", orgName, repo, err, pollInterval)
 			}
 			st.nextAt = s.now().Add(pollInterval)
 		}
 	}
+}
+
+func (s *Syncer) runDuePRSearch(ctx context.Context, warned map[string]string) {
+	if s.Hub == nil || s.Hub.Config() == nil {
+		return
+	}
+	cfg := s.Hub.Config().GitHubSync.PRDiscovery
+	if !cfg.EffectiveEnabled() || len(cfg.EffectiveAllowlist()) == 0 {
+		return
+	}
+	if err := cfg.Validate(); err != nil {
+		if warned["pr_discovery"] != err.Error() {
+			warned["pr_discovery"] = err.Error()
+			s.logf("skipping pr_discovery: %v", err)
+		}
+		return
+	}
+	delete(warned, "pr_discovery")
+	interval, _ := cfg.EffectivePollInterval()
+
+	st := s.state("_pr_search")
+	if s.now().Before(st.nextAt) {
+		return
+	}
+	if err := s.syncPRSearch(ctx); err != nil && ctx.Err() == nil {
+		if d, ok := rateLimitBackoff(err, interval); ok {
+			s.logf("pr discovery rate-limited: %v (backing off %s)", err, d)
+			st.nextAt = s.now().Add(d)
+			return
+		}
+		s.logf("pr discovery: %v (will retry in %s)", err, interval)
+	}
+	st.nextAt = s.now().Add(interval)
+}
+
+type ghSearchItem struct {
+	Number        int    `json:"number"`
+	HTMLURL       string `json:"html_url"`
+	RepositoryURL string `json:"repository_url"`
+}
+
+func (s *Syncer) syncPRSearch(ctx context.Context) error {
+	if s.Hub == nil || s.Hub.Config() == nil {
+		return nil
+	}
+	cfg := s.Hub.Config().GitHubSync.PRDiscovery
+	allowlist := cfg.EffectiveAllowlist()
+	if !cfg.EffectiveEnabled() || len(allowlist) == 0 {
+		return nil
+	}
+	qualifiers := prSearchQualifiers(allowlist)
+	searches := []struct {
+		query     string
+		project   string
+		direction string
+	}{
+		{
+			query:     strings.TrimSpace("is:pr is:open author:@me " + qualifiers),
+			project:   cfg.EffectiveOutgoingProject(),
+			direction: model.PRDirectionOutgoing,
+		},
+		{
+			query:     strings.TrimSpace("is:pr is:open review-requested:@me " + qualifiers),
+			project:   cfg.EffectiveReviewRequestedProject(),
+			direction: model.PRDirectionReviewRequested,
+		},
+	}
+
+	st := s.state("_pr_search")
+	var errs []error
+	for _, sr := range searches {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		targetProj, err := s.Hub.Store().GetProject(sr.project)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("pr discovery target project %q: %w", sr.project, err))
+			continue
+		}
+		path := "search/issues?q=" + url.QueryEscape(sr.query) + "&per_page=100&sort=updated&order=desc"
+		// Search API queries do not support ETag conditional requests reliably across pages.
+		_, err = s.pages(ctx, st, path, false, func(body []byte) error {
+			var page struct {
+				Items []ghSearchItem `json:"items"`
+			}
+			if err := json.Unmarshal(body, &page); err != nil {
+				return fmt.Errorf("decode search results: %w", err)
+			}
+			for _, it := range page.Items {
+				repo := repoFromSearchItem(it)
+				if repo == "" || !cfg.MatchesRepo(repo) {
+					continue
+				}
+				var pr ghPull
+				if err := s.getJSON(ctx, fmt.Sprintf("repos/%s/pulls/%d", repo, it.Number), &pr); err != nil {
+					if _, ok := rateLimitBackoff(err, 0); ok {
+						return err
+					}
+					s.logf("pr discovery %s#%d: %v", repo, it.Number, err)
+					continue
+				}
+				if err := s.upsertPullWithDirection(ctx, targetProj, repo, pr, sr.direction); err != nil {
+					s.logf("pr discovery upsert %s#%d: %v", repo, it.Number, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			if _, ok := rateLimitBackoff(err, 0); ok {
+				return err
+			}
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func prSearchQualifiers(allowlist []string) string {
+	var parts []string
+	for _, raw := range allowlist {
+		pat := strings.TrimSpace(raw)
+		if pat == "*" {
+			return ""
+		}
+		if strings.HasSuffix(pat, "/*") {
+			org := strings.TrimSuffix(pat, "/*")
+			parts = append(parts, "org:"+org)
+		} else if strings.Contains(pat, "/") {
+			parts = append(parts, "repo:"+pat)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func repoFromSearchItem(it ghSearchItem) string {
+	if u := strings.TrimSpace(it.RepositoryURL); u != "" {
+		if parsed, err := url.Parse(u); err == nil {
+			const prefix = "/repos/"
+			if idx := strings.Index(parsed.Path, prefix); idx >= 0 {
+				repo := strings.Trim(parsed.Path[idx+len(prefix):], "/")
+				if repoRe.MatchString(repo) {
+					return repo
+				}
+			}
+		}
+	}
+	if u := strings.TrimSpace(it.HTMLURL); u != "" {
+		if parsed, err := url.Parse(u); err == nil {
+			segs := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+			if len(segs) >= 2 {
+				repo := segs[0] + "/" + segs[1]
+				if repoRe.MatchString(repo) {
+					return repo
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func validate(p model.Project) (time.Duration, error) {
@@ -565,7 +737,7 @@ func (s *Syncer) upsertPull(ctx context.Context, p model.Project, repo string, i
 	return s.upsertPullWithDirection(ctx, p, repo, it, "")
 }
 
-func (s *Syncer) upsertPullWithDirection(ctx context.Context, p model.Project, repo string, it ghPull, direction string) error {
+func (s *Syncer) pullToExternalTicketInput(ctx context.Context, repo string, it ghPull, direction string) hub.ExternalTicketInput {
 	status := pullStatus(it)
 	labels := labelNames(it.Labels)
 	cx := map[string]string{
@@ -596,10 +768,46 @@ func (s *Syncer) upsertPullWithDirection(ctx context.Context, p model.Project, r
 		Direction: direction,
 		SyncedAt:  s.now().UTC().Format(time.RFC3339),
 	}
-	if err := s.upsertWithRef(p, repo, it.Number, ref, it.Title, it.Body, labels, status, it.CreatedAt, cx, "pr"); err != nil {
+	title := it.Title
+	if title == "" {
+		title = fmt.Sprintf("%s#%d", repo, it.Number)
+	}
+	return hub.ExternalTicketInput{
+		Actor:       s.actor(),
+		Ref:         ref,
+		Kind:        "pr",
+		Title:       title,
+		Body:        it.Body,
+		Labels:      labels,
+		Context:     cx,
+		Status:      status,
+		Provenance:  "github:" + repo,
+		Trust:       model.TrustUntrusted,
+		Sensitivity: model.SensitivityPublic,
+		SourceRef:   fmt.Sprintf("%s#%d", repo, it.Number),
+		CreatedAt:   it.CreatedAt,
+	}
+}
+
+// FetchPR fetches a single pull request and its CI/review metadata via the Runner seam
+// so hub.TrackPRByURL can upsert it into a target project.
+func (s *Syncer) FetchPR(ctx context.Context, repo string, number int) (hub.ExternalTicketInput, error) {
+	var it ghPull
+	if err := s.getJSON(ctx, fmt.Sprintf("repos/%s/pulls/%d", repo, number), &it); err != nil {
+		return hub.ExternalTicketInput{}, err
+	}
+	if it.Number == 0 {
+		it.Number = number
+	}
+	return s.pullToExternalTicketInput(ctx, repo, it, ""), nil
+}
+
+func (s *Syncer) upsertPullWithDirection(ctx context.Context, p model.Project, repo string, it ghPull, direction string) error {
+	in := s.pullToExternalTicketInput(ctx, repo, it, direction)
+	if err := s.upsertWithRef(p, repo, it.Number, in.Ref, in.Title, in.Body, in.Labels, in.Status, in.CreatedAt, in.Context, in.Kind); err != nil {
 		return err
 	}
-	if status == "" {
+	if in.Status == "" {
 		if err := s.syncPullReviewBodies(ctx, repo, it.Number); err != nil {
 			s.logf("%s#%d review bodies: %v", repo, it.Number, err)
 		}
@@ -626,12 +834,15 @@ func (s *Syncer) prChecks(ctx context.Context, repo string, it ghPull, cx map[st
 
 func (s *Syncer) getJSON(ctx context.Context, path string, v any) error {
 	out, err := s.Runner.Run(ctx, "api", "-i", "--method", "GET", path)
+	resp, perr := parseResponseAt(out, s.now())
+	if perr == nil && resp.isRateLimited() {
+		return &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.retryAfter)}
+	}
 	if err != nil {
 		return err
 	}
-	resp, err := parseResponse(out)
-	if err != nil {
-		return err
+	if perr != nil {
+		return perr
 	}
 	if resp.status < 200 || resp.status > 299 {
 		return fmt.Errorf("GET %s: HTTP %d", path, resp.status)
@@ -930,9 +1141,12 @@ func (s *Syncer) pagesWithETags(ctx context.Context, etags map[string]string, pa
 		}
 		args = append(args, p)
 		out, err := s.Runner.Run(ctx, args...)
-		resp, perr := parseResponse(out)
+		resp, perr := parseResponseAt(out, s.now())
 		if perr == nil && resp.status == 304 {
 			return page == 1, nil
+		}
+		if perr == nil && resp.isRateLimited() {
+			return false, &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.retryAfter)}
 		}
 		if err != nil {
 			if perr != nil && strings.Contains(err.Error(), "304") {
@@ -963,17 +1177,64 @@ func (s *Syncer) pagesWithETags(ctx context.Context, etags map[string]string, pa
 	}
 }
 
+const maxRateLimitBackoff = 15 * time.Minute
+
+type rateLimitError struct {
+	status     int
+	retryAfter time.Duration
+}
+
+func (e *rateLimitError) Error() string {
+	if e.retryAfter > 0 {
+		return fmt.Sprintf("github rate limit (HTTP %d, retry-after %s)", e.status, e.retryAfter)
+	}
+	return fmt.Sprintf("github rate limit (HTTP %d)", e.status)
+}
+
+func capRateLimitBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	if d > maxRateLimitBackoff {
+		return maxRateLimitBackoff
+	}
+	return d
+}
+
+func rateLimitBackoff(err error, fallback time.Duration) (time.Duration, bool) {
+	var rl *rateLimitError
+	if !errors.As(err, &rl) {
+		return 0, false
+	}
+	if rl.retryAfter > 0 {
+		return capRateLimitBackoff(rl.retryAfter), true
+	}
+	if fallback > 0 {
+		return capRateLimitBackoff(fallback), true
+	}
+	return maxRateLimitBackoff, true
+}
+
 type response struct {
-	status  int
-	etag    string
-	hasNext bool
-	body    []byte
+	status     int
+	etag       string
+	hasNext    bool
+	retryAfter time.Duration
+	body       []byte
+}
+
+func (r response) isRateLimited() bool {
+	return r.status == 429 || (r.status == 403 && r.retryAfter > 0)
 }
 
 var nextRe = regexp.MustCompile(`<[^>]*>;\s*rel="next"`)
 
 // parseResponse splits `gh api -i` output (status line, headers, blank line, body).
 func parseResponse(out []byte) (response, error) {
+	return parseResponseAt(out, time.Now())
+}
+
+func parseResponseAt(out []byte, now time.Time) (response, error) {
 	var r response
 	raw := strings.ReplaceAll(string(out), "\r\n", "\n")
 	head, body, _ := strings.Cut(raw, "\n\n")
@@ -1000,10 +1261,34 @@ func parseResponse(out []byte) (response, error) {
 			r.etag = strings.TrimSpace(v)
 		case "link":
 			r.hasNext = nextRe.MatchString(v)
+		case "retry-after":
+			r.retryAfter = parseRetryAfterHeader(v, now)
 		}
 	}
 	r.body = []byte(body)
 	return r, nil
+}
+
+func parseRetryAfterHeader(v string, now time.Time) time.Duration {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(trimmed); err == nil {
+		if now.IsZero() {
+			now = time.Now()
+		}
+		if d := t.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func labelNames(ls []ghLabel) []string {

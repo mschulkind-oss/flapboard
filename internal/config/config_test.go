@@ -859,3 +859,91 @@ web_images:
 		t.Fatal("unexpected match for tracker.example.com")
 	}
 }
+
+func TestGitHubPRSearchAllowlistValidation(t *testing.T) {
+	t.Run("yaml round-trip and defaults", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		yamlBody := `store_dir: store
+db_path: flapboard.db
+github_sync:
+  pr_discovery:
+    allowlist:
+      - "mschulkind-oss/*"
+      - "acme/widget"
+      - "*"
+    outgoing_project: my-work
+    review_requested_project: code-review
+    poll_interval: 2m
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		d := loaded.GitHubSync.PRDiscovery
+		if !d.EffectiveEnabled() {
+			t.Fatal("expected PRDiscovery.EffectiveEnabled() true")
+		}
+		if err := d.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		if len(d.Allowlist) != 3 {
+			t.Fatalf("Allowlist len = %d, want 3", len(d.Allowlist))
+		}
+		if got := d.EffectiveOutgoingProject(); got != "my-work" {
+			t.Fatalf("EffectiveOutgoingProject = %q, want my-work", got)
+		}
+		if got := d.EffectiveReviewRequestedProject(); got != "code-review" {
+			t.Fatalf("EffectiveReviewRequestedProject = %q, want code-review", got)
+		}
+		if iv, err := d.EffectivePollInterval(); err != nil || iv != 2*time.Minute {
+			t.Fatalf("EffectivePollInterval = %v, %v; want 2m", iv, err)
+		}
+		if !loaded.GitHubSync.PullRequestsEnabled() {
+			t.Fatal("expected PullRequestsEnabled() true when pr_discovery has allowlist")
+		}
+	})
+
+	t.Run("defaults when target projects and interval omitted", func(t *testing.T) {
+		d := GitHubPRDiscoveryConfig{
+			Allowlist: []string{"mschulkind-oss/flapboard"},
+		}
+		if err := d.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		if got := d.EffectiveOutgoingProject(); got != "inbox" {
+			t.Fatalf("EffectiveOutgoingProject = %q, want inbox", got)
+		}
+		if got := d.EffectiveReviewRequestedProject(); got != "inbox" {
+			t.Fatalf("EffectiveReviewRequestedProject = %q, want inbox", got)
+		}
+		if iv, err := d.EffectivePollInterval(); err != nil || iv != DefaultGitHubOrgPollInterval {
+			t.Fatalf("EffectivePollInterval = %v, %v; want %v", iv, err, DefaultGitHubOrgPollInterval)
+		}
+	})
+
+	t.Run("validation errors", func(t *testing.T) {
+		cases := []struct {
+			name string
+			cfg  GitHubPRDiscoveryConfig
+		}{
+			{"empty allowlist pattern", GitHubPRDiscoveryConfig{Allowlist: []string{""}}},
+			{"bare org without wildcard", GitHubPRDiscoveryConfig{Allowlist: []string{"mschulkind-oss"}}},
+			{"wildcard org with repo", GitHubPRDiscoveryConfig{Allowlist: []string{"*/repo"}}},
+			{"too many slashes", GitHubPRDiscoveryConfig{Allowlist: []string{"a/b/c"}}},
+			{"invalid chars in org", GitHubPRDiscoveryConfig{Allowlist: []string{"bad org/repo"}}},
+			{"invalid outgoing project slug", GitHubPRDiscoveryConfig{Allowlist: []string{"*"}, OutgoingProject: "Bad Slug!"}},
+			{"invalid review_requested project slug", GitHubPRDiscoveryConfig{Allowlist: []string{"*"}, ReviewRequestedProject: "Bad Slug!"}},
+			{"bad poll interval", GitHubPRDiscoveryConfig{Allowlist: []string{"*"}, PollInterval: "soon"}},
+			{"zero poll interval", GitHubPRDiscoveryConfig{Allowlist: []string{"*"}, PollInterval: "0s"}},
+		}
+		for _, tc := range cases {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Errorf("%s: expected validation error, got nil", tc.name)
+			}
+		}
+	})
+}

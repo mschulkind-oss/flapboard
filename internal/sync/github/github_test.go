@@ -1582,3 +1582,217 @@ func TestSyncPullsPreservesExistingNonIncomingDirection(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncPRSearchOutgoingAndReviewRequestedAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		GitHubSync: config.GitHubOrgSyncConfig{
+			PRDiscovery: config.GitHubPRDiscoveryConfig{
+				Allowlist:              []string{"mschulkind-oss/*", "acme/widget"},
+				OutgoingProject:        "my-work",
+				ReviewRequestedProject: "code-review",
+				PollInterval:           "1m",
+			},
+		},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	for _, slug := range []string{"my-work", "code-review"} {
+		if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: slug, DisplayName: slug}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var queries []string
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"search/issues?": func(args []string) ([]byte, error) {
+			path := args[len(args)-1]
+			queries = append(queries, path)
+			for _, a := range args {
+				if strings.HasPrefix(a, "If-None-Match") {
+					t.Fatalf("search/issues must not send If-None-Match: %v", args)
+				}
+			}
+			if strings.Contains(path, "author%3A%40me") || strings.Contains(path, "author:@me") {
+				return ok(`"s1"`, "", `{"items":[
+					{"number":42,"title":"My outgoing PR","html_url":"https://github.com/mschulkind-oss/flapboard/pull/42","repository_url":"https://api.github.com/repos/mschulkind-oss/flapboard"},
+					{"number":99,"title":"Out of allowlist","html_url":"https://github.com/other/repo/pull/99","repository_url":"https://api.github.com/repos/other/repo"}
+				]}`), nil
+			}
+			if strings.Contains(path, "review-requested%3A%40me") || strings.Contains(path, "review-requested:@me") {
+				return ok(`"s2"`, "", `{"items":[
+					{"number":7,"title":"Please review widget","html_url":"https://github.com/acme/widget/pull/7","repository_url":"https://api.github.com/repos/acme/widget"}
+				]}`), nil
+			}
+			return ok(`"s0"`, "", `{"items":[]}`), nil
+		},
+		"repos/mschulkind-oss/flapboard/pulls/42": func(args []string) ([]byte, error) {
+			if strings.Contains(args[len(args)-1], "/reviews") {
+				return ok(`"r1"`, "", `[]`), nil
+			}
+			return ok(`"p42"`, "", `{"number":42,"title":"My outgoing PR","body":"body42","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/mschulkind-oss/flapboard/pull/42","user":{"login":"me"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"feat","sha":"sha42"},"base":{"ref":"main"}}`), nil
+		},
+		"repos/acme/widget/pulls/7": func(args []string) ([]byte, error) {
+			if strings.Contains(args[len(args)-1], "/reviews") {
+				return ok(`"r2"`, "", `[]`), nil
+			}
+			return ok(`"p7"`, "", `{"number":7,"title":"Please review widget","body":"body7","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/acme/widget/pull/7","user":{"login":"alice"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"fix","sha":"sha7"},"base":{"ref":"main"}}`), nil
+		},
+		"repos/mschulkind-oss/flapboard/commits/": func([]string) ([]byte, error) {
+			return ok(`"c1"`, "", `{"check_runs":[{"status":"completed","conclusion":"success"}],"state":"success","total_count":1}`), nil
+		},
+		"repos/acme/widget/commits/": func([]string) ([]byte, error) {
+			return ok(`"c2"`, "", `{"check_runs":[],"state":"pending","total_count":0}`), nil
+		},
+	}}
+
+	s := &Syncer{Hub: h, Runner: r}
+	if err := s.syncPRSearch(context.Background()); err != nil {
+		t.Fatalf("syncPRSearch: %v", err)
+	}
+
+	if len(queries) != 2 {
+		t.Fatalf("search queries = %d, want 2 (%v)", len(queries), queries)
+	}
+	for _, q := range queries {
+		if !strings.Contains(q, "org%3Amschulkind-oss") && !strings.Contains(q, "org:mschulkind-oss") {
+			t.Fatalf("query missing org:mschulkind-oss qualifier: %s", q)
+		}
+		if !strings.Contains(q, "repo%3Aacme%2Fwidget") && !strings.Contains(q, "repo:acme/widget") {
+			t.Fatalf("query missing repo:acme/widget qualifier: %s", q)
+		}
+	}
+
+	tk42, err := h.Index().FindTicketByExternalRef(Adapter, "mschulkind-oss/flapboard#42")
+	if err != nil {
+		t.Fatalf("FindTicket outgoing: %v", err)
+	}
+	if tk42.Project != "my-work" {
+		t.Fatalf("outgoing Project = %q, want my-work", tk42.Project)
+	}
+	if tk42.ExternalRef.Direction != model.PRDirectionOutgoing {
+		t.Fatalf("outgoing Direction = %q, want %q", tk42.ExternalRef.Direction, model.PRDirectionOutgoing)
+	}
+	if tk42.ExternalRef.HeadSHA != "sha42" {
+		t.Fatalf("outgoing HeadSHA = %q, want sha42", tk42.ExternalRef.HeadSHA)
+	}
+
+	tk7, err := h.Index().FindTicketByExternalRef(Adapter, "acme/widget#7")
+	if err != nil {
+		t.Fatalf("FindTicket review_requested: %v", err)
+	}
+	if tk7.Project != "code-review" {
+		t.Fatalf("review_requested Project = %q, want code-review", tk7.Project)
+	}
+	if tk7.ExternalRef.Direction != model.PRDirectionReviewRequested {
+		t.Fatalf("review_requested Direction = %q, want %q", tk7.ExternalRef.Direction, model.PRDirectionReviewRequested)
+	}
+
+	if _, err := h.Index().FindTicketByExternalRef(Adapter, "other/repo#99"); err == nil {
+		t.Fatal("expected out-of-allowlist PR other/repo#99 to be skipped")
+	}
+}
+
+func TestSyncRateLimitBackoffCappedAt15m(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		GitHubSync: config.GitHubOrgSyncConfig{
+			PRDiscovery: config.GitHubPRDiscoveryConfig{
+				Allowlist:    []string{"*"},
+				PollInterval: "30s",
+			},
+		},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	calls := 0
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"search/issues?": func([]string) ([]byte, error) {
+			calls++
+			// Return 429 with Retry-After: 3600 (1 hour -> should be capped at 15m).
+			return []byte("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\n\r\n{\"message\":\"rate limit\"}"), errors.New("gh api: exit status 1")
+		},
+	}}
+
+	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return now }}
+	s.runDue(context.Background(), map[string]string{})
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1", calls)
+	}
+
+	// At +14m59s, must still be backed off.
+	now = now.Add(14*time.Minute + 59*time.Second)
+	s.runDue(context.Background(), map[string]string{})
+	if calls != 1 {
+		t.Fatalf("expected backoff at +14m59s, got calls = %d", calls)
+	}
+
+	// At +15m00s, backoff expires and search is polled again.
+	now = now.Add(time.Second)
+	s.runDue(context.Background(), map[string]string{})
+	if calls != 2 {
+		t.Fatalf("expected poll after 15m cap, got calls = %d", calls)
+	}
+}
+
+func TestSyncerFetchPRForTrackPRByURL(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", PullRequests: true}, "")
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/other/proj/pulls/55": func([]string) ([]byte, error) {
+			return ok(`"p55"`, "", `{"number":55,"title":"Track me","body":"details","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/other/proj/pull/55","user":{"login":"bob"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"feat","sha":"sha55"},"base":{"ref":"main"}}`), nil
+		},
+		"repos/other/proj/commits/": func([]string) ([]byte, error) {
+			return ok(`"c55"`, "", `{"check_runs":[{"status":"completed","conclusion":"success"}],"state":"success","total_count":1}`), nil
+		},
+		"repos/other/proj/pulls/55/reviews": func([]string) ([]byte, error) {
+			return ok(`"rev55"`, "", `[]`), nil
+		},
+	}}
+	s := &Syncer{Hub: h, Runner: r}
+	tk, created, _, err := h.TrackPRByURL(
+		context.Background(),
+		"https://github.com/other/proj/pull/55",
+		p.Slug,
+		model.PRDirectionOutgoing,
+		"matt",
+		s,
+	)
+	if err != nil {
+		t.Fatalf("TrackPRByURL: %v", err)
+	}
+	if !created {
+		t.Fatal("expected created=true")
+	}
+	if tk.ExternalRef == nil || tk.ExternalRef.Direction != model.PRDirectionOutgoing || tk.ExternalRef.HeadSHA != "sha55" {
+		t.Fatalf("unexpected ExternalRef: %+v", tk.ExternalRef)
+	}
+}
