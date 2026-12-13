@@ -14,11 +14,13 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/lifecycle"
 	"github.com/mschulkind-oss/flapboard/internal/model"
@@ -62,6 +64,14 @@ type Syncer struct {
 
 	mu       sync.Mutex
 	projects map[string]*projectState
+	orgs     map[string]*orgState
+}
+
+type orgState struct {
+	mu              sync.Mutex
+	etags           map[string]string
+	repos           []string
+	nextDiscoveryAt time.Time
 }
 
 type projectState struct {
@@ -114,6 +124,21 @@ func (s *Syncer) state(slug string) *projectState {
 	return st
 }
 
+func (s *Syncer) orgState(org string) *orgState {
+	key := strings.ToLower(strings.TrimSpace(org))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.orgs == nil {
+		s.orgs = map[string]*orgState{}
+	}
+	ost := s.orgs[key]
+	if ost == nil {
+		ost = &orgState{etags: map[string]string{}}
+		s.orgs[key] = ost
+	}
+	return ost
+}
+
 // Run polls until ctx is cancelled. Each tick it reloads project.yaml so new opt-ins take
 // effect without a restart; projects run sequentially in this one goroutine, so cycles for a
 // project never overlap. Misconfigured projects are logged and skipped.
@@ -141,6 +166,7 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 		s.logf("list projects: %v", err)
 		return
 	}
+	coveredRepos := map[string]bool{}
 	for _, p := range projects {
 		if ctx.Err() != nil {
 			return
@@ -157,6 +183,9 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 			continue
 		}
 		delete(warned, p.Slug)
+		if repo := strings.ToLower(strings.TrimSpace(p.Sync.GitHub.EffectiveRepo(p.Repo))); repo != "" {
+			coveredRepos[repo] = true
+		}
 		st := s.state(p.Slug)
 		if s.now().Before(st.nextAt) {
 			continue
@@ -165,6 +194,83 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 			s.logf("project %s: %v (will retry in %s)", p.Slug, err, interval)
 		}
 		st.nextAt = s.now().Add(interval)
+	}
+	s.runDueOrgs(ctx, projects, coveredRepos, warned)
+}
+
+func (s *Syncer) runDueOrgs(ctx context.Context, projects []model.Project, coveredRepos map[string]bool, warned map[string]string) {
+	if s.Hub == nil || s.Hub.Config() == nil {
+		return
+	}
+	for _, orgCfg := range s.Hub.Config().GitHubSync.Orgs {
+		if ctx.Err() != nil {
+			return
+		}
+		if !orgCfg.EffectiveEnabled() {
+			continue
+		}
+		orgName := strings.TrimSpace(orgCfg.Org)
+		orgKey := "org:" + strings.ToLower(orgName)
+		if err := orgCfg.Validate(); err != nil {
+			if warned[orgKey] != err.Error() {
+				warned[orgKey] = err.Error()
+				s.logf("skipping org %q: %v", orgCfg.Org, err)
+			}
+			continue
+		}
+		delete(warned, orgKey)
+		discoveryInterval, _ := orgCfg.EffectiveDiscoveryInterval()
+		pollInterval, _ := orgCfg.EffectivePollInterval()
+
+		ost := s.orgState(orgName)
+		ost.mu.Lock()
+		if ost.nextDiscoveryAt.IsZero() || !s.now().Before(ost.nextDiscoveryAt) {
+			if _, err := s.discoverOrgRepos(ctx, orgCfg, ost); err != nil && ctx.Err() == nil {
+				s.logf("org %s discovery: %v (will retry in %s)", orgName, err, discoveryInterval)
+			}
+			ost.nextDiscoveryAt = s.now().Add(discoveryInterval)
+		}
+		repos := slices.Clone(ost.repos)
+		ost.mu.Unlock()
+
+		fallbackSlug := orgCfg.EffectiveFallbackProject()
+		for _, repo := range repos {
+			if ctx.Err() != nil {
+				return
+			}
+			repoKey := strings.ToLower(repo)
+			if coveredRepos[repoKey] {
+				continue
+			}
+			coveredRepos[repoKey] = true
+
+			targetProj, ok := matchOrgRepoProject(projects, repo)
+			if !ok {
+				fb, err := s.Hub.Store().GetProject(fallbackSlug)
+				if err != nil {
+					warnKey := orgKey + ":fallback:" + fallbackSlug
+					if warned[warnKey] != err.Error() {
+						warned[warnKey] = err.Error()
+						s.logf("org %s fallback project %q: %v", orgName, fallbackSlug, err)
+					}
+					continue
+				}
+				delete(warned, orgKey+":fallback:"+fallbackSlug)
+				targetProj = fb
+			}
+
+			st := s.state("org:" + repoKey)
+			if s.now().Before(st.nextAt) {
+				continue
+			}
+			st.mu.Lock()
+			err := s.syncRepo(ctx, targetProj, repo, orgCfg.EffectiveIssues(), orgCfg.EffectivePullRequests(), st)
+			st.mu.Unlock()
+			if err != nil && ctx.Err() == nil {
+				s.logf("org %s repo %s: %v (will retry in %s)", orgName, repo, err, pollInterval)
+			}
+			st.nextAt = s.now().Add(pollInterval)
+		}
 	}
 }
 
@@ -238,6 +344,11 @@ type ghComment struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type ghRepo struct {
+	FullName string `json:"full_name"`
+	Archived bool   `json:"archived"`
+}
+
 // SyncProject runs one poll cycle for p. Cycles for the same project are serialized.
 func (s *Syncer) SyncProject(ctx context.Context, p model.Project) error {
 	if !p.GitHubSyncEnabled() {
@@ -251,15 +362,18 @@ func (s *Syncer) SyncProject(ctx context.Context, p model.Project) error {
 	st := s.state(p.Slug)
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	return s.syncRepo(ctx, p, repo, cfg.Issues, cfg.PullRequests, st)
+}
 
+func (s *Syncer) syncRepo(ctx context.Context, p model.Project, repo string, issues, prs bool, st *projectState) error {
 	started := s.now().UTC()
 	var errs []error
-	if cfg.Issues {
+	if issues {
 		if err := s.syncIssues(ctx, p, repo, st); err != nil {
 			errs = append(errs, fmt.Errorf("issues: %w", err))
 		}
 	}
-	if cfg.PullRequests {
+	if prs {
 		if err := s.syncPulls(ctx, p, repo, st); err != nil {
 			errs = append(errs, fmt.Errorf("pull requests: %w", err))
 		}
@@ -270,6 +384,84 @@ func (s *Syncer) SyncProject(ctx context.Context, p model.Project) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Syncer) discoverOrgRepos(ctx context.Context, cfg config.GitHubOrgConfig, ost *orgState) ([]string, error) {
+	org := strings.TrimSpace(cfg.Org)
+	path := fmt.Sprintf("orgs/%s/repos?per_page=100&type=all&sort=updated&direction=desc", url.PathEscape(org))
+	var discovered []string
+	notModified, err := s.pagesWithETags(ctx, ost.etags, path, true, func(body []byte) error {
+		var items []ghRepo
+		if err := json.Unmarshal(body, &items); err != nil {
+			return fmt.Errorf("decode org repos: %w", err)
+		}
+		for _, it := range items {
+			if it.Archived && !cfg.IncludeArchived {
+				continue
+			}
+			name := strings.TrimSpace(it.FullName)
+			if repoRe.MatchString(name) {
+				discovered = append(discovered, name)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return ost.repos, err
+	}
+	if notModified {
+		return ost.repos, nil
+	}
+	ost.repos = discovered
+	return ost.repos, nil
+}
+
+func normalizeGitHubRepo(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimSuffix(s, ".git")
+	for _, prefix := range []string{
+		"https://github.com/",
+		"http://github.com/",
+		"ssh://git@github.com/",
+		"git@github.com:",
+		"github.com/",
+	} {
+		if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+			s = s[len(prefix):]
+			break
+		}
+	}
+	s = strings.Trim(s, "/")
+	s = strings.ToLower(s)
+	if !repoRe.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
+func matchOrgRepoProject(projects []model.Project, repo string) (model.Project, bool) {
+	normRepo := strings.ToLower(strings.TrimSpace(repo))
+	_, repoName, _ := strings.Cut(normRepo, "/")
+	for _, p := range projects {
+		if p.EffectiveType() != model.BoardTypeManaged {
+			continue
+		}
+		if normalizeGitHubRepo(p.Repo) == normRepo && normRepo != "" {
+			return p, true
+		}
+	}
+	for _, p := range projects {
+		if p.EffectiveType() != model.BoardTypeManaged {
+			continue
+		}
+		if repoName != "" && strings.EqualFold(p.Slug, repoName) {
+			return p, true
+		}
+	}
+	return model.Project{}, false
 }
 
 func (s *Syncer) syncIssues(ctx context.Context, p model.Project, repo string, st *projectState) error {
@@ -570,6 +762,10 @@ func (s *Syncer) syncComments(ctx context.Context, p model.Project, repo string,
 // changes its ETag, so a 304 on page 1 proves nothing past it changed either. Never use it
 // with an ascending sort, where new items land on the last page.
 func (s *Syncer) pages(ctx context.Context, st *projectState, path string, conditional bool, handle func([]byte) error) (bool, error) {
+	return s.pagesWithETags(ctx, st.etags, path, conditional, handle)
+}
+
+func (s *Syncer) pagesWithETags(ctx context.Context, etags map[string]string, path string, conditional bool, handle func([]byte) error) (bool, error) {
 	etagKey := path
 	if i := strings.Index(path, "&since="); i >= 0 {
 		etagKey = path[:i] // the watermark moves; the endpoint identity does not
@@ -584,7 +780,7 @@ func (s *Syncer) pages(ctx context.Context, st *projectState, path string, condi
 		p := path
 		if page > 1 {
 			p = fmt.Sprintf("%s&page=%d", path, page)
-		} else if et := st.etags[etagKey]; conditional && et != "" {
+		} else if et := etags[etagKey]; conditional && et != "" {
 			args = append(args, "-H", "If-None-Match: "+et)
 		}
 		args = append(args, p)
@@ -614,7 +810,7 @@ func (s *Syncer) pages(ctx context.Context, st *projectState, path string, condi
 		if !resp.hasNext {
 			// Advance the cache only after every page was handled, so a failure retries all.
 			if pending != "" {
-				st.etags[etagKey] = pending
+				etags[etagKey] = pending
 			}
 			return false, nil
 		}

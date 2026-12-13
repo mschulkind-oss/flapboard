@@ -932,3 +932,232 @@ func TestPublisherCloseIssue(t *testing.T) {
 		}
 	})
 }
+
+func newOrgTestHub(t *testing.T, orgs []config.GitHubOrgConfig) (*hub.Hub, *store.MarkdownStore) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir:   filepath.Join(dir, "store"),
+		DBPath:     filepath.Join(dir, "db"),
+		GitHubSync: config.GitHubOrgSyncConfig{Orgs: orgs},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	return h, st
+}
+
+func TestNormalizeGitHubRepo(t *testing.T) {
+	cases := map[string]string{
+		"mschulkind-oss/flapboard":                "mschulkind-oss/flapboard",
+		"https://github.com/MSchulkind-OSS/Tillr": "mschulkind-oss/tillr",
+		"https://github.com/o/r.git":              "o/r",
+		"git@github.com:o/r.git":                  "o/r",
+		"ssh://git@github.com/o/r.git":            "o/r",
+		"github.com/o/r/":                         "o/r",
+		"not-a-repo":                              "",
+		"https://gitlab.com/o/r":                  "",
+	}
+	for in, want := range cases {
+		if got := normalizeGitHubRepo(in); got != want {
+			t.Errorf("normalizeGitHubRepo(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestOrgSyncRoutingAndPRKind(t *testing.T) {
+	h, _ := newOrgTestHub(t, []config.GitHubOrgConfig{{Org: "mschulkind-oss"}})
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
+		Slug:        "custom-alpha",
+		DisplayName: "Alpha",
+		Repo:        "https://github.com/mschulkind-oss/alpha.git",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
+		Slug:        "beta",
+		DisplayName: "Beta",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"orgs/mschulkind-oss/repos?per_page=100&type=all&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"org-1"`, "", `[
+				{"full_name":"mschulkind-oss/alpha","archived":false},
+				{"full_name":"mschulkind-oss/beta","archived":false},
+				{"full_name":"mschulkind-oss/gamma","archived":false}
+			]`), nil
+		},
+		"repos/mschulkind-oss/alpha/issues?state=all&per_page=100&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"a-i"`, "", `[{"number":1,"title":"Alpha issue","body":"","state":"open","html_url":"https://github.com/mschulkind-oss/alpha/issues/1","user":{"login":"u1"},"labels":[{"name":"bug"}],"created_at":"2026-01-01T00:00:00Z"}]`), nil
+		},
+		"repos/mschulkind-oss/beta/issues?state=all&per_page=100&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"b-i"`, "", `[{"number":2,"title":"Beta issue","body":"","state":"open","html_url":"https://github.com/mschulkind-oss/beta/issues/2","user":{"login":"u2"},"labels":[],"created_at":"2026-01-01T00:00:00Z"}]`), nil
+		},
+		"repos/mschulkind-oss/gamma/issues?state=all&per_page=100&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"g-i"`, "", `[{"number":3,"title":"Gamma issue","body":"","state":"open","html_url":"https://github.com/mschulkind-oss/gamma/issues/3","user":{"login":"u3"},"labels":[],"created_at":"2026-01-01T00:00:00Z"}]`), nil
+		},
+		"repos/mschulkind-oss/gamma/pulls?state=all&per_page=100&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"g-p"`, "", `[{"number":4,"title":"Gamma PR","body":"pr","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/mschulkind-oss/gamma/pull/4","user":{"login":"u4"},"labels":[],"created_at":"2026-01-01T00:00:00Z","head":{"ref":"f","sha":"123"},"base":{"ref":"main"}}]`), nil
+		},
+	}}
+
+	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }}
+	s.runDue(context.Background(), map[string]string{})
+
+	alphaTks, err := h.ListTickets(index.ListFilter{Projects: []string{"custom-alpha"}})
+	if err != nil || len(alphaTks) != 1 || alphaTks[0].Title != "Alpha issue" {
+		t.Fatalf("alpha tickets = %+v, err=%v", alphaTks, err)
+	}
+	betaTks, err := h.ListTickets(index.ListFilter{Projects: []string{"beta"}})
+	if err != nil || len(betaTks) != 1 || betaTks[0].Title != "Beta issue" {
+		t.Fatalf("beta tickets = %+v, err=%v", betaTks, err)
+	}
+	inboxTks, err := h.ListTickets(index.ListFilter{Projects: []string{model.InboxProject}})
+	if err != nil || len(inboxTks) != 2 {
+		t.Fatalf("inbox tickets = %+v, err=%v (want 2: issue + PR)", inboxTks, err)
+	}
+	var sawPR bool
+	for _, tk := range inboxTks {
+		if tk.Kind == "pr" && tk.Title == "Gamma PR" {
+			sawPR = true
+		}
+	}
+	if !sawPR {
+		t.Fatalf("expected PR with kind=pr in inbox, got %+v", inboxTks)
+	}
+}
+
+func TestOrgSyncArchivedFiltering(t *testing.T) {
+	run := func(includeArchived bool) int {
+		h, _ := newOrgTestHub(t, []config.GitHubOrgConfig{{
+			Org:             "mschulkind-oss",
+			IncludeArchived: includeArchived,
+		}})
+		r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+			"orgs/mschulkind-oss/repos?per_page=100&type=all&sort=updated&direction=desc": func([]string) ([]byte, error) {
+				return ok(`"e1"`, "", `[{"full_name":"mschulkind-oss/old","archived":true}]`), nil
+			},
+			"repos/mschulkind-oss/old/issues?state=all&per_page=100&sort=updated&direction=desc": func([]string) ([]byte, error) {
+				return ok(`"e2"`, "", `[{"number":1,"title":"Old issue","body":"","state":"open","html_url":"https://github.com/mschulkind-oss/old/issues/1","user":{"login":"u"},"labels":[],"created_at":"2026-01-01T00:00:00Z"}]`), nil
+			},
+		}}
+		s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }}
+		s.runDue(context.Background(), map[string]string{})
+		tks, err := h.ListTickets(index.ListFilter{Projects: []string{model.InboxProject}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(tks)
+	}
+	if got := run(false); got != 0 {
+		t.Fatalf("archived repo should be skipped by default, got %d tickets", got)
+	}
+	if got := run(true); got != 1 {
+		t.Fatalf("archived repo should be synced when include_archived=true, got %d tickets", got)
+	}
+}
+
+func TestOrgSyncDiscoveryETag304(t *testing.T) {
+	h, _ := newOrgTestHub(t, []config.GitHubOrgConfig{{Org: "mschulkind-oss"}})
+	now := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	orgCalls := 0
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"orgs/mschulkind-oss/repos?per_page=100&type=all&sort=updated&direction=desc": func(args []string) ([]byte, error) {
+			orgCalls++
+			if orgCalls == 1 {
+				return ok(`"org-etag"`, "", `[{"full_name":"mschulkind-oss/one","archived":false}]`), nil
+			}
+			if !hasHeader(args, `If-None-Match: "org-etag"`) {
+				return nil, fmt.Errorf("missing If-None-Match header on call %d: %v", orgCalls, args)
+			}
+			return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), nil
+		},
+		"repos/mschulkind-oss/one/issues?state=all&per_page=100&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"i-1"`, "", `[{"number":1,"title":"Issue 1","body":"","state":"open","html_url":"https://github.com/mschulkind-oss/one/issues/1","user":{"login":"u"},"labels":[],"created_at":"2026-01-01T00:00:00Z"}]`), nil
+		},
+	}}
+
+	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return now }}
+	warned := map[string]string{}
+	s.runDue(context.Background(), warned)
+	if orgCalls != 1 {
+		t.Fatalf("orgCalls = %d, want 1", orgCalls)
+	}
+
+	// Advance past 15m discovery interval; 304 should keep cached repo list and still poll repo.
+	now = now.Add(16 * time.Minute)
+	s.runDue(context.Background(), warned)
+	if orgCalls != 2 {
+		t.Fatalf("orgCalls = %d, want 2", orgCalls)
+	}
+	issueCalls := r.callsTo("repos/mschulkind-oss/one/issues")
+	if len(issueCalls) != 2 {
+		t.Fatalf("expected 2 issue poll calls across 2 cycles, got %d", len(issueCalls))
+	}
+}
+
+func TestOrgSyncSkipsPerProjectCoveredRepo(t *testing.T) {
+	h, st := newOrgTestHub(t, []config.GitHubOrgConfig{{Org: "mschulkind-oss"}})
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
+		Slug:        "covered",
+		DisplayName: "Covered",
+		Repo:        "mschulkind-oss/covered",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateProject("covered", func(p *model.Project) error {
+		p.Sync = &model.ProjectSyncConfig{
+			GitHub: &model.GitHubSyncConfig{Enabled: true, Issues: true},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"orgs/mschulkind-oss/repos?per_page=100&type=all&sort=updated&direction=desc": func([]string) ([]byte, error) {
+			return ok(`"o1"`, "", `[
+				{"full_name":"mschulkind-oss/covered","archived":false},
+				{"full_name":"mschulkind-oss/extra","archived":false}
+			]`), nil
+		},
+	}}
+
+	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }}
+	s.runDue(context.Background(), map[string]string{})
+
+	if got := len(r.callsTo("repos/mschulkind-oss/covered/issues")); got != 1 {
+		t.Fatalf("covered repo issue calls = %d, want 1 (no double-polling)", got)
+	}
+	if got := len(r.callsTo("repos/mschulkind-oss/extra/issues")); got != 1 {
+		t.Fatalf("extra repo issue calls = %d, want 1", got)
+	}
+}
+
+func TestOrgSyncSkipsInvalidConfig(t *testing.T) {
+	f := false
+	h, _ := newOrgTestHub(t, []config.GitHubOrgConfig{
+		{Org: "bad/org"},
+		{Org: "good-disabled", Enabled: &f},
+		{Org: "zero-poll", PollInterval: "0s"},
+		{Org: "nothing-enabled", Issues: &f, PullRequests: &f},
+	})
+	r := &fakeRunner{}
+	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }}
+	s.runDue(context.Background(), map[string]string{})
+	if len(r.calls) != 0 {
+		t.Fatalf("expected 0 runner calls for invalid/disabled orgs, got %d: %v", len(r.calls), r.calls)
+	}
+}

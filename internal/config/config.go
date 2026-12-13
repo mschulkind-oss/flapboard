@@ -10,9 +10,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -40,7 +42,126 @@ type Config struct {
 	Projects          map[string]ProjectConfig `yaml:"projects,omitempty"`
 	WebAuth           WebAuthConfig            `yaml:"web_auth,omitempty"`
 	GitHubUpstream    GitHubUpstreamConfig     `yaml:"github_upstream,omitempty"`
+	GitHubSync        GitHubOrgSyncConfig      `yaml:"github_sync,omitempty"`
 	Policy            model.PolicyConfig       `yaml:"policy,omitempty"`
+}
+
+const (
+	DefaultGitHubOrgDiscoveryInterval = 15 * time.Minute
+	DefaultGitHubOrgPollInterval      = 60 * time.Second
+)
+
+var githubOrgNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// GitHubOrgSyncConfig configures optional org-wide GitHub repository auto-discovery.
+// Disabled by default when Orgs is empty.
+type GitHubOrgSyncConfig struct {
+	Orgs []GitHubOrgConfig `yaml:"orgs,omitempty"`
+}
+
+// PullRequestsEnabled reports whether any enabled org sync entry polls pull requests.
+func (g GitHubOrgSyncConfig) PullRequestsEnabled() bool {
+	for _, org := range g.Orgs {
+		if org.EffectiveEnabled() && org.EffectivePullRequests() {
+			return true
+		}
+	}
+	return false
+}
+
+// GitHubOrgConfig configures polling of all repositories in a GitHub organization.
+type GitHubOrgConfig struct {
+	Org               string `yaml:"org"`
+	Enabled           *bool  `yaml:"enabled,omitempty"`
+	Issues            *bool  `yaml:"issues,omitempty"`
+	PullRequests      *bool  `yaml:"pull_requests,omitempty"`
+	IncludeArchived   bool   `yaml:"include_archived,omitempty"`
+	DiscoveryInterval string `yaml:"discovery_interval,omitempty"`
+	PollInterval      string `yaml:"poll_interval,omitempty"`
+	FallbackProject   string `yaml:"fallback_project,omitempty"`
+}
+
+// EffectiveEnabled reports whether this org sync entry is enabled (default true).
+func (c GitHubOrgConfig) EffectiveEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// EffectiveIssues reports whether GitHub issues are synced for this org (default true).
+func (c GitHubOrgConfig) EffectiveIssues() bool {
+	if c.Issues == nil {
+		return true
+	}
+	return *c.Issues
+}
+
+// EffectivePullRequests reports whether GitHub pull requests are synced for this org (default true).
+func (c GitHubOrgConfig) EffectivePullRequests() bool {
+	if c.PullRequests == nil {
+		return true
+	}
+	return *c.PullRequests
+}
+
+// EffectiveDiscoveryInterval returns the parsed repo discovery interval (default 15m).
+func (c GitHubOrgConfig) EffectiveDiscoveryInterval() (time.Duration, error) {
+	raw := strings.TrimSpace(c.DiscoveryInterval)
+	if raw == "" {
+		return DefaultGitHubOrgDiscoveryInterval, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid discovery_interval %q: %w", c.DiscoveryInterval, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("discovery_interval must be positive (got %s)", d)
+	}
+	return d, nil
+}
+
+// EffectivePollInterval returns the parsed per-repo poll interval (default 60s).
+func (c GitHubOrgConfig) EffectivePollInterval() (time.Duration, error) {
+	raw := strings.TrimSpace(c.PollInterval)
+	if raw == "" {
+		return DefaultGitHubOrgPollInterval, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid poll_interval %q: %w", c.PollInterval, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("poll_interval must be positive (got %s)", d)
+	}
+	return d, nil
+}
+
+// EffectiveFallbackProject returns the fallback project slug for unadopted repos (default "inbox").
+func (c GitHubOrgConfig) EffectiveFallbackProject() string {
+	if p := strings.TrimSpace(c.FallbackProject); p != "" {
+		return p
+	}
+	return model.InboxProject
+}
+
+// Validate checks that the org sync entry has a valid org name, positive intervals,
+// and at least one enabled entity type (issues or pull_requests).
+func (c GitHubOrgConfig) Validate() error {
+	org := strings.TrimSpace(c.Org)
+	if !githubOrgNameRe.MatchString(org) {
+		return fmt.Errorf("invalid org %q", c.Org)
+	}
+	if _, err := c.EffectiveDiscoveryInterval(); err != nil {
+		return err
+	}
+	if _, err := c.EffectivePollInterval(); err != nil {
+		return err
+	}
+	if !c.EffectiveIssues() && !c.EffectivePullRequests() {
+		return fmt.Errorf("org %q: both issues and pull_requests are disabled", org)
+	}
+	return nil
 }
 
 // GitHubUpstreamConfig configures optional human-gated GitHub issue creation from Sidings.

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInitLoadAndTokens(t *testing.T) {
@@ -707,6 +708,113 @@ func TestDefaultPathsAndLegacyDB(t *testing.T) {
 		}
 		if cfg.DBPath != legacyDB {
 			t.Fatalf("Init DBPath = %q, want legacy %q", cfg.DBPath, legacyDB)
+		}
+	})
+}
+
+func TestGitHubOrgSyncConfig(t *testing.T) {
+	t.Run("defaults and yaml round-trip", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		yamlBody := `store_dir: store
+db_path: flapboard.db
+github_sync:
+  orgs:
+    - org: mschulkind-oss
+    - org: other-org
+      enabled: false
+      issues: false
+      pull_requests: false
+      include_archived: true
+      discovery_interval: 30m
+      poll_interval: 2m
+      fallback_project: triage
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if len(loaded.GitHubSync.Orgs) != 2 {
+			t.Fatalf("Orgs len = %d, want 2", len(loaded.GitHubSync.Orgs))
+		}
+		first := loaded.GitHubSync.Orgs[0]
+		if !first.EffectiveEnabled() || !first.EffectiveIssues() || !first.EffectivePullRequests() {
+			t.Fatalf("expected nil bools to default true: %+v", first)
+		}
+		if first.IncludeArchived {
+			t.Fatalf("expected IncludeArchived default false")
+		}
+		if d, err := first.EffectiveDiscoveryInterval(); err != nil || d != 15*time.Minute {
+			t.Fatalf("EffectiveDiscoveryInterval = %v, %v; want 15m", d, err)
+		}
+		if d, err := first.EffectivePollInterval(); err != nil || d != 60*time.Second {
+			t.Fatalf("EffectivePollInterval = %v, %v; want 60s", d, err)
+		}
+		if got := first.EffectiveFallbackProject(); got != "inbox" {
+			t.Fatalf("EffectiveFallbackProject = %q, want inbox", got)
+		}
+		if err := first.Validate(); err != nil {
+			t.Fatalf("first.Validate: %v", err)
+		}
+		if !loaded.GitHubSync.PullRequestsEnabled() {
+			t.Fatal("expected PullRequestsEnabled() true when first org is enabled with PRs")
+		}
+
+		second := loaded.GitHubSync.Orgs[1]
+		if second.EffectiveEnabled() || second.EffectiveIssues() || second.EffectivePullRequests() {
+			t.Fatalf("expected explicit false bools to be false: %+v", second)
+		}
+		if !second.IncludeArchived {
+			t.Fatalf("expected IncludeArchived true")
+		}
+		if d, err := second.EffectiveDiscoveryInterval(); err != nil || d != 30*time.Minute {
+			t.Fatalf("second EffectiveDiscoveryInterval = %v, %v; want 30m", d, err)
+		}
+		if d, err := second.EffectivePollInterval(); err != nil || d != 2*time.Minute {
+			t.Fatalf("second EffectivePollInterval = %v, %v; want 2m", d, err)
+		}
+		if got := second.EffectiveFallbackProject(); got != "triage" {
+			t.Fatalf("second EffectiveFallbackProject = %q, want triage", got)
+		}
+	})
+
+	t.Run("PullRequestsEnabled false when disabled or empty", func(t *testing.T) {
+		if (GitHubOrgSyncConfig{}).PullRequestsEnabled() {
+			t.Fatal("empty config should not have PullRequestsEnabled")
+		}
+		f := false
+		cfg := GitHubOrgSyncConfig{
+			Orgs: []GitHubOrgConfig{
+				{Org: "a", Enabled: &f},
+				{Org: "b", PullRequests: &f},
+			},
+		}
+		if cfg.PullRequestsEnabled() {
+			t.Fatal("expected PullRequestsEnabled() false")
+		}
+	})
+
+	t.Run("validation errors", func(t *testing.T) {
+		f := false
+		cases := []struct {
+			name string
+			cfg  GitHubOrgConfig
+		}{
+			{"empty org", GitHubOrgConfig{Org: ""}},
+			{"org with slash", GitHubOrgConfig{Org: "owner/repo"}},
+			{"bad discovery interval", GitHubOrgConfig{Org: "org", DiscoveryInterval: "nope"}},
+			{"zero discovery interval", GitHubOrgConfig{Org: "org", DiscoveryInterval: "0s"}},
+			{"bad poll interval", GitHubOrgConfig{Org: "org", PollInterval: "bad"}},
+			{"negative poll interval", GitHubOrgConfig{Org: "org", PollInterval: "-5s"}},
+			{"both disabled", GitHubOrgConfig{Org: "org", Issues: &f, PullRequests: &f}},
+		}
+		for _, tc := range cases {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Errorf("%s: expected validation error, got nil", tc.name)
+			}
 		}
 	})
 }

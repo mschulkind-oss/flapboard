@@ -1731,7 +1731,7 @@ func (h *Hub) allowedKindsFor(p model.Project) []string {
 	if len(p.Kinds) > 0 {
 		kinds = p.Kinds
 	}
-	if p.GitHubSyncEnabled() && p.Sync.GitHub.PullRequests && !slices.Contains(kinds, "pr") {
+	if ((p.GitHubSyncEnabled() && p.Sync.GitHub.PullRequests) || (h.Config() != nil && h.Config().GitHubSync.PullRequestsEnabled())) && !slices.Contains(kinds, "pr") {
 		kinds = append(append([]string{}, kinds...), "pr")
 	}
 	return kinds

@@ -2538,3 +2538,50 @@ func TestDraftCommentProposedCloseIssueAndReindex(t *testing.T) {
 		t.Fatalf("ExternalState = %q, want closed", closedTk.ExternalState())
 	}
 }
+
+func TestAllowedKindsIncludesPRForOrgSync(t *testing.T) {
+	newHub := func(orgs []config.GitHubOrgConfig) *Hub {
+		t.Helper()
+		dir := t.TempDir()
+		cfg := &config.Config{
+			StoreDir: filepath.Join(dir, "store"),
+			DBPath:   filepath.Join(dir, "flapboard.db"),
+			GitHubSync: config.GitHubOrgSyncConfig{
+				Orgs: orgs,
+			},
+		}
+		st, err := store.NewMarkdownStore(cfg.StoreDir)
+		if err != nil {
+			t.Fatalf("NewMarkdownStore: %v", err)
+		}
+		idx, err := index.Open(cfg.DBPath)
+		if err != nil {
+			t.Fatalf("index.Open: %v", err)
+		}
+		h, err := New(cfg, st, idx)
+		if err != nil {
+			t.Fatalf("hub.New: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "alpha", DisplayName: "alpha"}); err != nil {
+			t.Fatalf("AdoptProject: %v", err)
+		}
+		return h
+	}
+
+	hDisabled := newHub(nil)
+	if slices.Contains(hDisabled.AllowedKinds(model.InboxProject), "pr") {
+		t.Fatal("inbox should not allow pr when org sync is disabled")
+	}
+	if slices.Contains(hDisabled.AllowedKinds("alpha"), "pr") {
+		t.Fatal("alpha should not allow pr when org sync is disabled")
+	}
+
+	hEnabled := newHub([]config.GitHubOrgConfig{{Org: "mschulkind-oss"}})
+	if !slices.Contains(hEnabled.AllowedKinds(model.InboxProject), "pr") {
+		t.Fatal("inbox should allow pr when org sync PRs are enabled")
+	}
+	if !slices.Contains(hEnabled.AllowedKinds("alpha"), "pr") {
+		t.Fatal("alpha should allow pr when org sync PRs are enabled")
+	}
+}
