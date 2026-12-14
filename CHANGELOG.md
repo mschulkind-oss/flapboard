@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-**Stay under GitHub's hourly quota without configuration.** The GitHub poller now reads the live quota from every response, pauses until the reset when GitHub says the hourly limit is spent (it used to retry every minute for hours because that 403 carries no `Retry-After`), keeps 20% in reserve for your own `gh` use, skips comment and CI calls when nothing changed, slows idle repos to a five-minute cadence, and caches the web UI's `gh auth status` probe. Fifty repos with three open PRs each now spend about 4% of the quota in steady state. `flapboard github status` shows the remaining quota, recent request counts, and any pause.
+**Stay under GitHub's hourly quota without configuration.** The GitHub poller now reads the live quota from every response, pauses until the reset when GitHub says the hourly limit is spent (it used to retry every minute for hours because that 403 carries no `Retry-After`), keeps 20% in reserve for your own `gh` use, skips comment and CI calls when nothing changed, slows idle repos to a five-minute cadence, and caches the web UI's `gh auth status` probe. Fifty repos with three open PRs each now spend about 4% of the quota in steady state. The log gains a `PAUSED` line that records what GitHub said and how the pause was chosen, a matching `RESUMED` line, and a five-minute budget summary, and `flapboard github status` shows the remaining quota, recent request counts, and any pause.
 
 ## [0.1.0] - 2026-12-11
 

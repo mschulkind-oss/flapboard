@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -391,5 +392,105 @@ func TestFiftyRepoOrgStaysFarUnderTheHourlyQuota(t *testing.T) {
 	}
 	if free > 3000 {
 		t.Fatalf("steady-state conditional requests = %d per hour, want <= 3000 (secondary-limit and runtime courtesy)", free)
+	}
+}
+
+func TestPauseNoteExplainsWhatGitHubSaidAndWhatWasDecided(t *testing.T) {
+	g := &Governor{}
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(20 * time.Minute)
+	out := []byte("HTTP/2.0 403 Forbidden\r\n" + rlHeaders(5000, 0, reset) + "\r\n{\"message\":\"API rate limit exceeded\"}")
+	note := g.after(resourceCore, out, errors.New("exit status 1: gh: API rate limit exceeded (HTTP 403)"), now)
+	for _, want := range []string{"PAUSED core", "12:20:00Z", "HTTP 403", "source=headers", "remaining=0/5000", "reset=12:20:00Z", "rate limit exceeded"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("note missing %q:\n%s", want, note)
+		}
+	}
+}
+
+func TestHeaderlessLimitPauseDoublesOnRepeatedMissesAndResets(t *testing.T) {
+	g := &Governor{}
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	forbidden := []byte("HTTP/2.0 403 Forbidden\r\n\r\n{\"message\":\"API rate limit exceeded\"}")
+	var got []time.Duration
+	for i := 0; i < 4; i++ {
+		note := g.after(resourceCore, forbidden, errors.New("exit status 1"), now)
+		if !strings.Contains(note, "source=no reset header") {
+			t.Fatalf("miss %d should say the pause is a guess: %s", i, note)
+		}
+		snap := g.Snapshot(now)
+		until, _ := time.Parse(time.RFC3339, snap.PausedUntil)
+		got = append(got, until.Sub(now))
+		now = until.Add(time.Second) // pause ends; the next probe fails the same way
+	}
+	want := []time.Duration{5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 40 * time.Minute}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("guessed pauses = %v, want %v", got, want)
+		}
+	}
+	g.after(resourceCore, []byte("HTTP/2.0 200 OK\r\n"+rlHeaders(5000, 4000, now.Add(time.Hour))+"\r\n[]"), nil, now)
+	note := g.after(resourceCore, forbidden, errors.New("exit status 1"), now)
+	if !strings.Contains(note, "(5m0s)") {
+		t.Fatalf("a success must reset the escalation back to 5m: %s", note)
+	}
+}
+
+func TestResumeIsAnnouncedOnceWhenPauseEnds(t *testing.T) {
+	g := &Governor{}
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	g.after(resourceCore, []byte("HTTP/2.0 429 Too Many Requests\r\nRetry-After: 60\r\n\r\n{}"), errors.New("exit status 1"), now)
+	if note := g.resumed(resourceCore, now.Add(30*time.Second)); note != "" {
+		t.Fatalf("still paused, got %q", note)
+	}
+	if note := g.resumed(resourceCore, now.Add(61*time.Second)); !strings.Contains(note, "RESUMED core") {
+		t.Fatalf("want a resume note, got %q", note)
+	}
+	if note := g.resumed(resourceCore, now.Add(62*time.Second)); note != "" {
+		t.Fatalf("resume must be announced once, got %q", note)
+	}
+}
+
+func TestPausedPollerLogsOncePerPauseNotOncePerRepoPerTick(t *testing.T) {
+	h, _ := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true}, "")
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/r/issues?": func([]string) ([]byte, error) {
+			return []byte("HTTP/2.0 403 Forbidden\r\n" + rlHeaders(5000, 0, now.Add(30*time.Minute)) + "\r\n{}"), errors.New("exit status 1")
+		},
+	}}
+	var buf strings.Builder
+	s := &Syncer{Hub: h, Runner: r, Logger: log.New(&buf, "", 0), Now: func() time.Time { return now }}
+	for i := 0; i < 29; i++ { // still inside the 30-minute pause
+		s.runDue(context.Background(), map[string]string{})
+		now = now.Add(time.Minute)
+	}
+	out := buf.String()
+	if n := strings.Count(out, "PAUSED core"); n != 1 {
+		t.Fatalf("PAUSED lines = %d, want 1:\n%s", n, out)
+	}
+	if n := strings.Count(out, "rate-limited"); n > 1 {
+		t.Fatalf("repeated per-repo rate-limited lines = %d, want at most 1:\n%s", n, out)
+	}
+	now = now.Add(2 * time.Minute) // past the pause
+	s.runDue(context.Background(), map[string]string{})
+	if !strings.Contains(buf.String(), "RESUMED core") {
+		t.Fatalf("missing resume line:\n%s", buf.String())
+	}
+}
+
+func TestBudgetSummaryLineIsReadableFromTheJournal(t *testing.T) {
+	h, _ := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true}, "")
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	s := &Syncer{Hub: h, Runner: fullRunner(), Now: func() time.Time { return now }}
+	if line := s.budgetSummary(now); !strings.Contains(line, "quota unknown") {
+		t.Fatalf("before any headers: %s", line)
+	}
+	s.governor().after(resourceCore, []byte("HTTP/2.0 200 OK\r\n"+rlHeaders(5000, 4200, now.Add(40*time.Minute))+"\r\n[]"), nil, now)
+	line := s.budgetSummary(now)
+	for _, want := range []string{"1 paid + 0 free", "core quota 4200/5000 left", "resets 2026-12-14T12:40:00Z", "repos tracked"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("summary missing %q: %s", want, line)
+		}
 	}
 }

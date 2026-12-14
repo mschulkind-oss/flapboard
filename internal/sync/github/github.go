@@ -146,11 +146,17 @@ func (s *Syncer) governor() *Governor {
 func (s *Syncer) run(ctx context.Context, args ...string) ([]byte, error) {
 	g := s.governor()
 	resource := resourceFor(args)
-	if err := g.before(resource, isConditional(args), s.now()); err != nil {
+	now := s.now()
+	if note := g.resumed(resource, now); note != "" {
+		s.logf("%s", note)
+	}
+	if err := g.before(resource, isConditional(args), now); err != nil {
 		return nil, err
 	}
 	out, err := s.Runner.Run(ctx, args...)
-	g.after(resource, out, err, s.now())
+	if note := g.after(resource, out, err, s.now()); note != "" {
+		s.logf("%s", note)
+	}
 	return out, err
 }
 
@@ -208,8 +214,13 @@ func (s *Syncer) Run(ctx context.Context) {
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	warned := map[string]string{}
+	var nextSummary time.Time
 	for {
 		s.runDue(ctx, warned)
+		if now := s.now(); !now.Before(nextSummary) {
+			s.logf("%s", s.budgetSummary(now))
+			nextSummary = now.Add(budgetSummaryEvery)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -255,7 +266,9 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 		}
 		if err := s.SyncProject(ctx, p); err != nil && ctx.Err() == nil {
 			if d, ok := rateLimitBackoff(err, interval); ok {
-				s.logf("project %s rate-limited: %v (backing off %s)", p.Slug, err, d)
+				if !isShortCircuit(err) {
+					s.logf("project %s rate-limited: %v (backing off %s)", p.Slug, err, d)
+				}
 				st.nextAt = s.now().Add(d)
 				continue
 			}
@@ -295,7 +308,9 @@ func (s *Syncer) runDueOrgs(ctx context.Context, projects []model.Project, cover
 		ost.mu.Lock()
 		if ost.nextDiscoveryAt.IsZero() || !s.now().Before(ost.nextDiscoveryAt) {
 			if _, err := s.discoverOrgRepos(ctx, orgCfg, ost); err != nil && ctx.Err() == nil {
-				s.logf("org %s discovery: %v (will retry in %s)", orgName, err, discoveryInterval)
+				if !isShortCircuit(err) {
+					s.logf("org %s discovery: %v (will retry in %s)", orgName, err, discoveryInterval)
+				}
 			}
 			ost.nextDiscoveryAt = s.now().Add(discoveryInterval)
 		}
@@ -337,7 +352,9 @@ func (s *Syncer) runDueOrgs(ctx context.Context, projects []model.Project, cover
 			st.mu.Unlock()
 			if err != nil && ctx.Err() == nil {
 				if d, ok := rateLimitBackoff(err, pollInterval); ok {
-					s.logf("org %s repo %s rate-limited: %v (backing off %s)", orgName, repo, err, d)
+					if !isShortCircuit(err) {
+						s.logf("org %s repo %s rate-limited: %v (backing off %s)", orgName, repo, err, d)
+					}
 					st.nextAt = s.now().Add(d)
 					continue
 				}
@@ -372,7 +389,9 @@ func (s *Syncer) runDuePRSearch(ctx context.Context, warned map[string]string) {
 	}
 	if err := s.syncPRSearch(ctx); err != nil && ctx.Err() == nil {
 		if d, ok := rateLimitBackoff(err, interval); ok {
-			s.logf("pr discovery rate-limited: %v (backing off %s)", err, d)
+			if !isShortCircuit(err) {
+				s.logf("pr discovery rate-limited: %v (backing off %s)", err, d)
+			}
 			st.nextAt = s.now().Add(d)
 			return
 		}
@@ -1354,12 +1373,22 @@ func (s *Syncer) pagesWithETags(ctx context.Context, etags map[string]string, pa
 	}
 }
 
-const maxRateLimitBackoff = 15 * time.Minute
+// maxRateLimitBackoff matches the governor's longest pause, so the backoff a caller logs
+// is the pause actually in force.
+const maxRateLimitBackoff = maxPause
 
 type rateLimitError struct {
 	status     int
 	retryAfter time.Duration
 	reason     string
+	// shortCircuit marks an error the governor produced without sending a request, so
+	// callers log it once at the start of a pause rather than once per repo per tick.
+	shortCircuit bool
+}
+
+func isShortCircuit(err error) bool {
+	var rl *rateLimitError
+	return errors.As(err, &rl) && rl.shortCircuit
 }
 
 func (e *rateLimitError) Error() string {
@@ -1413,7 +1442,7 @@ type response struct {
 }
 
 func (r response) isRateLimited() bool {
-	return r.status == 429 || (r.status == 403 && (r.retryAfter > 0 || r.exhausted()))
+	return r.status == 429 || (r.status == 403 && (r.retryAfter > 0 || r.exhausted() || isRateLimitMessage(string(r.body))))
 }
 
 // exhausted reports a primary-limit answer: GitHub sends x-ratelimit-remaining: 0 (and no

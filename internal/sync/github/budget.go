@@ -1,6 +1,7 @@
 package github
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +39,9 @@ const (
 
 	// quietIntervalCap is the slowest cadence for a repo with no activity.
 	quietIntervalCap = 5 * time.Minute
+
+	// budgetSummaryEvery is how often the poller logs one line with its quota and request counts.
+	budgetSummaryEvery = 5 * time.Minute
 )
 
 // RateLimitState is a point-in-time view of the poller's GitHub quota, for doctor, the
@@ -63,6 +67,11 @@ type resourceQuota struct {
 	reset            time.Time
 	pausedUntil      time.Time
 	reason           string
+	// misses counts consecutive pauses that came with no reset information (so the pause
+	// length was a guess); each one doubles the next guess until a request succeeds.
+	misses int
+	// resumePending is set while a pause is in force and consumed by resumed().
+	resumePending bool
 }
 
 // Governor tracks GitHub quota across the poller's requests. The zero value is ready to use.
@@ -117,7 +126,7 @@ func (g *Governor) before(resource string, conditional bool, now time.Time) erro
 	defer g.mu.Unlock()
 	q := g.quota(resource)
 	if now.Before(q.pausedUntil) {
-		return &rateLimitError{status: 429, retryAfter: q.pausedUntil.Sub(now), reason: q.reason}
+		return &rateLimitError{status: 429, retryAfter: q.pausedUntil.Sub(now), reason: q.reason, shortCircuit: true}
 	}
 	if q.limit == 0 || !now.Before(q.reset) {
 		return nil // quota unknown, or it has reset since the last response
@@ -128,14 +137,15 @@ func (g *Governor) before(resource string, conditional bool, now time.Time) erro
 	}
 	if q.remaining < floor {
 		why := "budget reserve: " + strconv.Itoa(q.remaining) + " of " + strconv.Itoa(q.limit) + " " + resource + " requests left"
-		return &rateLimitError{status: 429, retryAfter: q.reset.Sub(now), reason: why}
+		return &rateLimitError{status: 429, retryAfter: q.reset.Sub(now), reason: why, shortCircuit: true}
 	}
 	return nil
 }
 
 // after records the outcome of a request. out is the raw `gh api -i` output (headers
-// included), err the runner error.
-func (g *Governor) after(resource string, out []byte, err error, now time.Time) {
+// included), err the runner error. It returns a one-line, log-ready note when the request
+// started a pause, so an operator can see exactly what GitHub said and what was decided.
+func (g *Governor) after(resource string, out []byte, err error, now time.Time) string {
 	resp, perr := parseResponseAt(out, now)
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -156,24 +166,91 @@ func (g *Governor) after(resource string, out []byte, err error, now time.Time) 
 		} else if resp.status >= 200 && resp.status < 300 {
 			g.paid = append(g.paid, now)
 		}
-		if delay := resp.limitDelay(now); delay > 0 {
-			g.pauseLocked(q, now, delay, limitReason(resp))
+		if resp.status >= 200 && resp.status < 400 {
+			q.misses = 0
 		}
 		g.pruneLocked(now)
-		return
+		if delay := resp.limitDelay(now); delay > 0 {
+			source := "headers"
+			if resp.retryAfter <= 0 && (resp.rlReset.IsZero() || !resp.rlReset.After(now)) {
+				source = "no reset header"
+				delay = g.guessLocked(q, delay)
+			}
+			until := g.pauseLocked(q, now, delay, limitReason(resp))
+			return fmt.Sprintf("PAUSED %s until %s (%s): HTTP %d, %s, source=%s, remaining=%d/%d, reset=%s, stdout=%q, err=%q",
+				resource, until.UTC().Format("15:04:05Z"), delay.Round(time.Second), resp.status, limitReason(resp), source,
+				resp.rlRemaining, resp.rlLimit, fmtTime(resp.rlReset), clip(string(out), 160), clipErr(err, 160))
+		}
+		return ""
 	}
 	// No parseable response (for example gh failed before printing headers). GitHub's
 	// message is the only signal left.
 	if err != nil && isRateLimitMessage(err.Error()) {
 		until := fallbackPause
+		source := "message only, no reset known"
 		if !q.reset.IsZero() && q.reset.After(now) {
 			until = q.reset.Sub(now)
+			source = "message, last known reset"
+		} else {
+			until = g.guessLocked(q, until)
 		}
-		g.pauseLocked(q, now, until, "GitHub reported the API rate limit exceeded")
+		end := g.pauseLocked(q, now, until, "GitHub reported the API rate limit exceeded")
+		return fmt.Sprintf("PAUSED %s until %s (%s): %s, source=%s, stdout=%q, err=%q",
+			resource, end.UTC().Format("15:04:05Z"), until.Round(time.Second), "GitHub reported the API rate limit exceeded", source,
+			clip(string(out), 160), clipErr(err, 160))
 	}
+	return ""
 }
 
-func (g *Governor) pauseLocked(q *resourceQuota, now time.Time, d time.Duration, reason string) {
+// guessLocked lengthens a guessed (header-less) pause on repeated misses: 5m, 10m, 20m, up
+// to maxPause, so a limit GitHub never describes cannot be probed every few minutes forever.
+func (g *Governor) guessLocked(q *resourceQuota, base time.Duration) time.Duration {
+	d := base
+	for i := 0; i < q.misses && d < maxPause; i++ {
+		d *= 2
+	}
+	q.misses++
+	if d > maxPause {
+		d = maxPause
+	}
+	return d
+}
+
+// resumed returns a one-time log note when a pause for resource has just ended.
+func (g *Governor) resumed(resource string, now time.Time) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	q := g.quota(resource)
+	if !q.resumePending || now.Before(q.pausedUntil) {
+		return ""
+	}
+	q.resumePending = false
+	return fmt.Sprintf("RESUMED %s after pause (%s); next request will show whether GitHub accepts it", resource, q.reason)
+}
+
+func fmtTime(t time.Time) string {
+	if t.IsZero() {
+		return "unknown"
+	}
+	return t.UTC().Format("15:04:05Z")
+}
+
+func clip(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > n {
+		return s[:n] + "..."
+	}
+	return s
+}
+
+func clipErr(err error, n int) string {
+	if err == nil {
+		return ""
+	}
+	return clip(err.Error(), n)
+}
+
+func (g *Governor) pauseLocked(q *resourceQuota, now time.Time, d time.Duration, reason string) time.Time {
 	if d > maxPause {
 		d = maxPause
 	}
@@ -181,7 +258,9 @@ func (g *Governor) pauseLocked(q *resourceQuota, now time.Time, d time.Duration,
 	if until.After(q.pausedUntil) {
 		q.pausedUntil = until
 		q.reason = reason
+		q.resumePending = true
 	}
+	return q.pausedUntil
 }
 
 func limitReason(r response) string {
@@ -254,4 +333,29 @@ func adaptiveInterval(base time.Duration, quiet int) time.Duration {
 		d = max
 	}
 	return d
+}
+
+// budgetSummary is the periodic one-line status the poller writes to the log, so quota use
+// can be read from the journal without querying anything.
+func (s *Syncer) budgetSummary(now time.Time) string {
+	st := s.governor().Snapshot(now)
+	s.mu.Lock()
+	tracked := len(s.projects)
+	quiet := 0
+	for _, p := range s.projects {
+		if p.quiet > 0 {
+			quiet++
+		}
+	}
+	s.mu.Unlock()
+	line := fmt.Sprintf("budget: %d paid + %d free (304) requests in the last hour", st.PaidLastHour, st.FreeLastHour)
+	if st.Limit > 0 {
+		line += fmt.Sprintf("; %s quota %d/%d left, resets %s", st.Resource, st.Remaining, st.Limit, st.ResetAt)
+	} else {
+		line += "; quota unknown (no rate-limit headers seen yet)"
+	}
+	if st.Limited() {
+		line += fmt.Sprintf("; PAUSED until %s (%s)", st.PausedUntil, st.PauseReason)
+	}
+	return line + fmt.Sprintf("; %d repos tracked, %d idle (backing off)", tracked, quiet)
 }
