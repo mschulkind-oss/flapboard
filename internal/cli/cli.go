@@ -629,12 +629,28 @@ func cmdGithubStatus(args []string, stdout, stderr io.Writer) error {
 		_, _ = fmt.Fprintln(stdout, "read_only: true")
 	}
 	if rl := st.RateLimit; rl != nil {
-		line := fmt.Sprintf("rate_limit: %d of %d %s requests left", rl.Remaining, rl.Limit, rl.Resource)
-		if rl.ResetAt != "" {
-			line += ", resets " + rl.ResetAt
+		po := rl.Poller
+		if !po.Running {
+			_, _ = fmt.Fprintln(stdout, "poller: not running in this process (or sync is off)")
+		} else {
+			_, _ = fmt.Fprintf(stdout, "poller: running since %s, %d cycles, last at %s, %d repos (%d idle)\n", po.StartedAt, po.Cycles, po.LastCycleAt, po.Repos, po.Idle)
 		}
-		_, _ = fmt.Fprintln(stdout, line)
-		_, _ = fmt.Fprintf(stdout, "sync_last_hour: %d paid, %d free (304) requests\n", rl.PaidLastHour, rl.FreeLastHour)
+		if rl.QuotaKnown {
+			line := fmt.Sprintf("rate_limit: %d of %d %s requests left", rl.Remaining, rl.Limit, rl.Resource)
+			if rl.ResetAt != "" {
+				line += ", resets " + rl.ResetAt
+			}
+			_, _ = fmt.Fprintln(stdout, line)
+		} else {
+			_, _ = fmt.Fprintln(stdout, "rate_limit: unknown (no rate-limit headers seen yet)")
+		}
+		_, _ = fmt.Fprintf(stdout, "sync_last_hour: %d paid, %d free (304) requests; %d since start\n", rl.PaidLastHour, rl.FreeLastHour, rl.RequestsTotal)
+		if rl.LastRequestAt != "" {
+			_, _ = fmt.Fprintf(stdout, "last_request: %s\n", rl.LastRequestAt)
+		}
+		if rl.LastError != "" {
+			_, _ = fmt.Fprintf(stdout, "last_error: %s (at %s)\n", rl.LastError, rl.LastErrorAt)
+		}
 		if rl.Limited() {
 			_, _ = fmt.Fprintf(stdout, "sync_paused_until: %s (%s)\n", rl.PausedUntil, rl.PauseReason)
 		}

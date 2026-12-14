@@ -57,6 +57,49 @@ type RateLimitState struct {
 	// answers that did not.
 	PaidLastHour int `json:"paid_last_hour"`
 	FreeLastHour int `json:"free_last_hour"`
+	// QuotaKnown is true once any response carried x-ratelimit headers. When false, Limit
+	// and Remaining are zero because they are unknown, not because the quota is spent.
+	QuotaKnown bool `json:"quota_known"`
+	// RequestsTotal counts every governed request since the process started; LastRequestAt
+	// and LastError (with LastErrorAt) say what the poller most recently did.
+	RequestsTotal int    `json:"requests_total"`
+	LastRequestAt string `json:"last_request_at,omitempty"`
+	LastError     string `json:"last_error,omitempty"`
+	LastErrorAt   string `json:"last_error_at,omitempty"`
+	// Poller is what the sync loop itself reports, so "no requests" can be told apart from
+	// "loop not running" and "nothing due".
+	Poller PollerState `json:"poller"`
+}
+
+// PollerState is the sync loop's own heartbeat.
+type PollerState struct {
+	Running     bool   `json:"running"`
+	StartedAt   string `json:"started_at,omitempty"`
+	Cycles      int    `json:"cycles"`
+	LastCycleAt string `json:"last_cycle_at,omitempty"`
+	Repos       int    `json:"repos_tracked"`
+	Idle        int    `json:"repos_idle"`
+}
+
+var pollerBeat struct {
+	mu                  sync.Mutex
+	running             bool
+	started, lastCycle  time.Time
+	cycles, repos, idle int
+}
+
+func pollerSnapshot() PollerState {
+	b := &pollerBeat
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ps := PollerState{Running: b.running, Cycles: b.cycles, Repos: b.repos, Idle: b.idle}
+	if !b.started.IsZero() {
+		ps.StartedAt = b.started.UTC().Format(time.RFC3339)
+	}
+	if !b.lastCycle.IsZero() {
+		ps.LastCycleAt = b.lastCycle.UTC().Format(time.RFC3339)
+	}
+	return ps
 }
 
 // Limited reports whether the poller is currently paused by a rate limit.
@@ -80,6 +123,11 @@ type Governor struct {
 	res  map[string]*resourceQuota
 	paid []time.Time
 	free []time.Time
+
+	total              int
+	lastReq, lastErrAt time.Time
+	lastErr            string
+	headersSeen        bool
 }
 
 // DefaultGovernor is shared by every Syncer built with New, so the server can report the
@@ -149,6 +197,11 @@ func (g *Governor) after(resource string, out []byte, err error, now time.Time) 
 	resp, perr := parseResponseAt(out, now)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.total++
+	g.lastReq = now
+	if err != nil {
+		g.lastErr, g.lastErrAt = clipErr(err, 160), now
+	}
 	q := g.quota(resource)
 	if perr == nil {
 		if resp.rlResource != "" {
@@ -156,6 +209,7 @@ func (g *Governor) after(resource string, out []byte, err error, now time.Time) 
 			q = g.quota(resource)
 		}
 		if resp.rlLimit > 0 {
+			g.headersSeen = true
 			q.limit, q.remaining = resp.rlLimit, resp.rlRemaining
 			if !resp.rlReset.IsZero() {
 				q.reset = resp.rlReset
@@ -295,7 +349,14 @@ func (g *Governor) Snapshot(now time.Time) RateLimitState {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.pruneLocked(now)
-	st := RateLimitState{Resource: resourceCore, PaidLastHour: len(g.paid), FreeLastHour: len(g.free)}
+	st := RateLimitState{Resource: resourceCore, PaidLastHour: len(g.paid), FreeLastHour: len(g.free),
+		QuotaKnown: g.headersSeen, RequestsTotal: g.total, LastError: g.lastErr, Poller: pollerSnapshot()}
+	if !g.lastReq.IsZero() {
+		st.LastRequestAt = g.lastReq.UTC().Format(time.RFC3339)
+	}
+	if !g.lastErrAt.IsZero() {
+		st.LastErrorAt = g.lastErrAt.UTC().Format(time.RFC3339)
+	}
 	pick := g.quota(resourceCore)
 	if s := g.quota(resourceSearch); now.Before(s.pausedUntil) && !now.Before(pick.pausedUntil) {
 		pick = s
@@ -358,4 +419,22 @@ func (s *Syncer) budgetSummary(now time.Time) string {
 		line += fmt.Sprintf("; PAUSED until %s (%s)", st.PausedUntil, st.PauseReason)
 	}
 	return line + fmt.Sprintf("; %d repos tracked, %d idle (backing off)", tracked, quiet)
+}
+
+// recordCycle stamps the sync loop's heartbeat after each pass.
+func (s *Syncer) recordCycle() {
+	s.mu.Lock()
+	tracked, quiet := len(s.projects), 0
+	for _, p := range s.projects {
+		if p.quiet > 0 {
+			quiet++
+		}
+	}
+	s.mu.Unlock()
+	b := &pollerBeat
+	b.mu.Lock()
+	b.cycles++
+	b.lastCycle = s.now()
+	b.repos, b.idle = tracked, quiet
+	b.mu.Unlock()
 }

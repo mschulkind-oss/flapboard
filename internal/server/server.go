@@ -2562,9 +2562,8 @@ func (s *Server) probeGitHubStatus(ctx context.Context) githubsync.GitHubStatus 
 
 // withRateLimit attaches the poller's live quota, when it has one, to a status.
 func withRateLimit(st githubsync.GitHubStatus) githubsync.GitHubStatus {
-	if rl := githubsync.CurrentRateLimit(); rl.Limit > 0 || rl.Limited() || rl.PaidLastHour > 0 {
-		st.RateLimit = &rl
-	}
+	rl := githubsync.CurrentRateLimit()
+	st.RateLimit = &rl
 	return st
 }
 

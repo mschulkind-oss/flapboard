@@ -494,3 +494,38 @@ func TestBudgetSummaryLineIsReadableFromTheJournal(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotStatesWhatIsKnownAndWhatIsNot(t *testing.T) {
+	g := &Governor{}
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := g.Snapshot(now)
+	if st.QuotaKnown || st.RequestsTotal != 0 || st.LastRequestAt != "" {
+		t.Fatalf("fresh governor must report nothing known: %+v", st)
+	}
+	// A 200 with no rate-limit headers is a request, but leaves the quota unknown.
+	g.after(resourceCore, []byte("HTTP/2.0 200 OK\r\n\r\n[]"), nil, now)
+	st = g.Snapshot(now)
+	if st.QuotaKnown || st.RequestsTotal != 1 || st.PaidLastHour != 1 || st.LastRequestAt == "" {
+		t.Fatalf("headerless 200: %+v", st)
+	}
+	g.after(resourceCore, []byte("HTTP/2.0 200 OK\r\n"+rlHeaders(5000, 4000, now.Add(time.Hour))+"\r\n[]"), nil, now)
+	if st = g.Snapshot(now); !st.QuotaKnown || st.Remaining != 4000 {
+		t.Fatalf("headers seen: %+v", st)
+	}
+	g.after(resourceCore, nil, errors.New("exit status 4: boom"), now)
+	if st = g.Snapshot(now); st.LastError == "" || st.LastErrorAt == "" {
+		t.Fatalf("error must be recorded: %+v", st)
+	}
+}
+
+func TestRunStampsAHeartbeatEvenWhenNothingIsRequested(t *testing.T) {
+	pollerBeat.mu.Lock()
+	pollerBeat.cycles = 0
+	pollerBeat.mu.Unlock()
+	s := &Syncer{}
+	s.recordCycle()
+	ps := pollerSnapshot()
+	if ps.Cycles != 1 || ps.LastCycleAt == "" {
+		t.Fatalf("heartbeat missing: %+v", ps)
+	}
+}

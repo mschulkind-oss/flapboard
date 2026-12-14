@@ -215,8 +215,17 @@ func (s *Syncer) Run(ctx context.Context) {
 	defer t.Stop()
 	warned := map[string]string{}
 	var nextSummary time.Time
+	pollerBeat.mu.Lock()
+	pollerBeat.running, pollerBeat.started = true, s.now()
+	pollerBeat.mu.Unlock()
+	defer func() {
+		pollerBeat.mu.Lock()
+		pollerBeat.running = false
+		pollerBeat.mu.Unlock()
+	}()
 	for {
 		s.runDue(ctx, warned)
+		s.recordCycle()
 		if now := s.now(); !now.Before(nextSummary) {
 			s.logf("%s", s.budgetSummary(now))
 			nextSummary = now.Add(budgetSummaryEvery)
@@ -1673,8 +1682,8 @@ type GitHubStatus struct {
 	UpstreamEnabled bool   `json:"upstream_enabled"`
 	Ready           bool   `json:"ready"`
 	ReadOnly        bool   `json:"read_only"`
-	// RateLimit is the poller's live GitHub quota; absent until the poller has made a
-	// request (or when this process does not run the poller).
+	// RateLimit is always present: the poller's request counts, whether the quota is known,
+	// and the sync loop's heartbeat, so a quiet poller is never mistaken for a dead one.
 	RateLimit *RateLimitState `json:"rate_limit,omitempty"`
 }
 
