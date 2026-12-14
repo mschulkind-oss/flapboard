@@ -45,6 +45,16 @@ func (s State) IsTerminal() bool {
 	}
 }
 
+func (s State) IsHeld() bool {
+	return false
+}
+
+func (s State) HeldLocks() []string {
+	switch s {
+	}
+	return nil
+}
+
 // Event identifies a transition trigger.
 type Event string
 
@@ -228,13 +238,15 @@ func (e *UndeclaredTransitionError) Unwrap() error {
 
 // TransitionResult describes the transition executed by Step.
 type TransitionResult struct {
-	From   State
-	Event  Event
-	To     State
-	Guard  string
-	Effect string
-	Actor  string
-	Output any
+	From       State
+	Event      Event
+	To         State
+	Guard      string
+	Effect     string
+	Actor      string
+	Output     any
+	Escalated  bool
+	ErrorClass string
 }
 
 // Handlers binds compile-time-checked guard predicates and transition effects.
