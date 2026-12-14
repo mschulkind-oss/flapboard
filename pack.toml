@@ -13,9 +13,3 @@ run = "bin/flapboard"
 
 [[loophole]]
 from = "loopholes/flapboard"
-
-[[env]]
-served_by = "flapboard"
-
-[env.vars]
-FLAPBOARD_URL = "http://{listen}"

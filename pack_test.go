@@ -56,22 +56,13 @@ func TestPackTOML(t *testing.T) {
 		t.Fatalf("pack.toml [[loophole]] missing entry with from = %q", "loopholes/flapboard")
 	}
 
-	envs, ok := doc.arrays["env"]
-	if !ok || len(envs) == 0 {
-		t.Fatalf("pack.toml missing [[env]]")
+	if programs[0]["via"] != "pack" || programs[0]["from"] != "." || programs[0]["run"] != "bin/flapboard" {
+		t.Error("the CLI must run from the fetched pack, not a host installation")
 	}
-	if got, _ := envs[0]["served_by"].(string); got != "flapboard" {
-		t.Fatalf("pack.toml [[env]].served_by = %q, want %q", got, "flapboard")
-	}
-	envVars, ok := doc.tables["env.vars"]
-	if !ok {
-		t.Fatalf("pack.toml missing [env.vars] table")
-	}
-	if got, _ := envVars["FLAPBOARD_URL"].(string); got != "http://{listen}" {
-		t.Fatalf("pack.toml [env.vars].FLAPBOARD_URL = %q, want %q", got, "http://{listen}")
-	}
-	if _, hasToken := envVars["FLAPBOARD_TOKEN"]; hasToken {
-		t.Fatalf("pack.toml [env.vars] must not set FLAPBOARD_TOKEN (host http_proxy injects bearer auth without entering jail)")
+	for _, name := range []string{"FLAPBOARD_URL", "FLAPBOARD_TOKEN", "FLAPBOARD_TOKEN_FILE"} {
+		if _, assigned := doc.tables["env.vars"][name]; assigned {
+			t.Errorf("pack.toml must leave %s to the served adapter", name)
+		}
 	}
 }
 
@@ -129,8 +120,18 @@ func TestFlapboardLoopholeTOML(t *testing.T) {
 		t.Fatalf("[http_proxy].listen = %#v, want %q", hp["listen"], "127.0.0.1:8311")
 	}
 	callerToken, ok := hp["caller_token"].(bool)
-	if !ok || callerToken {
-		t.Fatalf("[http_proxy].caller_token = %#v, want false", hp["caller_token"])
+	if !ok || !callerToken {
+		t.Error("[http_proxy] must require the launch-local caller token")
+	}
+	wantEnv := map[string]any{"url": "FLAPBOARD_URL", "token": "FLAPBOARD_TOKEN"}
+	if got := doc.tables["http_proxy.client_env"]; !reflect.DeepEqual(got, wantEnv) {
+		t.Errorf("[http_proxy.client_env] = %v, want %v", got, wantEnv)
+	}
+	for _, key := range []string{"settings.url", "settings.token_file"} {
+		setting := doc.tables[key]
+		if _, hasDefault := setting["default"]; hasDefault || setting["scope"] != "user" || setting["type"] != "string" {
+			t.Errorf("[%s] must be an explicit user setting without a default", key)
+		}
 	}
 	if _, hasHeaders := hp["headers"]; hasHeaders {
 		t.Fatalf("[http_proxy] must not define headers (cross-workspace ticketing must stay unrestricted)")

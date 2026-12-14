@@ -101,11 +101,12 @@ tokens:
 
 ### 2. Wire into `yolo-jail` workspaces (pack)
 
-This repository is a `yolo-jail` pack ([`pack.toml`](pack.toml), [`briefing/flapboard.md`](briefing/flapboard.md), [`skills/flapboard/SKILL.md`](skills/flapboard/SKILL.md)) using `via = "pack"`, so `yolo-jail` builds `flapboard` in a sealed build (no host binary required, works for both local and remote hubs):
+This repository is a `yolo-jail` pack ([`pack.toml`](pack.toml), [`briefing/flapboard.md`](briefing/flapboard.md), [`skills/flapboard/SKILL.md`](skills/flapboard/SKILL.md)) using `via = "pack"`, so `yolo-jail` builds `flapboard` in a sealed build (no host binary required, works for both local and remote hubs). Select a full commit SHA verified with your launcher, rather than following a moving branch:
 
 ```bash
-yolo pack add git+https://github.com/mschulkind-oss/flapboard?ref=v0.1.0
-# Or against a local git checkout:
+# Set FLAPBOARD_PACK_REV to the verified full commit SHA before running this.
+yolo pack add "git+https://github.com/mschulkind-oss/flapboard?ref=${FLAPBOARD_PACK_REV:?set a verified pack revision}"
+# Or against a local git checkout (development only):
 yolo pack add git+file:///path/to/flapboard?ref=main
 ```
 
@@ -116,13 +117,34 @@ To test uncommitted local edits in jails, point `yolo-jail` at your working chec
 path = "~/code/flapboard"
 ```
 
-The pack also ships a `yolo-jail` `[http_proxy]` loophole ([`loopholes/flapboard/loophole.toml`](loopholes/flapboard/loophole.toml)) wired into [`pack.toml`](pack.toml) to inject `FLAPBOARD_URL` and a per-jail `FLAPBOARD_TOKEN` (`caller_token = true`) without exposing `~/.config/flapboard/token` or injecting `X-Scope-Project` (so cross-workspace ticketing stays unrestricted). By default it proxies to `http://127.0.0.1:8311` with `~/.config/flapboard/token`.
+**Upgrade the launcher before switching packs.** This [proxy manifest](loopholes/flapboard/loophole.toml) requires a `yolo-jail` build that supports `[http_proxy.client_env]`. Run `yolo pack lint .` in a clean checkout of the proposed revision first. If it reports an unknown key, keep your current pack pinned until you upgrade. The pack builds the client; it does not install or start the hub.
+
+For the GitHub pack, configure the upstream hub in the host's `~/.config/yolo-jail/config.toml`. Both settings are required, not defaults. Use the selected pack handle shown by `yolo pack ls` in both examples below if it differs. This example makes the grant available on request:
+
+```toml
+[allow."mschulkind-oss/flapboard"]
+url = "http://127.0.0.1:8311"
+token_file = "~/.config/flapboard/token"
+on_request = ["read"]
+```
+
+Use a host-owned regular token file with mode `0600`. The grant name `read` provides access to the service; it does **not** restrict HTTP methods by itself. For a read-only client, also set `allowed_methods = ["GET", "HEAD"]` in that table. Otherwise the proxy permits writes subject to hub permissions.
+
+The user ceiling above does not activate the service. Request the grant in the workspace's [`yolo-jail.toml`](yolo-jail.toml) and approve the configuration through the launcher's approval flow:
+
+```toml
+[requests."mschulkind-oss/flapboard"]
+read = true
+```
+
+When granted and running, the proxy supplies `FLAPBOARD_URL` and `FLAPBOARD_TOKEN` to confined shells and agents. The token authenticates the caller to the local proxy; only the host uses the hub token. Leave `FLAPBOARD_AUTH` unset: `proxy` mode omits the required caller token. Host sessions use their normal client configuration.
+
+Before retiring a direct connection, test a fresh, isolated workspace with the grant approved, no legacy URL or token overrides, and no token mount. Run `flapboard doctor --client` and `flapboard projects --query flapboard` from both the shell and the agent. Confirm the proxy started; a working direct connection alone does not verify it.
 
 ### 3. Adopt projects, file, route, comment, and watch
 
 ```bash
-export FLAPBOARD_URL=http://127.0.0.1:8311
-export FLAPBOARD_TOKEN="$(cat ~/.config/flapboard/token)"
+# Use the host's configured client or the connection supplied by the pack.
 export FLAPBOARD_ACTOR="project:consumer/agent"
 
 # Self-adopt a project with searchable metadata and discover projects

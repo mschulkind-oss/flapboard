@@ -29,4 +29,8 @@ default = ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"]
 
 [http_proxy]
 listen = "127.0.0.1:8311"
-caller_token = false
+caller_token = true
+
+[http_proxy.client_env]
+url = "FLAPBOARD_URL"
+token = "FLAPBOARD_TOKEN"
