@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+**Stay under GitHub's hourly quota without configuration.** The GitHub poller now reads the live quota from every response, pauses until the reset when GitHub says the hourly limit is spent (it used to retry every minute for hours because that 403 carries no `Retry-After`), keeps 20% in reserve for your own `gh` use, skips comment and CI calls when nothing changed, slows idle repos to a five-minute cadence, and caches the web UI's `gh auth status` probe. Fifty repos with three open PRs each now spend about 4% of the quota in steady state. `flapboard github status` shows the remaining quota, recent request counts, and any pause.
+
 ## [0.1.0] - 2026-12-11
 
 Flapboard's first release brings a local-first cross-project ticketing hub with Markdown files as the source of truth, a split-flap Web UI with live SSE updates and clickable filters, two-way GitHub Issues sync, and a host-only human gate for external actions.

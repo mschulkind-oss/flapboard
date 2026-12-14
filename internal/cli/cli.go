@@ -628,6 +628,17 @@ func cmdGithubStatus(args []string, stdout, stderr io.Writer) error {
 	if st.ReadOnly {
 		_, _ = fmt.Fprintln(stdout, "read_only: true")
 	}
+	if rl := st.RateLimit; rl != nil {
+		line := fmt.Sprintf("rate_limit: %d of %d %s requests left", rl.Remaining, rl.Limit, rl.Resource)
+		if rl.ResetAt != "" {
+			line += ", resets " + rl.ResetAt
+		}
+		_, _ = fmt.Fprintln(stdout, line)
+		_, _ = fmt.Fprintf(stdout, "sync_last_hour: %d paid, %d free (304) requests\n", rl.PaidLastHour, rl.FreeLastHour)
+		if rl.Limited() {
+			_, _ = fmt.Fprintf(stdout, "sync_paused_until: %s (%s)\n", rl.PausedUntil, rl.PauseReason)
+		}
+	}
 	return nil
 }
 

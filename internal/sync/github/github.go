@@ -61,6 +61,9 @@ type Syncer struct {
 	// Tick is how often Run re-evaluates which projects are due (default 1s).
 	Tick time.Duration
 	Now  func() time.Time
+	// Gov tracks the GitHub quota. New wires the shared DefaultGovernor; a zero Syncer lazily
+	// gets a private one.
+	Gov *Governor
 
 	mu       sync.Mutex
 	projects map[string]*projectState
@@ -84,19 +87,71 @@ type projectState struct {
 	// listing answers 304.
 	openPRs map[int]ghPull
 	nextAt  time.Time
+
+	// quiet counts consecutive cycles in which nothing changed; it slows polling of an idle
+	// repo (see adaptiveInterval).
+	quiet int
+	// commentsSweepAt is when the comment endpoints are next fetched even though no listing
+	// changed (a safety net: commenting normally changes a listing's ETag).
+	commentsSweepAt time.Time
+	// prSeen tracks, per PR number, what the last full pass saw, so unchanged PRs cost no
+	// API calls and CI/review rechecks are throttled.
+	prSeen map[int]*prTrack
+	// bodies caches the last 200 body per CI/review endpoint so a conditional request that
+	// answers 304 (free) can reuse it; the matching ETag lives in etags.
+	bodies map[string][]byte
 }
+
+// prTrack is the poller's memory of one open or recently seen pull request.
+type prTrack struct {
+	updatedAt string
+	ci        string
+	checkedAt time.Time
+}
+
+const (
+	commentsSweepEvery = 30 * time.Minute
+	// pendingRecheckEvery re-checks a PR whose CI has not finished.
+	pendingRecheckEvery = 2 * time.Minute
+	// settledRecheckEvery re-checks a PR whose CI is final: a new push changes the pulls
+	// listing, so this is only a safety net.
+	settledRecheckEvery = 30 * time.Minute
+)
 
 var _ hub.PRFetcher = (*Syncer)(nil)
 
 // New returns a Syncer using the real gh binary.
 func New(h *hub.Hub, logger *log.Logger) *Syncer {
-	return &Syncer{Hub: h, Runner: ExecRunner{}, Logger: logger}
+	return &Syncer{Hub: h, Runner: ExecRunner{}, Logger: logger, Gov: DefaultGovernor}
 }
 
 func (s *Syncer) logf(format string, args ...any) {
 	if s.Logger != nil {
 		s.Logger.Printf("github-sync: "+format, args...)
 	}
+}
+
+func (s *Syncer) governor() *Governor {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Gov == nil {
+		s.Gov = &Governor{}
+	}
+	return s.Gov
+}
+
+// run sends one gh api request through the quota governor. While GitHub is rate limiting
+// the account, or the reserve for other users is reached, it returns a *rateLimitError
+// without touching the network.
+func (s *Syncer) run(ctx context.Context, args ...string) ([]byte, error) {
+	g := s.governor()
+	resource := resourceFor(args)
+	if err := g.before(resource, isConditional(args), s.now()); err != nil {
+		return nil, err
+	}
+	out, err := s.Runner.Run(ctx, args...)
+	g.after(resource, out, err, s.now())
+	return out, err
 }
 
 func (s *Syncer) now() time.Time {
@@ -206,7 +261,7 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 			}
 			s.logf("project %s: %v (will retry in %s)", p.Slug, err, interval)
 		}
-		st.nextAt = s.now().Add(interval)
+		st.nextAt = s.now().Add(adaptiveInterval(interval, st.quiet))
 	}
 	s.runDueOrgs(ctx, projects, coveredRepos, warned)
 	s.runDuePRSearch(ctx, warned)
@@ -288,7 +343,7 @@ func (s *Syncer) runDueOrgs(ctx context.Context, projects []model.Project, cover
 				}
 				s.logf("org %s repo %s: %v (will retry in %s)", orgName, repo, err, pollInterval)
 			}
-			st.nextAt = s.now().Add(pollInterval)
+			st.nextAt = s.now().Add(adaptiveInterval(pollInterval, st.quiet))
 		}
 	}
 }
@@ -494,6 +549,7 @@ type ghIssue struct {
 
 type ghPull struct {
 	Number    int       `json:"number"`
+	UpdatedAt string    `json:"updated_at"`
 	Title     string    `json:"title"`
 	Body      string    `json:"body"`
 	State     string    `json:"state"`
@@ -571,27 +627,61 @@ func (s *Syncer) SyncProject(ctx context.Context, p model.Project) error {
 func (s *Syncer) syncRepo(ctx context.Context, p model.Project, repo string, issues, prs bool, st *projectState) error {
 	started := s.now().UTC()
 	var errs []error
+	changed := false
 	if issues {
-		if err := s.syncIssues(ctx, p, repo, st); err != nil {
+		c, err := s.syncIssues(ctx, p, repo, st)
+		changed = changed || c
+		if err != nil {
 			errs = append(errs, fmt.Errorf("issues: %w", err))
 		}
 	}
 	if prs {
-		if err := s.syncPulls(ctx, p, repo, st); err != nil {
+		c, err := s.syncPulls(ctx, p, repo, st)
+		changed = changed || c
+		if err != nil {
 			errs = append(errs, fmt.Errorf("pull requests: %w", err))
 		}
 	}
 	if len(errs) == 0 {
-		if err := s.syncComments(ctx, p, repo, st, started); err != nil {
-			errs = append(errs, fmt.Errorf("comments: %w", err))
-		}
-		if prs {
-			if err := s.syncPullReviewComments(ctx, repo, st, started); err != nil {
-				errs = append(errs, fmt.Errorf("pr comments: %w", err))
+		// Commenting on an issue or PR bumps its updated_at, which changes a listing's ETag.
+		// So when both listings answered 304 there is nothing new to fetch, and the comment
+		// endpoints (which cannot use ETags because their since= watermark moves) are
+		// skipped, apart from a periodic sweep.
+		sweep := st.since == "" || !started.Before(st.commentsSweepAt)
+		if changed || sweep {
+			if err := s.syncComments(ctx, p, repo, st, started); err != nil {
+				errs = append(errs, fmt.Errorf("comments: %w", err))
 			}
+			if prs {
+				if err := s.syncPullReviewComments(ctx, repo, st, started); err != nil {
+					errs = append(errs, fmt.Errorf("pr comments: %w", err))
+				}
+			}
+			if len(errs) == 0 {
+				st.commentsSweepAt = started.Add(commentsSweepEvery)
+			}
+		}
+		if changed || st.hasUnsettledPRs() {
+			st.quiet = min(st.quiet, 1)
+			if changed {
+				st.quiet = 0
+			}
+		} else {
+			st.quiet++
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// hasUnsettledPRs reports whether any open PR still has CI that has not finished, which
+// keeps the repo on a short cadence.
+func (st *projectState) hasUnsettledPRs() bool {
+	for n := range st.openPRs {
+		if tr := st.prSeen[n]; tr == nil || (tr.ci != "success" && tr.ci != "failure") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Syncer) discoverOrgRepos(ctx context.Context, cfg config.GitHubOrgConfig, ost *orgState) ([]string, error) {
@@ -672,8 +762,8 @@ func matchOrgRepoProject(projects []model.Project, repo string) (model.Project, 
 	return model.Project{}, false
 }
 
-func (s *Syncer) syncIssues(ctx context.Context, p model.Project, repo string, st *projectState) error {
-	_, err := s.pages(ctx, st, fmt.Sprintf("repos/%s/issues?state=all&per_page=100&sort=updated&direction=desc", repo), true, func(body []byte) error {
+func (s *Syncer) syncIssues(ctx context.Context, p model.Project, repo string, st *projectState) (bool, error) {
+	notModified, err := s.pages(ctx, st, fmt.Sprintf("repos/%s/issues?state=all&per_page=100&sort=updated&direction=desc", repo), true, func(body []byte) error {
 		var items []ghIssue
 		if err := json.Unmarshal(body, &items); err != nil {
 			return fmt.Errorf("decode issues: %w", err)
@@ -696,10 +786,13 @@ func (s *Syncer) syncIssues(ctx context.Context, p model.Project, repo string, s
 		}
 		return nil
 	})
-	return err
+	return !notModified, err
 }
 
-func (s *Syncer) syncPulls(ctx context.Context, p model.Project, repo string, st *projectState) error {
+func (s *Syncer) syncPulls(ctx context.Context, p model.Project, repo string, st *projectState) (bool, error) {
+	if st.prSeen == nil {
+		st.prSeen = map[int]*prTrack{}
+	}
 	seen := map[int]ghPull{}
 	notModified, err := s.pages(ctx, st, fmt.Sprintf("repos/%s/pulls?state=all&per_page=100&sort=updated&direction=desc", repo), true, func(body []byte) error {
 		var items []ghPull
@@ -707,30 +800,53 @@ func (s *Syncer) syncPulls(ctx context.Context, p model.Project, repo string, st
 			return fmt.Errorf("decode pulls: %w", err)
 		}
 		for _, it := range items {
-			if err := s.upsertPull(ctx, p, repo, it); err != nil {
-				return err
-			}
 			if pullStatus(it) == "" {
 				seen[it.Number] = it
 			}
+			// A PR whose updated_at is unchanged needs no API calls: its CI and reviews are
+			// re-checked by the throttled pass below, not on every listing change.
+			if tr := st.prSeen[it.Number]; tr != nil && it.UpdatedAt != "" && tr.updatedAt == it.UpdatedAt {
+				continue
+			}
+			ci, err := s.upsertPullTracked(ctx, p, repo, it, st, true)
+			if err != nil {
+				return err
+			}
+			st.prSeen[it.Number] = &prTrack{updatedAt: it.UpdatedAt, ci: ci, checkedAt: s.now()}
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !notModified {
 		st.openPRs = seen
-		return nil
+		return true, nil
 	}
-	// 304: the listing is unchanged, but CI and reviews are not part of it. Re-check them.
+	// 304: the listing is unchanged, but CI is not part of it. Re-check open PRs on a
+	// throttle: soon while CI is running, rarely once it has settled. Conditional requests
+	// make an unchanged re-check free.
 	var errs []error
-	for _, it := range st.openPRs {
-		if err := s.upsertPull(ctx, p, repo, it); err != nil {
-			errs = append(errs, err)
+	now := s.now()
+	for n, it := range st.openPRs {
+		tr := st.prSeen[n]
+		if tr == nil {
+			tr = &prTrack{updatedAt: it.UpdatedAt}
+			st.prSeen[n] = tr
 		}
+		age := now.Sub(tr.checkedAt)
+		settled := tr.ci == "success" || tr.ci == "failure"
+		if (settled && age < settledRecheckEvery) || (!settled && age < pendingRecheckEvery) {
+			continue
+		}
+		ci, err := s.upsertPullTracked(ctx, p, repo, it, st, false)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		tr.ci, tr.checkedAt = ci, now
 	}
-	return errors.Join(errs...)
+	return false, errors.Join(errs...)
 }
 
 func pullStatus(it ghPull) string {
@@ -743,11 +859,7 @@ func pullStatus(it ghPull) string {
 	return ""
 }
 
-func (s *Syncer) upsertPull(ctx context.Context, p model.Project, repo string, it ghPull) error {
-	return s.upsertPullWithDirection(ctx, p, repo, it, "")
-}
-
-func (s *Syncer) pullToExternalTicketInput(ctx context.Context, repo string, it ghPull, direction string) hub.ExternalTicketInput {
+func (s *Syncer) pullToExternalTicketInput(ctx context.Context, repo string, it ghPull, direction string, st *projectState) hub.ExternalTicketInput {
 	status := pullStatus(it)
 	labels := labelNames(it.Labels)
 	cx := map[string]string{
@@ -761,7 +873,7 @@ func (s *Syncer) pullToExternalTicketInput(ctx context.Context, repo string, it 
 		cx["ci_sha"] = it.Head.SHA
 	}
 	if status == "" { // CI and reviews only matter while the PR is open
-		s.prChecks(ctx, repo, it, cx)
+		s.prChecks(ctx, repo, it, cx, st)
 	}
 	extState := strings.ToLower(strings.TrimSpace(it.State))
 	if it.MergedAt != nil && *it.MergedAt != "" {
@@ -809,33 +921,45 @@ func (s *Syncer) FetchPR(ctx context.Context, repo string, number int) (hub.Exte
 	if it.Number == 0 {
 		it.Number = number
 	}
-	return s.pullToExternalTicketInput(ctx, repo, it, ""), nil
+	return s.pullToExternalTicketInput(ctx, repo, it, "", nil), nil
 }
 
 func (s *Syncer) upsertPullWithDirection(ctx context.Context, p model.Project, repo string, it ghPull, direction string) error {
-	in := s.pullToExternalTicketInput(ctx, repo, it, direction)
+	_, err := s.upsertPullFull(ctx, p, repo, it, direction, nil, true)
+	return err
+}
+
+// upsertPullTracked upserts one PR using st's conditional-request cache and returns its CI
+// status. reviewBodies also mirrors review bodies as comments (only needed when the PR
+// changed, not on a CI recheck).
+func (s *Syncer) upsertPullTracked(ctx context.Context, p model.Project, repo string, it ghPull, st *projectState, reviewBodies bool) (string, error) {
+	return s.upsertPullFull(ctx, p, repo, it, "", st, reviewBodies)
+}
+
+func (s *Syncer) upsertPullFull(ctx context.Context, p model.Project, repo string, it ghPull, direction string, st *projectState, reviewBodies bool) (string, error) {
+	in := s.pullToExternalTicketInput(ctx, repo, it, direction, st)
 	if err := s.upsertWithRef(p, repo, it.Number, in.Ref, in.Title, in.Body, in.Labels, in.Status, in.CreatedAt, in.Context, in.Kind); err != nil {
-		return err
+		return "", err
 	}
-	if in.Status == "" {
+	if in.Status == "" && reviewBodies {
 		if err := s.syncPullReviewBodies(ctx, repo, it.Number); err != nil {
 			s.logf("%s#%d review bodies: %v", repo, it.Number, err)
 		}
 	}
-	return nil
+	return in.Context["ci_status"], nil
 }
 
 // prChecks fills ci_status and review_decision for an open PR. Lookup failures are logged
 // and leave the keys unset (so a previously stored value is not clobbered by a guess).
-func (s *Syncer) prChecks(ctx context.Context, repo string, it ghPull, cx map[string]string) {
+func (s *Syncer) prChecks(ctx context.Context, repo string, it ghPull, cx map[string]string, st *projectState) {
 	if it.Head.SHA != "" {
-		if v, err := s.ciStatus(ctx, repo, it.Head.SHA); err != nil {
+		if v, err := s.ciStatus(ctx, repo, it.Head.SHA, st); err != nil {
 			s.logf("%s#%d ci status: %v", repo, it.Number, err)
 		} else {
 			cx["ci_status"] = v
 		}
 	}
-	if v, err := s.reviewDecision(ctx, repo, it.Number); err != nil {
+	if v, err := s.reviewDecision(ctx, repo, it.Number, st); err != nil {
 		s.logf("%s#%d reviews: %v", repo, it.Number, err)
 	} else {
 		cx["review_decision"] = v
@@ -843,10 +967,10 @@ func (s *Syncer) prChecks(ctx context.Context, repo string, it ghPull, cx map[st
 }
 
 func (s *Syncer) getJSON(ctx context.Context, path string, v any) error {
-	out, err := s.Runner.Run(ctx, "api", "-i", "--method", "GET", path)
+	out, err := s.run(ctx, "api", "-i", "--method", "GET", path)
 	resp, perr := parseResponseAt(out, s.now())
 	if perr == nil && resp.isRateLimited() {
-		return &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.retryAfter)}
+		return &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.limitDelay(s.now())), reason: limitReason(resp)}
 	}
 	if err != nil {
 		return err
@@ -860,23 +984,66 @@ func (s *Syncer) getJSON(ctx context.Context, path string, v any) error {
 	return json.Unmarshal(resp.body, v)
 }
 
+// getJSONCond is getJSON with conditional requests: once a path has answered 200, later
+// calls send If-None-Match and a 304 reuses the cached body at no quota cost. With a nil
+// st it is a plain getJSON.
+func (s *Syncer) getJSONCond(ctx context.Context, st *projectState, path string, v any) error {
+	if st == nil {
+		return s.getJSON(ctx, path, v)
+	}
+	if st.bodies == nil {
+		st.bodies = map[string][]byte{}
+	}
+	args := []string{"api", "-i", "--method", "GET"}
+	cached, haveBody := st.bodies[path]
+	if et := st.etags[path]; et != "" && haveBody {
+		args = append(args, "-H", "If-None-Match: "+et)
+	}
+	args = append(args, path)
+	out, err := s.run(ctx, args...)
+	resp, perr := parseResponseAt(out, s.now())
+	if perr == nil && resp.status == 304 && haveBody {
+		return json.Unmarshal(cached, v)
+	}
+	if perr == nil && resp.isRateLimited() {
+		return &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.limitDelay(s.now())), reason: limitReason(resp)}
+	}
+	if err != nil {
+		return err
+	}
+	if perr != nil {
+		return perr
+	}
+	if resp.status < 200 || resp.status > 299 {
+		return fmt.Errorf("GET %s: HTTP %d", path, resp.status)
+	}
+	if err := json.Unmarshal(resp.body, v); err != nil {
+		return err
+	}
+	if resp.etag != "" {
+		st.etags[path] = resp.etag
+		st.bodies[path] = resp.body
+	}
+	return nil
+}
+
 // ciStatus combines check runs and legacy commit statuses into one of
 // failure | pending | success | none.
-func (s *Syncer) ciStatus(ctx context.Context, repo, sha string) (string, error) {
+func (s *Syncer) ciStatus(ctx context.Context, repo, sha string, st *projectState) (string, error) {
 	var runs struct {
 		CheckRuns []struct {
 			Status     string `json:"status"`
 			Conclusion string `json:"conclusion"`
 		} `json:"check_runs"`
 	}
-	if err := s.getJSON(ctx, fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", repo, sha), &runs); err != nil {
+	if err := s.getJSONCond(ctx, st, fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", repo, sha), &runs); err != nil {
 		return "", err
 	}
 	var status struct {
 		State      string `json:"state"`
 		TotalCount int    `json:"total_count"`
 	}
-	if err := s.getJSON(ctx, fmt.Sprintf("repos/%s/commits/%s/status", repo, sha), &status); err != nil {
+	if err := s.getJSONCond(ctx, st, fmt.Sprintf("repos/%s/commits/%s/status", repo, sha), &status); err != nil {
 		return "", err
 	}
 	failed, pending, passed := false, false, false
@@ -915,12 +1082,12 @@ func (s *Syncer) ciStatus(ctx context.Context, repo, sha string) (string, error)
 
 // reviewDecision reduces each reviewer's latest decisive review to approved |
 // changes_requested | review_required.
-func (s *Syncer) reviewDecision(ctx context.Context, repo string, number int) (string, error) {
+func (s *Syncer) reviewDecision(ctx context.Context, repo string, number int, st *projectState) (string, error) {
 	var reviews []struct {
 		State string `json:"state"`
 		User  ghUser `json:"user"`
 	}
-	if err := s.getJSON(ctx, fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", repo, number), &reviews); err != nil {
+	if err := s.getJSONCond(ctx, st, fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", repo, number), &reviews); err != nil {
 		return "", err
 	}
 	latest := map[string]string{}
@@ -1150,13 +1317,13 @@ func (s *Syncer) pagesWithETags(ctx context.Context, etags map[string]string, pa
 			args = append(args, "-H", "If-None-Match: "+et)
 		}
 		args = append(args, p)
-		out, err := s.Runner.Run(ctx, args...)
+		out, err := s.run(ctx, args...)
 		resp, perr := parseResponseAt(out, s.now())
 		if perr == nil && resp.status == 304 {
 			return page == 1, nil
 		}
 		if perr == nil && resp.isRateLimited() {
-			return false, &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.retryAfter)}
+			return false, &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.limitDelay(s.now())), reason: limitReason(resp)}
 		}
 		if err != nil {
 			if perr != nil && strings.Contains(err.Error(), "304") {
@@ -1192,13 +1359,18 @@ const maxRateLimitBackoff = 15 * time.Minute
 type rateLimitError struct {
 	status     int
 	retryAfter time.Duration
+	reason     string
 }
 
 func (e *rateLimitError) Error() string {
-	if e.retryAfter > 0 {
-		return fmt.Sprintf("github rate limit (HTTP %d, retry-after %s)", e.status, e.retryAfter)
+	msg := fmt.Sprintf("github rate limit (HTTP %d)", e.status)
+	if e.reason != "" {
+		msg = "github rate limit: " + e.reason
 	}
-	return fmt.Sprintf("github rate limit (HTTP %d)", e.status)
+	if e.retryAfter > 0 {
+		msg += fmt.Sprintf(" (pausing %s)", e.retryAfter.Round(time.Second))
+	}
+	return msg
 }
 
 func capRateLimitBackoff(d time.Duration) time.Duration {
@@ -1231,10 +1403,36 @@ type response struct {
 	hasNext    bool
 	retryAfter time.Duration
 	body       []byte
+
+	// x-ratelimit-* headers (zero when GitHub did not send them).
+	rlLimit     int
+	rlRemaining int
+	rlReset     time.Time
+	rlResource  string
+	rlSeen      bool
 }
 
 func (r response) isRateLimited() bool {
-	return r.status == 429 || (r.status == 403 && r.retryAfter > 0)
+	return r.status == 429 || (r.status == 403 && (r.retryAfter > 0 || r.exhausted()))
+}
+
+// exhausted reports a primary-limit answer: GitHub sends x-ratelimit-remaining: 0 (and no
+// Retry-After) when the hourly quota is spent.
+func (r response) exhausted() bool { return r.rlSeen && r.rlRemaining == 0 }
+
+// limitDelay is how long to stay away after a rate-limited answer: Retry-After when sent,
+// else until the quota resets, else a conservative fallback. Zero when not rate limited.
+func (r response) limitDelay(now time.Time) time.Duration {
+	if !r.isRateLimited() {
+		return 0
+	}
+	if r.retryAfter > 0 {
+		return r.retryAfter
+	}
+	if !r.rlReset.IsZero() && r.rlReset.After(now) {
+		return r.rlReset.Sub(now)
+	}
+	return fallbackPause
 }
 
 var nextRe = regexp.MustCompile(`<[^>]*>;\s*rel="next"`)
@@ -1273,6 +1471,18 @@ func parseResponseAt(out []byte, now time.Time) (response, error) {
 			r.hasNext = nextRe.MatchString(v)
 		case "retry-after":
 			r.retryAfter = parseRetryAfterHeader(v, now)
+		case "x-ratelimit-limit":
+			r.rlLimit, _ = strconv.Atoi(strings.TrimSpace(v))
+		case "x-ratelimit-remaining":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				r.rlRemaining, r.rlSeen = n, true
+			}
+		case "x-ratelimit-reset":
+			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 {
+				r.rlReset = time.Unix(n, 0)
+			}
+		case "x-ratelimit-resource":
+			r.rlResource = strings.ToLower(strings.TrimSpace(v))
 		}
 	}
 	r.body = []byte(body)
@@ -1434,6 +1644,9 @@ type GitHubStatus struct {
 	UpstreamEnabled bool   `json:"upstream_enabled"`
 	Ready           bool   `json:"ready"`
 	ReadOnly        bool   `json:"read_only"`
+	// RateLimit is the poller's live GitHub quota; absent until the poller has made a
+	// request (or when this process does not run the poller).
+	RateLimit *RateLimitState `json:"rate_limit,omitempty"`
 }
 
 var ghAuthUserRe = regexp.MustCompile(`(?i)Logged in to \S+ (?:account|as) ([^\s(]+)`)

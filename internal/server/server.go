@@ -60,6 +60,7 @@ type Options struct {
 type Server struct {
 	hub            *hub.Hub
 	opts           Options
+	ghProbe        ghProbeCache
 	tokens         []config.ResolvedToken
 	tokenValues    []string
 	hostAllowlist  *config.HostAllowlist
@@ -2520,6 +2521,21 @@ func isHumanActor(actor string) bool {
 	return true
 }
 
+// ghProbeTTL bounds how often a page load re-runs `gh --version` and `gh auth status`
+// once gh is installed and authenticated. The auth check calls the GitHub API, so doing it
+// per page view spent the same quota the poller needs. Only a healthy result is cached:
+// while gh is missing or unauthenticated every load re-probes, so the "Re-check" path
+// shows a fix immediately.
+const ghProbeTTL = 5 * time.Minute
+
+type ghProbeCache struct {
+	mu       sync.Mutex
+	at       time.Time
+	enabled  bool
+	readOnly bool
+	st       githubsync.GitHubStatus
+}
+
 func (s *Server) probeGitHubStatus(ctx context.Context) githubsync.GitHubStatus {
 	runner := s.opts.GitHubRunner
 	if runner == nil {
@@ -2527,7 +2543,29 @@ func (s *Server) probeGitHubStatus(ctx context.Context) githubsync.GitHubStatus 
 	}
 	cfg := s.hub.Config()
 	enabled := cfg != nil && cfg.GitHubUpstream.Enabled
-	return githubsync.ProbeStatus(ctx, runner, enabled, s.opts.ReadOnly)
+
+	c := &s.ghProbe
+	c.mu.Lock()
+	if !c.at.IsZero() && c.st.GHInstalled && c.st.GHAuthenticated && time.Since(c.at) < ghProbeTTL && c.enabled == enabled && c.readOnly == s.opts.ReadOnly {
+		st := c.st
+		c.mu.Unlock()
+		return withRateLimit(st)
+	}
+	c.mu.Unlock()
+
+	st := githubsync.ProbeStatus(ctx, runner, enabled, s.opts.ReadOnly)
+	c.mu.Lock()
+	c.at, c.enabled, c.readOnly, c.st = time.Now(), enabled, s.opts.ReadOnly, st
+	c.mu.Unlock()
+	return withRateLimit(st)
+}
+
+// withRateLimit attaches the poller's live quota, when it has one, to a status.
+func withRateLimit(st githubsync.GitHubStatus) githubsync.GitHubStatus {
+	if rl := githubsync.CurrentRateLimit(); rl.Limit > 0 || rl.Limited() || rl.PaidLastHour > 0 {
+		st.RateLimit = &rl
+	}
+	return st
 }
 
 func (s *Server) handleGitHubStatus(w http.ResponseWriter, r *http.Request) {

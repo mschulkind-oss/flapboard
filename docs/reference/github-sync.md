@@ -30,7 +30,21 @@ GitHub sync connects Flapboard projects to GitHub repositories through `internal
 - **Canonical storage:** Linked tickets carry `external_ref` (`ExternalRef` in `internal/model`: `adapter`, `kind` `"issue"` or `"pr"`, `key` `"owner/repo#number"`, `url`, `etag`, `state`, `synced_at`).
 - **Actor representation:** Synced GitHub authors are stored as `github:<login>` in `ticket.reporter` and `comment.author`.
 - **Single-writer loop:** Polling and discovery run inside `flapboard serve` via `gh` CLI (`Runner` seam in `internal/sync/github`) unless `--read-only` is passed.
-- **ETag caching:** `Syncer` sends `If-None-Match` on issue/PR and comment polls and treats HTTP `304 Not Modified` as a no-op without burning primary GitHub rate limits.
+- **ETag caching:** `Syncer` sends `If-None-Match` on issue/PR and comment polls and treats HTTP `304 Not Modified` as a no-op without burning primary GitHub rate limits. See [Rate-limit budget](#rate-limit-budget) for how the poller stays under the hourly quota with no configuration.
+
+## Rate-limit budget
+
+GitHub allows an authenticated user 5,000 core requests per hour (Search has its own, much smaller quota). The quota is shared by everything that user does: the poller, their own `gh`, other agents, CI watchers. The poller stays far under it with no configuration:
+
+- **Live quota, never guessed.** `Governor` (`internal/sync/github/budget.go`) reads `x-ratelimit-limit`, `-remaining`, `-reset` and `-resource` from every response, per resource (`core`, `search`).
+- **Pause until reset.** HTTP 429, or 403 with `Retry-After` or `x-ratelimit-remaining: 0`, pauses all requests for that resource until the reset time (at most 65 minutes) without touching the network. An error message that says "rate limit exceeded" with no headers pauses for 5 minutes. (Before this, the hourly limit's 403 carried no `Retry-After`, was treated as an ordinary error, and was retried every poll interval for hours.)
+- **Reserve for other users.** "Paid" requests (anything without `If-None-Match`) stop when less than 20% of the limit remains. Conditional requests, which cost nothing when GitHub answers 304, continue until fewer than 25 remain.
+- **Pay only for change.** The issues and pulls listings are sorted by `updated_at` and use ETags, so a 304 proves nothing changed. The comment endpoints (their `since=` watermark makes ETags useless) are fetched only when a listing changed, plus a 30-minute sweep. A PR whose `updated_at` is unchanged costs no calls. Open-PR CI and review rechecks are throttled (2 minutes while CI runs, 30 minutes once it settles) and use conditional requests with the cached body.
+- **Idle repos slow down.** Each quiet cycle adds one poll interval, up to 5 minutes; any activity resets to the configured interval (`adaptiveInterval`).
+- **Cached status probe.** The web UI's `gh --version` and `gh auth status` probe is cached for 5 minutes once `gh` is installed and authenticated (a missing or unauthenticated `gh` is re-probed on every load so a fix shows at once), because `gh auth status` itself calls the API.
+- **Visible.** `flapboard github status` and `GET /v1/github/status` report `rate_limit` (remaining, limit, reset time, paid and free requests in the last hour, and any pause with its reason).
+
+Capacity check (`TestFiftyRepoOrgStaysFarUnderTheHourlyQuota`): 50 repos with three open PRs each spend about 700 paid requests once at start-up, then about 200 paid requests (4% of the quota) plus about 2,100 free conditional requests per hour.
 
 ## Inbound Polling and Org-Wide Discovery
 
@@ -72,7 +86,7 @@ Comments carry `Visibility` (`VisibilityInternal = "internal"` by default, or `V
 | :--- | :--- | :--- |
 | `DefaultGitHubPollInterval` | `60s` | `internal/model` |
 | `DefaultGitHubOrgDiscoveryInterval` | `15m` | `internal/config` |
-| `DefaultGitHubOrgPollInterval` | `60s` | `internal/config` |
+| `DefaultGitHubOrgPollInterval` | `60s` (floor; idle repos back off to 5m) | `internal/config` |
 | Default comment visibility | `"internal"` (`VisibilityInternal`) | `internal/model` |
 | Outbox external states | `pending_approval`, `published`, `rejected`, `failed` | `internal/model` |
 

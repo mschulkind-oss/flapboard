@@ -206,9 +206,10 @@ func TestSyncProjectImportsIssuesPRsAndComments(t *testing.T) {
 			t.Fatalf("%s calls = %v", prefix, calls)
 		}
 	}
-	cc := r.callsTo("repos/o/r/issues/comments")
-	if len(cc) != 2 || !strings.Contains(cc[1][len(cc[1])-1], "&since=") {
-		t.Fatalf("comment calls = %v", cc)
+	// Both listings answered 304, so nothing changed: the comment endpoints are not fetched
+	// again (they cannot use ETags), and no comment is duplicated.
+	if cc := r.callsTo("repos/o/r/issues/comments"); len(cc) != 1 {
+		t.Fatalf("comment calls after an unchanged cycle = %v, want only the first", cc)
 	}
 	_, c1, _ = h.GetTicket(i1.ID, "")
 	if len(c1) != 1 {
@@ -450,7 +451,8 @@ func TestCIStatusRefreshesWhenPullsListing304(t *testing.T) {
 			return ok(`"x"`, "", review), nil
 		},
 	}}
-	s := &Syncer{Hub: h, Runner: r}
+	clock := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return clock }}
 	if err := s.SyncProject(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
@@ -467,6 +469,7 @@ func TestCIStatusRefreshesWhenPullsListing304(t *testing.T) {
 	mu.Lock()
 	state, review = "done", `[{"state":"APPROVED","user":{"login":"r"}}]`
 	mu.Unlock()
+	clock = clock.Add(pendingRecheckEvery) // a pending PR is re-checked after the recheck interval
 	if err := s.SyncProject(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
@@ -1838,7 +1841,7 @@ func TestSyncPRSearchOutgoingAndReviewRequestedAllowlist(t *testing.T) {
 	}
 }
 
-func TestSyncRateLimitBackoffCappedAt15m(t *testing.T) {
+func TestSyncRetryAfterPausesForTheFullWindow(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -1869,7 +1872,7 @@ func TestSyncRateLimitBackoffCappedAt15m(t *testing.T) {
 	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
 		"search/issues?": func([]string) ([]byte, error) {
 			calls++
-			// Return 429 with Retry-After: 3600 (1 hour -> should be capped at 15m).
+			// 429 with Retry-After: 3600: GitHub says to stay away for an hour.
 			return []byte("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\n\r\n{\"message\":\"rate limit\"}"), errors.New("gh api: exit status 1")
 		},
 	}}
@@ -1880,18 +1883,18 @@ func TestSyncRateLimitBackoffCappedAt15m(t *testing.T) {
 		t.Fatalf("calls = %d, want 1", calls)
 	}
 
-	// At +14m59s, must still be backed off.
-	now = now.Add(14*time.Minute + 59*time.Second)
+	// Still paused at +59m59s: the governor answers without touching the network.
+	now = now.Add(59*time.Minute + 59*time.Second)
 	s.runDue(context.Background(), map[string]string{})
 	if calls != 1 {
-		t.Fatalf("expected backoff at +14m59s, got calls = %d", calls)
+		t.Fatalf("expected the full Retry-After pause at +59m59s, got calls = %d", calls)
 	}
 
-	// At +15m00s, backoff expires and search is polled again.
+	// At +60m the pause ends and search is polled again.
 	now = now.Add(time.Second)
 	s.runDue(context.Background(), map[string]string{})
 	if calls != 2 {
-		t.Fatalf("expected poll after 15m cap, got calls = %d", calls)
+		t.Fatalf("expected poll after the pause, got calls = %d", calls)
 	}
 }
 

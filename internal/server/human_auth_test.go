@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -974,5 +976,37 @@ func TestCanonicalLocalhostOptionGatesRedirect(t *testing.T) {
 		if on && rec.Header().Get("Location") != "http://localhost:8311/" {
 			t.Fatalf("Location = %q", rec.Header().Get("Location"))
 		}
+	}
+}
+
+func TestGitHubStatusProbeIsCachedSoPageLoadsDoNotSpendAPIQuota(t *testing.T) {
+	var mu sync.Mutex
+	authCalls := 0
+	runner := fakeServerGHRunner{fn: func(args ...string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case len(args) == 1 && args[0] == "--version":
+			return []byte("gh version 2.60.0\n"), nil
+		case len(args) >= 2 && args[0] == "auth" && args[1] == "status":
+			authCalls++
+			return []byte("Logged in to github.com account octocat (keyring)\n"), nil
+		}
+		return nil, io.EOF
+	}}
+	_, _, h := newTestServer(t, false)
+	srv, err := New(h, Options{GitHubRunner: runner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	for i := 0; i < 5; i++ {
+		st := srv.probeGitHubStatus(context.Background())
+		if !st.GHAuthenticated || st.GHUser != "octocat" {
+			t.Fatalf("probe %d = %+v", i, st)
+		}
+	}
+	if authCalls != 1 {
+		t.Fatalf("gh auth status ran %d times for 5 page loads, want 1 (it calls the GitHub API)", authCalls)
 	}
 }
