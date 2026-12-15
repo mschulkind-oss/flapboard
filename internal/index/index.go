@@ -1286,12 +1286,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		sRows, err := idx.db.Query(`
-			SELECT rowid, COALESCE(
-			           NULLIF(snippet(tickets_fts, 2, '[', ']', '...', 18), ''),
-			           NULLIF(snippet(tickets_fts, 4, '[', ']', '...', 18), ''),
-			           snippet(tickets_fts, 1, '[', ']', '...', 18))
-			FROM tickets_fts WHERE tickets_fts MATCH ? AND rowid IN (`+placeholders(len(chunk))+`)`, args...)
+		sRows, err := idx.db.Query(searchSnippetsQuery(len(chunk)), args...)
 		if err != nil {
 			return nil, fmt.Errorf("fts5 snippets %q: %w", query, err)
 		}
@@ -1314,6 +1309,15 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 		out[i].Snippet = snips[rowIDs[i]]
 	}
 	return out, nil
+}
+
+func searchSnippetsQuery(n int) string {
+	// Prevent FTS5 from restarting the MATCH scan once per rowid in the IN list.
+	return `SELECT rowid, COALESCE(
+		NULLIF(snippet(tickets_fts, 2, '[', ']', '...', 18), ''),
+		NULLIF(snippet(tickets_fts, 4, '[', ']', '...', 18), ''),
+		snippet(tickets_fts, 1, '[', ']', '...', 18))
+		FROM tickets_fts WHERE tickets_fts MATCH ? AND +rowid IN (` + placeholders(n) + `)`
 }
 
 func chunkInt64s(v []int64, n int) [][]int64 {

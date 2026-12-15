@@ -1088,6 +1088,31 @@ func TestListAttentionQueryPlanAvoidsTicketsFullScan(t *testing.T) {
 	}
 }
 
+func TestSearchSnippetsPlanScansMatchesOnce(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	rows, err := idx.db.Query("EXPLAIN QUERY PLAN "+searchSnippetsQuery(3), "latency", 1, 2, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var id, parent, unused int
+	var detail string
+	if !rows.Next() {
+		t.Fatal("missing query plan")
+	}
+	if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+		t.Fatal(err)
+	}
+	// An equality constraint on FTS rowid causes a separate MATCH scan per ID.
+	if !strings.Contains(detail, "VIRTUAL TABLE INDEX 0:M") {
+		t.Fatalf("snippet query must scan FTS matches once, got %q", detail)
+	}
+}
+
 func TestSearchTicketsSnippetsAndLimit(t *testing.T) {
 	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
 	if err != nil {
