@@ -156,8 +156,32 @@ The test names below are required additions, not claims that the graph is implem
 - **Seat:** build
 - **Change:** Extend the embedded ticket view using the same scoped graph data as the CLI. Group by project, expand and collapse contributions, navigate dependencies and dependents, show link attribution, highlight active work, outstanding human requests and declined paths. Distinguish each highlight with text, icons or patterns as well as color in the diagram itself. Retain a keyboard-accessible linked list and disk/embedded parity.
 - **Tests first:** Add `TestTG10Rendering` in `internal/web/embed_test.go` for embedded/disk parity, isolated ticket, shared prerequisite, inaccessible nodes, long graph and partial read failure. Add `TestTG10BrowserInteraction` in `internal/server/server_test.go`: serve only a local synthetic graph, launch a real browser at 390×844 and 1440×900, expand/collapse groups, follow prerequisites/dependents, inspect attribution and use keyboard navigation. Toggle all three highlights and assert their visible non-color distinctions in the diagram, including outstanding human requests. Assert partial/stale context and refresh behavior; retain screenshots and assertion output as delivery evidence. Browser execution must not use `-short` or skip when unavailable.
+- **Browser harness (must):** Within `internal/server/server_test.go`, invoke the provisioned `TG10_PLAYWRIGHT_PYTHON` with an inline Python Playwright script; no repository dependency or extra harness file. Use public PyPI `playwright==1.56.0` and its bundled Chromium 141.0.7390.37 (revision 1194), not a system browser, executable override or browser channel. Assert the package and launched browser versions; missing tooling, libraries or a version mismatch must fail, never fall back or skip. For each viewport/run, launch a new browser with Playwright's temporary profile and a new non-persistent context; close both afterward. Disable background networking and WebRTC non-proxied UDP, block service workers, and install fail-closed context request and WebSocket routing before creating any page: only the exact numeric-loopback fixture origins may connect, including subresources and redirects; abort everything else without DNS resolution. Assert an attempted non-loopback request is intercepted and blocked. No live store, external page, ambient profile or browser connection is permitted.
 - **Export scenario:** Add `TestTG10ExportScenario` in `internal/server/server_test.go` using the [complete export example](ticket-dependency-graphs.md#what-a-working-version-must-demonstrate). Exercise the rendered diagram, structured API and CLI graph output, and captured notifications against the same isolated store. The server test can invoke the CLI built from `./cmd/flapboard` without editing CLI files. Show the client starting early, storage adding prerequisites without rewiring the client and the request entering the human queue. Decline a deep prerequisite, fulfill the snapshot by another route, then reopen the snapshot. At each step assert diagram/agent/notice agreement, propagation stopping at fulfilled boundaries and unchanged lifecycle states for every other ticket. Repeat with a shared prerequisite, moved ticket, restricted viewer, concurrent opposite links and reindex. The browser test must exercise this scenario's changing diagram too.
-- **Verify:** `bash -euo pipefail -c 'for spec in ./internal/web:TestTG10Rendering ./internal/server:TestTG10BrowserInteraction ./internal/server:TestTG10ExportScenario; do p="${spec%:*}"; name="${spec#*:}"; go test "$p" -list "^${name}$" | awk -v name="$name" "\$0 == name { found = 1 } END { exit !found }"; done; go test -race -count=1 ./internal/web ./internal/server -run "^TestTG10(Rendering|BrowserInteraction|ExportScenario)$"'`
+- **Verify:** From the repository root, run the following Bash block on a [Playwright-supported host](https://playwright.dev/python/docs/intro#system-requirements) with `uv`, Go and browser system libraries installed. Provisioning may download public tooling before the test; browser execution must block non-loopback access as above. Missing host prerequisites are a failure to report, not permission to change host configuration or use an ambient browser. The block preserves shared Go caches and clears inherited test flags.
+
+  ```bash
+  bash <<'TG10_VERIFY'
+  set -euo pipefail
+  tools="$(mktemp -d "${TMPDIR:-/tmp}/flapboard-tg10.XXXXXX")"
+  trap 'rm -rf "$tools"' EXIT
+  uv venv "$tools/venv"
+  export TG10_PLAYWRIGHT_PYTHON="$tools/venv/bin/python"
+  uv pip install --python "$TG10_PLAYWRIGHT_PYTHON" 'playwright==1.56.0'
+  export PLAYWRIGHT_BROWSERS_PATH="$tools/browsers"
+  "$TG10_PLAYWRIGHT_PYTHON" -m playwright install chromium
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+  export GOFLAGS=
+  for spec in ./internal/web:TestTG10Rendering ./internal/server:TestTG10BrowserInteraction ./internal/server:TestTG10ExportScenario; do
+    p="${spec%:*}"
+    name="${spec#*:}"
+    go test "$p" -list "^${name}$" |
+      awk -v name="$name" '$0 == name { found = 1 } END { exit !found }'
+  done
+  go test -race -count=1 ./internal/web ./internal/server \
+    -run '^TestTG10(Rendering|BrowserInteraction|ExportScenario)$'
+  TG10_VERIFY
+  ```
 - **Fences:** `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/templates/ticket.html`, `internal/web/static/style.css`, `internal/server/server.go`, `internal/server/server_test.go`, `docs/reference/ticket-dependencies.md`.
 - **Criteria:**
   - **c1:** An interactive diagram rooted at any ticket exposes actual statuses and ownership without invented phases, scheduling or percentages.
