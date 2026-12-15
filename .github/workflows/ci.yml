@@ -52,6 +52,8 @@ jobs:
       - uses: extractions/setup-just@v2
       - name: Install staticcheck
         run: go install honnef.co/go/tools/cmd/staticcheck@latest
+      - name: Install statemap
+        run: go install github.com/mschulkind-oss/tillr/tools/statemap/cmd/statemap@v0.0.0-20261215020548-eaa5a06d09d6
       - name: Run quality gate
         run: just check-ci
 
