@@ -4511,3 +4511,40 @@ func TestWebUISecurityHeaders_OptInExternalImages(t *testing.T) {
 		t.Fatalf("Content-Security-Policy = %q, want substring %q", csp, want)
 	}
 }
+
+func TestRoadmapMaterializationTokenScope(t *testing.T) {
+	const admin = "roadmap-admin"
+	const multi = "roadmap-multi"
+	ts, h := newScopedTestServer(t, []config.TokenEntry{{Name: "admin", Value: admin}, {Name: "multi", Value: multi, Projects: []string{"alpha", "beta"}, AllowCrossProjectFile: true}})
+	client := ts.Client()
+	for _, project := range []string{"alpha", "beta", "gamma"} {
+		if code, body := doReq(t, client, "POST", ts.URL+"/v1/projects", admin, "human:admin", "", map[string]any{"slug": project}); code != http.StatusCreated {
+			t.Fatalf("adopt: %d %s", code, body)
+		}
+		_, err := h.SyncRoadmap(project, model.RoadmapSnapshot{ContentHash: "first", Entries: []model.RoadmapEntry{{RoadmapPath: "roadmap.md", Section: "Now", Title: "Item", DocPath: project + ".md"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, project := range []string{"gamma", ""} {
+		payload := map[string]any{"kind": "task", "title": "bad dependency", "depends_on": []string{"gamma:gamma.md"}}
+		if project != "" {
+			payload["project"] = project
+		}
+		if code, body := doReq(t, client, "POST", ts.URL+"/v1/tickets", multi, "project:alpha/agent", "", payload); code == http.StatusCreated {
+			t.Fatalf("unauthorized dependency: %d %s", code, body)
+		}
+	}
+	for _, endpoint := range []string{"watchers", "comments"} {
+		payload := map[string]any{"watcher": "project:alpha/agent", "body": "hello"}
+		if code, body := doReq(t, client, "POST", ts.URL+"/v1/tickets/gamma:gamma.md/"+endpoint, multi, "project:alpha/agent", "", payload); code == http.StatusOK || code == http.StatusCreated {
+			t.Fatalf("unauthorized %s: %d %s", endpoint, code, body)
+		}
+	}
+	if code, body := doReq(t, client, "POST", ts.URL+"/v1/tickets/alpha:alpha.md/comments", multi, "project:alpha/agent", "", map[string]any{"body": "hello"}); code != http.StatusCreated {
+		t.Fatalf("authorized comment: %d %s", code, body)
+	}
+	if code, body := doReq(t, client, "POST", ts.URL+"/v1/tickets/beta:beta.md/watchers", multi, "project:alpha/agent", "", map[string]any{"watcher": "project:alpha/agent"}); code != http.StatusOK {
+		t.Fatalf("authorized watch: %d %s", code, body)
+	}
+}

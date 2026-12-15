@@ -1,7 +1,13 @@
 package hub
 
 import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -304,5 +310,1306 @@ func TestSyncRoadmapAndDocsFallbackHashNoOpAndReindex(t *testing.T) {
 	docs, err := idx.ListProjectDocs("alpha")
 	if err != nil || len(docs) != 1 || docs[0].RepoPath != "docs/guides/intro.md" {
 		t.Fatalf("ListProjectDocs after Reindex = %+v err=%v", docs, err)
+	}
+}
+
+func newTestRoadmapHub(t *testing.T) (*Hub, *store.MarkdownStore, *index.Index) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(dir + "/flapboard.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	h, err := New(&config.Config{}, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "alpha", Actor: "system"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "beta", Actor: "system"}); err != nil {
+		t.Fatal(err)
+	}
+	return h, st, idx
+}
+
+func TestLazyMaterialize(t *testing.T) {
+	h, _, idx := newTestRoadmapHub(t)
+
+	// Create an originating ticket in alpha to verify it gets linked on materialization.
+	origTk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "alpha",
+		Kind:    "feature",
+		Title:   "Originating feature request",
+		Actor:   "alpha/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{
+		ContentHash: "rm-1",
+		SyncedAt:    now,
+		Entries: []model.RoadmapEntry{
+			{
+				RoadmapPath:        "docs/roadmap.md",
+				Section:            "Now",
+				Title:              "Auth boundary design",
+				DocPath:            "docs/design/auth.md",
+				Milestone:          "v1",
+				Priority:           "high",
+				Visibility:         model.VisibilityPublic,
+				OriginatingTickets: []string{origTk.ID},
+				Body:               "Design doc body",
+			},
+			{
+				RoadmapPath: "docs/roadmap.md",
+				Section:     "Next",
+				Title:       "Second roadmap item",
+				Visibility:  model.VisibilityPublic,
+			},
+			{
+				RoadmapPath: "docs/roadmap.md",
+				Section:     "Later",
+				Title:       "Third roadmap item",
+				Visibility:  model.VisibilityPublic,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sync creates zero kind:roadmap tickets.
+	rmTickets, err := idx.ListTickets(index.ListFilter{Projects: []string{"alpha"}, Kinds: []string{model.KindRoadmap}})
+	if err != nil || len(rmTickets) != 0 {
+		t.Fatalf("expected 0 roadmap tickets after sync, got %d err=%v", len(rmTickets), err)
+	}
+
+	// 1. First watch materializes exactly one kind:roadmap ticket bound to source_ref.
+	watchedTk, err := h.WatchRoadmapEntry("alpha", "docs/design/auth.md", "beta/agent")
+	if err != nil {
+		t.Fatalf("WatchRoadmapEntry: %v", err)
+	}
+	if watchedTk.Kind != model.KindRoadmap || watchedTk.SourceRef != "docs/design/auth.md" {
+		t.Fatalf("watchedTk = %+v, want kind=roadmap source_ref=docs/design/auth.md", watchedTk)
+	}
+	if watchedTk.Context["milestone"] != "v1" || watchedTk.Context["originating_tickets"] != origTk.ID {
+		t.Fatalf("watchedTk.Context = %+v, want milestone=v1 and originating_tickets=%s", watchedTk.Context, origTk.ID)
+	}
+
+	// Repeated watch/comment/materialize reuses the same ticket.
+	againTk, created, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{
+		Project: "alpha",
+		RepoKey: "docs/design/auth.md",
+		Actor:   "gamma/agent",
+	})
+	if err != nil || created || againTk.ID != watchedTk.ID {
+		t.Fatalf("MaterializeRoadmapEntry repeat = (%s, created=%v, err=%v), want %s created=false", againTk.ID, created, err, watchedTk.ID)
+	}
+
+	// 2. First comment on an unmaterialized repo key materializes one ticket and appends the comment.
+	commentTk, c1, _, err := h.CommentOnRoadmapEntry("alpha", "docs/roadmap.md#next/second-roadmap-item", AddCommentInput{
+		Body:  "When is this scheduled?",
+		Actor: "beta/agent",
+	})
+	if err != nil {
+		t.Fatalf("CommentOnRoadmapEntry: %v", err)
+	}
+	if commentTk.Kind != model.KindRoadmap || commentTk.SourceRef != "docs/roadmap.md#next/second-roadmap-item" || c1.Body != "When is this scheduled?" {
+		t.Fatalf("commentTk=%+v c1=%+v", commentTk, c1)
+	}
+	// Repeating comment via AddComment using the repo key reuses the same ticket.
+	commentTk2, _, _, err := h.AddComment("alpha:docs/roadmap.md#next/second-roadmap-item", AddCommentInput{
+		Body:  "Follow-up comment",
+		Actor: "beta/agent",
+	})
+	if err != nil || commentTk2.ID != commentTk.ID {
+		t.Fatalf("AddComment by repo key = %s err=%v, want %s", commentTk2.ID, err, commentTk.ID)
+	}
+
+	// 3. First depends_on referencing an unmaterialized repo key materializes one ticket and links DependsOn.
+	depTk, _, err := h.CreateTicket(CreateTicketInput{
+		Project:   "beta",
+		Kind:      "task",
+		Title:     "Blocked on alpha third item",
+		DependsOn: []string{"alpha:docs/roadmap.md#later/third-roadmap-item"},
+		Actor:     "beta/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket with roadmap depends_on: %v", err)
+	}
+	if len(depTk.DependsOn) != 1 {
+		t.Fatalf("depTk.DependsOn = %v, want 1 resolved ticket ID", depTk.DependsOn)
+	}
+	blocker, _, err := h.GetTicket(depTk.DependsOn[0], "")
+	if err != nil {
+		t.Fatalf("GetTicket blocker %s: %v", depTk.DependsOn[0], err)
+	}
+	if blocker.Kind != model.KindRoadmap || blocker.SourceRef != "docs/roadmap.md#later/third-roadmap-item" {
+		t.Fatalf("blocker = %+v", blocker)
+	}
+
+	// Exactly 3 roadmap tickets exist in alpha (no duplicates).
+	rmTickets, err = idx.ListTickets(index.ListFilter{Projects: []string{"alpha"}, Kinds: []string{model.KindRoadmap}})
+	if err != nil || len(rmTickets) != 3 {
+		t.Fatalf("expected 3 roadmap tickets in alpha, got %d err=%v", len(rmTickets), err)
+	}
+
+	// Reindex preserves materialization binding on roadmap_entries.
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	reEntry, err := idx.GetRoadmapEntry("alpha", "docs/design/auth.md")
+	if err != nil || reEntry.MaterializedTicket != watchedTk.ID {
+		t.Fatalf("GetRoadmapEntry after Reindex = %+v err=%v, want MaterializedTicket=%s", reEntry, err, watchedTk.ID)
+	}
+}
+
+func TestSyncRoadmapUpdatesMaterializedTicket(t *testing.T) {
+	h, _, idx := newTestRoadmapHub(t)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{
+		ContentHash: "upd-1",
+		SyncedAt:    now,
+		Entries: []model.RoadmapEntry{
+			{
+				RoadmapPath: "docs/roadmap.md",
+				Section:     "Now",
+				Title:       "Auth design",
+				DocPath:     "docs/design/auth.md",
+				Milestone:   "v1",
+				Priority:    "normal",
+				Status:      "open",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{
+		Project: "alpha",
+		RepoKey: "docs/design/auth.md",
+		Actor:   "beta/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sub, err := h.Subscribe(context.Background(), index.EventFilter{Projects: []string{"alpha"}}, "", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Cancel()
+
+	// Subsequent sync updates milestone, priority, and status.
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{
+		ContentHash: "upd-2",
+		SyncedAt:    now.Add(time.Minute),
+		Entries: []model.RoadmapEntry{
+			{
+				RoadmapPath: "docs/roadmap.md",
+				Section:     "Now",
+				Title:       "Auth design v2",
+				DocPath:     "docs/design/auth.md",
+				Milestone:   "v2",
+				Priority:    "high",
+				Status:      "in_progress",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _, err := h.GetTicket(tk.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "Auth design v2" || got.Context["milestone"] != "v2" || got.Priority != "high" || got.Status != "in_progress" {
+		t.Fatalf("updated ticket = %+v (context=%+v)", got, got.Context)
+	}
+
+	// Verify ticket.status_changed event was published.
+	select {
+	case ev := <-sub.Live:
+		if ev.Type != "ticket.status_changed" || ev.TicketID != tk.ID || ev.Status != "in_progress" {
+			t.Fatalf("unexpected event = %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ticket.status_changed event")
+	}
+
+	// Also verify milestone/priority-only update fires ticket.updated.
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{
+		ContentHash: "upd-3",
+		SyncedAt:    now.Add(2 * time.Minute),
+		Entries: []model.RoadmapEntry{
+			{
+				RoadmapPath: "docs/roadmap.md",
+				Section:     "Now",
+				Title:       "Auth design v2",
+				DocPath:     "docs/design/auth.md",
+				Milestone:   "v3",
+				Priority:    "urgent",
+				Status:      "in_progress",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got2, _, err := h.GetTicket(tk.ID, "")
+	if err != nil || got2.Priority != "urgent" || got2.Context["milestone"] != "v3" {
+		t.Fatalf("got2 = %+v err=%v", got2, err)
+	}
+	evs, err := idx.EventsSince(0, index.EventFilter{Projects: []string{"alpha"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawUpdated bool
+	for _, ev := range evs {
+		if ev.TicketID == tk.ID && ev.Type == "ticket.updated" {
+			sawUpdated = true
+		}
+	}
+	if !sawUpdated {
+		t.Fatalf("expected ticket.updated event in log, got %+v", evs)
+	}
+}
+
+func TestVanishedKeyAndSuspectedRename(t *testing.T) {
+	h, _, idx := newTestRoadmapHub(t)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{
+		ContentHash: "vr-1",
+		SyncedAt:    now,
+		Entries: []model.RoadmapEntry{
+			{RoadmapPath: "docs/roadmap.md", Section: "Next", Title: "Implement cache eviction worker"},
+			{RoadmapPath: "docs/roadmap.md", Section: "Next", Title: "Obsolete legacy task"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	renameTk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{
+		Project: "alpha",
+		RepoKey: "docs/roadmap.md#next/implement-cache-eviction-worker",
+		Actor:   "beta/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vanishTk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{
+		Project: "alpha",
+		RepoKey: "docs/roadmap.md#next/obsolete-legacy-task",
+		Actor:   "beta/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Next sync renames the first item (Jaccard >= 0.5) and drops the second completely.
+	res, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{
+		ContentHash: "vr-2",
+		SyncedAt:    now.Add(time.Minute),
+		Entries: []model.RoadmapEntry{
+			{RoadmapPath: "docs/roadmap.md", Section: "Next", Title: "Implement cache eviction daemon"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Diff.SuspectedRenames) != 1 || len(res.Diff.Removed) != 1 {
+		t.Fatalf("diff = %+v", res.Diff)
+	}
+
+	// Suspected rename flags needs_rebind on the new roadmap_entries row and ticket, and emits wake event.
+	newEntry, err := idx.GetRoadmapEntry("alpha", "docs/roadmap.md#next/implement-cache-eviction-daemon")
+	if err != nil {
+		t.Fatalf("GetRoadmapEntry renamed: %v", err)
+	}
+	if !newEntry.NeedsRebind || newEntry.MaterializedTicket != renameTk.ID {
+		t.Fatalf("newEntry = %+v, want NeedsRebind=true MaterializedTicket=%s", newEntry, renameTk.ID)
+	}
+	gotRenameTk, _, err := h.GetTicket(renameTk.ID, "")
+	if err != nil || gotRenameTk.Context["needs_rebind"] != "true" {
+		t.Fatalf("gotRenameTk = %+v err=%v", gotRenameTk, err)
+	}
+
+	// Vanished key moves materialized ticket to needs_info and emits wake event for owning project's watcher.
+	gotVanishTk, _, err := h.GetTicket(vanishTk.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotVanishTk.Status != "needs_info" {
+		t.Fatalf("vanished ticket status = %q, want needs_info", gotVanishTk.Status)
+	}
+
+	evs, err := idx.EventsSince(0, index.EventFilter{ForProjects: []string{"alpha"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawRenameWake, sawVanishStatus, sawVanishWake bool
+	for _, ev := range evs {
+		if ev.Type == "roadmap.rename_suspected" && ev.TicketID == renameTk.ID {
+			sawRenameWake = true
+		}
+		if ev.Type == "ticket.status_changed" && ev.TicketID == vanishTk.ID && ev.Status == "needs_info" {
+			sawVanishStatus = true
+		}
+		if ev.Type == "roadmap.key_vanished" && ev.TicketID == vanishTk.ID {
+			sawVanishWake = true
+		}
+	}
+	if !sawRenameWake || !sawVanishStatus || !sawVanishWake {
+		t.Fatalf("missing wake events: rename=%v vanishStatus=%v vanishWake=%v (events=%+v)", sawRenameWake, sawVanishStatus, sawVanishWake, evs)
+	}
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatal(err)
+	}
+	rebound, created, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: newEntry.RepoKey, Actor: "agent"})
+	if err != nil || created || rebound.ID != renameTk.ID {
+		t.Fatalf("reindex lost rename binding: %+v created=%v err=%v", rebound, created, err)
+	}
+}
+
+func TestLazyMaterializeConcurrencyAndUpdateHooks(t *testing.T) {
+	h, _, idx := newTestRoadmapHub(t)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{
+		ContentHash: "conc-1",
+		SyncedAt:    now,
+		Entries: []model.RoadmapEntry{
+			{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Concurrent item", Visibility: model.VisibilityPublic},
+			{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Watched via UpdateTicket", Visibility: model.VisibilityPublic},
+			{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Dep via UpdateTicket", Visibility: model.VisibilityPublic},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent MaterializeRoadmapEntry calls must materialize exactly once.
+	const workers = 6
+	var wg sync.WaitGroup
+	ids := make([]string, workers)
+	createdFlags := make([]bool, workers)
+	errs := make([]error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tk, created, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{
+				Project: "alpha",
+				RepoKey: "docs/roadmap.md#now/concurrent-item",
+				Actor:   "beta/agent",
+			})
+			ids[idx] = tk.ID
+			createdFlags[idx] = created
+			errs[idx] = err
+		}(i)
+	}
+	wg.Wait()
+
+	createdCount := 0
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d err = %v", i, errs[i])
+		}
+		if ids[i] != ids[0] {
+			t.Fatalf("worker %d id = %s, want %s", i, ids[i], ids[0])
+		}
+		if createdFlags[i] {
+			createdCount++
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("createdCount = %d, want 1", createdCount)
+	}
+
+	// UpdateTicket with AddWatchers against repo key materializes and adds watcher.
+	watched, err := h.UpdateTicket("alpha:docs/roadmap.md#now/watched-via-updateticket", UpdateTicketInput{
+		Actor:       "beta/agent",
+		AddWatchers: []string{"carol/agent"},
+	})
+	if err != nil {
+		t.Fatalf("UpdateTicket AddWatchers on repo key: %v", err)
+	}
+	if watched.Kind != model.KindRoadmap || watched.SourceRef != "docs/roadmap.md#now/watched-via-updateticket" {
+		t.Fatalf("watched = %+v", watched)
+	}
+
+	// UpdateTicket with AddDependsOn against repo key materializes and links dependency.
+	taskTk, _, err := h.CreateTicket(CreateTicketInput{
+		Project: "beta",
+		Kind:    "task",
+		Title:   "Task to update with dep",
+		Actor:   "beta/agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedTask, err := h.UpdateTicket(taskTk.ID, UpdateTicketInput{
+		Actor:        "beta/agent",
+		AddDependsOn: []string{"alpha:docs/roadmap.md#now/dep-via-updateticket"},
+	})
+	if err != nil || len(updatedTask.DependsOn) != 1 {
+		t.Fatalf("UpdateTicket AddDependsOn = %+v err=%v", updatedTask, err)
+	}
+
+	rmTickets, err := idx.ListTickets(index.ListFilter{Projects: []string{"alpha"}, Kinds: []string{model.KindRoadmap}})
+	if err != nil || len(rmTickets) != 3 {
+		t.Fatalf("expected 3 roadmap tickets, got %d err=%v", len(rmTickets), err)
+	}
+}
+
+func TestConcurrentRoadmapSyncIdenticalHash(t *testing.T) {
+	h, _, _ := newTestRoadmapHub(t)
+	const n = 32
+	start := make(chan struct{})
+	results := make(chan SyncRoadmapResult, n)
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	snap := model.RoadmapSnapshot{ContentHash: "same", Entries: []model.RoadmapEntry{{RoadmapPath: "roadmap.md", Section: "Now", Title: "Concurrent sync"}}}
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			result, err := h.SyncRoadmap("alpha", snap)
+			results <- result
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	writes := 0
+	for result := range results {
+		if !result.NoOp {
+			writes++
+		}
+	}
+	if writes != 1 {
+		t.Fatalf("got %d non-no-op syncs, want 1", writes)
+	}
+}
+
+func TestRoadmapRecoveryAndScope(t *testing.T) {
+	h, st, idx := newTestRoadmapHub(t)
+	key := "docs/a.md"
+	snap := model.RoadmapSnapshot{ContentHash: "one", Entries: []model.RoadmapEntry{{Title: "A", DocPath: key}}}
+	if _, err := h.SyncRoadmap("alpha", snap); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := st.CreateTicket(model.Ticket{Project: "alpha", Kind: model.KindRoadmap, Title: "A", Status: "open", Priority: "normal", Reporter: "agent", SourceRef: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, created, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: key, Actor: "agent"})
+	if err != nil || created || tk.ID != canonical.ID {
+		t.Fatalf("recovery: %+v %v %v", tk, created, err)
+	}
+	entries, err := st.LoadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("duplicate canonical tickets: %d", len(entries))
+	}
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "two", Entries: []model.RoadmapEntry{{Title: "A", DocPath: key, Body: strings.Repeat("x", model.MaxBodyBytes+1)}}}); err == nil {
+		t.Fatal("expected oversized ticket failure")
+	}
+	hash, _, err := idx.GetSnapshotHash("alpha", "roadmap")
+	if err != nil || hash != "one" {
+		t.Fatalf("failed sync advanced hash %q %v", hash, err)
+	}
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "two", Entries: []model.RoadmapEntry{{Title: "A", DocPath: key, Body: strings.Repeat("x", model.MaxBodyBytes+1)}}}); err == nil {
+		t.Fatal("retry falsely succeeded")
+	}
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "beta", Title: "blocked", Kind: "task", Actor: "agent", ScopeProject: "beta", DependsOn: []string{tk.ID}}); err != nil {
+		t.Fatalf("existing dependencies remain readable: %v", err)
+	}
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "three", Entries: []model.RoadmapEntry{{Title: "A", DocPath: key}, {Title: "B", DocPath: "docs/b.md"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "beta", Title: "blocked", Kind: "task", Actor: "agent", ScopeProject: "beta", DependsOn: []string{"alpha:docs/b.md"}}); err == nil {
+		t.Fatal("cross-scope materialization succeeded")
+	}
+	if _, err := idx.GetRoadmapTicketBySourceRef("alpha", "docs/b.md"); err == nil {
+		t.Fatal("cross-scope ticket created")
+	}
+}
+
+func TestVanishedKeyAlreadyNeedsInfo(t *testing.T) {
+	h, _, idx := newTestRoadmapHub(t)
+	snap := model.RoadmapSnapshot{ContentHash: "first", Entries: []model.RoadmapEntry{{Title: "A", DocPath: "docs/a.md", Status: "needs_info"}}}
+	if _, err := h.SyncRoadmap("alpha", snap); err != nil {
+		t.Fatal(err)
+	}
+	tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: "docs/a.md", Actor: "agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "empty"}); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := idx.EventsSince(0, index.EventFilter{ForProjects: []string{"alpha"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range evs {
+		if ev.Type == "roadmap.key_vanished" && ev.TicketID == tk.ID {
+			return
+		}
+	}
+	t.Fatal("missing wake for ticket already needs_info")
+}
+
+func TestRoadmapSyncConcurrentIdenticalRename(t *testing.T) {
+	h, _, idx := newTestRoadmapHub(t)
+	old := model.RoadmapEntry{RoadmapPath: "roadmap.md", Section: "next", Title: "Build cache eviction worker"}
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "old", Entries: []model.RoadmapEntry{old}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: "roadmap.md#next/build-cache-eviction-worker", Actor: "agent"}); err != nil {
+		t.Fatal(err)
+	}
+	snap := model.RoadmapSnapshot{ContentHash: "new", Entries: []model.RoadmapEntry{{RoadmapPath: "roadmap.md", Section: "next", Title: "Build cache eviction daemon"}}}
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); _, errs[i] = h.SyncRoadmap("alpha", snap) }(i)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := idx.EventsSince(0, index.EventFilter{ForProjects: []string{"alpha"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, ev := range events {
+		if ev.Type == "roadmap.rename_suspected" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("got %d rename events", count)
+	}
+}
+
+func TestRoadmapReturningKeyReconciles(t *testing.T) {
+	h, _, _ := newTestRoadmapHub(t)
+	entry := model.RoadmapEntry{RoadmapPath: "roadmap.md", Section: "Now", Title: "Item", DocPath: "docs/item.md", Status: "open", Priority: "normal", Milestone: "v1"}
+	sync := func(hash string, entries ...model.RoadmapEntry) {
+		t.Helper()
+		if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: hash, Entries: entries}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync("return-1", entry)
+	tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: "docs/item.md", Actor: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sync("return-2")
+	entry.Status = "in_progress"
+	entry.Priority = "high"
+	entry.Milestone = "v2"
+	sync("return-3", entry)
+	got, _, err := h.GetTicket(tk.ID, "")
+	if err != nil || got.Status != "in_progress" || got.Priority != "high" || got.Context["milestone"] != "v2" {
+		t.Fatalf("returning ticket = %+v, %v", got, err)
+	}
+}
+
+func TestRoadmapRejectedInteractionsDoNotMaterialize(t *testing.T) {
+	h, _, idx := newTestRoadmapHub(t)
+	entry := model.RoadmapEntry{RoadmapPath: "roadmap.md", Section: "Now", Title: "Item", DocPath: "docs/item.md"}
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "reject-1", Entries: []model.RoadmapEntry{entry}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := h.AddComment("alpha:docs/item.md", AddCommentInput{Actor: "test", Body: "reply", ParentID: "c99"}); err == nil {
+		t.Fatal("invalid reply accepted")
+	}
+	if _, _, _, err := h.AddComment("alpha:docs/item.md", AddCommentInput{Actor: "test", Body: strings.Repeat("x", model.MaxBodyBytes+1)}); err == nil {
+		t.Fatal("oversized comment accepted")
+	}
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Kind: "task", Title: "Bad deps", Actor: "test", DependsOn: []string{"docs/item.md", "NOPE-999"}}); err == nil {
+		t.Fatal("invalid dependency accepted")
+	}
+	tickets, err := idx.ListTickets(index.ListFilter{Projects: []string{"alpha"}, Kinds: []string{model.KindRoadmap}})
+	if err != nil || len(tickets) != 0 {
+		t.Fatalf("unexpected materialization: %+v %v", tickets, err)
+	}
+}
+
+// Rejected updates must not create either their target or any roadmap blocker.
+func TestRoadmapRejectedUpdateDoesNotMaterialize(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		deps        []string
+		status      string
+		blockerBody string
+	}{
+		{name: "missing blocker", deps: []string{"docs/blocker.md", "NOPE-999"}},
+		{name: "oversized blocker", deps: []string{"docs/blocker.md"}, blockerBody: strings.Repeat("x", model.MaxBodyBytes+1)},
+		{name: "self dependency", deps: []string{"alpha:docs/item.md"}},
+		{name: "invalid status", deps: []string{"docs/blocker.md"}, status: "invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, st, idx := newTestRoadmapHub(t)
+			if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+				{Title: "Item", DocPath: "docs/item.md"},
+				{Title: "Blocker", DocPath: "docs/blocker.md", Body: tc.blockerBody},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := idx.EventsSince(0, index.EventFilter{ForProjects: []string{"alpha"}, IncludeSelf: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			in := UpdateTicketInput{Actor: "test", AddDependsOn: tc.deps}
+			if tc.status != "" {
+				in.Status = &tc.status
+			}
+			if _, err := h.UpdateTicket("alpha:docs/item.md", in); err == nil {
+				t.Fatal("invalid update accepted")
+			}
+			bundles, err := st.LoadAll()
+			if err != nil || len(bundles) != 0 {
+				t.Errorf("rejected update wrote canonical tickets: %+v, %v", bundles, err)
+			}
+			tickets, err := idx.ListTickets(index.ListFilter{Projects: []string{"alpha"}, Kinds: []string{model.KindRoadmap}})
+			if err != nil || len(tickets) != 0 {
+				t.Errorf("rejected update indexed tickets: %+v, %v", tickets, err)
+			}
+			after, err := idx.EventsSince(0, index.EventFilter{ForProjects: []string{"alpha"}, IncludeSelf: true})
+			if err != nil || len(after) != len(before) {
+				t.Errorf("rejected update announced events: before=%d after=%d, %v", len(before), len(after), err)
+			}
+		})
+	}
+}
+
+func TestRoadmapMaterializeRetryRepairsIndexedBinding(t *testing.T) {
+	h, st, idx := newTestRoadmapHub(t)
+	const key = "docs/item.md"
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{Title: "Item", DocPath: key}}}); err != nil {
+		t.Fatal(err)
+	}
+	// Fail only the binding write, after the ticket and creation event commit.
+	db, err := sql.Open("sqlite", filepath.Join(st.Root(), "flapboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`CREATE TRIGGER fail_roadmap_binding BEFORE UPDATE OF materialized_ticket_id ON roadmap_entries BEGIN SELECT RAISE(FAIL, 'binding unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	in := MaterializeRoadmapInput{Project: "alpha", RepoKey: key, Actor: "test"}
+	if _, _, err := h.MaterializeRoadmapEntry(in); err == nil {
+		t.Fatal("binding failure not reported")
+	}
+	original, err := idx.GetRoadmapTicketBySourceRef("alpha", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.MaterializeRoadmapEntry(in); err == nil {
+		t.Error("retry ignored continuing binding failure")
+	}
+	if _, err := db.Exec(`DROP TRIGGER fail_roadmap_binding`); err != nil {
+		t.Fatal(err)
+	}
+	tk, created, err := h.MaterializeRoadmapEntry(in)
+	if err != nil || created || tk.ID != original.ID {
+		t.Fatalf("retry = %+v, created=%v, err=%v", tk, created, err)
+	}
+	entry, err := idx.GetRoadmapEntry("alpha", key)
+	if err != nil || entry.MaterializedTicket != tk.ID {
+		t.Errorf("retry left missing binding: %+v, %v", entry, err)
+	}
+	bundles, err := st.LoadAll()
+	if err != nil || len(bundles) != 1 {
+		t.Errorf("retry duplicated canonical ticket: %d, %v", len(bundles), err)
+	}
+	events, err := idx.EventsSince(0, index.EventFilter{ForProjects: []string{"alpha"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, ev := range events {
+		if ev.Type == "ticket.created" && ev.TicketID == tk.ID {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("retry duplicated creation event: %d", count)
+	}
+}
+
+func TestRoadmapOversizedLaterUpdateDoesNotLeaveStaleEarlierTicket(t *testing.T) {
+	h, st, idx := newTestRoadmapHub(t)
+	entries := []model.RoadmapEntry{
+		{Title: "First", DocPath: "docs/first.md", Body: "original", Status: "open", Priority: "normal", Milestone: "v1"},
+		{Title: "Second", DocPath: "docs/second.md", Body: "original"},
+	}
+	original := model.RoadmapSnapshot{ContentHash: "original", Entries: entries}
+	if _, err := h.SyncRoadmap("alpha", original); err != nil {
+		t.Fatal(err)
+	}
+	var tickets []model.Ticket
+	for _, entry := range entries {
+		tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: entry.DocPath, Actor: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tickets = append(tickets, tk)
+	}
+	before, err := idx.EventsSince(0, index.EventFilter{ForProjects: []string{"alpha"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := append([]model.RoadmapEntry(nil), entries...)
+	bad[0].Body, bad[0].Status, bad[0].Priority, bad[0].Milestone = "rejected", "in_progress", "high", "v2"
+	bad[1].Body = strings.Repeat("x", model.MaxBodyBytes+1)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "rejected", Entries: bad}); err == nil {
+		t.Fatal("oversized later ticket accepted")
+	}
+	hash, _, err := idx.GetSnapshotHash("alpha", "roadmap")
+	if err != nil || hash != "original" {
+		t.Errorf("failed sync advanced hash: %q, %v", hash, err)
+	}
+	saved, err := st.LoadRoadmapSnapshot("alpha")
+	if err != nil || saved.ContentHash != "original" {
+		t.Errorf("failed sync advanced canonical snapshot: %+v, %v", saved, err)
+	}
+	// A different hash forces a successful sync whose first entry is unchanged
+	// relative to the saved snapshot, not relative to a partially written ticket.
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "restored", Entries: entries}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tk := range tickets {
+		got, _, err := h.GetTicket(tk.ID, "")
+		if err != nil || got.Body != tk.Body || got.Status != tk.Status || got.Priority != tk.Priority || got.Context["milestone"] != tk.Context["milestone"] {
+			t.Errorf("valid restore left stale ticket: %+v, %v", got, err)
+		}
+		canonical, _, err := st.GetTicket(tk.ID)
+		if err != nil || canonical.Body != tk.Body || canonical.Status != tk.Status || canonical.Priority != tk.Priority || canonical.Context["milestone"] != tk.Context["milestone"] {
+			t.Errorf("valid restore left stale canonical ticket: %+v, %v", canonical, err)
+		}
+	}
+	after, err := idx.EventsSince(0, index.EventFilter{ForProjects: []string{"alpha"}, IncludeSelf: true})
+	if err != nil || len(after) != len(before) {
+		t.Errorf("rejected sync published ticket updates: before=%d after=%d, %v", len(before), len(after), err)
+	}
+}
+
+func TestRoadmapRejectedExistingUpdateDoesNotMaterializeBlocker(t *testing.T) {
+	h, _, idx := newTestRoadmapHub(t)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{Title: "Blocker", DocPath: "docs/blocker.md"}}}); err != nil {
+		t.Fatal(err)
+	}
+	tk, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Kind: "task", Title: "Existing", Actor: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := "invalid"
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Actor: "test", Status: &status, AddDependsOn: []string{"docs/blocker.md"}}); err == nil {
+		t.Fatal("invalid status accepted")
+	}
+	tickets, err := idx.ListTickets(index.ListFilter{Projects: []string{"alpha"}, Kinds: []string{model.KindRoadmap}})
+	if err != nil || len(tickets) != 0 {
+		t.Errorf("rejected existing update materialized blocker: %+v, %v", tickets, err)
+	}
+}
+
+func TestRoadmapSnapshotCannotBindUnrelatedTicket(t *testing.T) {
+	for _, tc := range []struct{ project, kind string }{
+		{"beta", "task"}, {"alpha", "task"}, {"alpha", model.KindRoadmap},
+	} {
+		t.Run(tc.project+"/"+tc.kind, func(t *testing.T) {
+			h, st, idx := newTestRoadmapHub(t)
+			unrelated, err := st.CreateTicket(model.Ticket{Project: tc.project, Kind: tc.kind, Title: "Unrelated", Reporter: "test", Status: "open", Priority: "normal", SourceRef: "docs/unrelated.md"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := idx.UpsertTicketAndEvent(unrelated, model.Event{Type: "ticket.created", Project: tc.project, TicketID: unrelated.ID}, ""); err != nil {
+				t.Fatal(err)
+			}
+			entry := model.RoadmapEntry{Title: "Item", DocPath: "docs/item.md", MaterializedTicket: unrelated.ID, NeedsRebind: true}
+			if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "first", Entries: []model.RoadmapEntry{entry}}); err != nil {
+				t.Fatal(err)
+			}
+			indexed, err := idx.GetRoadmapEntry("alpha", entry.DocPath)
+			if err != nil || indexed.MaterializedTicket != "" || indexed.NeedsRebind {
+				t.Fatalf("untrusted binding accepted: %+v, %v", indexed, err)
+			}
+			entry.Title, entry.Status = "Changed", "in_progress"
+			if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "second", Entries: []model.RoadmapEntry{entry}}); err != nil {
+				t.Fatal(err)
+			}
+			got, _, err := st.GetTicket(unrelated.ID)
+			if err != nil || got.Title != unrelated.Title || got.Status != unrelated.Status {
+				t.Fatalf("sync changed unrelated ticket: %+v, %v", got, err)
+			}
+			tk, created, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: entry.DocPath, Actor: "test"})
+			if err != nil || !created || tk.ID == unrelated.ID || tk.SourceRef != entry.DocPath {
+				t.Fatalf("materialization reused unrelated ticket: %+v, %v, %v", tk, created, err)
+			}
+		})
+	}
+}
+
+func TestRoadmapDependencyUpdateMaterializesTargetAndBlocker(t *testing.T) {
+	h, st, idx := newTestRoadmapHub(t)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{Title: "Target", DocPath: "docs/target.md"},
+		{Title: "Blocker", DocPath: "docs/blocker.md"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		tk, err := h.UpdateTicket("alpha:docs/target.md", UpdateTicketInput{Actor: "test", AddDependsOn: []string{"docs/blocker.md"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocker, err := idx.GetRoadmapTicketBySourceRef("alpha", "docs/blocker.md")
+		if err != nil || len(tk.DependsOn) != 1 || tk.DependsOn[0] != blocker.ID {
+			t.Fatalf("dependency update = %+v, blocker=%+v, %v", tk, blocker, err)
+		}
+	}
+	bundles, err := st.LoadAll()
+	if err != nil || len(bundles) != 2 {
+		t.Fatalf("repeat interaction duplicated tickets: %d, %v", len(bundles), err)
+	}
+}
+
+func TestRoadmapLaterIndexFailureRestoresAfterReindex(t *testing.T) {
+	h, st, idx := newTestRoadmapHub(t)
+	entries := []model.RoadmapEntry{{Title: "First", DocPath: "docs/first.md", Body: "original"}, {Title: "Second", DocPath: "docs/second.md", Body: "original"}}
+	original := model.RoadmapSnapshot{ContentHash: "original", Entries: entries}
+	if _, err := h.SyncRoadmap("alpha", original); err != nil {
+		t.Fatal(err)
+	}
+	var tickets []model.Ticket
+	for _, e := range entries {
+		tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: e.DocPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tickets = append(tickets, tk)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(st.Root(), "flapboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER fail_later BEFORE INSERT ON tickets WHEN NEW.id = '` + tickets[1].ID + `' BEGIN SELECT RAISE(FAIL, 'later failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	changed := append([]model.RoadmapEntry(nil), entries...)
+	for i := range changed {
+		changed[i].Body = "rejected"
+		changed[i].Priority = "high"
+		changed[i].Status = "in_progress"
+	}
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "rejected", Entries: changed}); err == nil {
+		t.Fatal("expected later index failure")
+	}
+	got, _, err := st.GetTicket(tickets[0].ID)
+	if err != nil || got.Body != "rejected" {
+		t.Fatalf("first write did not precede failure: %+v %v", got, err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER fail_later`); err != nil {
+		t.Fatal(err)
+	}
+	// Independent canonical edits survive recovery, even if the cache is rebuilt.
+	if _, err := st.UpdateTicket(tickets[0].ID, func(tk *model.Ticket) error {
+		tk.Labels = []string{"independent"}
+		tk.Context["independent"] = "keep"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh hub has no in-memory recovery state.
+	recovered, err := New(&config.Config{}, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recovered.SyncRoadmap("alpha", original); err != nil {
+		t.Fatal(err)
+	}
+	for i, tk := range tickets {
+		for _, read := range []func(string) (model.Ticket, []model.Comment, error){st.GetTicket, idx.GetTicket} {
+			got, _, err := read(tk.ID)
+			if err != nil || got.Body != tk.Body || got.Priority != tk.Priority || got.Status != tk.Status {
+				t.Errorf("restore left rejected fields: %+v %v", got, err)
+			}
+			if i == 0 && (len(got.Labels) != 1 || got.Context["independent"] != "keep") {
+				t.Errorf("lost independent edit: %+v", got)
+			}
+		}
+	}
+}
+
+func TestRoadmapReturningSuspectedRenameReconciles(t *testing.T) {
+	h, st, idx := newTestRoadmapHub(t)
+	entry := model.RoadmapEntry{Title: "Fast search", RoadmapPath: "docs/roadmap.md", Section: "Now", Body: "original", Status: "open"}
+	sync := func(entries ...model.RoadmapEntry) {
+		t.Helper()
+		if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: entries}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync(entry)
+	assigned, _ := model.AssignRoadmapRepoKeys([]model.RoadmapEntry{entry})
+	tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: assigned[0].RepoKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Title = "Fast search indexing"
+	sync(entry)
+	sync()
+	entry.Body = "returned"
+	entry.Priority = "high"
+	sync(entry)
+	assigned, _ = model.AssignRoadmapRepoKeys([]model.RoadmapEntry{entry})
+	for _, read := range []func(string) (model.Ticket, []model.Comment, error){st.GetTicket, idx.GetTicket} {
+		got, _, err := read(tk.ID)
+		if err != nil || got.Body != "returned" || got.Status != "open" || got.Priority != "high" || got.Context["vanished_at"] != "" || got.SourceRef != tk.SourceRef || got.Context["suspected_new_key"] != assigned[0].RepoKey {
+			t.Errorf("return not reconciled: %+v %v", got, err)
+		}
+	}
+}
+
+func TestRoadmapBindingFailureDeliversCommittedCreation(t *testing.T) {
+	h, st, idx := newTestRoadmapHub(t)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{Title: "Item", DocPath: "docs/item.md"}}}); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := h.Subscribe(context.Background(), index.EventFilter{Projects: []string{"alpha"}}, "", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Cancel()
+	db, err := sql.Open("sqlite", filepath.Join(st.Root(), "flapboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER fail_binding BEFORE UPDATE OF materialized_ticket_id ON roadmap_entries BEGIN SELECT RAISE(FAIL, 'binding failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	in := MaterializeRoadmapInput{Project: "alpha", RepoKey: "docs/item.md"}
+	if _, _, err := h.MaterializeRoadmapEntry(in); err == nil {
+		t.Fatal("expected binding failure")
+	}
+	var event model.Event
+	select {
+	case event = <-sub.Live:
+		if event.Type != "ticket.created" {
+			t.Fatalf("unexpected live event: %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("committed creation not delivered")
+	}
+	if _, err := db.Exec(`DROP TRIGGER fail_binding`); err != nil {
+		t.Fatal(err)
+	}
+	tk, created, err := h.MaterializeRoadmapEntry(in)
+	if err != nil || created || tk.ID != event.TicketID {
+		t.Fatalf("retry: %+v %v %v", tk, created, err)
+	}
+	events, err := idx.EventsSince(0, index.EventFilter{Projects: []string{"alpha"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, ev := range events {
+		if ev.Type == "ticket.created" && ev.TicketID == tk.ID {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("creation event count=%d", count)
+	}
+	// Subscribe's forwarding goroutine can lag; fence it with a new event.
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Actor: "test", AddWatchers: []string{"fence"}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-sub.Live:
+		if ev.Type == "ticket.created" {
+			t.Fatal("duplicate live creation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing fence event")
+	}
+}
+
+func TestRoadmapLaterCanonicalFailureRestoresAfterReindex(t *testing.T) {
+	h, st, idx := newTestRoadmapHub(t)
+	entries := []model.RoadmapEntry{{Title: "First", DocPath: "docs/first.md", Body: "original"}, {Title: "Second", DocPath: "docs/second.md", Body: "original"}}
+	original := model.RoadmapSnapshot{ContentHash: "original", Entries: entries}
+	if _, err := h.SyncRoadmap("alpha", original); err != nil {
+		t.Fatal(err)
+	}
+	var tickets []model.Ticket
+	for _, e := range entries {
+		tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: e.DocPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tickets = append(tickets, tk)
+	}
+	path := filepath.Join(st.Root(), "alpha", tickets[1].DisplayID(), "ticket.md")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	changed := append([]model.RoadmapEntry(nil), entries...)
+	changed[0].Body = "rejected"
+	changed[1].Body = "rejected"
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "rejected", Entries: changed}); err == nil {
+		t.Fatal("expected later canonical failure")
+	}
+	got, _, err := st.GetTicket(tickets[0].ID)
+	if err != nil || got.Body != "rejected" {
+		t.Fatalf("first write did not commit: %+v %v", got, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := New(&config.Config{}, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fresh.SyncRoadmap("alpha", original); err != nil {
+		t.Fatal(err)
+	}
+	for _, tk := range tickets {
+		got, _, err := st.GetTicket(tk.ID)
+		if err != nil || got.Body != tk.Body {
+			t.Fatalf("restore left rejected canonical fields: %+v %v", got, err)
+		}
+	}
+}
+
+func TestRoadmapCommittedSnapshotRecoversIndexBeforeNoOp(t *testing.T) {
+	h, st, idx := newTestRoadmapHub(t)
+	original := model.RoadmapSnapshot{ContentHash: "original", Entries: []model.RoadmapEntry{{Title: "Item", DocPath: "docs/item.md", Body: "original"}}}
+	if _, err := h.SyncRoadmap("alpha", original); err != nil {
+		t.Fatal(err)
+	}
+	tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: "docs/item.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(st.Root(), "flapboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER fail_snapshot_index BEFORE INSERT ON snapshot_state WHEN NEW.content_hash = 'target' BEGIN SELECT RAISE(FAIL, 'snapshot index failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	target := model.RoadmapSnapshot{ContentHash: "target", Entries: []model.RoadmapEntry{{Title: "Item", DocPath: "docs/item.md", Body: "accepted"}}}
+	if _, err := h.SyncRoadmap("alpha", target); err == nil {
+		t.Fatal("expected snapshot index failure")
+	}
+	saved, err := st.LoadRoadmapSnapshot("alpha")
+	if err != nil || saved.ContentHash != "target" {
+		t.Fatalf("missing canonical commit: %+v %v", saved, err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER fail_snapshot_index`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTicket(tk.ID, func(t *model.Ticket) error { t.Priority = "high"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := New(&config.Config{}, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := fresh.SyncRoadmap("alpha", target)
+	if err != nil || !result.NoOp {
+		t.Fatalf("committed retry: %+v %v", result, err)
+	}
+	for _, read := range []func(string) (model.Ticket, []model.Comment, error){st.GetTicket, idx.GetTicket} {
+		got, _, err := read(tk.ID)
+		if err != nil || got.Body != "accepted" || got.Priority != "high" {
+			t.Fatalf("committed recovery lost fields: %+v %v", got, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(st.Root(), "alpha", "snapshots", "roadmap-recovery.json")); !os.IsNotExist(err) {
+		t.Fatalf("recovery record not cleared: %v", err)
+	}
+}
+
+func TestRoadmapSnapshotOnlyIndexFailureRecoversBeforeStaleHashNoOp(t *testing.T) {
+	for _, reindex := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reindex=%v", reindex), func(t *testing.T) {
+			h, st, idx := newTestRoadmapHub(t)
+			original := model.RoadmapSnapshot{ContentHash: "original", Entries: []model.RoadmapEntry{{Title: "Original", DocPath: "docs/item.md"}}}
+			if _, err := h.SyncRoadmap("alpha", original); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", filepath.Join(st.Root(), "flapboard.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec(`CREATE TRIGGER fail_snapshot BEFORE INSERT ON snapshot_state WHEN NEW.kind = 'roadmap' BEGIN SELECT RAISE(FAIL, 'snapshot failure'); END`); err != nil {
+				t.Fatal(err)
+			}
+			changed := model.RoadmapSnapshot{ContentHash: "changed", Entries: []model.RoadmapEntry{{Title: "Changed", DocPath: "docs/item.md"}}}
+			if _, err := h.SyncRoadmap("alpha", changed); err == nil {
+				t.Fatal("expected snapshot index failure")
+			}
+			canonical, err := st.LoadRoadmapSnapshot("alpha")
+			if err != nil || canonical.ContentHash != "changed" {
+				t.Fatalf("canonical snapshot: %+v %v", canonical, err)
+			}
+			// Recovery must retain its evidence when repairing the same index fails again.
+			if _, err := h.SyncRoadmap("alpha", original); err == nil {
+				t.Fatal("stale hash bypassed pending snapshot recovery")
+			}
+			if _, err := db.Exec(`DROP TRIGGER fail_snapshot`); err != nil {
+				t.Fatal(err)
+			}
+			if reindex {
+				if _, _, err := h.Reindex(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fresh, err := New(&config.Config{}, st, idx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if _, err := fresh.SyncRoadmap("alpha", original); err != nil {
+					t.Fatal(err)
+				}
+				canonical, err := st.LoadRoadmapSnapshot("alpha")
+				if err != nil || canonical.ContentHash != "original" {
+					t.Fatalf("successful sync left canonical snapshot stale: %+v %v", canonical, err)
+				}
+				if _, _, err := fresh.Reindex(); err != nil {
+					t.Fatal(err)
+				}
+				hash, _, err := idx.GetSnapshotHash("alpha", "roadmap")
+				if err != nil || hash != "original" {
+					t.Fatalf("reindex resurrected rejected snapshot: %q %v", hash, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRoadmapDuplicateCanonicalTicketRecoversIntermediateWriteAfterReindex(t *testing.T) {
+	h, st, idx := newTestRoadmapHub(t)
+	a := model.RoadmapEntry{Title: "Fast search", RoadmapPath: "docs/roadmap.md", Section: "Now", Body: "original", Priority: "normal"}
+	sync := func(hash string, entries ...model.RoadmapEntry) {
+		t.Helper()
+		if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: hash, Entries: entries}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync("a", a)
+	assigned, _ := model.AssignRoadmapRepoKeys([]model.RoadmapEntry{a})
+	tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: "alpha", RepoKey: assigned[0].RepoKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := a
+	b.Title = "Fast search indexing"
+	sync("b", b)
+	baseline, _, err := st.GetTicket(tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(st.Root(), "flapboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER fail_second BEFORE INSERT ON tickets WHEN NEW.priority = 'high' BEGIN SELECT RAISE(FAIL, 'second write'); END`); err != nil {
+		t.Fatal(err)
+	}
+	b.Priority = "low"
+	a.Priority = "high"
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{ContentHash: "both", Entries: []model.RoadmapEntry{b, a}}); err == nil {
+		t.Fatal("expected second write index failure")
+	}
+	intermediate, _, err := idx.GetTicket(tk.ID)
+	if err != nil || intermediate.Priority != "low" {
+		t.Fatalf("first alias did not reconcile: %+v %v", intermediate, err)
+	}
+	// Recreate a crash after the second intent record, before its ticket write:
+	// the index still holds the first canonical image, while the record holds both intents.
+	if _, err := st.UpdateTicket(tk.ID, func(tk *model.Ticket) error {
+		*tk = intermediate
+		tk.Labels = []string{"independent"}
+		tk.Context["independent"] = "keep"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER fail_second`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, _, err := h.Reindex(); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := New(&config.Config{}, st, idx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fresh.recoverRoadmapSync("alpha"); err != nil {
+			t.Fatal(err)
+		}
+		for _, read := range []func(string) (model.Ticket, []model.Comment, error){st.GetTicket, idx.GetTicket} {
+			got, _, err := read(tk.ID)
+			if err != nil || got.Priority != baseline.Priority || got.Title != baseline.Title || got.Body != baseline.Body || got.Context["suspected_new_key"] != baseline.Context["suspected_new_key"] || got.Context["independent"] != "keep" || len(got.Labels) != 1 {
+				t.Fatalf("recovery lost baseline or independent edit: %+v %v", got, err)
+			}
+		}
 	}
 }

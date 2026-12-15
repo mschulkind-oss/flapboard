@@ -2106,4 +2106,25 @@ func TestSchemaVersion18SnapshotsAndRoadmapQueueExclusion(t *testing.T) {
 	if err != nil || len(roadmapList) != 1 || roadmapList[0].ID != "ALPHA-2" {
 		t.Fatalf("explicit roadmap ListTickets = %+v err=%v, want ALPHA-2", roadmapList, err)
 	}
+
+	// SetRoadmapEntryMaterialized, GetRoadmapTicketBySourceRef, and FindRoadmapEntry.
+	if err := idx.SetRoadmapEntryMaterialized("alpha", "docs/design/a.md", "ALPHA-2", true); err != nil {
+		t.Fatalf("SetRoadmapEntryMaterialized: %v", err)
+	}
+	entry, err := idx.GetRoadmapEntry("alpha", "docs/design/a.md")
+	if err != nil || entry.MaterializedTicket != "ALPHA-2" || !entry.NeedsRebind {
+		t.Fatalf("GetRoadmapEntry = %+v err=%v", entry, err)
+	}
+	foundTk, err := idx.GetRoadmapTicketBySourceRef("alpha", "docs/design/a.md")
+	if err != nil || foundTk.ID != "ALPHA-2" {
+		t.Fatalf("GetRoadmapTicketBySourceRef = %+v err=%v", foundTk, err)
+	}
+	p, fe, err := idx.FindRoadmapEntry("", "alpha:docs/design/a.md")
+	if err != nil || p != "alpha" || fe.RepoKey != "docs/design/a.md" {
+		t.Fatalf("FindRoadmapEntry prefixed = (%q, %+v, %v)", p, fe, err)
+	}
+	p2, fe2, err := idx.FindRoadmapEntry("alpha", "docs/design/a.md")
+	if err != nil || p2 != "alpha" || fe2.RepoKey != "docs/design/a.md" {
+		t.Fatalf("FindRoadmapEntry hint = (%q, %+v, %v)", p2, fe2, err)
+	}
 }
