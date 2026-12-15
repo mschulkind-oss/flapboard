@@ -105,12 +105,12 @@ This repository is a `yolo-jail` pack ([`pack.toml`](pack.toml), [`briefing/flap
 
 ```bash
 # Set FLAPBOARD_PACK_REV to the verified full commit SHA before running this.
-yolo pack add "git+https://github.com/mschulkind-oss/flapboard?ref=${FLAPBOARD_PACK_REV:?set a verified pack revision}"
-# Or against a local git checkout (development only):
-yolo pack add git+file:///path/to/flapboard?ref=main
+yolo pack add --git https://github.com/mschulkind-oss/flapboard --ref "${FLAPBOARD_PACK_REV:?set a verified pack revision}"
 ```
 
-To test uncommitted local edits in jails, point `yolo-jail` at your working checkout in `~/.config/yolo-jail/config.toml`:
+For development, you can instead put the checkout at `~/.config/yolo-jail/packs/flapboard` and run `yolo pack add local/flapboard`. Use `local/flapboard` as the handle in both configuration examples below.
+
+To test uncommitted local edits to the CLI with the GitHub pack, point `yolo-jail` at your working checkout in `~/.config/yolo-jail/config.toml`:
 
 ```toml
 [programs.overrides.flapboard]
