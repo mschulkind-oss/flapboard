@@ -1,8 +1,8 @@
 ---
 title: Ticket dependencies describe outcomes, not a schedule
-status: in-review
-stage: DESIGN
-next: Review the written design before planning implementation.
+status: accepted
+stage: DECIDED
+next: Implement the graph after policy enforcement and disclosure checks.
 summary: Any ticket can anchor a cross-project dependency diagram that includes human work.
 ---
 
@@ -10,7 +10,7 @@ summary: Any ticket can anchor a cross-project dependency diagram that includes 
 
 **Status:** 2026-12-14. Flapboard already shows direct dependencies. The interactive graph and fulfillment rules below are proposed, not shipped.
 
-**Needs your ruling:** None. The direction is settled; the written design awaits review.
+**Needs your ruling:** None. Implementation authorized; the diagram remains in scope.
 
 **Reads with:** [Implementation notes](ticket-dependency-graphs-plan.md) and [project visibility](scoped-docs-and-roadmaps.md).
 

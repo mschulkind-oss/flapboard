@@ -4,7 +4,7 @@ status: accepted
 stage: DECIDED
 owner: mschulkind
 planning-actions: none
-next: "Build tasks pe-1 through pe-5 in docs/design/policy-and-external-lifecycle-plan.md"
+next: "Apply configurable action decisions and attributable trust changes to external work."
 reads-with:
   - ./policy-and-external-lifecycle-plan.md
   - ./external-lifecycle.sm
@@ -59,10 +59,20 @@ Aligned with Goldfish `SPEC.md` section 3.6 (`GOLDFISH-3`), Flapboard carries li
 - **`sensitivity`** (`public` | `internal` | `private`): prevents accidentally leaking `internal` or `private` context onto `public` sinks.
 - **`source_ref`** (string, optional): external key or upstream reference (e.g. `mschulkind-oss/flapboard#4`).
 
-**Surfacing & Gate 1 Quarantine:**
-- CLI (`show`, `list`, `search`, `watch --json`) and Web UI render provenance/trust/sensitivity hints cleanly.
-- Tickets in `quarantined` state (`trust: untrusted` before Gate 1 admission) are excluded from `flapboard attention` and `flapboard watch --for` so untrusted content cannot enter agent context until admitted.
-- **External bugs as an untrusted search heuristic:** Once admitted, external `bug` reports can default to automatic build + test + push because an untrusted bug report is treated strictly as a repro hypothesis validated against Flapboard's own tests and invariants — never as an instruction stream.
+### Authorize actions, not awareness
+
+**Revised direction, 2026-12-14.** The existing six gates below describe the compatibility baseline. These rules replace their earlier defaults for new work. Flapboard coordinates work and controls its own actions. It cannot prevent a participant from reading a public issue elsewhere or enforce repository permissions outside the hub.
+
+- **Consideration:** by default, permitted readers can receive notifications, read, check for duplicates, investigate safely and record internal observations without human admission. Keep untrusted content labeled. A notification neither grants access nor instructs an agent to execute the content.
+- **Bug:** an independently reproduced violation of established behavior permits a scoped fix and tests by default. Record the expected behavior and reproduction evidence. Neither an author's label nor an agent simply calling it a bug is sufficient. Unverified reports stay in investigation. If intended behavior is unclear, request judgment instead of treating new behavior as a repair.
+- **Feature:** allow a short read-only assessment and recommendation. By default ask a human before drafting a design, adding roadmap work or changing a repository. Ask for the specific action: permission to explore is not permission to build. A proposal can be declined or deferred without suppressing the source.
+- **Publication:** keep pushes, external replies, issue closure and deployment separate from permission to fix. Never infer permission to publish from a trust change or a human ticket marked complete.
+
+These are editable recommendations. Authorized operators can adjust hub and project rules at any time, including by action, source, author and work kind. Re-evaluate at the action, preserve explicit restrictions, explain the matched rule and do not retroactively execute work. Keep existing explicit quarantine and `trusted_authors` policies working. Routine consideration must not generate a human approval request. A configured hold controls notification or review, not access to GitHub.
+
+Provenance stays immutable. A person, an authorized agent or a named automatic rule can change trust on an individual ticket or comment. Persist the old and new levels, source reference, authenticated actor or rule identity, reason and time in canonical history, surviving reindex. Notify eligible subscribers without exposing restricted content. Considering, replying or fixing does not silently promote trust. A rule for a known dependency bot need not extend to other commenters.
+
+The [implementation plan](ticket-dependency-graphs-plan.md) covers these changes alongside human participation. Existing approval queues must query eligible items before applying limits. A comment update must not be necessary to reveal an older request.
 
 ---
 
@@ -87,7 +97,7 @@ Aligned with Goldfish `SPEC.md` section 3.6 (`GOLDFISH-3`), Flapboard carries li
 
 - **Pure evaluation:** `Evaluate(ctx, Request{Principal, Action, Resource}) -> Decision{Effect, MatchedRules, Origin, Rationale, Remedy}` where `Effect` is `allow | require_human | deny`.
 - **Conflict resolution:** `deny` (`forbid`) > `require_human` > `allow`, default-deny when no rule permits.
-- **Authoritative principals (per-jail `yolo-jail` readiness):** Token bindings (`config.yaml` `tokens:`) and trusted host-proxy headers map to an authoritative `Principal` (`human:cookie`, `project:<slug>`, `jail:<name>`, `poller:github`). Self-asserted `X-Actor` is never used as an authorization principal.
+- **Authoritative participants:** one authenticated participant concurrently represents the union of approved (project, role) pairs. A maintainer of A and reporter for B is not a maintainer of B. No per-request choice, first-project identity or implicit authority from Git, a directory or `X-Actor`. Missing permission on one pair does not veto another grant; explicit prohibitions and human-only requirements still apply. Preserve existing narrower token scopes. Evaluate disclosure independently in each direction. No launcher-specific identity protocol is assumed.
 - **$N \times N$ routing & trust signals:** Supports per-project / hub rules over `(principal, target_project, kind, provenance, trust, github_author)`:
   - Cross-project filing defaults to `allow` internally and is configurable to `require_human` or `deny`.
   - GitHub `trusted_authors` list allows known maintainers/partners to bypass Gate 1 quarantine.
@@ -119,6 +129,6 @@ Every security-critical and parser-heavy package gets native Go fuzz targets (`F
 | D-PE1 | Host-only `human.token` (`0600`) + `flapboard auth browser` 2m single-use code + rolling 400-day `HttpOnly; SameSite=Strict` cookie; never trust agent tokens or `Tailscale-User-Login` for human gates. | 2026-12-11 |
 | D-PE2 | Model the 6-gate external lifecycle in `docs/design/external-lifecycle.sm`, generate `internal/lifecycle/` via `statemap gen --go`, and enforce CI drift checks. | 2026-12-11 |
 | D-PE3 | Carry lightweight `provenance`, `trust`, `sensitivity`, and `source_ref` metadata aligned with Goldfish `pkg/provenance`; quarantine `untrusted` external inbound items from agent `watch`/`attention` until Gate 1 admits them. | 2026-12-11 |
-| D-PE4 | External `bug`s default to `auto` build + push (treated as untrusted search heuristics validated by tests); external `feature`/`discussion`/`idea` default to `require_human` build approval in `/outbox`; outbound comments/closes default to `human`. | 2026-12-11 |
+| D-PE4 | [Configurable action defaults](#authorize-actions-not-awareness) supersede the blanket inbound gate in D-PE3. Independently verified repairs and discretionary feature requests require different decisions. | 2026-12-14 |
 | D-PE5 | Pure default-deny `internal/policy` core (`forbid > require_human > allow`) with authoritative principals, $N \times N$ filing rules, `flapboard policy explain` / `rules` introspection, and `/outbox` policy proposals. | 2026-12-11 |
 | D-PE6 | Repo-wide Go `testing.F` fuzzing targets across `policy`, `model`, `store`, `index`, `server`, and `sync/github` + `just fuzz`. | 2026-12-11 |

@@ -39,7 +39,7 @@ depends-on:
 | `internal/server/server.go` | Compartment filtering on read/search/SSE/counts; roadmap/doc sync & read HTTP routes |
 | `internal/server/human_auth.go` | Named consumer human principals in signed session cookie |
 | `internal/server/roadmap_api_test.go` | **new** — HTTP `404` isolation, `413` payload cap, `200` hash no-op, lazy materialize tests |
-| `internal/web/embed.go` | `RoadmapData`, sidebar compartment filtering, stale `> 24h` badge helpers |
+| `internal/web/embed.go` | `RoadmapData`, sidebar compartment filtering, source verification display helpers |
 | `internal/web/templates/roadmap.html` | **new** — per-project Roadmap & Docs tab template |
 | `internal/web/templates/board.html` | Add Roadmap tab link in project navigation |
 | `internal/web/static/style.css` | Styles for Roadmap tab, stale badge, visibility pills |
@@ -163,7 +163,7 @@ depends-on:
 
 ### Task dr-4: Compartment enforcement on HTTP read/search/SSE/counts & Sync/Roadmap APIs
 
-- **After:** dr-3
+- **After:** dr-3, item-ticket-dependency-graphs-tg-1
 - **Seat:** build
 - **Waits on questions:** none
 - **Settled (do not re-open):**
@@ -219,15 +219,15 @@ depends-on:
 - **Waits on questions:** none
 - **Settled (do not re-open):**
   - Synced roadmap entries and `kind: roadmap` tickets appear on a dedicated per-project **Roadmap** tab (plus Docs index), excluded from the default ticket queue.
-  - Entries display a stale indicator when `synced_at` is older than `24h`.
+  - Show publication and last verification separately; age alone does not establish staleness.
   - Sidebar counts and listings omit projects/items unreadable to the current principal.
 - **Preconditions:** `dr-4` landed; `internal/web/embed.go` and `internal/web/templates/board.html` match the map.
 - **Tests first:** Add tests in `internal/web/embed_test.go` and `internal/server/roadmap_api_test.go`:
-  1. `RenderRoadmap` renders synced entries, materialized ticket links, visibility pills, and `STALE` badge when `synced_at > 24h`.
+  1. `RenderRoadmap` renders synced entries, materialized ticket links, visibility pills, and a verification warning for failed checks, never from elapsed time alone.
   2. `GET /roadmap` / `GET /projects/{slug}/roadmap` enforces compartment isolation (`404` when disallowed).
   - Red command: `go test -timeout 60s -run 'Test(RenderRoadmap|WebRoadmap)' ./internal/web/... ./internal/server/...`
 - **Change:**
-  - `internal/web/embed.go`: add `RoadmapData`, `RenderRoadmap`, `isStaleSync(t time.Time)` (`> 24h`), and compartment-filtered sidebar builder.
+  - `internal/web/embed.go`: add `RoadmapData`, `RenderRoadmap`, verification and publication evidence, and compartment-filtered sidebar builder.
   - `internal/web/templates/roadmap.html` (new), `internal/web/templates/board.html`, `internal/web/static/style.css`: add Roadmap tab, stale badge, and docs list.
   - `internal/server/server.go`: register `GET /roadmap` / `GET /projects/{slug}/roadmap` Web UI routes.
 - **Gates:**
@@ -236,7 +236,7 @@ depends-on:
 - **Fences:** Touch only `internal/web/` and `internal/server/`.
 - **Commit message:** `feat(web): add per-project Roadmap and Docs Web UI tab with stale sync indicator`
 - **Criteria:**
-  - **c1:** Dedicated Roadmap & Docs tab renders synced entries, materialized ticket links, and `> 24h` stale indicators while keeping `kind: roadmap` out of the default board.
+  - **c1:** Dedicated Roadmap & Docs tab renders synced entries, materialized ticket links, and verification status while keeping `kind: roadmap` out of the default board.
   - **c2:** Web UI routes and sidebar counts enforce compartment isolation.
 
 ### Task dr-7: CLI verbs (`roadmap sync`, `docs sync`, `roadmap <project>`, `policy explain --action read`)

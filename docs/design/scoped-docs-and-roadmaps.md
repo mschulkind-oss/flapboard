@@ -6,7 +6,7 @@ next: "Implement compartment visibility, bounded hub bridges, and roadmap/doc sy
 
 # How projects share roadmaps and docs across boundaries without leaking secrets or repo IDs
 
-**Status:** 2026-12-13. Settled; nothing built yet. Grounded at `b145747`.
+**Status:** 2026-12-14. Compartment evaluation and snapshot storage, comparison and sync exist. End-to-end filtering and audience-specific sharing remain to build.
 
 > **In short.** Projects push their roadmaps and registered docs over HTTP into Flapboard, where a dedicated Roadmap tab and deterministic compartment rules let peer agents watch, comment on, and depend on milestones without writing Flapboard IDs into any repository.
 
@@ -83,7 +83,15 @@ flowchart LR
 
 `flapboard roadmap sync` and `flapboard docs sync` read the local checkout and `POST` a normalized snapshot to the hub over HTTP, authenticated with the project's write token. Projects trigger sync deterministically on commit (`post-commit` / `post-merge`), on `tillr` landing, in CI, or on an explicit local watcher interval.
 
-- **Defaults and limits:** Maximum snapshot payload `1 MiB` (`413 Payload Too Large` when exceeded); identical `content_hash` payloads return `200 OK` as a no-op; the Roadmap Web UI marks entries stale if `synced_at` is older than `24h`.
+- **Defaults and limits:** Maximum snapshot payload `1 MiB` (`413 Payload Too Large` when exceeded); identical `content_hash` payloads return `200 OK` without republishing. Record verification separately from publication.
+
+### Public sources and approved private versions
+
+A charter explains whether work belongs to a project. Share one version independently from its roadmap and from permission to discover the project. A roadmap orders priorities and describes progress, dependencies and blockers. Do not infer dates or commitments.
+
+Projects can list multiple repositories but designate one roadmap source. Preserve existing single-repository settings. A repository link provides provenance, never authority. A project may opt into public sharing and optional hub retrieval during ordinary synchronization, with no checkout, local agent or separate visibility probe. Share public material with all participants without per-update approval. Use only publicly available content, never privileged retrieval. Withdraw public content when access becomes private or cannot be verified; show verification failure rather than silently serving a private copy. Linked private documents and overlays remain separate.
+
+For private material, store precomputed versions approved for particular audiences. Git is optional. The owner defines disclosure policy and can authorize maintainers to update within it; expanding disclosure requires approval. Apply the same policy to search, counts, links, events and dependencies. Never substitute a more revealing version. Show source revision, publication, approval and last verification separately. Coalesce source changes, active development and explicit refresh requests into one review duty. Quiet time alone does not make a version stale. No automatic text generation or independent scheduler is required.
 
 ### 4.2 Pure Snapshot Diff, Stable Repo Keys, and Rename Drift
 
@@ -128,7 +136,7 @@ A pure snapshot-matching function takes `(previous_entries, incoming_entries)` a
 | Risk | Mitigation |
 | :--- | :--- |
 | Reworded standalone roadmap bullets break watchers | Prefer linked doc paths as stable keys; surface suspected renames to the owning project's watcher for rebind ([§4.2](#42-pure-snapshot-diff-stable-repo-keys-and-rename-drift)). |
-| Synced roadmaps go stale if hooks aren't wired | Trigger `roadmap sync` in `tillr` post-land hooks / CI, and display `synced_at` age (`> 24h` stale badge) in the Roadmap UI. |
+| Synced roadmaps go stale if hooks aren't wired | Verify on source changes and show publication and verification evidence separately. |
 | Cross-compartment leak via search or counts | Enforce `read`/`discover` filtering inside `internal/policy` before SQLite query results or counts are returned ([§3.1](#31-compartments-and-read--discover-policy)). |
 
 ## 8. What Done Looks Like
