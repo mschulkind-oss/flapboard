@@ -72,6 +72,8 @@ depends-on:
 
 ---
 
+Fences list exact repository-relative files, including planned new files, not directories or globs. Delivery classification must inspect the task and current tree rather than copy the fence. If additional files are necessary, stop and report the required fence correction before writing them.
+
 ## Tasks
 
 ### Task dr-1: Compartment boundaries, fail-closed visibility, and `read`/`discover` policy engine
@@ -97,7 +99,7 @@ depends-on:
 - **Gates:**
   - `go test -timeout 60s ./internal/model/... ./internal/policy/...`
   - `just check-fast`
-- **Fences:** Touch only `internal/model/` and `internal/policy/`.
+- **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`.
 - **Commit message:** `feat(policy): add compartment boundaries, fail-closed visibility, and read/discover actions`
 - **Criteria:**
   - **c1:** `Project.Boundary` (default `personal`) and sidecar `Docs` config exist in `internal/model` with fail-closed `private` visibility default.
@@ -127,7 +129,7 @@ depends-on:
 - **Gates:**
   - `go test -timeout 60s ./internal/store/... ./internal/index/... ./internal/hub/...`
   - `just check-fast`
-- **Fences:** Touch only `internal/model/`, `internal/store/`, `internal/index/`, and `internal/hub/`.
+- **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/store/snapshots.go`, `internal/store/snapshots_test.go`, `internal/index/index.go`, `internal/index/index_test.go`, `internal/hub/roadmap.go`, `internal/hub/roadmap_test.go`.
 - **Commit message:** `feat(roadmap): add network-first snapshot store, pure diff engine, and schema v18`
 - **Criteria:**
   - **c1:** Pure `DiffRoadmapSnapshots` computes deterministic repo keys, ordinal suffixes, and `>= 0.5` Jaccard suspected renames without I/O.
@@ -155,7 +157,7 @@ depends-on:
 - **Gates:**
   - `go test -timeout 60s ./internal/hub/... ./internal/index/...`
   - `just check-fast`
-- **Fences:** Touch only `internal/hub/` and `internal/index/`.
+- **Fences:** `internal/hub/roadmap.go`, `internal/hub/roadmap_test.go`, `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/index/index.go`, `internal/index/index_test.go`.
 - **Commit message:** `feat(roadmap): add lazy materialization, rename-drift catch-up, and vanished-key wake`
 - **Criteria:**
   - **c1:** First `watch`, `comment`, or `depends_on` atomically materializes one `kind: roadmap` ticket bound to `source_ref`.
@@ -180,7 +182,7 @@ depends-on:
 - **Gates:**
   - `go test -timeout 60s ./internal/server/...`
   - `just check-fast`
-- **Fences:** Touch only `internal/server/`.
+- **Fences:** `internal/server/server.go`, `internal/server/server_test.go`, `internal/server/roadmap_api_test.go`.
 - **Commit message:** `feat(server): enforce compartment read/discover isolation and add roadmap/docs sync APIs`
 - **Criteria:**
   - **c1:** All HTTP read, search, SSE, and count endpoints filter by compartment + visibility with `404` and zero existence leakage.
@@ -206,7 +208,7 @@ depends-on:
 - **Gates:**
   - `go test -timeout 60s ./internal/config/... ./internal/hub/... ./internal/server/...`
   - `just check-fast`
-- **Fences:** Touch only `internal/config/`, `internal/policy/`, `internal/hub/`, and `internal/server/`.
+- **Fences:** `internal/config/config.go`, `internal/config/config_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/hub/bridge.go`, `internal/hub/bridge_test.go`, `internal/server/human_auth.go`, `internal/server/human_auth_test.go`.
 - **Commit message:** `feat(bridge): add named human consumer auth and bounded cross-hub bridges`
 - **Criteria:**
   - **c1:** Named human consumers authenticate via host-minted browser links without server admin privileges.
@@ -233,7 +235,7 @@ depends-on:
 - **Gates:**
   - `go test -timeout 60s ./internal/web/... ./internal/server/...`
   - `just check-fast`
-- **Fences:** Touch only `internal/web/` and `internal/server/`.
+- **Fences:** `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/templates/roadmap.html`, `internal/web/templates/board.html`, `internal/web/static/style.css`, `internal/server/server.go`, `internal/server/roadmap_api_test.go`.
 - **Commit message:** `feat(web): add per-project Roadmap and Docs Web UI tab with stale sync indicator`
 - **Criteria:**
   - **c1:** Dedicated Roadmap & Docs tab renders synced entries, materialized ticket links, and verification status while keeping `kind: roadmap` out of the default board.
@@ -258,7 +260,7 @@ depends-on:
 - **Gates:**
   - `go test -timeout 60s ./internal/cli/...`
   - `just check-fast`
-- **Fences:** Touch only `internal/cli/` (plus `docs/roadmap.md` if reconciling roadmap links at landing).
+- **Fences:** `internal/cli/cli.go`, `internal/cli/cli_test.go`, `internal/cli/policy.go`, `internal/cli/policy_test.go`, `docs/roadmap.md`.
 - **Commit message:** `feat(cli): add roadmap sync, docs sync, roadmap list, and read/discover policy explain`
 - **Criteria:**
   - **c1:** `flapboard roadmap sync` and `flapboard docs sync` push snapshots over HTTP and never mutate repo files on success or failure.
