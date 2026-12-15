@@ -742,32 +742,6 @@ func (s *Syncer) discoverOrgRepos(ctx context.Context, cfg config.GitHubOrgConfi
 	return ost.repos, nil
 }
 
-func normalizeGitHubRepo(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	s = strings.TrimSuffix(s, ".git")
-	for _, prefix := range []string{
-		"https://github.com/",
-		"http://github.com/",
-		"ssh://git@github.com/",
-		"git@github.com:",
-		"github.com/",
-	} {
-		if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
-			s = s[len(prefix):]
-			break
-		}
-	}
-	s = strings.Trim(s, "/")
-	s = strings.ToLower(s)
-	if !repoRe.MatchString(s) {
-		return ""
-	}
-	return s
-}
-
 func matchOrgRepoProject(projects []model.Project, repo string) (model.Project, bool) {
 	normRepo := strings.ToLower(strings.TrimSpace(repo))
 	_, repoName, _ := strings.Cut(normRepo, "/")
@@ -775,7 +749,7 @@ func matchOrgRepoProject(projects []model.Project, repo string) (model.Project, 
 		if p.EffectiveType() != model.BoardTypeManaged {
 			continue
 		}
-		if normalizeGitHubRepo(p.Repo) == normRepo && normRepo != "" {
+		if model.NormalizeGitHubRepo(p.Repo) == normRepo && normRepo != "" {
 			return p, true
 		}
 	}

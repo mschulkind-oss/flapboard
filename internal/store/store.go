@@ -341,6 +341,12 @@ func (s *MarkdownStore) CreateTicket(t model.Ticket) (model.Ticket, error) {
 // MoveTicket moves an existing ticket (and all its comments) to targetProject,
 // allocating a new sequential ID in targetProject and recording the previous ID in Aliases.
 func (s *MarkdownStore) MoveTicket(id, targetProject string) (string, model.Ticket, []model.Comment, error) {
+	return s.MoveTicketIf(id, targetProject, nil)
+}
+
+// MoveTicketIf checks the canonical ticket and destination under the store lock.
+// If allow rejects the move, it returns an empty old ID without writing anything.
+func (s *MarkdownStore) MoveTicketIf(id, targetProject string, allow func(model.Ticket, model.Project) bool) (string, model.Ticket, []model.Comment, error) {
 	canonical, _, _, err := model.ParseTicketID(id)
 	if err != nil {
 		return "", model.Ticket{}, nil, err
@@ -364,6 +370,9 @@ func (s *MarkdownStore) MoveTicket(id, targetProject string) (string, model.Tick
 	t, comments, err := readTicketDir(oldDir)
 	if err != nil {
 		return "", model.Ticket{}, nil, err
+	}
+	if allow != nil && !allow(t, targetProj) {
+		return "", model.Ticket{}, nil, nil
 	}
 	if t.Project == targetProject {
 		return t.ID, t, comments, nil

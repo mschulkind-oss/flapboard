@@ -76,3 +76,21 @@ func TestCommentEffectiveVisibilityAndExternalBadge(t *testing.T) {
 		t.Fatal("local ticket must have no external badge")
 	}
 }
+
+func TestNormalizeGitHubRepo(t *testing.T) {
+	cases := map[string]string{
+		"mschulkind-oss/flapboard":                "mschulkind-oss/flapboard",
+		"https://github.com/MSchulkind-OSS/Tillr": "mschulkind-oss/tillr",
+		"https://github.com/o/r.git":              "o/r",
+		"git@github.com:o/r.git":                  "o/r",
+		"ssh://git@github.com/o/r.git":            "o/r",
+		"github.com/o/r/":                         "o/r",
+		"not-a-repo":                              "",
+		"https://gitlab.com/o/r":                  "",
+	}
+	for in, want := range cases {
+		if got := NormalizeGitHubRepo(in); got != want {
+			t.Errorf("NormalizeGitHubRepo(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

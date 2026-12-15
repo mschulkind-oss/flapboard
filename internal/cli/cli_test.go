@@ -153,7 +153,7 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	inboxID := strings.TrimSpace(runCLI(
 		"file",
 		"--title", "Polyclav MIDI sync jitter",
-		"--body", "Clock drift observed on USB MIDI",
+		"--body", "@polyclav: Clock drift observed on USB MIDI",
 		"--as", "project:consumer/agent",
 	))
 	if !strings.HasPrefix(inboxID, "INBOX-1-") {

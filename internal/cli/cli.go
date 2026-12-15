@@ -2604,7 +2604,7 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 	description := fs.String("description", "", "project description")
 	prefix := fs.String("prefix", "", "explicit ticket ID prefix (e.g. PC)")
 	repo := fs.String("repo", "", "source repository URL or identifier")
-	fromInbox := fs.String("from-inbox", "", "FTS query to pull matching tickets from inbox")
+	fromInbox := fs.String("from-inbox", "", "use the project slug to move explicitly addressed inbox tickets, or an FTS query to narrow them; GitHub sources must match --repo")
 	asJSON := fs.Bool("json", false, "output JSON")
 	var kinds, keywords, topics, metaPairs stringSlice
 	fs.Var(&kinds, "kind", "allowed ticket kind (repeatable)")

@@ -256,7 +256,7 @@ func TestProjectsInboxAdoptAndMove(t *testing.T) {
 	status, raw = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", token, "consumer/agent", "", map[string]any{
 		"kind":  "feature",
 		"title": "Polyclav MIDI routing",
-		"body":  "Add polyclav MIDI router",
+		"body":  "Add @polyclav MIDI router",
 	})
 	if status != http.StatusCreated {
 		t.Fatalf("create inbox ticket 1 status = %d: %s", status, raw)

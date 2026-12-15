@@ -51,7 +51,7 @@ func TestHubPubSubIdempotencyAndReindex(t *testing.T) {
 	inboxTk, _, err := h.CreateTicket(CreateTicketInput{
 		Kind:  "feature",
 		Title: "Polyclav MIDI routing",
-		Body:  "Needs polyclav support",
+		Body:  "Needs @polyclav support",
 		Actor: "consumer/agent",
 	})
 	if err != nil || inboxTk.Project != "inbox" || inboxTk.ID != "INBOX-1" {

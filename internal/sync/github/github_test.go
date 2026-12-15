@@ -966,24 +966,6 @@ func newOrgTestHub(t *testing.T, orgs []config.GitHubOrgConfig) (*hub.Hub, *stor
 	return h, st
 }
 
-func TestNormalizeGitHubRepo(t *testing.T) {
-	cases := map[string]string{
-		"mschulkind-oss/flapboard":                "mschulkind-oss/flapboard",
-		"https://github.com/MSchulkind-OSS/Tillr": "mschulkind-oss/tillr",
-		"https://github.com/o/r.git":              "o/r",
-		"git@github.com:o/r.git":                  "o/r",
-		"ssh://git@github.com/o/r.git":            "o/r",
-		"github.com/o/r/":                         "o/r",
-		"not-a-repo":                              "",
-		"https://gitlab.com/o/r":                  "",
-	}
-	for in, want := range cases {
-		if got := normalizeGitHubRepo(in); got != want {
-			t.Errorf("normalizeGitHubRepo(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestOrgSyncRoutingAndPRKind(t *testing.T) {
 	h, _ := newOrgTestHub(t, []config.GitHubOrgConfig{{Org: "mschulkind-oss"}})
 	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{

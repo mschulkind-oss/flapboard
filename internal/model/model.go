@@ -217,6 +217,35 @@ type GitHubSyncConfig struct {
 // DefaultGitHubPollInterval is used when sync.github.poll_interval is empty.
 const DefaultGitHubPollInterval = 60 * time.Second
 
+var githubRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// NormalizeGitHubRepo returns a lowercase owner/repo for GitHub URLs and identifiers, or empty for unknown formats.
+func NormalizeGitHubRepo(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimSuffix(s, ".git")
+	for _, prefix := range []string{
+		"https://github.com/",
+		"http://github.com/",
+		"ssh://git@github.com/",
+		"git@github.com:",
+		"github.com/",
+	} {
+		if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+			s = s[len(prefix):]
+			break
+		}
+	}
+	s = strings.Trim(s, "/")
+	s = strings.ToLower(s)
+	if !githubRepoRe.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
 // GitHubSyncEnabled reports whether GitHub sync is opted in for the project.
 func (p Project) GitHubSyncEnabled() bool {
 	return p.Sync != nil && p.Sync.GitHub != nil && p.Sync.GitHub.Enabled

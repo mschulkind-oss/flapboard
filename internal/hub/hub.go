@@ -1783,13 +1783,9 @@ func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket,
 	if err := h.Config().ValidateProject(in.Slug); err != nil {
 		return model.Project{}, nil, err
 	}
-	var inboxMatches []model.SearchResult
-	if q := strings.TrimSpace(in.FromInboxQuery); q != "" {
-		var err error
-		inboxMatches, err = h.index.SearchTickets(q, index.ListFilter{Projects: []string{model.InboxProject}})
-		if err != nil {
-			return model.Project{}, nil, fmt.Errorf("search inbox for adoption: %w", err)
-		}
+	candidates, err := h.adoptionCandidates(in)
+	if err != nil {
+		return model.Project{}, nil, fmt.Errorf("search inbox for adoption: %w", err)
 	}
 	adopted, err := h.store.AdoptProject(model.Project{
 		Slug:        in.Slug,
@@ -1824,15 +1820,22 @@ func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket,
 	}, eventTopic)
 
 	var moved []model.Ticket
-	if len(inboxMatches) > 0 {
-		for _, m := range inboxMatches {
-			_, tk, err := h.MoveTicket(m.ID, MoveTicketInput{
-				TargetProject: adopted.Slug,
-				Actor:         actor,
-			})
-			if err != nil {
-				return adopted, moved, err
-			}
+	if len(candidates) == 0 {
+		return adopted, nil, nil
+	}
+	mention := adoptionMention(adopted.Slug)
+	for _, candidate := range candidates {
+		if !matchesAdoption(candidate, adopted, mention) {
+			continue
+		}
+		id := candidate.ID
+		oldID, tk, err := h.moveTicket(id, MoveTicketInput{TargetProject: adopted.Slug, Actor: actor}, func(t model.Ticket, p model.Project) bool {
+			return t.ID == id && matchesAdoption(t, p, mention)
+		})
+		if err != nil {
+			return adopted, moved, err
+		}
+		if oldID != "" {
 			moved = append(moved, tk)
 		}
 	}
@@ -1963,6 +1966,10 @@ func cleanMetadataMap(in map[string]string) map[string]string {
 // MoveTicket moves a ticket to another adopted project, reassigning its ID, preserving the old ID
 // in aliases, updating SQLite + FTS5, and publishing a ticket.moved event.
 func (h *Hub) MoveTicket(id string, in MoveTicketInput) (string, model.Ticket, error) {
+	return h.moveTicket(id, in, nil)
+}
+
+func (h *Hub) moveTicket(id string, in MoveTicketInput, allow func(model.Ticket, model.Project) bool) (string, model.Ticket, error) {
 	if strings.TrimSpace(in.Actor) == "" {
 		return "", model.Ticket{}, fmt.Errorf("actor is required")
 	}
@@ -1977,11 +1984,11 @@ func (h *Hub) MoveTicket(id string, in MoveTicketInput) (string, model.Ticket, e
 		return "", model.Ticket{}, err
 	}
 	oldProject := existing.Project
-	oldID, moved, comments, err := h.store.MoveTicket(existing.ID, in.TargetProject)
+	oldID, moved, comments, err := h.store.MoveTicketIf(existing.ID, in.TargetProject, allow)
 	if err != nil {
 		return "", model.Ticket{}, err
 	}
-	if oldProject == moved.Project {
+	if oldID == "" || oldProject == moved.Project {
 		return oldID, moved, nil
 	}
 
