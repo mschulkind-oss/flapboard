@@ -1,22 +1,32 @@
-# Flapboard Roadmap
+# Flapboard roadmap
 
-**Reconciled:** 2026-12-12
+Read from top to bottom for relative priority. This is not a schedule. A fix in source can still have outstanding delivery checks.
 
-Prioritize the shared compartment, doc-sync, and PR lifecycle designs ahead of deferred icebox work, keeping the policy engine and `/outbox` gates as the common foundation.
+## Project visibility, then shared planning
 
-## Next up: Project visibility and coordination
+1. [Enforce compartment boundaries](design/scoped-docs-and-roadmaps.md#31-compartments-and-read--discover-policy) before exposing relationships across projects. Apply read and discovery decisions to individual items, search, counts, links and live events.
+2. [Keep project and role approvals paired](design/policy-and-external-lifecycle.md) so one participant can represent several projects without gaining another project's permissions. Keep authority to speak separate from permission to share.
+3. [Share charters and roadmap views](design/scoped-docs-and-roadmaps.md) so each audience can understand project scope, priorities and dependencies without access to private plans.
+4. [Show ticket dependency graphs and human participation](design/ticket-dependency-graphs.md) once readers can safely explore the links. Show actual statuses, not a proposed execution order.
 
-Apply project visibility rules before exposing cross-project plans.
+## Previously planned work
 
-1. [Apply compartment rules to shared docs and roadmaps](design/scoped-docs-and-roadmaps.md) so a reader sees only the projects and content they may discover and read. [Read and discovery boundaries](design/scoped-docs-and-roadmaps.md#31-compartments-and-read--discover-policy) must also cover search, counts and live updates.
-2. [Settle transactional GitHub PR lifecycle](design/github-pr-lifecycle.md) — defines incoming, outgoing, and review-requested PR tracking, PR-attached CI, inline review sync, and SHA-pinned `/outbox` actions.
-3. [Ticket dependencies and human participation](design/ticket-dependency-graphs.md) make cross-project plans visible once readers can safely explore their links.
-4. **Watcher presence and agent hooks** — the hub reports whether a `watch --for <slug>` stream is live (`flapboard watchers`, a `doctor` line), and `flapboard hook <event> --harness <agy|claude|pi>` plus `flapboard hooks print` supply a Stop guard (refuse to go idle with no armed watcher), unseen-alert injection, and a session-start reminder. Install location and packaging are being settled with dotfiles (`DOTFILES-17-agent-watcher-hooks-install`) and yolo-jail (`YOLO-JAIL-123-pack-agent-watcher-hooks`); a design doc follows their answers.
+5. [Complete transactional GitHub pull request handling](design/github-pr-lifecycle.md) to keep review and publication decisions tied to the revision a human saw.
+6. [Document watcher behavior](../skills/flapboard/SKILL.md) so consumers can run the provider independently, handle a notice, acknowledge it and resume watching without replaying it forever.
+7. [Support named human participants and bounded sharing between hubs](design/scoped-docs-and-roadmaps.md#32-single-admin-family-access-and-bounded-bridging) after single-hub visibility is reliable.
+8. **Tiered inbox routing and escalation** (`FLAPBOARD-19`): restrict suggested destinations to those permitted for the sender before introducing timed notifications.
+9. **Release and tag notifications:** let subscribers react to upstream version changes without tracking every commit.
 
-## Future / Icebox
+## Outstanding ticket follow-through
 
-Deferred work and queued ideas awaiting design after the active designs above are settled.
+These are follow-ups, not instructions to deploy, approve a change or merge a pull request.
 
-5. [Multi-Human Principals & Scoped External-Peer Onboarding (`FLAPBOARD-18`)](design/scoped-docs-and-roadmaps.md#32-single-admin-family-access-and-bounded-bridging) — named human principals (`human:matt`, `human:hayley`) and scoped peer tokens.
-6. **Tiered `inbox` Auto-Router & `ntfy`/Webhook Escalation (`FLAPBOARD-19`)** — opt-in `T0 -> T1 -> T2` `inbox` classifier confined to the sender's permitted target set, plus configurable `ntfy`/webhook escalation timers.
-7. **External GitHub Project Event Subscriptions (Releases & Tags)** — opt-in subscriptions for selected events on external GitHub repositories (such as new releases or version tags, e.g., watching upstream `pi` for new release tags so a downstream fork project's `flapboard watch` loop wakes to evaluate or rebase).
+10. [Verify the fetched proxy pack](../README.md#2-wire-into-yolo-jail-workspaces-pack) (`FLAPBOARD-31-pack-proxy-docs-mismatch`). A migration depends on this. Use a verified launcher and pinned fetched pack in a disposable workspace without an installed client, source checkout or old connection settings. Confirm shell and agent requests both reach the test hub through the proxy.
+11. **Confirm inbox adoption on a compatible hub** (`FLAPBOARD-29-adopt-from-inbox-substring-match`). Incorrect moves renumber tickets. Verify that explicit addresses still work and unrelated repository imports stay in the inbox before recommending automatic adoption again.
+12. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (`FLAPBOARD-30-host-proxy-trusted-jail-metadata`). Follow through on the authority work above with an agreed integration contract and independent revocation checks. The original proposal for jail-specific headers is superseded.
+13. **Notify watchers of branch changes** (`FLAPBOARD-27-event-driven-git-push-watch-stream`). A consumer has an alternative source. Send repository, branch and old/new revisions as events without creating tickets. Evaluate separate opt-in notification of untrusted issue activity without changing default filtering.
+14. [Review artifact upload v4 to v7](https://github.com/mschulkind-oss/flapboard/pull/7) (`FLAPBOARD-24-chore-deps-bump-actions-upload`). Check that the package publishing workflow still produces the expected wheel bundle before changing the reader.
+15. [Review artifact download v4 to v8](https://github.com/mschulkind-oss/flapboard/pull/6) (`FLAPBOARD-25-chore-deps-bump-actions-download`). Test with the upload change and verify extracted paths and contents before any publication.
+16. [Review setup-uv v5 to v7](https://github.com/mschulkind-oss/flapboard/pull/10) (`FLAPBOARD-26-chore-deps-bump-astral-sh`). Verify tool selection and a dry run of package preparation against those downloaded files.
+17. [Review GoReleaser action v6 to v7](https://github.com/mschulkind-oss/flapboard/pull/9) (`FLAPBOARD-22-chore-deps-bump-goreleaser`). Check release inputs and compare a nonpublishing build's artifacts independently of the Python workflow.
+18. [Review setup-python v5 to v7](https://github.com/mschulkind-oss/flapboard/pull/8) (`FLAPBOARD-23-chore-deps-bump-actions-setup`). Verify screenshot generation last because it does not block package publishing.
