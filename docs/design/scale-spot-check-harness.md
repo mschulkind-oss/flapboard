@@ -1,6 +1,6 @@
 ---
 status: accepted
-stage: DECIDED
+stage: BUILT
 ---
 
 # Opt-In Multi-Tier Scale Spot-Check Harness
