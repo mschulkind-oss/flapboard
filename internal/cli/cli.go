@@ -92,6 +92,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdComment(rest, stdin, stdout, stderr)
 	case "show":
 		err = cmdShow(rest, stdout, stderr)
+	case "pr":
+		err = cmdPR(rest, stdout, stderr)
 	case "list":
 		err = cmdList(rest, stdout, stderr)
 	case "search":
@@ -238,6 +240,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   survey     Create or manage a targeted feedback survey (--to, --to-topic, --to-all, 'pause|resume|publish|skip')
   comment    Add a comment/reply (--reply-to, --to, or inline @project), or 'comment resolve|reopen'
   show       Display one or more tickets and their branching comment threads (--thread <cid>)
+  pr         Track a GitHub PR by URL ('pr track <url>') or propose a SHA-pinned PR action ('pr review|merge|close|approve-ci|create')
   list       List tickets matching filters
   search     Full-text search across tickets and comments (FTS5)
   update     Update ticket status, priority, severity, labels, or title
@@ -505,7 +508,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	if *readOnly {
 		go watchStoreReadOnly(ctx, cfg.StoreDir, h, logger)
 	}
-	startGitHubSync(ctx, h, *readOnly, githubsync.ExecRunner{}, stderr)
+	startGitHubSyncFor(ctx, srv, h, *readOnly, githubsync.ExecRunner{}, stderr)
 
 	for _, ln := range listeners {
 		_, _ = fmt.Fprintf(stdout, "flapboard listening on http://%s (store=%s, web_ui=%v, dev=%v)\n",
@@ -809,10 +812,17 @@ func cmdGithubSet(enable bool, args []string, stdout, stderr io.Writer) error {
 // inbound GitHub poller. The host daemon is the only sync writer, so neither is
 // enabled under --read-only. It reports whether sync was started.
 func startGitHubSync(ctx context.Context, h *hub.Hub, readOnly bool, runner githubsync.Runner, stderr io.Writer) bool {
+	return startGitHubSyncFor(ctx, nil, h, readOnly, runner, stderr)
+}
+
+// startGitHubSyncFor is startGitHubSync plus, when srv is non-nil, wiring of the
+// server's PR tracking fetcher (POST /v1/prs/track).
+func startGitHubSyncFor(ctx context.Context, srv *server.Server, h *hub.Hub, readOnly bool, runner githubsync.Runner, stderr io.Writer) bool {
 	if readOnly {
 		return false
 	}
 	pub := &githubsync.Publisher{Runner: runner}
+	h.SetPRMutator(pub)
 	h.SetCommentPublisher(hub.PublishCommentFunc(func(ctx context.Context, ref model.ExternalRef, body string) (hub.ExternalPublishResult, error) {
 		res, err := pub.PublishComment(ctx, ref, body)
 		if err != nil {
@@ -837,6 +847,9 @@ func startGitHubSync(ctx context.Context, h *hub.Hub, readOnly bool, runner gith
 	h.SetIssueCloser(hub.CloseIssueFunc(pub.CloseIssue))
 	syncer := githubsync.New(h, log.New(stderr, "", log.LstdFlags))
 	syncer.Runner = runner
+	if srv != nil {
+		srv.SetPRFetcher(syncer)
+	}
 	go syncer.Run(ctx)
 	return true
 }
@@ -2334,6 +2347,9 @@ func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComment
 	if badge := provenanceBanner(detail.Ticket); badge != "" {
 		_, _ = fmt.Fprintln(stdout, badge)
 	}
+	if line := prMetadataLine(detail.Ticket); line != "" {
+		_, _ = fmt.Fprintln(stdout, line)
+	}
 	_, _ = fmt.Fprintf(stdout, "Title:    %s\n", detail.Title)
 	_, _ = fmt.Fprintf(stdout, "Project:  %s\n", detail.Project)
 	_, _ = fmt.Fprintf(stdout, "Reporter: %s\n", detail.Reporter)
@@ -2404,6 +2420,9 @@ func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComment
 				if pBadge := commentProvenanceBadge(cm); pBadge != "" {
 					badge = " " + pBadge + badge
 				}
+				if cm.SourceRef != "" {
+					badge += " (ref: " + cm.SourceRef + ")"
+				}
 				_, _ = fmt.Fprintf(stdout, "\n%s[%s] %s (%s)%s:\n", prefix, cm.ID, cm.Author, cm.CreatedAt.UTC().Format(time.RFC3339), badge)
 				bodyIndent := indent + "  "
 				if n.Depth == 0 {
@@ -2417,6 +2436,32 @@ func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComment
 		}
 		renderNodes(model.BuildCommentTree(detail.Comments))
 	}
+}
+
+// prMetadataLine renders PR-specific metadata (direction, short head SHA, CI status,
+// external state) for GitHub pull-request tickets. It returns "" for other tickets.
+func prMetadataLine(t model.Ticket) string {
+	ref := t.ExternalRef
+	if ref == nil || ref.Kind != "pr" {
+		return ""
+	}
+	var parts []string
+	if ref.Direction != "" {
+		parts = append(parts, "direction: "+ref.Direction)
+	}
+	if ref.HeadSHA != "" {
+		parts = append(parts, "head: "+shortSHA(ref.HeadSHA))
+	}
+	if ci := t.Context["ci_status"]; ci != "" {
+		parts = append(parts, "ci_status: "+ci)
+	}
+	if ref.State != "" {
+		parts = append(parts, "external_state: "+ref.State)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "PR:       " + strings.Join(parts, " · ")
 }
 
 // externalBanner returns the "[EXTERNAL: github owner/repo#N]" banner for externally-sourced tickets.

@@ -45,6 +45,7 @@ var commandRegistry = []commandDoc{
 	{Name: "feedback", Group: "Client", Summary: "File feedback for Flapboard into flapboard-feedback siding", Examples: []string{"flapboard feedback --help"}},
 	{Name: "survey", Group: "Client", Summary: "Create or manage a targeted feedback survey (--to, --to-topic, --to-all, 'pause|resume|publish|skip')", Examples: []string{"flapboard survey --help"}},
 	{Name: "comment", Group: "Client", Summary: "Add a comment/reply (--reply-to, --to, or inline @project), or 'comment resolve|reopen'", Examples: []string{"flapboard comment --help"}},
+	{Name: "pr", Group: "Client", Summary: "Track a GitHub PR by URL ('pr track <url>') or propose a SHA-pinned PR action ('pr review|merge|close|approve-ci|create')", Examples: []string{"flapboard pr --help"}},
 	{Name: "show", Group: "Client", Summary: "Display one or more tickets and their branching comment threads (--thread <cid>)", Examples: []string{"flapboard show <ID>"}},
 	{Name: "list", Group: "Client", Summary: "List tickets matching filters", Examples: []string{"flapboard list --help"}},
 	{Name: "search", Group: "Client", Summary: "Full-text search across tickets and comments (FTS5)", Examples: []string{"flapboard search <query>"}},
