@@ -1,16 +1,19 @@
 {
   "id": "go-heavy",
   "label": "Full Go CI suite (format, vet, staticcheck, all tests)",
-  "scope": "change",
+  "scope": "tree",
   "tier": "heavy",
   "budget_ms": 300000,
+  "timeout_ms": 600000,
   "reads": [
     "cmd/",
     "internal/",
     "go.mod",
     "go.sum",
     "pack_test.go",
-    "Justfile"
+    "Justfile",
+    "docs/design/external-lifecycle.sm",
+    "scripts/"
   ],
   "command": ["just", "check-ci"]
 }

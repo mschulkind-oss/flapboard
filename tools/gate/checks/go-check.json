@@ -1,7 +1,7 @@
 {
   "id": "go-check",
   "label": "Go format, vet, staticcheck, and short race tests",
-  "scope": "change",
+  "scope": "tree",
   "tier": "fast",
   "budget_ms": 120000,
   "reads": [
@@ -10,7 +10,9 @@
     "go.mod",
     "go.sum",
     "pack_test.go",
-    "Justfile"
+    "Justfile",
+    "docs/design/external-lifecycle.sm",
+    "scripts/"
   ],
   "command": ["just", "check-fast"]
 }
