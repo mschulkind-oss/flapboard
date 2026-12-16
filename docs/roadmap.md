@@ -1,6 +1,10 @@
 # Flapboard roadmap
 
-Last reconciled December 15, 2026. Read top to bottom for priority, not delivery dates. Fix missing approvals first, then protect project information before sharing it. A change verified locally is not necessarily available on a running hub.
+Last reconciled December 16, 2026. Read top to bottom for priority, not delivery dates. Quiet ticket-scoped Siding filing comes first, then missing approvals and project visibility before sharing information across projects. A change verified locally is not necessarily available on a running hub.
+
+## Siding upstream filing UX
+
+0. [Quiet, ticket-scoped GitHub filing on Siding tickets](design/siding-github-filing.md) ([build plan](design/siding-github-filing-plan.md)). Remove the uninvited amber `GITHUB UPSTREAM` banner from Siding ticket pages, replace it with a quiet `File on GitHub…` trigger whose primary action is **Open pre-filled in GitHub ↗** (normalizing full GitHub URLs in `PrefilledIssueURL`), scope optional direct `gh` filing per siding (`flapboard github enable --siding <slug>`), and show calm host/agent instructions instead of mutating host `config.yaml` from a Web UI button.
 
 ## Approvals and project visibility
 

@@ -7,28 +7,24 @@ summary: "Milestone-ordered design and build queue for flapboard, routing active
 
 # Roadmap — flapboard
 
-This roadmap orders active design documents and companion build plans by milestone for `flapboard`. For the high-level product overview and shipped baseline, see [`docs/roadmap.md`](../roadmap.md).
+This roadmap orders active design documents and companion build plans by priority for `flapboard` (read top to bottom). For the broader product overview and outstanding ticket follow-through, see [`docs/roadmap.md`](../roadmap.md).
 
-## Milestone: GitHub Sync Phase 2 — Outbound Outbox and Approval Gate
+## Milestone 1: Quiet, Ticket-Scoped GitHub Filing on Siding Tickets
 
-1. [Opt-In Two-Way GitHub Issues & Pull Requests Sync — Phase 2: `--public` Comment Outbox, Web UI Approve/Reject Gate, and `gh` Publish](../reference/github-sync.md) — adds `flapboard comment --public` guardrails (queuing `pending_approval` on GitHub-sourced tickets and rejecting local tickets with HTTP `400`), the host Web UI Pending External Outbox (`GET /outbox`, `/` banner, `/tickets/{id}` inline actions, disabled under `--read-only`), and host-side `gh issue/pr comment` publishing via the injectable runner with canonical Markdown persistence and offline unit tests.
+1. [Quiet, Ticket-Scoped GitHub Filing on Siding Tickets](../design/siding-github-filing.md) ([build plan](../design/siding-github-filing-plan.md)) — removes the uninvited amber `GITHUB UPSTREAM` banner from Siding tickets, replaces it with a quiet `File on GitHub…` per-ticket panel with **Open pre-filled in GitHub ↗** as the primary zero-setup browser action (fixing full GitHub URL normalization in `PrefilledIssueURL`), scopes optional direct `gh` filing per siding (`flapboard github enable --siding <slug>`), and removes Web UI host-config mutation in favor of calm host/agent instructions.
 
-## Milestone: Agent Attention and Duty
+## Milestone 2: Approvals, Policy Enforcement, and Verified External Lifecycle
 
-2. [Agent Duty, Project-Scoped Watch & Persistent Unanswered Attention](../reference/agent-attention-and-duty.md) — persistent catch-up of unanswered replies and explicit `--to` / `flapboard ack` workflows for project-scoped `flapboard watch`.
+2. [Policy Engine, Host-Only Human Auth, Provenance, and Verified External Lifecycle](../design/policy-and-external-lifecycle.md) ([build plan](../design/policy-and-external-lifecycle-plan.md), [state machine](../design/external-lifecycle.sm)) — finishes pending Outbox approval completeness, enforces project visibility and per-project role isolation everywhere, and applies configurable action decisions and attributable trust changes to external reports.
 
-## Milestone: Survey Pause and Multi-Round Lifecycle — Core Paused Status, Lifecycle Fields, `/surveys` Paused Tab, and `flapboard survey` CLI Verbs
+## Milestone 3: Shared Planning — Scoped Docs and Roadmaps
 
-3. [Survey Pause, Multi-Round Lifecycle & Watch Epoch Recovery — Core Paused Status, Survey Lifecycle Fields, `/surveys` Paused Tab, and `flapboard survey` CLI Verbs](../design/survey-pause-and-lifecycle.md) ([build plan](../design/survey-pause-and-lifecycle-plan.md)) — adds non-terminal `paused` status on managed boards, additive `Ticket` lifecycle fields (`draft`, `excluded_targets`, `follow_up_of`, `survey_pinged_at`, `target_pinged_at`), watermark-aware pause/draft suppression and resume/reping semantics in `evaluateTicketAttention` and `ComputeSurveyStatus`, additive `POST`/`PATCH /v1/tickets` support, a `/surveys` **Paused** tab/badge excluding `paused` and `draft` surveys from `Active` and `ActiveSurveyCount`, and `flapboard survey` lifecycle subcommands (`pause`, `resume`, `publish`, `skip`) and creation flags (`--draft`, `--follow-up`, `--exclude`).
+3. [Scoped Docs and Roadmaps](../design/scoped-docs-and-roadmaps.md) ([build plan](../design/scoped-docs-and-roadmaps-plan.md)) — exposes roadmaps, charters, and registered docs through authenticated compartment-scoped requests with named readers, bounded hub bridges, and web/CLI views.
 
-## Milestone: CLI Ergonomics — Siding Filter Alias on `list` and `search`
+## Milestone 4: Ticket Dependency Graphs and Human Requests
 
-4. [Siding Filter Alias (`--siding`) for `flapboard list` and `flapboard search`](../design/cli-siding-filter-alias.md) ([build plan](../design/cli-siding-filter-alias-plan.md)) — adds repeatable `--siding` as a CLI alias for `--project` on `flapboard list` and `flapboard search` (rejecting conflicting `--project` + `--siding` together and documenting `--siding` in `--help`) so siding workflows are symmetric across `file`, `projects`, `list`, and `search`.
+4. [Ticket Dependency Graphs](../design/ticket-dependency-graphs.md) ([build plan](../design/ticket-dependency-graphs-plan.md)) — makes ticket dependencies reliable across moves with cycle prevention, fulfillment notifications, human-request attribution, and an interactive dependency diagram.
 
-## Milestone: CLI Ergonomics — Targeted `inbox` Command Hint and Briefing Clarity
+## Milestone 5: GitHub Pull Request Lifecycle
 
-5. [Targeted `flapboard inbox` Unknown-Command Hint and Briefing Alignment](../design/inbox-command-hint.md) ([build plan](../design/inbox-command-hint-plan.md)) — adds a targeted unknown-command suggestion for `flapboard inbox` pointing to `flapboard attention --for <slug>` (pending attention) and `flapboard list --project inbox` (untargeted holding queue) without dumping full usage help, clarifies `briefing/flapboard.md` to name both workflows explicitly, and adds unit test coverage.
-
-## Milestone: Policy Engine, Host-Only Human Auth, Provenance, and Verified External Lifecycle
-
-7. [Policy Engine, Host-Only Human Auth, Provenance, and Verified External Lifecycle](../design/policy-and-external-lifecycle.md) ([build plan](../design/policy-and-external-lifecycle-plan.md), [state machine](../design/external-lifecycle.sm)) — adds host-only `human.token` + `flapboard auth browser` + rolling 400-day `HttpOnly; SameSite=Strict` cookie + hard `403 human_approval_required` on all human-gated routes (`pe-1`), repo-wide Go `testing.F` fuzzing targets + `just fuzz` (`pe-2`), `statemap`-generated `internal/lifecycle/` + `provenance`/`trust`/`sensitivity` metadata + Gate 1 quarantine (`pe-3`), default-deny `internal/policy` core + authoritative principals + `flapboard policy explain|rules` (`pe-4`), and unified `/outbox` gates for Admit, Approve Build, Reply + Close GitHub Issue, and Policy Proposals (`pe-5`).
+5. [GitHub PR Lifecycle](../design/github-pr-lifecycle.md) ([build plan](../design/github-pr-lifecycle-plan.md)) — tracks incoming, outgoing, and review-requested GitHub PRs through one `head_sha`-pinned lifecycle with `/outbox` human review gates and CLI/server integration.
