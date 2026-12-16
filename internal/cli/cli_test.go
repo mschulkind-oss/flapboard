@@ -2523,6 +2523,85 @@ func TestCLISeedDemo(t *testing.T) {
 	}
 }
 
+// waitForStoreReindex waits on watcher notifications, not elapsed time.
+func waitForStoreReindex(ctx context.Context, events <-chan model.Event, ready func() error) error {
+	var lastState error
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return fmt.Errorf("subscription closed before expected indexed state (last check: %v)", lastState)
+			}
+			if ev.Type == "store.reindexed" {
+				// A previous batch may have finished before the latest write.
+				// Only a notification AND the expected indexed state are a barrier.
+				lastState = ready()
+				if lastState == nil {
+					return nil
+				}
+			}
+		case <-ctx.Done():
+			return fmt.Errorf("%w waiting for expected indexed state (last check: %v)", ctx.Err(), lastState)
+		}
+	}
+}
+
+func TestWatchStoreReadOnly_WaitForIndexedState(t *testing.T) {
+	// Two reindexes can straddle an external write. The first notification
+	// does not prove that the index includes the write we are waiting for.
+	events := make(chan model.Event, 3)
+	events <- model.Event{Type: "store.reindexed"}
+	events <- model.Event{Type: "ticket.created"}
+	events <- model.Event{Type: "store.reindexed"}
+	close(events)
+
+	checks := 0
+	err := waitForStoreReindex(context.Background(), events, func() error {
+		checks++
+		if checks == 1 {
+			return errors.New("comments = [], want External comment")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checks != 2 {
+		t.Fatalf("indexed-state checks = %d, want 2 (stale then current)", checks)
+	}
+}
+
+func TestWatchStoreReadOnly_WaitRejectsIncompleteSync(t *testing.T) {
+	for _, eventType := range []string{"store.reindexed", "ticket.created"} {
+		t.Run(eventType, func(t *testing.T) {
+			events := make(chan model.Event, 1)
+			events <- model.Event{Type: eventType}
+			close(events)
+			err := waitForStoreReindex(context.Background(), events, func() error {
+				if eventType != "store.reindexed" {
+					t.Fatal("checked state without a reindex notification")
+				}
+				return errors.New("comment not indexed yet")
+			})
+			if err == nil {
+				t.Fatal("incomplete sync succeeded without expected indexed state")
+			}
+		})
+	}
+
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := waitForStoreReindex(ctx, make(chan model.Event), func() error {
+			t.Fatal("checked state without a reindex notification")
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+	})
+}
+
 func TestWatchStoreReadOnly_FSNotifySync(t *testing.T) {
 	dir := t.TempDir()
 	storeDir := filepath.Join(dir, "store")
@@ -2564,22 +2643,12 @@ func TestWatchStoreReadOnly_FSNotifySync(t *testing.T) {
 	}
 	defer sub.Cancel()
 
-	waitReindex := func(step string) {
+	waitReindex := func(step string, ready func() error) {
 		t.Helper()
-		timer := time.NewTimer(3 * time.Second)
-		defer timer.Stop()
-		for {
-			select {
-			case ev, ok := <-sub.Live:
-				if !ok {
-					t.Fatalf("%s: subscription closed", step)
-				}
-				if ev.Type == "store.reindexed" {
-					return
-				}
-			case <-timer.C:
-				t.Fatalf("%s: timed out waiting for store.reindexed", step)
-			}
+		waitCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		if err := waitForStoreReindex(waitCtx, sub.Live, ready); err != nil {
+			t.Fatalf("%s: %v", step, err)
 		}
 	}
 
@@ -2593,7 +2662,18 @@ func TestWatchStoreReadOnly_FSNotifySync(t *testing.T) {
 	if _, err := extStore.AdoptProject(model.Project{Slug: "acme", DisplayName: "Acme"}); err != nil {
 		t.Fatalf("AdoptProject: %v", err)
 	}
-	waitReindex("adopt project")
+	waitReindex("adopt project", func() error {
+		projects, err := h.ListProjects()
+		if err != nil {
+			return err
+		}
+		for _, project := range projects {
+			if project == "acme" {
+				return nil
+			}
+		}
+		return fmt.Errorf("projects = %v, want acme", projects)
+	})
 
 	// 2. File a new ticket externally (creates new ticket directory + ticket.md).
 	created, err := extStore.CreateTicket(model.Ticket{
@@ -2605,7 +2685,19 @@ func TestWatchStoreReadOnly_FSNotifySync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTicket: %v", err)
 	}
-	waitReindex("create ticket")
+	waitTicketTitle := func(want string) func() error {
+		return func() error {
+			ticket, _, err := h.GetTicket(created.ID, "")
+			if err != nil {
+				return err
+			}
+			if ticket.Title != want {
+				return fmt.Errorf("title = %q, want %q", ticket.Title, want)
+			}
+			return nil
+		}
+	}
+	waitReindex("create ticket", waitTicketTitle("First external ticket"))
 
 	gotTicket, _, err := h.GetTicket(created.ID, "")
 	if err != nil {
@@ -2619,7 +2711,16 @@ func TestWatchStoreReadOnly_FSNotifySync(t *testing.T) {
 	if _, _, err := extStore.AddComment(created.ID, "commenter", "External comment", ""); err != nil {
 		t.Fatalf("AddComment: %v", err)
 	}
-	waitReindex("add comment")
+	waitReindex("add comment", func() error {
+		_, comments, err := h.GetTicket(created.ID, "")
+		if err != nil {
+			return err
+		}
+		if len(comments) != 1 || comments[0].Body != "External comment" {
+			return fmt.Errorf("comments = %+v, want 1 comment with body %q", comments, "External comment")
+		}
+		return nil
+	})
 
 	_, comments, err := h.GetTicket(created.ID, "")
 	if err != nil {
@@ -2639,7 +2740,7 @@ func TestWatchStoreReadOnly_FSNotifySync(t *testing.T) {
 	if err := os.WriteFile(ticketMDPath, []byte(edited), 0o644); err != nil {
 		t.Fatalf("WriteFile ticket.md: %v", err)
 	}
-	waitReindex("edit ticket")
+	waitReindex("edit ticket", waitTicketTitle("Edited external ticket"))
 
 	gotTicket, _, err = h.GetTicket(created.ID, "")
 	if err != nil {

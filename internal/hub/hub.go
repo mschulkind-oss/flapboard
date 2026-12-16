@@ -129,6 +129,8 @@ type CreateTicketInput struct {
 	Context         map[string]string
 	Actor           string
 	IdempotencyKey  string
+	ScopeProject    string
+	ScopeProjects   []string // optional authorized projects for roadmap writes
 }
 
 // UpdateTicketInput holds partial update fields for a ticket.
@@ -422,6 +424,9 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if strings.TrimSpace(in.Title) == "" {
 		return model.Ticket{}, false, fmt.Errorf("title is required")
 	}
+	if len(in.Body) > model.MaxBodyBytes {
+		return model.Ticket{}, false, fmt.Errorf("ticket body exceeds %d bytes", model.MaxBodyBytes)
+	}
 	boardType := strings.ToLower(strings.TrimSpace(in.BoardType))
 	if boardType != "" {
 		bt, ok := model.LookupBoardType(boardType)
@@ -533,7 +538,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
-	resolvedDeps, err := h.resolveDependencyIDs("", "", in.DependsOn)
+	resolvedDeps, err := h.resolveDependencyIDs("", in.Project, in.ScopeProject, in.ScopeProjects, in.Actor, in.DependsOn)
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
@@ -747,6 +752,15 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 	if strings.TrimSpace(in.Actor) == "" {
 		return model.Ticket{}, fmt.Errorf("actor is required")
 	}
+	if in.Body != nil && len(*in.Body) > model.MaxBodyBytes {
+		return model.Ticket{}, fmt.Errorf("ticket body exceeds %d bytes", model.MaxBodyBytes)
+	}
+	if _, err := model.NormalizeTopics(in.AddTopics); err != nil {
+		return model.Ticket{}, err
+	}
+	if _, err := model.NormalizeTopics(in.RemoveTopics); err != nil {
+		return model.Ticket{}, err
+	}
 	if in.Priority != nil && !model.IsValidPriority(*in.Priority) {
 		return model.Ticket{}, fmt.Errorf("invalid priority %q", *in.Priority)
 	}
@@ -758,21 +772,56 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		in.Severity = &s
 	}
 
-	if err := h.preflightRoadmapUpdate(id, in); err != nil {
-		return model.Ticket{}, err
-	}
-	id, err := h.materializeScopedRoadmapRef(id, in.ScopeProject, in.Actor)
-	if err != nil {
-		return model.Ticket{}, err
-	}
 	existing, _, err := h.GetTicket(id, in.ScopeProject)
 	if err != nil {
-		return model.Ticket{}, err
+		if errors.Is(err, store.ErrNotFound) && (len(in.AddWatchers) > 0 || len(in.AddDependsOn) > 0) {
+			if rmProj, rmEntry, rerr := h.index.FindRoadmapEntry(in.ScopeProject, id); rerr == nil {
+				if in.ScopeProject != "" && in.ScopeProject != rmProj {
+					return model.Ticket{}, store.ErrNotFound
+				}
+				if in.Status != nil {
+					proj, err := h.store.GetProject(rmProj)
+					if err != nil {
+						return model.Ticket{}, err
+					}
+					if !model.IsValidStatusForType(proj.EffectiveType(), *in.Status) {
+						return model.Ticket{}, fmt.Errorf("invalid status %q", *in.Status)
+					}
+				}
+				// Validate all blockers (including the target's own repo key) before
+				// creating or announcing the target ticket.
+				if _, err := h.planDependencies(rmProj+":"+rmEntry.RepoKey, rmProj, in.ScopeProject, nil, in.AddDependsOn); err != nil {
+					return model.Ticket{}, err
+				}
+				matTk, _, merr := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{
+					Project: rmProj,
+					RepoKey: rmEntry.RepoKey,
+					Actor:   in.Actor,
+				})
+				if merr != nil {
+					return model.Ticket{}, merr
+				}
+				existing, _, err = h.GetTicket(matTk.ID, in.ScopeProject)
+			}
+		}
+		if err != nil {
+			return model.Ticket{}, err
+		}
+	}
+	btype := model.BoardTypeManaged
+	if proj, perr := h.store.GetProject(existing.Project); perr == nil {
+		btype = proj.EffectiveType()
+	}
+	if in.Status != nil {
+		if !model.IsValidStatusForType(btype, *in.Status) {
+			bt, _ := model.LookupBoardType(btype)
+			return model.Ticket{}, fmt.Errorf("invalid status %q for %s board (allowed: %s)", *in.Status, btype, strings.Join(bt.Statuses, ", "))
+		}
 	}
 	var addDeps, removeDeps []string
 	if len(in.AddDependsOn) > 0 {
 		var derr error
-		addDeps, derr = h.resolveDependencyIDs(existing.ID, in.ScopeProject, in.AddDependsOn)
+		addDeps, derr = h.resolveDependencyIDs(existing.ID, existing.Project, in.ScopeProject, nil, in.Actor, in.AddDependsOn)
 		if derr != nil {
 			return model.Ticket{}, derr
 		}
@@ -795,16 +844,6 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		}
 	}
 
-	btype := model.BoardTypeManaged
-	if proj, perr := h.store.GetProject(existing.Project); perr == nil {
-		btype = proj.EffectiveType()
-	}
-	if in.Status != nil {
-		if !model.IsValidStatusForType(btype, *in.Status) {
-			bt, _ := model.LookupBoardType(btype)
-			return model.Ticket{}, fmt.Errorf("invalid status %q for %s board (allowed: %s)", *in.Status, btype, strings.Join(bt.Statuses, ", "))
-		}
-	}
 	oldStatus := existing.Status
 	oldDraft := existing.Draft
 
@@ -1030,43 +1069,75 @@ func (h *Hub) DependencySummaries(ticketID string) ([]model.DependencyRef, []mod
 	return h.index.DependencySummaries(ticketID)
 }
 
-func (h *Hub) resolveDependencyIDs(selfID, scopeProject string, raw []string) ([]string, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	// Validate every reference before materializing any roadmap entry, so a rejected list writes nothing.
-	if err := h.validateDependencyRefs(selfID, "", "", scopeProject, raw); err != nil {
-		return nil, err
-	}
-	var out []string
-	seen := make(map[string]bool)
+type plannedDependency struct {
+	ticket       model.Ticket
+	project, key string
+}
+
+// planDependencies resolves and validates the entire list without creating tickets.
+// selfID may also be a qualified repo key for an unmaterialized update target.
+func (h *Hub) planDependencies(selfID, defaultProject, scopeProject string, scopeProjects []string, raw []string) ([]plannedDependency, error) {
+	var pending []plannedDependency
 	for _, entry := range raw {
 		for _, part := range strings.Split(entry, ",") {
 			part = strings.TrimSpace(part)
 			if part == "" {
 				continue
 			}
-			if p, k, ok := ParseRoadmapRef(part); ok {
-				if scopeProject != "" && p != scopeProject {
-					return nil, fmt.Errorf("dependency ticket %q not found", part)
-				}
-				mat, _, err := h.MaterializeRoadmapEntry(p, k, roadmapSyncActor)
-				if err != nil {
-					return nil, err
-				}
-				part = mat.ID
-			}
 			tk, _, err := h.index.GetTicket(part)
 			if err != nil {
-				return nil, fmt.Errorf("dependency ticket %q not found", part)
+				if rmProj, rmEntry, rerr := h.index.FindRoadmapEntry(defaultProject, part); rerr == nil {
+					// Dependency lookup may read across projects, but must not create
+					// a ticket outside the primary ticket's authorized project.
+					if (scopeProject != "" && rmProj != scopeProject) || (scopeProjects != nil && !slices.Contains(scopeProjects, rmProj)) {
+						return nil, store.ErrNotFound
+					}
+					if selfID == rmProj+":"+rmEntry.RepoKey {
+						return nil, fmt.Errorf("ticket %s cannot depend on itself", selfID)
+					}
+					if existing, ok := h.findMaterializedRoadmapTicket(rmProj, rmEntry.RepoKey); ok {
+						if existing.ID == selfID {
+							return nil, fmt.Errorf("ticket %s cannot depend on itself", selfID)
+						}
+					} else if len(rmEntry.Body) > model.MaxBodyBytes {
+						return nil, fmt.Errorf("ticket body exceeds %d bytes", model.MaxBodyBytes)
+					}
+					pending = append(pending, plannedDependency{project: rmProj, key: rmEntry.RepoKey})
+					continue
+				} else if !errors.Is(rerr, store.ErrNotFound) {
+					return nil, rerr
+				} else {
+					return nil, fmt.Errorf("dependency ticket %q not found", part)
+				}
 			}
 			if selfID != "" && tk.ID == selfID {
 				return nil, fmt.Errorf("ticket %s cannot depend on itself", selfID)
 			}
-			if !seen[tk.ID] {
-				seen[tk.ID] = true
-				out = append(out, tk.ID)
+			pending = append(pending, plannedDependency{ticket: tk})
+		}
+	}
+	return pending, nil
+}
+
+func (h *Hub) resolveDependencyIDs(selfID, defaultProject, scopeProject string, scopeProjects []string, actor string, raw []string) ([]string, error) {
+	pending, err := h.planDependencies(selfID, defaultProject, scopeProject, scopeProjects, raw)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, dep := range pending {
+		tk := dep.ticket
+		if dep.key != "" {
+			var err error
+			tk, _, err = h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: dep.project, RepoKey: dep.key, Actor: actor})
+			if err != nil {
+				return nil, err
 			}
+		}
+		if !seen[tk.ID] {
+			seen[tk.ID] = true
+			out = append(out, tk.ID)
 		}
 	}
 	return out, nil
@@ -1136,6 +1207,9 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	if strings.TrimSpace(in.Body) == "" {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("comment body is required")
 	}
+	if len(in.Body) > model.MaxBodyBytes {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("comment body exceeds %d bytes", model.MaxBodyBytes)
+	}
 	vis := strings.TrimSpace(in.Visibility)
 	if vis == "" {
 		vis = model.VisibilityInternal
@@ -1144,18 +1218,35 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("invalid visibility %q (must be %q or %q)", in.Visibility, model.VisibilityInternal, model.VisibilityPublic)
 	}
 
-	if p, k, ok := ParseRoadmapRef(id); ok {
-		if err := h.preflightRoadmapComment(p, k, id, in); err != nil {
-			return model.Ticket{}, model.Comment{}, false, err
-		}
-	}
-	id, err := h.materializeScopedRoadmapRef(id, in.ScopeProject, in.Actor)
-	if err != nil {
-		return model.Ticket{}, model.Comment{}, false, err
-	}
 	existing, existingComments, err := h.GetTicket(id, in.ScopeProject)
 	if err != nil {
-		return model.Ticket{}, model.Comment{}, false, err
+		if errors.Is(err, store.ErrNotFound) {
+			if rmProj, rmEntry, rerr := h.index.FindRoadmapEntry(in.ScopeProject, id); rerr == nil {
+				if in.ScopeProject != "" && in.ScopeProject != rmProj {
+					return model.Ticket{}, model.Comment{}, false, store.ErrNotFound
+				}
+				if _, exists := h.findMaterializedRoadmapTicket(rmProj, rmEntry.RepoKey); !exists {
+					if in.ParentID != "" {
+						return model.Ticket{}, model.Comment{}, false, fmt.Errorf("parent comment %q not found", in.ParentID)
+					}
+					if in.CloseIssue || vis == model.VisibilityPublic {
+						return model.Ticket{}, model.Comment{}, false, errors.New("public comments are only supported on GitHub-sourced tickets")
+					}
+				}
+				matTk, _, merr := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{
+					Project: rmProj,
+					RepoKey: rmEntry.RepoKey,
+					Actor:   in.Actor,
+				})
+				if merr != nil {
+					return model.Ticket{}, model.Comment{}, false, merr
+				}
+				existing, existingComments, err = h.GetTicket(matTk.ID, in.ScopeProject)
+			}
+		}
+		if err != nil {
+			return model.Ticket{}, model.Comment{}, false, err
+		}
 	}
 
 	if in.IdempotencyKey != "" {

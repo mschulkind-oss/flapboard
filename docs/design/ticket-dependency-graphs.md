@@ -8,7 +8,7 @@ summary: Any ticket can anchor a cross-project dependency diagram that includes 
 
 # Ticket dependencies describe outcomes, not a schedule
 
-**Status:** 2026-12-14. Flapboard already shows direct dependencies. The interactive graph and fulfillment rules below are proposed, not shipped.
+**Status:** 2026-12-15. Flapboard already shows direct dependencies. The interactive graph and fulfillment rules below are proposed, not shipped.
 
 **Needs your ruling:** None. Implementation authorized; the diagram remains in scope.
 
@@ -112,8 +112,23 @@ Apply the [read and discovery rules](scoped-docs-and-roadmaps.md#31-compartments
 
 Keep tickets and durable relationship facts in canonical Markdown. SQLite remains a rebuildable index. Existing `depends_on` lists remain readable; older records need no conversion. New metadata must survive supported older writers or remain disabled until a compatible rollout. If indexing fails after a canonical write, recover from the recorded links rather than accepting a second conflicting edit against stale data.
 
+### Existing resources and web readers
+
+These are designer decisions the owner may overturn. They apply to [existing read surfaces](ticket-dependency-graphs-plan.md#task-tg-1-apply-read-and-discovery-decisions-to-existing-surfaces) before graph exposure.
+
+**Disclosure inputs.** Evaluate discovery against the candidate project and ticket reads against the current owner after alias resolution. Use each project's effective boundary. Neither resource declares visibility or audience, so apply the [private default](scoped-docs-and-roadmaps.md#OQ-DR1) with no audience tags. A compartment grant alone cannot disclose either resource. Showing a ticket requires both project discovery and ticket read permission.
+
+**Web reads.** An explicit authorization header requires a valid bearer. Without that header, a valid web token cookie carries the same limits as its bearer. A stale cookie establishes no identity or scope and cannot block a verified human session. Only that session supplies human authority. Accepted Tailscale logins and auth-disabled local access supply non-human hub identities for reads only. Preserve trusted scope restrictions throughout; never retry a policy denial under another identity.
+
 ## What a working version must demonstrate
 
 Use the export example to verify that the client can start early, storage can expand its contribution without rewiring the client, and the human request appears in the person's queue. Decline one deep prerequisite, deliver by another route, then reopen the snapshot. The diagram, agent output and notifications must agree on each change without altering any other ticket's lifecycle.
 
 Repeat with a shared prerequisite, a moved ticket, concurrent opposite links, a restricted viewer and an index rebuild. Verify that every visible link retains its meaning and that no hidden work or human authority is disclosed or granted by the graph.
+
+## Decision Ledger
+
+| ID | Ruling / Decision | Date | Settled in | Built |
+| :--- | :--- | :--- | :--- | :--- |
+| TG-D1 | Designer decision, owner may overturn: project discovery and current-owner ticket reads use the target boundary, private visibility and no audience tags. Require both checks for tickets. | 2026-12-15 | [Disclosure inputs](#existing-resources-and-web-readers) | — |
+| TG-D2 | Designer decision, owner may overturn: enforce bearer and valid cookie scopes; stale cookies do not displace verified human sessions. Trusted Tailscale and auth-disabled web readers use non-human hub identities. | 2026-12-15 | [Web reads](#existing-resources-and-web-readers) | — |

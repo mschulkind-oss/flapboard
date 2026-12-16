@@ -3527,33 +3527,6 @@ func (idx *Index) UpsertRoadmapSnapshot(snap model.RoadmapSnapshot) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Preserve existing materialized_ticket_id and needs_rebind for surviving keys unless explicitly provided.
-	existingMat := make(map[string]struct {
-		ticketID    string
-		needsRebind int
-	})
-	rows, err := tx.Query(`SELECT repo_key, materialized_ticket_id, needs_rebind FROM roadmap_entries WHERE project = ? AND (materialized_ticket_id != '' OR needs_rebind != 0)`, snap.Project)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var rk, tid string
-		var nr int
-		if err := rows.Scan(&rk, &tid, &nr); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		existingMat[rk] = struct {
-			ticketID    string
-			needsRebind int
-		}{ticketID: tid, needsRebind: nr}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-
 	if _, err := tx.Exec(`DELETE FROM roadmap_entries WHERE project = ?`, snap.Project); err != nil {
 		return err
 	}
@@ -3570,17 +3543,15 @@ func (idx *Index) UpsertRoadmapSnapshot(snap model.RoadmapSnapshot) error {
 		if !e.SyncedAt.IsZero() {
 			synced = e.SyncedAt.UTC().Format(time.RFC3339)
 		}
-		matID := e.MaterializedTicket
+		// Bind only to canonical ticket data, never to an untrusted snapshot pointer.
+		// The suspected key is stored in ticket context so reindex restores it too.
+		matID := ""
 		needsRebind := 0
-		if e.NeedsRebind {
-			needsRebind = 1
-		}
-		if prev, ok := existingMat[e.RepoKey]; ok {
-			if matID == "" {
-				matID = prev.ticketID
-			}
-			if needsRebind == 0 {
-				needsRebind = prev.needsRebind
+		var foundID, sourceRef string
+		if err := tx.QueryRow(`SELECT id, source_ref FROM tickets WHERE project = ? AND kind = ? AND (source_ref = ? OR (json_extract(context_json, '$.needs_rebind') = 'true' AND json_extract(context_json, '$.suspected_new_key') = ?)) ORDER BY CASE WHEN source_ref = ? THEN 0 ELSE 1 END, created_at ASC LIMIT 1`, snap.Project, model.KindRoadmap, e.RepoKey, e.RepoKey, e.RepoKey).Scan(&foundID, &sourceRef); err == nil {
+			matID = foundID
+			if sourceRef != e.RepoKey {
+				needsRebind = 1
 			}
 		}
 		vis := model.NormalizeVisibility(e.Visibility)
@@ -3681,6 +3652,132 @@ func scanRoadmapEntry(s scanner) (model.RoadmapEntry, error) {
 		e.SyncedAt, _ = time.Parse(time.RFC3339, syncedStr)
 	}
 	return e, nil
+}
+
+// SetRoadmapEntryMaterialized updates materialized_ticket_id and needs_rebind on an indexed roadmap entry.
+func (idx *Index) SetRoadmapEntryMaterialized(project, repoKey, ticketID string, needsRebind bool) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	nr := 0
+	if needsRebind {
+		nr = 1
+	}
+	res, err := idx.db.Exec(
+		`UPDATE roadmap_entries SET materialized_ticket_id = ?, needs_rebind = ? WHERE project = ? AND repo_key = ?`,
+		ticketID, nr, project, repoKey,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+// GetRoadmapTicketBySourceRef resolves an exact source_ref or canonical pending-rebind target.
+func (idx *Index) GetRoadmapTicketBySourceRef(project, sourceRef string) (model.Ticket, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	row := idx.db.QueryRow(`
+		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
+		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
+		       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+		       provenance, trust, sensitivity, source_ref, lifecycle_state,
+		       created_at, updated_at
+		FROM tickets
+		WHERE project = ? AND kind = ? AND (source_ref = ? OR (json_extract(context_json, '$.needs_rebind') = 'true' AND json_extract(context_json, '$.suspected_new_key') = ?))
+		ORDER BY CASE WHEN source_ref = ? THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1`, project, model.KindRoadmap, sourceRef, sourceRef, sourceRef)
+	t, err := scanTicket(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Ticket{}, store.ErrNotFound
+	}
+	return t, err
+}
+
+// FindRoadmapEntry resolves either "<project>:<repo_key>" or a bare "<repo_key>" (checking projectHint first).
+func (idx *Index) FindRoadmapEntry(projectHint, ref string) (string, model.RoadmapEntry, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", model.RoadmapEntry{}, store.ErrNotFound
+	}
+	if p, rk, ok := strings.Cut(ref, ":"); ok && model.ValidateProjectSlug(p) == nil && strings.TrimSpace(rk) != "" {
+		e, err := idx.GetRoadmapEntry(p, strings.TrimSpace(rk))
+		if err == nil {
+			return p, e, nil
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return "", model.RoadmapEntry{}, err
+		}
+	}
+	if projectHint != "" {
+		e, err := idx.GetRoadmapEntry(projectHint, ref)
+		if err == nil {
+			return projectHint, e, nil
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return "", model.RoadmapEntry{}, err
+		}
+	}
+
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	rows, err := idx.db.Query(`
+		SELECT project, repo_key, roadmap_path, section, section_slug, title, item_slug,
+		       doc_path, milestone, priority, status, visibility, audience_tags_json,
+		       originating_tickets_json, body, materialized_ticket_id, needs_rebind, synced_at
+		FROM roadmap_entries
+		WHERE repo_key = ?
+		LIMIT 2`, ref)
+	if err != nil {
+		return "", model.RoadmapEntry{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	type match struct {
+		project string
+		entry   model.RoadmapEntry
+	}
+	var matches []match
+	for rows.Next() {
+		var p string
+		var e model.RoadmapEntry
+		var audJSON, origJSON, syncedStr string
+		var needsRebind int
+		if err := rows.Scan(
+			&p, &e.RepoKey, &e.RoadmapPath, &e.Section, &e.SectionSlug, &e.Title, &e.ItemSlug,
+			&e.DocPath, &e.Milestone, &e.Priority, &e.Status, &e.Visibility, &audJSON,
+			&origJSON, &e.Body, &e.MaterializedTicket, &needsRebind, &syncedStr,
+		); err != nil {
+			return "", model.RoadmapEntry{}, err
+		}
+		e.Visibility = model.NormalizeVisibility(e.Visibility)
+		e.NeedsRebind = needsRebind != 0
+		if audJSON != "" && audJSON != "[]" {
+			_ = json.Unmarshal([]byte(audJSON), &e.AudienceTags)
+		}
+		if origJSON != "" && origJSON != "[]" {
+			_ = json.Unmarshal([]byte(origJSON), &e.OriginatingTickets)
+		}
+		if syncedStr != "" {
+			e.SyncedAt, _ = time.Parse(time.RFC3339, syncedStr)
+		}
+		matches = append(matches, match{project: p, entry: e})
+	}
+	if err := rows.Err(); err != nil {
+		return "", model.RoadmapEntry{}, err
+	}
+	if len(matches) == 0 {
+		return "", model.RoadmapEntry{}, store.ErrNotFound
+	}
+	if len(matches) > 1 {
+		return "", model.RoadmapEntry{}, fmt.Errorf("ambiguous roadmap key %q across multiple projects (use <project>:<repo_key>)", ref)
+	}
+	return matches[0].project, matches[0].entry, nil
 }
 
 // UpsertDocsSnapshot replaces the indexed docs for snap.Project and records the

@@ -447,13 +447,16 @@ func (s *MarkdownStore) MoveTicketIf(id, targetProject string, allow func(model.
 
 // UpdateTicket atomically updates an existing ticket's ticket.md on disk.
 func (s *MarkdownStore) UpdateTicket(id string, mutate func(t *model.Ticket) error) (model.Ticket, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.updateTicketLocked(id, mutate)
+}
+
+func (s *MarkdownStore) updateTicketLocked(id string, mutate func(t *model.Ticket) error) (model.Ticket, error) {
 	canonical, _, _, err := model.ParseTicketID(id)
 	if err != nil {
 		return model.Ticket{}, err
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	ticketDir, err := s.findTicketDirLocked(canonical)
 	if err != nil {

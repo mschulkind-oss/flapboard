@@ -697,7 +697,19 @@ func (s *Server) checkTicketInScope(w http.ResponseWriter, r *http.Request, id s
 	}
 	t, _, err := s.hub.GetTicket(id, "")
 	if errors.Is(err, store.ErrNotFound) {
-		return "", true
+		project, lookupErr := s.hub.RoadmapEntryProject(id)
+		if errors.Is(lookupErr, store.ErrNotFound) {
+			return "", true
+		}
+		if lookupErr != nil {
+			writeError(w, http.StatusInternalServerError, "get_failed", lookupErr.Error())
+			return "", false
+		}
+		if !slices.Contains(bound, project) {
+			writeError(w, http.StatusForbidden, "project_out_of_scope", "roadmap entry is outside token bound projects")
+			return "", false
+		}
+		return project, true
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "get_failed", err.Error())
@@ -938,6 +950,8 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	dependencyScope := s.scopeProject(r)
+	dependencyProjects := s.boundProjects(r)
 	created, replayed, err := s.hub.CreateTicket(hub.CreateTicketInput{
 		Project:         req.Project,
 		BoardType:       req.BoardType,
@@ -960,6 +974,8 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		Context:         req.Context,
 		Actor:           actor,
 		IdempotencyKey:  strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+		ScopeProject:    dependencyScope,
+		ScopeProjects:   dependencyProjects,
 	})
 	if errors.Is(err, store.ErrProjectNotAdopted) {
 		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
