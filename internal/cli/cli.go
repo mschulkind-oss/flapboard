@@ -288,6 +288,10 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	_, _ = fmt.Fprintf(stdout, "\nExport for clients:\n")
 	_, _ = fmt.Fprintf(stdout, "  export FLAPBOARD_URL=http://%s\n", cfg.BindAddr)
 	_, _ = fmt.Fprintf(stdout, "  export FLAPBOARD_TOKEN=%s\n", tok)
+	writeForwardPointers(stderr,
+		"flapboard serve   (Web UI at http://"+cfg.BindAddr+")",
+		"flapboard doctor",
+		"flapboard adopt <slug>")
 	return nil
 }
 
@@ -2030,6 +2034,9 @@ func cmdSurvey(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		_, _ = fmt.Fprintf(stdout, "%s (targets: %s)\n", out["display_id"], strings.Join(resolved, ", "))
 	} else {
 		_, _ = fmt.Fprintf(stdout, "%s (no matching targets)\n", out["display_id"])
+		writeForwardPointers(stderr,
+			"flapboard projects",
+			fmt.Sprintf("flapboard survey --to <slug> --title %q", *title))
 	}
 	return nil
 }
@@ -2560,7 +2567,15 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", tk.DisplayID, tk.Status, tk.Kind, title)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if len(resp.Tickets) == 0 {
+		filtered := listHasFilters(boardFilters, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince)
+		msg, steps := listEmptyState(boardFilters, statuses, filtered)
+		writeEmptyState(stderr, msg, steps...)
+	}
+	return nil
 }
 
 func cmdSearch(args []string, stdout, stderr io.Writer) error {
@@ -2612,7 +2627,15 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 	for _, r := range resp.Results {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.DisplayID, r.Status, r.Kind, r.Title, strings.ReplaceAll(r.Snippet, "\n", " "))
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if len(resp.Results) == 0 {
+		filtered := listHasFilters(boardFilters, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince)
+		msg, steps := searchEmptyState(query, filtered)
+		writeEmptyState(stderr, msg, steps...)
+	}
+	return nil
 }
 
 func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -2807,6 +2830,9 @@ func cmdAdopt(args []string, stdout, stderr io.Writer) error {
 		}
 		_, _ = fmt.Fprintf(stdout, "  moved %s\n", disp)
 	}
+	writeForwardPointers(stderr,
+		"flapboard list --project "+resp.Project.Slug,
+		"flapboard watch --for "+resp.Project.Slug+" --once --json")
 	return nil
 }
 
@@ -2863,7 +2889,14 @@ func cmdProjects(args []string, stdout, stderr io.Writer) error {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
 			p.Slug, p.EffectiveType(), p.EffectivePrefix(), p.OpenCount, p.TotalCount, strings.Join(p.Keywords, ","), p.Description)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if len(resp.Projects) == 0 {
+		msg, steps := projectsEmptyState(q, *boardType)
+		writeEmptyState(stderr, msg, steps...)
+	}
+	return nil
 }
 
 func cmdProjectShow(args []string, stdout, stderr io.Writer) error {
@@ -3093,6 +3126,7 @@ func cmdMove(args []string, stdout, stderr io.Writer) error {
 		disp = resp.Ticket.Ticket.DisplayID()
 	}
 	_, _ = fmt.Fprintf(stdout, "%s -> %s\n", resp.FromID, disp)
+	writeForwardPointers(stderr, "flapboard show "+disp)
 	return nil
 }
 
