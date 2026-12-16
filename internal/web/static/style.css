@@ -1683,6 +1683,7 @@ body {
   color: var(--text);
   border: 1px solid var(--border);
 }
+[data-theme="dark"] .btn.btn-muted { color: var(--text); }
 
 /* Split-Flap Full-Width Board — primary focal surface */
 .board {
@@ -3586,4 +3587,43 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
 .fog-gh-create:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+/* Happy Path empty states: calm, copyable next steps (Dark + Light via shared theme vars). */
+.first-run-card {
+  max-width: 640px;
+  margin: 1.5rem auto;
+  padding: 1.25rem 1.5rem;
+  text-align: left;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.first-run-card .first-run-title {
+  margin: 0 0 0.4rem;
+  font-weight: 600;
+}
+.cmd-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.45rem 0;
+}
+.cmd-copy code {
+  padding: 0.2rem 0.45rem;
+  border-radius: 4px;
+  background: var(--chip-bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.clear-filters {
+  display: inline-block;
+}
+.siding-empty p,
+.surveys-empty p,
+.outbox-clear p {
+  margin: 0.4rem 0;
 }

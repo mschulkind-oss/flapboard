@@ -262,6 +262,21 @@ type BoardData struct {
 	FilterURLs       BoardFilterURLs
 }
 
+// HasActiveFilter reports whether any board filter or search narrows the Concourse view.
+// The window selector is a display range, and the default "active" status is the
+// baseline view, so neither counts as a filter.
+func (d BoardData) HasActiveFilter() bool {
+	if s := strings.TrimSpace(d.SelectedStatus); s != "" && s != "active" {
+		return true
+	}
+	for _, v := range []string{d.SelectedProj, d.SelectedKind, d.SelectedPriority, d.SelectedSeverity, d.SelectedTopic, d.SelectedLabel, d.Query} {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // BoardFilterURLs holds precomputed base/clear URLs for clickable board filter chips.
 type BoardFilterURLs struct {
 	SetProject    string

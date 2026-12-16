@@ -349,6 +349,7 @@
                 <div class="fog-direct-row">
                   <button type="submit" class="btn btn-quiet fog-gh-create" id="fog-gh-create"{{if .ReadOnly}} disabled data-read-only="true"{{end}}>Create via gh</button>
                   {{if .GitHubStatus.GHUser}}<span class="fog-direct-note">as <strong>{{.GitHubStatus.GHUser}}</strong></span>{{end}}
+                  {{if .ReadOnly}}<p class="fog-direct-reassure">Disabled under <code>--read-only</code>. Ask the host to restart the hub without it: <code>flapboard serve</code></p>{{end}}
                 </div>
                 {{else if .GitHubStatus}}
                 <div class="fog-direct-row">
@@ -1037,7 +1038,7 @@
     <div class="outbox-inline-panel" aria-label="Pending External Outbox actions">
       {{if .ReadOnly}}
       <div class="outbox-readonly-notice" role="status">
-        <strong>Read-only mode:</strong> Outbox actions (Approve &amp; Post, Edit &amp; Post, Reject) are disabled.
+        <strong>Read-only mode:</strong> this hub was started with <code>--read-only</code>, so Outbox actions (Approve &amp; Post, Edit &amp; Post, Reject) are disabled. To act here, ask the host to restart it without <code>--read-only</code>: <span class="cmd-copy"><code>flapboard serve</code><button type="button" class="btn btn-quiet fog-copy-btn" data-copy="flapboard serve">Copy</button></span>
       </div>
       {{end}}
       <div class="outbox-actions">

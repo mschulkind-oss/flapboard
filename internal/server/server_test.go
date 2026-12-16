@@ -4523,3 +4523,25 @@ func TestWebUISecurityHeaders_OptInExternalImages(t *testing.T) {
 		t.Fatalf("Content-Security-Policy = %q, want substring %q", csp, want)
 	}
 }
+
+func TestWebBrandNewHubRootShowsFirstRunCard(t *testing.T) {
+	ts, _, _ := newTestServer(t, false)
+	defer ts.Close()
+
+	resp, err := ts.Client().Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	html := string(body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(html, `id="first-run"`) {
+		t.Fatalf("brand-new hub GET / should render the first-run card")
+	}
+	if strings.Contains(html, "clear-filters") {
+		t.Fatalf("brand-new hub GET / with default status must not offer Clear filters")
+	}
+}

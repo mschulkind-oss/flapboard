@@ -244,8 +244,15 @@
           </a>
           {{end}}
         {{else}}
-          <div class="empty">
-            No siding tickets match this filter. Log unadopted/external friction with <code>flapboard file --siding &lt;source&gt; --kind bug --title "..." --as project:&lt;repo&gt;/agent</code>.
+          <div class="empty siding-empty">
+            {{if or .Query (and .SelectedStatus (ne .SelectedStatus "open"))}}
+            <p>No siding tickets match this {{if .Query}}search{{else}}filter{{end}}.</p>
+            <p><a class="btn btn-muted clear-filters" href="/sidings{{if .SelectedSource}}?source={{.SelectedSource}}{{end}}">Clear {{if .Query}}search{{else}}filters{{end}}</a></p>
+            {{else}}
+            <p>{{if .SelectedSource}}No tickets from siding <strong>{{.SelectedSource}}</strong> yet.{{else}}No siding tickets yet.{{end}}</p>
+            <p class="muted">Sidings hold friction from projects you do not own. Filing is safe and reversible. Tickets stay on this shelf; you can file one upstream to GitHub from its ticket page when you choose.</p>
+            <p class="cmd-copy"><code>flapboard file --siding {{if .SelectedSource}}{{.SelectedSource}}{{else}}&lt;source&gt;{{end}} --kind bug --title "..." --as project:&lt;repo&gt;/agent</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard file --siding {{if .SelectedSource}}{{.SelectedSource}}{{else}}my-source{{end}} --kind bug --title &quot;...&quot; --as project:my-repo/agent">Copy</button></p>
+            {{end}}
           </div>
         {{end}}
       </section>
@@ -312,5 +319,17 @@
       });
     })();
   </script>
+<script>
+(function () {
+  document.querySelectorAll(".copy-cmd").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var text = btn.getAttribute("data-copy") || "";
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { btn.textContent = "Copied"; }, function () {});
+      }
+    });
+  });
+})();
+</script>
 </body>
 </html>

@@ -532,9 +532,23 @@
           </div>
           {{end}}
         {{else}}
-          <div class="empty">
-            No incoming tickets match the current filter.
+          {{if and (not .Sidebar.AdoptedProjects) (not .HasActiveFilter)}}
+          <div class="empty first-run-card" id="first-run">
+            <p class="first-run-title">Welcome to Flapboard. No lines are adopted yet.</p>
+            <p class="muted">Adopt a project to give it a line of its own, or file into a siding for a project you do not own. Copy a starter command:</p>
+            <p class="cmd-copy"><code>flapboard adopt my-project</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard adopt my-project">Copy</button></p>
+            <p class="cmd-copy"><code>flapboard file --siding my-tool --kind bug --title "..."</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard file --siding my-tool --kind bug --title &quot;...&quot;">Copy</button></p>
           </div>
+          {{else}}
+          <div class="empty">
+            {{if .HasActiveFilter}}
+            <p>No incoming tickets match the current filter.</p>
+            <p><a class="btn btn-muted clear-filters" href="/">Clear filters</a></p>
+            {{else}}
+            <p>No incoming tickets yet.</p>
+            {{end}}
+          </div>
+          {{end}}
         {{end}}
       </section>
 
@@ -1413,5 +1427,17 @@
       });
     })();
   </script>
+<script>
+(function () {
+  document.querySelectorAll(".copy-cmd").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var text = btn.getAttribute("data-copy") || "";
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { btn.textContent = "Copied"; }, function () {});
+      }
+    });
+  });
+})();
+</script>
 </body>
 </html>

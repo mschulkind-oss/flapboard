@@ -203,8 +203,10 @@
         </div>
         {{else}}
         <div class="empty surveys-empty">
-          <p>No {{if ne .SelectedStatus "all"}}{{.SelectedStatus}} {{end}}surveys found.</p>
-          <p class="muted">Launch a targeted fleet survey with: <code>flapboard survey --to-all --title "..."</code></p>
+          <p>No {{if ne .SelectedStatus "all"}}{{.SelectedStatus}} {{end}}surveys yet.</p>
+          <p class="muted">A survey asks one or more projects a question and collects their replies here. Launch one from the host or any agent:</p>
+          <p class="cmd-copy"><code>flapboard survey --to-all --title "..."</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard survey --to-all --title &quot;...&quot;">Copy</button></p>
+          <p class="muted">Target a single line with <code>flapboard survey --to &lt;slug&gt; --title "..."</code>.</p>
         </div>
         {{end}}
       </section>
@@ -249,5 +251,17 @@
       });
     })();
   </script>
+<script>
+(function () {
+  document.querySelectorAll(".copy-cmd").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var text = btn.getAttribute("data-copy") || "";
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { btn.textContent = "Copied"; }, function () {});
+      }
+    });
+  });
+})();
+</script>
 </body>
 </html>

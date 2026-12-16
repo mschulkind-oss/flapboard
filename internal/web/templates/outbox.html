@@ -127,13 +127,15 @@
 
         {{if not .HumanAuthenticated}}
         <div class="outbox-readonly-notice" role="status">
-          <strong>Human approval locked:</strong> Browser approvals require a host-signed session cookie. Run <code>flapboard auth browser</code> on the host to unlock approvals.
+          <strong>Human approval locked:</strong> Browser approvals need a host-signed session cookie, so this browser cannot approve yet. On the host, run <code>flapboard auth browser</code> and open the single-use link it prints.
+          <span class="cmd-copy"><code>flapboard auth browser</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard auth browser">Copy</button></span>
         </div>
         {{end}}
 
         {{if .ReadOnly}}
         <div class="outbox-readonly-notice" role="status">
-          <strong>Read-only mode:</strong> Outbound GitHub publishing and outbox actions (Approve &amp; Post, Edit &amp; Post, Reject, Admit, Approve Build) are disabled.
+          <strong>Read-only mode:</strong> Outbound GitHub publishing and outbox actions (Approve &amp; Post, Edit &amp; Post, Reject, Admit, Approve Build) are disabled because the hub was started with <code>--read-only</code>. To enable them, restart the hub on the host without that flag.
+          <span class="cmd-copy"><code>flapboard serve</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard serve">Copy</button></span>
         </div>
         {{end}}
 
@@ -403,14 +405,15 @@
         {{end}}
 
         {{if and (not .Items) (not .QuarantinedItems) (not .BuildApprovalItems) (not .SkipOutboxItems) (not .PolicyProposals) (not .PRActions)}}
-        <div class="empty-state">
-          <p class="muted">Outbox is clear. Items appear here when human approval is required:</p>
+        <div class="empty-state outbox-clear">
+          <p class="muted"><strong>Outbox is clear.</strong> Nothing is waiting for a human right now. Items appear here when human approval is required:</p>
           <ul class="muted">
             <li><strong>Gate 1 (Inbound Admit):</strong> Quarantined external GitHub issues or PRs from untrusted authors.</li>
             <li><strong>Gate 3 (Build Approval):</strong> Triaged external features, discussions, or ideas awaiting build authorization.</li>
             <li><strong>Gate 5/6 (Outbound Replies &amp; Issue Close):</strong> Draft public GitHub comments (<code>--public</code>) and completed tickets awaiting reply or issue close.</li>
             <li><strong>Policy Change Proposals:</strong> Agent-proposed policy updates awaiting human review.</li>
           </ul>
+          <p class="muted"><strong>Gates open only when external work needs a human decision.</strong> Nothing here is waiting right now. Check upstream readiness with <span class="cmd-copy"><code>flapboard github status</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard github status">Copy</button></span></p>
         </div>
         {{end}}
       </section>
@@ -438,6 +441,18 @@
       }
     })();
   </script>
+<script>
+(function () {
+  document.querySelectorAll(".copy-cmd").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var text = btn.getAttribute("data-copy") || "";
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { btn.textContent = "Copied"; }, function () {});
+      }
+    });
+  });
+})();
+</script>
 </body>
 </html>
 {{define "prActionCard"}}
