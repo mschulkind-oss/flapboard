@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
@@ -105,5 +106,40 @@ func TestGitHubPerSidingOptIn(t *testing.T) {
 	code, raw := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+otherTk.ID+"/upstream", tok, "human:matt", "", map[string]any{"approved_by": "human:matt"})
 	if code != http.StatusForbidden {
 		t.Fatalf("POST /upstream on non-opted siding = %d, want 403: %s", code, raw)
+	}
+
+	// Ticket pages evaluate per-siding opt-in for the viewed ticket's siding.
+	extTk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "ext-lib", Kind: "bug", Title: "Ext bug", Actor: "project:tillr/agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageFor := func(id string) string {
+		t.Helper()
+		resp, err := http.Get(ts.URL + "/tickets/" + id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	opted := pageFor(extTk.DisplayID())
+	if !strings.Contains(opted, ">Create via gh</button>") || strings.Contains(opted, "flapboard github enable --siding ext-lib") {
+		t.Fatalf("opted-in siding ticket should offer Create via gh")
+	}
+	if strings.Contains(opted, "Enable GitHub Upstream Feedback") || strings.Contains(opted, "/ui/github/enable") {
+		t.Fatalf("ticket page must not offer a Web UI github enable form")
+	}
+	notOpted := pageFor(otherTk.DisplayID())
+	if strings.Contains(notOpted, ">Create via gh</button>") {
+		t.Fatalf("non-opted siding ticket must not offer Create via gh")
+	}
+	for _, want := range []string{"flapboard github enable --siding other-lib", "Manual per-ticket filing only", `data-status-url="/v1/github/status?siding=other-lib"`, "Re-check"} {
+		if !strings.Contains(notOpted, want) {
+			t.Fatalf("non-opted siding ticket page missing %q", want)
+		}
 	}
 }

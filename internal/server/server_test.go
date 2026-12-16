@@ -3526,12 +3526,12 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 		t.Fatalf("POST /ui/sidings/ext-lib/repo = %d, want 303", repoResp.StatusCode)
 	}
 
-	// Now ticket page shows Review & Submit Upstream form, excluding internal comments by default.
+	// Now ticket page offers Create via gh in the File on GitHub panel, excluding internal comments by default.
 	revHTML := getHTML(t, ts.URL+"/tickets/"+sidingTk.DisplayID())
-	if !strings.Contains(revHTML, `Review &amp; Submit Upstream to <code>owner/ext-lib</code>`) || !strings.Contains(revHTML, "Approve &amp; Create GitHub Issue") {
-		t.Fatalf("ticket page missing Review & Submit Upstream form")
+	if !strings.Contains(revHTML, `value="owner/ext-lib"`) || !strings.Contains(revHTML, ">Create via gh</button>") || strings.Contains(revHTML, "Enable GitHub Upstream Feedback") {
+		t.Fatalf("ticket page missing Create via gh section")
 	}
-	taStart := strings.Index(revHTML, `<textarea id="upstream-body"`)
+	taStart := strings.Index(revHTML, `<textarea id="fog-body"`)
 	taEnd := strings.Index(revHTML[taStart:], `</textarea>`)
 	taContent := revHTML[taStart : taStart+taEnd]
 	if strings.Contains(taContent, "INTERNAL_AGENT_TRACE") {
@@ -3543,8 +3543,8 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 
 	// Read-only server disables Approve & Create GitHub Issue.
 	roRevHTML := getHTML(t, tsRO.URL+"/tickets/"+sidingTk.DisplayID())
-	if !strings.Contains(roRevHTML, `<button type="submit" class="btn btn-approve" disabled>Approve &amp; Create GitHub Issue</button>`) {
-		t.Fatalf("read-only ticket page should disable Approve & Create GitHub Issue")
+	if !strings.Contains(roRevHTML, `disabled data-read-only="true">Create via gh</button>`) {
+		t.Fatalf("read-only ticket page should disable Create via gh")
 	}
 
 	// End-to-end UI form submission to POST /v1/tickets/{id}/upstream.

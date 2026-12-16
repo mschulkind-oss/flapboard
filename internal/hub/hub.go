@@ -2289,6 +2289,9 @@ func (h *Hub) UpstreamTicket(ctx context.Context, ticketID string, in UpstreamTi
 	if repo == "" {
 		return model.Ticket{}, model.Comment{}, errors.New("target repository (owner/repo) is required")
 	}
+	if norm := model.NormalizeGitHubRepo(repo); norm != "" {
+		repo = norm
+	}
 	if !upstreamRepoRe.MatchString(repo) {
 		return model.Ticket{}, model.Comment{}, fmt.Errorf("invalid target repository %q (want owner/repo)", repo)
 	}

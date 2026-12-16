@@ -927,13 +927,16 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 
 	isSiding := (projSummary != nil && projSummary.EffectiveType() == model.BoardTypeExternal) || strings.EqualFold(t.Project, "flapboard-feedback")
 	sidingRepo := strings.TrimSpace(repo)
+	if norm := githubsync.NormalizeGitHubRepo(sidingRepo); norm != "" {
+		sidingRepo = norm
+	}
 	upstreamBody, upstreamComments := buildUpstreamPreview(t.Body, comments)
 	fallbackIssueURL := githubsync.PrefilledIssueURL(sidingRepo, t.Title, upstreamBody)
 	isOpen := t.Status == "open"
 	hasExtRef := t.ExternalRef != nil
 	ghReady := opts.GitHubStatus != nil && opts.GitHubStatus.Ready
 	showFileOnGitHub := isSiding && isOpen && !hasExtRef
-	canReviewUpstream := isSiding && isOpen && !hasExtRef && ghReady && sidingRepo != ""
+	canReviewUpstream := isSiding && isOpen && !hasExtRef && ghReady
 	syncIssuesOn := projSummary != nil && projSummary.GitHubSyncEnabled() && projSummary.Sync.GitHub.Issues
 	showUpstreamSyncTip := isSiding && t.IsGitHub() && !syncIssuesOn
 

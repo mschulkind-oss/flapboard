@@ -164,55 +164,6 @@
         </div>
         {{end}}
 
-        {{if .CanReviewUpstream}}
-        <section class="card upstream-review-card" aria-label="Review and Submit Upstream">
-          <div class="upstream-review-head">
-            <span class="upstream-pill">HUMAN REVIEW</span>
-            <h2>Review &amp; Submit Upstream to <code>{{.SidingRepo}}</code></h2>
-          </div>
-          {{if .ReadOnly}}
-          <div class="outbox-readonly-notice" role="status">
-            <strong>Read-only mode:</strong> Approve &amp; Create GitHub Issue is disabled.
-          </div>
-          {{end}}
-          <form method="post" action="/v1/tickets/{{.DisplayID}}/upstream" class="upstream-review-form">
-            <input type="hidden" name="approved_by" value="human">
-            <input type="hidden" name="redirect" value="/tickets/{{.DisplayID}}">
-            <div class="upstream-field">
-              <label for="upstream-repo">Target Repo</label>
-              <input id="upstream-repo" type="text" name="repo" value="{{.SidingRepo}}" class="upstream-input" required{{if .ReadOnly}} disabled{{end}}>
-            </div>
-            <div class="upstream-field">
-              <label for="upstream-title">Title</label>
-              <input id="upstream-title" type="text" name="title" value="{{.UpstreamTitle}}" class="upstream-input" required{{if .ReadOnly}} disabled{{end}}>
-            </div>
-            {{if .UpstreamComments}}
-            <div class="upstream-field">
-              <span class="upstream-field-label">Include Comments (internal notes excluded by default)</span>
-              <div class="upstream-comment-list">
-                {{range .UpstreamComments}}
-                <label class="upstream-comment-opt">
-                  <input type="checkbox" class="upstream-comment-toggle" data-comment-id="{{.ID}}" data-comment-author="{{.Author}}" data-comment-body="{{.Body}}"{{if .Selected}} checked{{end}}{{if $.ReadOnly}} disabled{{end}}>
-                  <span><strong>{{.ID}}</strong> ({{.Visibility}}{{if .Author}} · {{.Author}}{{end}})</span>
-                </label>
-                {{end}}
-              </div>
-            </div>
-            {{end}}
-            <div class="upstream-field">
-              <label for="upstream-body">Body</label>
-              <textarea id="upstream-body" name="body" rows="8" class="outbox-edit-textarea" data-base-body="{{.Ticket.Body}}"{{if .ReadOnly}} disabled{{end}}>{{.UpstreamBody}}</textarea>
-            </div>
-            <div class="upstream-review-actions">
-              <button type="submit" class="btn btn-approve"{{if .ReadOnly}} disabled{{end}}>Approve &amp; Create GitHub Issue</button>
-              {{if .FallbackIssueURL}}
-              <a href="{{.FallbackIssueURL}}" class="btn btn-muted" target="_blank" rel="noopener noreferrer">Open pre-filled issue in GitHub</a>
-              {{end}}
-            </div>
-          </form>
-        </section>
-        {{end}}
-
         {{if .SurveyStatus}}
         <section class="card survey-scorecard" aria-label="Survey responses">
           <div class="survey-scorecard-head">
@@ -351,11 +302,14 @@
           <details class="fog" id="file-on-github">
             <summary class="btn btn-muted fog-trigger">File on GitHub…</summary>
             <div class="fog-panel" id="fog-panel">
+              <form method="post" action="/v1/tickets/{{.DisplayID}}/upstream" class="fog-form" id="fog-form">
+              <input type="hidden" name="approved_by" value="human">
+              <input type="hidden" name="redirect" value="/tickets/{{.DisplayID}}">
               <p class="fog-lede">Opens a pre-filled new issue in your browser. Nothing is sent by Flapboard.</p>
               <label class="fog-field" for="fog-repo">Target repo</label>
-              <input id="fog-repo" type="text" class="upstream-input" value="{{.SidingRepo}}" placeholder="owner/repo" autocomplete="off">
+              <input id="fog-repo" type="text" name="repo" class="upstream-input" value="{{.SidingRepo}}" placeholder="owner/repo" autocomplete="off">
               <label class="fog-field" for="fog-title">Title</label>
-              <input id="fog-title" type="text" class="upstream-input" value="{{.UpstreamTitle}}" autocomplete="off">
+              <input id="fog-title" type="text" name="title" class="upstream-input" value="{{.UpstreamTitle}}" autocomplete="off">
               {{if .UpstreamComments}}
               <span class="fog-field">Include comments (internal notes excluded by default)</span>
               <div class="upstream-comment-list">
@@ -373,6 +327,34 @@
               <div class="fog-actions">
                 <a id="fog-open" class="btn btn-primary fog-open" target="_blank" rel="noopener noreferrer"{{if .FallbackIssueURL}} href="{{.FallbackIssueURL}}"{{else}} aria-disabled="true"{{end}}>Open pre-filled in GitHub ↗</a>
               </div>
+              <section class="fog-direct" aria-label="Create directly via host gh">
+                <p class="fog-direct-lede">Or create directly via host <code>gh</code> and link back to this ticket.</p>
+                {{if .CanReviewUpstream}}
+                <div class="fog-direct-row">
+                  <button type="submit" class="btn btn-quiet fog-gh-create" id="fog-gh-create"{{if .ReadOnly}} disabled data-read-only="true"{{end}}>Create via gh</button>
+                  {{if .GitHubStatus.GHUser}}<span class="fog-direct-note">as <strong>{{.GitHubStatus.GHUser}}</strong></span>{{end}}
+                </div>
+                {{else if .GitHubStatus}}
+                <div class="fog-direct-row">
+                  {{if not .GitHubStatus.GHInstalled}}
+                  <p class="fog-direct-step">Install the GitHub CLI on this host:</p>
+                  <div class="fog-cmd"><code>{{if .GitHubStatus.InstallHint}}{{.GitHubStatus.InstallHint}}{{else}}brew install gh{{end}}</code><button type="button" class="btn btn-quiet fog-copy-btn" data-copy="{{if .GitHubStatus.InstallHint}}{{.GitHubStatus.InstallHint}}{{else}}brew install gh{{end}}">Copy</button></div>
+                  {{else if not .GitHubStatus.GHAuthenticated}}
+                  <p class="fog-direct-step">Authenticate the GitHub CLI on this host:</p>
+                  <div class="fog-cmd"><code>gh auth login</code><button type="button" class="btn btn-quiet fog-copy-btn" data-copy="gh auth login">Copy</button></div>
+                  {{else}}
+                  <p class="fog-direct-step">Enable direct filing for this siding on the host:</p>
+                  <div class="fog-cmd"><code>flapboard github enable --siding {{.Ticket.Project}}</code><button type="button" class="btn btn-quiet fog-copy-btn" data-copy="flapboard github enable --siding {{.Ticket.Project}}">Copy</button></div>
+                  {{end}}
+                  <p class="fog-direct-reassure">Manual per-ticket filing only; does not enable GitHub sync.</p>
+                  <div class="fog-direct-recheck">
+                    <button type="button" class="btn btn-quiet github-recheck-btn" data-status-url="/v1/github/status?siding={{.Ticket.Project}}">Re-check</button>
+                    <span class="github-recheck-msg" role="status"></span>
+                  </div>
+                </div>
+                {{end}}
+              </section>
+              </form>
             </div>
           </details>
         </div>
@@ -875,7 +857,7 @@
             } else if (!st.gh_authenticated) {
               if (msg) msg.textContent = "Still waiting: run gh auth login";
             } else if (!st.upstream_enabled) {
-              if (msg) msg.textContent = "gh ready; enable github_upstream to continue";
+              if (msg) msg.textContent = "gh ready; run flapboard github enable --siding " + (st.siding || "<slug>") + " to continue";
             } else {
               window.location.reload();
             }
@@ -886,27 +868,14 @@
           }
         });
       });
-      const bodyEl = document.getElementById("upstream-body");
-      const toggles = document.querySelectorAll(".upstream-comment-toggle");
-      if (bodyEl && toggles.length > 0) {
-        toggles.forEach(function (cb) {
-          cb.addEventListener("change", function () {
-            const parts = [];
-            const base = (bodyEl.getAttribute("data-base-body") || "").trim();
-            if (base) parts.push(base);
-            toggles.forEach(function (item) {
-              if (!item.checked) return;
-              const id = item.getAttribute("data-comment-id") || "";
-              const author = item.getAttribute("data-comment-author") || "";
-              const cbody = (item.getAttribute("data-comment-body") || "").trim();
-              if (!cbody) return;
-              const label = author ? id + " · " + author : id;
-              parts.push("Comment (" + label + "):\n" + cbody);
-            });
-            bodyEl.value = parts.join("\n\n---\n\n");
-          });
+      document.querySelectorAll(".fog-copy-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const text = btn.getAttribute("data-copy") || "";
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () { btn.textContent = "Copied"; }, function () {});
+          }
         });
-      }
+      });
     })();
     (function () {
       var panel = document.getElementById("fog-panel");
@@ -943,6 +912,10 @@
           openEl.removeAttribute("href");
           openEl.setAttribute("aria-disabled", "true");
           hintEl.hidden = false;
+        }
+        var ghBtn = document.getElementById("fog-gh-create");
+        if (ghBtn && ghBtn.getAttribute("data-read-only") !== "true") {
+          ghBtn.disabled = !repo;
         }
       }
       repoEl.addEventListener("input", update);

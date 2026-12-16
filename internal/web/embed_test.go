@@ -661,16 +661,34 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 			ticket:   sidingTicket,
 			sums:     []model.ProjectSummary{sidingWithRepo},
 			st:       &githubsync.GitHubStatus{GHInstalled: false, InstallHint: "pacman -S github-cli / apt install gh"},
-			wants:    []string{`File on GitHub…`, `Open pre-filled in GitHub ↗`, `id="fog-open"`, "https://github.com/owner/ext-lib/issues/new?"},
-			forbids:  []string{"GITHUB UPSTREAM", "Setup required", "pacman -S github-cli", "Enable GitHub Upstream Feedback", "/ui/github/enable"},
+			wants:    []string{`File on GitHub…`, `Open pre-filled in GitHub ↗`, `id="fog-open"`, "https://github.com/owner/ext-lib/issues/new?", "pacman -S github-cli", "Manual per-ticket filing only; does not enable GitHub sync.", `data-status-url="/v1/github/status?siding=ext-lib"`, "Re-check"},
+			forbids:  []string{"GITHUB UPSTREAM", "Setup required", "Enable GitHub Upstream Feedback", "/ui/github/enable", "Create via gh"},
+		},
+		{
+			name:     "ticket_trigger_gh_unauthenticated",
+			renderer: rw,
+			ticket:   sidingTicket,
+			sums:     []model.ProjectSummary{sidingWithRepo},
+			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: false},
+			wants:    []string{`<code>gh auth login</code>`, `data-copy="gh auth login"`, "Manual per-ticket filing only", "Re-check"},
+			forbids:  []string{"Enable GitHub Upstream Feedback", "/ui/github/enable", "Create via gh"},
+		},
+		{
+			name:     "ticket_trigger_siding_not_enabled",
+			renderer: rw,
+			ticket:   sidingTicket,
+			sums:     []model.ProjectSummary{sidingWithRepo},
+			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: false},
+			wants:    []string{`flapboard github enable --siding ext-lib`, "Manual per-ticket filing only", "Re-check"},
+			forbids:  []string{"Enable GitHub Upstream Feedback", "/ui/github/enable", "Create via gh"},
 		},
 		{
 			name:     "ticket_trigger_readonly",
 			renderer: ro,
 			ticket:   sidingTicket,
 			sums:     []model.ProjectSummary{sidingWithRepo},
-			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: false, ReadOnly: true},
-			wants:    []string{`File on GitHub…`, `Open pre-filled in GitHub ↗`, "https://github.com/owner/ext-lib/issues/new?"},
+			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true, ReadOnly: true},
+			wants:    []string{`File on GitHub…`, `Open pre-filled in GitHub ↗`, "https://github.com/owner/ext-lib/issues/new?", `disabled data-read-only="true">Create via gh`, `name="repo"`},
 			forbids:  []string{"GITHUB UPSTREAM", "Setup required", "Enable GitHub Upstream Feedback"},
 		},
 		{
@@ -679,8 +697,8 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 			ticket:   sidingTicket,
 			sums:     []model.ProjectSummary{fullURLRepo},
 			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true},
-			wants:    []string{`File on GitHub…`, "https://github.com/owner/ext-lib/issues/new?"},
-			forbids:  []string{"GITHUB UPSTREAM", "Setup required"},
+			wants:    []string{`File on GitHub…`, "https://github.com/owner/ext-lib/issues/new?", `value="owner/ext-lib"`, "Create via gh"},
+			forbids:  []string{"GITHUB UPSTREAM", "Setup required", "Enable GitHub Upstream Feedback", "/ui/github/enable"},
 		},
 		{
 			name:     "ticket_trigger_missing_repo_hint",
@@ -688,7 +706,7 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 			ticket:   sidingNoRepoTicket,
 			sums:     []model.ProjectSummary{sidingNoRepo},
 			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true},
-			wants:    []string{`File on GitHub…`, "Enter owner/repo to open a pre-filled GitHub issue", `aria-disabled="true"`},
+			wants:    []string{`File on GitHub…`, "Enter owner/repo to open a pre-filled GitHub issue", `aria-disabled="true"`, "Create via gh"},
 			forbids:  []string{"GITHUB UPSTREAM", "Setup required", `href="https://github.com/`},
 		},
 		{
@@ -727,7 +745,7 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 		})
 	}
 
-	// 3. Review & Submit Upstream form: excludes internal comments by default, includes public comments, respects --read-only.
+	// 3. Direct gh section: excludes internal comments by default, includes public comments, respects --read-only.
 	comments := []model.Comment{
 		{ID: "c1", Author: "project:tillr/agent", Visibility: model.VisibilityInternal, Body: "SECRET_INTERNAL_AGENT_NOTE", CreatedAt: now},
 		{ID: "c2", Author: "project:tillr/agent", Visibility: "", Body: "DEFAULT_INTERNAL_NOTE", CreatedAt: now},
@@ -741,11 +759,11 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 	}
 	revRWHTML := revRW.String()
 	for _, want := range []string{
-		`Review &amp; Submit Upstream to <code>owner/ext-lib</code>`,
 		`action="/v1/tickets/EXT-LIB-1-crash-on-startup/upstream"`,
-		`name="repo" value="owner/ext-lib"`,
-		`name="title" value="Crash on startup"`,
-		`Approve &amp; Create GitHub Issue`,
+		`value="owner/ext-lib"`,
+		`value="Crash on startup"`,
+		`Create via gh`,
+		`as <strong>octocat</strong>`,
 		`Steps to reproduce the crash.`,
 		`PUBLIC_REPRO_COMMENT`,
 	} {
@@ -753,8 +771,14 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 			t.Errorf("review writable missing %q", want)
 		}
 	}
+	if strings.Contains(revRWHTML, "Review &amp; Submit Upstream") || strings.Contains(revRWHTML, "upstream-review-card") {
+		t.Errorf("inline upstream review card should be removed from ticket page")
+	}
 	// Verify internal comments are excluded from the textarea body by default.
-	taStart := strings.Index(revRWHTML, `<textarea id="upstream-body"`)
+	taStart := strings.Index(revRWHTML, `<textarea id="fog-body"`)
+	if taStart < 0 {
+		t.Fatalf("fog-body textarea missing")
+	}
 	taEnd := strings.Index(revRWHTML[taStart:], `</textarea>`)
 	taContent := revRWHTML[taStart : taStart+taEnd]
 	for _, secret := range []string{"SECRET_INTERNAL_AGENT_NOTE", "DEFAULT_INTERNAL_NOTE"} {
@@ -769,10 +793,20 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 	if err := ro.RenderTicketDetail(&revRO, sidingTicket, comments, []model.ProjectSummary{sidingWithRepo}, nil, TicketRenderOptions{GitHubStatus: readySt}); err != nil {
 		t.Fatalf("RenderTicketDetail review ro: %v", err)
 	}
-	if !strings.Contains(revRO.String(), `<button type="submit" class="btn btn-approve" disabled>Approve &amp; Create GitHub Issue</button>`) {
-		t.Errorf("read-only review form should disable Approve & Create GitHub Issue button")
+	roHTML := revRO.String()
+	if !strings.Contains(roHTML, `disabled data-read-only="true">Create via gh`) {
+		t.Errorf("read-only page should disable Create via gh button")
 	}
-
+	for _, field := range []string{`<input id="fog-repo" type="text" name="repo"`, `<input id="fog-title" type="text" name="title"`, `<textarea id="fog-body"`} {
+		i := strings.Index(roHTML, field)
+		if i < 0 {
+			t.Errorf("read-only page missing composer field %q", field)
+			continue
+		}
+		if end := strings.Index(roHTML[i:], ">"); end < 0 || strings.Contains(roHTML[i:i+end], "disabled") {
+			t.Errorf("read-only page must keep composer field active: %q", field)
+		}
+	}
 	// 4. Post-submission state: GITHUB #42 badge + Phase 1 sync.github tip.
 	upstreamedTicket := sidingTicket
 	upstreamedTicket.Status = "upstreamed"

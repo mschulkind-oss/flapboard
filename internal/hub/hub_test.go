@@ -2735,3 +2735,47 @@ func TestHubUpstreamTicketPerSidingOptIn(t *testing.T) {
 		t.Fatalf("updated = %+v", updated)
 	}
 }
+
+func TestHubUpstreamTicketNormalizesFullGitHubURLRepo(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir:       filepath.Join(dir, "store"),
+		DBPath:         filepath.Join(dir, "flapboard.db"),
+		GitHubUpstream: config.GitHubUpstreamConfig{Enabled: true},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "upstream-lib", Type: model.BoardTypeExternal, Repo: "owner/upstream-lib", Actor: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	var gotRepo string
+	h.SetIssueCreator(CreateIssueFunc(func(ctx context.Context, repo, title, body string) (IssueResult, error) {
+		gotRepo = repo
+		return IssueResult{Number: 7, URL: "https://github.com/" + repo + "/issues/7"}, nil
+	}))
+	for _, raw := range []string{"https://github.com/owner/fixed-lib.git", "github.com/owner/fixed-lib/"} {
+		gotRepo = ""
+		tk, _, err := h.CreateTicket(CreateTicketInput{Project: "upstream-lib", Kind: "bug", Title: "Crash " + raw, Body: "Steps", Actor: "project:tillr/agent"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := h.UpstreamTicket(context.Background(), tk.ID, UpstreamTicketInput{Repo: raw, ApprovedBy: "human:matt"}); err != nil {
+			t.Fatalf("UpstreamTicket(%q): %v", raw, err)
+		}
+		if gotRepo != "owner/fixed-lib" {
+			t.Fatalf("UpstreamTicket(%q) filed to %q, want owner/fixed-lib", raw, gotRepo)
+		}
+	}
+}

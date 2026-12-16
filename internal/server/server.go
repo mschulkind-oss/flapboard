@@ -2103,7 +2103,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 
 	var dbFlowDur time.Duration
 
-	ghStatus := s.probeGitHubStatus(r.Context(), "")
+	ghStatus := s.probeGitHubStatus(r.Context(), t.Project)
 
 	tRender := time.Now()
 	var buf bytes.Buffer

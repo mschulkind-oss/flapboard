@@ -3528,3 +3528,62 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   opacity: 0.6;
   pointer-events: none;
 }
+.fog-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin: 0;
+}
+.fog-direct {
+  margin-top: 0.7rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.fog-direct-lede,
+.fog-direct-step,
+.fog-direct-reassure,
+.fog-direct-note {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+.fog-direct-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  align-items: flex-start;
+}
+.fog-cmd {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  max-width: 100%;
+  padding: 0.3rem 0.4rem 0.3rem 0.6rem;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.fog-cmd code {
+  font-size: 0.8rem;
+  color: var(--text);
+  word-break: break-all;
+}
+.fog-copy-btn,
+.fog-direct-recheck .btn {
+  font-size: 0.78rem;
+  padding: 0.2rem 0.55rem;
+}
+.fog-direct-recheck {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.fog-gh-create:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
