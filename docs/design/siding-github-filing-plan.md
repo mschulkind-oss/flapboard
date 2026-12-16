@@ -3,14 +3,14 @@ status: accepted
 stage: DECIDED
 owner: mschulkind
 planning-actions: none
-next: "Execute Tasks sgf-1 through sgf-3 in order."
+next: "Execute Task sgf-3 (sgf-1 and sgf-2 are implemented in the tree)."
 depends-on:
   - ./siding-github-filing.md
 ---
 
-# Quiet, Ticket-Scoped GitHub Filing on Siding Tickets — Companion Build Plan
+# Quiet, Ticket-Scoped GitHub Filing on Siding Tickets: Companion Build Plan
 
-**Status:** 2026-12-16 — Ready to build against `main`.
+**Status:** 2026-12-16. Tasks `sgf-1` and `sgf-2` are implemented in the tree; Task `sgf-3` is ready to build.
 
 > **Precedence.** [`siding-github-filing.md`](./siding-github-filing.md) owns all behavioral decisions (D-SGF1 through D-SGF3). Every wire, CLI, route, and YAML change must remain additive and backwards-compatible across skewed client/server versions (`AGENTS.md`).
 
@@ -18,9 +18,22 @@ depends-on:
 
 ## 1. Scope and Build Order
 
-1. **`sgf-1`:** Normalize GitHub repo URLs (`https://github.com/owner/repo[.git]` -> `owner/repo`) in `PrefilledIssueURL` & siding repo handling, add additive `github_upstream.sidings` per-siding opt-in in `internal/config/`, wire per-siding readiness in `internal/hub/` & `GET /v1/github/status?siding=<slug>`, and add `--siding` flag to `flapboard github enable|disable`.
-2. **`sgf-2`:** Remove the uninvited `.upstream-banner` from `internal/web/templates/ticket.html` and add a quiet **`File on GitHub…`** trigger in the Ticket Info inspector (open, unlinked Siding tickets only) that expands a focused per-ticket panel with **`Open pre-filled in GitHub ↗`** as the primary live-updating browser action (works with zero setup and under `--read-only`).
-3. **`sgf-3`:** Remove the Web UI `Enable GitHub Upstream Feedback` host-config-mutation button; add the quiet secondary **"Or post directly via host `gh`"** section showing `Create via gh` when ready for this siding or a calm, copyable host/agent instruction (`flapboard github enable --siding <slug>`) + **Re-check** when not yet enabled, with full unit/template/server tests.
+1. **`sgf-1` (implemented):** `NormalizeGitHubRepo` and `PrefilledIssueURL` in `internal/sync/github/github.go`, additive `GitHubUpstreamConfig.Sidings` with `IsSidingEnabled`, `EnableGitHubUpstreamSiding`, and `DisableGitHubUpstreamSiding` in `internal/config/config.go`, per-siding `probeGitHubStatus` / `GET /v1/github/status?siding=<slug>` in `internal/server/server.go` and `internal/hub/hub.go`, and `--siding` on `flapboard github enable|disable` in `internal/cli/cli.go`.
+2. **`sgf-2` (implemented):** Removed `.upstream-banner` from `internal/web/templates/ticket.html` and added the collapsed-by-default `<details class="fog" id="file-on-github">` trigger and live-updating `Open pre-filled in GitHub ↗` composer in the Ticket Info inspector (`RenderTicketDetail` in `internal/web/embed.go`, `.file-on-github` / `.fog-panel` in `internal/web/static/style.css`).
+3. **`sgf-3` (remaining):** Wire `handleWebTicket` in `internal/server/server.go` to pass `t.Project` into `probeGitHubStatus`, remove the remaining inline `{{if .CanReviewUpstream}}` `.upstream-review-card` from `ticket.html`, and add the quiet secondary **"Or create directly via host `gh` and link back to this ticket"** section inside `#fog-panel` (showing `Create via gh` when ready for this siding, or calm copyable host/agent instructions plus `Re-check` querying `/v1/github/status?siding={{.Ticket.Project}}`), with full unit/template/server tests.
+
+## 2. File Map, Reuse, and Traps for `sgf-3`
+
+- **Files to edit in `sgf-3`:**
+  - `internal/server/server.go` (`handleWebTicket`): currently calls `s.probeGitHubStatus(r.Context(), "")`; update to `s.probeGitHubStatus(r.Context(), t.Project)` so `GitHubStatus.UpstreamEnabled` and `GitHubStatus.Ready` evaluate per-siding opt-in for the viewed ticket's siding.
+  - `internal/web/embed.go` (`TicketPageData`, `RenderTicketDetail`): normalize `SidingRepo` via `githubsync.NormalizeGitHubRepo` when valid so `#fog-repo` pre-fills canonical `owner/repo` even when `project.yaml` stores a full GitHub URL (keeping raw trimmed `repo` if invalid); expose whether direct `gh` creation is ready for this siding inside `#fog-panel`.
+  - `internal/web/templates/ticket.html`: remove the inline `{{if .CanReviewUpstream}}` `.upstream-review-card` between the ticket body and Discussion; inside `#fog-panel` (below `.fog-actions`), add the secondary direct-`gh` section with `Create via gh` (submitting to `POST /v1/tickets/{{.DisplayID}}/upstream` with the current `#fog-repo`, `#fog-title`, and `#fog-body`, disabled under `--read-only`) when ready, or calm copyable host/agent commands (`flapboard github enable --siding {{.Ticket.Project}}`, `gh auth login`, or `brew install gh`) with reassurance (*"Manual per-ticket filing only; does not enable GitHub sync"*) and a `.github-recheck-btn` querying `/v1/github/status?siding={{.Ticket.Project}}`.
+  - `internal/web/static/style.css`: style the secondary `gh` section, copyable command snippet, and `Re-check` controls cleanly in both Dark and `[data-theme="light"]` modes (reusing `.btn-quiet` and `.fog-*` tokens) without amber alarm styling.
+  - `internal/web/embed_test.go` (`TestRenderExternalAndTicketUpstreamHappyPath`), `internal/server/server_test.go`, and `internal/server/github_siding_test.go`: update ticket-detail assertions and add per-siding Web UI tests.
+- **Traps (do not break):**
+  - Do **not** delete `.upstream-banner-actions` or `.upstream-inline-form` from `internal/web/static/style.css`: `external.html` (`/sidings`) and `feedback.html` (`/feedback`) still use them and are out of scope.
+  - Do **not** remove `POST /ui/github/enable` or `POST /ui/sidings/{slug}/repo` on the server (`internal/server/server.go`): keep them intact for backwards compatibility and existing `/sidings`, `/feedback`, and `internal/server/human_auth_test.go` coverage.
+  - Do **not** alter `external_*` subtests in `internal/web/embed_test.go` or `/sidings` / `/feedback` tests in `internal/server/server_test.go`.
 
 ---
 
@@ -67,10 +80,12 @@ depends-on:
 - **Seat:** build
 - **Waits on questions:** none
 - **Settled (do not re-open):**
-  - Remove the `Enable GitHub Upstream Feedback` Web UI submit form/button from `internal/web/templates/ticket.html` so clicking in the browser never silently mutates host `config.yaml`. (Keep `POST /ui/github/enable` route intact on the server for backwards compatibility per Safe Client/Server Transitions.)
-  - Below/beside the primary **`Open pre-filled in GitHub ↗`** action inside the expanded `File on GitHub…` panel, add a quiet secondary section: **Or create directly via host `gh` and link back to this ticket**.
-  - When `gh` is installed, authenticated, and enabled for this siding (per `sgf-1`): render **`Create via gh`** (mentioning the authenticated GitHub user, disabled under `--read-only`).
-  - When `gh` is not installed, not authenticated, or not enabled for this siding: render a calm, copyable host/agent instruction (for example `flapboard github enable --siding <slug>`, `gh auth login`, or `brew install gh`) with plain reassurance (*"Manual per-ticket filing only — does not enable GitHub sync"*) and a quiet **Re-check** button querying `/v1/github/status?siding=<slug>`.
+  - In `internal/server/server.go` (`handleWebTicket`), pass `t.Project` to `s.probeGitHubStatus(r.Context(), t.Project)` (instead of `""`) so `GitHubStatus.UpstreamEnabled` and `GitHubStatus.Ready` reflect per-siding opt-in for the viewed ticket's siding.
+  - Remove the remaining inline `{{if .CanReviewUpstream}}` `.upstream-review-card` from between the ticket body and Discussion in `internal/web/templates/ticket.html`, and ensure no `Enable GitHub Upstream Feedback` Web UI submit form/button appears in `ticket.html` so clicking in the browser never silently mutates host `config.yaml`. (Keep `POST /ui/github/enable` route intact on the server for backwards compatibility per Safe Client/Server Transitions.)
+  - In `internal/web/embed.go` (`RenderTicketDetail`), normalize `SidingRepo` via `githubsync.NormalizeGitHubRepo` when valid so `#fog-repo` pre-fills canonical `owner/repo` even when `project.yaml` stores a full GitHub URL.
+  - Below/beside the primary **`Open pre-filled in GitHub ↗`** action inside the expanded `File on GitHub…` panel (`#fog-panel`), add a quiet secondary section: **Or create directly via host `gh` and link back to this ticket**.
+  - When `gh` is installed, authenticated, and enabled for this siding (per `sgf-1`): render **`Create via gh`** (mentioning the authenticated GitHub user, submitting the current `#fog-repo`, `#fog-title`, and `#fog-body` to `POST /v1/tickets/{{.DisplayID}}/upstream`, disabled under `--read-only`).
+  - When `gh` is not installed, not authenticated, or not enabled for this siding: render a calm, copyable host/agent instruction (for example `flapboard github enable --siding <slug>`, `gh auth login`, or `brew install gh`) with plain reassurance (*"Manual per-ticket filing only; does not enable GitHub sync"*) and a quiet **Re-check** button querying `/v1/github/status?siding=<slug>`.
   - Style in both Softened Dark and Warm Limestone Light modes in `internal/web/static/style.css` without amber alarm styling.
 - **Tests first:** Template & server tests in `internal/web/embed_test.go` and `internal/server/server_test.go` verifying: no `Enable GitHub Upstream Feedback` button or `/ui/github/enable` form in rendered ticket HTML, copyable `flapboard github enable --siding <slug>` instruction shown when siding is not opted in, `Create via gh` shown when siding *is* opted in, and `--read-only` disables `Create via gh` while keeping `Open pre-filled in GitHub` active.
 - **Criteria:**
