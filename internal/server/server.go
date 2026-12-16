@@ -2012,7 +2012,7 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 	s.fillCommentCounts(rows)
 	bt, _ := model.LookupBoardType(model.BoardTypeExternal)
 	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
-	ghStatus := s.probeGitHubStatus(r.Context())
+	ghStatus := s.probeGitHubStatus(r.Context(), "")
 
 	var selectedSidingRepo string
 	var missingRepoSidings []model.ProjectSummary
@@ -2103,7 +2103,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 
 	var dbFlowDur time.Duration
 
-	ghStatus := s.probeGitHubStatus(r.Context())
+	ghStatus := s.probeGitHubStatus(r.Context(), "")
 
 	tRender := time.Now()
 	var buf bytes.Buffer
@@ -2536,13 +2536,18 @@ type ghProbeCache struct {
 	st       githubsync.GitHubStatus
 }
 
-func (s *Server) probeGitHubStatus(ctx context.Context) githubsync.GitHubStatus {
+// probeGitHubStatus reports gh readiness. A non-empty siding evaluates upstream opt-in for that
+// siding (legacy global enabled or siding membership); an empty siding keeps the global check.
+func (s *Server) probeGitHubStatus(ctx context.Context, siding string) githubsync.GitHubStatus {
 	runner := s.opts.GitHubRunner
 	if runner == nil {
 		runner = githubsync.ExecRunner{}
 	}
 	cfg := s.hub.Config()
 	enabled := cfg != nil && cfg.GitHubUpstream.Enabled
+	if siding != "" {
+		enabled = cfg != nil && cfg.GitHubUpstream.IsSidingEnabled(siding)
+	}
 
 	c := &s.ghProbe
 	c.mu.Lock()
@@ -2568,7 +2573,13 @@ func withRateLimit(st githubsync.GitHubStatus) githubsync.GitHubStatus {
 }
 
 func (s *Server) handleGitHubStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.probeGitHubStatus(r.Context()))
+	siding := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("siding")))
+	st := s.probeGitHubStatus(r.Context(), siding)
+	st.Siding = siding
+	if cfg := s.hub.Config(); cfg != nil {
+		st.EnabledSidings = append([]string(nil), cfg.GitHubUpstream.Sidings...)
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleUpstreamTicket(w http.ResponseWriter, r *http.Request) {
@@ -2769,7 +2780,7 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWebFeedback(w http.ResponseWriter, r *http.Request) {
 	cfg := s.hub.Config()
 	allowSelf := cfg == nil || cfg.GitHubUpstream.EffectiveAllowSelfFeedback()
-	ghStatus := s.probeGitHubStatus(r.Context())
+	ghStatus := s.probeGitHubStatus(r.Context(), "")
 
 	allSummaries, _ := s.hub.ListProjectSummaries()
 	var managedSummaries []model.ProjectSummary

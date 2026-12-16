@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -304,8 +305,32 @@ func (c GitHubOrgConfig) Validate() error {
 // GitHubUpstreamConfig configures optional human-gated GitHub issue creation from Sidings.
 // Disabled by default (enabled: false).
 type GitHubUpstreamConfig struct {
-	Enabled           bool  `yaml:"enabled,omitempty"`
-	AllowSelfFeedback *bool `yaml:"allow_self_feedback,omitempty"`
+	Enabled           bool     `yaml:"enabled,omitempty"`
+	Sidings           []string `yaml:"sidings,omitempty" json:"sidings,omitempty"`
+	AllowSelfFeedback *bool    `yaml:"allow_self_feedback,omitempty"`
+}
+
+// IsSidingEnabled reports whether GitHub upstream filing is opted in for slug. It is true
+// when the legacy global github_upstream.enabled is true, or when slug is a member of
+// sidings (compared case-insensitively after trimming).
+func (g GitHubUpstreamConfig) IsSidingEnabled(slug string) bool {
+	if g.Enabled {
+		return true
+	}
+	want := normalizeSidingKey(slug)
+	if want == "" {
+		return false
+	}
+	for _, s := range g.Sidings {
+		if normalizeSidingKey(s) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeSidingKey(slug string) string {
+	return strings.ToLower(strings.TrimSpace(slug))
 }
 
 // EffectiveAllowSelfFeedback reports whether self-feedback to Flapboard is allowed (default true).
@@ -779,6 +804,56 @@ func Load(configPath string) (*Config, error) {
 // via temp-file + rename (0600) while preserving existing fields and comments, then
 // reloads and returns the updated Config.
 func EnableGitHubUpstream(configPath string) (*Config, error) {
+	return editGitHubUpstream(configPath, func(gu *yaml.Node) error {
+		setYAMLScalar(gu, "enabled", "!!bool", "true")
+		return nil
+	})
+}
+
+// DisableGitHubUpstream atomically sets github_upstream.enabled: false in configPath,
+// preserving every other key. Per-siding opt-ins in github_upstream.sidings are untouched.
+func DisableGitHubUpstream(configPath string) (*Config, error) {
+	return editGitHubUpstream(configPath, func(gu *yaml.Node) error {
+		setYAMLScalar(gu, "enabled", "!!bool", "false")
+		return nil
+	})
+}
+
+// EnableGitHubUpstreamSiding atomically adds slug to github_upstream.sidings in configPath.
+// Adding a slug that is already present is a no-op.
+func EnableGitHubUpstreamSiding(configPath, slug string) (*Config, error) {
+	key, err := normalizeSidingSlug(slug)
+	if err != nil {
+		return nil, err
+	}
+	return editGitHubUpstream(configPath, func(gu *yaml.Node) error {
+		return addSidingYAML(gu, key)
+	})
+}
+
+// DisableGitHubUpstreamSiding atomically removes slug from github_upstream.sidings in configPath.
+// It does not change the legacy global github_upstream.enabled flag.
+func DisableGitHubUpstreamSiding(configPath, slug string) (*Config, error) {
+	key, err := normalizeSidingSlug(slug)
+	if err != nil {
+		return nil, err
+	}
+	return editGitHubUpstream(configPath, func(gu *yaml.Node) error {
+		return removeSidingYAML(gu, key)
+	})
+}
+
+func normalizeSidingSlug(slug string) (string, error) {
+	key := normalizeSidingKey(slug)
+	if err := model.ValidateProjectSlug(key); err != nil {
+		return "", fmt.Errorf("invalid siding slug %q: %w", slug, err)
+	}
+	return key, nil
+}
+
+// editGitHubUpstream loads configPath as a YAML document, applies edit to its
+// github_upstream mapping (creating it when absent), and atomically rewrites the file.
+func editGitHubUpstream(configPath string, edit func(gu *yaml.Node) error) (*Config, error) {
 	if configPath == "" {
 		var err error
 		configPath, err = DefaultConfigPath()
@@ -839,23 +914,8 @@ func EnableGitHubUpstream(configPath string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: github_upstream must be a mapping", configPath)
 	}
 
-	updated := false
-	for i := 0; i+1 < len(guNode.Content); i += 2 {
-		if guNode.Content[i].Value == "enabled" {
-			val := guNode.Content[i+1]
-			val.Kind = yaml.ScalarNode
-			val.Tag = "!!bool"
-			val.Value = "true"
-			val.Style = 0
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		guNode.Content = append(guNode.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "enabled"},
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"},
-		)
+	if err := edit(guNode); err != nil {
+		return nil, fmt.Errorf("update github_upstream in %s: %w", configPath, err)
 	}
 
 	var buf bytes.Buffer
@@ -872,6 +932,86 @@ func EnableGitHubUpstream(configPath string) (*Config, error) {
 		return nil, fmt.Errorf("write config %s: %w", configPath, err)
 	}
 	return Load(configPath)
+}
+
+// setYAMLScalar sets mapping key to a scalar value, appending the key when absent.
+func setYAMLScalar(m *yaml.Node, key, tag, value string) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			val := m.Content[i+1]
+			val.Kind = yaml.ScalarNode
+			val.Tag = tag
+			val.Value = value
+			val.Style = 0
+			return
+		}
+	}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value},
+	)
+}
+
+// sidingsSeqYAML returns the sidings sequence node in m, creating it when absent or null.
+func sidingsSeqYAML(m *yaml.Node) (*yaml.Node, error) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value != "sidings" {
+			continue
+		}
+		val := m.Content[i+1]
+		if val.Kind == yaml.ScalarNode && val.Tag == "!!null" {
+			val.Kind = yaml.SequenceNode
+			val.Tag = "!!seq"
+			val.Value = ""
+			val.Content = nil
+		}
+		if val.Kind != yaml.SequenceNode {
+			return nil, errors.New("sidings must be a sequence")
+		}
+		return val, nil
+	}
+	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	m.Content = append(m.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "sidings"}, seq)
+	return seq, nil
+}
+
+func addSidingYAML(m *yaml.Node, key string) error {
+	seq, err := sidingsSeqYAML(m)
+	if err != nil {
+		return err
+	}
+	for _, item := range seq.Content {
+		if normalizeSidingKey(item.Value) == key {
+			return nil
+		}
+	}
+	seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key})
+	return nil
+}
+
+func removeSidingYAML(m *yaml.Node, key string) error {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value != "sidings" {
+			continue
+		}
+		seq, err := sidingsSeqYAML(m)
+		if err != nil {
+			return err
+		}
+		kept := seq.Content[:0]
+		for _, item := range seq.Content {
+			if normalizeSidingKey(item.Value) != key {
+				kept = append(kept, item)
+			}
+		}
+		seq.Content = kept
+		if len(kept) == 0 {
+			// Drop an emptied list so the file keeps no stray `sidings: []`.
+			m.Content = append(m.Content[:i], m.Content[i+2:]...)
+		}
+		return nil
+	}
+	return nil
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

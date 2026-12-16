@@ -1656,6 +1656,10 @@ type GitHubStatus struct {
 	UpstreamEnabled bool   `json:"upstream_enabled"`
 	Ready           bool   `json:"ready"`
 	ReadOnly        bool   `json:"read_only"`
+	// Siding is the siding slug readiness was evaluated for, when the request named one.
+	Siding string `json:"siding,omitempty"`
+	// EnabledSidings lists the sidings opted in via github_upstream.sidings.
+	EnabledSidings []string `json:"enabled_sidings,omitempty"`
 	// RateLimit is always present: the poller's request counts, whether the quota is known,
 	// and the sync loop's heartbeat, so a quiet poller is never mistaken for a dead one.
 	RateLimit *RateLimitState `json:"rate_limit,omitempty"`
@@ -1807,8 +1811,8 @@ func parseCreatedIssueURL(repo string, out []byte) (IssueResult, error) {
 // PrefilledIssueURL returns a pre-filled GitHub new-issue URL for zero-dead-end browser fallback,
 // or "" if repo is not a valid owner/repo slug.
 func PrefilledIssueURL(repo, title, body string) string {
-	repo = strings.TrimSpace(repo)
-	if !repoRe.MatchString(repo) {
+	repo = NormalizeGitHubRepo(repo)
+	if repo == "" {
 		return ""
 	}
 	q := url.Values{}
@@ -1823,4 +1827,36 @@ func PrefilledIssueURL(repo, title, body string) string {
 		u += "?" + enc
 	}
 	return u
+}
+
+// NormalizeGitHubRepo returns the canonical owner/repo for raw, accepting owner/repo,
+// github.com/owner/repo, https?://github.com/owner/repo, and trailing "/" or ".git"
+// variants. It returns "" when raw does not name a valid owner/repo.
+func NormalizeGitHubRepo(raw string) string {
+	s := strings.TrimSpace(raw)
+	scheme := false
+	for _, prefix := range []string{"https://", "http://"} {
+		if strings.HasPrefix(strings.ToLower(s), prefix) {
+			s = s[len(prefix):]
+			scheme = true
+			break
+		}
+	}
+	switch {
+	case strings.HasPrefix(strings.ToLower(s), "github.com/"):
+		s = s[len("github.com/"):]
+	case scheme:
+		// A URL must point at github.com; any other host is not a GitHub repo.
+		return ""
+	case strings.Contains(strings.SplitN(s, "/", 2)[0], "."):
+		// GitHub owner names never contain dots, so a dotted first segment names another host.
+		return ""
+	}
+	s = strings.TrimRight(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.TrimRight(s, "/")
+	if !repoRe.MatchString(s) {
+		return ""
+	}
+	return s
 }

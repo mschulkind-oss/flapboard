@@ -1001,7 +1001,7 @@ func TestGitHubStatusProbeIsCachedSoPageLoadsDoNotSpendAPIQuota(t *testing.T) {
 	}
 	defer func() { _ = srv.Close() }()
 	for i := 0; i < 5; i++ {
-		st := srv.probeGitHubStatus(context.Background())
+		st := srv.probeGitHubStatus(context.Background(), "")
 		if !st.GHAuthenticated || st.GHUser != "octocat" {
 			t.Fatalf("probe %d = %+v", i, st)
 		}

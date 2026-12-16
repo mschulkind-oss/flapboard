@@ -2678,3 +2678,60 @@ func TestAddComment_BroadcastDoesNotAutoWatchAndSetsParentAuthor(t *testing.T) {
 		t.Fatal("timed out waiting for comment.created event")
 	}
 }
+
+// TestHubUpstreamTicketPerSidingOptIn checks that a siding listed in github_upstream.sidings
+// may file upstream while the legacy global flag stays off, and other sidings stay refused.
+func TestHubUpstreamTicketPerSidingOptIn(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	for _, slug := range []string{"pi", "podman"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, Type: model.BoardTypeExternal, Repo: "owner/" + slug, Actor: "human"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	piTk, _, err := h.CreateTicket(CreateTicketInput{Project: "pi", Kind: "bug", Title: "Crash", Actor: "project:tillr/agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	podTk, _, err := h.CreateTicket(CreateTicketInput{Project: "podman", Kind: "bug", Title: "Crash", Actor: "project:tillr/agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.SetIssueCreator(CreateIssueFunc(func(ctx context.Context, repo, title, body string) (IssueResult, error) {
+		return IssueResult{Number: 7, URL: fmt.Sprintf("https://github.com/%s/issues/7", repo), Key: repo + "#7"}, nil
+	}))
+	h.SetConfig(&config.Config{
+		StoreDir:       cfg.StoreDir,
+		DBPath:         cfg.DBPath,
+		GitHubUpstream: config.GitHubUpstreamConfig{Sidings: []string{" PI "}},
+	})
+
+	if _, _, err := h.UpstreamTicket(context.Background(), podTk.ID, UpstreamTicketInput{ApprovedBy: "human:matt"}); !errors.Is(err, ErrUpstreamDisabled) {
+		t.Fatalf("non-opted siding err = %v, want ErrUpstreamDisabled", err)
+	}
+	updated, _, err := h.UpstreamTicket(context.Background(), piTk.ID, UpstreamTicketInput{ApprovedBy: "human:matt"})
+	if err != nil {
+		t.Fatalf("opted-in siding UpstreamTicket: %v", err)
+	}
+	if updated.Status != "upstreamed" || updated.ExternalRef == nil || updated.ExternalRef.Key != "owner/pi#7" {
+		t.Fatalf("updated = %+v", updated)
+	}
+}

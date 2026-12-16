@@ -549,7 +549,7 @@ var githubProbeRunner githubsync.Runner = githubsync.ExecRunner{}
 
 func cmdGithub(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stdout, "usage: flapboard github <status|enable> [flags]")
+		_, _ = fmt.Fprintln(stdout, "usage: flapboard github <status|enable|disable> [flags]")
 		return nil
 	}
 	sub := args[0]
@@ -559,11 +559,13 @@ func cmdGithub(args []string, stdout, stderr io.Writer) error {
 		return cmdGithubStatus(rest, stdout, stderr)
 	case "enable":
 		return cmdGithubEnable(rest, stdout, stderr)
+	case "disable":
+		return cmdGithubSet(false, rest, stdout, stderr)
 	case "help", "-h", "--help":
-		_, _ = fmt.Fprintln(stdout, "usage: flapboard github <status|enable> [flags]")
+		_, _ = fmt.Fprintln(stdout, "usage: flapboard github <status|enable|disable> [flags]")
 		return nil
 	default:
-		return fmt.Errorf("unknown github subcommand %q (expected status or enable)", sub)
+		return fmt.Errorf("unknown github subcommand %q (expected status, enable, or disable)", sub)
 	}
 }
 
@@ -659,9 +661,21 @@ func cmdGithubStatus(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdGithubEnable(args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("github enable", flag.ContinueOnError)
+	return cmdGithubSet(true, args, stdout, stderr)
+}
+
+// cmdGithubSet enables or disables GitHub upstream filing. Without --siding it toggles the
+// legacy global github_upstream.enabled; with --siding <slug> it adds or removes that siding
+// in github_upstream.sidings and leaves the global flag untouched.
+func cmdGithubSet(enable bool, args []string, stdout, stderr io.Writer) error {
+	name := "github disable"
+	if enable {
+		name = "github enable"
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to config.yaml")
+	siding := fs.String("siding", "", "limit the change to one siding slug (github_upstream.sidings)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -674,12 +688,28 @@ func cmdGithubEnable(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
-	cfg, err := config.EnableGitHubUpstream(resolvedCfg)
+	slug := strings.TrimSpace(*siding)
+	var cfg *config.Config
+	var err error
+	switch {
+	case slug != "" && enable:
+		cfg, err = config.EnableGitHubUpstreamSiding(resolvedCfg, slug)
+	case slug != "":
+		cfg, err = config.DisableGitHubUpstreamSiding(resolvedCfg, slug)
+	case enable:
+		cfg, err = config.EnableGitHubUpstream(resolvedCfg)
+	default:
+		cfg, err = config.DisableGitHubUpstream(resolvedCfg)
+	}
 	if err != nil {
 		return err
 	}
 	if *jsonOut {
 		return writeIndentedJSON(stdout, cfg.GitHubUpstream)
+	}
+	if slug != "" {
+		_, _ = fmt.Fprintf(stdout, "github_upstream.sidings: %v (siding %s enabled: %v, updated %s)\n", cfg.GitHubUpstream.Sidings, slug, cfg.GitHubUpstream.IsSidingEnabled(slug), resolvedCfg)
+		return nil
 	}
 	_, _ = fmt.Fprintf(stdout, "github_upstream.enabled: %v (updated %s)\n", cfg.GitHubUpstream.Enabled, resolvedCfg)
 	return nil

@@ -2207,7 +2207,7 @@ func (h *Hub) ListSurveyFollowups(surveyID string) ([]model.Ticket, error) {
 // canonical Markdown before updating SQLite and publishing SSE events.
 func (h *Hub) UpstreamTicket(ctx context.Context, ticketID string, in UpstreamTicketInput) (model.Ticket, model.Comment, error) {
 	cfg := h.Config()
-	if cfg == nil || !cfg.GitHubUpstream.Enabled {
+	if cfg == nil || (!cfg.GitHubUpstream.Enabled && len(cfg.GitHubUpstream.Sidings) == 0) {
 		return model.Ticket{}, model.Comment{}, ErrUpstreamDisabled
 	}
 	approvedBy := strings.TrimSpace(in.ApprovedBy)
@@ -2237,6 +2237,9 @@ func (h *Hub) UpstreamTicket(ctx context.Context, ticketID string, in UpstreamTi
 	proj, err := h.store.GetProject(existing.Project)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
+	}
+	if !cfg.GitHubUpstream.IsSidingEnabled(existing.Project) {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: github_upstream is not enabled for siding %q", ErrUpstreamDisabled, existing.Project)
 	}
 	if existing.Project == SelfFeedbackProject && !cfg.GitHubUpstream.EffectiveAllowSelfFeedback() {
 		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: self-feedback upstreaming is disabled", ErrUpstreamNotEligible)
