@@ -9,7 +9,7 @@ depends-on: ticket-dependency-graphs.md
 
 # Policy enforcement and ticket dependency graphs
 
-**Status:** 2026-12-16. Implementation authorized. Use the [graph design](ticket-dependency-graphs.md), [action defaults](policy-and-external-lifecycle.md#authorize-actions-not-awareness) and [sharing rules](scoped-docs-and-roadmaps.md#public-sources-and-approved-private-versions). Designer note (owner may overturn): `tg-1` is split into three surface-focused tasks (`tg-1`, `tg-1b`, `tg-1c`) so each fits a single `build` seat cleanly.
+**Status:** 2026-12-16. Implementation authorized. Use the [graph design](ticket-dependency-graphs.md), [action defaults](policy-and-external-lifecycle.md#authorize-actions-not-awareness) and [sharing rules](scoped-docs-and-roadmaps.md#public-sources-and-approved-private-versions). Designer note (owner may overturn): `tg-1a` is split into three surface-focused tasks (`tg-1a`, `tg-1b`, `tg-1c`) so each fits a single `build` seat cleanly.
 
 **Needs your ruling:** None.
 
@@ -21,11 +21,11 @@ Fences list exact repository-relative files, including planned new files, not di
 
 ## Tasks
 
-### Task tg-1: Apply read and discovery decisions to existing surfaces
+### Task tg-1a: Apply read and discovery decisions to existing surfaces
 
 - **After:** none
 - **Seat:** build
-- **Scope (Part 1 of 3 — primitives and policy/explain surface):** Build the visibility resolution, authoritative request/web principal derivation, `readGate` evaluator/sanitizer, `GET /v1/policy/explain` gating, and allowlist-aware SQLite/Hub aggregation primitives that `tg-1b` (existing HTTP/SSE API routes), `tg-1c` (existing Web UI and `/ui/events`), and `dr-4` (new roadmap/docs routes) all call. Do not implement new roadmap routes here; no separate export endpoint exists today (all JSON/HTML ticket, search, project, and event representations are covered across `tg-1`, `tg-1b`, and `tg-1c`).
+- **Scope (Part 1 of 3 — primitives and policy/explain surface):** Build the visibility resolution, authoritative request/web principal derivation, `readGate` evaluator/sanitizer, `GET /v1/policy/explain` gating, and allowlist-aware SQLite/Hub aggregation primitives that `tg-1b` (existing HTTP/SSE API routes), `tg-1c` (existing Web UI and `/ui/events`), and `dr-4` (new roadmap/docs routes) all call. Do not implement new roadmap routes here; no separate export endpoint exists today (all JSON/HTML ticket, search, project, and event representations are covered across `tg-1a`, `tg-1b`, and `tg-1c`).
 - **Designer decisions (owner may overturn):**
   - **Additive `Project.Visibility`:** Add optional `Visibility string` (`yaml:"visibility,omitempty" json:"visibility,omitempty"`) on `model.Project` with `(p Project) EffectiveVisibility() string` returning `NormalizeVisibility(p.Visibility)` when set, else `p.Docs.EffectiveDefaultVisibility()` when `p.Docs != nil && strings.TrimSpace(p.Docs.DefaultVisibility) != ""`, else failing closed to `model.VisibilityPrivate` (`OQ-DR1`). Unconfigured projects and `inbox` remain fail-closed `private` for cross-project callers while hub-level principals (`HumanPrincipal`, unscoped `PrincipalHub`, `PrincipalPoller`) and owning projects retain access.
   - **Composition with explicit token narrowing:** Effective read/discovery access is the strict intersection of explicit token/proxy narrowing (`boundProjects` / `X-Scope-Project`) AND `policy.Engine.Evaluate`. Explicit token scopes (`TokenEntry.Project` / `TokenEntry.Projects` / `X-Scope-Project`) never expand; explicit `forbid`/`deny` rules can restrict any principal further (`deny > require_human > allow`).
@@ -67,9 +67,9 @@ Fences list exact repository-relative files, including planned new files, not di
 
 ### Task tg-1b: Enforce read and discovery policy on existing HTTP and SSE API surfaces
 
-- **After:** tg-1
+- **After:** tg-1a
 - **Seat:** build
-- **Change:** Wire `tg-1`'s `readGate` (`newReadGateForRequest` / `newWebReadGateForRequest` where `requireAuthOrWebSession` is used) into every existing `/v1/*` HTTP and SSE read handler in `internal/server/server.go` without widening token scopes:
+- **Change:** Wire `tg-1a`'s `readGate` (`newReadGateForRequest` / `newWebReadGateForRequest` where `requireAuthOrWebSession` is used) into every existing `/v1/*` HTTP and SSE read handler in `internal/server/server.go` without widening token scopes:
   - `GET /v1/projects` (`handleListProjects`): filter both `ListProjectSummaries` and `SearchProjectSummaries` (`?q=`) through `allowsProjectDiscover` before returning.
   - `GET /v1/tickets` (`handleListTickets`) and `GET /v1/search` (`handleSearch`): narrow `ListFilter.Projects` via `candidateProjects`, apply authoritative per-ticket `allowsTicket` **before** applying `limit` (when conditional per-ticket rules exist on any candidate project, fetch without premature SQL `LIMIT` and slice to `limit` after `allowsTicket`), and apply `sanitizeTicket` to every returned `Ticket` / `SearchResult.Ticket`.
   - `GET /v1/tickets/{id}` (`handleGetTicket`): replace the multi-project `403` scope check on read with uniform `404 not_found` (`fmt.Sprintf("ticket %q not found", id)`) whenever a ticket or moved-from alias is out of `bound` or fails `allowsTicket` (eliminating the `403`/`404` existence and alias oracle; update `TestScopedTokenMultiProject`'s `GET /v1/tickets/GAMMA-1` expectation from `403` to `404` while keeping `403` for explicit out-of-scope `?project=`, `?for=`, and write/move targets). Filter `DependsOnRefs` and `BlocksRefs` by per-ticket `allowsTicket` and sanitize the embedded `Ticket` via `sanitizeTicket`.
@@ -93,7 +93,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-1b
 - **Seat:** build
-- **Change:** Wire `tg-1`'s `newWebReadGateForRequest(r)` and `*ForProjects` index/hub aggregates into every existing Web UI read and SSE handler in `internal/server/server.go`:
+- **Change:** Wire `tg-1a`'s `newWebReadGateForRequest(r)` and `*ForProjects` index/hub aggregates into every existing Web UI read and SSE handler in `internal/server/server.go`:
   - `GET /{$}` (`handleWebBoard`):
     - Narrow main rows, `recentlyCleared`, and `filedByRows` via `candidateProjects` + per-ticket `allowsTicket` + `sanitizeTicket`.
     - Compute `FlowOverview` via `FlowStatsForProjects(proj, readableProjects, window)`; when `?project=<slug>` is unreadable/undiscoverable, behave identically to a nonexistent project (empty rows, empty `filedByRows`, zeroed `FlowOverview` with empty `WaitingProjects`, and `AllowedKinds("")` defaults — zero existence oracle).

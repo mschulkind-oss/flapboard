@@ -165,7 +165,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 ### Task dr-4: Compartment enforcement on HTTP read/search/SSE/counts & Sync/Roadmap APIs
 
-- **After:** dr-3, item-ticket-dependency-graphs-tg-1
+- **After:** dr-3, item-ticket-dependency-graphs-tg-1a
 - **Seat:** build
 - **Waits on questions:** none
 - **Settled (do not re-open):**

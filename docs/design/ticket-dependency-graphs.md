@@ -114,7 +114,7 @@ Keep tickets and durable relationship facts in canonical Markdown. SQLite remain
 
 ### Existing resources and web readers
 
-These are designer decisions the owner may overturn. They apply to [existing read surfaces](ticket-dependency-graphs-plan.md#task-tg-1-apply-read-and-discovery-decisions-to-existing-surfaces) before graph exposure.
+These are designer decisions the owner may overturn. They apply to [existing read surfaces](ticket-dependency-graphs-plan.md#task-tg-1a-apply-read-and-discovery-decisions-to-existing-surfaces) before graph exposure.
 
 **Disclosure inputs.** Evaluate discovery against the candidate project and ticket reads against the current owner after alias resolution. Use each project's effective boundary. Neither resource declares visibility or audience, so apply the [private default](scoped-docs-and-roadmaps.md#OQ-DR1) with no audience tags. A compartment grant alone cannot disclose either resource. Showing a ticket requires both project discovery and ticket read permission.
 
