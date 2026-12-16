@@ -256,6 +256,7 @@ type Hub struct {
 	prMutator      PRMutator
 	outboxMu       sync.Mutex
 	outboxInFlight map[string]bool
+	roadmapMu      sync.Mutex
 }
 
 // SetCommentPublisher configures the outbound external comment publisher (e.g. GitHub `gh`).
@@ -532,7 +533,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
-	resolvedDeps, err := h.resolveDependencyIDs("", in.DependsOn)
+	resolvedDeps, err := h.resolveDependencyIDs("", "", in.DependsOn)
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
@@ -757,6 +758,13 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		in.Severity = &s
 	}
 
+	if err := h.preflightRoadmapUpdate(id, in); err != nil {
+		return model.Ticket{}, err
+	}
+	id, err := h.materializeScopedRoadmapRef(id, in.ScopeProject, in.Actor)
+	if err != nil {
+		return model.Ticket{}, err
+	}
 	existing, _, err := h.GetTicket(id, in.ScopeProject)
 	if err != nil {
 		return model.Ticket{}, err
@@ -764,7 +772,7 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 	var addDeps, removeDeps []string
 	if len(in.AddDependsOn) > 0 {
 		var derr error
-		addDeps, derr = h.resolveDependencyIDs(existing.ID, in.AddDependsOn)
+		addDeps, derr = h.resolveDependencyIDs(existing.ID, in.ScopeProject, in.AddDependsOn)
 		if derr != nil {
 			return model.Ticket{}, derr
 		}
@@ -1022,9 +1030,13 @@ func (h *Hub) DependencySummaries(ticketID string) ([]model.DependencyRef, []mod
 	return h.index.DependencySummaries(ticketID)
 }
 
-func (h *Hub) resolveDependencyIDs(selfID string, raw []string) ([]string, error) {
+func (h *Hub) resolveDependencyIDs(selfID, scopeProject string, raw []string) ([]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
+	}
+	// Validate every reference before materializing any roadmap entry, so a rejected list writes nothing.
+	if err := h.validateDependencyRefs(selfID, "", "", scopeProject, raw); err != nil {
+		return nil, err
 	}
 	var out []string
 	seen := make(map[string]bool)
@@ -1033,6 +1045,16 @@ func (h *Hub) resolveDependencyIDs(selfID string, raw []string) ([]string, error
 			part = strings.TrimSpace(part)
 			if part == "" {
 				continue
+			}
+			if p, k, ok := ParseRoadmapRef(part); ok {
+				if scopeProject != "" && p != scopeProject {
+					return nil, fmt.Errorf("dependency ticket %q not found", part)
+				}
+				mat, _, err := h.MaterializeRoadmapEntry(p, k, roadmapSyncActor)
+				if err != nil {
+					return nil, err
+				}
+				part = mat.ID
 			}
 			tk, _, err := h.index.GetTicket(part)
 			if err != nil {
@@ -1122,6 +1144,15 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("invalid visibility %q (must be %q or %q)", in.Visibility, model.VisibilityInternal, model.VisibilityPublic)
 	}
 
+	if p, k, ok := ParseRoadmapRef(id); ok {
+		if err := h.preflightRoadmapComment(p, k, id, in); err != nil {
+			return model.Ticket{}, model.Comment{}, false, err
+		}
+	}
+	id, err := h.materializeScopedRoadmapRef(id, in.ScopeProject, in.Actor)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, false, err
+	}
 	existing, existingComments, err := h.GetTicket(id, in.ScopeProject)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, err
@@ -2041,6 +2072,9 @@ func (h *Hub) Reindex() (string, int, error) {
 		if rsnap, err := h.store.LoadRoadmapSnapshot(p.Slug); err == nil {
 			if uerr := h.index.UpsertRoadmapSnapshot(rsnap); uerr != nil {
 				return "", 0, uerr
+			}
+			if berr := h.index.RecoverRoadmapBindings(p.Slug); berr != nil {
+				return "", 0, berr
 			}
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return "", 0, err

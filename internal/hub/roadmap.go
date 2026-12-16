@@ -258,6 +258,9 @@ func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadm
 	if err := h.index.UpsertRoadmapSnapshot(snap); err != nil {
 		return SyncRoadmapResult{}, fmt.Errorf("index roadmap snapshot after disk write (run reindex): %w", err)
 	}
+	if err := h.applyRoadmapCatchUp(project, diff); err != nil {
+		return SyncRoadmapResult{}, fmt.Errorf("roadmap catch-up for materialized tickets: %w", err)
+	}
 
 	return SyncRoadmapResult{
 		Project:     project,
@@ -329,4 +332,344 @@ func (h *Hub) SyncDocs(project string, snap model.DocsSnapshot) (SyncDocsResult,
 		Count:       len(docs),
 		SyncedAt:    now,
 	}, nil
+}
+
+const (
+	// EventRoadmapKeyVanished wakes the owning project's watcher when a materialized
+	// roadmap key disappears without a matching rename; its ticket moves to needs_info.
+	EventRoadmapKeyVanished = "roadmap.key_vanished"
+	// EventRoadmapRebindSuspected wakes the owning project's watcher when a materialized
+	// roadmap key is suspected to have been renamed and needs rebinding.
+	EventRoadmapRebindSuspected = "roadmap.rebind_suspected"
+
+	roadmapSyncActor = "roadmap-sync"
+	roadmapRefPrefix = "roadmap:"
+)
+
+// ParseRoadmapRef recognizes an unmaterialized roadmap reference of the form
+// "roadmap:<project>:<repo_key>" wherever a ticket reference is accepted.
+func ParseRoadmapRef(ref string) (project, repoKey string, ok bool) {
+	rest, found := strings.CutPrefix(strings.TrimSpace(ref), roadmapRefPrefix)
+	if !found {
+		return "", "", false
+	}
+	project, repoKey, found = strings.Cut(rest, ":")
+	if !found || project == "" || repoKey == "" {
+		return "", "", false
+	}
+	return project, repoKey, true
+}
+
+// MaterializeRoadmapEntry returns the kind: roadmap ticket bound to repoKey in project,
+// creating it on first use. Find-or-create runs under roadmapMu and writes ticket.md
+// (via the store) before SQLite and pub/sub, so concurrent first interactions create one ticket.
+func (h *Hub) MaterializeRoadmapEntry(project, repoKey, actor string) (model.Ticket, bool, error) {
+	h.roadmapMu.Lock()
+	defer h.roadmapMu.Unlock()
+
+	if id, err := h.index.FindRoadmapTicketID(project, repoKey); err != nil {
+		return model.Ticket{}, false, err
+	} else if id != "" {
+		tk, _, err := h.index.GetTicket(id)
+		return tk, false, err
+	}
+
+	entry, err := h.index.GetRoadmapEntry(project, repoKey)
+	if err != nil {
+		return model.Ticket{}, false, fmt.Errorf("roadmap entry %q not found in project %q: %w", repoKey, project, err)
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = roadmapSyncActor
+	}
+	priority := "normal"
+	if model.IsValidPriority(entry.Priority) {
+		priority = entry.Priority
+	}
+	var deps []string
+	for _, ref := range entry.OriginatingTickets {
+		if tk, _, gerr := h.index.GetTicket(ref); gerr == nil && !slices.Contains(deps, tk.ID) {
+			deps = append(deps, tk.ID)
+		}
+	}
+
+	created, err := h.store.CreateTicket(model.Ticket{
+		Project:          project,
+		Kind:             model.KindRoadmap,
+		Title:            entry.Title,
+		Body:             entry.Body,
+		Status:           "open",
+		Priority:         priority,
+		ProposedPriority: priority,
+		DependsOn:        deps,
+		Reporter:         actor,
+		Watchers:         []string{actor},
+		SourceRef:        repoKey,
+	})
+	if err != nil {
+		return model.Ticket{}, false, err
+	}
+	ev, err := h.index.UpsertTicketAndEvent(created, model.Event{
+		Type:      "ticket.created",
+		Project:   created.Project,
+		TicketID:  created.ID,
+		DisplayID: created.DisplayID(),
+		Status:    created.Status,
+		Kind:      created.Kind,
+		Actor:     actor,
+		Watchers:  created.Watchers,
+		Payload:   map[string]any{"title": created.Title, "priority": created.Priority},
+	}, "")
+	if err != nil {
+		return model.Ticket{}, false, fmt.Errorf("index materialized roadmap ticket after disk write (run reindex): %w", err)
+	}
+	if err := h.index.SetRoadmapMaterialized(project, repoKey, created.ID); err != nil {
+		return model.Ticket{}, false, fmt.Errorf("bind materialized roadmap entry %q: %w", repoKey, err)
+	}
+	h.bus.TryPub(ev, eventTopic)
+	return created, true, nil
+}
+
+// preflightRoadmapRef checks that roadmap ref p/k may be used under scopeProject and exists,
+// without writing. A materialized entry passes through to the ticket's own checks.
+func (h *Hub) preflightRoadmapRef(p, k, scopeProject string) error {
+	if scopeProject != "" && p != scopeProject {
+		return store.ErrNotFound
+	}
+	id, err := h.index.FindRoadmapTicketID(p, k)
+	if err != nil {
+		return err
+	}
+	if id != "" {
+		return nil
+	}
+	if _, err := h.index.GetRoadmapEntry(p, k); err != nil {
+		return fmt.Errorf("roadmap entry %q not found in project %q: %w", k, p, err)
+	}
+	return nil
+}
+
+// preflightRoadmapUpdate validates an UpdateTicket request before anything is materialized, so
+// a rejected request (bad scope, status, topics, or dependencies) writes nothing. It covers both a
+// roadmap-ref target and an ordinary target that names roadmap refs in add_depends_on.
+func (h *Hub) preflightRoadmapUpdate(id string, in UpdateTicketInput) error {
+	var selfID, selfProj, selfKey, project string
+	if p, k, ok := ParseRoadmapRef(id); ok {
+		if err := h.preflightRoadmapRef(p, k, in.ScopeProject); err != nil {
+			return err
+		}
+		selfProj, selfKey, project = p, k, p
+		if mid, _ := h.index.FindRoadmapTicketID(p, k); mid != "" {
+			selfID = mid
+		}
+	} else {
+		tk, _, err := h.GetTicket(id, in.ScopeProject)
+		if err != nil {
+			return err
+		}
+		selfID, project = tk.ID, tk.Project
+	}
+	btype := model.BoardTypeManaged
+	if proj, perr := h.store.GetProject(project); perr == nil {
+		btype = proj.EffectiveType()
+	}
+	if in.Status != nil && !model.IsValidStatusForType(btype, *in.Status) {
+		bt, _ := model.LookupBoardType(btype)
+		return fmt.Errorf("invalid status %q for %s board (allowed: %s)", *in.Status, btype, strings.Join(bt.Statuses, ", "))
+	}
+	if len(in.AddTopics) > 0 {
+		if _, err := model.NormalizeTopics(in.AddTopics); err != nil {
+			return err
+		}
+	}
+	if len(in.RemoveTopics) > 0 {
+		if _, err := model.NormalizeTopics(in.RemoveTopics); err != nil {
+			return err
+		}
+	}
+	return h.validateDependencyRefs(selfID, selfProj, selfKey, in.ScopeProject, in.AddDependsOn)
+}
+
+// validateDependencyRefs checks every dependency reference read-only: roadmap refs must be in
+// scopeProject and name an existing entry, ordinary refs must exist, and nothing may depend on
+// the ticket itself (selfID, or the roadmap key selfProj:selfKey when unmaterialized).
+func (h *Hub) validateDependencyRefs(selfID, selfProj, selfKey, scopeProject string, raw []string) error {
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if pp, pk, ok := ParseRoadmapRef(part); ok {
+				if scopeProject != "" && pp != scopeProject {
+					return fmt.Errorf("dependency ticket %q not found", part)
+				}
+				if err := h.preflightRoadmapRef(pp, pk, ""); err != nil {
+					return fmt.Errorf("dependency ticket %q not found: %w", part, err)
+				}
+				if pp == selfProj && pk == selfKey {
+					return fmt.Errorf("ticket %s cannot depend on itself", part)
+				}
+				if mid, _ := h.index.FindRoadmapTicketID(pp, pk); mid != "" && mid == selfID {
+					return fmt.Errorf("ticket %s cannot depend on itself", selfID)
+				}
+				continue
+			}
+			tk, _, err := h.index.GetTicket(part)
+			if err != nil {
+				return fmt.Errorf("dependency ticket %q not found", part)
+			}
+			if selfID != "" && tk.ID == selfID {
+				return fmt.Errorf("ticket %s cannot depend on itself", selfID)
+			}
+		}
+	}
+	return nil
+}
+
+// preflightRoadmapComment validates an AddComment request against an unmaterialized roadmap
+// ref so that rejected requests materialize nothing.
+func (h *Hub) preflightRoadmapComment(p, k, ref string, in AddCommentInput) error {
+	if err := h.preflightRoadmapRef(p, k, in.ScopeProject); err != nil {
+		return err
+	}
+	if id, _ := h.index.FindRoadmapTicketID(p, k); id != "" {
+		return nil
+	}
+	vis := strings.TrimSpace(in.Visibility)
+	if in.CloseIssue && vis != model.VisibilityPublic {
+		return errors.New("close_issue requires visibility=public")
+	}
+	if vis == model.VisibilityPublic {
+		return fmt.Errorf("public comments are only supported on GitHub-sourced tickets")
+	}
+	if strings.TrimSpace(in.ParentID) != "" {
+		return fmt.Errorf("%w: parent comment %q on %s", store.ErrNotFound, in.ParentID, ref)
+	}
+	return nil
+}
+
+// materializeScopedRoadmapRef resolves a "roadmap:<project>:<key>" reference to its ticket ID,
+// materializing on first use. A reference outside scopeProject reports store.ErrNotFound before any write.
+func (h *Hub) materializeScopedRoadmapRef(id, scopeProject, actor string) (string, error) {
+	p, k, ok := ParseRoadmapRef(id)
+	if !ok {
+		return id, nil
+	}
+	if scopeProject != "" && p != scopeProject {
+		return "", store.ErrNotFound
+	}
+	tk, _, err := h.MaterializeRoadmapEntry(p, k, actor)
+	if err != nil {
+		return "", err
+	}
+	return tk.ID, nil
+}
+
+// applyRoadmapCatchUp propagates a roadmap diff onto materialized tickets: updated entries
+// refresh priority/status/title, suspected renames wake the watcher for rebind, and vanished
+// keys move their ticket to needs_info with a wake event.
+func (h *Hub) applyRoadmapCatchUp(project string, diff model.SnapshotDiff) error {
+	h.roadmapMu.Lock()
+	defer h.roadmapMu.Unlock()
+
+	proj, err := h.store.GetProject(project)
+	if err != nil {
+		return err
+	}
+	btype := proj.EffectiveType()
+
+	for _, e := range diff.Updated {
+		id, err := h.index.FindRoadmapTicketID(project, e.RepoKey)
+		if err != nil {
+			return err
+		}
+		if id == "" {
+			continue
+		}
+		tk, _, err := h.index.GetTicket(id)
+		if err != nil {
+			return err
+		}
+		in := UpdateTicketInput{Actor: roadmapSyncActor}
+		if model.IsValidPriority(e.Priority) && e.Priority != tk.Priority {
+			p := e.Priority
+			in.Priority = &p
+		}
+		if e.Status != "" && e.Status != tk.Status && model.IsValidStatusForType(btype, e.Status) {
+			s := e.Status
+			in.Status = &s
+		}
+		if e.Title != "" && e.Title != tk.Title {
+			title := e.Title
+			in.Title = &title
+		}
+		if in.Priority == nil && in.Status == nil && in.Title == nil {
+			continue
+		}
+		if _, err := h.UpdateTicket(id, in); err != nil {
+			return err
+		}
+	}
+
+	for _, e := range diff.Removed {
+		id, err := h.index.FindRoadmapTicketID(project, e.RepoKey)
+		if err != nil {
+			return err
+		}
+		if id == "" {
+			continue
+		}
+		tk, _, err := h.index.GetTicket(id)
+		if err != nil {
+			return err
+		}
+		if tk.Status == "needs_info" || tk.Status == "resolved" || tk.Status == "closed" || tk.Status == "wontfix" {
+			continue
+		}
+		needsInfo := "needs_info"
+		if _, err := h.UpdateTicket(id, UpdateTicketInput{Status: &needsInfo, Actor: roadmapSyncActor}); err != nil {
+			return err
+		}
+		if err := h.publishRoadmapWake(project, EventRoadmapKeyVanished, id, map[string]any{"repo_key": e.RepoKey}); err != nil {
+			return err
+		}
+	}
+
+	for _, r := range diff.SuspectedRenames {
+		id, err := h.index.FindRoadmapTicketID(project, r.OldKey)
+		if err != nil {
+			return err
+		}
+		if id == "" {
+			continue
+		}
+		if err := h.index.SetRoadmapNeedsRebind(project, r.NewKey, true); err != nil {
+			return err
+		}
+		if err := h.publishRoadmapWake(project, EventRoadmapRebindSuspected, id, map[string]any{
+			"old_key":    r.OldKey,
+			"new_key":    r.NewKey,
+			"similarity": r.Similarity,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// publishRoadmapWake appends a watcher wake event for project to the index event log and pub/sub.
+func (h *Hub) publishRoadmapWake(project, evType, ticketID string, payload map[string]any) error {
+	ev, err := h.index.AppendEvent(model.Event{
+		Type:     evType,
+		Project:  project,
+		TicketID: ticketID,
+		Actor:    roadmapSyncActor,
+		Watchers: []string{"project:" + project},
+		Payload:  payload,
+	})
+	if err != nil {
+		return fmt.Errorf("append %s event: %w", evType, err)
+	}
+	h.bus.TryPub(ev, eventTopic)
+	return nil
 }

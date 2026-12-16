@@ -3794,3 +3794,57 @@ func scanProjectDoc(s scanner) (model.DocEntry, error) {
 	}
 	return d, nil
 }
+
+// FindRoadmapTicketID returns the ID of the kind: roadmap ticket in project bound to
+// sourceRef (the roadmap repo key), or "" when no entry has been materialized yet.
+func (idx *Index) FindRoadmapTicketID(project, sourceRef string) (string, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	var id string
+	err := idx.db.QueryRow(`
+		SELECT id FROM tickets
+		WHERE project = ? AND kind = ? AND source_ref = ?
+		ORDER BY id LIMIT 1`, project, model.KindRoadmap, sourceRef).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
+// SetRoadmapMaterialized records ticketID as the materialized ticket of roadmap entry repoKey.
+func (idx *Index) SetRoadmapMaterialized(project, repoKey, ticketID string) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	_, err := idx.db.Exec(`UPDATE roadmap_entries SET materialized_ticket_id = ? WHERE project = ? AND repo_key = ?`, ticketID, project, repoKey)
+	return err
+}
+
+// SetRoadmapNeedsRebind flags roadmap entry repoKey as needing rebind to its materialized ticket.
+func (idx *Index) SetRoadmapNeedsRebind(project, repoKey string, needs bool) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	v := 0
+	if needs {
+		v = 1
+	}
+	_, err := idx.db.Exec(`UPDATE roadmap_entries SET needs_rebind = ? WHERE project = ? AND repo_key = ?`, v, project, repoKey)
+	return err
+}
+
+// RecoverRoadmapBindings re-derives materialized_ticket_id for project's roadmap entries from
+// the canonical kind: roadmap tickets bound to each repo key, so a rebuild keeps bindings.
+func (idx *Index) RecoverRoadmapBindings(project string) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	_, err := idx.db.Exec(`
+		UPDATE roadmap_entries SET materialized_ticket_id = COALESCE((
+			SELECT t.id FROM tickets t
+			WHERE t.project = roadmap_entries.project AND t.kind = ? AND t.source_ref = roadmap_entries.repo_key
+			ORDER BY t.id LIMIT 1), '')
+		WHERE project = ? AND materialized_ticket_id = ''`, model.KindRoadmap, project)
+	return err
+}
