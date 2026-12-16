@@ -109,7 +109,7 @@ Agents propose PR actions directly on the ticket (via CLI/API), which appear in 
 
 ## 5. Edge Cases, Failure Modes, Concurrency, and Defaults
 
-- **Poll cadence & rate limits:** Default `60s` poll interval per repo syncer (`15m` for org repo enumeration via `GET /orgs/{org}/repos`); uses conditional `ETag` requests and honors `Retry-After` / secondary rate-limit backoff capped at `15m` without dropping state.
+- **Poll cadence & rate limits:** Default `60s` poll interval per repo syncer (`15m` for org repo enumeration via `GET /orgs/{org}/repos`); uses conditional `ETag` requests and honors full `Retry-After` / quota-reset windows via the live-quota `Governor` (`internal/sync/github/budget.go`, capped at `maxPause` = `65m` so a bogus reset header cannot park the poller indefinitely; see [`github-sync.md`](../reference/github-sync.md#rate-limit-budget)) without dropping state. *(Designer reconciliation replacing the earlier `15m` cap to match the shipped `Governor`; owner may overturn.)*
 - **Concurrent force-push vs. human click:** Both Flapboard's pre-check (`proposed_head_sha == current_head_sha`) and GitHub's `sha` parameter on `PUT /pulls/{n}/merge` reject stale merges with `409 head_sha_changed`; the human sees a clear stale notice and the watcher is re-woken.
 - **Non-idempotent API failures:** Failed `Merge` or `Create PR` calls transition the outbox item to `failed` with the verbatim GitHub error and never auto-retry without human action.
 - **Draft PRs:** Synced with `pr_draft: true`; agents may inspect them, but `Merge` proposals are disallowed while `pr_draft` is true.
@@ -148,3 +148,4 @@ Agents propose PR actions directly on the ticket (via CLI/API), which appear in 
 | <a id="OQ-PR1"></a>[OQ-PR1](#OQ-PR1) | Explicit org/repo allowlist in `config.yaml` (with optional `*` wildcard per host), plus `flapboard pr track <url>` for one-offs | 2026-12-13 | [§3](#3-three-pr-directions-and-routing) | — |
 | <a id="OQ-PR2"></a>[OQ-PR2](#OQ-PR2) | Human-gate all outbound PR actions by default, with an opt-in policy preset to auto-post non-approving comments on configured internal orgs | 2026-12-13 | [§4.3](#43-structured-outbox-pr-actions) | — |
 | <a id="OQ-PR3"></a>[OQ-PR3](#OQ-PR3) | Agent pushes the feature branch via its own `git` broker; `/outbox` gates only `gh pr create` | 2026-12-13 | [§4.3](#43-structured-outbox-pr-actions) | — |
+| D4 | Align PR discovery rate-limit backoff with the shipped live-quota `Governor` (`maxPause = 65m` ceiling, honoring full `Retry-After` / reset windows; designer reconciliation with [`github-sync.md`](../reference/github-sync.md#rate-limit-budget), owner may overturn) | 2026-12-16 | [§5](#5-edge-cases-failure-modes-concurrency-and-defaults) | — |

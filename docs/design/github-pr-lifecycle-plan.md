@@ -146,23 +146,23 @@ depends-on:
 - **Waits on questions:** none
 - **Settled (do not re-open):**
   - `outgoing` (`author:@me`) and `review_requested` (`review-requested:@me`) discovery is scoped by an explicit org/repo allowlist in `config.yaml` (with optional `*` wildcard per host), plus `flapboard pr track <url>` for one-offs ([OQ-PR1](./github-pr-lifecycle.md#OQ-PR1)).
-  - Honors `Retry-After` / secondary rate-limit backoff capped at `15m` without dropping state ([§5](./github-pr-lifecycle.md#5-edge-cases-failure-modes-concurrency-and-defaults)).
+  - Honors full `Retry-After` / quota-reset windows via the live-quota `Governor` (`internal/sync/github/budget.go`, `maxRateLimitBackoff = maxPause = 65m`) without dropping state ([§5](./github-pr-lifecycle.md#5-edge-cases-failure-modes-concurrency-and-defaults), [D4](./github-pr-lifecycle.md#9-decision-ledger)).
 - **Preconditions:** `pr-2` landed.
 - **Tests first:**
   - `internal/config/config_test.go`: `TestGitHubPRSearchAllowlistValidation` (org/repo patterns, `*` wildcard, `review_requested` target project).
-  - `internal/sync/github/github_test.go`: `TestSyncPRSearchOutgoingAndReviewRequestedAllowlist` (verifies query scoping and `direction` assignment), `TestSyncRateLimitBackoffCappedAt15m`.
+  - `internal/sync/github/github_test.go`: `TestSyncPRSearchOutgoingAndReviewRequestedAllowlist` (verifies query scoping and `direction` assignment), `TestSyncRetryAfterPausesForTheFullWindow` (verifies a `3600s` `Retry-After` pauses for the full hour within the `maxPause = 65m` cap).
   - `internal/hub/pr_track_test.go`: `TestTrackPRByURL` (parses `https://github.com/<owner>/<repo>/pull/<n>`, fetches via runner, upserts with `direction`).
-  - Red command: `go test -race -timeout 60s ./internal/config/... ./internal/sync/github/... ./internal/hub/... -run "TestGitHubPRSearch|TestSyncPRSearch|TestSyncRateLimit|TestTrackPRByURL"`
+  - Red command: `go test -race -timeout 60s ./internal/config/... ./internal/sync/github/... ./internal/hub/... -run "TestGitHubPRSearch|TestSyncPRSearch|TestSyncRetryAfter|TestTrackPRByURL"`
 - **Change:**
   - `internal/config/config.go`: add `GitHubPRDiscoveryConfig` under `GitHubOrgSyncConfig` (`Allowlist []string`, `OutgoingProject string`, `ReviewRequestedProject string`, `PollInterval string`).
-  - `internal/sync/github/github.go`: add `syncPRSearch` polling `search/issues?q=is:pr+is:open+author:@me...` and `review-requested:@me...` constrained to allowlist entries; hydrate PR details via `repos/{repo}/pulls/{n}` and `upsertPull` with `direction`; parse `Retry-After` headers into `nextAt` backoff capped at `15m`.
+  - `internal/sync/github/github.go`: add `syncPRSearch` polling `search/issues?q=is:pr+is:open+author:@me...` and `review-requested:@me...` constrained to allowlist entries; hydrate PR details via `repos/{repo}/pulls/{n}` and `upsertPullWithDirection` with `direction`; honor `Retry-After` headers through `rateLimitBackoff` / `Governor` (`maxRateLimitBackoff = maxPause = 65m`) into `st.nextAt` backoff.
   - `internal/hub/pr_track.go` (new): add `TrackPRByURL(ctx, url, project, direction, actor)` using `Syncer` / `PRFetcher` seam.
 - **Gates:** `go test -race -timeout 60s ./internal/config/... ./internal/sync/github/... ./internal/hub/...`
 - **Fences:** Do not touch `internal/hub/pr_actions.go`, `internal/model/model.go`, `internal/policy/`, `internal/web/`, or `internal/server/outbox_gates.go`.
 - **Commit message:** `feat(github-sync): add allowlisted outgoing/review_requested PR discovery and track helper`
 - **Report:** Red run and green gate output.
 - **Criteria:**
-  - **c1:** `GitHubPRDiscoveryConfig` validates allowlist patterns and target projects, and `syncPRSearch` polls allowlisted `outgoing` and `review_requested` PRs with `15m`-capped `Retry-After` backoff.
+  - **c1:** `GitHubPRDiscoveryConfig` validates allowlist patterns and target projects, and `syncPRSearch` polls allowlisted `outgoing` and `review_requested` PRs honoring full `Retry-After` / quota-reset windows via `Governor` (`maxRateLimitBackoff = maxPause = 65m`).
   - **c2:** `TrackPRByURL` in `internal/hub/pr_track.go` parses a PR URL, fetches it via the runner seam, and upserts it with the requested `direction`.
 
 ### Task pr-4: Policy Rules & SHA-Pinned `PRMutator` Execution
@@ -247,7 +247,7 @@ depends-on:
 ## Ships with
 
 - **Tests by level and case:**
-  - Unit: `ExternalRef` YAML round-trip, `PRAction` validation, `statemap` transitions, policy preset evaluation, `Retry-After` 15m cap, draft-PR merge guard.
+  - Unit: `ExternalRef` YAML round-trip, `PRAction` validation, `statemap` transitions, policy preset evaluation, `Retry-After` full-window pause (`maxPause = 65m` cap), draft-PR merge guard.
   - Integration: `TestE2EForcePushWakesWatchAndInvalidatesOutboxMerge409` in `internal/cli/pr_test.go` (poller observes new `head_sha` -> `flapboard watch` wakes with `reason: head_sha_changed` -> stale `/outbox` Merge returns `409 head_sha_changed`).
 - **Tests that must change with behavior:** Any test in `internal/model/model_test.go` or `internal/config/config_test.go` asserting the exact length or contents of `model.DefaultKinds` must be updated to include `"pr"`, not weakened.
 - **Docs & CLI help:** Update `flapboard pr --help` and `flapboard show --help` in `internal/cli/`; update `docs/reference/` after all 6 tasks land when graduating [`github-pr-lifecycle.md`](./github-pr-lifecycle.md).
