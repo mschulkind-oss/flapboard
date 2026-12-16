@@ -4,7 +4,8 @@ status: accepted
 stage: DECIDED
 planning-actions: none
 next: Land policy and sharing checks before graph exposure.
-depends-on: ticket-dependency-graphs.md
+depends-on:
+  - ./ticket-dependency-graphs.md
 ---
 
 # Policy enforcement and ticket dependency graphs
@@ -25,14 +26,15 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** none
 - **Seat:** build
+- **Waits on questions:** none
 - **Scope (Part 1 of 3 — primitives and policy/explain surface):** Build the visibility resolution, authoritative request/web principal derivation, `readGate` evaluator/sanitizer, `GET /v1/policy/explain` gating, and allowlist-aware SQLite/Hub aggregation primitives that `tg-1b` (existing HTTP/SSE API routes), `tg-1c` (existing Web UI and `/ui/events`), and `dr-4` (new roadmap/docs routes) all call. Do not implement new roadmap routes here; no separate export endpoint exists today (all JSON/HTML ticket, search, project, and event representations are covered across `tg-1a`, `tg-1b`, and `tg-1c`).
 - **Designer decisions (owner may overturn):**
   - **Additive `Project.Visibility`:** Add optional `Visibility string` (`yaml:"visibility,omitempty" json:"visibility,omitempty"`) on `model.Project` with `(p Project) EffectiveVisibility() string` returning `NormalizeVisibility(p.Visibility)` when set, else `p.Docs.EffectiveDefaultVisibility()` when `p.Docs != nil && strings.TrimSpace(p.Docs.DefaultVisibility) != ""`, else failing closed to `model.VisibilityPrivate` (`OQ-DR1`). Unconfigured projects and `inbox` remain fail-closed `private` for cross-project callers while hub-level principals (`HumanPrincipal`, unscoped `PrincipalHub`, `PrincipalPoller`) and owning projects retain access.
   - **Composition with explicit token narrowing:** Effective read/discovery access is the strict intersection of explicit token/proxy narrowing (`boundProjects` / `X-Scope-Project`) AND `policy.Engine.Evaluate`. Explicit token scopes (`TokenEntry.Project` / `TokenEntry.Projects` / `X-Scope-Project`) never expand; explicit `forbid`/`deny` rules can restrict any principal further (`deny > require_human > allow`).
   - **Authoritative Web principal derivation (`webReadContext`):** Add a single resolver in `internal/server/policy_api.go` returning `(policy.Principal, []string)` (principal + explicit bound projects) in strict priority order:
-    1. `Authorization: Bearer <tok>` matched via `config.MatchTokenScope` -> `policy.PrincipalFromToken(tok, trustedScope)` with `bound` narrowed by `tok.Projects` and trusted `X-Scope-Project`.
-    2. Valid host human session cookie (`hasValidHumanSession(r)`) -> `policy.HumanPrincipal()` (narrowed to `X-Scope-Project` if `TrustActorHeader` is true and the header is set; `HumanPrincipal()` with `IsHuman: true` is produced **only** by this branch).
-    3. Web login cookie (`r.Cookie(s.webAuthCookieName())`, set by `POST /login`) matched via `config.MatchTokenScope` -> `policy.PrincipalFromToken(tok, trustedScope)` with `tok.Projects` bound — **never** promoted to `policy.HumanPrincipal()`.
+    1. Explicit `Authorization` header (non-empty): if `Authorization: Bearer <tok>` matches via `config.MatchTokenScope` -> `policy.PrincipalFromToken(tok, trustedScope)` with `bound` narrowed by `tok.Projects` and trusted `X-Scope-Project`; if invalid or unmatched, return `policy.AnonymousPrincipal()` without falling through to cookies, Tailscale, or local auth.
+    2. Valid web login cookie (`r.Cookie(s.webAuthCookieName())`, set by `POST /login`) matched via `config.MatchTokenScope` -> `policy.PrincipalFromToken(tok, trustedScope)` with `tok.Projects` bound — **never** promoted to `policy.HumanPrincipal()`. An absent or stale cookie establishes no identity or scope and falls through.
+    3. Valid host human session cookie (`hasValidHumanSession(r)`) -> `policy.HumanPrincipal()` (narrowed to `X-Scope-Project` if `TrustActorHeader` is true and the header is set; `HumanPrincipal()` with `IsHuman: true` is produced **only** by this branch).
     4. Allowlisted `Tailscale-User-Login` when `WebAuth.Enabled && WebAuth.TrustTailscaleHeader` -> non-human viewer `policy.Principal{ID: "tailscale:" + login, Kind: policy.PrincipalHub, ScopeProject: trustedScope, IsHuman: false}` with `bound` from `trustedScope` if set.
     5. When `!s.webAuthEnabled()`: if `s.opts.TrustActorHeader` and `X-Scope-Project` is set, return `policy.Principal{ID: "project:" + sp, Kind: policy.PrincipalProject, Projects: []string{sp}, ScopeProject: sp, IsHuman: false}` with `bound = []string{sp}`; otherwise return local host viewer `policy.Principal{ID: "web:local", Kind: policy.PrincipalHub, IsHuman: false}` with `bound = nil`.
     6. Otherwise -> `policy.AnonymousPrincipal()`.
@@ -51,14 +53,14 @@ Fences list exact repository-relative files, including planned new files, not di
       - `ListOutboxCommentsForProjects(allowed []string)` (filters outbox comments via `t.project IN allowed`)
   - `internal/server/policy_api.go`:
     - Add `webReadContext(r)`, `newReadGateForRequest(r)`, `newWebReadGateForRequest(r)`, and `readGate` holding a fresh `policy.Engine`, `Principal`, `bound []string`, and loaded project map.
-    - Implement `allowsProjectDiscover(slug string) bool` (`bound` intersection + `policy.ActionProjectDiscover` with `TargetBoundary` and `Visibility`), `allowsProjectRead(slug string) bool`, `candidateProjects(s *Server, requested []string) (allowed []string, hasConditional bool, ok bool)` (coarse SQL prefilter retaining any project readable at project level or having conditional per-ticket `Docs.Rules` / `PolicyRule` read access), and authoritative per-ticket `allowsTicket(t model.Ticket) bool` (`bound` intersection + `policy.ActionTicketRead` with full `policy.Resource` using `t.Provenance` / `t.ExternalRef`, `t.EffectiveTrust()`, `t.EffectiveSensitivity()`, `t.SourceRef`, and `Hub.ResolveTicketVisibility(t)`).
+    - Implement `allowsProjectDiscover(slug string) bool` (`bound` intersection + `policy.ActionProjectDiscover` with `TargetBoundary` and `Visibility`), `allowsProjectRead(slug string) bool`, `candidateProjects(s *Server, requested []string) (allowed []string, hasConditional bool, ok bool)` (coarse SQL prefilter retaining any project discoverable and readable at project level or having conditional per-ticket `Docs.Rules` / `PolicyRule` read access), and authoritative per-ticket `allowsTicket(t model.Ticket) bool` (requiring both `allowsProjectDiscover(t.Project)` AND `policy.ActionTicketRead` with full `policy.Resource` using `t.Provenance` / `t.ExternalRef`, `t.EffectiveTrust()`, `t.EffectiveSensitivity()`, `t.SourceRef`, and `Hub.ResolveTicketVisibility(t)`).
     - Implement non-mutating `sanitizeTicket(t model.Ticket) model.Ticket` (cloning slices/maps before stripping unreadable cross-project refs from `DependsOn`, `Aliases`, `Targets`, `ExcludedTargets`, `TargetPingedAt`, `FollowUpOf`, `Context["survey"]`, `Watchers`, and `AckedBy`; resolve IDs via `GetTicket` first and fall back to parsed project prefix / custom `IDPrefix` lookup) and `sanitizeEvent(ev model.Event) model.Event` (cloning `Payload`/slices before stripping unreadable `Targets`, `Watchers`, and cross-project IDs/slugs in `Payload` such as `from_id`, `old_id`, `from_project`, `old_project`, `depends_on`, `targets`, `ticket_id`, so concurrent pub/sub subscribers never race).
     - Update `handlePolicyExplain`: accept optional query params `visibility`, `boundary` / `target_boundary`, and `audience_tags` / `audience`; when `ticket=` is supplied, load the ticket and enforce `readGate.allowsTicket(t)` first (returning uniform `404 not_found` with the caller's requested ID string on denial or out-of-scope, never `403` and never echoing canonical ID or project), then populate `policy.Resource` using the exact same helper as `readGate`.
 - **Tests first:** Write failing unit tests in `model_test.go`, `policy_test.go`, `index_test.go`, `hub_test.go`, and `policy_api_test.go` covering:
   1. `Project.EffectiveVisibility()` fail-closed defaults and `Hub.ResolveTicketVisibility` for ordinary and `kind: roadmap` tickets.
   2. Explicit compartment `allow` vs `forbid` rules (`deny > allow`), same-compartment `peers`/`public`, and fail-closed omitted visibility for both `ActionProjectDiscover` and `ActionTicketRead`.
   3. All seven `*ForProjects` index/hub methods (specifically proving `OutgoingCountsForProjects` excludes tickets filed into denied target projects, `FlowStatsForProjects` excludes denied projects from totals and `WaitingMost`, and `ListSurveysForProjects` filters before `LIMIT`).
-  4. All six `webReadContext` branches (proving a scoped token in `POST /login`'s cookie never escalates to `HumanPrincipal`, and `!WebAuth.Enabled` + `TrustActorHeader` + `X-Scope-Project` stays strictly scoped).
+  4. All six `webReadContext` branches (proving an invalid explicit `Authorization` header returns `AnonymousPrincipal()` without fallback, a valid scoped token in `POST /login`'s cookie carries bearer limits and never escalates to `HumanPrincipal`, a stale login cookie does not displace a valid human session, and `!WebAuth.Enabled` + `TrustActorHeader` + `X-Scope-Project` stays strictly scoped).
   5. `sanitizeTicket`, `sanitizeEvent` (non-mutating clone safety), and `GET /v1/policy/explain?ticket=` (`404` on hidden tickets/aliases; exact agreement with `readGate` on allowed tickets).
 - **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/index/index.go`, `internal/index/index_test.go`, `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/server/policy_api.go`, `internal/server/policy_api_test.go`.
 - **Criteria:**
@@ -69,6 +71,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-1a
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Wire `tg-1a`'s `readGate` (`newReadGateForRequest` / `newWebReadGateForRequest` where `requireAuthOrWebSession` is used) into every existing `/v1/*` HTTP and SSE read handler in `internal/server/server.go` without widening token scopes:
   - `GET /v1/projects` (`handleListProjects`): filter both `ListProjectSummaries` and `SearchProjectSummaries` (`?q=`) through `allowsProjectDiscover` before returning.
   - `GET /v1/tickets` (`handleListTickets`) and `GET /v1/search` (`handleSearch`): narrow `ListFilter.Projects` via `candidateProjects`, apply authoritative per-ticket `allowsTicket` **before** applying `limit` (when conditional per-ticket rules exist on any candidate project, fetch without premature SQL `LIMIT` and slice to `limit` after `allowsTicket`), and apply `sanitizeTicket` to every returned `Ticket` / `SearchResult.Ticket`.
@@ -93,6 +96,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-1b
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Wire `tg-1a`'s `newWebReadGateForRequest(r)` and `*ForProjects` index/hub aggregates into every existing Web UI read and SSE handler in `internal/server/server.go`:
   - `GET /{$}` (`handleWebBoard`):
     - Narrow main rows, `recentlyCleared`, and `filedByRows` via `candidateProjects` + per-ticket `allowsTicket` + `sanitizeTicket`.
@@ -121,6 +125,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-1c
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Extend config resolution and policy principals with additive approved bindings. Evaluate each pair independently, combine grants, then enforce explicit prohibitions, human requirements and disclosure policy. Preserve legacy tokens. No new launcher wire contract or permissions inferred from Git. Document policy configuration and explain results.
 - **Tests first:** Reverse binding order, remove one pair, mix reporter and maintainer, verify denial versus missing grant and human-only actions.
 - **Fences:** `internal/config/config.go`, `internal/config/config_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/server/server.go`, `internal/server/server_test.go`, `internal/cli/policy.go`, `internal/cli/policy_test.go`, `internal/model/model.go`, `internal/model/model_test.go`, `docs/reference/policy-bindings.md`.
@@ -132,6 +137,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-2
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Implement the revised action defaults in the policy design. Align evaluation, explain, external intake, attention and decision requests. Keep existing explicit quarantine overrides, author rules and human-only routes. Update the lifecycle specification and regenerate if transitions change. Do not execute repository work. Document configuration and migration.
 - **Tests first:** Compare a bug label alone, an independently verified regression, ambiguous behavior, feature assessment, proposed design, roadmap edit, publication and project overrides against identical untrusted input.
 - **Fences:** `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/config/config.go`, `internal/config/config_test.go`, `internal/hub/external.go`, `internal/hub/external_test.go`, `internal/hub/outbox_gates.go`, `internal/server/policy_api.go`, `internal/server/policy_api_test.go`, `internal/server/outbox_gates.go`, `internal/server/outbox_gates_test.go`, `internal/cli/policy.go`, `internal/cli/policy_test.go`, `internal/lifecycle/lifecycle.go`, `docs/design/external-lifecycle.sm`, `docs/reference/policy-action-defaults.md`.
@@ -143,6 +149,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-3
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Add durable per-item trust history and policy-checked changes for authorized users, agents and named rules. Keep provenance independent. Emit filtered events and expose history through existing ticket surfaces. Preserve old writers or explicitly gate new metadata until compatible.
 - **Tests first:** Cover a bot rule, unrelated commenter, concurrent edits, replay, reindex and unauthorized changes.
 - **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/store/store.go`, `internal/store/store_test.go`, `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/index/index.go`, `internal/index/index_test.go`, `internal/server/server.go`, `internal/server/server_test.go`, `internal/cli/cli.go`, `internal/cli/cli_test.go`, `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/templates/ticket.html`, `docs/reference/ticket-trust.md`.
@@ -154,6 +161,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-4, item-scoped-docs-and-roadmaps-dr-4
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Extend project metadata and snapshot storage for a separately shareable charter, related repositories, one roadmap source and approved audience versions independent of Git. Select views before search, counts, notifications and links. Record publication, approval, revision and verification separately. Include documented CLI and API workflows.
 - **Tests first:** Exercise opposing directions, disallowed fallback, changed disclosure and unlisted projects, and reindex.
 - **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/config/config.go`, `internal/config/config_test.go`, `internal/store/snapshots.go`, `internal/store/snapshots_test.go`, `internal/hub/roadmap.go`, `internal/hub/roadmap_test.go`, `internal/index/index.go`, `internal/index/index_test.go`, `internal/server/server.go`, `internal/server/roadmap_api_test.go`, `internal/cli/cli.go`, `internal/cli/cli_test.go`, `internal/web/embed.go`, `internal/web/embed_test.go`, `docs/reference/roadmap-sharing.md`.
@@ -165,6 +173,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-5
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Connect public-only retrieval of the selected source to normal sync, without independent probing, private credentials, local checkout or new scheduler. Coalesce refresh requests. Keep overlays and linked private files separate. Document enablement and verification failures.
 - **Tests first:** Use synthetic upstreams for opt-out, unchanged revision, private conversion, transient failure and restored access.
 - **Fences:** `internal/hub/roadmap.go`, `internal/hub/roadmap_test.go`, `internal/config/config.go`, `internal/config/config_test.go`, `internal/cli/cli.go`, `internal/cli/cli_test.go`, `docs/reference/roadmap-sharing.md`.
@@ -176,6 +185,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-6
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Extend existing depends_on writes in hub and store. Serialize final-set validation with canonical writes. Preserve aliases, declaration attribution, removal independence, shared prerequisites and old records. Reject cycles without leaking hidden paths. Do not block lifecycle changes.
 - **Tests first:** Concurrent opposing links, batch replacement, duplicate paths, moved tickets, legacy loops and missing targets.
 - **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/store/store.go`, `internal/store/store_test.go`, `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/index/index.go`, `internal/index/index_test.go`, `docs/reference/ticket-dependencies.md`.
@@ -187,6 +197,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-7
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Replace terminal-equals-fulfilled assumptions in downstream events and attention. Add policy-filtered graph reads, pagination, lifecycle subscriptions, CLI and API documentation. Keep existing event names for valid cases. Use the design's fulfillment table and stop propagation at fulfilled boundaries.
 - **Tests first:** Decline, reopen, independent completion, event gaps, hidden intermediate, pagination, diamond graph and partial reads.
 - **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/index/index.go`, `internal/index/index_test.go`, `internal/server/server.go`, `internal/server/server_test.go`, `internal/cli/cli.go`, `internal/cli/cli_test.go`, `docs/reference/ticket-dependencies.md`.
@@ -198,6 +209,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-8
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Support recording human decisions through a requesting agent or another authorized participant on normal tickets in an adopted personal project. Preserve distinct requester, respondent and recorder identities. Reuse ticket threads, permission checks and project lists. No separate dashboard or new browser approval controls.
 - **Tests first:** Demonstrate multiple gates, failed QA with added repairs, refusal vs completed decision and attempts to substitute an agent record for human authorization.
 - **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/server/server.go`, `internal/server/server_test.go`, `internal/cli/cli.go`, `internal/cli/cli_test.go`, `docs/reference/human-requests.md`.
@@ -209,6 +221,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** tg-9
 - **Seat:** build
+- **Waits on questions:** none
 - **Change:** Extend the embedded ticket view using the same scoped graph data as the CLI. Group by project, expand and collapse contributions, navigate dependencies and dependents, show link attribution, highlight active work and declined paths. Retain a keyboard-accessible linked list and disk/embedded parity.
 - **Tests first:** Render the export example, isolated ticket, shared prerequisite, inaccessible nodes, long graph and partial read failure. Verify browser behavior at narrow and wide widths.
 - **Fences:** `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/templates/ticket.html`, `internal/web/static/style.css`, `internal/server/server.go`, `internal/server/server_test.go`, `docs/reference/ticket-dependencies.md`.
