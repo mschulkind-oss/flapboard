@@ -12,6 +12,8 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
+// Architecture and invariants: docs/reference/github-pr-lifecycle.md
+
 const prUsage = `usage: flapboard pr <command> [flags]
 
 Commands:

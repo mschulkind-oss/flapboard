@@ -14,6 +14,8 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
+// Architecture and invariants: docs/reference/github-pr-lifecycle.md
+
 // Compile-time check that *Publisher implements hub.PRMutator.
 var _ hub.PRMutator = (*Publisher)(nil)
 

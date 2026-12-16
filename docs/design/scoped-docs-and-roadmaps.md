@@ -20,7 +20,7 @@ next: "Implement compartment visibility, bounded hub bridges, and roadmap/doc sy
 
 **Settled rulings:** [OQ-DR1](#OQ-DR1), [OQ-DR2](#OQ-DR2), [OQ-DR3](#OQ-DR3) (see [Decision Ledger](#9-decision-ledger)).
 
-**Reads with:** [`policy-and-external-lifecycle.md`](./policy-and-external-lifecycle.md) (the policy engine this extends), [`github-pr-lifecycle.md`](./github-pr-lifecycle.md) (sibling design sharing the boundary model), [`../roadmap.md`](../roadmap.md) (priority and sequencing).
+**Reads with:** [`policy-and-external-lifecycle.md`](./policy-and-external-lifecycle.md) (the policy engine this extends), [`github-pr-lifecycle.md`](../reference/github-pr-lifecycle.md) (shipped PR lifecycle sharing the boundary model), [`../roadmap.md`](../roadmap.md) (priority and sequencing).
 
 ---
 

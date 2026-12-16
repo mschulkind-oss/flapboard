@@ -10,6 +10,8 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
+// Architecture and invariants: docs/reference/github-pr-lifecycle.md
+
 var (
 	// ErrStaleHeadSHA is returned when a SHA-pinned PR action no longer matches the PR's head_sha.
 	ErrStaleHeadSHA = errors.New("head_sha_changed")

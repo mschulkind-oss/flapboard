@@ -23,11 +23,13 @@ tags:
 
 This document describes Flapboard's shipped GitHub synchronization, org-wide repository discovery, Gate 1 author-trust admission, and human-gated `/outbox` publishing as implemented at `c5eddaf`.
 
+**Reads with:** [`github-pr-lifecycle.md`](./github-pr-lifecycle.md) (PR directions, allowlisted PR discovery, inline review sync, `head_sha` pinning, and structured `/outbox` PR actions), [`sidings-upstream-github-feedback.md`](./sidings-upstream-github-feedback.md) (opt-in upstream GitHub issue creation from Sidings).
+
 ## Architecture Overview
 
 GitHub sync connects Flapboard projects to GitHub repositories through `internal/sync/github` (`Syncer`, `Publisher`, `Runner`), `internal/hub`, and `internal/policy`:
 
-- **Canonical storage:** Linked tickets carry `external_ref` (`ExternalRef` in `internal/model`: `adapter`, `kind` `"issue"` or `"pr"`, `key` `"owner/repo#number"`, `url`, `etag`, `state`, `synced_at`).
+- **Canonical storage:** Linked tickets carry `external_ref` (`ExternalRef` in `internal/model`: `adapter`, `kind` `"issue"` or `"pr"`, `key` `"owner/repo#number"`, `url`, `etag`, `state`, `synced_at`, plus PR-specific `head_sha`, `ci_sha`, and `direction` documented in [`github-pr-lifecycle.md`](./github-pr-lifecycle.md)).
 - **Actor representation:** Synced GitHub authors are stored as `github:<login>` in `ticket.reporter` and `comment.author`.
 - **Single-writer loop:** Polling and discovery run inside `flapboard serve` via `gh` CLI (`Runner` seam in `internal/sync/github`) unless `--read-only` is passed.
 - **ETag caching:** `Syncer` sends `If-None-Match` on issue/PR and comment polls and treats HTTP `304 Not Modified` as a no-op without burning primary GitHub rate limits. See [Rate-limit budget](#rate-limit-budget) for how the poller stays under the hourly quota with no configuration.
@@ -78,7 +80,7 @@ Comments carry `Visibility` (`VisibilityInternal = "internal"` by default, or `V
 
 - **Internal by default:** `flapboard comment` and internal replies default to `visibility: "internal"` and never leave Flapboard.
 - **Public draft queue:** Drafting a public reply (`flapboard comment <id> --public ...`) sets `visibility: "public"` and `external_state: "pending_approval"` without calling GitHub, and prints a notice pointing the human to `/outbox`.
-- **Human-only approval:** Approving, editing-and-approving, or rejecting in `/outbox` (`/ui/outbox/{id}/{cid}/approve`, `/reject`) requires a human browser session (`human_auth` cookie or trusted Tailscale header). Agents cannot approve their own outbound GitHub writes.
+- **Human-only approval:** Approving, editing-and-approving, or rejecting in `/outbox` (`/ui/outbox/{id}/{cid}/approve`, `/reject`) requires a human browser session (`human_auth` cookie or trusted Tailscale header). Agents cannot approve their own outbound GitHub writes. `/outbox` also gates structured SHA-pinned `PRAction` mutations (`/ui/outbox/pr-actions/{id}/approve`, `/reject`); see [`github-pr-lifecycle.md`](./github-pr-lifecycle.md).
 - **Publish & optional close:** `Publisher.PublishComment` posts the approved body via `gh` and optionally closes the linked GitHub issue when requested (`close_on_publish` policy/opt-in), recording `external_id`, `external_url`, and `external_state: "published"`.
 
 ## Current Values

@@ -15,6 +15,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Architecture and invariants: docs/reference/github-pr-lifecycle.md
+
 const prActionsDir = ".pr_actions"
 
 func (s *MarkdownStore) prActionsPath() string {

@@ -10,6 +10,8 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
+// Architecture and invariants: docs/reference/github-pr-lifecycle.md
+
 // PRFetcher fetches a single GitHub pull request by owner/repo and number.
 type PRFetcher interface {
 	FetchPR(ctx context.Context, repo string, number int) (ExternalTicketInput, error)

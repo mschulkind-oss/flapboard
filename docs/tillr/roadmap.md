@@ -28,7 +28,3 @@ This roadmap orders active design documents and companion build plans by priorit
 ## Milestone 5: Ticket Dependency Graphs and Human Requests
 
 5. [Ticket Dependency Graphs](../design/ticket-dependency-graphs.md) ([build plan](../design/ticket-dependency-graphs-plan.md)) — makes ticket dependencies reliable across moves with cycle prevention, fulfillment notifications, human-request attribution, and an interactive dependency diagram.
-
-## Milestone 6: GitHub Pull Request Lifecycle
-
-6. [GitHub PR Lifecycle](../design/github-pr-lifecycle.md) ([build plan](../design/github-pr-lifecycle-plan.md)) — tracks incoming, outgoing, and review-requested GitHub PRs through one `head_sha`-pinned lifecycle with `/outbox` human review gates and CLI/server integration.

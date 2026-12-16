@@ -13,6 +13,8 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
+// Architecture and invariants: docs/reference/github-pr-lifecycle.md
+
 // SetPRFetcher configures the GitHub PR fetcher used by POST /v1/prs/track.
 func (s *Server) SetPRFetcher(f hub.PRFetcher) {
 	s.prFetcher = f
