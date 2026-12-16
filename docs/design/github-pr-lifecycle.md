@@ -1,12 +1,11 @@
 ---
 status: accepted
-stage: DECIDED
-next: "Implement GitHub PR discovery, inline review sync, head_sha pinning, and /outbox PR gates per settled rulings OQ-PR1, OQ-PR2, and OQ-PR3"
+stage: BUILT
 ---
 
 # Tracking every GitHub PR through one SHA-pinned lifecycle without coupling Flapboard to tillr
 
-**Status:** 2026-12-13. Settled; nothing built yet. Grounded at `b145747`.
+**Status:** 2026-12-16. Built and verified against `0550f62`.
 
 > **In short.** Flapboard models incoming, outgoing, and review-requested GitHub PRs as one `kind: pr` transactional lifecycle with `head_sha`-pinned `/outbox` human gates, while leaving code review, `pr-triage`, and fix execution decoupled in repo agents or `tillr`.
 
@@ -142,10 +141,10 @@ Agents propose PR actions directly on the ticket (via CLI/API), which appear in 
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| D1 | Decouple Flapboard (PR lifecycle + `/outbox` gates) from repo agents / `tillr` (code review + fixes) | 2026-12-11 | [§1](#1-verdict-and-core-principles) | — |
-| D2 | Unify `incoming`, `outgoing`, and `review_requested` under one `kind: pr` lifecycle | 2026-12-11 | [§3](#3-three-pr-directions-and-routing) | — |
-| D3 | Keep CI strictly PR-attached (covering Actions + CircleCI via GitHub statuses) | 2026-12-11 | [§1](#1-verdict-and-core-principles) | — |
-| <a id="OQ-PR1"></a>[OQ-PR1](#OQ-PR1) | Explicit org/repo allowlist in `config.yaml` (with optional `*` wildcard per host), plus `flapboard pr track <url>` for one-offs | 2026-12-13 | [§3](#3-three-pr-directions-and-routing) | — |
-| <a id="OQ-PR2"></a>[OQ-PR2](#OQ-PR2) | Human-gate all outbound PR actions by default, with an opt-in policy preset to auto-post non-approving comments on configured internal orgs | 2026-12-13 | [§4.3](#43-structured-outbox-pr-actions) | — |
-| <a id="OQ-PR3"></a>[OQ-PR3](#OQ-PR3) | Agent pushes the feature branch via its own `git` broker; `/outbox` gates only `gh pr create` | 2026-12-13 | [§4.3](#43-structured-outbox-pr-actions) | — |
-| D4 | Align PR discovery rate-limit backoff with the shipped live-quota `Governor` (`maxPause = 65m` ceiling, honoring full `Retry-After` / reset windows; designer reconciliation with [`github-sync.md`](../reference/github-sync.md#rate-limit-budget), owner may overturn) | 2026-12-16 | [§5](#5-edge-cases-failure-modes-concurrency-and-defaults) | — |
+| D1 | Decouple Flapboard (PR lifecycle + `/outbox` gates) from repo agents / `tillr` (code review + fixes) | 2026-12-11 | [§1](#1-verdict-and-core-principles) | `7d251ad`, `6a80ef8`, `c9182bc` |
+| D2 | Unify `incoming`, `outgoing`, and `review_requested` under one `kind: pr` lifecycle | 2026-12-11 | [§3](#3-three-pr-directions-and-routing) | `7692843`, `c315549` |
+| D3 | Keep CI strictly PR-attached (covering Actions + CircleCI via GitHub statuses) | 2026-12-11 | [§1](#1-verdict-and-core-principles) | `4706014` |
+| <a id="OQ-PR1"></a>[OQ-PR1](#OQ-PR1) | Explicit org/repo allowlist in `config.yaml` (with optional `*` wildcard per host), plus `flapboard pr track <url>` for one-offs | 2026-12-13 | [§3](#3-three-pr-directions-and-routing) | `d10d7d1`, `c315549`, `c9182bc` |
+| <a id="OQ-PR2"></a>[OQ-PR2](#OQ-PR2) | Human-gate all outbound PR actions by default, with an opt-in policy preset to auto-post non-approving comments on configured internal orgs | 2026-12-13 | [§4.3](#43-structured-outbox-pr-actions) | `5c9b775`, `6a80ef8` |
+| <a id="OQ-PR3"></a>[OQ-PR3](#OQ-PR3) | Agent pushes the feature branch via its own `git` broker; `/outbox` gates only `gh pr create` | 2026-12-13 | [§4.3](#43-structured-outbox-pr-actions) | `5c9b775`, `6a80ef8`, `c9182bc` |
+| D4 | Align PR discovery rate-limit backoff with the shipped live-quota `Governor` (`maxPause = 65m` ceiling, honoring full `Retry-After` / reset windows; designer reconciliation with [`github-sync.md`](../reference/github-sync.md#rate-limit-budget), owner may overturn) | 2026-12-16 | [§5](#5-edge-cases-failure-modes-concurrency-and-defaults) | `5c7b0a5`, `c315549` |
