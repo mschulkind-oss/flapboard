@@ -3445,8 +3445,17 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	// Unlinked siding ticket: no amber banner, quiet File on GitHub… trigger.
+	ticketPage := getHTML(t, ts.URL+"/tickets/"+sidingTk.DisplayID())
+	if strings.Contains(ticketPage, "GITHUB UPSTREAM") || strings.Contains(ticketPage, "Setup required") {
+		t.Fatalf("siding ticket page renders uninvited upstream banner")
+	}
+	if !strings.Contains(ticketPage, "File on GitHub…") || !strings.Contains(ticketPage, "Open pre-filled in GitHub ↗") {
+		t.Fatalf("siding ticket page missing File on GitHub… trigger or pre-filled GitHub link")
+	}
+
 	// Rung 1: gh missing.
-	for _, u := range []string{ts.URL + "/sidings", ts.URL + "/tickets/" + sidingTk.DisplayID()} {
+	for _, u := range []string{ts.URL + "/sidings"} {
 		body := getHTML(t, u)
 		if !strings.Contains(body, "Install it on the host:") || !strings.Contains(body, "Re-check") || !strings.Contains(body, "Open pre-filled issue in GitHub") {
 			t.Fatalf("rung 1 missing expected text on %s", u)
@@ -3455,7 +3464,7 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 
 	// Rung 2: gh installed, not authenticated.
 	ghInstalled = true
-	for _, u := range []string{ts.URL + "/sidings", ts.URL + "/tickets/" + sidingTk.DisplayID()} {
+	for _, u := range []string{ts.URL + "/sidings"} {
 		body := getHTML(t, u)
 		if !strings.Contains(body, "gh auth login") || !strings.Contains(body, "Re-check") {
 			t.Fatalf("rung 2 missing expected text on %s", u)
@@ -3464,7 +3473,7 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 
 	// Rung 3: gh authenticated, github_upstream.enabled == false.
 	ghAuthed = true
-	for _, u := range []string{ts.URL + "/sidings", ts.URL + "/tickets/" + sidingTk.DisplayID()} {
+	for _, u := range []string{ts.URL + "/sidings"} {
 		body := getHTML(t, u)
 		if !strings.Contains(body, `action="/ui/github/enable"`) || !strings.Contains(body, "Enable GitHub Upstream Feedback") {
 			t.Fatalf("rung 3 missing 1-click enable form on %s", u)
@@ -3481,8 +3490,11 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 	defer tsRO.Close()
 
 	roBody := getHTML(t, tsRO.URL+"/tickets/"+sidingTk.DisplayID())
-	if !strings.Contains(roBody, "flapboard github enable") || !strings.Contains(roBody, `<button type="submit" class="btn" disabled>Save Repo</button>`) {
-		t.Fatalf("read-only ticket page missing flapboard github enable notice or disabled Save Repo button")
+	if !strings.Contains(roBody, "File on GitHub…") || !strings.Contains(roBody, "Open pre-filled in GitHub ↗") {
+		t.Fatalf("read-only ticket page missing File on GitHub… trigger or pre-filled GitHub link")
+	}
+	if strings.Contains(roBody, `action="/ui/github/enable"`) {
+		t.Fatalf("read-only ticket page renders host config mutation form")
 	}
 
 	// Enable github_upstream via UI form.
@@ -3497,7 +3509,7 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 	}
 
 	// Rung 4: ready == true, but siding missing repo.
-	for _, u := range []string{ts.URL + "/sidings", ts.URL + "/tickets/" + sidingTk.DisplayID()} {
+	for _, u := range []string{ts.URL + "/sidings"} {
 		body := getHTML(t, u)
 		if !strings.Contains(body, `action="/ui/sidings/ext-lib/repo"`) || !strings.Contains(body, "Save Repo") {
 			t.Fatalf("rung 4 missing inline repo setter on %s", u)

@@ -164,50 +164,6 @@
         </div>
         {{end}}
 
-        {{if .ShowUpstreamHappyPath}}
-        <section class="upstream-banner" aria-label="GitHub Upstream Happy Path">
-          <div class="upstream-banner-head">
-            <span class="upstream-pill">GITHUB UPSTREAM</span>
-            <strong>Setup required before submitting {{.Ticket.ID}} upstream</strong>
-          </div>
-          <div class="upstream-banner-body">
-            {{if and .GitHubStatus (not .GitHubStatus.GHInstalled)}}
-            <p class="upstream-rung">Flapboard uses the host <code>gh</code> CLI (no separate tokens stored). Install it on the host: <code>{{if .GitHubStatus.InstallHint}}{{.GitHubStatus.InstallHint}}{{else}}brew install gh{{end}}</code></p>
-            {{else if and .GitHubStatus (not .GitHubStatus.GHAuthenticated)}}
-            <p class="upstream-rung"><code>gh</code> is installed, but not authenticated. Run in a host terminal: <code>{{if .GitHubStatus.AuthHint}}{{.GitHubStatus.AuthHint}}{{else}}gh auth login{{end}}</code></p>
-            {{else if and .GitHubStatus (not .GitHubStatus.UpstreamEnabled)}}
-            <p class="upstream-rung"><code>gh</code> is authenticated{{if .GitHubStatus.GHUser}} as <strong>{{.GitHubStatus.GHUser}}</strong>{{end}}, but <code>github_upstream.enabled</code> is <code>false</code>. Opt-in only: nothing is ever posted without your explicit review and click on each ticket.</p>
-            {{if .ReadOnly}}
-            <p class="upstream-ro-note">Read-only mode: run <code>flapboard github enable</code> on the host to opt in.</p>
-            {{else}}
-            <form method="post" action="/ui/github/enable" class="upstream-inline-form">
-              <input type="hidden" name="redirect" value="/tickets/{{.DisplayID}}">
-              <button type="submit" class="btn btn-primary">Enable GitHub Upstream Feedback</button>
-            </form>
-            {{end}}
-            {{end}}
-
-            {{if not .SidingRepo}}
-            <form method="post" action="/ui/sidings/{{.Ticket.Project}}/repo" class="upstream-repo-form">
-              <label for="siding-repo-{{.Ticket.Project}}">Target repo for <strong>{{.Ticket.Project}}</strong>:</label>
-              <input id="siding-repo-{{.Ticket.Project}}" type="text" name="repo" placeholder="owner/repo" class="upstream-input" required{{if .ReadOnly}} disabled{{end}}>
-              <input type="hidden" name="redirect" value="/tickets/{{.DisplayID}}">
-              <button type="submit" class="btn"{{if .ReadOnly}} disabled{{end}}>Save Repo</button>
-            </form>
-            {{end}}
-          </div>
-          <div class="upstream-banner-actions">
-            <button type="button" class="btn btn-muted github-recheck-btn" data-status-url="/v1/github/status">Re-check</button>
-            {{if .FallbackIssueURL}}
-            <a href="{{.FallbackIssueURL}}" class="btn btn-muted" target="_blank" rel="noopener noreferrer">Open pre-filled issue in GitHub</a>
-            {{else}}
-            <span class="btn btn-muted is-disabled" aria-disabled="true" title="Set a siding owner/repo to enable the pre-filled GitHub link">Open pre-filled issue in GitHub</span>
-            {{end}}
-            <span class="github-recheck-msg" aria-live="polite"></span>
-          </div>
-        </section>
-        {{end}}
-
         {{if .CanReviewUpstream}}
         <section class="card upstream-review-card" aria-label="Review and Submit Upstream">
           <div class="upstream-review-head">
@@ -389,6 +345,38 @@
           </div>
           {{end}}
         </div>
+
+        {{if .ShowFileOnGitHubPanel}}
+        <div class="inspector-card file-on-github">
+          <details class="fog" id="file-on-github">
+            <summary class="btn btn-muted fog-trigger">File on GitHub…</summary>
+            <div class="fog-panel" id="fog-panel">
+              <p class="fog-lede">Opens a pre-filled new issue in your browser. Nothing is sent by Flapboard.</p>
+              <label class="fog-field" for="fog-repo">Target repo</label>
+              <input id="fog-repo" type="text" class="upstream-input" value="{{.SidingRepo}}" placeholder="owner/repo" autocomplete="off">
+              <label class="fog-field" for="fog-title">Title</label>
+              <input id="fog-title" type="text" class="upstream-input" value="{{.UpstreamTitle}}" autocomplete="off">
+              {{if .UpstreamComments}}
+              <span class="fog-field">Include comments (internal notes excluded by default)</span>
+              <div class="upstream-comment-list">
+                {{range .UpstreamComments}}
+                <label class="upstream-comment-opt">
+                  <input type="checkbox" class="fog-comment-toggle" data-comment-id="{{.ID}}" data-comment-author="{{.Author}}" data-comment-body="{{.Body}}"{{if .Selected}} checked{{end}}>
+                  <span><strong>{{.ID}}</strong> ({{.Visibility}}{{if .Author}} · {{.Author}}{{end}})</span>
+                </label>
+                {{end}}
+              </div>
+              {{end}}
+              <label class="fog-field" for="fog-body">Body</label>
+              <textarea id="fog-body" name="body" rows="8" class="outbox-edit-textarea" data-base-body="{{.Ticket.Body}}">{{.UpstreamBody}}</textarea>
+              <p class="fog-hint" id="fog-hint" role="status"{{if .FallbackIssueURL}} hidden{{end}}>Enter owner/repo to open a pre-filled GitHub issue</p>
+              <div class="fog-actions">
+                <a id="fog-open" class="btn btn-primary fog-open" target="_blank" rel="noopener noreferrer"{{if .FallbackIssueURL}} href="{{.FallbackIssueURL}}"{{else}} aria-disabled="true"{{end}}>Open pre-filled in GitHub ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+        {{end}}
 
         {{if .DependsOnRefs}}
         <div class="inspector-card">
@@ -919,6 +907,66 @@
           });
         });
       }
+    })();
+    (function () {
+      var panel = document.getElementById("fog-panel");
+      if (!panel) return;
+      var repoEl = document.getElementById("fog-repo");
+      var titleEl = document.getElementById("fog-title");
+      var bodyEl = document.getElementById("fog-body");
+      var openEl = document.getElementById("fog-open");
+      var hintEl = document.getElementById("fog-hint");
+      var toggles = panel.querySelectorAll(".fog-comment-toggle");
+      // Mirrors internal/sync/github.NormalizeGitHubRepo.
+      function normalizeRepo(raw) {
+        var s = (raw || "").trim();
+        var scheme = /^https?:\/\//i.test(s);
+        if (scheme) s = s.replace(/^https?:\/\//i, "");
+        if (/^github\.com\//i.test(s)) {
+          s = s.slice("github.com/".length);
+        } else if (scheme || /^[^\/]*\./.test(s)) {
+          return "";
+        }
+        s = s.replace(/\/+$/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+        return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(s) ? s : "";
+      }
+      function update() {
+        var repo = normalizeRepo(repoEl.value);
+        var params = [];
+        if (titleEl.value) params.push("title=" + encodeURIComponent(titleEl.value));
+        if (bodyEl.value) params.push("body=" + encodeURIComponent(bodyEl.value));
+        if (repo) {
+          openEl.href = "https://github.com/" + repo + "/issues/new" + (params.length ? "?" + params.join("&") : "");
+          openEl.removeAttribute("aria-disabled");
+          hintEl.hidden = true;
+        } else {
+          openEl.removeAttribute("href");
+          openEl.setAttribute("aria-disabled", "true");
+          hintEl.hidden = false;
+        }
+      }
+      repoEl.addEventListener("input", update);
+      titleEl.addEventListener("input", update);
+      bodyEl.addEventListener("input", update);
+      toggles.forEach(function (cb) {
+        cb.addEventListener("change", function () {
+          const parts = [];
+          const base = (bodyEl.getAttribute("data-base-body") || "").trim();
+          if (base) parts.push(base);
+          toggles.forEach(function (item) {
+            if (!item.checked) return;
+            const id = item.getAttribute("data-comment-id") || "";
+            const author = item.getAttribute("data-comment-author") || "";
+            const cbody = (item.getAttribute("data-comment-body") || "").trim();
+            if (!cbody) return;
+            const label = author ? id + " · " + author : id;
+            parts.push("Comment (" + label + "):\n" + cbody);
+          });
+          bodyEl.value = parts.join("\n\n---\n\n");
+          update();
+        });
+      });
+      update();
     })();
   </script>
   <script id="project-directory-data" type="application/json">{{.ProjectDirectoryJSON}}</script>

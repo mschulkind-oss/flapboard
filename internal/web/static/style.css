@@ -3486,3 +3486,45 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   background: var(--code-bg);
   border-radius: 4px;
 }
+
+/* Quiet "File on GitHub…" trigger and per-ticket composer (Ticket Info inspector). */
+.file-on-github {
+  padding-bottom: 0.75rem;
+}
+.fog summary {
+  list-style: none;
+  cursor: pointer;
+  display: inline-block;
+}
+.fog summary::-webkit-details-marker {
+  display: none;
+}
+.fog[open] > summary {
+  margin-bottom: 0.6rem;
+}
+.fog-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  font-size: 0.88rem;
+}
+.fog-lede,
+.fog-field {
+  margin: 0;
+  color: var(--text-secondary);
+}
+.fog-field {
+  font-weight: 600;
+}
+.fog-hint {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+.fog-actions {
+  margin-top: 0.3rem;
+}
+.fog-open[aria-disabled="true"] {
+  opacity: 0.6;
+  pointer-events: none;
+}

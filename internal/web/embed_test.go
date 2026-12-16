@@ -633,7 +633,19 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 		})
 	}
 
-	// 2. Happy Path rungs on /tickets/{id}.
+	// 2. Quiet File on GitHub… trigger on /tickets/{id}: no amber banner, composer with primary browser link.
+	managedSum := model.ProjectSummary{
+		Project: model.Project{Slug: "core", Type: model.BoardTypeManaged, DisplayName: "Core"},
+	}
+	fullURLRepo := model.ProjectSummary{
+		Project: model.Project{Slug: "ext-lib", Type: model.BoardTypeExternal, DisplayName: "Ext Lib", Repo: "https://github.com/owner/ext-lib.git"},
+	}
+	managedTicket := model.Ticket{
+		ID: "CORE-1", Slug: "managed-bug", Project: "core", Title: "Managed bug", Body: "Managed body",
+		Kind: "bug", Status: "open", Reporter: "project:tillr/agent", CreatedAt: now, UpdatedAt: now,
+	}
+	linkedSidingTicket := sidingTicket
+	linkedSidingTicket.ExternalRef = &model.ExternalRef{Adapter: "github", Key: "owner/ext-lib#1", URL: "https://github.com/owner/ext-lib/issues/1"}
 	for _, tc := range []struct {
 		name     string
 		renderer *Renderer
@@ -641,38 +653,59 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 		sums     []model.ProjectSummary
 		st       *githubsync.GitHubStatus
 		wants    []string
+		forbids  []string
 	}{
 		{
-			name:     "ticket_rung1_gh_missing",
+			name:     "ticket_trigger_gh_missing",
 			renderer: rw,
 			ticket:   sidingTicket,
 			sums:     []model.ProjectSummary{sidingWithRepo},
 			st:       &githubsync.GitHubStatus{GHInstalled: false, InstallHint: "pacman -S github-cli / apt install gh"},
-			wants:    []string{"pacman -S github-cli / apt install gh", "Re-check", "Open pre-filled issue in GitHub", "https://github.com/owner/ext-lib/issues/new?"},
+			wants:    []string{`File on GitHub…`, `Open pre-filled in GitHub ↗`, `id="fog-open"`, "https://github.com/owner/ext-lib/issues/new?"},
+			forbids:  []string{"GITHUB UPSTREAM", "Setup required", "pacman -S github-cli", "Enable GitHub Upstream Feedback", "/ui/github/enable"},
 		},
 		{
-			name:     "ticket_rung2_gh_unauth",
-			renderer: rw,
-			ticket:   sidingTicket,
-			sums:     []model.ProjectSummary{sidingWithRepo},
-			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: false, AuthHint: "gh auth login"},
-			wants:    []string{"gh auth login", "Re-check", "Open pre-filled issue in GitHub"},
-		},
-		{
-			name:     "ticket_rung3_disabled_ro",
+			name:     "ticket_trigger_readonly",
 			renderer: ro,
 			ticket:   sidingTicket,
 			sums:     []model.ProjectSummary{sidingWithRepo},
 			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: false, ReadOnly: true},
-			wants:    []string{"flapboard github enable", "Re-check", "Open pre-filled issue in GitHub"},
+			wants:    []string{`File on GitHub…`, `Open pre-filled in GitHub ↗`, "https://github.com/owner/ext-lib/issues/new?"},
+			forbids:  []string{"GITHUB UPSTREAM", "Setup required", "Enable GitHub Upstream Feedback"},
 		},
 		{
-			name:     "ticket_rung4_missing_repo",
+			name:     "ticket_trigger_full_url_repo",
+			renderer: rw,
+			ticket:   sidingTicket,
+			sums:     []model.ProjectSummary{fullURLRepo},
+			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true},
+			wants:    []string{`File on GitHub…`, "https://github.com/owner/ext-lib/issues/new?"},
+			forbids:  []string{"GITHUB UPSTREAM", "Setup required"},
+		},
+		{
+			name:     "ticket_trigger_missing_repo_hint",
 			renderer: rw,
 			ticket:   sidingNoRepoTicket,
 			sums:     []model.ProjectSummary{sidingNoRepo},
 			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true},
-			wants:    []string{`action="/ui/sidings/ext-norepo/repo"`, "Save Repo", "Re-check"},
+			wants:    []string{`File on GitHub…`, "Enter owner/repo to open a pre-filled GitHub issue", `aria-disabled="true"`},
+			forbids:  []string{"GITHUB UPSTREAM", "Setup required", `href="https://github.com/`},
+		},
+		{
+			name:     "ticket_no_trigger_managed",
+			renderer: rw,
+			ticket:   managedTicket,
+			sums:     []model.ProjectSummary{managedSum},
+			st:       &githubsync.GitHubStatus{GHInstalled: false},
+			forbids:  []string{"File on GitHub…", `class="fog-panel"`, "Open pre-filled in GitHub"},
+		},
+		{
+			name:     "ticket_no_trigger_linked_siding",
+			renderer: rw,
+			ticket:   linkedSidingTicket,
+			sums:     []model.ProjectSummary{sidingWithRepo},
+			st:       &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true},
+			forbids:  []string{"File on GitHub…", `class="fog-panel"`, "GITHUB UPSTREAM"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -684,6 +717,11 @@ func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 			for _, w := range tc.wants {
 				if !strings.Contains(html, w) {
 					t.Errorf("%s: missing %q", tc.name, w)
+				}
+			}
+			for _, f := range tc.forbids {
+				if strings.Contains(html, f) {
+					t.Errorf("%s: unexpectedly contains %q", tc.name, f)
 				}
 			}
 		})

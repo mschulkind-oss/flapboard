@@ -526,7 +526,7 @@ type TicketPageData struct {
 	GitHubStatus          *githubsync.GitHubStatus
 	IsSidingTicket        bool
 	SidingRepo            string
-	ShowUpstreamHappyPath bool
+	ShowFileOnGitHubPanel bool
 	CanReviewUpstream     bool
 	ShowUpstreamSyncTip   bool
 	UpstreamTitle         string
@@ -932,7 +932,7 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 	isOpen := t.Status == "open"
 	hasExtRef := t.ExternalRef != nil
 	ghReady := opts.GitHubStatus != nil && opts.GitHubStatus.Ready
-	showHappyPath := isSiding && isOpen && !hasExtRef && opts.GitHubStatus != nil && (!ghReady || sidingRepo == "")
+	showFileOnGitHub := isSiding && isOpen && !hasExtRef
 	canReviewUpstream := isSiding && isOpen && !hasExtRef && ghReady && sidingRepo != ""
 	syncIssuesOn := projSummary != nil && projSummary.GitHubSyncEnabled() && projSummary.Sync.GitHub.Issues
 	showUpstreamSyncTip := isSiding && t.IsGitHub() && !syncIssuesOn
@@ -961,7 +961,7 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		GitHubStatus:          opts.GitHubStatus,
 		IsSidingTicket:        isSiding,
 		SidingRepo:            sidingRepo,
-		ShowUpstreamHappyPath: showHappyPath,
+		ShowFileOnGitHubPanel: showFileOnGitHub,
 		CanReviewUpstream:     canReviewUpstream,
 		ShowUpstreamSyncTip:   showUpstreamSyncTip,
 		UpstreamTitle:         t.Title,
