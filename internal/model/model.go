@@ -114,6 +114,7 @@ type Project struct {
 	Slug        string             `yaml:"slug" json:"slug"`
 	Type        string             `yaml:"type,omitempty" json:"type,omitempty"`
 	Boundary    string             `yaml:"boundary,omitempty" json:"boundary,omitempty"`
+	Visibility  string             `yaml:"visibility,omitempty" json:"visibility,omitempty"`
 	DisplayName string             `yaml:"display_name,omitempty" json:"display_name,omitempty"`
 	Description string             `yaml:"description,omitempty" json:"description,omitempty"`
 	IDPrefix    string             `yaml:"id_prefix,omitempty" json:"id_prefix,omitempty"`
@@ -128,6 +129,19 @@ type Project struct {
 	BuiltIn     bool               `yaml:"-" json:"built_in,omitempty"`
 	CreatedAt   time.Time          `yaml:"created_at" json:"created_at"`
 	UpdatedAt   time.Time          `yaml:"updated_at,omitempty" json:"updated_at,omitempty"`
+}
+
+// EffectiveVisibility returns the project's visibility tier. An explicit
+// project visibility wins, then the docs default, and everything else fails
+// closed to private.
+func (p Project) EffectiveVisibility() string {
+	if strings.TrimSpace(p.Visibility) != "" {
+		return NormalizeVisibility(p.Visibility)
+	}
+	if p.Docs != nil && strings.TrimSpace(p.Docs.DefaultVisibility) != "" {
+		return p.Docs.EffectiveDefaultVisibility()
+	}
+	return VisibilityPrivate
 }
 
 // Compartment boundary values for projects.

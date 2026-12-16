@@ -2779,3 +2779,227 @@ func TestHubUpstreamTicketNormalizesFullGitHubURLRepo(t *testing.T) {
 		}
 	}
 }
+
+func TestForProjectsAggregatesHonorAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	for _, slug := range []string{"alpha", "beta", "gamma"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, DisplayName: slug}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+	// alpha files into beta (a denied target when only alpha is allowed) and
+	// alpha files a survey aimed at gamma.
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "beta", Kind: "task", Title: "from alpha", Actor: "project:alpha"}); err != nil {
+		t.Fatalf("CreateTicket beta: %v", err)
+	}
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Kind: "task", Title: "own", Actor: "project:alpha"}); err != nil {
+		t.Fatalf("CreateTicket alpha: %v", err)
+	}
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Kind: "task", Title: "survey", Actor: "human", Targets: []string{"gamma"}}); err != nil {
+		t.Fatalf("CreateTicket survey: %v", err)
+	}
+
+	allowAlpha := []string{"alpha"}
+	out, err := h.OutgoingCountsForProjects(allowAlpha)
+	if err != nil {
+		t.Fatalf("OutgoingCountsForProjects: %v", err)
+	}
+	if out["alpha"][1] != 0 {
+		t.Fatalf("alpha outgoing total with beta denied = %d, want 0 (target beta excluded)", out["alpha"][1])
+	}
+	if both, _ := h.OutgoingCountsForProjects([]string{"alpha", "beta"}); both["alpha"][1] != 1 {
+		t.Fatalf("alpha outgoing total with both allowed = %d, want 1", both["alpha"][1])
+	}
+	if _, leaked := out["beta"]; leaked {
+		t.Fatalf("denied reporter leaked into outgoing counts: %v", out)
+	}
+
+	if fs, err := h.FlowStatsForProjects("beta", allowAlpha, ""); err != nil || fs.Total != 0 {
+		t.Fatalf("FlowStatsForProjects(beta, alpha-only) = total %d err %v, want empty", fs.Total, err)
+	}
+	if fs, err := h.FlowStatsForProjects("", allowAlpha, ""); err != nil || fs.Total != 2 {
+		t.Fatalf("global FlowStatsForProjects total = %d err %v, want 2 (alpha only)", fs.Total, err)
+	}
+
+	// A newer survey in denied beta must not take the single LIMIT slot from alpha.
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "beta", Kind: "task", Title: "newer beta survey", Actor: "human", Targets: []string{"gamma"}}); err != nil {
+		t.Fatalf("CreateTicket newer beta survey: %v", err)
+	}
+	if n, err := h.ActiveSurveyCountForProjects([]string{"gamma"}); err != nil || n != 0 {
+		t.Fatalf("ActiveSurveyCountForProjects(gamma) = %d, %v; want 0", n, err)
+	}
+	if n, err := h.ActiveSurveyCountForProjects(allowAlpha); err != nil || n != 1 {
+		t.Fatalf("ActiveSurveyCountForProjects(alpha) = %d, %v; want 1", n, err)
+	}
+	surveys, err := h.ListSurveysForProjects(nil, allowAlpha, 1)
+	if err != nil {
+		t.Fatalf("ListSurveysForProjects: %v", err)
+	}
+	if len(surveys) != 1 || surveys[0].Project != "alpha" {
+		t.Fatalf("ListSurveysForProjects(alpha, limit=1) = %+v, want the alpha survey ahead of the newer denied beta survey", surveys)
+	}
+	if none, err := h.ListSurveysForProjects(nil, []string{}, 10); err != nil || len(none) != 0 {
+		t.Fatalf("empty allowlist surveys = %d, %v; want 0", len(none), err)
+	}
+}
+
+func TestResolveTicketVisibilityBranches(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	for _, slug := range []string{"alpha", "beta", "gamma"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, DisplayName: slug}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+	// alpha: explicit project visibility. beta: unconfigured (fail closed).
+	// gamma: docs default, roadmap path, and a path rule.
+	if _, err := st.UpdateProject("alpha", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPeers
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject alpha: %v", err)
+	}
+	if _, err := st.UpdateProject("gamma", func(p *model.Project) error {
+		p.Docs = &model.ProjectDocsConfig{
+			DefaultVisibility: model.VisibilityPeers,
+			Roadmap:           "roadmap.md",
+			Rules: []model.DocVisibilityRule{
+				{Pattern: "roadmap.md", Visibility: model.VisibilityPublic, Audience: []string{"team"}},
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject gamma: %v", err)
+	}
+	if err := idx.UpsertRoadmapSnapshot(model.RoadmapSnapshot{
+		Project: "gamma",
+		Entries: []model.RoadmapEntry{{RepoKey: "roadmap.md#item-a", Title: "A", Visibility: model.VisibilityPeers, AudienceTags: []string{"ops"}}},
+	}); err != nil {
+		t.Fatalf("UpsertRoadmapSnapshot: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		t        model.Ticket
+		wantVis  string
+		wantTags []string
+	}{
+		{"ordinary explicit project visibility", model.Ticket{Project: "alpha", Kind: "task"}, model.VisibilityPeers, nil},
+		{"ordinary unconfigured project fails closed", model.Ticket{Project: "beta", Kind: "task"}, model.VisibilityPrivate, nil},
+		{"ordinary docs default", model.Ticket{Project: "gamma", Kind: "task"}, model.VisibilityPeers, nil},
+		{"ordinary missing project fails closed", model.Ticket{Project: "nope", Kind: "task"}, model.VisibilityPrivate, nil},
+		{"roadmap indexed entry", model.Ticket{Project: "gamma", Kind: model.KindRoadmap, SourceRef: "roadmap.md#item-a"}, model.VisibilityPeers, []string{"ops"}},
+		{"roadmap fragment stripped to path rule", model.Ticket{Project: "gamma", Kind: model.KindRoadmap, SourceRef: "roadmap.md#unindexed"}, model.VisibilityPublic, []string{"team"}},
+		{"roadmap empty path uses docs roadmap", model.Ticket{Project: "gamma", Kind: model.KindRoadmap, SourceRef: "#unindexed"}, model.VisibilityPublic, []string{"team"}},
+		{"roadmap unmatched path uses docs default", model.Ticket{Project: "gamma", Kind: model.KindRoadmap, SourceRef: "other.md#x"}, model.VisibilityPeers, nil},
+		{"roadmap without docs fails closed", model.Ticket{Project: "beta", Kind: model.KindRoadmap, SourceRef: "roadmap.md#x"}, model.VisibilityPrivate, nil},
+		{"roadmap missing project fails closed", model.Ticket{Project: "nope", Kind: model.KindRoadmap, SourceRef: "roadmap.md#x"}, model.VisibilityPrivate, nil},
+		{"roadmap without source ref uses project visibility", model.Ticket{Project: "gamma", Kind: model.KindRoadmap}, model.VisibilityPeers, nil},
+	}
+	for _, c := range cases {
+		vis, tags := h.ResolveTicketVisibility(c.t)
+		if vis != c.wantVis {
+			t.Errorf("%s: visibility = %q, want %q", c.name, vis, c.wantVis)
+		}
+		if !slices.Equal(tags, c.wantTags) {
+			t.Errorf("%s: audience tags = %v, want %v", c.name, tags, c.wantTags)
+		}
+	}
+}
+
+func TestForProjectsWrappersHonorAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	for _, slug := range []string{"alpha", "beta"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, DisplayName: slug}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+	// Survey in beta, followup in alpha and beta, and an untargeted ticket in the inbox.
+	survey, _, err := h.CreateTicket(CreateTicketInput{Project: "beta", Kind: "task", Title: "survey", Actor: "human", Targets: []string{"alpha"}})
+	if err != nil {
+		t.Fatalf("CreateTicket survey: %v", err)
+	}
+	for _, proj := range []string{"alpha", "beta"} {
+		if _, _, err := h.CreateTicket(CreateTicketInput{Project: proj, Kind: "task", Title: "followup " + proj, Actor: "human", Context: map[string]string{"survey": survey.ID}}); err != nil {
+			t.Fatalf("CreateTicket followup %s: %v", proj, err)
+		}
+	}
+	if _, _, err := h.CreateTicket(CreateTicketInput{Kind: "task", Title: "loose", Actor: "human"}); err != nil {
+		t.Fatalf("CreateTicket inbox: %v", err)
+	}
+
+	fu, err := h.ListSurveyFollowupsForProjects(survey.ID, []string{"alpha"})
+	if err != nil {
+		t.Fatalf("ListSurveyFollowupsForProjects: %v", err)
+	}
+	if len(fu) != 1 || fu[0].Project != "alpha" {
+		t.Fatalf("ListSurveyFollowupsForProjects(alpha) = %+v, want one alpha followup", fu)
+	}
+	if none, err := h.ListSurveyFollowupsForProjects(survey.ID, []string{}); err != nil || len(none) != 0 {
+		t.Fatalf("empty allowlist followups = %d, %v; want 0", len(none), err)
+	}
+
+	if sum, err := h.ExternalSummaryForProjects([]string{"alpha"}); err != nil || sum.TotalCount != 0 {
+		t.Fatalf("ExternalSummaryForProjects(alpha) = %+v, %v; want no inbox tickets", sum, err)
+	}
+	if sum, err := h.ExternalSummaryForProjects([]string{model.InboxProject}); err != nil || sum.TotalCount != 1 {
+		t.Fatalf("ExternalSummaryForProjects(inbox) = %+v, %v; want the inbox ticket", sum, err)
+	}
+
+	if out, err := h.ListOutboxCommentsForProjects("", []string{}); err != nil || len(out) != 0 {
+		t.Fatalf("ListOutboxCommentsForProjects(empty allowlist) = %d, %v; want 0", len(out), err)
+	}
+}

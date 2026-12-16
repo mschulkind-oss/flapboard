@@ -2487,3 +2487,69 @@ func dedupeStrings(in []string) []string {
 	}
 	return out
 }
+
+// ResolveTicketVisibility returns the visibility tier and audience tags that
+// govern reads of t. Roadmap tickets use their roadmap entry (or the docs path
+// rule) and every other ticket uses its project's effective visibility. Any
+// failure to resolve fails closed to private.
+func (h *Hub) ResolveTicketVisibility(t model.Ticket) (string, []string) {
+	proj, err := h.store.GetProject(t.Project)
+	if err != nil {
+		return model.VisibilityPrivate, nil
+	}
+	if t.Kind != model.KindRoadmap || strings.TrimSpace(t.SourceRef) == "" {
+		return proj.EffectiveVisibility(), nil
+	}
+	if entry, err := h.index.GetRoadmapEntry(t.Project, t.SourceRef); err == nil {
+		return model.NormalizeVisibility(entry.Visibility), slices.Clone(entry.AudienceTags)
+	}
+	if proj.Docs == nil {
+		return model.VisibilityPrivate, nil
+	}
+	path := t.SourceRef
+	if i := strings.Index(path, "#"); i >= 0 {
+		path = path[:i]
+	}
+	if strings.TrimSpace(path) == "" {
+		path = proj.Docs.Roadmap
+	}
+	vis, tags := proj.Docs.EffectiveVisibilityForPath(path)
+	return model.NormalizeVisibility(vis), tags
+}
+
+// OutgoingCountsForProjects is OutgoingCounts restricted to allowed projects
+// (both reporter and target). A nil allowlist means no restriction.
+func (h *Hub) OutgoingCountsForProjects(allowed []string) (map[string][2]int, error) {
+	return h.index.OutgoingCountsForProjects(allowed)
+}
+
+// FlowStatsForProjects returns flow metrics restricted to allowed projects. An
+// explicit project outside allowed yields empty stats.
+func (h *Hub) FlowStatsForProjects(project string, allowed []string, window string) (index.FlowStats, error) {
+	return h.index.FlowStatsForProjects(project, allowed, window)
+}
+
+// ExternalSummaryForProjects counts external boards restricted to allowed projects.
+func (h *Hub) ExternalSummaryForProjects(allowed []string) (model.ExternalSummary, error) {
+	return h.index.ExternalSummaryForProjects(allowed)
+}
+
+// ActiveSurveyCountForProjects counts active surveys in allowed projects.
+func (h *Hub) ActiveSurveyCountForProjects(allowed []string) (int, error) {
+	return h.index.ActiveSurveyCountForProjects(allowed)
+}
+
+// ListSurveysForProjects lists surveys in allowed projects, filtered before LIMIT.
+func (h *Hub) ListSurveysForProjects(statuses []string, allowed []string, limit int) ([]model.Ticket, error) {
+	return h.index.ListSurveysForProjects(statuses, allowed, limit)
+}
+
+// ListSurveyFollowupsForProjects lists survey followups in allowed projects.
+func (h *Hub) ListSurveyFollowupsForProjects(surveyID string, allowed []string) ([]model.Ticket, error) {
+	return h.index.ListSurveyFollowupsForProjects(surveyID, allowed)
+}
+
+// ListOutboxCommentsForProjects lists outbox comments on tickets in allowed projects.
+func (h *Hub) ListOutboxCommentsForProjects(scopeProject string, allowed []string) ([]model.Comment, error) {
+	return h.index.ListOutboxCommentsForProjects(scopeProject, allowed)
+}

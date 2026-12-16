@@ -2128,3 +2128,161 @@ func TestSchemaVersion18SnapshotsAndRoadmapQueueExclusion(t *testing.T) {
 		t.Fatalf("FindRoadmapEntry hint = (%q, %+v, %v)", p2, fe2, err)
 	}
 }
+
+func TestForProjectsMethodsHonorAllowlist(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	t0 := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	for _, p := range []model.Project{
+		{Slug: "alpha", DisplayName: "alpha", IDPrefix: "ALPHA", CreatedAt: t0, UpdatedAt: t0},
+		{Slug: "beta", DisplayName: "beta", IDPrefix: "BETA", CreatedAt: t0, UpdatedAt: t0},
+		{Slug: "gamma", DisplayName: "gamma", IDPrefix: "GAMMA", CreatedAt: t0, UpdatedAt: t0},
+		{Slug: "podman", Type: model.BoardTypeExternal, DisplayName: "podman", IDPrefix: "PODMAN", CreatedAt: t0, UpdatedAt: t0},
+		{Slug: model.InboxProject, DisplayName: "inbox", IDPrefix: "INBOX", CreatedAt: t0, UpdatedAt: t0},
+	} {
+		if err := idx.UpsertProject(p); err != nil {
+			t.Fatalf("UpsertProject(%s): %v", p.Slug, err)
+		}
+	}
+
+	put := func(id, proj, status, reporter string, targets []string, survey string, at time.Time) {
+		t.Helper()
+		tk := model.Ticket{
+			ID: id, Slug: strings.ToLower(id), Project: proj, Kind: "task", Title: id,
+			Status: status, Priority: "normal", Reporter: reporter, Targets: targets,
+			CreatedAt: at, UpdatedAt: at,
+		}
+		if survey != "" {
+			tk.Context = map[string]string{"survey": survey}
+		}
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: proj, TicketID: id, Actor: reporter}, ""); err != nil {
+			t.Fatalf("UpsertTicketAndEvent(%s): %v", id, err)
+		}
+	}
+	// Alpha survey is older; beta survey is newer and denied when only alpha is allowed.
+	put("ALPHA-1", "alpha", "open", "project:alpha/agent", []string{"gamma"}, "", t0.Add(1*time.Minute))
+	put("BETA-1", "beta", "open", "project:beta/agent", []string{"alpha"}, "", t0.Add(2*time.Minute))
+	// Followups of ALPHA-1: one in alpha (allowed), one in beta (denied).
+	put("ALPHA-2", "alpha", "open", "project:alpha/agent", nil, "ALPHA-1", t0.Add(3*time.Minute))
+	put("BETA-2", "beta", "open", "project:beta/agent", nil, "ALPHA-1", t0.Add(4*time.Minute))
+	// Waiting work: beta reporter waiting in alpha, gamma reporter waiting in beta.
+	put("ALPHA-3", "alpha", "open", "project:beta/agent", nil, "", t0.Add(5*time.Minute))
+	put("BETA-3", "beta", "open", "project:gamma/agent", nil, "", t0.Add(6*time.Minute))
+	// External board and inbox tickets.
+	put("PODMAN-1", "podman", "open", "project:alpha/agent", nil, "", t0.Add(7*time.Minute))
+	put("INBOX-1", model.InboxProject, "open", "human", nil, "", t0.Add(8*time.Minute))
+
+	// Outbox: pending public comments on alpha and beta tickets.
+	addOutbox := func(tk model.Ticket, id string, at time.Time) {
+		t.Helper()
+		c := model.Comment{ID: id, TicketID: tk.ID, Author: "agent", Body: id, Visibility: model.VisibilityPublic, ExternalState: model.ExternalStatePendingApproval, CreatedAt: at}
+		if _, err := idx.AddCommentAndEvent(tk, c, model.Event{Type: "comment.created", Project: tk.Project, TicketID: tk.ID}, ""); err != nil {
+			t.Fatalf("AddCommentAndEvent(%s): %v", id, err)
+		}
+	}
+	alphaTk, _, err := idx.GetTicket("ALPHA-1")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	betaTk, _, err := idx.GetTicket("BETA-1")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	addOutbox(alphaTk, "ca1", t0.Add(9*time.Minute))
+	addOutbox(betaTk, "cb1", t0.Add(10*time.Minute))
+
+	allowAlpha := []string{"alpha"}
+
+	// OutgoingCounts: reporter must be allowed and so must the target project.
+	outAll, err := idx.OutgoingCountsForProjects(nil)
+	if err != nil {
+		t.Fatalf("OutgoingCountsForProjects(nil): %v", err)
+	}
+	if _, ok := outAll["beta"]; !ok {
+		t.Fatalf("unrestricted outgoing counts missing beta reporter: %v", outAll)
+	}
+	outAlpha, err := idx.OutgoingCountsForProjects(allowAlpha)
+	if err != nil {
+		t.Fatalf("OutgoingCountsForProjects(alpha): %v", err)
+	}
+	if _, leaked := outAlpha["beta"]; leaked {
+		t.Fatalf("denied reporter beta leaked into outgoing counts: %v", outAlpha)
+	}
+	if outAlpha["alpha"][1] != 0 {
+		t.Fatalf("alpha outgoing total with gamma denied = %d, want 0 (target gamma excluded)", outAlpha["alpha"][1])
+	}
+
+	// FlowStats: denied projects leave totals and WaitingMost.
+	fsAll, err := idx.FlowStats("", "24h")
+	if err != nil {
+		t.Fatalf("FlowStats: %v", err)
+	}
+	fsAlpha, err := idx.FlowStatsForProjects("", allowAlpha, "24h")
+	if err != nil {
+		t.Fatalf("FlowStatsForProjects: %v", err)
+	}
+	if fsAlpha.Total >= fsAll.Total || fsAlpha.Total != 3 {
+		t.Fatalf("alpha-only FlowStats total = %d (unrestricted %d), want 3 (alpha tickets only)", fsAlpha.Total, fsAll.Total)
+	}
+	if fsDenied, err := idx.FlowStatsForProjects("beta", allowAlpha, "24h"); err != nil || fsDenied.Total != 0 {
+		t.Fatalf("FlowStatsForProjects(beta, alpha-only) = %+v, %v; want empty", fsDenied, err)
+	}
+	for _, w := range fsAlpha.WaitingMost {
+		if w.Project != "alpha" {
+			t.Fatalf("alpha-only WaitingMost leaked denied project %q: %+v", w.Project, fsAlpha.WaitingMost)
+		}
+	}
+
+	// ExternalSummary: external boards and inbox are gated by the allowlist.
+	extNone, err := idx.ExternalSummaryForProjects(allowAlpha)
+	if err != nil {
+		t.Fatalf("ExternalSummaryForProjects(alpha): %v", err)
+	}
+	if extNone.SourceCount != 0 || extNone.TotalCount != 0 {
+		t.Fatalf("ExternalSummaryForProjects(alpha) = %+v, want empty (podman and inbox denied)", extNone)
+	}
+	extAll, err := idx.ExternalSummaryForProjects([]string{"podman", model.InboxProject})
+	if err != nil {
+		t.Fatalf("ExternalSummaryForProjects(podman,inbox): %v", err)
+	}
+	if extAll.SourceCount != 2 || extAll.TotalCount != 2 {
+		t.Fatalf("ExternalSummaryForProjects(podman,inbox) = %+v, want 2 sources and 2 tickets", extAll)
+	}
+
+	// Surveys: ActiveSurveyCount and ListSurveys filter by project before LIMIT.
+	if n, err := idx.ActiveSurveyCountForProjects(allowAlpha); err != nil || n != 1 {
+		t.Fatalf("ActiveSurveyCountForProjects(alpha) = %d, %v; want 1", n, err)
+	}
+	if n, err := idx.ActiveSurveyCountForProjects(nil); err != nil || n != 2 {
+		t.Fatalf("ActiveSurveyCountForProjects(nil) = %d, %v; want 2", n, err)
+	}
+	surveys, err := idx.ListSurveysForProjects(nil, allowAlpha, 1)
+	if err != nil {
+		t.Fatalf("ListSurveysForProjects: %v", err)
+	}
+	if len(surveys) != 1 || surveys[0].ID != "ALPHA-1" {
+		t.Fatalf("ListSurveysForProjects(alpha, limit=1) = %+v, want ALPHA-1 (newer BETA-1 is denied and must not consume the limit)", surveys)
+	}
+
+	// Followups: denied-project followups are dropped.
+	followups, err := idx.ListSurveyFollowupsForProjects("ALPHA-1", allowAlpha)
+	if err != nil {
+		t.Fatalf("ListSurveyFollowupsForProjects: %v", err)
+	}
+	if len(followups) != 1 || followups[0].ID != "ALPHA-2" {
+		t.Fatalf("ListSurveyFollowupsForProjects(alpha) = %+v, want only ALPHA-2", followups)
+	}
+
+	// Outbox: comments on denied-project tickets are dropped.
+	outbox, err := idx.ListOutboxCommentsForProjects("", allowAlpha)
+	if err != nil {
+		t.Fatalf("ListOutboxCommentsForProjects: %v", err)
+	}
+	if len(outbox) != 1 || outbox[0].ID != "ca1" {
+		t.Fatalf("ListOutboxCommentsForProjects(alpha) = %+v, want only ca1", outbox)
+	}
+}

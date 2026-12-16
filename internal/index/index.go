@@ -2007,10 +2007,18 @@ func (idx *Index) CommentCountsForTickets(ids []string) (map[string]int, error) 
 // OutgoingCounts returns map[reporterProjectSlug][2]int{openCount, totalCount}
 // for tickets filed by "project:<slug>" or "project:<slug>/..." against other projects.
 func (idx *Index) OutgoingCounts() (map[string][2]int, error) {
+	return idx.OutgoingCountsForProjects(nil)
+}
+
+// OutgoingCountsForProjects is OutgoingCounts restricted to allowed projects. A
+// nil allowed slice means no restriction. Both the reporter project and the
+// target ticket project must be allowed before a row is counted.
+func (idx *Index) OutgoingCountsForProjects(allowed []string) (map[string][2]int, error) {
 	crows, err := idx.reporterCounts()
 	if err != nil {
 		return nil, fmt.Errorf("outgoing counts: %w", err)
 	}
+	allow := allowSet(allowed)
 	out := make(map[string][2]int)
 	for _, cr := range crows {
 		proj, low, status, n := cr.project, cr.reporter, cr.status, cr.n
@@ -2022,6 +2030,9 @@ func (idx *Index) OutgoingCounts() (map[string][2]int, error) {
 			src = src[:slash]
 		}
 		if src == "" || src == strings.ToLower(proj) {
+			continue
+		}
+		if allow != nil && (!allow[src] || !allow[proj]) {
 			continue
 		}
 		counts := out[src]
@@ -2177,6 +2188,15 @@ type ProjectWaitStat struct {
 
 // FlowStats computes live flow and health metrics (pass project="" for global concourse view, window="" for default "24h").
 func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
+	return idx.FlowStatsForProjects(project, nil, window)
+}
+
+// FlowStatsForProjects computes flow stats over only the allowed projects. A nil
+// allowed slice means no restriction. An explicit project outside allowed yields
+// empty stats, and the global view sums and ranks only allowed projects.
+func (idx *Index) FlowStatsForProjects(project string, allowed []string, window string) (FlowStats, error) {
+	allow := allowSet(allowed)
+	denied := project != "" && allow != nil && !allow[project]
 	win := NormalizeFlowWindow(window)
 	var numBuckets int
 	var bucketDur time.Duration
@@ -2205,14 +2225,22 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 	}
 	var scopeSQL string
 	var scopeArgs []any
-	if project != "" {
+	switch {
+	case denied || (project == "" && allow != nil && len(allowed) == 0):
+		scopeSQL = `0`
+	case project != "":
 		scopeSQL = `project = ?`
 		scopeArgs = append(scopeArgs, project)
-	} else {
+	default:
 		// Global Concourse flow stats exclude external boards so third-party friction
 		// never pollutes owned-project metrics or "Waiting on Other Lines".
 		scopeSQL = `project NOT IN (SELECT p.slug FROM projects p WHERE p.type = ?)`
 		scopeArgs = append(scopeArgs, model.BoardTypeExternal)
+		if allow != nil {
+			clause, args := inClause("project", allowed)
+			scopeSQL += ` AND ` + clause
+			scopeArgs = append(scopeArgs, args...)
+		}
 	}
 
 	now := time.Now().UTC()
@@ -2229,6 +2257,10 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 		fs.BucketTimes[i] = windowStart.Add(time.Duration(i) * bucketDur)
 	}
 
+	if denied || (project == "" && allow != nil && len(allowed) == 0) {
+		// Nothing is readable: return zeroed stats without touching the aggregates.
+		return fs, nil
+	}
 	// Status totals from a covering-index GROUP BY.
 	// Status totals come from the cached (project, status) aggregate; scope is applied in
 	// Go over the small per-project result (external boards excluded from the global view).
@@ -2247,6 +2279,12 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 		_ = eRows.Close()
 	}
 	inScope := func(proj string) bool {
+		if denied {
+			return false
+		}
+		if allow != nil && !allow[proj] {
+			return false
+		}
 		if project != "" {
 			return proj == project
 		}
@@ -2347,6 +2385,9 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 		src := strings.TrimPrefix(reporter, "project:")
 		if slash := strings.IndexByte(src, '/'); slash >= 0 {
 			src = src[:slash]
+		}
+		if allow != nil && !allow[src] {
+			continue
 		}
 		if src != "" && src != strings.ToLower(proj) {
 			st := waitByProj[src]
@@ -2896,21 +2937,31 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 
 // ExternalSummary returns total external source count and open/total ticket counts across external boards.
 func (idx *Index) ExternalSummary() (model.ExternalSummary, error) {
+	return idx.ExternalSummaryForProjects(nil)
+}
+
+// ExternalSummaryForProjects counts only the allowed external boards and their
+// tickets. The inbox counts only when it is allowed. A nil slice means no restriction.
+func (idx *Index) ExternalSummaryForProjects(allowed []string) (model.ExternalSummary, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
+	allow := allowSet(allowed)
 	var sum model.ExternalSummary
-	if err := idx.db.QueryRow(`SELECT COUNT(*) FROM projects WHERE type = ?`, model.BoardTypeExternal).Scan(&sum.SourceCount); err != nil {
+	extClause, extArgs := projectFilter("p.slug", allow, allowed)
+	if err := idx.db.QueryRow(`SELECT COUNT(*) FROM projects p WHERE p.type = ? AND `+extClause, append([]any{model.BoardTypeExternal}, extArgs...)...).Scan(&sum.SourceCount); err != nil {
 		return sum, err
 	}
 	var inboxOpen, inboxTotal int
-	if err := idx.db.QueryRow(`
+	if allow == nil || allow[model.InboxProject] {
+		if err := idx.db.QueryRow(`
 		SELECT
 			COALESCE(SUM(CASE WHEN status NOT IN ('upstreamed', 'resolved', 'dismissed', 'closed', 'wontfix') THEN 1 ELSE 0 END), 0),
 			COUNT(*)
 		FROM tickets
 		WHERE project = ?`, model.InboxProject).Scan(&inboxOpen, &inboxTotal); err != nil {
-		return sum, err
+			return sum, err
+		}
 	}
 	if inboxTotal > 0 {
 		sum.SourceCount++
@@ -2925,7 +2976,7 @@ func (idx *Index) ExternalSummary() (model.ExternalSummary, error) {
 			COUNT(*)
 		FROM tickets t
 		JOIN projects p ON p.slug = t.project
-		WHERE p.type = ?`, model.BoardTypeExternal).Scan(&extOpen, &extTotal)
+		WHERE p.type = ? AND `+extClause, append([]any{model.BoardTypeExternal}, extArgs...)...).Scan(&extOpen, &extTotal)
 	sum.OpenCount = extOpen + inboxOpen
 	sum.TotalCount = extTotal + inboxTotal
 	return sum, err
@@ -2971,6 +3022,12 @@ func (idx *Index) ListCommentsForTickets(ticketIDs []string) (map[string][]model
 // ListOutboxComments returns public comments in pending_approval or failed state ordered oldest-first.
 // When scopeProject is non-empty, results are restricted to tickets in that project.
 func (idx *Index) ListOutboxComments(scopeProject string) ([]model.Comment, error) {
+	return idx.ListOutboxCommentsForProjects(scopeProject, nil)
+}
+
+// ListOutboxCommentsForProjects is ListOutboxComments restricted to tickets in
+// allowed projects before any ordering. A nil allowed slice means no restriction.
+func (idx *Index) ListOutboxCommentsForProjects(scopeProject string, allowed []string) ([]model.Comment, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
@@ -2991,6 +3048,11 @@ func (idx *Index) ListOutboxComments(scopeProject string) ([]model.Comment, erro
 		query += ` AND t.project = ?`
 		args = append(args, scopeProject)
 	}
+	if allowed != nil {
+		clause, cargs := inClause("t.project", allowed)
+		query += ` AND ` + clause
+		args = append(args, cargs...)
+	}
 	query += ` ORDER BY c.created_at ASC, c.ticket_id ASC, c.id ASC`
 
 	rows, err := idx.db.Query(query, args...)
@@ -3003,9 +3065,16 @@ func (idx *Index) ListOutboxComments(scopeProject string) ([]model.Comment, erro
 
 // ActiveSurveyCount returns the number of active targeted surveys on managed boards.
 func (idx *Index) ActiveSurveyCount() (int, error) {
+	return idx.ActiveSurveyCountForProjects(nil)
+}
+
+// ActiveSurveyCountForProjects counts active surveys whose ticket project is allowed.
+// A nil allowed slice means no restriction.
+func (idx *Index) ActiveSurveyCountForProjects(allowed []string) (int, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
+	clause, cargs := projectFilter("t.project", allowSet(allowed), allowed)
 	var count int
 	err := idx.db.QueryRow(`
 		SELECT COUNT(*)
@@ -3013,14 +3082,22 @@ func (idx *Index) ActiveSurveyCount() (int, error) {
 		WHERE t.targets_json != '[]' AND t.targets_json != ''
 		  AND t.status IN ('open', 'triaged', 'in_progress', 'needs_info')
 		  AND t.draft = 0
-		  AND COALESCE((SELECT p.type FROM projects p WHERE p.slug = t.project), 'managed') != ?`,
-		model.BoardTypeExternal,
+		  AND COALESCE((SELECT p.type FROM projects p WHERE p.slug = t.project), 'managed') != ?
+		  AND `+clause,
+		append([]any{model.BoardTypeExternal}, cargs...)...,
 	).Scan(&count)
 	return count, err
 }
 
 // ListSurveys returns targeted survey tickets (len(Targets) > 0) optionally filtered by status.
 func (idx *Index) ListSurveys(statuses []string, limit int) ([]model.Ticket, error) {
+	return idx.ListSurveysForProjects(statuses, nil, limit)
+}
+
+// ListSurveysForProjects returns surveys whose project is allowed. The project
+// filter is applied in SQL before LIMIT so hidden rows never take up a slot.
+// A nil allowed slice means no restriction.
+func (idx *Index) ListSurveysForProjects(statuses []string, allowed []string, limit int) ([]model.Ticket, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
@@ -3029,6 +3106,11 @@ func (idx *Index) ListSurveys(statuses []string, limit int) ([]model.Ticket, err
 	where = append(where, `t.targets_json != '[]' AND t.targets_json != ''`)
 	where = append(where, `COALESCE((SELECT p.type FROM projects p WHERE p.slug = t.project), 'managed') != ?`)
 	args = append(args, model.BoardTypeExternal)
+	if allowed != nil {
+		clause, cargs := inClause("t.project", allowed)
+		where = append(where, clause)
+		args = append(args, cargs...)
+	}
 	if len(statuses) > 0 {
 		ph := make([]string, len(statuses))
 		for i, st := range statuses {
@@ -3073,6 +3155,12 @@ func (idx *Index) ListSurveys(statuses []string, limit int) ([]model.Ticket, err
 
 // ListSurveyFollowups returns tickets whose context.survey references surveyID (or any of its aliases).
 func (idx *Index) ListSurveyFollowups(surveyID string) ([]model.Ticket, error) {
+	return idx.ListSurveyFollowupsForProjects(surveyID, nil)
+}
+
+// ListSurveyFollowupsForProjects returns followups in allowed projects only. A
+// nil allowed slice means no restriction.
+func (idx *Index) ListSurveyFollowupsForProjects(surveyID string, allowed []string) ([]model.Ticket, error) {
 	surveyID = strings.TrimSpace(surveyID)
 	if surveyID == "" {
 		return nil, nil
@@ -3112,6 +3200,7 @@ func (idx *Index) ListSurveyFollowups(surveyID string) ([]model.Ticket, error) {
 	}
 	defer func() { _ = rows.Close() }()
 
+	allow := allowSet(allowed)
 	var out []model.Ticket
 	for rows.Next() {
 		tk, err := scanTicket(rows)
@@ -3119,6 +3208,9 @@ func (idx *Index) ListSurveyFollowups(surveyID string) ([]model.Ticket, error) {
 			return nil, err
 		}
 		if matchIDs[strings.ToUpper(tk.ID)] {
+			continue
+		}
+		if allow != nil && !allow[tk.Project] {
 			continue
 		}
 		ref := strings.TrimSpace(tk.Context["survey"])
@@ -3944,4 +4036,41 @@ func (idx *Index) RecoverRoadmapBindings(project string) error {
 			ORDER BY t.id LIMIT 1), '')
 		WHERE project = ? AND materialized_ticket_id = ''`, model.KindRoadmap, project)
 	return err
+}
+
+// allowSet converts an allowlist into a lookup set. A nil allowlist means no
+// restriction and returns nil; an empty non-nil allowlist allows nothing.
+func allowSet(allowed []string) map[string]bool {
+	if allowed == nil {
+		return nil
+	}
+	set := make(map[string]bool, len(allowed))
+	for _, a := range allowed {
+		set[a] = true
+	}
+	return set
+}
+
+// inClause returns a SQL predicate restricting col to allowed. An empty
+// allowlist yields a predicate that is always false.
+func inClause(col string, allowed []string) (string, []any) {
+	if len(allowed) == 0 {
+		return "0", nil
+	}
+	ph := make([]string, len(allowed))
+	args := make([]any, len(allowed))
+	for i, a := range allowed {
+		ph[i] = "?"
+		args[i] = a
+	}
+	return col + " IN (" + strings.Join(ph, ",") + ")", args
+}
+
+// projectFilter returns the SQL predicate and args for an optional allowlist.
+// With no allowlist (allow == nil) it returns a predicate that is always true.
+func projectFilter(col string, allow map[string]bool, allowed []string) (string, []any) {
+	if allow == nil {
+		return "1", nil
+	}
+	return inClause(col, allowed)
 }

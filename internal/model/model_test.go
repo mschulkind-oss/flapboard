@@ -708,3 +708,22 @@ func TestNormalizeRepoKeyAndAssignOrdinals(t *testing.T) {
 		t.Fatalf("len(warnings) = %d, want 2 (%v)", len(warnings), warnings)
 	}
 }
+
+func TestProjectEffectiveVisibilityFailsClosed(t *testing.T) {
+	cases := []struct {
+		name string
+		p    Project
+		want string
+	}{
+		{"unconfigured fails closed", Project{Slug: "alpha"}, VisibilityPrivate},
+		{"explicit public", Project{Slug: "alpha", Visibility: "public"}, VisibilityPublic},
+		{"unknown tier fails closed", Project{Slug: "alpha", Visibility: "bogus"}, VisibilityPrivate},
+		{"docs default used", Project{Slug: "alpha", Docs: &ProjectDocsConfig{DefaultVisibility: "peers"}}, VisibilityPeers},
+		{"explicit beats docs default", Project{Slug: "alpha", Visibility: "private", Docs: &ProjectDocsConfig{DefaultVisibility: "public"}}, VisibilityPrivate},
+	}
+	for _, c := range cases {
+		if got := c.p.EffectiveVisibility(); got != c.want {
+			t.Errorf("%s: EffectiveVisibility() = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
