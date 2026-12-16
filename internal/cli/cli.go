@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -139,10 +140,80 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 0
 		}
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		for i, step := range nextSteps(err, args[0]) {
+			prefix := "  or: "
+			if i == 0 {
+				prefix = "next: "
+			}
+			_, _ = fmt.Fprintf(stderr, "%s%s\n", prefix, step)
+		}
 		return 1
 	}
 	return 0
 }
+
+// nextSteps returns concrete, context-aware next commands (or owner handoffs)
+// for a CLI failure. The first entry is printed as "next:", the rest as "or:".
+// Output goes to stderr only, so stdout stays machine-clean.
+func nextSteps(err error, cmd string) []string {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	var steps []string
+	var hs *httpStatusError
+	var urlErr *url.Error
+
+	switch {
+	case projectMissingRE.MatchString(msg):
+		slug := ""
+		for _, g := range projectMissingRE.FindStringSubmatch(msg)[1:] {
+			if g != "" {
+				slug = g
+				break
+			}
+		}
+		steps = []string{
+			fmt.Sprintf("flapboard adopt %s  (register the project, then retry)", slug),
+			fmt.Sprintf("flapboard file --siding %s --title \"...\"  (file into a siding for an unadopted project)", slug),
+			fmt.Sprintf("flapboard projects --query %s  (search for a similar project slug)", slug),
+		}
+	case errors.As(err, &hs):
+		if hs.hint != "" {
+			steps = append(steps, hs.hint)
+		}
+		switch hs.statusCode {
+		case http.StatusUnauthorized:
+			if os.Getenv("FLAPBOARD_AUTH") == "proxy" {
+				steps = append(steps, "FLAPBOARD_AUTH=proxy is set: the trusted proxy must send X-Actor; check it with: flapboard doctor --client")
+			} else {
+				steps = append(steps, "check your token with: flapboard doctor --client (set FLAPBOARD_TOKEN_FILE to a valid token)")
+				steps = append(steps, "owner handoff: ask the hub owner (host admin) to issue or rotate your token")
+			}
+		case http.StatusForbidden:
+			if hs.code == "project_out_of_scope" {
+				steps = append(steps, "owner handoff: your token is not bound to this project; ask the hub owner to add it to your token's scope")
+			} else if hs.code == "read_only" {
+				steps = append(steps, "owner handoff: the hub runs in read-only mode; ask the host admin to restart it without --read-only")
+			} else {
+				steps = append(steps, "owner handoff: this action is not allowed for your token; ask the host admin to grant access, then check with: flapboard doctor --client")
+			}
+		}
+	case errors.As(err, &urlErr):
+		steps = []string{
+			"flapboard doctor --client  (check the hub URL in FLAPBOARD_URL / --url and reachability)",
+			"flapboard serve  (if you are the host, start the hub first)",
+		}
+	case strings.Contains(msg, "flag provided but not defined") || strings.Contains(msg, "invalid value") || strings.Contains(msg, "flag needs an argument"):
+		steps = []string{fmt.Sprintf("flapboard %s --help  (see the valid flags)", cmd)}
+	}
+	return steps
+}
+
+// projectMissingRE matches every spelling of a missing/unadopted project:
+// the CLI's own "not found", the store's "project not adopted: <slug>", and the
+// hub's "project \"<slug>\" is not adopted" / "target project ... is not adopted".
+var projectMissingRE = regexp.MustCompile(`project "([^"]+)" not found|project "([^"]+)" is not adopted|project not adopted: "([^"]+)"`)
 
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `flapboard — local-first cross-agent ticketing & feedback hub
@@ -994,6 +1065,36 @@ type doctorCheck struct {
 	Name   string `json:"name"`
 	OK     bool   `json:"ok"`
 	Detail string `json:"detail"`
+	Hint   string `json:"hint,omitempty"`
+}
+
+// doctorRepair returns the concrete repair command for a failing doctor check.
+// detail is the check's detail string (often a path or URL) and is used to make
+// the command context-specific where possible.
+func doctorRepair(name string, err error, detail string) string {
+	msg := err.Error()
+	switch {
+	case name == "config":
+		return "flapboard init (or fix the path passed to --config)"
+	case name == "store":
+		return "mkdir -p " + detail + " && flapboard init"
+	case name == "tokens" || name == "token":
+		return "export FLAPBOARD_TOKEN_FILE=~/.config/flapboard/token  (create it with: flapboard init)"
+	case name == "token-perms":
+		path := strings.TrimSpace(strings.SplitN(msg, " has mode", 2)[0])
+		return "chmod 0600 " + path
+	case name == "sqlite" || name == "sqlite+fts5":
+		return "flapboard reindex"
+	case strings.HasPrefix(name, "bind_addr"):
+		return "stop the process using that port, or change bind_addr in config.yaml, then run: flapboard serve"
+	case name == "client_url":
+		return "flapboard doctor --client --url http://" + config.DefaultBindAddr + "  (or set client_url in config.yaml)"
+	case name == "health":
+		return "flapboard serve  (run on the hub host), or point at the right hub with --url / FLAPBOARD_URL"
+	case name == "auth":
+		return "export FLAPBOARD_TOKEN_FILE=<token path>, or ask the hub owner for a valid token; then rerun: flapboard doctor --client"
+	}
+	return "flapboard doctor --json  (see the detail for this check)"
 }
 
 // doctorMode is the pure mode-detection step: it picks "client" or "server".
@@ -1047,6 +1148,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			okAll = false
 			c.Detail = err.Error()
+			c.Hint = doctorRepair(name, err, detail)
 		}
 		checks = append(checks, c)
 	}
@@ -1060,7 +1162,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 				if c.OK {
 					_, _ = fmt.Fprintf(stdout, "✓ %-14s %s\n", c.Name, c.Detail)
 				} else {
-					_, _ = fmt.Fprintf(stdout, "✗ %-14s %s\n", c.Name, c.Detail)
+					_, _ = fmt.Fprintf(stdout, "✗ %-14s %s\n    fix: %s\n", c.Name, c.Detail, c.Hint)
 				}
 			}
 		}
@@ -3784,6 +3886,7 @@ type httpStatusError struct {
 	statusCode int
 	code       string
 	msg        string
+	hint       string
 }
 
 func (e *httpStatusError) Error() string {
@@ -3829,12 +3932,14 @@ func (c *apiClient) doJSON(method, path string, body any, idemKey string, out an
 		var errEnv struct {
 			Code  string `json:"code"`
 			Error string `json:"error"`
+			Hint  string `json:"hint,omitempty"`
 		}
 		if json.Unmarshal(raw, &errEnv) == nil && errEnv.Error != "" {
 			return &httpStatusError{
 				statusCode: resp.StatusCode,
 				code:       errEnv.Code,
 				msg:        fmt.Sprintf("%s (%d): %s", errEnv.Code, resp.StatusCode, errEnv.Error),
+				hint:       errEnv.Hint,
 			}
 		}
 		return &httpStatusError{

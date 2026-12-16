@@ -169,7 +169,7 @@ func (s *Server) readOnlyMiddleware(next http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			writeError(w, http.StatusForbidden, "read_only", "server is running in read-only mode")
+			writeErrorHint(w, http.StatusForbidden, "read_only", "server is running in read-only mode", "restart the hub without --read-only (host admin: flapboard serve), or ask the hub owner to lift read-only mode")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -390,7 +390,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		}
 		tok, ok := config.MatchTokenScope(token, s.tokens)
 		if !ok {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+			writeErrorHint(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token", "set FLAPBOARD_TOKEN_FILE to a valid token (check with: flapboard doctor --client), or ask the hub owner for a token")
 			return
 		}
 		if len(tok.Projects) > 0 {
@@ -416,7 +416,7 @@ func (s *Server) requireAuthOrWebSession(next http.Handler) http.Handler {
 
 func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, bound []string, allowCrossProjectFile bool) (tokenScope, bool) {
 	forbid := func(msg string) (tokenScope, bool) {
-		writeError(w, http.StatusForbidden, "project_out_of_scope", msg)
+		writeErrorHint(w, http.StatusForbidden, "project_out_of_scope", msg, "use a token bound to this project, or ask the hub owner to add the project to your token's scope")
 		return tokenScope{}, false
 	}
 	boundMsg := fmt.Sprintf("token is bound to project(s): %s", strings.Join(bound, ", "))
@@ -535,7 +535,7 @@ func (s *Server) requireWebAuth(next http.Handler, isSSE bool) http.Handler {
 			return
 		}
 		if isSSE || prefersJSON(r) {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			writeErrorHint(w, http.StatusUnauthorized, "unauthorized", "authentication required", "send Authorization: Bearer <token> (see: flapboard doctor --client), or ask the hub owner for a token")
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -578,7 +578,7 @@ func (s *Server) handleWebLoginPost(w http.ResponseWriter, r *http.Request) {
 
 	if !config.MatchToken(token, s.tokenValues) {
 		if prefersJSON(r) || strings.Contains(ct, "application/json") {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer token")
+			writeErrorHint(w, http.StatusUnauthorized, "unauthorized", "invalid bearer token", "set FLAPBOARD_TOKEN_FILE to a current token (check with: flapboard doctor --client), or ask the hub owner to rotate one for you")
 			return
 		}
 		s.renderWebLogin(w, http.StatusUnauthorized, nextPath, "Invalid token.")
@@ -3389,6 +3389,19 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 		"code":  code,
 		"error": msg,
 	})
+}
+
+// writeErrorHint is writeError plus an additive, optional `hint` field with a
+// concrete next step for the caller (CLI command or owner handoff).
+func writeErrorHint(w http.ResponseWriter, status int, code, msg, hint string) {
+	body := map[string]string{
+		"code":  code,
+		"error": msg,
+	}
+	if hint != "" {
+		body["hint"] = hint
+	}
+	writeJSON(w, status, body)
 }
 
 func requestOrigin(r *http.Request) string {
