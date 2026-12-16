@@ -393,7 +393,7 @@ func (h *Hub) RejectPRAction(ctx context.Context, actionID string, in RejectPRAc
 	if err != nil {
 		return model.Ticket{}, model.PRAction{}, err
 	}
-	if action.Status != model.PRActionPendingApproval {
+	if action.Status != model.PRActionPendingApproval && action.Status != model.PRActionStale {
 		return model.Ticket{}, action, fmt.Errorf("%w: pr action %s is %s", ErrOutboxConflict, action.ID, action.Status)
 	}
 
@@ -466,4 +466,23 @@ func (h *Hub) emitPRActionEvent(evType string, ticket model.Ticket, action model
 	if err == nil {
 		h.bus.TryPub(ev, eventTopic)
 	}
+}
+
+// ListPRActions returns persisted PRActions filtered by ticket and status (empty means any),
+// restricted to tickets visible in scopeProject when scopeProject is non-empty.
+func (h *Hub) ListPRActions(ticketID, status, scopeProject string) ([]model.PRAction, error) {
+	actions, err := h.store.ListPRActions(ticketID, status)
+	if err != nil {
+		return nil, err
+	}
+	if scopeProject == "" {
+		return actions, nil
+	}
+	out := make([]model.PRAction, 0, len(actions))
+	for _, a := range actions {
+		if _, _, gerr := h.GetTicket(a.TicketID, scopeProject); gerr == nil {
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }

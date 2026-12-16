@@ -119,6 +119,22 @@
 
     <main class="main-canvas detail-layout">
       <div class="detail-primary">
+        {{if or (and .Ticket.ExternalRef .Ticket.ExternalRef.Direction) (and .Ticket.ExternalRef .Ticket.ExternalRef.HeadSHA) (index .Ticket.Context "ci_status") .Ticket.SourceRef}}
+        <div class="pr-meta-row" aria-label="PR metadata">
+          {{with .Ticket.ExternalRef}}{{if .Direction}}<span class="pr-direction badge pr-direction-{{.Direction}}" title="PR direction">{{.Direction}}</span>{{end}}{{end}}
+          {{with .Ticket.ExternalRef}}{{if .HeadSHA}}<code class="pr-head-sha" title="{{.HeadSHA}}">{{shortSHA .HeadSHA}}</code>{{end}}{{end}}
+          {{with index .Ticket.Context "ci_status"}}<span class="ci-badge {{ciStatusClass .}}" title="CI status">CI {{.}}</span>{{end}}
+          {{if .Ticket.SourceRef}}<span class="pr-source-ref">source_ref: <code class="source-ref">{{.Ticket.SourceRef}}</code></span>{{end}}
+        </div>
+        {{end}}
+        {{if .PRActions}}
+        <section class="outbox-section pr-actions-section" aria-label="PR actions">
+          <h2 class="band-title">PR actions ({{len .PRActions}})</h2>
+          <div class="outbox-list">
+            {{range .PRActions}}{{template "prActionCard" .}}{{end}}
+          </div>
+        </section>
+        {{end}}
         <article class="card">
           <div class="detail-head">
             <div class="detail-id-row">
@@ -1016,6 +1032,7 @@
       <span class="muted"><time class="rel-time" datetime="{{isoTime .Comment.CreatedAt}}" title="{{fmtTime .Comment.CreatedAt}}">{{relTime .Comment.CreatedAt}}</time></span>
     </div>
     <div class="markdown-body">{{.BodyHTML}}</div>
+    {{if .Comment.SourceRef}}<div class="pr-comment-source-ref">source_ref: <code class="source-ref">{{.Comment.SourceRef}}</code></div>{{end}}
     {{if .IsOutboxActionable}}
     <div class="outbox-inline-panel" aria-label="Pending External Outbox actions">
       {{if .ReadOnly}}
@@ -1056,4 +1073,54 @@
   </div>
   {{end}}
 </div>
+{{end}}
+{{define "prActionCard"}}
+<article class="outbox-card pr-action-card{{if .Stale}} pr-action-stale{{end}}" id="pr-action-{{.ID}}" data-action-id="{{.ID}}" data-head-sha="{{.HeadSHA}}">
+  <div class="outbox-card-head">
+    <div class="outbox-card-title">
+      <span class="pr-action-type badge">PR {{.Type}}</span>
+      {{if .Direction}}<span class="pr-direction badge pr-direction-{{.Direction}}" title="PR direction">{{.Direction}}</span>{{end}}
+      {{if .HeadSHAShort}}<code class="pr-head-sha" title="{{.HeadSHA}}">{{.HeadSHAShort}}</code>{{end}}
+      {{if .CIStatus}}<span class="ci-badge {{ciStatusClass .CIStatus}}" title="CI status">CI {{.CIStatus}}</span>{{end}}
+      <span class="badge">{{.Status}}</span>
+    </div>
+  </div>
+  <div class="outbox-card-meta">
+    {{if .DisplayID}}<a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a>{{end}}
+    {{if .Project}}<span class="proj-pill">{{.Project}}</span>{{end}}
+    {{if .TicketTitle}}<a href="/tickets/{{.DisplayID}}" class="outbox-ticket-title">{{.TicketTitle}}</a>{{end}}
+    {{if .Actor}}<span class="outbox-author">proposed by <strong>{{.Actor}}</strong></span>{{end}}
+  </div>
+  {{if .Stale}}<div class="outbox-readonly-notice pr-stale-notice" role="status">Stale: the PR head moved since this action was proposed (head_sha_changed). Reject it, then re-propose against the current head.</div>{{end}}
+  {{if .ReviewEvent}}<div class="pr-action-meta">review event: <code>{{.ReviewEvent}}</code></div>{{end}}
+  {{if .MergeMethod}}<div class="pr-action-meta">merge method: <code>{{.MergeMethod}}</code></div>{{end}}
+  {{if eq .Type "create_pr"}}<div class="pr-action-meta">create PR: <code>{{.Repo}}</code> {{.HeadBranch}} → {{.BaseBranch}}{{if .Title}} · {{.Title}}{{end}}</div>{{end}}
+  {{if .ExternalURL}}<div class="pr-action-source"><a href="{{.ExternalURL}}" target="_blank" rel="noopener noreferrer">{{.ExternalKey}} ↗</a></div>{{end}}
+  {{if .SourceRef}}<div class="pr-action-source-ref">source_ref: <code class="source-ref">{{.SourceRef}}</code></div>{{end}}
+  {{if .Body}}<pre class="outbox-preview">{{.Body}}</pre>{{end}}
+  {{if and .Pending (not .Stale) (or (eq .Type "reply") (eq .Type "review") (eq .Type "create_pr"))}}
+  <details class="outbox-edit-details">
+    <summary>Edit &amp; Approve</summary>
+    <form method="post" action="/ui/outbox/pr-actions/{{.ID}}/approve" class="outbox-action-form">
+      <input type="hidden" name="redirect" value="{{.Redirect}}">
+      <textarea name="body" rows="6" aria-label="Edited body"{{if .ReadOnly}} disabled{{end}}>{{.Body}}</textarea>
+      <button type="submit" class="btn btn-approve"{{if .ReadOnly}} disabled{{end}}>Approve edited body</button>
+    </form>
+  </details>
+  {{end}}
+  {{if or .Pending .Stale}}
+  <div class="outbox-actions">
+    {{if and .Pending (not .Stale)}}
+    <form method="post" action="/ui/outbox/pr-actions/{{.ID}}/approve" class="outbox-action-form">
+      <input type="hidden" name="redirect" value="{{.Redirect}}">
+      <button type="submit" class="btn btn-approve"{{if .ReadOnly}} disabled{{end}}>Approve PR Action</button>
+    </form>
+    {{end}}
+    <form method="post" action="/ui/outbox/pr-actions/{{.ID}}/reject" class="outbox-action-form">
+      <input type="hidden" name="redirect" value="{{.Redirect}}">
+      <button type="submit" class="btn btn-muted btn-reject"{{if .ReadOnly}} disabled{{end}}>{{if .Stale}}Dismiss Stale Action{{else}}Reject PR Action{{end}}</button>
+    </form>
+  </div>
+  {{end}}
+</article>
 {{end}}

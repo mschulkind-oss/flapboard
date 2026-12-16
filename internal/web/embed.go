@@ -444,9 +444,104 @@ type OutboxData struct {
 	BuildApprovalItems []OutboxGateTicket
 	SkipOutboxItems    []OutboxGateTicket
 	PolicyProposals    []OutboxProposalItem
+	PRActions          []PRActionCard
 	TotalPending       int
 	DevMode            bool
 	ReadOnly           bool
+}
+
+// PRActionCard is one SHA-pinned PR action rendered as a card on /outbox or ticket detail.
+type PRActionCard struct {
+	ID           string
+	Type         string
+	Status       string
+	Body         string
+	Actor        string
+	Project      string
+	TicketID     string
+	DisplayID    string
+	TicketTitle  string
+	ExternalKey  string
+	ExternalURL  string
+	Direction    string
+	HeadSHA      string
+	HeadSHAShort string
+	CIStatus     string
+	SourceRef    string
+	ReviewEvent  string
+	MergeMethod  string
+	Repo         string
+	BaseBranch   string
+	HeadBranch   string
+	Title        string
+	Stale        bool
+	Pending      bool
+	ReadOnly     bool
+	Redirect     string
+}
+
+// NewPRActionCard builds a card for action a on ticket t. An action is stale when it is
+// marked stale or when its pinned head SHA no longer matches the PR's current head SHA.
+func NewPRActionCard(a model.PRAction, t model.Ticket) PRActionCard {
+	c := PRActionCard{
+		ID:           a.ID,
+		Type:         a.Type,
+		Status:       a.Status,
+		Body:         a.Body,
+		Actor:        a.CreatedBy,
+		Project:      t.Project,
+		TicketID:     t.ID,
+		DisplayID:    t.DisplayID(),
+		TicketTitle:  t.Title,
+		HeadSHA:      a.HeadSHA,
+		HeadSHAShort: ShortSHA(a.HeadSHA),
+		SourceRef:    t.SourceRef,
+		ReviewEvent:  a.ReviewEvent,
+		MergeMethod:  a.MergeMethod,
+		Repo:         a.Repo,
+		BaseBranch:   a.BaseBranch,
+		HeadBranch:   a.HeadBranch,
+		Title:        a.Title,
+		Pending:      a.Status == model.PRActionPendingApproval,
+		Stale:        a.Status == model.PRActionStale,
+		Redirect:     "/outbox",
+	}
+	if t.ExternalRef != nil {
+		c.ExternalKey = t.ExternalRef.Key
+		c.ExternalURL = t.ExternalRef.URL
+		c.Direction = t.ExternalRef.Direction
+		// Only actions still awaiting approval can be newly staled by a moved head; terminal
+		// actions (published, rejected, failed) must never resurface as stale cards.
+		if cur := t.ExternalRef.HeadSHA; c.Pending && cur != "" && a.HeadSHA != "" && cur != a.HeadSHA {
+			c.Stale = true
+			c.Pending = false
+		}
+	}
+	c.CIStatus = t.Context["ci_status"]
+	return c
+}
+
+// ShortSHA returns the first 7 characters of a commit SHA for display.
+func ShortSHA(sha string) string {
+	sha = strings.TrimSpace(sha)
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+// ciStatusClass maps a ci_status value onto a CSS modifier class.
+func ciStatusClass(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "success":
+		return "ci-success"
+	case "failure", "failed", "error":
+		return "ci-failure"
+	case "":
+		return "ci-unknown"
+	default:
+		return "ci-pending"
+	}
 }
 
 // BoardRow represents a single row on the split-flap board.
@@ -492,6 +587,7 @@ type UpstreamCommentOption struct {
 
 // TicketRenderOptions supplies optional cross-ticket survey and dependency metadata to RenderTicketDetail.
 type TicketRenderOptions struct {
+	PRActions          []PRActionCard
 	ActiveSurveyCount  int
 	OutboxCount        int
 	Followups          []model.Ticket
@@ -533,6 +629,7 @@ type TicketPageData struct {
 	UpstreamBody          string
 	UpstreamComments      []UpstreamCommentOption
 	FallbackIssueURL      string
+	PRActions             []PRActionCard
 	DevMode               bool
 	ReadOnly              bool
 }
@@ -606,6 +703,8 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 			"displayReporter":  displayReporter,
 			"reporterTitle":    reporterTitle,
 			"externalShortRef": externalShortRef,
+			"shortSHA":         ShortSHA,
+			"ciStatusClass":    ciStatusClass,
 			"humanAuthBadge":   renderHumanAuthBadge,
 		},
 	}
@@ -771,6 +870,9 @@ func (r *Renderer) RenderOutbox(w io.Writer, data OutboxData) error {
 	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
+	for i := range data.PRActions {
+		data.PRActions[i].ReadOnly = r.readOnly
+	}
 	return tmpl.Execute(w, &data)
 }
 
@@ -945,6 +1047,11 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		watcherHTML = append(watcherHTML, lctx.ActorLink(wa, shortActorName(wa), "label"))
 	}
 
+	prActions := append([]PRActionCard(nil), opts.PRActions...)
+	for i := range prActions {
+		prActions[i].ReadOnly = r.readOnly
+		prActions[i].Redirect = "/tickets/" + t.DisplayID()
+	}
 	return tmpl.Execute(w, TicketPageData{
 		Sidebar:               sb,
 		ProjectInfo:           projInfo,
@@ -962,6 +1069,7 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		CommentCount:          len(comments),
 		CommentTree:           buildRendered(model.BuildCommentTree(comments)),
 		GitHubStatus:          opts.GitHubStatus,
+		PRActions:             prActions,
 		IsSidingTicket:        isSiding,
 		SidingRepo:            sidingRepo,
 		ShowFileOnGitHubPanel: showFileOnGitHub,

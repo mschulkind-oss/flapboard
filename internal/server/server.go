@@ -59,6 +59,7 @@ type Options struct {
 // Server exposes the flapboard HTTP/SSE API and embedded read-only Web UI.
 type Server struct {
 	hub            *hub.Hub
+	prFetcher      hub.PRFetcher
 	opts           Options
 	ghProbe        ghProbeCache
 	tokens         []config.ResolvedToken
@@ -275,6 +276,9 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets/{id}/ack", s.requireAuth(http.HandlerFunc(s.handleAckTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
+	s.mux.Handle("POST /v1/tickets/{id}/pr-actions", s.requireAuth(http.HandlerFunc(s.handleProposePRAction)))
+	s.mux.Handle("GET /v1/outbox/pr-actions", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListPRActions)))
+	s.mux.Handle("POST /v1/prs/track", s.requireAuth(http.HandlerFunc(s.handleTrackPR)))
 	s.mux.Handle("PATCH /v1/tickets/{id}/comments/{cid}", s.requireAuth(http.HandlerFunc(s.handleUpdateComment)))
 	s.mux.Handle("POST /v1/auth/human-code", http.HandlerFunc(s.handleCreateHumanCode))
 	s.mux.Handle("POST /v1/tickets/{id}/upstream", s.requireHumanApproval(http.HandlerFunc(s.handleUpstreamTicket)))
@@ -316,6 +320,8 @@ func (s *Server) registerRoutes() {
 		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/skip", s.handleWebOutboxSkip)
 		humanGatedWebRoute("POST /ui/outbox/proposals/{pid}/approve", s.handleWebOutboxProposalApprove)
 		humanGatedWebRoute("POST /ui/outbox/proposals/{pid}/reject", s.handleWebOutboxProposalReject)
+		humanGatedWebRoute("POST /ui/outbox/pr-actions/{id}/approve", s.handleWebPRActionApprove)
+		humanGatedWebRoute("POST /ui/outbox/pr-actions/{id}/reject", s.handleWebPRActionReject)
 		protectedWebRoute("GET /sidings", s.handleWebExternal, false)
 		protectedWebRoute("GET /external", s.handleWebExternal, false)
 		protectedWebRoute("GET /feedback", s.handleWebFeedback, false)
@@ -2108,6 +2114,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderTicketDetail(&buf, t, comments, summaries, outgoingCounts, web.TicketRenderOptions{
+		PRActions:          s.openPRActionCards(t.ID),
 		ActiveSurveyCount:  activeSurveyCount,
 		OutboxCount:        s.outboxCount(),
 		Followups:          followups,
@@ -2391,6 +2398,8 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	totalPending := len(items) + len(quarantinedItems) + len(buildApprovalItems) + len(skipOutboxItems) + len(proposals)
+	prActions := s.openPRActionCards("")
+	totalPending += len(prActions)
 
 	outgoingCounts, _ := s.hub.OutgoingCounts()
 	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
@@ -2411,6 +2420,7 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 		BuildApprovalItems: buildApprovalItems,
 		SkipOutboxItems:    skipOutboxItems,
 		PolicyProposals:    proposals,
+		PRActions:          prActions,
 		TotalPending:       totalPending,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
