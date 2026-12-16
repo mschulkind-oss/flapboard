@@ -9,7 +9,7 @@ depends-on: ticket-dependency-graphs.md
 
 # Policy enforcement and ticket dependency graphs
 
-**Status:** 2026-12-14. Implementation authorized. Use the [graph design](ticket-dependency-graphs.md), [action defaults](policy-and-external-lifecycle.md#authorize-actions-not-awareness) and [sharing rules](scoped-docs-and-roadmaps.md#public-sources-and-approved-private-versions).
+**Status:** 2026-12-16. Implementation authorized. Use the [graph design](ticket-dependency-graphs.md), [action defaults](policy-and-external-lifecycle.md#authorize-actions-not-awareness) and [sharing rules](scoped-docs-and-roadmaps.md#public-sources-and-approved-private-versions). Designer note (owner may overturn): `tg-1` is split into three surface-focused tasks (`tg-1`, `tg-1b`, `tg-1c`) so each fits a single `build` seat cleanly.
 
 **Needs your ruling:** None.
 
@@ -25,16 +25,101 @@ Fences list exact repository-relative files, including planned new files, not di
 
 - **After:** none
 - **Seat:** build
-- **Change:** Connect the existing compartment evaluator to HTTP and web reads. Cover collection, item, alias, search, counts, sidebar, attention, related tickets, exports and live and replayed events. Filter before aggregation and pagination. Preserve explicit token narrowing, normal authorized local use and human-only gates. Coordinate with the later roadmap API work; do not implement new roadmap routes here.
-- **Tests first:** Exercise allowed and denied callers against identical synthetic fixtures, including links crossing compartments and revocation during a stream.
-- **Fences:** `internal/server/server.go`, `internal/server/server_test.go`, `internal/server/policy_api.go`, `internal/server/policy_api_test.go`, `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/index/index.go`, `internal/index/index_test.go`, `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/sse_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`.
+- **Scope (Part 1 of 3 — primitives and policy/explain surface):** Build the visibility resolution, authoritative request/web principal derivation, `readGate` evaluator/sanitizer, `GET /v1/policy/explain` gating, and allowlist-aware SQLite/Hub aggregation primitives that `tg-1b` (existing HTTP/SSE API routes), `tg-1c` (existing Web UI and `/ui/events`), and `dr-4` (new roadmap/docs routes) all call. Do not implement new roadmap routes here; no separate export endpoint exists today (all JSON/HTML ticket, search, project, and event representations are covered across `tg-1`, `tg-1b`, and `tg-1c`).
+- **Designer decisions (owner may overturn):**
+  - **Additive `Project.Visibility`:** Add optional `Visibility string` (`yaml:"visibility,omitempty" json:"visibility,omitempty"`) on `model.Project` with `(p Project) EffectiveVisibility() string` returning `NormalizeVisibility(p.Visibility)` when set, else `p.Docs.EffectiveDefaultVisibility()` when `p.Docs != nil && strings.TrimSpace(p.Docs.DefaultVisibility) != ""`, else failing closed to `model.VisibilityPrivate` (`OQ-DR1`). Unconfigured projects and `inbox` remain fail-closed `private` for cross-project callers while hub-level principals (`HumanPrincipal`, unscoped `PrincipalHub`, `PrincipalPoller`) and owning projects retain access.
+  - **Composition with explicit token narrowing:** Effective read/discovery access is the strict intersection of explicit token/proxy narrowing (`boundProjects` / `X-Scope-Project`) AND `policy.Engine.Evaluate`. Explicit token scopes (`TokenEntry.Project` / `TokenEntry.Projects` / `X-Scope-Project`) never expand; explicit `forbid`/`deny` rules can restrict any principal further (`deny > require_human > allow`).
+  - **Authoritative Web principal derivation (`webReadContext`):** Add a single resolver in `internal/server/policy_api.go` returning `(policy.Principal, []string)` (principal + explicit bound projects) in strict priority order:
+    1. `Authorization: Bearer <tok>` matched via `config.MatchTokenScope` -> `policy.PrincipalFromToken(tok, trustedScope)` with `bound` narrowed by `tok.Projects` and trusted `X-Scope-Project`.
+    2. Valid host human session cookie (`hasValidHumanSession(r)`) -> `policy.HumanPrincipal()` (narrowed to `X-Scope-Project` if `TrustActorHeader` is true and the header is set; `HumanPrincipal()` with `IsHuman: true` is produced **only** by this branch).
+    3. Web login cookie (`r.Cookie(s.webAuthCookieName())`, set by `POST /login`) matched via `config.MatchTokenScope` -> `policy.PrincipalFromToken(tok, trustedScope)` with `tok.Projects` bound — **never** promoted to `policy.HumanPrincipal()`.
+    4. Allowlisted `Tailscale-User-Login` when `WebAuth.Enabled && WebAuth.TrustTailscaleHeader` -> non-human viewer `policy.Principal{ID: "tailscale:" + login, Kind: policy.PrincipalHub, ScopeProject: trustedScope, IsHuman: false}` with `bound` from `trustedScope` if set.
+    5. When `!s.webAuthEnabled()`: if `s.opts.TrustActorHeader` and `X-Scope-Project` is set, return `policy.Principal{ID: "project:" + sp, Kind: policy.PrincipalProject, Projects: []string{sp}, ScopeProject: sp, IsHuman: false}` with `bound = []string{sp}`; otherwise return local host viewer `policy.Principal{ID: "web:local", Kind: policy.PrincipalHub, IsHuman: false}` with `bound = nil`.
+    6. Otherwise -> `policy.AnonymousPrincipal()`.
+- **Change:**
+  - `internal/model/model.go`: add `Project.Visibility` (`yaml:"visibility,omitempty" json:"visibility,omitempty"`) and `(p Project) EffectiveVisibility() string`.
+  - `internal/policy/policy.go`: verify `Engine.Evaluate` / `evalReadDiscover` handles `ActionProjectDiscover` and `ActionTicketRead` with full `Resource` fields (`Project`, `TargetBoundary`, `Visibility`, `AudienceTags`, `TicketID`, `Kind`, `Provenance`, `Trust`, `Sensitivity`, `SourceRef`) and add any helper needed for conditional per-ticket rule detection.
+  - `internal/index/index.go` & `internal/hub/hub.go`:
+    - Add `(*Hub).ResolveTicketVisibility(t model.Ticket) (visibility string, audienceTags []string)`: for `t.Kind == model.KindRoadmap && t.SourceRef != ""`, resolve `(entry.Visibility, entry.AudienceTags)` via `h.index.GetRoadmapEntry(t.Project, t.SourceRef)` falling back to `proj.Docs.EffectiveVisibilityForPath(...)` (stripping `#...` fragment or using `proj.Docs.Roadmap`), failing closed to `model.VisibilityPrivate`; for all other tickets, return `(proj.EffectiveVisibility(), nil)`.
+    - Add allowlist-scoped query methods (keeping existing methods as thin wrappers for backwards compatibility) so callers filter **before** counting or applying `LIMIT`:
+      - `FlowStatsForProjects(project string, allowed []string, window string)` (empty stats if `project != ""` is outside `allowed`; global view sums only `allowed` projects and omits denied projects from `WaitingMost`)
+      - `OutgoingCountsForProjects(allowed []string)` (filters **both** reporter project `project:<slug>` **and** target ticket `t.project` to `allowed` before summing)
+      - `ExternalSummaryForProjects(allowed []string)` (counts only `allowed` external boards and tickets)
+      - `ActiveSurveyCountForProjects(allowed []string)` (counts only surveys whose `t.project` is in `allowed`)
+      - `ListSurveysForProjects(statuses []string, allowed []string, limit int)` (filters `t.project IN allowed` before `LIMIT`)
+      - `ListSurveyFollowupsForProjects(surveyID string, allowed []string)` (filters followup tickets to `allowed`)
+      - `ListOutboxCommentsForProjects(allowed []string)` (filters outbox comments via `t.project IN allowed`)
+  - `internal/server/policy_api.go`:
+    - Add `webReadContext(r)`, `newReadGateForRequest(r)`, `newWebReadGateForRequest(r)`, and `readGate` holding a fresh `policy.Engine`, `Principal`, `bound []string`, and loaded project map.
+    - Implement `allowsProjectDiscover(slug string) bool` (`bound` intersection + `policy.ActionProjectDiscover` with `TargetBoundary` and `Visibility`), `allowsProjectRead(slug string) bool`, `candidateProjects(s *Server, requested []string) (allowed []string, hasConditional bool, ok bool)` (coarse SQL prefilter retaining any project readable at project level or having conditional per-ticket `Docs.Rules` / `PolicyRule` read access), and authoritative per-ticket `allowsTicket(t model.Ticket) bool` (`bound` intersection + `policy.ActionTicketRead` with full `policy.Resource` using `t.Provenance` / `t.ExternalRef`, `t.EffectiveTrust()`, `t.EffectiveSensitivity()`, `t.SourceRef`, and `Hub.ResolveTicketVisibility(t)`).
+    - Implement non-mutating `sanitizeTicket(t model.Ticket) model.Ticket` (cloning slices/maps before stripping unreadable cross-project refs from `DependsOn`, `Aliases`, `Targets`, `ExcludedTargets`, `TargetPingedAt`, `FollowUpOf`, `Context["survey"]`, `Watchers`, and `AckedBy`; resolve IDs via `GetTicket` first and fall back to parsed project prefix / custom `IDPrefix` lookup) and `sanitizeEvent(ev model.Event) model.Event` (cloning `Payload`/slices before stripping unreadable `Targets`, `Watchers`, and cross-project IDs/slugs in `Payload` such as `from_id`, `old_id`, `from_project`, `old_project`, `depends_on`, `targets`, `ticket_id`, so concurrent pub/sub subscribers never race).
+    - Update `handlePolicyExplain`: accept optional query params `visibility`, `boundary` / `target_boundary`, and `audience_tags` / `audience`; when `ticket=` is supplied, load the ticket and enforce `readGate.allowsTicket(t)` first (returning uniform `404 not_found` with the caller's requested ID string on denial or out-of-scope, never `403` and never echoing canonical ID or project), then populate `policy.Resource` using the exact same helper as `readGate`.
+- **Tests first:** Write failing unit tests in `model_test.go`, `policy_test.go`, `index_test.go`, `hub_test.go`, and `policy_api_test.go` covering:
+  1. `Project.EffectiveVisibility()` fail-closed defaults and `Hub.ResolveTicketVisibility` for ordinary and `kind: roadmap` tickets.
+  2. Explicit compartment `allow` vs `forbid` rules (`deny > allow`), same-compartment `peers`/`public`, and fail-closed omitted visibility for both `ActionProjectDiscover` and `ActionTicketRead`.
+  3. All seven `*ForProjects` index/hub methods (specifically proving `OutgoingCountsForProjects` excludes tickets filed into denied target projects, `FlowStatsForProjects` excludes denied projects from totals and `WaitingMost`, and `ListSurveysForProjects` filters before `LIMIT`).
+  4. All six `webReadContext` branches (proving a scoped token in `POST /login`'s cookie never escalates to `HumanPrincipal`, and `!WebAuth.Enabled` + `TrustActorHeader` + `X-Scope-Project` stays strictly scoped).
+  5. `sanitizeTicket`, `sanitizeEvent` (non-mutating clone safety), and `GET /v1/policy/explain?ticket=` (`404` on hidden tickets/aliases; exact agreement with `readGate` on allowed tickets).
+- **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/index/index.go`, `internal/index/index_test.go`, `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/server/policy_api.go`, `internal/server/policy_api_test.go`.
 - **Criteria:**
-  - **c1:** Read and discovery decisions agree across all existing surfaces; hidden identifiers, links, counts and events cannot reveal restricted work.
-  - **c2:** Authorized users retain access and existing narrower scopes cannot expand. Prove with HTTP, event and web tests.
+  - **c1:** `Project.EffectiveVisibility()`, `Hub.ResolveTicketVisibility`, all seven `*ForProjects` index/hub methods, `readGate` (`allowsProjectDiscover`, `allowsTicket`, `candidateProjects`, `sanitizeTicket`, `sanitizeEvent`), and `GET /v1/policy/explain?ticket=` enforce fail-closed compartment and visibility policy before aggregation/pagination with zero hidden-reference leakage.
+  - **c2:** `webReadContext` preserves explicit token/proxy narrowing (never elevating login cookies or trusted proxy headers to `HumanPrincipal`), retains normal local/human access, and passes unit tests across all auth modes and `allow`/`forbid` policy rules.
+
+### Task tg-1b: Enforce read and discovery policy on existing HTTP and SSE API surfaces
+
+- **After:** tg-1
+- **Seat:** build
+- **Change:** Wire `tg-1`'s `readGate` (`newReadGateForRequest` / `newWebReadGateForRequest` where `requireAuthOrWebSession` is used) into every existing `/v1/*` HTTP and SSE read handler in `internal/server/server.go` without widening token scopes:
+  - `GET /v1/projects` (`handleListProjects`): filter both `ListProjectSummaries` and `SearchProjectSummaries` (`?q=`) through `allowsProjectDiscover` before returning.
+  - `GET /v1/tickets` (`handleListTickets`) and `GET /v1/search` (`handleSearch`): narrow `ListFilter.Projects` via `candidateProjects`, apply authoritative per-ticket `allowsTicket` **before** applying `limit` (when conditional per-ticket rules exist on any candidate project, fetch without premature SQL `LIMIT` and slice to `limit` after `allowsTicket`), and apply `sanitizeTicket` to every returned `Ticket` / `SearchResult.Ticket`.
+  - `GET /v1/tickets/{id}` (`handleGetTicket`): replace the multi-project `403` scope check on read with uniform `404 not_found` (`fmt.Sprintf("ticket %q not found", id)`) whenever a ticket or moved-from alias is out of `bound` or fails `allowsTicket` (eliminating the `403`/`404` existence and alias oracle; update `TestScopedTokenMultiProject`'s `GET /v1/tickets/GAMMA-1` expectation from `403` to `404` while keeping `403` for explicit out-of-scope `?project=`, `?for=`, and write/move targets). Filter `DependsOnRefs` and `BlocksRefs` by per-ticket `allowsTicket` and sanitize the embedded `Ticket` via `sanitizeTicket`.
+  - `GET /v1/attention` (`handleAttention`): filter `ListAttention` results by resolving each item's ticket and requiring `allowsTicket(t)` so cross-project watcher, `@mention`, survey-target, topic-subscriber, or reporter references in restricted projects never leak.
+  - `GET /v1/events` (`handleEvents`): construct a fresh `readGate` (fresh `policyEngine()`) on replay AND re-evaluate on every live event so policy/visibility revocations take effect mid-stream without reconnect. Evaluate `allowsTicket` when `ev.TicketID != ""` (falling back to `allowsProjectRead` / `allowsProjectDiscover` for project-level events), and apply `sanitizeEvent(ev)` before `writeSSEEvent`.
+  - `GET /v1/github/status` (`handleGitHubStatus`): use `newWebReadGateForRequest` (since the route uses `requireAuthOrWebSession`), filter `EnabledSidings` via `allowsProjectDiscover`, and return `404 not_found` if `?siding=<slug>` names an undiscoverable project.
+  - `GET /v1/policy/rules` (`handlePolicyRules`): keep `403` when explicit `?project=<slug>` is outside `bound` (preserving `TestPolicyRulesEndpointVisibility`), and return empty rules without revealing hidden projects when `?project=<slug>` fails `allowsProjectDiscover`.
+- **Tests first:** Write failing HTTP and SSE tests in `internal/server/policy_api_test.go` and `internal/server/server_test.go` covering:
+  1. Cross-compartment links (`depends_on`, `blocks`, `aliases`, `targets`, `excluded_targets`, `follow_up_of`, `context["survey"]`) stripped from `GET /v1/tickets/{id}`, `GET /v1/tickets`, and `GET /v1/search`.
+  2. Moved-ticket alias lookups returning uniform `404` for both single-project and multi-project tokens (no `403`/`404` oracle, no canonical ID or destination project leaked).
+  3. Filtering on `GET /v1/projects` (including `?q=`), `GET /v1/attention` (cross-project watcher/`@mention`/survey/topic/reporter items), and `GET /v1/github/status` (`EnabledSidings` and `?siding=<denied>`).
+  4. Pre-pagination filtering with `limit` on `GET /v1/tickets` and `GET /v1/search` (readable items beyond denied ones still fill the requested page size).
+  5. Mid-stream `/v1/events` revocation (policy update while stream is open stops delivery of subsequent events) and `ev.Payload` sanitization (e.g. `from_id` on moved tickets).
+  6. Explicit compartment `allow` vs `forbid` rules (e.g. unscoped `jail` token granted `work -> oss` read with a narrower `forbid` rule) and proof that existing narrower token scopes never expand.
+- **Fences:** `internal/server/server.go`, `internal/server/server_test.go`, `internal/server/policy_api.go`, `internal/server/policy_api_test.go`.
+- **Criteria:**
+  - **c1:** All existing `/v1/*` HTTP and SSE read/discovery endpoints agree with `GET /v1/policy/explain`; hidden identifiers, links, moved aliases, attention items, sidings, and event payloads cannot reveal restricted work, and pagination counts only permitted items.
+  - **c2:** Mid-stream `/v1/events` revocation works, authorized hub/human/scoped callers retain access, and narrower token scopes never expand.
+
+### Task tg-1c: Enforce read and discovery policy on existing Web UI surfaces, aggregates, and `/ui/events`
+
+- **After:** tg-1b
+- **Seat:** build
+- **Change:** Wire `tg-1`'s `newWebReadGateForRequest(r)` and `*ForProjects` index/hub aggregates into every existing Web UI read and SSE handler in `internal/server/server.go`:
+  - `GET /{$}` (`handleWebBoard`):
+    - Narrow main rows, `recentlyCleared`, and `filedByRows` via `candidateProjects` + per-ticket `allowsTicket` + `sanitizeTicket`.
+    - Compute `FlowOverview` via `FlowStatsForProjects(proj, readableProjects, window)`; when `?project=<slug>` is unreadable/undiscoverable, behave identically to a nonexistent project (empty rows, empty `filedByRows`, zeroed `FlowOverview` with empty `WaitingProjects`, and `AllowedKinds("")` defaults — zero existence oracle).
+    - Populate `ActiveSurveys` strip and `Sidebar.ActiveSurveyCount` via `ListSurveysForProjects` + per-ticket `allowsTicket`; populate `Sidebar.OutboxCount` via `ListOutboxCommentsForProjects`, `ExternalSummary` via `ExternalSummaryForProjects`, and sidebar `OutgoingCounts` via `OutgoingCountsForProjects` (target-project filtered).
+    - Filter sidebar `ListProjectSummaries` and project dropdowns by `allowsProjectDiscover`.
+  - `GET /tickets/{id}` (`handleWebTicket`): return uniform `404` on out-of-scope or denied tickets/aliases; filter `DependsOnRefs`/`BlocksRefs`, `ListSurveyFollowupsForProjects`, and `fromSurvey` (`t.Context["survey"]`) through `allowsTicket`; sanitize `Ticket` via `sanitizeTicket`; compute `OutgoingCounts`, `ActiveSurveyCount`, `OutboxCount`, and sidebar summaries via the `*ForProjects` methods and `allowsProjectDiscover`.
+  - `GET /surveys` (`handleWebSurveys`): fetch via `ListSurveysForProjects` + per-ticket `allowsTicket` **before** computing `ActiveCount`, `PausedCount`, `CompletedCount`, and `AllCount`; sanitize survey `Targets`/`ExcludedTargets`; filter sidebar and counts via `*ForProjects` / `allowsProjectDiscover`.
+  - `GET /outbox` (`handleWebOutbox`): fetch comments via `ListOutboxCommentsForProjects` (and verify each comment's ticket via `allowsTicket`); narrow Gate 1/3/5/6 `ListTickets` via `candidateProjects` + `allowsTicket`; filter `ListPolicyProposals` so scoped/non-hub principals see only proposals targeting readable/discoverable projects (hub-wide empty-project proposals visible only to hub-level/human principals); filter sidebar and counts via `*ForProjects` / `allowsProjectDiscover`.
+  - `GET /sidings` and `GET /external` (`handleWebExternal`): filter external project summaries and missing-repo sidings by `allowsProjectDiscover`, narrow ticket list/search via `candidateProjects` + `allowsTicket` + `sanitizeTicket`, compute `ExternalSummary` and `ActiveSurveyCount` via `*ForProjects`, filter `GitHubStatus.EnabledSidings`, and treat an unreadable `?source=<slug>` identically to a nonexistent siding (empty rows, no repo metadata leaked).
+  - `GET /feedback` (`handleWebFeedback`): filter sidebar summaries via `allowsProjectDiscover` and compute `OutgoingCounts`, `ActiveSurveyCount`, `OutboxCount`, and `ExternalSummary` via `*ForProjects`.
+  - `GET /ui/events` (`handleWebEvents`): derive caller context via `newWebReadGateForRequest(r)`; if `?ticket=<id>` is supplied and unreadable/out-of-scope, suppress events without leaking existence; on every live event, re-evaluate with a fresh `policyEngine()` for mid-stream revocation before emitting `change` (`type`, `ticket_id`, `display_id`).
+- **Tests first:** Write failing Web UI and SSE tests in `internal/server/policy_api_test.go`, `internal/server/server_test.go`, `internal/web/embed_test.go`, and `internal/web/sse_test.go` covering:
+  1. Signing into `POST /login` with a narrow scoped token (`tok-alpha`) and visiting `/`, `/tickets/{id}`, `/surveys`, `/outbox`, `/sidings`, `/external`, `/feedback`, and `/ui/events` — proving zero elevation to `HumanPrincipal` and zero hidden-project leakage.
+  2. `WebAuth.Enabled == false` with `TrustActorHeader == true` and `X-Scope-Project: alpha` (no `Authorization` header) — proving strict scoping to `alpha` across Web routes and `/ui/events`.
+  3. Normal local host use (`WebAuth.Enabled == false`, no `X-Scope-Project`) and host human session cookie retaining full Web UI access.
+  4. `FlowStats` / `WaitingProjects` / `?project=<denied>`, `filedByRows`, `OutgoingCounts` target-project filtering (readable project's outgoing badge excludes denied target projects), `ActiveSurveys`, `ExternalSummary`, `ActiveSurveyCount`, and `OutboxCount`.
+  5. `/tickets/{id}` filtering `followups`, `fromSurvey`, `DependsOnRefs`/`BlocksRefs`, and returning `404` on moved aliases; `/surveys`, `/outbox`, `/sidings`, `/external`, `/feedback` full isolation.
+  6. `/ui/events` filtering (`ticket_id` / `display_id` never leaked for denied projects; `?ticket=<denied>` suppressed) and mid-stream revocation.
+- **Fences:** `internal/server/server.go`, `internal/server/server_test.go`, `internal/server/policy_api.go`, `internal/server/policy_api_test.go`, `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/sse_test.go`.
+- **Criteria:**
+  - **c1:** All existing Web UI pages, counts, sidebar aggregates, related-ticket links, and `/ui/events` agree with policy read/discovery decisions and never reveal restricted projects, identifiers, or counts.
+  - **c2:** Web login cookies with scoped tokens and trusted-proxy `X-Scope-Project` requests cannot expand scope, mid-stream `/ui/events` revocation works, and authorized local/human sessions retain full Web UI access.
 
 ### Task tg-2: Preserve independently approved project and role pairs
 
-- **After:** tg-1
+- **After:** tg-1c
 - **Seat:** build
 - **Change:** Extend config resolution and policy principals with additive approved bindings. Evaluate each pair independently, combine grants, then enforce explicit prohibitions, human requirements and disclosure policy. Preserve legacy tokens. No new launcher wire contract or permissions inferred from Git. Document policy configuration and explain results.
 - **Tests first:** Reverse binding order, remove one pair, mix reporter and maintainer, verify denial versus missing grant and human-only actions.
