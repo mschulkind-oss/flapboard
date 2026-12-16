@@ -267,6 +267,6 @@ release *args:
     echo "Release request submitted for v$v at $sha."
     echo "Inspect Actions: gh run list ${repo:+--repo "$repo" }--workflow release-request.yml --limit 5"
 
-# Opt-in scale spot-check (tier: 10k, 100k, or 1m); see docs/design/scale-spot-check-harness.md.
+# Opt-in scale spot-check (tier: 10k, 100k, or 1m); see docs/reference/scale-spot-check-harness.md.
 scale-check tier="10k":
     FLAPBOARD_SCALE={{tier}} go test -v -count=1 -timeout 30m ./internal/server -run TestScaleSpotCheck

@@ -32,7 +32,7 @@ Last reconciled December 16, 2026. Read top to bottom for priority, not delivery
 12. [Document independent watcher use](../skills/flapboard/SKILL.md). Show how to handle a notice, acknowledge it and resume without replay. Verify [cancellation](../internal/cli/cli_test.go#L513) independently of the locally tested fix for file-change notifications.
 13. **Restrict inbox routing before adding escalation** (`FLAPBOARD-19-inbox-tiered-auto-router-and-ntfy-escalation`). Suggest only destinations available to the sender before introducing timed notifications.
 14. **Notify subscribers of releases and tags** so they can follow upstream versions without tracking every commit.
-15. [Keep verification affordable](design/scale-spot-check-harness.md). Preserve the search improvement and locally verified board rendering improvement. Measure CPU time separately from elapsed time and reduce the cost of fast checks without dropping coverage or raising limits.
+15. [Keep verification affordable](reference/scale-spot-check-harness.md). Preserve the search improvement and locally verified board rendering improvement. Measure CPU time separately from elapsed time and reduce the cost of fast checks without dropping coverage or raising limits.
 
 ## Outstanding ticket follow-through
 

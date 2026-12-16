@@ -242,7 +242,7 @@ func newScaleHub(t *testing.T) (*hub.Hub, *index.Index, string, *store.MarkdownS
 }
 
 // TestScaleSpotCheck is the opt-in scale harness: FLAPBOARD_SCALE=10k|100k|1m.
-// It prints latency tables and never gates timing; see docs/design/scale-spot-check-harness.md.
+// It prints latency tables and never gates timing; see docs/reference/scale-spot-check-harness.md.
 func TestScaleSpotCheck(t *testing.T) {
 	n, skip, err := parseScaleTier(os.Getenv(scaleEnv))
 	if err != nil {
