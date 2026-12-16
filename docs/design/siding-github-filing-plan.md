@@ -2,7 +2,6 @@
 status: accepted
 stage: DECIDED
 owner: mschulkind
-planning-actions: none
 next: "Execute Tasks sgf-1 through sgf-3 in order."
 depends-on:
   - ./siding-github-filing.md

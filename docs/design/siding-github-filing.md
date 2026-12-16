@@ -3,7 +3,6 @@ title: "Quiet, Ticket-Scoped GitHub Filing on Siding Tickets"
 status: accepted
 stage: DECIDED
 owner: mschulkind
-planning-actions: none
 next: "Implement sgf-1 through sgf-3 per companion build plan."
 reads-with:
   - ./siding-github-filing-plan.md
