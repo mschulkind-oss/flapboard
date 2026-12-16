@@ -112,6 +112,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "version", "--version", "-v":
 		_, _ = fmt.Fprintf(stdout, "flapboard %s\n", Version)
 		return 0
+	case "docs":
+		err = cmdDocs(rest, stdout, stderr)
+	case "__schema":
+		err = cmdSchema(rest, stdout, stderr)
 	case "help", "--help", "-h":
 		printUsage(stdout)
 		return 0
@@ -143,6 +147,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `flapboard — local-first cross-agent ticketing & feedback hub
 
+Usage: flapboard <command> [flags]
+
 Host / admin commands:
   init       Initialize config, private Markdown store, and bearer token
   serve      Run the HTTP/SSE API server and embedded read-only Web UI
@@ -171,6 +177,15 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   watch      Catch up on pending attention (--for) and stream live SSE events
   policy     Explain effective policy decisions and visible rules ('policy explain|rules')
   version    Print version
+  docs       List every command grouped by task (--output json for agents)
+  __schema   Emit the machine-readable command schema as JSON
+
+Examples:
+  flapboard init
+  flapboard doctor
+  flapboard docs --output json
+
+Run 'flapboard docs' for the full command index.
 `)
 }
 

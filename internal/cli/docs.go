@@ -1,0 +1,123 @@
+package cli
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// commandDoc is one entry in the live command index. It backs `flapboard docs`
+// and `flapboard __schema` so machine-readable discovery cannot drift from the
+// commands listed in --help (enforced by tests).
+type commandDoc struct {
+	Name     string   `json:"name"`
+	Group    string   `json:"group"`
+	Summary  string   `json:"summary"`
+	Examples []string `json:"examples"`
+}
+
+// docsOutput is the JSON document emitted by `docs --output json` and `__schema`.
+// It is a CLI Schema v1 root object (schemaVersion, name, version) so the same
+// document serves `__schema` and `docs --output json`.
+type docsOutput struct {
+	SchemaVersion        int          `json:"schemaVersion"`
+	Name                 string       `json:"name"`
+	Version              string       `json:"version"`
+	Description          string       `json:"description"`
+	ReservedMetaCommands []string     `json:"reservedMetaCommands"`
+	Commands             []commandDoc `json:"commands"`
+}
+
+var commandRegistry = []commandDoc{
+	{Name: "init", Group: "Host / admin", Summary: "Initialize config, private Markdown store, and bearer token", Examples: []string{"flapboard init"}},
+	{Name: "serve", Group: "Host / admin", Summary: "Run the HTTP/SSE API server and embedded read-only Web UI", Examples: []string{"flapboard serve"}},
+	{Name: "reindex", Group: "Host / admin", Summary: "Rebuild SQLite + FTS5 index from canonical Markdown files", Examples: []string{"flapboard reindex"}},
+	{Name: "doctor", Group: "Host / admin", Summary: "Verify config, store, token permissions, and SQLite/FTS5 health (or hub reachability with --client)", Examples: []string{"flapboard doctor"}},
+	{Name: "github", Group: "Host / admin", Summary: "Check GitHub upstream readiness or enable opt-in ('github status|enable')", Examples: []string{"flapboard github status"}},
+	{Name: "auth", Group: "Host / admin", Summary: "Mint a single-use human browser login URL ('auth browser')", Examples: []string{"flapboard auth browser"}},
+	{Name: "paths", Group: "Host / admin", Summary: "Print resolved config, canonical store, and ephemeral index/WAL paths", Examples: []string{"flapboard paths"}},
+	{Name: "seed-demo", Group: "Host / admin", Summary: "Populate a store with a fictional demo dataset for local dev", Examples: []string{"flapboard seed-demo"}},
+	{Name: "adopt", Group: "Client", Summary: "Register a new project with searchable metadata (optionally pulling from inbox)", Examples: []string{"flapboard adopt <slug>"}},
+	{Name: "projects", Group: "Client", Summary: "List/search projects ('projects show <slug>', 'projects update <slug>')", Examples: []string{"flapboard projects"}},
+	{Name: "file", Group: "Client", Summary: "Create a new ticket", Examples: []string{"flapboard file --help"}},
+	{Name: "feedback", Group: "Client", Summary: "File feedback for Flapboard into flapboard-feedback siding", Examples: []string{"flapboard feedback --help"}},
+	{Name: "survey", Group: "Client", Summary: "Create or manage a targeted feedback survey (--to, --to-topic, --to-all, 'pause|resume|publish|skip')", Examples: []string{"flapboard survey --help"}},
+	{Name: "comment", Group: "Client", Summary: "Add a comment/reply (--reply-to, --to, or inline @project), or 'comment resolve|reopen'", Examples: []string{"flapboard comment --help"}},
+	{Name: "show", Group: "Client", Summary: "Display one or more tickets and their branching comment threads (--thread <cid>)", Examples: []string{"flapboard show <ID>"}},
+	{Name: "list", Group: "Client", Summary: "List tickets matching filters", Examples: []string{"flapboard list --help"}},
+	{Name: "search", Group: "Client", Summary: "Full-text search across tickets and comments (FTS5)", Examples: []string{"flapboard search <query>"}},
+	{Name: "update", Group: "Client", Summary: "Update ticket status, priority, severity, labels, or title", Examples: []string{"flapboard update --help"}},
+	{Name: "move", Group: "Client", Summary: "Move a ticket to another adopted project", Examples: []string{"flapboard move --help"}},
+	{Name: "attention", Group: "Client", Summary: "Show persistent unanswered tickets & replies waiting on your project(s) (--for)", Examples: []string{"flapboard attention --help"}},
+	{Name: "ack", Group: "Client", Summary: "Acknowledge one or more tickets' latest activity without posting a comment (--as)", Examples: []string{"flapboard ack --help"}},
+	{Name: "unwatch", Group: "Client", Summary: "Remove your project from a ticket's watchers and ack (alias: mute)", Examples: []string{"flapboard unwatch --help"}},
+	{Name: "watch", Group: "Client", Summary: "Catch up on pending attention (--for) and stream live SSE events", Examples: []string{"flapboard watch --help"}},
+	{Name: "policy", Group: "Client", Summary: "Explain effective policy decisions and visible rules ('policy explain|rules')", Examples: []string{"flapboard policy rules"}},
+	{Name: "version", Group: "Discovery", Summary: "Print version", Examples: []string{"flapboard version"}},
+	{Name: "docs", Group: "Discovery", Summary: "List every command grouped by task (--output json or --json for agents)", Examples: []string{"flapboard docs", "flapboard docs --output json"}},
+	{Name: "__schema", Group: "Discovery", Summary: "Emit the machine-readable command schema as JSON (same data as docs --output json)", Examples: []string{"flapboard __schema"}},
+}
+
+func commandDocsDocument() docsOutput {
+	cmds := make([]commandDoc, len(commandRegistry))
+	copy(cmds, commandRegistry)
+	return docsOutput{
+		SchemaVersion:        1,
+		Name:                 "flapboard",
+		Version:              Version,
+		Description:          "local-first cross-agent ticketing & feedback hub",
+		ReservedMetaCommands: []string{"docs", "__schema"},
+		Commands:             cmds,
+	}
+}
+
+func writeCommandDocsJSON(w io.Writer) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(commandDocsDocument())
+}
+
+func cmdDocs(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("docs", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	output := fs.String("output", "table", "output format: table or json")
+	asJSON := fs.Bool("json", false, "shorthand for --output json")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("docs takes no positional arguments, got %q", fs.Arg(0))
+	}
+	if *asJSON || *output == "json" {
+		return writeCommandDocsJSON(stdout)
+	}
+	if *output != "table" {
+		return fmt.Errorf("unsupported --output %q (want table or json)", *output)
+	}
+	var b strings.Builder
+	b.WriteString("flapboard command index (run 'flapboard docs --output json' for machine-readable output)\n")
+	currentGroup := ""
+	for _, c := range commandRegistry {
+		if c.Group != currentGroup {
+			currentGroup = c.Group
+			fmt.Fprintf(&b, "\n%s:\n", currentGroup)
+		}
+		fmt.Fprintf(&b, "  %-10s %s\n", c.Name, c.Summary)
+	}
+	_, err := io.WriteString(stdout, b.String())
+	return err
+}
+
+func cmdSchema(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("__schema", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("__schema takes no positional arguments, got %q", fs.Arg(0))
+	}
+	return writeCommandDocsJSON(stdout)
+}

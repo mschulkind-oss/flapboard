@@ -5189,3 +5189,115 @@ func TestCLICommentEditWithHistory(t *testing.T) {
 		t.Fatalf("c2Edited.CloseIssue = true, want false")
 	}
 }
+
+func TestHelpUsageExamplesPointerAndNoSideEffects(t *testing.T) {
+	work := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(wd) }()
+
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--help"}, nil, &out, &errb); code != 0 {
+		t.Fatalf("--help exit = %d, stderr=%q", code, errb.String())
+	}
+	text := out.String()
+	if !strings.Contains(text, "Usage: flapboard <command> [flags]") {
+		t.Fatalf("missing Usage header:\n%s", text)
+	}
+	if !strings.Contains(text, "Examples:") {
+		t.Fatalf("missing Examples section:\n%s", text)
+	}
+	examples := 0
+	after := text[strings.Index(text, "Examples:"):]
+	for _, line := range strings.Split(after, "\n")[1:] {
+		if strings.HasPrefix(line, "  flapboard ") {
+			examples++
+		}
+	}
+	if examples < 2 {
+		t.Fatalf("want >=2 runnable examples, got %d:\n%s", examples, after)
+	}
+	if !strings.Contains(text, "flapboard docs") {
+		t.Fatalf("missing pointer to flapboard docs:\n%s", text)
+	}
+	if strings.Contains(text, "\x1b[") {
+		t.Fatalf("ANSI escapes in piped help output")
+	}
+	for _, cmd := range commandRegistry {
+		if !strings.Contains(text, "  "+cmd.Name+" ") {
+			t.Fatalf("command %q in registry but missing from --help", cmd.Name)
+		}
+	}
+	assertDirEmpty(t, work, "--help")
+	assertDirEmpty(t, home, "--help")
+}
+
+func TestDocsAndSchemaJSONAreLiveAndSideEffectFree(t *testing.T) {
+	work := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(wd) }()
+
+	for _, args := range [][]string{{"docs", "--output", "json"}, {"docs", "--json"}, {"__schema"}} {
+		var out, errb bytes.Buffer
+		if code := Run(args, nil, &out, &errb); code != 0 {
+			t.Fatalf("%v exit = %d, stderr=%q", args, code, errb.String())
+		}
+		if strings.Contains(out.String(), "\x1b[") {
+			t.Fatalf("%v: ANSI escapes in piped output", args)
+		}
+		var doc docsOutput
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("%v: invalid JSON: %v\n%s", args, err, out.String())
+		}
+		if len(doc.Commands) != len(commandRegistry) || len(doc.Commands) == 0 {
+			t.Fatalf("%v: commands = %d, registry = %d", args, len(doc.Commands), len(commandRegistry))
+		}
+		for _, c := range doc.Commands {
+			if c.Name == "" || c.Summary == "" || c.Group == "" || len(c.Examples) == 0 {
+				t.Fatalf("%v: incomplete command metadata: %+v", args, c)
+			}
+		}
+	}
+
+	var out, errb bytes.Buffer
+	if code := Run([]string{"docs"}, nil, &out, &errb); code != 0 {
+		t.Fatalf("docs exit = %d, stderr=%q", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "list") || strings.Contains(out.String(), "\x1b[") {
+		t.Fatalf("docs table output unexpected:\n%s", out.String())
+	}
+	assertDirEmpty(t, work, "docs")
+	assertDirEmpty(t, home, "docs")
+}
+
+func assertDirEmpty(t *testing.T, dir, label string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("%s left filesystem side effects in %s: %d entries", label, dir, len(entries))
+	}
+}
