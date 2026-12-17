@@ -39,8 +39,6 @@
     </div>
     <div class="topbar-right">
       {{humanAuthBadge .Sidebar}}
-      <a href="/" class="btn btn-muted">← Concourse</a>
-      <a href="/sidings" class="btn btn-muted">Sidings</a>
       <button type="button" id="theme-toggle" class="theme-btn" title="Switch theme (Auto / Light / Dark)">
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
         <span id="theme-label">AUTO</span>
@@ -58,7 +56,7 @@
             <span class="nav-name">All Lines</span>
           </span>
           <span class="nav-io">
-            <span class="io-pill io-in{{if gt .Sidebar.AllOpenCount 0}} active{{end}}">{{.Sidebar.AllOpenCount}} open</span>
+            <span class="io-pill io-in{{if gt .Sidebar.AllOpenCount 0}} active{{end}}" title="Active open tickets across all lines">{{.Sidebar.AllOpenCount}} open</span>
           </span>
         </a>
         <a href="/surveys" class="nav-item">
@@ -67,7 +65,15 @@
             <span class="nav-name">Surveys</span>
           </span>
           <span class="nav-io">
-            <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}">{{.Sidebar.ActiveSurveyCount}} active</span>
+            <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}" title="{{.Sidebar.ActiveSurveyCount}} active fleet surveys">{{.Sidebar.ActiveSurveyCount}} active</span>
+          </span>
+        </a>
+        <a href="/roadmap" class="nav-item">
+          <span class="nav-name-row">
+            <span class="nav-name">Roadmap &amp; Docs</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-roadmap{{if gt .Sidebar.RoadmapCount 0}} active{{end}}" title="{{.Sidebar.RoadmapCount}} roadmap entries you can read">{{.Sidebar.RoadmapCount}} entries</span>
           </span>
         </a>
         <a href="/outbox" class="nav-item{{if .Sidebar.OutboxActive}} active{{end}}">
@@ -79,28 +85,55 @@
             <span class="io-pill io-outbox{{if gt .Sidebar.OutboxCount 0}} active{{end}}" title="{{.Sidebar.OutboxCount}} pending outbound comments">{{.Sidebar.OutboxCount}} pending</span>
           </span>
         </a>
-        <a href="/sidings" class="nav-item">
+        {{if .Sidebar.InboxItem}}
+        <a href="/?project=inbox" class="nav-item nav-inbox">
           <span class="nav-name-row">
-            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 5h8a3 3 0 0 1 0 6H5M2 11h12"/><circle cx="4" cy="5" r="1.2"/></svg>
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 10h3.2l1.3 2h3l1.3-2H14M3 3h10l1 7v3.5H2V10l1-7z"/></svg>
+            <span class="nav-name">Inbox <span class="nav-hint">siding</span></span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-inbox{{if gt .Sidebar.InboxItem.OpenCount 0}} active{{end}}" title="Untriaged tickets waiting in inbox">{{.Sidebar.InboxItem.OpenCount}}</span>
+          </span>
+        </a>
+        {{end}}
+      </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label-row">
+          <span class="sidebar-label">Lines ({{len .Sidebar.AdoptedProjects}})</span>
+          <span class="sidebar-legend" title="Incoming open for project / Outgoing open filed by project">↓in · ↑out</span>
+        </div>
+        {{range .Sidebar.AdoptedProjects}}
+        <a href="/?project={{.Slug}}" class="nav-item">
+          <span class="nav-name-stack">
+            <span class="nav-name">{{.DisplayName}}</span>
+            <span class="nav-slug">{{.Slug}}</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open incoming for {{.Slug}}">↓{{.OpenCount}}</span>
+            <span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}" title="{{.OutgoingOpenCount}} open outgoing filed by {{.Slug}}">↑{{.OutgoingOpenCount}}</span>
+          </span>
+        </a>
+        {{end}}
+      </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label">Sidings</div>
+        <a href="/sidings" class="nav-item" title="Unadopted tools, external OSS dependencies, and untargeted items">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M7.5 8.5l6-6"/></svg>
             <span class="nav-name">Sidings</span>
           </span>
           <span class="nav-io">
-            <span class="io-pill{{if gt .ExternalSummary.OpenCount 0}} active{{end}}">{{.ExternalSummary.OpenCount}} · {{.ExternalSummary.SourceCount}}</span>
-          </span>
-        </a>
-        <a href="/feedback" class="nav-item active">
-          <span class="nav-name-row">
-            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z"/></svg>
-            <span class="nav-name">Send Feedback</span>
+            <span class="io-pill{{if gt .Sidebar.ExternalSummary.OpenCount 0}} active{{end}}" title="{{.Sidebar.ExternalSummary.OpenCount}} open across {{.Sidebar.ExternalSummary.SourceCount}} sidings">{{.Sidebar.ExternalSummary.OpenCount}} · {{.Sidebar.ExternalSummary.SourceCount}}</span>
           </span>
         </a>
       </div>
     </aside>
 
-    <main class="main-content">
+    <main class="main-canvas">
       <div class="section-header">
         <h2>Send Feedback to Flapboard</h2>
-        <span class="section-count">Target: <code>{{.TargetRepo}}</code> · Siding: <code>{{.FeedbackProject}}</code></span>
       </div>
 
       {{if not .AllowSelfFeedback}}
@@ -109,15 +142,13 @@
           <span class="upstream-disclosure-title">
             <span class="upstream-dot" aria-hidden="true"></span>
             <span>In-hub self-feedback is off</span>
-            <span class="upstream-disclosure-sep" aria-hidden="true">&middot;</span>
-            <span class="upstream-disclosure-hint">Use GitHub fallback</span>
           </span>
           <span class="upstream-disclosure-chevron" aria-hidden="true"></span>
         </summary>
         <div class="upstream-disclosure-body">
           <p class="upstream-rung"><code>github_upstream.allow_self_feedback</code> is set to <code>false</code> in <code>config.yaml</code>, so Flapboard will not submit self-feedback to <code>{{.TargetRepo}}</code> through the local hub.</p>
           <div class="upstream-banner-actions">
-            <a href="{{.FallbackIssueURL}}" id="feedback-github-fallback" class="btn btn-muted" target="_blank" rel="noopener noreferrer">Open pre-filled issue on GitHub</a>
+            <a href="{{.FallbackIssueURL}}" class="btn btn-muted feedback-github-fallback" target="_blank" rel="noopener noreferrer">Open pre-filled issue on GitHub</a>
           </div>
         </div>
       </details>
@@ -128,8 +159,6 @@
           <span class="upstream-disclosure-title">
             <span class="upstream-dot" aria-hidden="true"></span>
             <span>GitHub Upstream is off</span>
-            <span class="upstream-disclosure-sep" aria-hidden="true">&middot;</span>
-            <span class="upstream-disclosure-hint">Configure or enable</span>
           </span>
           <span class="upstream-disclosure-chevron" aria-hidden="true"></span>
         </summary>
@@ -158,13 +187,15 @@
       </details>
       {{end}}
 
+      {{end}}
+      <div class="band-pair-wide feedback-pair">
       <section class="card upstream-review-card" aria-label="Feedback Composer">
         <div class="upstream-review-head">
           <h2>Compose Feedback</h2>
-          <span class="upstream-target-tag">Target: {{.TargetRepo}}</span>
         </div>
         <form method="post" action="/ui/feedback" class="upstream-review-form" id="feedback-form">
           <input type="hidden" name="approved_by" value="human">
+          <div class="feedback-meta-row">
           <div class="upstream-field">
             <label for="feedback-title">Title</label>
             <input id="feedback-title" type="text" name="title" value="{{.DefaultTitle}}" placeholder="Short summary of the bug, idea, or question" class="upstream-input" required>
@@ -177,12 +208,13 @@
               {{end}}
             </select>
           </div>
+          </div>
           <div class="upstream-field">
             <label for="feedback-body">Body (Markdown)</label>
-            <textarea id="feedback-body" name="body" rows="8" placeholder="Steps to reproduce, context, or what would make Flapboard better..." class="upstream-input upstream-textarea">{{.DefaultBody}}</textarea>
+            <textarea id="feedback-body" name="body" rows="7" placeholder="Steps to reproduce, context, or what would make Flapboard better..." class="upstream-input upstream-textarea">{{.DefaultBody}}</textarea>
           </div>
           <div class="upstream-review-actions">
-            {{if and .GitHubStatus .GitHubStatus.Ready}}
+            {{if and .AllowSelfFeedback .GitHubStatus .GitHubStatus.Ready}}
               {{if .ReadOnly}}
               <button type="button" class="btn btn-primary" disabled title="Server is running in --read-only mode">Approve &amp; Submit to {{.TargetRepo}}</button>
               <span class="upstream-ro-note">Read-only mode: restart without <code>--read-only</code> or use <code>flapboard feedback</code> CLI + GitHub fallback.</span>
@@ -190,11 +222,41 @@
               <button type="submit" class="btn btn-primary">Approve &amp; Submit to {{.TargetRepo}}</button>
               {{end}}
             {{end}}
-            <a href="{{.FallbackIssueURL}}" id="feedback-github-fallback" class="btn btn-muted" target="_blank" rel="noopener noreferrer">Open pre-filled issue on GitHub</a>
+            <a href="{{.FallbackIssueURL}}" class="btn btn-muted feedback-github-fallback" target="_blank" rel="noopener noreferrer">Open pre-filled issue on GitHub</a>
           </div>
         </form>
       </section>
-      {{end}}
+      <section class="card feedback-status-card" aria-label="Delivery Status">
+        <div class="upstream-review-head">
+          <h2>Delivery Status</h2>
+        </div>
+        <table class="dense-table feedback-status-table" aria-label="Delivery status">
+          <thead>
+            <tr><th>CHECK</th><th>STATUS</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Target Repo</td><td><code>{{.TargetRepo}}</code></td></tr>
+            <tr><td>Local Siding</td><td><code>{{.FeedbackProject}}</code></td></tr>
+            <tr><td>Self-Feedback</td><td>{{if .AllowSelfFeedback}}enabled{{else}}disabled{{end}}</td></tr>
+            {{if .GitHubStatus}}
+            <tr><td>Host gh CLI</td><td>{{if .GitHubStatus.GHInstalled}}installed{{else}}missing{{end}}</td></tr>
+            <tr><td>GitHub Auth</td><td>{{if .GitHubStatus.GHAuthenticated}}{{if .GitHubStatus.GHUser}}@{{.GitHubStatus.GHUser}}{{else}}<span class="val-nodata">no data</span>{{end}}{{else}}not authenticated{{end}}</td></tr>
+            <tr><td>Upstream Opt-In</td><td>
+              {{if .GitHubStatus.UpstreamEnabled}}enabled{{else}}off{{if .GitHubStatus.GHAuthenticated}}
+              {{if .ReadOnly}}<code>flapboard github enable</code>{{else}}<form method="post" action="/ui/github/enable" class="upstream-inline-form"><input type="hidden" name="redirect" value="/feedback"><button type="submit" class="btn btn-quiet">Enable</button></form>{{end}}
+              {{end}}{{end}}
+              <button type="button" class="btn btn-muted github-recheck-btn" data-status-url="/v1/github/status">Re-check</button>
+              <span class="github-recheck-msg" aria-live="polite"></span>
+            </td></tr>
+            {{else}}
+            <tr><td>Host gh CLI</td><td><span class="val-nodata">no data</span></td></tr>
+            <tr><td>GitHub Auth</td><td><span class="val-nodata">no data</span></td></tr>
+            <tr><td>Upstream Opt-In</td><td><span class="val-nodata">no data</span></td></tr>
+            {{end}}
+          </tbody>
+        </table>
+      </section>
+      </div>
     </main>
   </div>
 
@@ -222,15 +284,16 @@
 
       const titleEl = document.getElementById("feedback-title");
       const bodyEl = document.getElementById("feedback-body");
-      const fallbackEl = document.getElementById("feedback-github-fallback");
+      const fallbackEls = document.querySelectorAll(".feedback-github-fallback");
       const baseRepo = "{{.TargetRepo}}";
       function updateFallbackURL() {
-        if (!fallbackEl || !baseRepo) return;
+        if (!fallbackEls.length || !baseRepo) return;
         const params = new URLSearchParams();
         if (titleEl && titleEl.value.trim()) params.set("title", titleEl.value.trim());
         if (bodyEl && bodyEl.value.trim()) params.set("body", bodyEl.value);
         const qs = params.toString();
-        fallbackEl.href = "https://github.com/" + baseRepo + "/issues/new" + (qs ? "?" + qs : "");
+        const href = "https://github.com/" + baseRepo + "/issues/new" + (qs ? "?" + qs : "");
+        fallbackEls.forEach(function (el) { el.href = href; });
       }
       if (titleEl) titleEl.addEventListener("input", updateFallbackURL);
       if (bodyEl) bodyEl.addEventListener("input", updateFallbackURL);

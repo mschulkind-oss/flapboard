@@ -2630,74 +2630,13 @@ a.external-id-link:hover {
 }
 
 /* /surveys directory */
-.surveys-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.survey-card {
-  padding: 16px 18px;
-}
-.survey-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 6px;
-}
-.survey-card-id {
+.survey-title-link {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-}
-.survey-card-id .survey-pill,
-.survey-card-id .pill {
-  display: inline-flex;
-  align-items: center;
-  font-size: 10px;
-  line-height: 1.2;
-  padding: 2px 6px;
-  vertical-align: middle;
-}
-.survey-card-link {
-  display: inline-flex;
-  align-items: center;
-  font-family: var(--mono);
   font-size: 12px;
   font-weight: 600;
   line-height: 1.2;
   color: var(--text-secondary);
-}
-.survey-card-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  line-height: 1.25;
-  color: var(--muted);
-}
-.survey-card-title {
-  margin: 0 0 10px 0;
-  font-size: 15px;
-  font-weight: 600;
-}
-.survey-card-title a {
-  color: var(--text);
-  text-decoration: none;
-}
-.survey-card-title a:hover {
-  text-decoration: underline;
-}
-.survey-progress-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 10px;
-}
-.survey-progress-row .survey-progress-bar {
-  flex: 1;
-  min-width: 120px;
 }
 .tabular-nums {
   font-variant-numeric: tabular-nums;
@@ -3754,6 +3693,83 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   .table-legend {
     gap: .4rem;
   }
+}
+
+/* Fleet surveys dense table (dense-operator-web-ui §4.4, D-UI7) */
+.surveys-table-wrap { width: 100%; overflow-x: auto; }
+.surveys-table .id-col { width: 8%; }
+.surveys-table .sponsor-col { width: 10%; }
+.surveys-table .status-col { width: 12%; }
+.surveys-table .survey-col { width: 26%; }
+.surveys-table .num-col-w { width: 6%; }
+.surveys-table .progress-col { width: 88px; }
+.surveys-table .updated-col { width: 9%; }
+.surveys-table .survey-col { white-space: normal; }
+.surveys-table .survey-targets-details { margin-top: .2rem; }
+.surveys-table .survey-targets-details summary { cursor: pointer; color: var(--muted); font-size: .72rem; }
+.surveys-table .survey-targets-details .survey-chips { margin-top: .25rem; }
+.surveys-table .bar-inline.surveys-bar { display: flex; width: 72px; }
+.surveys-table .bar-inline > i { flex: none; display: block; height: 100%; }
+.surveys-table .bar-inline > .sp-responded { background: var(--green); }
+.surveys-table .bar-inline > .sp-acked { background: var(--amber); }
+.surveys-table .bar-inline > .sp-pending { background: rgba(148, 163, 184, 0.45); }
+@media (max-width: 860px) {
+  .surveys-table { table-layout: auto; min-width: 760px; }
+  .surveys-table th, .surveys-table td { white-space: nowrap; }
+  .surveys-table .survey-col { white-space: normal; }
+}
+
+/* Roadmap & Docs dense tables (dense-operator-web-ui §4.6, D-UI9) */
+.roadmap-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem .9rem;
+  margin-bottom: .5rem;
+}
+.roadmap-strip-title { margin: 0; font-size: .95rem; }
+.roadmap-strip .roadmap-publication { display: flex; gap: .35rem .6rem; margin: 0; font-size: .76rem; }
+.roadmap-strip .roadmap-publication dt { color: var(--muted); }
+.roadmap-strip .roadmap-publication dd { margin: 0; }
+.roadmap-strip .roadmap-verify { margin: 0; font-size: .76rem; }
+.roadmap-pair h3 { margin: .25rem 0; font-size: .82rem; }
+.roadmap-entries-table,
+.roadmap-docs-table { table-layout: fixed; font-size: .76rem; }
+.roadmap-entries-table th,
+.roadmap-entries-table td,
+.roadmap-docs-table th,
+.roadmap-docs-table td { padding: .22rem .32rem; }
+.roadmap-entries-table .roadmap-entry-col { width: 37%; }
+.roadmap-entries-table .roadmap-section-col { width: 13%; }
+.roadmap-entries-table .roadmap-status-col { width: 13%; }
+.roadmap-entries-table .roadmap-visibility-col { width: 15%; }
+.roadmap-entries-table .roadmap-ticket-col { width: 11%; }
+.roadmap-entries-table .roadmap-origin-col { width: 11%; }
+.roadmap-docs-table .roadmap-doc-path-col { width: 42%; }
+.roadmap-docs-table .roadmap-doc-title-col { width: 37%; }
+.roadmap-docs-table .roadmap-doc-visibility-col { width: 21%; }
+.roadmap-entries-table .roadmap-title-col,
+.roadmap-docs-table td { white-space: normal; overflow-wrap: anywhere; }
+.roadmap-docs-table .roadmap-path-col { word-break: break-word; }
+.roadmap-entries-table .pill { padding-inline: .28rem; font-size: .65rem; }
+@media (min-width: 1100px) {
+  .roadmap-pair { grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); }
+}
+@media (max-width: 860px) {
+  .roadmap-entries-table th, .roadmap-entries-table td,
+  .roadmap-docs-table th, .roadmap-docs-table td { white-space: normal; }
+}
+
+/* Feedback composer + delivery status (dense-operator-web-ui §4.7, D-UI10) */
+.feedback-pair { max-width: 1040px; }
+.feedback-meta-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 180px);
+  gap: 0 .75rem;
+}
+.feedback-status-table td:first-child { width: 42%; }
+@media (max-width: 640px) {
+  .feedback-meta-row { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Concourse health table and context panel (dense-operator-web-ui §4.1) */

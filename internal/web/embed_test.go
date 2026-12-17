@@ -278,8 +278,14 @@ func TestRenderSurveysAndTicketScorecard(t *testing.T) {
 	}
 	html := listBuf.String()
 	for _, want := range []string{
-		`class="survey-pill">SURVEY</span>`,
-		`survey-progress-bar`,
+		`class="dense-table surveys-table"`,
+		`<th>SPONSOR</th>`,
+		`<th class="num-col">RESP</th>`,
+		`<th class="num-col">ACK</th>`,
+		`<th class="num-col">PEND</th>`,
+		`<th>PROGRESS</th>`,
+		`<th>UPDATED</th>`,
+		`class="bar-inline surveys-bar"`,
 		`sp-responded`,
 		`sp-acked`,
 		`sp-pending`,
@@ -978,13 +984,12 @@ func TestSurveysVerticalAlignmentMarkupAndCSS(t *testing.T) {
 	}
 	html := buf.String()
 
-	// "Sponsored by" and sponsor .proj-pill must be direct flex children of .survey-card-meta,
-	// not wrapped together in a plain inline <span>.
-	if strings.Contains(html, `<span>Sponsored by <a`) {
-		t.Errorf("surveys.html still wraps Sponsored by and .proj-pill in a single inline span")
+	// The sponsor line renders as a SPONSOR table cell with the .proj-pill link.
+	if strings.Contains(html, "Sponsored by") {
+		t.Errorf("surveys.html still renders the prose 'Sponsored by' line")
 	}
 	for _, wantHTML := range []string{
-		`<span>Sponsored by</span>`,
+		`<th>SPONSOR</th>`,
 		`<a href="/?project=goldfish" class="proj-pill">goldfish</a>`,
 	} {
 		if !strings.Contains(html, wantHTML) {
@@ -1000,10 +1005,16 @@ func TestSurveysVerticalAlignmentMarkupAndCSS(t *testing.T) {
 
 	for _, wantCSS := range []string{
 		"vertical-align: middle;",
-		".survey-card-id .survey-pill,\n.survey-card-id .pill",
+		".surveys-table-wrap",
+		".surveys-table .bar-inline.surveys-bar",
 	} {
 		if !strings.Contains(css, wantCSS) {
 			t.Errorf("style.css missing %q", wantCSS)
+		}
+	}
+	for _, obsolete := range []string{".surveys-list", ".survey-card", ".survey-card-id", ".survey-card-link"} {
+		if strings.Contains(css, obsolete) {
+			t.Errorf("style.css still contains obsolete %q styling", obsolete)
 		}
 	}
 }
@@ -1066,12 +1077,14 @@ func TestRenderSurveysPausedDraftAndSkipped(t *testing.T) {
 	}
 	html := buf.String()
 	for _, want := range []string{
-		`1 active · 2 paused · 1 completed · 4 total`,
+		`href="/surveys?status=active" class="tab">Active <span class="tab-count">1</span>`,
 		`href="/surveys?status=paused" class="tab active">Paused <span class="tab-count">2</span>`,
+		`href="/surveys?status=completed" class="tab">Completed <span class="tab-count">1</span>`,
+		`href="/surveys?status=all" class="tab">All <span class="tab-count">4</span>`,
 		`class="pill status-paused">PAUSED</span>`,
 		`class="pill pill-draft">DRAFT</span>`,
 		`class="chip chip-skipped" title="Skipped (non-blocking)">gamma</a>`,
-		`<strong>1</strong> skipped`,
+		`<th class="num-col">SKIP</th>`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("surveys.html missing %q", want)
@@ -1531,5 +1544,120 @@ func TestBoardDenseLayoutAndDeletionPass(t *testing.T) {
 	}
 	if table := unfiltered[start : start+end]; strings.Contains(table, " · ") {
 		t.Errorf("dispatch rows must not render middle-dot metadata soup")
+	}
+}
+
+func TestSurveysRoadmapFeedbackDenseTables(t *testing.T) {
+	r := NewRenderer(false, "")
+
+	var sv bytes.Buffer
+	if err := r.RenderSurveys(&sv, SurveysData{
+		Sidebar:        SidebarData{SurveysActive: true},
+		SelectedStatus: "all",
+		Surveys: []SurveyListItem{{
+			Ticket:    model.Ticket{ID: "GOLD-9", Project: "goldfish", Title: "Empty", Status: "in_progress"},
+			DisplayID: "GOLD-9-empty",
+			Progress:  BuildSurveyProgress(nil),
+		}},
+	}); err != nil {
+		t.Fatalf("RenderSurveys: %v", err)
+	}
+	for _, want := range []string{`surveys-table`, `<th class="num-col">RESP</th>`, `no data`} {
+		if !strings.Contains(sv.String(), want) {
+			t.Errorf("surveys.html missing %q", want)
+		}
+	}
+	if strings.Contains(sv.String(), "responded · ") {
+		t.Errorf("surveys.html still renders responded · acked · pending prose soup")
+	}
+
+	var rm bytes.Buffer
+	if err := r.RenderRoadmap(&rm, RoadmapData{
+		Sidebar: SidebarData{SelectedProj: "zeta"},
+		Sections: []RoadmapSection{{
+			Slug: "zeta", DisplayName: "Zeta",
+			Entries: []RoadmapEntryView{{Title: "Zed entry", RepoKey: "z", Visibility: "public"}},
+			Docs:    []RoadmapDocView{{RepoPath: "docs/z.md", Title: "Zed doc", Visibility: "public"}},
+		}},
+	}); err != nil {
+		t.Fatalf("RenderRoadmap: %v", err)
+	}
+	rmHTML := rm.String()
+	for _, want := range []string{`id="theme-toggle"`, `class="nav-item`, `band-pair-wide`, `roadmap-entries-table`, `roadmap-docs-table`, `Zed entry`, `Zed doc`, `SNAPSHOT`, `VERIFICATION`, `PUBLISHED`} {
+		if !strings.Contains(rmHTML, want) {
+			t.Errorf("roadmap.html missing %q", want)
+		}
+	}
+	if strings.Contains(rmHTML, "alpha") {
+		t.Errorf("roadmap.html hardcodes the alpha slug")
+	}
+
+	var rmEmpty bytes.Buffer
+	if err := r.RenderRoadmap(&rmEmpty, RoadmapData{
+		Sections: []RoadmapSection{{Slug: "quasar", DisplayName: "Quasar"}},
+	}); err != nil {
+		t.Fatalf("RenderRoadmap(empty): %v", err)
+	}
+	if emptyHTML := rmEmpty.String(); !strings.Contains(emptyHTML, `flapboard projects show quasar`) {
+		t.Errorf("roadmap empty state did not render the section slug: %s", emptyHTML)
+	}
+
+	var fb bytes.Buffer
+	if err := r.RenderFeedback(&fb, FeedbackData{TargetRepo: "owner/repo", FeedbackProject: "flapboard-feedback", AllowSelfFeedback: true}); err != nil {
+		t.Fatalf("RenderFeedback: %v", err)
+	}
+	fbHTML := fb.String()
+	for _, want := range []string{`main-canvas`, `band-pair-wide`, `feedback-status-table`, `<th>CHECK</th>`, `Target Repo`, `Local Siding`, `Self-Feedback`} {
+		if !strings.Contains(fbHTML, want) {
+			t.Errorf("feedback.html missing %q", want)
+		}
+	}
+	for _, banned := range []string{"← Concourse", `>Sidings</a>`, `class="upstream-disclosure-sep"`, `&middot;`} {
+		if strings.Contains(fbHTML, banned) {
+			t.Errorf("feedback.html still has deleted disclosure or duplicate navigation markup %q", banned)
+		}
+	}
+	for _, want := range []string{`Host gh CLI`, `GitHub Auth`, `Upstream Opt-In`, `Re-check`, `no data`} {
+		if !strings.Contains(fbHTML, want) {
+			t.Errorf("feedback.html Delivery Status missing %q", want)
+		}
+	}
+	var fbGH bytes.Buffer
+	if err := NewRenderer(false, "", WithReadOnly(true)).RenderFeedback(&fbGH, FeedbackData{TargetRepo: "owner/repo", FeedbackProject: "flapboard-feedback", AllowSelfFeedback: true, GitHubStatus: &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, GHUser: "octo"}}); err != nil {
+		t.Fatalf("RenderFeedback(gh): %v", err)
+	}
+	for _, want := range []string{`@octo`, `flapboard github enable`, `github-recheck-btn`} {
+		if !strings.Contains(fbGH.String(), want) {
+			t.Errorf("feedback.html upstream row missing %q", want)
+		}
+	}
+	var fbNoUser bytes.Buffer
+	if err := r.RenderFeedback(&fbNoUser, FeedbackData{
+		TargetRepo: "owner/repo", FeedbackProject: "flapboard-feedback", AllowSelfFeedback: true,
+		GitHubStatus: &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true},
+	}); err != nil {
+		t.Fatalf("RenderFeedback(no user): %v", err)
+	}
+	if noUserHTML := fbNoUser.String(); !strings.Contains(noUserHTML, `<td>GitHub Auth</td><td><span class="val-nodata">no data</span></td>`) {
+		t.Errorf("feedback.html authenticated GitHub without a username must render no data")
+	}
+	var fbEnable bytes.Buffer
+	if err := r.RenderFeedback(&fbEnable, FeedbackData{
+		TargetRepo: "owner/repo", FeedbackProject: "flapboard-feedback", AllowSelfFeedback: true,
+		GitHubStatus: &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, GHUser: "octo"},
+	}); err != nil {
+		t.Fatalf("RenderFeedback(enable): %v", err)
+	}
+	if enableHTML := fbEnable.String(); !strings.Contains(enableHTML, `action="/ui/github/enable"`) {
+		t.Errorf("feedback.html dropped the authenticated upstream enable form: %s", enableHTML)
+	} else if statusAt, composerAt := strings.Index(enableHTML, `feedback-status-card`), strings.Index(enableHTML, `feedback-form`); statusAt < composerAt {
+		t.Errorf("feedback.html placed Delivery Status before the composer")
+	}
+	fbOff := bytes.Buffer{}
+	if err := r.RenderFeedback(&fbOff, FeedbackData{TargetRepo: "owner/repo", FeedbackProject: "flapboard-feedback", AllowSelfFeedback: false}); err != nil {
+		t.Fatalf("RenderFeedback(off): %v", err)
+	}
+	if strings.Contains(fbOff.String(), `id="feedback-github-fallback"`) {
+		t.Errorf("feedback.html reuses duplicate feedback-github-fallback ID")
 	}
 }

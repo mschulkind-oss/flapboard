@@ -1356,10 +1356,14 @@ func TestWebSurveysUXAndFollowups(t *testing.T) {
 	surveysHTML := getHTML("/surveys")
 	for _, want := range []string{
 		`Fleet Surveys`,
-		`survey-progress-bar`,
-		`<strong>1/3</strong> responded`,
-		`<strong>1</strong> acked`,
-		`<strong>1</strong> pending`,
+		`class="dense-table surveys-table"`,
+		`<th class="num-col">RESP</th>`,
+		`<th class="num-col">ACK</th>`,
+		`<th class="num-col">PEND</th>`,
+		`<th class="num-col">SKIP</th>`,
+		`<td class="num-col tabular-nums">1/3</td>`,
+		`class="bar-inline surveys-bar"`,
+		`sp-responded`,
 		`Batch CLI UX survey`,
 	} {
 		if !strings.Contains(surveysHTML, want) {
@@ -4315,8 +4319,10 @@ func TestWebSurveysPausedDraftAndActiveStrip(t *testing.T) {
 	activeHTML := getHTML("/surveys?status=active")
 	for _, want := range []string{
 		activeTk.DisplayID(),
-		`1 active · 2 paused · 1 completed · 4 total`,
+		`href="/surveys?status=active" class="tab active">Active <span class="tab-count">1</span>`,
 		`href="/surveys?status=paused" class="tab">Paused <span class="tab-count">2</span>`,
+		`href="/surveys?status=completed" class="tab">Completed <span class="tab-count">1</span>`,
+		`href="/surveys?status=all" class="tab">All <span class="tab-count">4</span>`,
 	} {
 		if !strings.Contains(activeHTML, want) {
 			t.Errorf("GET /surveys?status=active missing %q", want)

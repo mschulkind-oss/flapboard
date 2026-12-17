@@ -76,6 +76,14 @@
             <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}" title="{{.Sidebar.ActiveSurveyCount}} active fleet surveys">{{.Sidebar.ActiveSurveyCount}} active</span>
           </span>
         </a>
+        <a href="/roadmap" class="nav-item">
+          <span class="nav-name-row">
+            <span class="nav-name">Roadmap &amp; Docs</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-roadmap{{if gt .Sidebar.RoadmapCount 0}} active{{end}}" title="{{.Sidebar.RoadmapCount}} roadmap entries you can read">{{.Sidebar.RoadmapCount}} entries</span>
+          </span>
+        </a>
         <a href="/outbox" class="nav-item">
           <span class="nav-name-row">
             <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 8.5l12-6-4.5 11.5-2.2-4.3L2 8.5z"/></svg>
@@ -116,13 +124,25 @@
         </a>
         {{end}}
       </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label">Sidings</div>
+        <a href="/sidings" class="nav-item" title="Unadopted tools, external OSS dependencies, and untargeted items">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M7.5 8.5l6-6"/></svg>
+            <span class="nav-name">Sidings</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill{{if gt .Sidebar.ExternalSummary.OpenCount 0}} active{{end}}" title="{{.Sidebar.ExternalSummary.OpenCount}} open across {{.Sidebar.ExternalSummary.SourceCount}} sidings">{{.Sidebar.ExternalSummary.OpenCount}} · {{.Sidebar.ExternalSummary.SourceCount}}</span>
+          </span>
+        </a>
+      </div>
     </aside>
 
     <main class="main-canvas">
       <section class="band band-dispatch" aria-label="Fleet Surveys">
         <div class="band-head">
           <h1 class="band-title">Fleet Surveys</h1>
-          <span class="band-meta">{{.ActiveCount}} active · {{.PausedCount}} paused · {{.CompletedCount}} completed · {{.AllCount}} total</span>
         </div>
 
         <div class="toolbar">
@@ -135,71 +155,61 @@
         </div>
 
         {{if .Surveys}}
-        <div class="surveys-list">
+        <div class="surveys-table-wrap">
+        <table class="dense-table surveys-table" aria-label="Fleet surveys">
+          <colgroup>
+            <col class="id-col"><col class="sponsor-col"><col class="status-col"><col class="survey-col"><col class="num-col-w"><col class="num-col-w"><col class="num-col-w"><col class="num-col-w"><col class="progress-col"><col class="updated-col">
+          </colgroup>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>SPONSOR</th>
+              <th>STATUS</th>
+              <th>SURVEY</th>
+              <th class="num-col">RESP</th>
+              <th class="num-col">ACK</th>
+              <th class="num-col">PEND</th>
+              <th class="num-col">SKIP</th>
+              <th>PROGRESS</th>
+              <th>UPDATED</th>
+            </tr>
+          </thead>
+          <tbody>
           {{range .Surveys}}
-          <article class="card survey-card">
-            <div class="survey-card-head">
-              <div class="survey-card-id">
-                <span class="survey-pill">SURVEY</span>
-                <a href="/tickets/{{.DisplayID}}" class="survey-card-link">{{.DisplayID}}</a>
-                <span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>
-                {{if .Ticket.Draft}}<span class="pill pill-draft">DRAFT</span>{{end}}
-              </div>
-              <div class="survey-card-meta">
-                <span>Sponsored by</span>
-                <a href="/?project={{.Ticket.Project}}" class="proj-pill">{{.Ticket.Project}}</a>
-                <span>·</span>
-                <time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
-              </div>
-            </div>
-
-            <h2 class="survey-card-title">
-              <a href="/tickets/{{.DisplayID}}">{{.Ticket.Title}}</a>
-            </h2>
-
-            <div class="survey-progress-row">
-              <div class="survey-progress-bar" role="progressbar" aria-valuenow="{{.Progress.RespondedPct}}" aria-valuemin="0" aria-valuemax="100" title="{{.Progress.RespondedCount}} responded · {{.Progress.AckedCount}} acked · {{.Progress.PendingCount}} pending{{if gt .Progress.SkippedCount 0}} · {{.Progress.SkippedCount}} skipped{{end}}">
-                {{if gt .Progress.RespondedPct 0}}<span class="sp-seg sp-responded" style="width:{{.Progress.RespondedPct}}%"></span>{{end}}
-                {{if gt .Progress.AckedPct 0}}<span class="sp-seg sp-acked" style="width:{{.Progress.AckedPct}}%"></span>{{end}}
-                {{if gt .Progress.PendingPct 0}}<span class="sp-seg sp-pending" style="width:{{.Progress.PendingPct}}%"></span>{{end}}
-              </div>
-              <span class="survey-tally tabular-nums">
-                <strong>{{.Progress.RespondedCount}}/{{.Progress.TotalTargets}}</strong> responded ·
-                <strong>{{.Progress.AckedCount}}</strong> acked ·
-                <strong>{{.Progress.PendingCount}}</strong> pending{{if gt .Progress.SkippedCount 0}} · <strong>{{.Progress.SkippedCount}}</strong> skipped{{end}}
-              </span>
-            </div>
-
-            {{if .SurveyStatus}}
-            {{$item := .}}
-            <div class="survey-card-targets">
-              {{if .CollapseTargets}}
-              <div class="survey-chips">
-                {{range .PreviewTargets}}
-                <a href="/?project={{.}}" class="chip chip-target">{{.}}</a>
+            <tr>
+              <td class="code-col"><a href="/tickets/{{.DisplayID}}">{{.Ticket.ID}}</a></td>
+              <td><a href="/?project={{.Ticket.Project}}" class="proj-pill">{{.Ticket.Project}}</a></td>
+              <td><span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span>{{if .Ticket.Draft}} <span class="pill pill-draft">DRAFT</span>{{end}}</td>
+              <td class="survey-col">
+                <a href="/tickets/{{.DisplayID}}" class="survey-title-link">{{.Ticket.Title}}</a>
+                {{if .SurveyStatus}}
+                <details class="survey-targets-details">
+                  {{if .CollapseTargets}}
+                  <summary>Show all {{.Progress.TotalTargets}} targets (+{{.RemainingTargets}} more)</summary>
+                  {{else}}
+                  <summary>{{.Progress.TotalTargets}} targets</summary>
+                  {{end}}
+                  <div class="survey-chips survey-chips-expanded">
+                    {{$item := .}}
+                    {{range .SurveyStatus.Responded}}<a href="/tickets/{{$item.DisplayID}}" class="chip chip-responded" title="Responded">{{.}}</a>{{end}}
+                    {{range .SurveyStatus.Acked}}<a href="/?project={{.}}" class="chip chip-acked" title="Acked (no feedback)">{{.}}</a>{{end}}
+                    {{range .SurveyStatus.Pending}}<a href="/?project={{.}}" class="chip chip-pending" title="Awaiting response">{{.}}</a>{{end}}
+                    {{range .SurveyStatus.Skipped}}<a href="/?project={{.}}" class="chip chip-skipped" title="Skipped (non-blocking)">{{.}}</a>{{end}}
+                  </div>
+                </details>
                 {{end}}
-              </div>
-              <details class="survey-targets-details">
-                <summary>Show all {{.Progress.TotalTargets}} targets (+{{.RemainingTargets}} more)</summary>
-                <div class="survey-chips survey-chips-expanded">
-                  {{range .SurveyStatus.Responded}}<a href="/tickets/{{$item.DisplayID}}" class="chip chip-responded" title="Responded">{{.}}</a>{{end}}
-                  {{range .SurveyStatus.Acked}}<a href="/?project={{.}}" class="chip chip-acked" title="Acked (no feedback)">{{.}}</a>{{end}}
-                  {{range .SurveyStatus.Pending}}<a href="/?project={{.}}" class="chip chip-pending" title="Awaiting response">{{.}}</a>{{end}}
-                  {{range .SurveyStatus.Skipped}}<a href="/?project={{.}}" class="chip chip-skipped" title="Skipped (non-blocking)">{{.}}</a>{{end}}
-                </div>
-              </details>
-              {{else}}
-              <div class="survey-chips">
-                {{range .SurveyStatus.Responded}}<a href="/tickets/{{$item.DisplayID}}" class="chip chip-responded" title="Responded">{{.}}</a>{{end}}
-                {{range .SurveyStatus.Acked}}<a href="/?project={{.}}" class="chip chip-acked" title="Acked (no feedback)">{{.}}</a>{{end}}
-                {{range .SurveyStatus.Pending}}<a href="/?project={{.}}" class="chip chip-pending" title="Awaiting response">{{.}}</a>{{end}}
-                {{range .SurveyStatus.Skipped}}<a href="/?project={{.}}" class="chip chip-skipped" title="Skipped (non-blocking)">{{.}}</a>{{end}}
-              </div>
-              {{end}}
-            </div>
-            {{end}}
-          </article>
+              </td>
+              <td class="num-col tabular-nums">{{if $.CommentsUnavailable}}<span class="val-nodata">no data</span>{{else}}{{.Progress.RespondedCount}}/{{.Progress.TotalTargets}}{{end}}</td>
+              <td class="num-col tabular-nums">{{if $.CommentsUnavailable}}<span class="val-nodata">no data</span>{{else}}{{.Progress.AckedCount}}{{end}}</td>
+              <td class="num-col tabular-nums">{{if $.CommentsUnavailable}}<span class="val-nodata">no data</span>{{else}}{{.Progress.PendingCount}}{{end}}</td>
+              <td class="num-col tabular-nums">{{if $.CommentsUnavailable}}<span class="val-nodata">no data</span>{{else if eq .Progress.SkippedCount 0}}<span class="val-absent">—</span>{{else}}{{.Progress.SkippedCount}}{{end}}</td>
+              <td class="progress-col">{{if or $.CommentsUnavailable (eq .Progress.TotalTargets 0)}}<span class="val-nodata">no data</span>{{else}}<span class="bar-inline surveys-bar" role="progressbar" aria-valuenow="{{.Progress.RespondedPct}}" aria-valuemin="0" aria-valuemax="100" title="{{.Progress.RespondedCount}} responded, {{.Progress.AckedCount}} acked, {{.Progress.PendingCount}} pending"><i class="sp-seg sp-responded" style="width:{{.Progress.RespondedPct}}%"></i><i class="sp-seg sp-acked" style="width:{{.Progress.AckedPct}}%"></i><i class="sp-seg sp-pending" style="width:{{.Progress.PendingPct}}%"></i></span>{{end}}</td>
+              <td><time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time></td>
+            </tr>
           {{end}}
+          </tbody>
+        </table>
+        <p class="table-legend"><span>— = no skipped targets</span><span>no data = comments unavailable or no targets</span></p>
         </div>
         {{else}}
         <div class="empty surveys-empty">
