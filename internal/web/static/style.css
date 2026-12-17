@@ -2090,8 +2090,8 @@ a.external-id-link:hover {
 /* Ticket Detail 2-Column Fluid Layout */
 .detail-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 352px;
-  gap: 1.25rem;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 1rem;
   align-items: start;
 }
 
@@ -2124,9 +2124,12 @@ a.external-id-link:hover {
 .detail-inspector {
   display: flex;
   flex-direction: column;
-  gap: 0.9rem;
+  gap: 0.6rem;
   position: sticky;
   top: 66px;
+  width: 300px;
+  max-height: calc(100vh - 68px);
+  overflow-y: auto;
 }
 
 .inspector-card {
@@ -2232,7 +2235,7 @@ a.external-id-link:hover {
 }
 
 .markdown-body p, .markdown-body li {
-  max-width: 78ch;
+  max-width: 72ch;
 }
 
 .markdown-body a, .auto-link {
@@ -2359,7 +2362,7 @@ a.external-id-link:hover {
 .comment-id:hover { color: var(--amber); border-color: var(--amber); }
 
 .comment-children {
-  margin-left: 1.25rem;
+  margin-left: 14px;
   padding-left: 0.9rem;
   border-left: 2px solid var(--border);
 }
@@ -2388,15 +2391,18 @@ a.external-id-link:hover {
 .muted { color: var(--muted); }
 
 /* Responsive Breakpoints */
-@media (max-width: 1180px) {
+@media (max-width: 1099px) {
   .detail-layout {
     grid-template-columns: 1fr;
   }
   .detail-inspector {
     position: static;
-    order: -1;
+    order: 0;
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    width: 100%;
+    max-height: none;
+    overflow-y: visible;
   }
   .board-head, .board-row,
   .board-head.show-proj, .board-row.show-proj {
@@ -3897,4 +3903,83 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   .dispatch-table .reporter-cell {
     display: none;
   }
+}
+
+/* Ticket detail dense overhaul (dense-operator-web-ui §4.2) */
+.inspector-section {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.5rem 0.6rem;
+  min-width: 0;
+}
+.inspector-section .inspector-dl { margin: 0; }
+.inspector-h {
+  margin: 0 0 0.4rem;
+  font-size: 0.7rem;
+  font-family: var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+.inspector-rel-table { margin-bottom: 0.4rem; }
+.rel-kind {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.inspector-ctx .context-val { overflow-wrap: anywhere; }
+.inspector-links { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.4rem; }
+
+.pr-meta-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.5rem 0.75rem;
+  margin: 0.6rem 0 0.2rem;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+.pr-micro-cell { display: flex; flex-direction: column; gap: 0.15rem; min-width: 0; }
+.pr-micro {
+  font-size: 0.62rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.pr-micro-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-absent { color: var(--muted); }
+.pr-action-meta { display: flex; gap: 0.6rem; align-items: baseline; }
+.pr-action-meta-label {
+  flex: 0 0 6rem;
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.survey-scorecard { padding: 0.8rem 1rem; }
+.survey-scorecard-head h2 { margin: 0 0 0.5rem; font-size: 0.95rem; }
+.survey-metrics .bar-inline { display: flex; overflow: hidden; }
+.survey-metrics .bar-inline > i { flex: none; height: 100%; display: block; }
+
+.comments-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.6rem; }
+.comments-note { font-size: 0.78rem; }
+.ext-pill {
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 0.3rem;
+}
+/* Cap nested reply indentation so deep threads stay readable. */
+.comment-children .comment-children .comment-children .comment-children .comment-children {
+  margin-left: 0;
+  padding-left: 0;
+  border-left: 0;
 }

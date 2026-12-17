@@ -1373,9 +1373,9 @@ func TestWebSurveysUXAndFollowups(t *testing.T) {
 	surveyDetailHTML := getHTML("/tickets/" + surveyTk.ID)
 	for _, want := range []string{
 		`class="survey-pill">SURVEY</span>`,
-		`class="survey-progress-bar"`,
+		`class="bar-inline"`,
 		`href="#c1"`,
-		`Follow-up Tickets (1)`,
+		`>Follow-up<`,
 		followupTk.ID,
 	} {
 		if !strings.Contains(surveyDetailHTML, want) {
@@ -1385,7 +1385,7 @@ func TestWebSurveysUXAndFollowups(t *testing.T) {
 
 	// 7. ticket.html for follow-up: From Survey back-link pill.
 	followupDetailHTML := getHTML("/tickets/" + followupTk.ID)
-	if !strings.Contains(followupDetailHTML, "From Survey · "+surveyTk.ID) {
+	if !strings.Contains(followupDetailHTML, `rel-kind">From Survey</td>`) || !strings.Contains(followupDetailHTML, surveyTk.ID) {
 		t.Errorf("GET /tickets/%s missing From Survey pill", followupTk.ID)
 	}
 }
@@ -1453,7 +1453,7 @@ func TestTicketDependenciesAPIAndWebUI(t *testing.T) {
 	}
 	depHTML, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if !strings.Contains(string(depHTML), "Depends on (1)") || !strings.Contains(string(depHTML), blocker.ID) {
+	if !strings.Contains(string(depHTML), ">Depends on<") || !strings.Contains(string(depHTML), blocker.ID) {
 		t.Errorf("GET /tickets/%s missing Depends on card for %s", dep.ID, blocker.ID)
 	}
 
@@ -1463,7 +1463,7 @@ func TestTicketDependenciesAPIAndWebUI(t *testing.T) {
 	}
 	blkHTML, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if !strings.Contains(string(blkHTML), "Blocks (1)") || !strings.Contains(string(blkHTML), dep.ID) {
+	if !strings.Contains(string(blkHTML), ">Blocks<") || !strings.Contains(string(blkHTML), dep.ID) {
 		t.Errorf("GET /tickets/%s missing Blocks card for %s", blocker.ID, dep.ID)
 	}
 

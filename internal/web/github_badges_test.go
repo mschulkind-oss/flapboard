@@ -32,15 +32,13 @@ func TestTicketRendersGitHubBadgeAndInternalVsPublicComments(t *testing.T) {
 	for _, want := range []string{
 		"GITHUB PR #43",
 		`href="https://github.com/o/r/pull/43"`,
-		"linked-ticket-banner",
-		"Linked to GitHub",
 		`href="https://github.com/alice"`,
 		"@alice",
 		"gh-icon",
 		"Internal note",
 		"comment-internal",
 		"comment-public",
-		"Public · published",
+		"Public</span><span class=\"ext-pill ext-pill-state\"",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("ticket HTML missing %q", want)

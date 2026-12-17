@@ -87,6 +87,34 @@ func TestTicketAndBoardRenderPRMetadata(t *testing.T) {
 	}
 }
 
+func TestTicketCreatePRSeparatesBranchAndTitleMetadata(t *testing.T) {
+	r := NewRenderer(false, "")
+	now := time.Now().UTC()
+	tk := prTestTicket(now, "")
+	card := NewPRActionCard(model.PRAction{
+		ID: "PRA-CREATE", TicketID: tk.ID, Type: model.PRActionCreatePR,
+		Status: model.PRActionPendingApproval, Repo: "o/r", HeadBranch: "feature/dense-ui", BaseBranch: "main", Title: "Dense UI overhaul",
+	}, tk)
+
+	var buf bytes.Buffer
+	if err := r.RenderTicketDetail(&buf, tk, nil, nil, nil, TicketRenderOptions{PRActions: []PRActionCard{card}}); err != nil {
+		t.Fatal(err)
+	}
+	html := buf.String()
+	for _, want := range []string{
+		`<span class="pr-action-meta-label">BRANCHES</span>`,
+		`<span><code>o/r</code> feature/dense-ui → main</span>`,
+		`<span class="pr-action-meta-label">TITLE</span><span>Dense UI overhaul</span>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("ticket PR action missing %q", want)
+		}
+	}
+	if strings.Contains(html, "main · Dense UI overhaul") {
+		t.Error("PR action must not combine title with branch metadata using a middle dot")
+	}
+}
+
 func TestTicketRendersInlineCommentSourceRef(t *testing.T) {
 	r := NewRenderer(false, "")
 	now := time.Now().UTC()

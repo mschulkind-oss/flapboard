@@ -718,6 +718,7 @@ type SurveyFollowupItem struct {
 type FromSurveyRef struct {
 	ID        string
 	DisplayID string
+	Status    string
 	Title     string
 }
 
@@ -1131,6 +1132,9 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 	sort.Strings(keys)
 	contextItems := make([]ContextItem, 0, len(keys))
 	for _, k := range keys {
+		if k == "survey" && opts.FromSurvey != nil {
+			continue
+		}
 		// For source_doc, if reporter came from another adopted project, prefer that project's repo/Vantage context.
 		valCtx := lctx
 		if k == "source_doc" && strings.HasPrefix(t.Reporter, "project:") {
@@ -1214,6 +1218,7 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		fromSurvey = &FromSurveyRef{
 			ID:        opts.FromSurvey.ID,
 			DisplayID: opts.FromSurvey.DisplayID(),
+			Status:    opts.FromSurvey.Status,
 			Title:     opts.FromSurvey.Title,
 		}
 	}

@@ -324,11 +324,11 @@ func TestRenderSurveysAndTicketScorecard(t *testing.T) {
 	tkHTML := tkBuf.String()
 	for _, want := range []string{
 		`class="survey-pill">SURVEY</span>`,
-		`class="survey-progress-bar"`,
+		`class="bar-inline"`,
 		`href="#c1"`,
 		`Jump to tillr`,
 		`response (#c1)`,
-		`Follow-up Tickets (1)`,
+		`>Follow-up<`,
 		`TILLR-9`,
 	} {
 		if !strings.Contains(tkHTML, want) {
@@ -342,7 +342,7 @@ func TestRenderSurveysAndTicketScorecard(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RenderTicketDetail followup: %v", err)
 	}
-	if !strings.Contains(fBuf.String(), `From Survey · GOLD-3`) {
+	if !strings.Contains(fBuf.String(), `rel-kind">From Survey</td>`) || !strings.Contains(fBuf.String(), `GOLD-3`) {
 		t.Errorf("ticket.html followup missing From Survey pill")
 	}
 }
