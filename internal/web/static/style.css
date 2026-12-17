@@ -3749,3 +3749,48 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
     gap: .4rem;
   }
 }
+
+/* Sidings dense overhaul (dense-operator-web-ui §4.3) */
+.band-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.sidings-table .id-col,
+.sidings-table .siding-col,
+.sidings-table .status-col,
+.sidings-table .kind-col,
+.sidings-table .prio-col,
+.sidings-table .replies-col,
+.sidings-table .updated-col,
+.sidings-table .reporter-col {
+  width: 1%;
+  white-space: nowrap;
+}
+.sidings-table .friction-col {
+  width: auto;
+}
+.sidings-table .friction-cell {
+  white-space: normal;
+}
+.sidings-table .friction-cell .title-text {
+  display: block;
+}
+@media (max-width: 860px) {
+  .upstream-repo-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .upstream-repo-form .upstream-input,
+  .upstream-repo-form .btn {
+    width: 100%;
+    box-sizing: border-box;
+  }
+}
+.band-pair-wide.band-solo {
+  grid-template-columns: minmax(0, 1fr);
+}
+.sidings-row:hover {
+  background: var(--surface-3);
+}

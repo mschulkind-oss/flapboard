@@ -1295,3 +1295,68 @@ func TestHonestAbsenceFormattingHelpers(t *testing.T) {
 		}
 	}
 }
+
+func TestSidingsDenseTableAndConstantColumnOmission(t *testing.T) {
+	r := NewRenderer(false, "")
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	row := BoardRow{
+		DisplayID: "PODMAN-1",
+		Ticket: model.Ticket{
+			ID:        "PODMAN-1",
+			Slug:      "rootless-net",
+			Project:   "podman",
+			Title:     "Rootless networking breaks",
+			Kind:      "bug",
+			Status:    "open",
+			Priority:  "high",
+			Reporter:  "project:tillr/agent",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+	}
+	unfiltered := renderToString(t, func(b *bytes.Buffer) error {
+		return r.RenderExternal(b, ExternalData{
+			Tickets:      []BoardRow{row},
+			Summary:      model.ExternalSummary{SourceCount: 1, OpenCount: 1, TotalCount: 1},
+			Sources:      []model.ProjectSummary{{Project: model.Project{Slug: "podman", Type: model.BoardTypeExternal}}},
+			GitHubStatus: &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true},
+		})
+	})
+	for _, h := range []string{">ID<", ">SIDING<", ">STATUS<", ">KIND<", ">PRIO<", ">FRICTION / REPRO<", ">REPLIES<", ">UPDATED<", ">REPORTER<"} {
+		if !strings.Contains(unfiltered, h) {
+			t.Errorf("unfiltered sidings missing dedicated header %q", h)
+		}
+	}
+	for _, link := range []string{"Roadmap &amp; Docs", ">Outbox<", `class="dense-table sidings-table"`, "band-pair-wide", "table-legend"} {
+		if !strings.Contains(unfiltered, link) {
+			t.Errorf("unfiltered sidings missing %q", link)
+		}
+	}
+	if body := unfiltered[strings.Index(unfiltered, "<body>"):]; strings.Contains(body, " · ") {
+		t.Errorf("sidings must not render middle-dot metadata soup")
+	}
+
+	filtered := renderToString(t, func(b *bytes.Buffer) error {
+		return r.RenderExternal(b, ExternalData{
+			SelectedSource: "podman",
+			Tickets:        []BoardRow{row},
+			Summary:        model.ExternalSummary{SourceCount: 1, OpenCount: 1, TotalCount: 1},
+		})
+	})
+	if strings.Contains(filtered, ">SIDING<") {
+		t.Errorf("filtered sidings must omit the constant SIDING column")
+	}
+	if !strings.Contains(filtered, "podman") || !strings.Contains(filtered, "<h2>podman") {
+		t.Errorf("filtered sidings must promote podman into the heading")
+	}
+	if !strings.Contains(filtered, ">FRICTION / REPRO<") {
+		t.Errorf("filtered sidings should keep the single-fact FRICTION / REPRO header")
+	}
+
+	unavailable := renderToString(t, func(b *bytes.Buffer) error {
+		return r.RenderExternal(b, ExternalData{SummaryUnavailable: true, SourcesUnavailable: true})
+	})
+	if !strings.Contains(unavailable, "no data") {
+		t.Errorf("unavailable ExternalSummary must render no data")
+	}
+}
