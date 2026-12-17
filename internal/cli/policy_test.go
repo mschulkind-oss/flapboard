@@ -126,3 +126,64 @@ func TestCLIPolicyExplainAndRules(t *testing.T) {
 		t.Fatalf("unexpected rules text output:\n%s", out.String())
 	}
 }
+
+func TestCLIPolicyExplainReadVisibilityFlags(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	cfg := &config.Config{
+		AllowProjects: []string{"alpha"},
+		Tokens: []config.TokenEntry{
+			{Name: "alpha-agent", Value: "tok-alpha", Project: "alpha"},
+		},
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "alpha", Actor: "test"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	srv, err := server.New(h, server.Options{})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	var out, errBuf bytes.Buffer
+	args := []string{"policy", "explain", "--action", "read", "--project", "alpha", "--visibility", "peers", "--boundary", "oss", "--audience", "agents,ops", "--url", ts.URL, "--token", "tok-alpha", "--json"}
+	if code := Run(args, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("policy explain read exit = %d stderr=%s", code, errBuf.String())
+	}
+	var resp struct {
+		Resource struct {
+			Visibility     string   `json:"visibility"`
+			TargetBoundary string   `json:"target_boundary"`
+			AudienceTags   []string `json:"audience_tags"`
+		} `json:"resource"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v\n%s", err, out.String())
+	}
+	if resp.Resource.Visibility != "peers" || resp.Resource.TargetBoundary != "oss" || strings.Join(resp.Resource.AudienceTags, ",") != "agents,ops" {
+		t.Fatalf("resource echo = %+v\n%s", resp.Resource, out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"policy", "explain", "--action", "discover", "--project", "alpha", "--visibility", "public", "--url", ts.URL, "--token", "tok-alpha"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("policy explain discover exit = %d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "visibility=public") {
+		t.Fatalf("text output missing visibility: %s", out.String())
+	}
+}

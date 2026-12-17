@@ -36,7 +36,14 @@ Subcommands:
 Examples:
   flapboard policy explain --action ticket:file --project tillr
   flapboard policy explain --action gate:build --ticket FLAP-12 --json
+  flapboard policy explain --action read --project flapboard --visibility peers --boundary oss --audience agents
+  flapboard policy explain --action discover --project flapboard --json
   flapboard policy rules --project flapboard
+
+Read/discover actions (read, discover) evaluate compartment boundary and item visibility:
+  --visibility  public | peers | private (omitted means private, fail closed)
+  --boundary    compartment the target project belongs to (default personal)
+  --audience    comma-separated audience tags of the item
 `)
 }
 
@@ -70,11 +77,14 @@ func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
 	provenance := fs.String("provenance", "", "provenance (e.g. local:agent, github:issue)")
 	trust := fs.String("trust", "", "trust level (trusted, peer, untrusted)")
 	author := fs.String("author", "", "GitHub author login for Gate 1 trusted_authors checks")
+	visibility := fs.String("visibility", "", "resource visibility tier for read/discover (public, peers, private)")
+	boundary := fs.String("boundary", "", "target compartment boundary for read/discover (e.g. oss, personal)")
+	audience := fs.String("audience", "", "comma-separated audience tags for read/discover")
 	baseURL := fs.String("url", "", "hub base URL (overrides FLAPBOARD_URL)")
 	token := fs.String("token", "", "bearer token (overrides FLAPBOARD_TOKEN)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "usage: flapboard policy explain --action <act> [--ticket <id>] [--project <slug>] [--kind <k>] [--provenance <p>] [--trust <t>] [--author <a>] [--json]")
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard policy explain --action <act> [--ticket <id>] [--project <slug>] [--kind <k>] [--provenance <p>] [--trust <t>] [--author <a>] [--visibility <v>] [--boundary <b>] [--audience <tags>] [--json]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -109,6 +119,15 @@ func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
 	if v := strings.TrimSpace(*author); v != "" {
 		q.Set("author", v)
 	}
+	if v := strings.TrimSpace(*visibility); v != "" {
+		q.Set("visibility", v)
+	}
+	if v := strings.TrimSpace(*boundary); v != "" {
+		q.Set("boundary", v)
+	}
+	if v := strings.TrimSpace(*audience); v != "" {
+		q.Set("audience", v)
+	}
 
 	var resp policyExplainPayload
 	if err := c.doJSON(http.MethodGet, "/v1/policy/explain?"+q.Encode(), nil, "", &resp); err != nil {
@@ -122,9 +141,22 @@ func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
 	_, _ = fmt.Fprintf(stdout, "principal: %s (kind=%s, is_human=%v)\n", resp.Principal.ID, resp.Principal.Kind, resp.Principal.IsHuman)
 	_, _ = fmt.Fprintf(stdout, "action:    %s\n", resp.Action)
 	if resp.Resource.Project != "" || resp.Resource.TicketID != "" {
-		_, _ = fmt.Fprintf(stdout, "resource:  project=%s ticket=%s kind=%s provenance=%s trust=%s\n",
+		_, _ = fmt.Fprintf(stdout, "resource:  project=%s ticket=%s kind=%s provenance=%s trust=%s",
 			emptyDash(resp.Resource.Project), emptyDash(resp.Resource.TicketID), emptyDash(resp.Resource.Kind),
 			emptyDash(resp.Resource.Provenance), emptyDash(resp.Resource.Trust))
+		if resp.Resource.Visibility != "" {
+			_, _ = fmt.Fprintf(stdout, " visibility=%s", resp.Resource.Visibility)
+		}
+		if resp.Resource.TargetBoundary != "" {
+			_, _ = fmt.Fprintf(stdout, " boundary=%s", resp.Resource.TargetBoundary)
+		}
+		if len(resp.Resource.AudienceTags) > 0 {
+			_, _ = fmt.Fprintf(stdout, " audience=%s", strings.Join(resp.Resource.AudienceTags, ","))
+		}
+		_, _ = fmt.Fprintln(stdout)
+	} else if resp.Resource.Visibility != "" || resp.Resource.TargetBoundary != "" || len(resp.Resource.AudienceTags) > 0 {
+		_, _ = fmt.Fprintf(stdout, "resource:  visibility=%s boundary=%s audience=%s\n",
+			emptyDash(resp.Resource.Visibility), emptyDash(resp.Resource.TargetBoundary), emptyDash(strings.Join(resp.Resource.AudienceTags, ",")))
 	}
 	_, _ = fmt.Fprintf(stdout, "effect:    %s (allowed=%v)\n", resp.Decision.Effect, resp.Decision.Allowed)
 	_, _ = fmt.Fprintf(stdout, "origin:    %s\n", resp.Decision.Origin)
