@@ -59,7 +59,7 @@ func TestPackTOML(t *testing.T) {
 	if programs[0]["via"] != "pack" || programs[0]["from"] != "." || programs[0]["run"] != "bin/flapboard" {
 		t.Error("the CLI must run from the fetched pack, not a host installation")
 	}
-	for _, name := range []string{"FLAPBOARD_URL", "FLAPBOARD_TOKEN", "FLAPBOARD_TOKEN_FILE"} {
+	for _, name := range []string{"FLAPBOARD_AUTH", "FLAPBOARD_URL", "FLAPBOARD_TOKEN", "FLAPBOARD_TOKEN_FILE"} {
 		if _, assigned := doc.tables["env.vars"][name]; assigned {
 			t.Errorf("pack.toml must leave %s to the served adapter", name)
 		}

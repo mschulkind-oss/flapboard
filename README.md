@@ -128,6 +128,20 @@ token_file = "~/.config/flapboard/token"
 on_request = ["read"]
 ```
 
+Set the same values from a host terminal with user scope. For a single machine where the hub listens on loopback:
+
+```bash
+yolo config set 'allow."mschulkind-oss/flapboard".url' '"http://127.0.0.1:8311"' --user
+yolo config set 'allow."mschulkind-oss/flapboard".token_file' '"~/.config/flapboard/token"' --user
+```
+
+For a remote hub, set `url` to the same upstream URL used by `client_url` in `~/.config/flapboard/config.yaml`:
+
+```bash
+yolo config set 'allow."mschulkind-oss/flapboard".url' '"https://flapboard.tailnet.ts.net:8443"' --user
+yolo config set 'allow."mschulkind-oss/flapboard".token_file' '"~/.config/flapboard/token"' --user
+```
+
 Use a host-owned regular token file with mode `0600`. The grant name `read` provides access to the service; it does **not** restrict HTTP methods by itself. For a read-only client, also set `allowed_methods = ["GET", "HEAD"]` in that table. Otherwise the proxy permits writes subject to hub permissions.
 
 The user ceiling above does not activate the service. Request the grant in the workspace's [`yolo-jail.toml`](yolo-jail.toml) and approve the configuration through the launcher's approval flow:
@@ -138,6 +152,8 @@ read = true
 ```
 
 When granted and running, the proxy supplies `FLAPBOARD_URL` and `FLAPBOARD_TOKEN` to confined shells and agents. The token authenticates the caller to the local proxy; only the host uses the hub token. Leave `FLAPBOARD_AUTH` unset: `proxy` mode omits the required caller token. Host sessions use their normal client configuration.
+
+If `yolo` warns about `Shadowed FLAPBOARD_URL`, remove hand-set `FLAPBOARD_URL` and `FLAPBOARD_TOKEN_FILE` overrides so the jail uses the local proxy. Remove their `export` lines from shell dotfiles such as `~/.bashrc`, `~/.zshrc`, or `~/.profile`, and remove matching assignments from yolo `env` config (including `[env.set]`, setup-specific `env` tables, and dotenv files). Then start a new shell or jail; `unset` alone is temporary when a dotfile or yolo config sets the variable again.
 
 Before retiring a direct connection, test a fresh, isolated workspace with the grant approved, no legacy URL or token overrides, and no token mount. Run `flapboard doctor --client` and `flapboard projects --query flapboard` from both the shell and the agent. Confirm the proxy started; a working direct connection alone does not verify it.
 
