@@ -512,3 +512,198 @@ func (g *readGate) prefixReadable(prefix string) bool {
 	}
 	return g.allowsProjectDiscover(strings.ToLower(p))
 }
+
+// refKind classifies a reference found on a ticket or event: a ticket ID, a project slug, or
+// an actor string (which may name a project as "project:<slug>[/agent]" or a bare slug).
+type refKind int
+
+const (
+	refTicket refKind = iota
+	refProject
+	refActor
+)
+
+// refReadable reports whether a single reference of the given kind may be shown to the gate's
+// principal. Empty references carry no information and are kept.
+func (g *readGate) refReadable(kind refKind, ref string) bool {
+	if strings.TrimSpace(ref) == "" {
+		return true
+	}
+	switch kind {
+	case refTicket:
+		return g.idReadable(ref)
+	case refActor:
+		return g.actorReadable(ref)
+	default:
+		return g.projectRefReadable(ref)
+	}
+}
+
+// idReadable reports whether a ticket ID (canonical, slugged, or legacy alias) may be shown.
+// An existing ticket is judged by allowsTicket on its current state, so moved-from aliases
+// resolve to the ticket's present project. A dangling reference (store.ErrNotFound) falls back
+// to its parsed prefix, matching custom id_prefix values first, and unknown prefixes are
+// delegated to allowsProjectDiscover so hub/human-readable legacy aliases are kept while
+// scoped/cross-project principals fail closed. Unparseable references are never readable.
+func (g *readGate) idReadable(ref string) bool {
+	canonical, prefix, _, err := model.ParseTicketID(ref)
+	if err != nil {
+		return false
+	}
+	if g.srv != nil && g.srv.hub != nil {
+		t, _, gerr := g.srv.hub.GetTicket(canonical, "")
+		if gerr == nil {
+			return g.allowsTicket(t)
+		}
+		if !errors.Is(gerr, store.ErrNotFound) {
+			return false
+		}
+	}
+	return g.prefixReadable(prefix)
+}
+
+// projectRefReadable reports whether a project slug (or a "project:<slug>[/agent]" actor naming
+// one) may be discovered by the gate's principal.
+func (g *readGate) projectRefReadable(ref string) bool {
+	slug := model.CanonicalProject(ref)
+	if slug == "" {
+		slug = strings.ToLower(strings.TrimSpace(ref))
+	}
+	if slug == "" {
+		return false
+	}
+	return g.allowsProjectDiscover(slug)
+}
+
+// actorReadable reports whether an actor or watcher string may be shown. Project-scoped actors
+// are judged by their project; other typed actors (for example "human:matt") are not project
+// references and are kept; bare names are treated as project slugs.
+func (g *readGate) actorReadable(actor string) bool {
+	s := strings.TrimSpace(actor)
+	if s == "" {
+		return false
+	}
+	if model.CanonicalProject(s) != "" || !strings.Contains(s, ":") {
+		return g.projectRefReadable(s)
+	}
+	return true
+}
+
+// filterRefs returns a new slice holding the entries of in that keep accepts; nil stays nil.
+func filterRefs(in []string, keep func(string) bool) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if keep(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// filterMapKeys returns a new map holding the entries of in whose keys keep accepts; nil stays nil.
+func filterMapKeys[V any](in map[string]V, keep func(string) bool) map[string]V {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]V, len(in))
+	for k, v := range in {
+		if keep(k) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// sanitizeTicket returns a copy of t with cross-project references the gate's principal cannot
+// read removed. The input and its slices and maps are never mutated.
+func (g *readGate) sanitizeTicket(t model.Ticket) model.Ticket {
+	out := t
+	out.Aliases = filterRefs(t.Aliases, func(s string) bool { return g.refReadable(refTicket, s) })
+	out.DependsOn = filterRefs(t.DependsOn, func(s string) bool { return g.refReadable(refTicket, s) })
+	if t.FollowUpOf != "" && !g.refReadable(refTicket, t.FollowUpOf) {
+		out.FollowUpOf = ""
+	}
+	out.Targets = filterRefs(t.Targets, func(s string) bool { return g.refReadable(refProject, s) })
+	out.ExcludedTargets = filterRefs(t.ExcludedTargets, func(s string) bool { return g.refReadable(refProject, s) })
+	out.TargetPingedAt = filterMapKeys(t.TargetPingedAt, func(s string) bool { return g.refReadable(refProject, s) })
+	out.Watchers = filterRefs(t.Watchers, func(s string) bool { return g.refReadable(refActor, s) })
+	out.AckedBy = filterMapKeys(t.AckedBy, func(s string) bool { return g.refReadable(refActor, s) })
+	if t.Context != nil {
+		out.Context = make(map[string]string, len(t.Context))
+		for k, v := range t.Context {
+			out.Context[k] = v
+		}
+		if ref, ok := out.Context["survey"]; ok && !g.refReadable(refTicket, ref) {
+			delete(out.Context, "survey")
+		}
+	}
+	return out
+}
+
+// eventPayloadRefs maps payload keys that carry references to the kind of reference they hold.
+var eventPayloadRefs = map[string]refKind{
+	"ticket_id":          refTicket,
+	"from_id":            refTicket,
+	"old_id":             refTicket,
+	"blocker_id":         refTicket,
+	"blocker_display_id": refTicket,
+	"depends_on":         refTicket,
+	"targets":            refProject,
+	"from_project":       refProject,
+	"old_project":        refProject,
+	"watchers":           refActor,
+	"acked_by":           refActor,
+}
+
+// sanitizeEvent returns a copy of ev whose Targets, Watchers, and reference-bearing Payload values
+// the gate's principal cannot read are removed. Payload values may be strings, []string, or the
+// []any and map[string]any forms produced by JSON replay. The input is never mutated.
+func (g *readGate) sanitizeEvent(ev model.Event) model.Event {
+	out := ev
+	out.Watchers = filterRefs(ev.Watchers, func(s string) bool { return g.refReadable(refActor, s) })
+	out.Targets = filterRefs(ev.Targets, func(s string) bool { return g.refReadable(refProject, s) })
+	if ev.Payload != nil {
+		out.Payload = make(map[string]any, len(ev.Payload))
+		for k, v := range ev.Payload {
+			kind, isRef := eventPayloadRefs[k]
+			if !isRef {
+				out.Payload[k] = v
+				continue
+			}
+			if nv, keep := g.sanitizePayloadRef(kind, v); keep {
+				out.Payload[k] = nv
+			}
+		}
+	}
+	return out
+}
+
+// sanitizePayloadRef returns a sanitized copy of one reference-bearing payload value and whether
+// the value should be kept at all (a scalar that is unreadable is dropped entirely).
+func (g *readGate) sanitizePayloadRef(kind refKind, v any) (any, bool) {
+	keep := func(s string) bool { return g.refReadable(kind, s) }
+	switch x := v.(type) {
+	case string:
+		return x, keep(x)
+	case []string:
+		return filterRefs(x, keep), true
+	case []any:
+		out := make([]any, 0, len(x))
+		for _, e := range x {
+			if s, ok := e.(string); ok && !keep(s) {
+				continue
+			}
+			out = append(out, e)
+		}
+		return out, true
+	case map[string]any:
+		return filterMapKeys(x, keep), true
+	case map[string]string:
+		return filterMapKeys(x, keep), true
+	default:
+		return v, true
+	}
+}

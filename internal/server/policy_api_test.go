@@ -7,8 +7,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
@@ -581,5 +583,312 @@ func TestPolicyExplainOverridesUniform404AndAgreement(t *testing.T) {
 		if (code == http.StatusOK) != tc.allowed {
 			t.Fatalf("explain(%s) status=%d, want allowed=%v", tc.id, code, tc.allowed)
 		}
+	}
+}
+
+// sanitizeFixtureTicket builds a fresh ticket with every readGate-sanitized field populated.
+// The refs are fixed so input and expected values can be rebuilt independently.
+func sanitizeFixtureTicket(own, beta, gm string) model.Ticket {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	return model.Ticket{
+		ID:              own,
+		Project:         "alpha",
+		Aliases:         []string{own, "BETA-77", "LEGACY-3"},
+		DependsOn:       []string{own, beta, "ALPHA-999"},
+		Targets:         []string{"alpha", "beta", "legacy"},
+		ExcludedTargets: []string{"beta", "alpha"},
+		TargetPingedAt:  map[string]time.Time{"alpha": at, "beta": at},
+		FollowUpOf:      beta,
+		Watchers:        []string{"project:beta", "project:alpha/agent", "human:matt", "beta", "alpha"},
+		AckedBy:         map[string]string{"beta": "ack", "alpha": "ack", "legacy": "ack"},
+		Context:         map[string]string{"survey": beta, "other": "keep", "gm": gm},
+	}
+}
+
+// newSanitizeFixture seeds alpha (bound), beta (private), and gamma (public, custom id_prefix GM)
+// and returns the IDs of one ticket in each project.
+func newSanitizeFixture(t *testing.T) (*Server, *hub.Hub, string, string, string) {
+	t.Helper()
+	_, srv, h := newPolicyTestServer(t, false)
+	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
+	h.Config().AllowProjects = append(h.Config().AllowProjects, "gamma")
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "gamma", IDPrefix: "GM", Actor: "test"}); err != nil {
+		t.Fatalf("AdoptProject(gamma): %v", err)
+	}
+	if _, err := h.Store().UpdateProject("gamma", func(p *model.Project) error {
+		p.Visibility = "public"
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject(gamma): %v", err)
+	}
+	a, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "alpha one", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket alpha: %v", err)
+	}
+	b, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta one", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket beta: %v", err)
+	}
+	g, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "gamma", Title: "gamma one", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket gamma: %v", err)
+	}
+	if !strings.HasPrefix(g.ID, "GM-") {
+		t.Fatalf("gamma ticket ID = %q, want custom GM prefix", g.ID)
+	}
+	return srv, h, a.ID, b.ID, g.ID
+}
+
+func TestSanitizeTicketScopedGateStripsUnreadableRefs(t *testing.T) {
+	srv, _, own, beta, gm := newSanitizeFixture(t)
+	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+
+	in := sanitizeFixtureTicket(own, beta, gm)
+	got := gate.sanitizeTicket(in)
+	if !reflect.DeepEqual(in, sanitizeFixtureTicket(own, beta, gm)) {
+		t.Fatalf("sanitizeTicket mutated its input")
+	}
+	if want := []string{own, "ALPHA-999"}; !reflect.DeepEqual(got.DependsOn, want) {
+		t.Errorf("DependsOn = %v, want %v (readable and dangling same-project kept, beta stripped)", got.DependsOn, want)
+	}
+	if want := []string{own}; !reflect.DeepEqual(got.Aliases, want) {
+		// BETA-77 is a dangling beta alias the alpha-bound token may not discover; LEGACY-3 is an
+		// unknown prefix and fails closed for the scoped principal.
+		t.Errorf("Aliases = %v, want %v", got.Aliases, want)
+	}
+	if !reflect.DeepEqual(got.Targets, []string{"alpha"}) {
+		t.Errorf("Targets = %v, want [alpha]", got.Targets)
+	}
+	if !reflect.DeepEqual(got.ExcludedTargets, []string{"alpha"}) {
+		t.Errorf("ExcludedTargets = %v, want [alpha]", got.ExcludedTargets)
+	}
+	if _, ok := got.TargetPingedAt["beta"]; ok || len(got.TargetPingedAt) != 1 {
+		t.Errorf("TargetPingedAt keys = %v, want only alpha", got.TargetPingedAt)
+	}
+	if got.FollowUpOf != "" {
+		t.Errorf("FollowUpOf = %q, want stripped", got.FollowUpOf)
+	}
+	if want := []string{"project:alpha/agent", "human:matt", "alpha"}; !reflect.DeepEqual(got.Watchers, want) {
+		t.Errorf("Watchers = %v, want %v", got.Watchers, want)
+	}
+	if _, ok := got.AckedBy["beta"]; ok || got.AckedBy["alpha"] != "ack" || len(got.AckedBy) != 1 {
+		t.Errorf("AckedBy = %v, want only alpha", got.AckedBy)
+	}
+	if _, ok := got.Context["survey"]; ok || got.Context["other"] != "keep" || got.Context["gm"] != gm {
+		t.Errorf("Context = %v, want survey stripped and others kept", got.Context)
+	}
+	// Clone safety: mutating the output must not reach the input.
+	got.DependsOn[0] = "CHANGED"
+	got.Context["other"] = "CHANGED"
+	got.AckedBy["alpha"] = "CHANGED"
+	if in.DependsOn[0] != own || in.Context["other"] != "keep" || in.AckedBy["alpha"] != "ack" {
+		t.Fatalf("sanitized output aliases input slices or maps")
+	}
+}
+
+func TestSanitizeTicketHumanGateKeepsLegacyAndCustomPrefixRefs(t *testing.T) {
+	srv, _, own, beta, gm := newSanitizeFixture(t)
+	gate := srv.buildReadGate(policy.HumanPrincipal(), nil)
+	in := sanitizeFixtureTicket(own, beta, gm)
+	got := gate.sanitizeTicket(in)
+	if !reflect.DeepEqual(got.DependsOn, in.DependsOn) || !reflect.DeepEqual(got.Aliases, in.Aliases) {
+		t.Errorf("human gate DependsOn=%v Aliases=%v, want all kept", got.DependsOn, got.Aliases)
+	}
+	if !reflect.DeepEqual(got.Targets, in.Targets) || !reflect.DeepEqual(got.ExcludedTargets, in.ExcludedTargets) {
+		t.Errorf("human gate Targets=%v ExcludedTargets=%v, want all kept", got.Targets, got.ExcludedTargets)
+	}
+	if got.FollowUpOf != beta || got.Context["survey"] != beta {
+		t.Errorf("human gate FollowUpOf=%q survey=%q, want beta refs kept", got.FollowUpOf, got.Context["survey"])
+	}
+	if !reflect.DeepEqual(got.Watchers, in.Watchers) || len(got.AckedBy) != 3 || len(got.TargetPingedAt) != 2 {
+		t.Errorf("human gate Watchers=%v AckedBy=%v TargetPingedAt=%v, want all kept", got.Watchers, got.AckedBy, got.TargetPingedAt)
+	}
+}
+
+func TestSanitizeTicketCustomPrefixAndDanglingRefs(t *testing.T) {
+	srv, _, _, _, _ := newSanitizeFixture(t)
+	scoped := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+	ag := srv.newWebReadGateForRequest(bearerReq("tok-ag"))
+	in := model.Ticket{Project: "alpha", DependsOn: []string{"GM-1", "GM-500", "ALPHA-500"}}
+	if got := scoped.sanitizeTicket(in).DependsOn; !reflect.DeepEqual(got, []string{"ALPHA-500"}) {
+		t.Errorf("alpha-bound DependsOn = %v, want only same-project dangling ALPHA-500", got)
+	}
+	// gamma is public and bound for tok-ag, so the custom GM prefix resolves and stays readable.
+	if got := ag.sanitizeTicket(in).DependsOn; !reflect.DeepEqual(got, in.DependsOn) {
+		t.Errorf("tok-ag DependsOn = %v, want all custom-prefix refs kept", got)
+	}
+}
+
+func TestSanitizeTicketLegacyAndMovedAliases(t *testing.T) {
+	srv, h, _, _, _ := newSanitizeFixture(t)
+	moving, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "moving", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket moving: %v", err)
+	}
+	newID, _, err := h.MoveTicket(moving.ID, hub.MoveTicketInput{TargetProject: "beta", Actor: "test"})
+	if err != nil {
+		t.Fatalf("MoveTicket: %v", err)
+	}
+	in := model.Ticket{Project: "alpha", Aliases: []string{moving.ID}, DependsOn: []string{newID}}
+	scoped := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+	if got := scoped.sanitizeTicket(in); len(got.Aliases) != 0 || len(got.DependsOn) != 0 {
+		t.Errorf("alpha-bound moved refs = aliases %v depends %v, want stripped", got.Aliases, got.DependsOn)
+	}
+	human := srv.buildReadGate(policy.HumanPrincipal(), nil)
+	if got := human.sanitizeTicket(in); !reflect.DeepEqual(got.Aliases, in.Aliases) || !reflect.DeepEqual(got.DependsOn, in.DependsOn) {
+		t.Errorf("human moved refs = aliases %v depends %v, want kept", got.Aliases, got.DependsOn)
+	}
+	// Unparseable references are never readable.
+	if got := scoped.sanitizeTicket(model.Ticket{Project: "alpha", DependsOn: []string{"not an id"}}); len(got.DependsOn) != 0 {
+		t.Errorf("unparseable DependsOn = %v, want stripped", got.DependsOn)
+	}
+}
+
+func TestSanitizeTicketCompartmentAllowForbid(t *testing.T) {
+	srv, h, _, _, _ := newSanitizeFixture(t)
+	setPolicyProject(t, h, "delta", func(p *model.Project) { p.Visibility = "public" })
+	in := model.Ticket{Project: "alpha", Targets: []string{"delta"}, Watchers: []string{"project:delta"}}
+	ag := func() *readGate { return srv.newWebReadGateForRequest(bearerReq("tok-ag")) }
+	// delta is not bound to tok-ag, so it is stripped even though public.
+	if got := ag().sanitizeTicket(in); len(got.Targets) != 0 || len(got.Watchers) != 0 {
+		t.Fatalf("unbound public delta kept: targets=%v watchers=%v", got.Targets, got.Watchers)
+	}
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "delta-allow", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionProjectDiscover}, Projects: []string{"delta"}, Effect: "allow",
+	})
+	// The narrow token still cannot expand beyond its bound projects.
+	if got := ag().sanitizeTicket(in); len(got.Targets) != 0 {
+		t.Fatalf("explicit allow must not expand bound token scope: targets=%v", got.Targets)
+	}
+	human := srv.buildReadGate(policy.HumanPrincipal(), nil)
+	if got := human.sanitizeTicket(in); !reflect.DeepEqual(got.Targets, in.Targets) {
+		t.Fatalf("human gate targets = %v, want kept", got.Targets)
+	}
+	// Forbid on the project principal strips alpha's view of gamma even when bound and public.
+	in2 := model.Ticket{Project: "alpha", Targets: []string{"gamma"}}
+	if got := ag().sanitizeTicket(in2); !reflect.DeepEqual(got.Targets, []string{"gamma"}) {
+		t.Fatalf("bound public gamma targets = %v, want kept", got.Targets)
+	}
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "gamma-forbid", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionProjectDiscover}, Projects: []string{"gamma"}, Effect: "forbid",
+	})
+	if got := srv.newWebReadGateForRequest(bearerReq("tok-ag")).sanitizeTicket(in2); len(got.Targets) != 0 {
+		t.Fatalf("forbid must strip gamma target: targets=%v", got.Targets)
+	}
+}
+
+// sanitizeEventFixture returns a payload as JSON replay produces it ([]any and map[string]any),
+// alongside the same content built from Go literals.
+func sanitizeEventPayload(t *testing.T, own, beta string) map[string]any {
+	t.Helper()
+	raw := `{
+		"from_id": "` + beta + `",
+		"old_id": "BETA-9",
+		"ticket_id": "` + own + `",
+		"blocker_id": "` + beta + `",
+		"blocker_display_id": "` + beta + `-some-slug",
+		"depends_on": ["` + beta + `", "` + own + `"],
+		"targets": ["beta", "alpha"],
+		"from_project": "beta",
+		"old_project": "alpha",
+		"acked_by": {"beta": "x", "alpha": "y"},
+		"watchers": ["project:beta", "human:matt"],
+		"note": "mentions beta freely"
+	}`
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	return out
+}
+
+func TestSanitizeEventScopedReplayAndClone(t *testing.T) {
+	srv, _, own, beta, _ := newSanitizeFixture(t)
+	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+
+	mk := func() model.Event {
+		return model.Event{
+			Project:  "alpha",
+			TicketID: own,
+			Watchers: []string{"project:beta", "project:alpha", "human:matt"},
+			Targets:  []string{"beta", "alpha"},
+			Payload:  sanitizeEventPayload(t, own, beta),
+		}
+	}
+	in := mk()
+	got := gate.sanitizeEvent(in)
+	if !reflect.DeepEqual(in, mk()) {
+		t.Fatalf("sanitizeEvent mutated its input")
+	}
+	p := got.Payload
+	for _, k := range []string{"from_id", "old_id", "blocker_id", "blocker_display_id", "from_project"} {
+		if _, ok := p[k]; ok {
+			t.Errorf("payload %s kept, want stripped", k)
+		}
+	}
+	if p["ticket_id"] != own || p["old_project"] != "alpha" || p["note"] != "mentions beta freely" {
+		t.Errorf("readable scalars changed: ticket_id=%v old_project=%v note=%v", p["ticket_id"], p["old_project"], p["note"])
+	}
+	if want := []any{own}; !reflect.DeepEqual(p["depends_on"], want) {
+		t.Errorf("depends_on = %v, want %v", p["depends_on"], want)
+	}
+	if want := []any{"alpha"}; !reflect.DeepEqual(p["targets"], want) {
+		t.Errorf("targets = %v, want %v", p["targets"], want)
+	}
+	if want := map[string]any{"alpha": "y"}; !reflect.DeepEqual(p["acked_by"], want) {
+		t.Errorf("acked_by = %v, want %v", p["acked_by"], want)
+	}
+	if want := []any{"human:matt"}; !reflect.DeepEqual(p["watchers"], want) {
+		t.Errorf("payload watchers = %v, want %v", p["watchers"], want)
+	}
+	if want := []string{"project:alpha", "human:matt"}; !reflect.DeepEqual(got.Watchers, want) {
+		t.Errorf("event Watchers = %v, want %v", got.Watchers, want)
+	}
+	if want := []string{"alpha"}; !reflect.DeepEqual(got.Targets, want) {
+		t.Errorf("event Targets = %v, want %v", got.Targets, want)
+	}
+	// Clone safety on the replayed []any list.
+	p["depends_on"].([]any)[0] = "CHANGED"
+	if in.Payload["depends_on"].([]any)[0] != beta {
+		t.Fatalf("sanitized payload aliases the input []any")
+	}
+}
+
+func TestSanitizeEventStringAndStringSliceForms(t *testing.T) {
+	srv, _, own, beta, _ := newSanitizeFixture(t)
+	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+	in := model.Event{Project: "alpha", Payload: map[string]any{
+		"from_id":     beta,
+		"depends_on":  []string{beta, own},
+		"targets":     []string{"beta", "alpha"},
+		"watchers":    []string{"project:beta"},
+		"acked_by":    map[string]string{"beta": "x", "alpha": "y"},
+		"unlisted_id": beta,
+	}}
+	got := gate.sanitizeEvent(in)
+	if _, ok := got.Payload["from_id"]; ok {
+		t.Errorf("from_id kept")
+	}
+	if want := []string{own}; !reflect.DeepEqual(got.Payload["depends_on"], want) {
+		t.Errorf("depends_on = %v, want %v", got.Payload["depends_on"], want)
+	}
+	if want := []string{"alpha"}; !reflect.DeepEqual(got.Payload["targets"], want) {
+		t.Errorf("targets = %v, want %v", got.Payload["targets"], want)
+	}
+	if want := []string{}; !reflect.DeepEqual(got.Payload["watchers"], []string(nil)) && !reflect.DeepEqual(got.Payload["watchers"], want) {
+		t.Errorf("watchers = %v, want empty", got.Payload["watchers"])
+	}
+	if want := map[string]string{"alpha": "y"}; !reflect.DeepEqual(got.Payload["acked_by"], want) {
+		t.Errorf("acked_by = %v, want %v", got.Payload["acked_by"], want)
+	}
+	if got.Payload["unlisted_id"] != beta {
+		t.Errorf("non-reference payload key changed")
+	}
+	// Input slices and maps are untouched.
+	if in.Payload["depends_on"].([]string)[0] != beta || len(in.Payload["acked_by"].(map[string]string)) != 2 {
+		t.Fatalf("sanitizeEvent mutated input payload")
+	}
+	if got := srv.buildReadGate(policy.HumanPrincipal(), nil).sanitizeEvent(in); !reflect.DeepEqual(got.Payload["from_id"], beta) {
+		t.Errorf("human gate from_id = %v, want kept", got.Payload["from_id"])
 	}
 }
