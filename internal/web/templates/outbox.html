@@ -67,7 +67,7 @@
             <span class="io-pill io-in{{if gt .Sidebar.AllOpenCount 0}} active{{end}}" title="Active open tickets across all lines">{{.Sidebar.AllOpenCount}} open</span>
           </span>
         </a>
-        <a href="/surveys" class="nav-item">
+        <a href="/surveys" class="nav-item{{if .Sidebar.SurveysActive}} active{{end}}">
           <span class="nav-name-row">
             <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 4h10M3 8h7M3 12h5"/><circle cx="12.5" cy="10.5" r="2"/></svg>
             <span class="nav-name">Surveys</span>
@@ -76,13 +76,21 @@
             <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}" title="{{.Sidebar.ActiveSurveyCount}} active fleet surveys">{{.Sidebar.ActiveSurveyCount}} active</span>
           </span>
         </a>
+        <a href="/roadmap" class="nav-item{{if .Sidebar.RoadmapActive}} active{{end}}">
+          <span class="nav-name-row">
+            <span class="nav-name">Roadmap &amp; Docs</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-roadmap{{if gt .Sidebar.RoadmapCount 0}} active{{end}}" title="{{.Sidebar.RoadmapCount}} roadmap entries you can read">{{fmtCount .Sidebar.RoadmapCount (not .Sidebar.RoadmapUnavailable)}}</span>
+          </span>
+        </a>
         <a href="/outbox" class="nav-item active">
           <span class="nav-name-row">
             <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 8.5l12-6-4.5 11.5-2.2-4.3L2 8.5z"/></svg>
             <span class="nav-name">Outbox</span>
           </span>
           <span class="nav-io">
-            <span class="io-pill io-outbox{{if gt .Sidebar.OutboxCount 0}} active{{end}}" title="{{.Sidebar.OutboxCount}} pending outbound comments">{{.Sidebar.OutboxCount}} pending</span>
+            <span class="io-pill io-outbox{{if gt .Sidebar.OutboxCount 0}} active{{end}}" title="{{.Sidebar.OutboxCount}} pending outbound comments">{{fmtCount .Sidebar.OutboxCount (not .Sidebar.OutboxUnavailable)}}</span>
           </span>
         </a>
         {{if .Sidebar.InboxItem}}
@@ -116,331 +124,357 @@
         </a>
         {{end}}
       </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label">Sidings</div>
+        <a href="/sidings" class="nav-item" title="Unadopted tools, external OSS dependencies, and untargeted items">
+          <span class="nav-name-row">
+            <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M7.5 8.5l6-6"/></svg>
+            <span class="nav-name">Sidings</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill{{if gt .Sidebar.ExternalSummary.OpenCount 0}} active{{end}}" title="{{.Sidebar.ExternalSummary.OpenCount}} open across {{.Sidebar.ExternalSummary.SourceCount}} sidings">{{fmtCount .Sidebar.ExternalSummary.OpenCount (not .Sidebar.ExternalUnavailable)}}</span>
+          </span>
+        </a>
+      </div>
     </aside>
 
     <main class="main-canvas">
       <section class="band band-dispatch" aria-label="Pending External Outbox">
         <div class="band-head">
           <h1 class="band-title">Pending External Outbox</h1>
-          <span class="band-meta">{{.TotalPending}} awaiting approval</span>
         </div>
 
-        {{if not .HumanAuthenticated}}
-        <div class="outbox-readonly-notice" role="status">
-          <strong>Human approval locked:</strong> Browser approvals need a host-signed session cookie, so this browser cannot approve yet. On the host, run <code>flapboard auth browser</code> and open the single-use link it prints.
-          <span class="cmd-copy"><code>flapboard auth browser</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard auth browser">Copy</button></span>
-        </div>
-        {{end}}
+        <div class="band-pair-wide outbox-band">
+          <section class="band-summary" aria-label="6-Gate Summary">
+            <table class="dense-table gate-summary-table">
+              <thead>
+                <tr><th class="gate-col">GATE</th><th class="num-col">PENDING</th><th class="jump-col">JUMP</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>PR Actions</td>
+                  <td class="num-col">{{if .PRActionsUnavailable}}<span class="val-nodata">no data</span>{{else}}{{len .PRActions}}{{end}}</td>
+                  <td>{{if and (not .PRActionsUnavailable) .PRActions}}<a href="#gate-pr">jump ↓</a>{{else}}<span class="val-absent">—</span>{{end}}</td>
+                </tr>
+                <tr>
+                  <td>Gate 1 Admit</td>
+                  <td class="num-col">{{if .TicketsUnavailable}}<span class="val-nodata">no data</span>{{else}}{{len .QuarantinedItems}}{{end}}</td>
+                  <td>{{if and (not .TicketsUnavailable) .QuarantinedItems}}<a href="#gate-1">jump ↓</a>{{else}}<span class="val-absent">—</span>{{end}}</td>
+                </tr>
+                <tr>
+                  <td>Gate 3 Build</td>
+                  <td class="num-col">{{if .TicketsUnavailable}}<span class="val-nodata">no data</span>{{else}}{{len .BuildApprovalItems}}{{end}}</td>
+                  <td>{{if and (not .TicketsUnavailable) .BuildApprovalItems}}<a href="#gate-3">jump ↓</a>{{else}}<span class="val-absent">—</span>{{end}}</td>
+                </tr>
+                <tr>
+                  <td>Gate 5/6 Replies &amp; Close</td>
+                  <td class="num-col">{{if or .CommentsUnavailable .TicketsUnavailable}}<span class="val-nodata">no data</span>{{else}}{{add (len .Items) (len .SkipOutboxItems)}}{{end}}</td>
+                  <td>{{if and (not .CommentsUnavailable) (or .Items .SkipOutboxItems)}}<a href="#gate-5">jump ↓</a>{{else}}<span class="val-absent">—</span>{{end}}</td>
+                </tr>
+                <tr>
+                  <td>Bridge Outbox</td>
+                  <td class="num-col">{{if .BridgeUnavailable}}<span class="val-nodata">no data</span>{{else}}{{len .BridgeOutboxItems}}{{end}}</td>
+                  <td>{{if and (not .BridgeUnavailable) .BridgeOutboxItems}}<a href="#gate-bridge">jump ↓</a>{{else}}<span class="val-absent">—</span>{{end}}</td>
+                </tr>
+                <tr>
+                  <td>Policy Proposals</td>
+                  <td class="num-col">{{if .ProposalsUnavailable}}<span class="val-nodata">no data</span>{{else}}{{len .PolicyProposals}}{{end}}</td>
+                  <td>{{if and (not .ProposalsUnavailable) .PolicyProposals}}<a href="#gate-policy">jump ↓</a>{{else}}<span class="val-absent">—</span>{{end}}</td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
 
-        {{if .ReadOnly}}
-        <div class="outbox-readonly-notice" role="status">
-          <strong>Read-only mode:</strong> Outbound GitHub publishing and outbox actions (Approve &amp; Post, Edit &amp; Post, Reject, Admit, Approve Build) are disabled because the hub was started with <code>--read-only</code>. To enable them, restart the hub on the host without that flag.
-          <span class="cmd-copy"><code>flapboard serve</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard serve">Copy</button></span>
+          <section class="band-summary safety-panel" aria-label="Session and safety">
+            <table class="dense-table safety-table">
+              <thead>
+                <tr><th>SESSION</th><th>STATE</th><th>HOST COMMAND</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Human Auth</td>
+                  <td>{{if .HumanAuthenticated}}Unlocked{{else}}Locked{{end}}</td>
+                  <td>{{if not .HumanAuthenticated}}<span class="cmd-copy"><code>flapboard auth browser</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard auth browser">Copy</button></span>{{else}}<span class="val-absent">—</span>{{end}}</td>
+                </tr>
+                <tr>
+                  <td>Write Mode</td>
+                  <td>{{if .ReadOnly}}--read-only{{else}}Writable{{end}}</td>
+                  <td>{{if .ReadOnly}}<span class="cmd-copy"><code>flapboard serve</code><button type="button" class="btn btn-quiet copy-cmd" data-copy="flapboard serve">Copy</button></span>{{else}}<span class="val-absent">—</span>{{end}}</td>
+                </tr>
+              </tbody>
+            </table>
+            {{if not .HumanAuthenticated}}
+            <p class="outbox-readonly-notice" role="status"><strong>Human approval locked:</strong> Browser approvals need a host-signed session cookie. On the host, run <code>flapboard auth browser</code> and open the single-use link it prints.</p>
+            {{end}}
+            {{if .ReadOnly}}
+            <p class="outbox-readonly-notice" role="status"><strong>Read-only mode:</strong> Outbound GitHub publishing and outbox actions are disabled because the hub was started with <code>--read-only</code>. Restart the hub on the host without that flag to enable them.</p>
+            {{end}}
+          </section>
         </div>
-        {{end}}
 
         {{if .PRActions}}
-        <div class="outbox-section pr-actions-section" aria-label="PR Actions">
+        <section class="outbox-section" id="gate-pr" aria-label="PR Actions">
           <h2 class="band-title">PR Actions ({{len .PRActions}})</h2>
-          <div class="outbox-list">
-            {{range .PRActions}}{{template "prActionCard" .}}{{end}}
+          <div class="outbox-table-wrap">
+          <table class="dense-table outbox-table">
+            <thead><tr><th class="id-col">ID</th><th class="action-col">ACTION</th><th class="ref-col">PR / REF</th><th class="draft-col">SUMMARY</th><th class="actor-col">ACTOR</th><th class="state-col">STATE</th><th class="decision-col">DECISION</th></tr></thead>
+            <tbody>
+              {{range .PRActions}}{{template "prActionRow" .}}{{end}}
+            </tbody>
+          </table>
           </div>
-        </div>
+        </section>
         {{end}}
 
         {{if .QuarantinedItems}}
-        <div class="outbox-section" aria-label="Gate 1 Inbound Admit">
+        <section class="outbox-section" id="gate-1" aria-label="Gate 1 Inbound Admit">
           <h2 class="band-title">Gate 1 · Inbound Admit ({{len .QuarantinedItems}})</h2>
-          <div class="outbox-list">
-            {{range .QuarantinedItems}}
-            <article class="outbox-card" id="admit-{{.Ticket.ID}}">
-              <div class="outbox-card-head">
-                <div class="outbox-card-title">
-                  <a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a>
-                  <span class="proj-pill">{{.Ticket.Project}}</span>
+          <div class="outbox-table-wrap">
+          <table class="dense-table outbox-table">
+            <thead><tr><th class="id-col">ID</th><th class="line-col">LINE</th><th class="draft-col">TICKET</th><th class="ref-col">EXTERNAL</th><th class="actor-col">REPORTER</th><th class="actor-col">PROVENANCE</th><th class="num-col">AGE</th><th class="decision-col">DECISION</th></tr></thead>
+            <tbody>
+              {{range .QuarantinedItems}}
+              <tr id="admit-{{.Ticket.ID}}">
+                <td class="code-col"><a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a></td>
+                <td><span class="proj-pill">{{.Ticket.Project}}</span></td>
+                <td class="draft-cell">
                   <a href="/tickets/{{.DisplayID}}" class="outbox-ticket-title">{{.Ticket.Title}}</a>
-                </div>
-                <div class="outbox-card-target">
-                  <span class="kind-chip">{{.Ticket.Kind}}</span>
-                  {{if .ExternalURL}}
-                    <a href="{{.ExternalURL}}" class="external-badge" rel="noopener noreferrer" target="_blank">{{.ExternalKey}} ↗</a>
-                  {{else if .ExternalKey}}
-                    <span class="external-badge">{{.ExternalKey}}</span>
-                  {{end}}
+                  {{if .BodyHTML}}<details class="outbox-preview-details"><summary>Preview</summary><div class="outbox-preview markdown-body">{{.BodyHTML}}</div></details>{{end}}
+                </td>
+                <td class="ref-cell">
+                  {{if .ExternalURL}}<a href="{{.ExternalURL}}" class="external-badge" rel="noopener noreferrer" target="_blank">{{.ExternalKey}} ↗</a>{{else if .ExternalKey}}<span class="external-badge">{{.ExternalKey}}</span>{{else}}<span class="val-absent">—</span>{{end}}
                   {{if .Ticket.ExternalState}}<span class="ext-state ext-state-{{.Ticket.ExternalState}}" title="GitHub state: {{.Ticket.ExternalState}}">{{.Ticket.ExternalState}}</span>{{end}}
-                </div>
-              </div>
-              <div class="outbox-card-meta">
-                <span class="outbox-author"><strong>{{.Ticket.Reporter}}</strong>{{if .Ticket.Provenance}} · {{.Ticket.Provenance}}{{end}}</span>
-                <span class="outbox-meta-right">
-                  <span class="outbox-state-badge outbox-state-pending">QUARANTINED</span>
-                  <time class="rel-time muted" datetime="{{isoTime .Ticket.CreatedAt}}" title="{{fmtTime .Ticket.CreatedAt}}">{{relTime .Ticket.CreatedAt}}</time>
-                </span>
-              </div>
-              {{if .BodyHTML}}
-              <div class="outbox-preview markdown-body">{{.BodyHTML}}</div>
+                </td>
+                <td class="actor-cell">{{.Ticket.Reporter}}</td>
+                <td class="actor-cell">{{if .Ticket.Provenance}}{{.Ticket.Provenance}}{{else}}<span class="val-absent">—</span>{{end}}</td>
+                <td class="num-col"><time class="rel-time muted" datetime="{{isoTime .Ticket.CreatedAt}}" title="{{fmtTime .Ticket.CreatedAt}}">{{relTime .Ticket.CreatedAt}}</time></td>
+                <td class="decision-cell">
+                  <div class="outbox-actions">
+                    <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/admit" class="outbox-action-form">
+                      <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Admit to Triage</button>
+                    </form>
+                    <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/decline" class="outbox-action-form">
+                      <button type="submit" class="btn btn-muted btn-reject"{{if $.ReadOnly}} disabled{{end}}>Decline</button>
+                    </form>
+                  </div>
+                </td>
+              </tr>
               {{end}}
-              <div class="outbox-actions">
-                <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/admit" class="outbox-action-form">
-                  <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Admit to Triage</button>
-                </form>
-                <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/decline" class="outbox-action-form">
-                  <button type="submit" class="btn btn-muted btn-reject"{{if $.ReadOnly}} disabled{{end}}>Decline</button>
-                </form>
-              </div>
-            </article>
-            {{end}}
+            </tbody>
+          </table>
           </div>
-        </div>
+        </section>
         {{end}}
 
         {{if .BuildApprovalItems}}
-        <div class="outbox-section" aria-label="Gate 3 Build Approval">
+        <section class="outbox-section" id="gate-3" aria-label="Gate 3 Build Approval">
           <h2 class="band-title">Gate 3 · Build Approval ({{len .BuildApprovalItems}})</h2>
-          <div class="outbox-list">
-            {{range .BuildApprovalItems}}
-            <article class="outbox-card" id="build-{{.Ticket.ID}}">
-              <div class="outbox-card-head">
-                <div class="outbox-card-title">
-                  <a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a>
-                  <span class="proj-pill">{{.Ticket.Project}}</span>
+          <div class="outbox-table-wrap">
+          <table class="dense-table outbox-table">
+            <thead><tr><th class="id-col">ID</th><th class="line-col">LINE</th><th class="draft-col">TICKET</th><th class="ref-col">EXTERNAL</th><th class="actor-col">REPORTER</th><th class="actor-col">PROVENANCE</th><th class="num-col">AGE</th><th class="decision-col">DECISION</th></tr></thead>
+            <tbody>
+              {{range .BuildApprovalItems}}
+              <tr id="build-{{.Ticket.ID}}">
+                <td class="code-col"><a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a></td>
+                <td><span class="proj-pill">{{.Ticket.Project}}</span></td>
+                <td class="draft-cell">
                   <a href="/tickets/{{.DisplayID}}" class="outbox-ticket-title">{{.Ticket.Title}}</a>
-                </div>
-                <div class="outbox-card-target">
-                  <span class="kind-chip">{{.Ticket.Kind}}</span>
-                  {{if .ExternalURL}}
-                    <a href="{{.ExternalURL}}" class="external-badge" rel="noopener noreferrer" target="_blank">{{.ExternalKey}} ↗</a>
-                  {{else if .ExternalKey}}
-                    <span class="external-badge">{{.ExternalKey}}</span>
-                  {{end}}
+                  {{if .BodyHTML}}<details class="outbox-preview-details"><summary>Preview</summary><div class="outbox-preview markdown-body">{{.BodyHTML}}</div></details>{{end}}
+                </td>
+                <td class="ref-cell">
+                  {{if .ExternalURL}}<a href="{{.ExternalURL}}" class="external-badge" rel="noopener noreferrer" target="_blank">{{.ExternalKey}} ↗</a>{{else if .ExternalKey}}<span class="external-badge">{{.ExternalKey}}</span>{{else}}<span class="val-absent">—</span>{{end}}
                   {{if .Ticket.ExternalState}}<span class="ext-state ext-state-{{.Ticket.ExternalState}}" title="GitHub state: {{.Ticket.ExternalState}}">{{.Ticket.ExternalState}}</span>{{end}}
-                </div>
-              </div>
-              <div class="outbox-card-meta">
-                <span class="outbox-author"><strong>{{.Ticket.Reporter}}</strong>{{if .Ticket.Provenance}} · {{.Ticket.Provenance}}{{end}}</span>
-                <span class="outbox-meta-right">
-                  <span class="outbox-state-badge outbox-state-pending">AWAITING BUILD APPROVAL</span>
-                  <time class="rel-time muted" datetime="{{isoTime .Ticket.CreatedAt}}" title="{{fmtTime .Ticket.CreatedAt}}">{{relTime .Ticket.CreatedAt}}</time>
-                </span>
-              </div>
-              {{if .BodyHTML}}
-              <div class="outbox-preview markdown-body">{{.BodyHTML}}</div>
+                </td>
+                <td class="actor-cell">{{.Ticket.Reporter}}</td>
+                <td class="actor-cell">{{if .Ticket.Provenance}}{{.Ticket.Provenance}}{{else}}<span class="val-absent">—</span>{{end}}</td>
+                <td class="num-col"><time class="rel-time muted" datetime="{{isoTime .Ticket.CreatedAt}}" title="{{fmtTime .Ticket.CreatedAt}}">{{relTime .Ticket.CreatedAt}}</time></td>
+                <td class="decision-cell">
+                  <div class="outbox-actions">
+                    <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/approve-build" class="outbox-action-form">
+                      <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Approve Build</button>
+                    </form>
+                    <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/decline-build" class="outbox-action-form">
+                      <button type="submit" class="btn btn-muted btn-reject"{{if $.ReadOnly}} disabled{{end}}>Decline</button>
+                    </form>
+                  </div>
+                </td>
+              </tr>
               {{end}}
-              <div class="outbox-actions">
-                <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/approve-build" class="outbox-action-form">
-                  <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Approve Build</button>
-                </form>
-                <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/decline-build" class="outbox-action-form">
-                  <button type="submit" class="btn btn-muted btn-reject"{{if $.ReadOnly}} disabled{{end}}>Decline</button>
-                </form>
-              </div>
-            </article>
-            {{end}}
+            </tbody>
+          </table>
           </div>
-        </div>
+        </section>
         {{end}}
 
         {{if or .Items .SkipOutboxItems}}
-        <div class="outbox-section" aria-label="Gate 5/6 Outbound Replies and Issue Close">
-          <h2 class="band-title">Gate 5/6 · Outbound Replies &amp; Issue Close</h2>
-          <div class="outbox-list">
-            {{range .Items}}
-            <article class="outbox-card" id="outbox-{{.Ticket.ID}}-{{.Comment.ID}}">
-              <div class="outbox-card-head">
-                <div class="outbox-card-title">
-                  <a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a>
-                  <span class="proj-pill">{{.Ticket.Project}}</span>
+        <section class="outbox-section" id="gate-5" aria-label="Gate 5/6 Outbound Replies and Issue Close">
+          <h2 class="band-title">Gate 5/6 · Outbound Replies &amp; Issue Close ({{add (len .Items) (len .SkipOutboxItems)}})</h2>
+          <p class="table-legend"><span>STATE: PENDING APPROVAL = awaiting human approval before posting to GitHub</span><span>FAILED = last publish attempt errored</span></p>
+          <div class="outbox-table-wrap">
+          <table class="dense-table outbox-table">
+            <thead><tr><th class="id-col">ID</th><th class="cid-col">CID</th><th class="line-col">LINE</th><th class="draft-col">DRAFT</th><th class="ref-col">TARGET</th><th class="actor-col">AUTHOR</th><th class="state-col">STATE</th><th class="num-col">AGE</th><th class="decision-col">DECISION</th></tr></thead>
+            <tbody>
+              {{range .Items}}
+              <tr id="outbox-{{.Ticket.ID}}-{{.Comment.ID}}">
+                <td class="code-col"><a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a></td>
+                <td class="code-col comment-id">{{.Comment.ID}}</td>
+                <td><span class="proj-pill">{{.Ticket.Project}}</span></td>
+                <td class="draft-cell">
                   <a href="/tickets/{{.DisplayID}}" class="outbox-ticket-title">{{.Ticket.Title}}</a>
-                </div>
-                <div class="outbox-card-target">
-                  {{if .ExternalKind}}<span class="kind-chip">{{.ExternalKind}}</span>{{end}}
-                  {{if .ExternalURL}}
-                    <a href="{{.ExternalURL}}" class="external-badge" rel="noopener noreferrer" target="_blank">{{.ExternalKey}} ↗</a>
-                  {{else if .ExternalKey}}
-                    <span class="external-badge">{{.ExternalKey}}</span>
-                  {{end}}
-                  {{if .Ticket.ExternalState}}<span class="ext-state ext-state-{{.Ticket.ExternalState}}" title="GitHub state: {{.Ticket.ExternalState}}">{{.Ticket.ExternalState}}</span>{{end}}
-                </div>
-              </div>
-
-              <div class="outbox-card-meta">
-                <span class="outbox-author"><strong>{{.Comment.Author}}</strong> · <span class="comment-id">{{.Comment.ID}}</span></span>
-                <span class="outbox-meta-right">
-                  {{if and .CanCloseIssue .Comment.CloseIssue}}
-                    <span class="outbox-state-badge outbox-state-pending">CLOSES ISSUE</span>
-                  {{end}}
-                  {{if .IsFailed}}
-                    <span class="outbox-state-badge outbox-state-failed">FAILED</span>
-                  {{else}}
-                    <span class="outbox-state-badge outbox-state-pending">PENDING APPROVAL</span>
-                  {{end}}
-                  <time class="rel-time muted" datetime="{{isoTime .Comment.CreatedAt}}" title="{{fmtTime .Comment.CreatedAt}}">{{relTime .Comment.CreatedAt}}</time>
-                </span>
-              </div>
-
-              <div class="outbox-preview markdown-body">{{.BodyHTML}}</div>
-
-              {{if .Comment.EditHistory}}
-              <details class="outbox-edit-details">
-                <summary class="muted">Edit history ({{len .Comment.EditHistory}} prior {{if eq (len .Comment.EditHistory) 1}}revision{{else}}revisions{{end}})</summary>
-                <div class="outbox-edit-history">
-                  {{range .Comment.EditHistory}}
-                  <div class="outbox-revision">
-                    <div class="muted">Edited by <strong>{{.EditedBy}}</strong> · <time datetime="{{isoTime .EditedAt}}" title="{{fmtTime .EditedAt}}">{{relTime .EditedAt}}</time></div>
-                    <pre>{{.Body}}</pre>
-                  </div>
-                  {{end}}
-                </div>
-              </details>
-              {{end}}
-
-              <div class="outbox-actions">
-                <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/approve" class="outbox-action-form">
-                  <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>{{if and .CanCloseIssue .Comment.CloseIssue}}Approve, Post &amp; Close Issue{{else}}Approve &amp; Post{{end}}</button>
-                </form>
-
-                <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/reject" class="outbox-action-form">
-                  <button type="submit" class="btn btn-muted btn-reject"{{if $.ReadOnly}} disabled{{end}}>Reject (Convert to Internal)</button>
-                </form>
-
-                {{if eq .Ticket.LifecycleState "awaiting_outbox"}}
-                <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/skip" class="outbox-action-form">
-                  <button type="submit" class="btn btn-muted"{{if $.ReadOnly}} disabled{{end}}>Skip Outbox</button>
-                </form>
-                {{end}}
-
-                <details class="outbox-edit-details">
-                  <summary class="btn btn-muted">Edit &amp; Post</summary>
-                  <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/approve" class="outbox-edit-form">
-                    <textarea name="body" rows="5" class="outbox-edit-textarea"{{if $.ReadOnly}} disabled{{end}}>{{.Comment.Body}}</textarea>
-                    {{if .CanCloseIssue}}
-                    <input type="hidden" name="close_issue_present" value="1">
-                    <label class="outbox-close-check">
-                      <input type="checkbox" name="close_issue" value="1"{{if .Comment.CloseIssue}} checked{{end}}{{if $.ReadOnly}} disabled{{end}}> Also close GitHub issue
-                    </label>
-                    {{end}}
-                    <div class="outbox-edit-submit">
-                      <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Save &amp; Post to GitHub</button>
+                  <details class="outbox-preview-details"><summary>Draft</summary><div class="outbox-preview markdown-body">{{.BodyHTML}}</div></details>
+                  {{if .Comment.EditHistory}}
+                  <details class="outbox-edit-details">
+                    <summary class="muted">Edit history ({{len .Comment.EditHistory}} prior {{if eq (len .Comment.EditHistory) 1}}revision{{else}}revisions{{end}})</summary>
+                    <div class="outbox-edit-history">
+                      {{range .Comment.EditHistory}}
+                      <div class="outbox-revision">
+                        <div class="muted"><strong>{{.EditedBy}}</strong> <time datetime="{{isoTime .EditedAt}}" title="{{fmtTime .EditedAt}}">{{relTime .EditedAt}}</time></div>
+                        <pre>{{.Body}}</pre>
+                      </div>
+                      {{end}}
                     </div>
-                  </form>
-                </details>
-              </div>
-            </article>
-            {{end}}
-
-            {{range .SkipOutboxItems}}
-            <article class="outbox-card" id="skip-{{.Ticket.ID}}">
-              <div class="outbox-card-head">
-                <div class="outbox-card-title">
-                  <a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a>
-                  <span class="proj-pill">{{.Ticket.Project}}</span>
-                  <a href="/tickets/{{.DisplayID}}" class="outbox-ticket-title">{{.Ticket.Title}}</a>
-                </div>
-                <div class="outbox-card-target">
-                  {{if .ExternalKind}}<span class="kind-chip">{{.ExternalKind}}</span>{{end}}
-                  {{if .ExternalURL}}
-                    <a href="{{.ExternalURL}}" class="external-badge" rel="noopener noreferrer" target="_blank">{{.ExternalKey}} ↗</a>
-                  {{else if .ExternalKey}}
-                    <span class="external-badge">{{.ExternalKey}}</span>
+                  </details>
                   {{end}}
+                </td>
+                <td class="ref-cell">
+                  {{if .ExternalKind}}<span class="kind-chip">{{.ExternalKind}}</span>{{end}}
+                  {{if .ExternalURL}}<a href="{{.ExternalURL}}" class="external-badge" rel="noopener noreferrer" target="_blank">{{.ExternalKey}} ↗</a>{{else if .ExternalKey}}<span class="external-badge">{{.ExternalKey}}</span>{{else}}<span class="val-absent">—</span>{{end}}
                   {{if .Ticket.ExternalState}}<span class="ext-state ext-state-{{.Ticket.ExternalState}}" title="GitHub state: {{.Ticket.ExternalState}}">{{.Ticket.ExternalState}}</span>{{end}}
-                </div>
-              </div>
-              <div class="outbox-card-meta">
-                <span class="outbox-author"><strong>{{.Ticket.Reporter}}</strong></span>
-                <span class="outbox-meta-right">
-                  <span class="outbox-state-badge outbox-state-pending">AWAITING OUTBOX</span>
-                  <time class="rel-time muted" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time>
-                </span>
-              </div>
-              <div class="outbox-actions">
-                <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/skip" class="outbox-action-form">
-                  <button type="submit" class="btn btn-muted"{{if $.ReadOnly}} disabled{{end}}>Skip Outbox</button>
-                </form>
-              </div>
-            </article>
-            {{end}}
+                  {{if and .CanCloseIssue .Comment.CloseIssue}}<span class="outbox-state-badge outbox-state-pending">CLOSES ISSUE</span>{{end}}
+                </td>
+                <td class="actor-cell">{{.Comment.Author}}</td>
+                <td class="state-cell">{{if .IsFailed}}<span class="outbox-state-badge outbox-state-failed">FAILED</span>{{end}}</td>
+                <td class="num-col"><time class="rel-time muted" datetime="{{isoTime .Comment.CreatedAt}}" title="{{fmtTime .Comment.CreatedAt}}">{{relTime .Comment.CreatedAt}}</time></td>
+                <td class="decision-cell">
+                  <div class="outbox-actions">
+                    <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/approve" class="outbox-action-form">
+                      <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>{{if and .CanCloseIssue .Comment.CloseIssue}}Approve, Post &amp; Close Issue{{else}}Approve &amp; Post{{end}}</button>
+                    </form>
+                    <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/reject" class="outbox-action-form">
+                      <button type="submit" class="btn btn-muted btn-reject"{{if $.ReadOnly}} disabled{{end}}>Reject (Convert to Internal)</button>
+                    </form>
+                    {{if eq .Ticket.LifecycleState "awaiting_outbox"}}
+                    <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/skip" class="outbox-action-form">
+                      <button type="submit" class="btn btn-muted"{{if $.ReadOnly}} disabled{{end}}>Skip Outbox</button>
+                    </form>
+                    {{end}}
+                  </div>
+                  <details class="outbox-edit-details">
+                    <summary class="btn btn-muted">Edit &amp; Post</summary>
+                    <form method="post" action="/ui/outbox/{{.DisplayID}}/{{.Comment.ID}}/approve" class="outbox-edit-form">
+                      <textarea name="body" rows="5" class="outbox-edit-textarea"{{if $.ReadOnly}} disabled{{end}}>{{.Comment.Body}}</textarea>
+                      {{if .CanCloseIssue}}
+                      <input type="hidden" name="close_issue_present" value="1">
+                      <label class="outbox-close-check">
+                        <input type="checkbox" name="close_issue" value="1"{{if .Comment.CloseIssue}} checked{{end}}{{if $.ReadOnly}} disabled{{end}}> Also close GitHub issue
+                      </label>
+                      {{end}}
+                      <div class="outbox-edit-submit">
+                        <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Save &amp; Post to GitHub</button>
+                      </div>
+                    </form>
+                  </details>
+                </td>
+              </tr>
+              {{end}}
+              {{range .SkipOutboxItems}}
+              <tr id="skip-{{.Ticket.ID}}">
+                <td class="code-col"><a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a></td>
+                <td class="code-col"><span class="val-absent">—</span></td>
+                <td><span class="proj-pill">{{.Ticket.Project}}</span></td>
+                <td class="draft-cell"><a href="/tickets/{{.DisplayID}}" class="outbox-ticket-title">{{.Ticket.Title}}</a></td>
+                <td class="ref-cell">
+                  {{if .ExternalURL}}<a href="{{.ExternalURL}}" class="external-badge" rel="noopener noreferrer" target="_blank">{{.ExternalKey}} ↗</a>{{else if .ExternalKey}}<span class="external-badge">{{.ExternalKey}}</span>{{else}}<span class="val-absent">—</span>{{end}}
+                </td>
+                <td class="actor-cell">{{.Ticket.Reporter}}</td>
+                <td class="state-cell"></td>
+                <td class="num-col"><time class="rel-time muted" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time></td>
+                <td class="decision-cell">
+                  <div class="outbox-actions">
+                    <form method="post" action="/ui/outbox/tickets/{{.DisplayID}}/skip" class="outbox-action-form">
+                      <button type="submit" class="btn btn-muted"{{if $.ReadOnly}} disabled{{end}}>Skip Outbox</button>
+                    </form>
+                  </div>
+                </td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
           </div>
-        </div>
+        </section>
         {{end}}
 
         {{if .BridgeOutboxItems}}
-        <div class="outbox-section" aria-label="Bridge Outbox">
+        <section class="outbox-section" id="gate-bridge" aria-label="Bridge Outbox">
           <h2 class="band-title">Bridge Outbox ({{len .BridgeOutboxItems}})</h2>
-          <div class="outbox-list">
-            {{range .BridgeOutboxItems}}
-            <article class="outbox-card" id="bridge-{{.Item.ID}}">
-              <div class="outbox-card-head">
-                <div class="outbox-card-title">
-                  <span class="ticket-id">{{.Item.Bridge}}</span>
-                  {{range .LocalProjects}}<span class="proj-pill">{{.}}</span>{{end}}
-                  <span class="outbox-ticket-title">{{.TicketCount}} ticket(s) to send</span>
-                </div>
-              </div>
-              <div class="outbox-card-meta">
-                <span class="outbox-author">Direction <strong>{{.Item.Direction}}</strong></span>
-                <span class="outbox-meta-right">
-                  {{if eq .Item.Status "failed"}}<span class="outbox-state-badge outbox-state-failed">FAILED</span>{{else}}<span class="outbox-state-badge outbox-state-pending">PENDING BRIDGE</span>{{end}}
-                  <time class="rel-time muted" datetime="{{isoTime .Item.CreatedAt}}" title="{{fmtTime .Item.CreatedAt}}">{{relTime .Item.CreatedAt}}</time>
-                </span>
-              </div>
-              {{if .Item.LastError}}
-              <div class="outbox-preview">{{.Item.LastError}}</div>
+          <div class="outbox-table-wrap">
+          <table class="dense-table outbox-table">
+            <thead><tr><th class="id-col">ID</th><th class="ref-col">BRIDGE</th><th class="line-col">LINES</th><th class="num-col">TICKETS</th><th class="state-col">DIRECTION</th><th class="draft-col">STATE</th><th class="num-col">AGE</th><th class="decision-col">DECISION</th></tr></thead>
+            <tbody>
+              {{range .BridgeOutboxItems}}
+              <tr id="bridge-{{.Item.ID}}">
+                <td class="code-col">{{.Item.ID}}</td>
+                <td class="ref-cell">{{.Item.Bridge}}</td>
+                <td>{{range .LocalProjects}}<span class="proj-pill">{{.}}</span> {{end}}</td>
+                <td class="num-col">{{.TicketCount}}</td>
+                <td class="state-cell">{{.Item.Direction}}</td>
+                <td class="draft-cell">{{if eq .Item.Status "failed"}}<span class="outbox-state-badge outbox-state-failed">FAILED</span>{{end}}{{if .Item.LastError}} <span class="muted">{{.Item.LastError}}</span>{{end}}</td>
+                <td class="num-col"><time class="rel-time muted" datetime="{{isoTime .Item.CreatedAt}}" title="{{fmtTime .Item.CreatedAt}}">{{relTime .Item.CreatedAt}}</time></td>
+                <td class="decision-cell">
+                  {{if and $.HumanAuthenticated (not $.ReadOnly)}}
+                  <div class="outbox-actions">
+                    <form method="post" action="/ui/outbox/bridge/{{.Item.ID}}/approve" class="outbox-action-form">
+                      <button type="submit" class="btn btn-approve">Approve Send</button>
+                    </form>
+                    <form method="post" action="/ui/outbox/bridge/{{.Item.ID}}/reject" class="outbox-action-form">
+                      <button type="submit" class="btn btn-muted btn-reject">Reject</button>
+                    </form>
+                  </div>
+                  {{end}}
+                </td>
+              </tr>
               {{end}}
-              {{if and $.HumanAuthenticated (not $.ReadOnly)}}
-              <div class="outbox-actions">
-                <form method="post" action="/ui/outbox/bridge/{{.Item.ID}}/approve" class="outbox-action-form">
-                  <button type="submit" class="btn btn-approve">Approve Send</button>
-                </form>
-                <form method="post" action="/ui/outbox/bridge/{{.Item.ID}}/reject" class="outbox-action-form">
-                  <button type="submit" class="btn btn-muted btn-reject">Reject</button>
-                </form>
-              </div>
-              {{end}}
-            </article>
-            {{end}}
+            </tbody>
+          </table>
           </div>
-        </div>
+        </section>
         {{end}}
 
         {{if .PolicyProposals}}
-        <div class="outbox-section" aria-label="Policy Change Proposals">
+        <section class="outbox-section" id="gate-policy" aria-label="Policy Change Proposals">
           <h2 class="band-title">Policy Change Proposals ({{len .PolicyProposals}})</h2>
-          <div class="outbox-list">
-            {{range .PolicyProposals}}
-            <article class="outbox-card" id="proposal-{{.Proposal.ID}}">
-              <div class="outbox-card-head">
-                <div class="outbox-card-title">
-                  <span class="ticket-id">{{.Proposal.ID}}</span>
-                  {{if .Proposal.Project}}<span class="proj-pill">{{.Proposal.Project}}</span>{{end}}
+          <div class="outbox-table-wrap">
+          <table class="dense-table outbox-table">
+            <thead><tr><th class="id-col">ID</th><th class="line-col">LINE</th><th class="draft-col">PROPOSAL</th><th class="actor-col">PROPOSED BY</th><th class="num-col">AGE</th><th class="decision-col">DECISION</th></tr></thead>
+            <tbody>
+              {{range .PolicyProposals}}
+              <tr id="proposal-{{.Proposal.ID}}">
+                <td class="code-col">{{.Proposal.ID}}</td>
+                <td>{{if .Proposal.Project}}<span class="proj-pill">{{.Proposal.Project}}</span>{{else}}<span class="val-absent">—</span>{{end}}</td>
+                <td class="draft-cell">
                   <span class="outbox-ticket-title">{{.Proposal.Title}}</span>
-                </div>
-              </div>
-              <div class="outbox-card-meta">
-                <span class="outbox-author">Proposed by <strong>{{.Proposal.ProposedBy}}</strong></span>
-                <span class="outbox-meta-right">
-                  <span class="outbox-state-badge outbox-state-pending">PENDING PROPOSAL</span>
-                  <time class="rel-time muted" datetime="{{isoTime .Proposal.CreatedAt}}" title="{{fmtTime .Proposal.CreatedAt}}">{{relTime .Proposal.CreatedAt}}</time>
-                </span>
-              </div>
-              {{if .Proposal.Rationale}}
-              <div class="outbox-preview">{{.Proposal.Rationale}}</div>
+                  {{if .Proposal.Rationale}}<details class="outbox-preview-details"><summary>Rationale</summary><div class="outbox-preview">{{.Proposal.Rationale}}</div></details>{{end}}
+                  {{if .ChangesJSON}}<details class="outbox-preview-details"><summary>Changes</summary><pre class="outbox-preview">{{.ChangesJSON}}</pre></details>{{end}}
+                </td>
+                <td class="actor-cell">{{.Proposal.ProposedBy}}</td>
+                <td class="num-col"><time class="rel-time muted" datetime="{{isoTime .Proposal.CreatedAt}}" title="{{fmtTime .Proposal.CreatedAt}}">{{relTime .Proposal.CreatedAt}}</time></td>
+                <td class="decision-cell">
+                  <div class="outbox-actions">
+                    <form method="post" action="/ui/outbox/proposals/{{.Proposal.ID}}/approve" class="outbox-action-form">
+                      <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Approve Proposal</button>
+                    </form>
+                    <form method="post" action="/ui/outbox/proposals/{{.Proposal.ID}}/reject" class="outbox-action-form">
+                      <button type="submit" class="btn btn-muted btn-reject"{{if $.ReadOnly}} disabled{{end}}>Reject Proposal</button>
+                    </form>
+                  </div>
+                </td>
+              </tr>
               {{end}}
-              {{if .ChangesJSON}}
-              <pre class="outbox-preview">{{.ChangesJSON}}</pre>
-              {{end}}
-              <div class="outbox-actions">
-                <form method="post" action="/ui/outbox/proposals/{{.Proposal.ID}}/approve" class="outbox-action-form">
-                  <button type="submit" class="btn btn-approve"{{if $.ReadOnly}} disabled{{end}}>Approve Proposal</button>
-                </form>
-                <form method="post" action="/ui/outbox/proposals/{{.Proposal.ID}}/reject" class="outbox-action-form">
-                  <button type="submit" class="btn btn-muted btn-reject"{{if $.ReadOnly}} disabled{{end}}>Reject Proposal</button>
-                </form>
-              </div>
-            </article>
-            {{end}}
+            </tbody>
+          </table>
           </div>
-        </div>
+        </section>
         {{end}}
 
         {{if and (not .Items) (not .QuarantinedItems) (not .BuildApprovalItems) (not .SkipOutboxItems) (not .PolicyProposals) (not .BridgeOutboxItems) (not .PRActions)}}
@@ -494,53 +528,56 @@
 </script>
 </body>
 </html>
-{{define "prActionCard"}}
-<article class="outbox-card pr-action-card{{if .Stale}} pr-action-stale{{end}}" id="pr-action-{{.ID}}" data-action-id="{{.ID}}" data-head-sha="{{.HeadSHA}}">
-  <div class="outbox-card-head">
-    <div class="outbox-card-title">
-      <span class="pr-action-type badge">PR {{.Type}}</span>
-      {{if .Direction}}<span class="pr-direction badge pr-direction-{{.Direction}}" title="PR direction">{{.Direction}}</span>{{end}}
-      {{if .HeadSHAShort}}<code class="pr-head-sha" title="{{.HeadSHA}}">{{.HeadSHAShort}}</code>{{end}}
-      {{if .CIStatus}}<span class="ci-badge {{ciStatusClass .CIStatus}}" title="CI status">CI {{.CIStatus}}</span>{{end}}
-      <span class="badge">{{.Status}}</span>
-    </div>
-  </div>
-  <div class="outbox-card-meta">
-    {{if .DisplayID}}<a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a>{{end}}
-    {{if .Project}}<span class="proj-pill">{{.Project}}</span>{{end}}
+{{define "prActionRow"}}
+<tr id="pr-action-{{.ID}}" class="pr-action-row{{if .Stale}} pr-action-stale{{end}}" data-action-id="{{.ID}}" data-head-sha="{{.HeadSHA}}">
+  <td class="code-col">{{if .DisplayID}}<a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.DisplayID}}</a>{{end}}<div class="muted">{{.ID}}</div></td>
+  <td>
+    <span class="pr-action-type badge">PR {{.Type}}</span>
+    {{if .ReviewEvent}}<code>{{.ReviewEvent}}</code>{{end}}
+    {{if .MergeMethod}}<code>{{.MergeMethod}}</code>{{end}}
+    {{if eq .Type "create_pr"}}<code>{{.Repo}}</code> {{.HeadBranch}} → {{.BaseBranch}}{{end}}
+  </td>
+  <td class="ref-cell">
+    {{if .ExternalURL}}<a href="{{.ExternalURL}}" target="_blank" rel="noopener noreferrer">{{.ExternalKey}} ↗</a>{{else if .ExternalKey}}{{.ExternalKey}}{{end}}
+    {{if .HeadSHAShort}}<code class="pr-head-sha" title="{{.HeadSHA}}">{{.HeadSHAShort}}</code>{{end}}
+    {{if .CIStatus}}<span class="ci-badge {{ciStatusClass .CIStatus}}" title="CI status">CI {{.CIStatus}}</span>{{end}}
+    {{if .Direction}}<span class="pr-direction badge pr-direction-{{.Direction}}" title="PR direction">{{.Direction}}</span>{{end}}
+  </td>
+  <td class="draft-cell">
     {{if .TicketTitle}}<a href="/tickets/{{.DisplayID}}" class="outbox-ticket-title">{{.TicketTitle}}</a>{{end}}
-    {{if .Actor}}<span class="outbox-author">proposed by <strong>{{.Actor}}</strong></span>{{end}}
-  </div>
-  {{if .Stale}}<div class="outbox-readonly-notice pr-stale-notice" role="status">Stale: the PR head moved since this action was proposed (head_sha_changed). Reject it, then re-propose against the current head.</div>{{end}}
-  {{if .ReviewEvent}}<div class="pr-action-meta">review event: <code>{{.ReviewEvent}}</code></div>{{end}}
-  {{if .MergeMethod}}<div class="pr-action-meta">merge method: <code>{{.MergeMethod}}</code></div>{{end}}
-  {{if eq .Type "create_pr"}}<div class="pr-action-meta">create PR: <code>{{.Repo}}</code> {{.HeadBranch}} → {{.BaseBranch}}{{if .Title}} · {{.Title}}{{end}}</div>{{end}}
-  {{if .ExternalURL}}<div class="pr-action-source"><a href="{{.ExternalURL}}" target="_blank" rel="noopener noreferrer">{{.ExternalKey}} ↗</a></div>{{end}}
-  {{if .SourceRef}}<div class="pr-action-source-ref">source_ref: <code class="source-ref">{{.SourceRef}}</code></div>{{end}}
-  {{if .Body}}<pre class="outbox-preview">{{.Body}}</pre>{{end}}
-  {{if and .Pending (not .Stale) (or (eq .Type "reply") (eq .Type "review") (eq .Type "create_pr"))}}
-  <details class="outbox-edit-details">
-    <summary>Edit &amp; Approve</summary>
-    <form method="post" action="/ui/outbox/pr-actions/{{.ID}}/approve" class="outbox-action-form">
-      <input type="hidden" name="redirect" value="{{.Redirect}}">
-      <textarea name="body" rows="6" aria-label="Edited body"{{if .ReadOnly}} disabled{{end}}>{{.Body}}</textarea>
-      <button type="submit" class="btn btn-approve"{{if .ReadOnly}} disabled{{end}}>Approve edited body</button>
-    </form>
-  </details>
-  {{end}}
-  {{if or .Pending .Stale}}
-  <div class="outbox-actions">
-    {{if and .Pending (not .Stale)}}
-    <form method="post" action="/ui/outbox/pr-actions/{{.ID}}/approve" class="outbox-action-form">
-      <input type="hidden" name="redirect" value="{{.Redirect}}">
-      <button type="submit" class="btn btn-approve"{{if .ReadOnly}} disabled{{end}}>Approve PR Action</button>
-    </form>
+    {{if .Title}}<div>{{.Title}}</div>{{end}}
+    {{if .SourceRef}}<div class="pr-action-source-ref">source_ref: <code class="source-ref">{{.SourceRef}}</code></div>{{end}}
+    {{if .Body}}
+    <details class="outbox-preview-details"><summary>Body</summary><pre class="outbox-preview">{{.Body}}</pre></details>
     {{end}}
-    <form method="post" action="/ui/outbox/pr-actions/{{.ID}}/reject" class="outbox-action-form">
-      <input type="hidden" name="redirect" value="{{.Redirect}}">
-      <button type="submit" class="btn btn-muted btn-reject"{{if .ReadOnly}} disabled{{end}}>{{if .Stale}}Dismiss Stale Action{{else}}Reject PR Action{{end}}</button>
-    </form>
-  </div>
-  {{end}}
-</article>
+  </td>
+  <td class="actor-cell">{{if .Actor}}proposed by <strong>{{.Actor}}</strong>{{else}}<span class="val-absent">—</span>{{end}}</td>
+  <td class="state-cell">{{if .Stale}}<span class="outbox-state-badge outbox-state-failed pr-stale-notice" title="Stale: the PR head moved since this action was proposed (head_sha_changed). Dismiss it, then re-propose against the current head.">STALE</span>{{end}}</td>
+  <td class="decision-cell">
+    {{if and .Pending (not .Stale) (or (eq .Type "reply") (eq .Type "review") (eq .Type "create_pr"))}}
+    <details class="outbox-edit-details">
+      <summary>Edit &amp; Approve</summary>
+      <form method="post" action="/ui/outbox/pr-actions/{{.ID}}/approve" class="outbox-action-form">
+        <input type="hidden" name="redirect" value="{{.Redirect}}">
+        <textarea name="body" rows="6" aria-label="Edited body"{{if .ReadOnly}} disabled{{end}}>{{.Body}}</textarea>
+        <button type="submit" class="btn btn-approve"{{if .ReadOnly}} disabled{{end}}>Approve edited body</button>
+      </form>
+    </details>
+    {{end}}
+    {{if or .Pending .Stale}}
+    <div class="outbox-actions">
+      {{if and .Pending (not .Stale)}}
+      <form method="post" action="/ui/outbox/pr-actions/{{.ID}}/approve" class="outbox-action-form">
+        <input type="hidden" name="redirect" value="{{.Redirect}}">
+        <button type="submit" class="btn btn-approve"{{if .ReadOnly}} disabled{{end}}>Approve PR Action</button>
+      </form>
+      {{end}}
+      <form method="post" action="/ui/outbox/pr-actions/{{.ID}}/reject" class="outbox-action-form">
+        <input type="hidden" name="redirect" value="{{.Redirect}}">
+        <button type="submit" class="btn btn-muted btn-reject"{{if .ReadOnly}} disabled{{end}}>{{if .Stale}}Dismiss Stale Action{{else}}Reject PR Action{{end}}</button>
+      </form>
+    </div>
+    {{end}}
+  </td>
+</tr>
 {{end}}

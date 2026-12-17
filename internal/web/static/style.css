@@ -3983,3 +3983,27 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   padding-left: 0;
   border-left: 0;
 }
+
+/* Outbox dense console (dense-operator-web-ui §4.5): gate summary, safety band, per-gate tables */
+.outbox-band .band-summary { min-width: 0; }
+.gate-summary-table .gate-col { width: auto; }
+.gate-summary-table .num-col,
+.gate-summary-table .jump-col { width: 1%; white-space: nowrap; }
+.safety-table td:first-child,
+.safety-table th:first-child { width: 28%; }
+.cmd-copy { display: inline-flex; align-items: center; gap: .4rem; }
+.outbox-table-wrap { overflow-x: auto; }
+.outbox-table .id-col,
+.outbox-table .cid-col,
+.outbox-table .line-col,
+.outbox-table .num-col,
+.outbox-table .state-col,
+.outbox-table .decision-col { width: 1%; white-space: nowrap; }
+.outbox-table .draft-cell,
+.outbox-table .ref-cell,
+.outbox-table .actor-cell { white-space: normal; }
+.outbox-table .draft-cell { max-width: 72ch; }
+.outbox-table .decision-cell { white-space: normal; min-width: 14rem; }
+.outbox-table .outbox-actions { display: flex; flex-wrap: wrap; gap: .3rem; }
+.outbox-table .outbox-edit-details summary { cursor: pointer; }
+.outbox-table .outbox-preview { max-width: 72ch; white-space: pre-wrap; }

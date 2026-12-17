@@ -873,6 +873,7 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 			"fmtCount":         FormatCountOrAbsence,
 			"fmtOptCount":      FormatOptionalCount,
 			"fmtOpt":           FormatOptionalText,
+			"add":              func(a, b int) int { return a + b },
 		},
 	}
 	for _, opt := range opts {
