@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -1106,6 +1107,168 @@ func TestRenderRoadmapNormalizesUnverifiedStatus(t *testing.T) {
 		}
 		if strings.Contains(out, "Verified ") {
 			t.Fatalf("status %q fabricated a verified timestamp", status)
+		}
+	}
+}
+
+// cssBlockBody returns the brace-delimited body of the first block whose
+// header (the text before '{') is exactly header after trimming, or "" if none.
+func cssBlockBody(css, header string) string {
+	idx := 0
+	for {
+		open := strings.Index(css[idx:], "{")
+		if open < 0 {
+			return ""
+		}
+		open += idx
+		if cssStripComments(css[lastBoundary(css, open):open]) == header {
+			return cssBraceBody(css, open)
+		}
+		idx = open + 1
+	}
+}
+
+// cssMediaBody returns the concatenated bodies of every @media block whose
+// prelude matches exactly the given condition text (e.g. "(min-width: 1100px)").
+func cssMediaBody(css, cond string) string {
+	var out strings.Builder
+	needle := "@media " + cond
+	for i := 0; ; {
+		j := strings.Index(css[i:], needle)
+		if j < 0 {
+			break
+		}
+		j += i
+		open := strings.Index(css[j:], "{")
+		if open < 0 {
+			break
+		}
+		out.WriteString(cssBraceBody(css, j+open))
+		i = j + len(needle)
+	}
+	return out.String()
+}
+
+var cssCommentRe = regexp.MustCompile(`(?s)/\*.*?\*/`)
+
+// cssStripComments removes CSS comments and surrounding whitespace.
+func cssStripComments(s string) string {
+	return strings.TrimSpace(cssCommentRe.ReplaceAllString(s, ""))
+}
+
+// lastBoundary finds the start of the selector/prelude that precedes an open
+// brace: just after the previous '}' or ';' (or start of file).
+func lastBoundary(css string, open int) int {
+	return strings.LastIndexAny(css[:open], "};") + 1
+}
+
+// cssBraceBody returns the text between the '{' at open and its matching '}'.
+func cssBraceBody(css string, open int) string {
+	depth := 0
+	for k := open; k < len(css); k++ {
+		switch css[k] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return css[open+1 : k]
+			}
+		}
+	}
+	return css[open+1:]
+}
+
+// cssDeclaredTokens collects custom property names declared in a block body.
+var cssTokenDeclRe = regexp.MustCompile(`(?m)(?:^|[;{\s])(--[a-zA-Z0-9_-]+)\s*:`)
+var cssTokenRefRe = regexp.MustCompile(`var\(\s*(--[a-zA-Z0-9_-]+)`)
+
+func cssDeclaredTokens(body string) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range cssTokenDeclRe.FindAllStringSubmatch(body, -1) {
+		out[m[1]] = true
+	}
+	return out
+}
+
+func TestDenseOperatorCSSPrimitivesAndTokenParity(t *testing.T) {
+	raw, err := embeddedFS.ReadFile("static/style.css")
+	if err != nil {
+		t.Fatalf("read embedded style.css: %v", err)
+	}
+	css := string(raw)
+
+	// Token parity: every static var(--...) reference must be declared in
+	// both the Softened Dark (:root) and Warm Limestone Light token sets.
+	// --flap-delay and --flap-dur are JS-driven animation properties with
+	// explicit inline defaults and are allowlisted.
+	allowDynamic := map[string]bool{"--flap-delay": true, "--flap-dur": true}
+	darkTokens := cssDeclaredTokens(cssBlockBody(css, ":root"))
+	lightTokens := cssDeclaredTokens(cssBlockBody(css, `[data-theme="light"]`))
+	if len(darkTokens) == 0 || len(lightTokens) == 0 {
+		t.Fatalf("missing token sets: :root has %d, light has %d declarations", len(darkTokens), len(lightTokens))
+	}
+	for _, m := range cssTokenRefRe.FindAllStringSubmatch(css, -1) {
+		name := m[1]
+		if allowDynamic[name] {
+			continue
+		}
+		switch name {
+		case "--surface", "--text-muted", "--font-mono", "--ok", "--warn":
+			t.Errorf("retired token %s still referenced in style.css", name)
+		}
+		if !darkTokens[name] {
+			t.Errorf("token %s referenced but not declared in :root (Softened Dark)", name)
+		}
+		// The light set overrides :root, so its effective tokens are the union.
+		if !lightTokens[name] && !darkTokens[name] {
+			t.Errorf("token %s referenced but not declared in [data-theme=\"light\"] (Warm Limestone Light)", name)
+		}
+	}
+
+	// Dense operator primitives must exist as selectors in style.css.
+	for _, sel := range []string{".dense-table", ".num-col", ".bar-inline", ".val-absent", ".val-nodata", ".table-legend", ".code-col"} {
+		if !regexp.MustCompile(regexp.QuoteMeta(sel) + `\s*[{,]`).MatchString(css) {
+			t.Errorf("primitive selector %s missing from style.css", sel)
+		}
+	}
+	requireDecl := func(sel, prop, pattern string) {
+		t.Helper()
+		body := cssBlockBody(css, sel)
+		if !regexp.MustCompile(`(^|[;{\s])` + regexp.QuoteMeta(prop) + `:\s*` + pattern + `\s*(;|$)`).MatchString(body) {
+			t.Errorf("%s must declare %s matching %s, got block %q", sel, prop, pattern, body)
+		}
+	}
+	requireDecl(".num-col", "font-variant-numeric", `tabular-nums`)
+	requireDecl(".num-col", "font-family", `var\(--mono\)`)
+	requireDecl(".num-col", "text-align", `right`)
+	requireDecl(".num-col", "white-space", `nowrap`)
+	if body := cssBlockBody(css, ".dense-table .num-col"); !strings.Contains(body, "text-align: right") {
+		t.Errorf(".dense-table .num-col must restore right alignment over .dense-table td, got %q", body)
+	}
+	requireDecl(".bar-inline", "width", `72px`)
+	requireDecl(".val-absent", "font-style", `normal`)
+	requireDecl(".val-nodata", "font-family", `var\(--mono\)`)
+	requireDecl(".val-nodata", "font-size", `0?\.72rem`)
+	requireDecl(".val-nodata", "color", `var\(--muted\)`)
+	if body := cssBlockBody(css, ".bar-inline"); !regexp.MustCompile(`height:\s*6px`).MatchString(body) {
+		t.Errorf(".bar-inline must be 6px tall, got block %q", body)
+	}
+	if body := cssMediaBody(css, "(min-width: 1100px)"); !strings.Contains(body, ".band-pair") || !strings.Contains(body, ".band-pair-wide") {
+		t.Errorf("@media (min-width: 1100px) must activate both .band-pair and .band-pair-wide")
+	}
+	if body := cssBlockBody(css, ".band-pair-wide"); body != "" && !strings.Contains(body, "minmax(0, 1fr)") {
+		t.Errorf(".band-pair-wide base must be single-column below 1100px")
+	}
+	if body := cssBlockBody(css, ".main-canvas"); !regexp.MustCompile(`max-width:\s*1440px`).MatchString(body) {
+		t.Errorf(".main-canvas must be bounded by max-width: 1440px, got block %q", body)
+	}
+	if body := cssBlockBody(css, ".main-content"); strings.Contains(body, "max-width: 720px") {
+		t.Errorf(".main-content must not keep the competing 720px cap, got block %q", body)
+	}
+	for _, bp := range []string{"(max-width: 860px)", "(max-width: 640px)"} {
+		if cssMediaBody(css, bp) == "" {
+			t.Errorf("missing responsive breakpoint @media %s", bp)
 		}
 	}
 }
