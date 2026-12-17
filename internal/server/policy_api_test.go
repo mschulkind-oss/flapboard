@@ -1036,3 +1036,131 @@ func TestBuildReadGateCandidatesIncludeInboxForHubOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestCandidateProjectsZeroPermittedIsNonNilAndFailsClosedDownstream(t *testing.T) {
+	srv, h, own, _, _ := newSanitizeFixture(t)
+	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+	// An explicit empty narrowing permits zero projects.
+	gate.bound = []string{}
+	allowed, cond, ok := gate.candidateProjects(nil)
+	if !ok || cond || allowed == nil || len(allowed) != 0 {
+		t.Fatalf("candidateProjects zero-permitted = %#v cond=%v ok=%v, want non-nil empty ok", allowed, cond, ok)
+	}
+	// Passing the returned slice to the hub aggregates must yield nothing, not the whole hub.
+	if counts, err := h.OutgoingCountsForProjects(allowed); err != nil || len(counts) != 0 {
+		t.Fatalf("OutgoingCountsForProjects(empty) = %v, %v; want empty", counts, err)
+	}
+	if _, err := h.FlowStatsForProjects("", allowed, "7d"); err != nil {
+		t.Fatalf("FlowStatsForProjects(empty): %v", err)
+	}
+	if sum, err := h.ExternalSummaryForProjects(allowed); err != nil || sum != (model.ExternalSummary{}) {
+		t.Fatalf("ExternalSummaryForProjects(empty) = %+v, %v; want zero", sum, err)
+	}
+	if n, err := h.ActiveSurveyCountForProjects(allowed); err != nil || n != 0 {
+		t.Fatalf("ActiveSurveyCountForProjects(empty) = %d, %v; want 0", n, err)
+	}
+	if ts, err := h.ListSurveysForProjects(nil, allowed, 10); err != nil || len(ts) != 0 {
+		t.Fatalf("ListSurveysForProjects(empty) = %v, %v; want empty", ts, err)
+	}
+	if ts, err := h.ListSurveyFollowupsForProjects(own, allowed); err != nil || len(ts) != 0 {
+		t.Fatalf("ListSurveyFollowupsForProjects(empty) = %v, %v; want empty", ts, err)
+	}
+	if cs, err := h.ListOutboxCommentsForProjects("", allowed); err != nil || len(cs) != 0 {
+		t.Fatalf("ListOutboxCommentsForProjects(empty) = %v, %v; want empty", cs, err)
+	}
+}
+
+func TestReadGateLoadErrFailsClosed(t *testing.T) {
+	srv, _, own, beta, gm := newSanitizeFixture(t)
+	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+	gate.loadErr = true
+	if gate.allowsProject(policy.ActionProjectDiscover, "alpha") || gate.allowsProjectDiscover("alpha") || gate.allowsProjectRead("alpha") {
+		t.Fatalf("loadErr must deny project access")
+	}
+	human := srv.buildReadGate(policy.HumanPrincipal(), nil)
+	human.loadErr = true
+	if human.allowsProjectDiscover("alpha") || human.allowsTicket(model.Ticket{ID: own, Project: "alpha"}) {
+		t.Fatalf("loadErr must deny even hub-level principals")
+	}
+	allowed, cond, ok := gate.candidateProjects(nil)
+	if ok || cond || allowed == nil || len(allowed) != 0 {
+		t.Fatalf("candidateProjects on loadErr = %#v cond=%v ok=%v, want []string{} false false", allowed, cond, ok)
+	}
+	if gate.allowsTicket(model.Ticket{ID: own, Project: "alpha"}) {
+		t.Fatalf("allowsTicket must deny on loadErr")
+	}
+	if gate.prefixReadable("alpha") || gate.idReadable(own) {
+		t.Fatalf("prefixReadable/idReadable must deny on loadErr")
+	}
+	got := gate.sanitizeTicket(sanitizeFixtureTicket(own, beta, gm))
+	if len(got.Targets) != 0 || len(got.DependsOn) != 0 || got.FollowUpOf != "" {
+		t.Fatalf("sanitizeTicket must strip refs on loadErr: %+v", got)
+	}
+	ev := gate.sanitizeEvent(model.Event{Project: "alpha", TicketID: own, Payload: map[string]any{"from_id": beta, "ticket_id": own}})
+	if _, ok := ev.Payload["from_id"]; ok {
+		t.Fatalf("sanitizeEvent kept from_id on loadErr")
+	}
+}
+
+func TestSanitizeEventCommentAndMoveReferences(t *testing.T) {
+	srv, _, own, beta, _ := newSanitizeFixture(t)
+	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+
+	mk := func() model.Event {
+		return model.Event{Type: "comment.created", Project: "alpha", TicketID: own, Payload: map[string]any{
+			"to":            []string{"project:beta", "project:alpha", "human:matt", "beta"},
+			"parent_author": "beta",
+		}}
+	}
+	in := mk()
+	got := gate.sanitizeEvent(in)
+	if !reflect.DeepEqual(in, mk()) {
+		t.Fatalf("sanitizeEvent mutated comment input")
+	}
+	if want := []string{"project:alpha", "human:matt"}; !reflect.DeepEqual(got.Payload["to"], want) {
+		t.Errorf("comment to []string = %v, want %v", got.Payload["to"], want)
+	}
+	if _, ok := got.Payload["parent_author"]; ok {
+		t.Errorf("parent_author of unreadable project kept")
+	}
+
+	// JSON-replayed []any form, plus a scalar recipient.
+	replay := model.Event{Type: "comment.created", Project: "alpha", TicketID: own, Payload: map[string]any{
+		"to": []any{"project:beta", "human:matt"},
+	}}
+	rep := gate.sanitizeEvent(replay)
+	if want := []any{"human:matt"}; !reflect.DeepEqual(rep.Payload["to"], want) {
+		t.Errorf("comment to []any = %v, want %v", rep.Payload["to"], want)
+	}
+	if want := []any{"project:beta", "human:matt"}; !reflect.DeepEqual(replay.Payload["to"], want) {
+		t.Fatalf("sanitizeEvent mutated replayed []any input: %v", replay.Payload["to"])
+	}
+	scalar := gate.sanitizeEvent(model.Event{Type: "comment.created", Project: "alpha", Payload: map[string]any{"to": "project:beta"}})
+	if _, ok := scalar.Payload["to"]; ok {
+		t.Errorf("unreadable scalar comment to kept")
+	}
+
+	// ticket.moved: destination ticket and project are sanitized.
+	moved := gate.sanitizeEvent(model.Event{Type: "ticket.moved", Project: "alpha", TicketID: own, Payload: map[string]any{
+		"from_id": beta, "to_id": beta, "from_project": "beta", "to_project": "beta",
+	}})
+	for _, k := range []string{"from_id", "to_id", "from_project", "to_project"} {
+		if _, ok := moved.Payload[k]; ok {
+			t.Errorf("ticket.moved %s kept, want stripped", k)
+		}
+	}
+	readable := gate.sanitizeEvent(model.Event{Type: "ticket.moved", Project: "alpha", TicketID: own, Payload: map[string]any{
+		"to_id": own, "to_project": "alpha",
+	}})
+	if readable.Payload["to_id"] != own || readable.Payload["to_project"] != "alpha" {
+		t.Errorf("readable ticket.moved refs changed: %v", readable.Payload)
+	}
+
+	// ticket.status_changed keeps its scalar status string in "to".
+	status := gate.sanitizeEvent(model.Event{Type: "ticket.status_changed", Project: "alpha", TicketID: own, Payload: map[string]any{
+		"to": "in_progress",
+	}})
+	if status.Payload["to"] != "in_progress" {
+		t.Errorf("status_changed to = %v, want kept", status.Payload["to"])
+	}
+}

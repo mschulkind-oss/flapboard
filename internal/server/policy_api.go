@@ -386,6 +386,10 @@ func (s *Server) newWebReadGateForRequest(r *http.Request) *readGate {
 }
 
 func (g *readGate) allowsProject(action, slug string) bool {
+	if g.loadErr {
+		// The project catalog could not be loaded: fail closed rather than evaluating against an empty catalog.
+		return false
+	}
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	if slug == "" {
 		return false
@@ -449,8 +453,10 @@ func anyAttributeRule(rules []model.PolicyRule) bool {
 // false when the project catalog could not be loaded; callers must then fail closed.
 func (g *readGate) candidateProjects(requested []string) (allowed []string, hasConditional bool, ok bool) {
 	if g.loadErr {
-		return nil, false, false
+		return []string{}, false, false
 	}
+	// allowed is always non-nil: a nil slice passed to a *ForProjects method means unrestricted.
+	allowed = []string{}
 	pool := make([]string, 0, len(requested))
 	if len(requested) == 0 {
 		for slug := range g.projects {
@@ -704,6 +710,34 @@ var eventPayloadRefs = map[string]refKind{
 	"acked_by":           refActor,
 }
 
+// eventPayloadRefKind resolves the reference kind for a payload key on ev. Some keys are only
+// references on specific event types: comment.created "to" holds recipient actors (a scalar status
+// "to" on ticket.status_changed is not a reference), and ticket.moved carries the destination ticket
+// and project in "to_id" and "to_project".
+func eventPayloadRefKind(ev model.Event, key string) (refKind, bool) {
+	switch key {
+	case "to":
+		if ev.Type == "comment.created" {
+			return refActor, true
+		}
+		return 0, false
+	case "parent_author":
+		return refActor, true
+	case "to_id":
+		if ev.Type == "ticket.moved" {
+			return refTicket, true
+		}
+		return 0, false
+	case "to_project":
+		if ev.Type == "ticket.moved" {
+			return refProject, true
+		}
+		return 0, false
+	}
+	kind, ok := eventPayloadRefs[key]
+	return kind, ok
+}
+
 // sanitizeEvent returns a copy of ev whose Targets, Watchers, and reference-bearing Payload values
 // the gate's principal cannot read are removed. Payload values may be strings, []string, or the
 // []any and map[string]any forms produced by JSON replay. The input is never mutated.
@@ -714,7 +748,7 @@ func (g *readGate) sanitizeEvent(ev model.Event) model.Event {
 	if ev.Payload != nil {
 		out.Payload = make(map[string]any, len(ev.Payload))
 		for k, v := range ev.Payload {
-			kind, isRef := eventPayloadRefs[k]
+			kind, isRef := eventPayloadRefKind(ev, k)
 			if !isRef {
 				out.Payload[k] = v
 				continue
