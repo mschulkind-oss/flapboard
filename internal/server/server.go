@@ -1611,8 +1611,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	if len(sub.Replay) > 0 || !sub.ResyncRequired {
+		gate := s.newReadGateForRequest(r)
 		for _, ev := range sub.Replay {
-			writeSSEEvent(w, ev)
+			if s.eventReadable(gate, ev) {
+				writeSSEEvent(w, gate.sanitizeEvent(ev))
+			}
 		}
 		flusher.Flush()
 	}
@@ -1631,7 +1634,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			writeSSEEvent(w, ev)
+			// Rebuild the gate for each live event so policy and visibility revocations apply mid-stream.
+			live := s.newReadGateForRequest(r)
+			if !s.eventReadable(live, ev) {
+				continue
+			}
+			writeSSEEvent(w, live.sanitizeEvent(ev))
 			flusher.Flush()
 		}
 	}

@@ -752,6 +752,21 @@ func eventPayloadRefKind(ev model.Event, key string) (refKind, bool) {
 	return kind, ok
 }
 
+// eventReadable reports whether gate may receive ev. A ticket event requires allowsTicket on the
+// ticket's current state. Project-level events, and ticket events whose ticket no longer loads, require
+// discover and read on the event's project. Events with no project are delivered only to unnarrowed callers.
+func (s *Server) eventReadable(g *readGate, ev model.Event) bool {
+	if ev.Project == "" && ev.TicketID == "" {
+		return g.bound == nil
+	}
+	if ev.TicketID != "" {
+		if t, _, err := s.hub.GetTicket(ev.TicketID, ""); err == nil {
+			return g.allowsTicket(t)
+		}
+	}
+	return g.allowsProjectDiscover(ev.Project) && g.allowsProjectRead(ev.Project)
+}
+
 // sanitizeEvent returns a copy of ev whose Targets, Watchers, and reference-bearing Payload values
 // the gate's principal cannot read are removed. Payload values may be strings, []string, or the
 // []any and map[string]any forms produced by JSON replay. The input is never mutated.

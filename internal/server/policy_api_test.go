@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -1311,5 +1313,142 @@ func TestReadSurfacesHideDeniedSidingAndAttention(t *testing.T) {
 	code, body = getReadSurface(t, ts, "tok-alpha", "/v1/attention?for=beta")
 	if strings.Contains(body, "beta incoming") || strings.Contains(body, "beta") && code == http.StatusOK {
 		t.Fatalf("attention for denied project = %d, leaked beta item: %s", code, body)
+	}
+}
+
+// sseMsg is one parsed server-sent event (event name and data payload).
+type sseMsg struct{ event, data string }
+
+// openEventStream starts GET /v1/events with token and returns a channel of parsed events. The
+// stream is closed when the test ends.
+func openEventStream(t *testing.T, ts *httptest.Server, token, query string) <-chan sseMsg {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events?"+query, nil)
+	if err != nil {
+		t.Fatalf("NewRequest events: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/events: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		t.Fatalf("GET /v1/events status=%d, want 200", resp.StatusCode)
+	}
+	ch := make(chan sseMsg, 256)
+	go func() {
+		defer close(ch)
+		defer func() { _ = resp.Body.Close() }()
+		sc := bufio.NewScanner(resp.Body)
+		var cur sseMsg
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case line == "":
+				if cur.event != "" {
+					ch <- cur
+				}
+				cur = sseMsg{}
+			case strings.HasPrefix(line, "event: "):
+				cur.event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				cur.data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+	return ch
+}
+
+// collectUntil reads events until one's data contains marker, returning everything read so far.
+func collectUntil(t *testing.T, ch <-chan sseMsg, marker string) []sseMsg {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	var got []sseMsg
+	for {
+		select {
+		case m, ok := <-ch:
+			if !ok {
+				t.Fatalf("stream closed before %q; got %+v", marker, got)
+			}
+			got = append(got, m)
+			if strings.Contains(m.data, marker) {
+				return got
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for %q; got %+v", marker, got)
+		}
+	}
+}
+
+func anyContains(msgs []sseMsg, s string) bool {
+	for _, m := range msgs {
+		if strings.Contains(m.data, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestEventsSSEReplayLiveAndMidStreamRevocation checks that /v1/events applies readGate and
+// sanitizeEvent to replayed and live events, that a policy change takes effect on an open stream
+// without reconnecting, and that an unbound hub caller keeps full access.
+func TestEventsSSEReplayLiveAndMidStreamRevocation(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	beta, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta secret", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket beta: %v", err)
+	}
+	moving, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "moving secret", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket moving: %v", err)
+	}
+	if _, _, err := h.MoveTicket(moving.ID, hub.MoveTicketInput{TargetProject: "alpha", Actor: "test"}); err != nil {
+		t.Fatalf("MoveTicket: %v", err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "replay marker", Kind: "task", Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket alpha replay: %v", err)
+	}
+
+	alphaCh := openEventStream(t, ts, "tok-alpha", "since=0")
+	hubCh := openEventStream(t, ts, "tok-hub", "since=0")
+	replay := collectUntil(t, alphaCh, "replay marker")
+	if anyContains(replay, beta.ID) || anyContains(replay, "beta secret") {
+		t.Fatalf("alpha replay leaked beta ticket: %+v", replay)
+	}
+	if anyContains(replay, moving.ID) {
+		t.Fatalf("alpha replay leaked moved-from ID %s: %+v", moving.ID, replay)
+	}
+	if hubReplay := collectUntil(t, hubCh, "replay marker"); !anyContains(hubReplay, "beta secret") || !anyContains(hubReplay, moving.ID) {
+		t.Fatalf("hub replay lost unrestricted access: %+v", hubReplay)
+	}
+
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "live question one", Kind: "question", Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket live one: %v", err)
+	}
+	if live := collectUntil(t, alphaCh, "live question one"); anyContains(live, beta.ID) {
+		t.Fatalf("live alpha stream leaked beta ticket: %+v", live)
+	}
+	collectUntil(t, hubCh, "live question one")
+
+	// Revoke alpha question reads for the open alpha token, then emit a denied event followed by an
+	// allowed sentinel. Events are delivered in order, so the sentinel proves the denied one was handled.
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "revoke-alpha-questions", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead},
+		Projects: []string{"alpha"}, Kinds: []string{"question"}, Effect: "forbid",
+	})
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "revoked question two", Kind: "question", Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket revoked: %v", err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "sentinel task", Kind: "task", Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket sentinel: %v", err)
+	}
+	if after := collectUntil(t, alphaCh, "sentinel task"); anyContains(after, "revoked question two") {
+		t.Fatalf("mid-stream revocation did not stop delivery: %+v", after)
+	}
+	if hubAfter := collectUntil(t, hubCh, "revoked question two"); !anyContains(hubAfter, "revoked question two") {
+		t.Fatalf("unbound hub stream lost access after alpha revocation")
 	}
 }
