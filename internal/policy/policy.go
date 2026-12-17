@@ -56,6 +56,9 @@ const (
 	PrincipalPoller    PrincipalKind = "poller"
 	PrincipalHub       PrincipalKind = "hub"
 	PrincipalAnonymous PrincipalKind = "anonymous"
+	// PrincipalConsumer is a named human consumer (web_auth.consumers) signed
+	// in with a host-minted link. It is never a host-admin human.
+	PrincipalConsumer PrincipalKind = "consumer"
 )
 
 // Principal is the server-derived identity used for authorization.
@@ -76,6 +79,18 @@ func HumanPrincipal() Principal {
 		ID:      "human:cookie",
 		Kind:    PrincipalHuman,
 		IsHuman: true,
+	}
+}
+
+// ConsumerHumanPrincipal returns the principal for a named consumer browser
+// session. IsHuman stays false: only the host admin satisfies require_human.
+// projects, when non-empty, binds the consumer to those projects.
+func ConsumerHumanPrincipal(name string, projects []string) Principal {
+	return Principal{
+		ID:       "human:" + name,
+		Kind:     PrincipalConsumer,
+		Projects: slices.Clone(projects),
+		IsHuman:  false,
 	}
 }
 
@@ -488,6 +503,14 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 		return e.evalReadDiscover(p, action, res, policyRuleMatched)
 
 	case ActionRoadmapSync, ActionDocSync:
+		if p.Kind == PrincipalConsumer {
+			return RuleMatch{
+				ID:     "default:consumer-no-sync",
+				Origin: "default",
+				Effect: EffectDeny,
+				Reason: fmt.Sprintf("named consumers may not %s", action),
+			}, true
+		}
 		if isHubLevelPrincipal(p) || principalOwnsProject(p, res.Project) {
 			return RuleMatch{
 				ID:     "default:" + action,
@@ -684,7 +707,7 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 }
 
 func (e *Engine) evalReadDiscover(p Principal, action string, res Resource, policyRuleMatched bool) (RuleMatch, bool) {
-	if isHubLevelPrincipal(p) {
+	if isHubLevelPrincipal(p) || (p.Kind == PrincipalConsumer && p.ScopeProject == "" && len(p.Projects) == 0) {
 		return RuleMatch{
 			ID:     "default:" + action,
 			Origin: "default",

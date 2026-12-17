@@ -59,27 +59,29 @@ type Options struct {
 
 // Server exposes the flapboard HTTP/SSE API and embedded read-only Web UI.
 type Server struct {
-	hub            *hub.Hub
-	prFetcher      hub.PRFetcher
-	opts           Options
-	ghProbe        ghProbeCache
-	tokens         []config.ResolvedToken
-	tokenValues    []string
-	hostAllowlist  *config.HostAllowlist
-	web            *web.Renderer
-	webCSP         string
-	mux            *http.ServeMux
-	logger         *slog.Logger
-	slowThreshold  time.Duration
-	bootID         string
-	humanToken     string
-	humanCodesMu   sync.Mutex
-	humanCodes     map[string]time.Time
-	humanClock     func() time.Time
-	devBus         *pubsub.PubSub[string, string]
-	devWatchCancel context.CancelFunc
-	devWatchDone   chan struct{}
-	closeOnce      sync.Once
+	hub           *hub.Hub
+	prFetcher     hub.PRFetcher
+	opts          Options
+	ghProbe       ghProbeCache
+	tokens        []config.ResolvedToken
+	tokenValues   []string
+	hostAllowlist *config.HostAllowlist
+	web           *web.Renderer
+	webCSP        string
+	mux           *http.ServeMux
+	logger        *slog.Logger
+	slowThreshold time.Duration
+	bootID        string
+	humanToken    string
+	humanCodesMu  sync.Mutex
+	humanCodes    map[string]time.Time
+	// humanCodeConsumers maps a minted consumer link code to its principal name.
+	humanCodeConsumers map[string]string
+	humanClock         func() time.Time
+	devBus             *pubsub.PubSub[string, string]
+	devWatchCancel     context.CancelFunc
+	devWatchDone       chan struct{}
+	closeOnce          sync.Once
 }
 
 // New constructs a Server bound to h.
@@ -2234,7 +2236,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		DependsOnRefs:      dependsOnRefs,
 		BlocksRefs:         blocksRefs,
 		GitHubStatus:       &ghStatus,
-		HumanAuthenticated: s.hasValidHumanSession(r),
+		HumanAuthenticated: s.hasAdminHumanSession(r),
 		HumanAuthOrigin:    requestOrigin(r),
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -2411,6 +2413,11 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	totalStart := time.Now()
 	tDB := time.Now()
 
+	// Scoped readers (named consumers, scoped tokens) see only comments, tickets, proposals,
+	// PR actions, and project counts within their allowed projects and boundaries.
+	gate := s.newWebReadGateForRequest(r)
+	visible := s.webVisibleProjects(gate)
+
 	outboxComments, err := s.hub.ListOutboxComments("")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -2422,7 +2429,7 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	summaryBySlug := make(map[string]model.ProjectSummary, len(allSummaries))
 	for _, ps := range allSummaries {
 		summaryBySlug[ps.Slug] = ps
-		if ps.EffectiveType() != model.BoardTypeExternal {
+		if ps.EffectiveType() != model.BoardTypeExternal && slices.Contains(visible, ps.Slug) {
 			managedSummaries = append(managedSummaries, ps)
 		}
 	}
@@ -2433,12 +2440,13 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 		tk, ok := ticketCache[c.TicketID]
 		if !ok {
 			loaded, _, gerr := s.hub.GetTicket(c.TicketID, "")
-			if gerr != nil {
+			if gerr != nil || !gate.allowsTicket(loaded) {
 				continue
 			}
 			tk = loaded
 			ticketCache[c.TicketID] = tk
 		}
+		c = gate.sanitizeComment(c)
 		var repo string
 		var meta map[string]string
 		if ps, ok := summaryBySlug[tk.Project]; ok {
@@ -2482,6 +2490,9 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	var quarantinedItems, buildApprovalItems, skipOutboxItems []web.OutboxGateTicket
 	if allTickets, lerr := s.hub.ListTickets(index.ListFilter{Limit: 200}); lerr == nil {
 		for _, tk := range allTickets {
+			if !gate.allowsTicket(tk) {
+				continue
+			}
 			var repo string
 			var meta map[string]string
 			if ps, ok := summaryBySlug[tk.Project]; ok {
@@ -2526,6 +2537,9 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	rawProposals, _ := s.hub.ListPolicyProposals(model.PolicyProposalPending)
 	proposals := make([]web.OutboxProposalItem, 0, len(rawProposals))
 	for _, p := range rawProposals {
+		if !gate.proposalReadable(p.Project) {
+			continue
+		}
 		var changesJSON string
 		if len(p.Changes) > 0 {
 			if b, jerr := json.MarshalIndent(p.Changes, "", "  "); jerr == nil {
@@ -2539,11 +2553,16 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	totalPending := len(items) + len(quarantinedItems) + len(buildApprovalItems) + len(skipOutboxItems) + len(proposals)
-	prActions := s.openPRActionCards("")
+	prActions := make([]web.PRActionCard, 0)
+	for _, card := range s.openPRActionCards("") {
+		if gate.ticketIDReadable(card.TicketID) {
+			prActions = append(prActions, card)
+		}
+	}
 	totalPending += len(prActions)
 
-	outgoingCounts, _ := s.hub.OutgoingCounts()
-	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
+	outgoingCounts, _ := s.hub.OutgoingCountsForProjects(visible)
+	activeSurveyCount, _ := s.hub.ActiveSurveyCountForProjects(visible)
 	sidebar, _ := s.web.BuildSidebar(managedSummaries, outgoingCounts, "")
 	sidebar.OutboxActive = true
 	sidebar.OutboxCount = len(items)
@@ -2780,7 +2799,7 @@ func (s *Server) handleUpstreamTicket(w http.ResponseWriter, r *http.Request) {
 	if approvedBy == "" {
 		approvedBy = hdrActor
 	}
-	if approvedBy == "" && s.hasValidHumanSession(r) {
+	if approvedBy == "" && s.hasAdminHumanSession(r) {
 		approvedBy = "human:browser"
 	}
 	if approvedBy == "" {
@@ -3594,6 +3613,6 @@ func requestOrigin(r *http.Request) string {
 }
 
 func (s *Server) applyHumanAuthSidebar(sb *web.SidebarData, r *http.Request) {
-	sb.HumanAuthenticated = s.hasValidHumanSession(r)
+	sb.HumanAuthenticated = s.hasAdminHumanSession(r)
 	sb.HumanAuthOrigin = requestOrigin(r)
 }

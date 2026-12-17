@@ -348,6 +348,61 @@ type WebAuthConfig struct {
 	CookieName            string   `yaml:"cookie_name,omitempty"`
 	TrustTailscaleHeader  bool     `yaml:"trust_tailscale_header,omitempty"`
 	TailscaleAllowedUsers []string `yaml:"tailscale_allowed_users,omitempty"`
+	// Consumers are named human principals that sign in with a host-minted
+	// browser link. They never hold server admin privileges.
+	Consumers []ConsumerConfig `yaml:"consumers,omitempty"`
+}
+
+// ConsumerConfig declares one named human consumer (for example "hayley").
+// Name is the normalized slug used as principal "human:<name>". Projects and
+// Boundaries are optional allowlists; both empty means every hub project.
+type ConsumerConfig struct {
+	Name       string   `yaml:"name"`
+	Projects   []string `yaml:"projects,omitempty"`
+	Boundaries []string `yaml:"boundaries,omitempty"`
+}
+
+var consumerNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// NormalizeConsumers validates web_auth.consumers: names are lowercased slugs,
+// unique, and never contain '.'. Projects and boundaries are trimmed and lowercased.
+func NormalizeConsumers(in []ConsumerConfig) ([]ConsumerConfig, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]ConsumerConfig, 0, len(in))
+	for _, c := range in {
+		name := strings.ToLower(strings.TrimSpace(c.Name))
+		if !consumerNameRe.MatchString(name) {
+			return nil, fmt.Errorf("web_auth.consumers: invalid consumer name %q (want [a-z0-9][a-z0-9_-]*)", c.Name)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("web_auth.consumers: duplicate consumer name %q", name)
+		}
+		seen[name] = true
+		out = append(out, ConsumerConfig{
+			Name:       name,
+			Projects:   lowerTrimList(c.Projects),
+			Boundaries: lowerTrimList(c.Boundaries),
+		})
+	}
+	return out, nil
+}
+
+// NormalizeConsumersNameValid reports whether name is a valid consumer slug.
+func NormalizeConsumersNameValid(name string) bool {
+	return consumerNameRe.MatchString(name)
+}
+
+func lowerTrimList(in []string) []string {
+	var out []string
+	for _, v := range in {
+		if v = strings.ToLower(strings.TrimSpace(v)); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // EffectiveCookieName returns the configured login cookie name or DefaultWebAuthCookieName.
@@ -774,6 +829,11 @@ func Load(configPath string) (*Config, error) {
 		}
 		cfg.WebAuth.TailscaleAllowedUsers = cleaned
 	}
+	consumers, err := NormalizeConsumers(cfg.WebAuth.Consumers)
+	if err != nil {
+		return nil, err
+	}
+	cfg.WebAuth.Consumers = consumers
 	if cfg.BindAddr == "" {
 		cfg.BindAddr = cfg.EffectiveBindAddrs()[0]
 	}

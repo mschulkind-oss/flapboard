@@ -57,10 +57,45 @@ func (s *Server) principalFromRequest(r *http.Request) policy.Principal {
 			return policy.PrincipalFromToken(tok, trustedScope)
 		}
 	}
-	if s.hasValidHumanSession(r) {
-		return policy.HumanPrincipal()
+	if sess, ok := s.humanSessionFromRequest(r); ok {
+		if sess.consumer == "" {
+			return policy.HumanPrincipal()
+		}
+		p, _ := s.consumerReadPrincipal(sess.consumer)
+		return p
 	}
 	return policy.AnonymousPrincipal()
+}
+
+// consumerReadPrincipal resolves a named consumer session to its principal and
+// explicit bound projects. An unscoped consumer returns nil bound (all hub
+// projects). A scoped consumer whose allowlist matches nothing fails closed.
+func (s *Server) consumerReadPrincipal(name string) (policy.Principal, []string) {
+	cc, ok := s.configuredConsumer(name)
+	if !ok {
+		return policy.AnonymousPrincipal(), []string{}
+	}
+	if len(cc.Projects) == 0 && len(cc.Boundaries) == 0 {
+		return policy.ConsumerHumanPrincipal(name, nil), nil
+	}
+	bound := slices.Clone(cc.Projects)
+	if len(cc.Boundaries) > 0 && s.hub != nil {
+		summaries, err := s.hub.ListProjectSummaries()
+		if err == nil {
+			for _, ps := range summaries {
+				if slices.Contains(cc.Boundaries, ps.EffectiveBoundary()) && !slices.Contains(bound, ps.Slug) {
+					bound = append(bound, ps.Slug)
+				}
+			}
+		}
+	}
+	if len(bound) == 0 {
+		return policy.AnonymousPrincipal(), []string{}
+	}
+	if bound == nil {
+		bound = []string{}
+	}
+	return policy.ConsumerHumanPrincipal(name, bound), bound
 }
 
 func (s *Server) requireAuthOrHumanSession(next http.Handler) http.Handler {
@@ -252,7 +287,19 @@ func (s *Server) apiReadContext(r *http.Request) (policy.Principal, []string) {
 		return policy.AnonymousPrincipal(), nil
 	}
 
-	if s.hasValidHumanSession(r) {
+	if sess, ok := s.humanSessionFromRequest(r); ok {
+		if sess.consumer != "" {
+			p, bound := s.consumerReadPrincipal(sess.consumer)
+			if trustedScope != "" {
+				if bound != nil && !slices.Contains(bound, trustedScope) {
+					return policy.AnonymousPrincipal(), []string{}
+				}
+				p.ScopeProject = trustedScope
+				p.Projects = []string{trustedScope}
+				return p, []string{trustedScope}
+			}
+			return p, bound
+		}
 		p := policy.HumanPrincipal()
 		if trustedScope != "" {
 			p.ScopeProject = trustedScope
@@ -293,7 +340,19 @@ func (s *Server) webReadContext(r *http.Request) (policy.Principal, []string) {
 	}
 
 	// 3. Valid host human session cookie.
-	if s.hasValidHumanSession(r) {
+	if sess, ok := s.humanSessionFromRequest(r); ok {
+		if sess.consumer != "" {
+			p, bound := s.consumerReadPrincipal(sess.consumer)
+			if trustedScope != "" {
+				if bound != nil && !slices.Contains(bound, trustedScope) {
+					return policy.AnonymousPrincipal(), []string{}
+				}
+				p.ScopeProject = trustedScope
+				p.Projects = []string{trustedScope}
+				return p, []string{trustedScope}
+			}
+			return p, bound
+		}
 		p := policy.HumanPrincipal()
 		if trustedScope != "" {
 			p.ScopeProject = trustedScope
@@ -575,6 +634,16 @@ func (g *readGate) allowsTicket(t model.Ticket) bool {
 		Action:    policy.ActionTicketRead,
 		Resource:  g.ticketResource(t),
 	}).Allowed
+}
+
+// proposalReadable reports whether a pending policy proposal may be listed to this reader.
+// Project-scoped proposals follow project discovery; hub-level proposals (no project) are
+// withheld from named consumers, who are not hub-level principals.
+func (g *readGate) proposalReadable(project string) bool {
+	if project == "" {
+		return g.principal.Kind != policy.PrincipalConsumer
+	}
+	return g.allowsProjectDiscover(project)
 }
 
 // ticketIDReadable reports whether the ticket named by id (canonical, slugged, or moved-from alias)

@@ -24,6 +24,8 @@ const (
 	humanSessionMaxAge     = time.Duration(humanSessionMaxAgeSecs) * time.Second
 	humanCodeTTL           = 2 * time.Minute
 	humanCookieVersion     = "v1"
+	// humanConsumerCookieVersion marks a named consumer cookie: v2.<unix>.<name>.<hmac>.
+	humanConsumerCookieVersion = "v2"
 )
 
 func initHumanToken(opts Options) (string, error) {
@@ -65,56 +67,133 @@ func (s *Server) now() time.Time {
 	return time.Now()
 }
 
-func (s *Server) signHumanSessionCookie(issuedAt time.Time) string {
-	payload := fmt.Sprintf("%s.%d", humanCookieVersion, issuedAt.Unix())
-	mac := hmac.New(sha256.New, []byte(s.humanToken))
-	_, _ = mac.Write([]byte(payload))
-	sig := hex.EncodeToString(mac.Sum(nil))
-	return payload + "." + sig
+// humanSession identifies the caller behind a verified human browser cookie.
+// consumer is empty for the host administrator (v1 cookie) and the configured
+// consumer name for a named consumer (v2 cookie).
+type humanSession struct {
+	consumer string
 }
 
-func (s *Server) verifyHumanSessionValue(raw string, now time.Time) bool {
+func (s *Server) humanSignature(payload string) string {
+	mac := hmac.New(sha256.New, []byte(s.humanToken))
+	_, _ = mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// signHumanSessionCookie signs the host-admin v1 cookie.
+func (s *Server) signHumanSessionCookie(issuedAt time.Time) string {
+	payload := fmt.Sprintf("%s.%d", humanCookieVersion, issuedAt.Unix())
+	return payload + "." + s.humanSignature(payload)
+}
+
+// signConsumerSessionCookie signs a named consumer v2 cookie.
+func (s *Server) signConsumerSessionCookie(name string, issuedAt time.Time) string {
+	payload := fmt.Sprintf("%s.%d.%s", humanConsumerCookieVersion, issuedAt.Unix(), name)
+	return payload + "." + s.humanSignature(payload)
+}
+
+// configuredConsumer returns the configured consumer with the given normalized name.
+func (s *Server) configuredConsumer(name string) (config.ConsumerConfig, bool) {
+	if s.hub == nil {
+		return config.ConsumerConfig{}, false
+	}
+	cfg := s.hub.Config()
+	if cfg == nil {
+		return config.ConsumerConfig{}, false
+	}
+	for _, c := range cfg.WebAuth.Consumers {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return config.ConsumerConfig{}, false
+}
+
+// verifyHumanSessionValue verifies a v1 host-admin or v2 consumer cookie value.
+// A v2 cookie fails closed when its name is no longer configured.
+func (s *Server) verifyHumanSessionValue(raw string, now time.Time) (humanSession, bool) {
 	if s.humanToken == "" || raw == "" {
-		return false
+		return humanSession{}, false
 	}
 	parts := strings.Split(raw, ".")
-	if len(parts) != 3 || parts[0] != humanCookieVersion {
-		return false
+	var payload, unixPart, name, sig string
+	switch {
+	case len(parts) == 3 && parts[0] == humanCookieVersion:
+		unixPart, sig = parts[1], parts[2]
+		payload = parts[0] + "." + parts[1]
+	case len(parts) == 4 && parts[0] == humanConsumerCookieVersion:
+		unixPart, name, sig = parts[1], parts[2], parts[3]
+		payload = parts[0] + "." + parts[1] + "." + parts[2]
+		if _, ok := s.configuredConsumer(name); !ok {
+			return humanSession{}, false
+		}
+	default:
+		return humanSession{}, false
 	}
-	unixSec, err := strconv.ParseInt(parts[1], 10, 64)
+	unixSec, err := strconv.ParseInt(unixPart, 10, 64)
 	if err != nil || unixSec <= 0 {
-		return false
+		return humanSession{}, false
 	}
 	issuedAt := time.Unix(unixSec, 0)
 	if issuedAt.After(now.Add(5 * time.Minute)) {
-		return false
+		return humanSession{}, false
 	}
 	if now.Sub(issuedAt) > humanSessionMaxAge {
-		return false
+		return humanSession{}, false
 	}
-	sigBytes, err := hex.DecodeString(parts[2])
+	sigBytes, err := hex.DecodeString(sig)
 	if err != nil || len(sigBytes) != sha256.Size {
-		return false
+		return humanSession{}, false
 	}
-	payload := parts[0] + "." + parts[1]
-	mac := hmac.New(sha256.New, []byte(s.humanToken))
-	_, _ = mac.Write([]byte(payload))
-	expected := mac.Sum(nil)
-	return hmac.Equal(sigBytes, expected)
+	expected, _ := hex.DecodeString(s.humanSignature(payload))
+	if !hmac.Equal(sigBytes, expected) {
+		return humanSession{}, false
+	}
+	return humanSession{consumer: name}, true
 }
 
-func (s *Server) hasValidHumanSession(r *http.Request) bool {
+// humanSessionFromRequest returns the verified human session behind the cookie.
+func (s *Server) humanSessionFromRequest(r *http.Request) (humanSession, bool) {
 	c, err := r.Cookie(humanSessionCookieName)
 	if err != nil {
-		return false
+		return humanSession{}, false
 	}
 	return s.verifyHumanSessionValue(strings.TrimSpace(c.Value), s.now())
 }
 
+// hasValidHumanSession accepts a valid host-admin (v1) or named consumer (v2)
+// cookie. It grants shared read access only; approvals need hasAdminHumanSession.
+func (s *Server) hasValidHumanSession(r *http.Request) bool {
+	_, ok := s.humanSessionFromRequest(r)
+	return ok
+}
+
+// hasAdminHumanSession accepts only the host-admin v1 cookie.
+func (s *Server) hasAdminHumanSession(r *http.Request) bool {
+	sess, ok := s.humanSessionFromRequest(r)
+	return ok && sess.consumer == ""
+}
+
+// setHumanSessionCookie refreshes the caller's existing session identity: a v2
+// consumer cookie stays v2 for the same name, and a v1 cookie stays v1.
 func (s *Server) setHumanSessionCookie(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.humanSessionFromRequest(r)
+	if ok && sess.consumer != "" {
+		s.writeHumanSessionCookie(w, r, s.signConsumerSessionCookie(sess.consumer, s.now()))
+		return
+	}
+	s.writeHumanSessionCookie(w, r, s.signHumanSessionCookie(s.now()))
+}
+
+// setConsumerSessionCookie sets a v2 cookie for a redeemed consumer link.
+func (s *Server) setConsumerSessionCookie(w http.ResponseWriter, r *http.Request, name string) {
+	s.writeHumanSessionCookie(w, r, s.signConsumerSessionCookie(name, s.now()))
+}
+
+func (s *Server) writeHumanSessionCookie(w http.ResponseWriter, r *http.Request, value string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     humanSessionCookieName,
-		Value:    s.signHumanSessionCookie(s.now()),
+		Value:    value,
 		Path:     "/",
 		MaxAge:   humanSessionMaxAgeSecs,
 		HttpOnly: true,
@@ -134,6 +213,21 @@ func (s *Server) handleCreateHumanCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Optional ?principal=<name> (or human:<name>) mints a named consumer link.
+	consumer := ""
+	if raw := strings.TrimSpace(r.URL.Query().Get("principal")); raw != "" {
+		name := strings.ToLower(strings.TrimPrefix(strings.ToLower(raw), "human:"))
+		if !consumerNameValid(name) {
+			writeError(w, http.StatusBadRequest, "invalid_principal", "principal must be a human:<name> slug ([a-z0-9][a-z0-9_-]*)")
+			return
+		}
+		if _, ok := s.configuredConsumer(name); !ok {
+			writeError(w, http.StatusNotFound, "unknown_principal", "principal "+name+" is not configured in web_auth.consumers")
+			return
+		}
+		consumer = name
+	}
+
 	code, err := randomHexToken(32)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
@@ -146,19 +240,30 @@ func (s *Server) handleCreateHumanCode(w http.ResponseWriter, r *http.Request) {
 	if s.humanCodes == nil {
 		s.humanCodes = make(map[string]time.Time)
 	}
+	if s.humanCodeConsumers == nil {
+		s.humanCodeConsumers = make(map[string]string)
+	}
 	for k, exp := range s.humanCodes {
 		if !now.Before(exp) {
 			delete(s.humanCodes, k)
+			delete(s.humanCodeConsumers, k)
 		}
 	}
 	s.humanCodes[code] = expiresAt
+	if consumer != "" {
+		s.humanCodeConsumers[code] = consumer
+	}
 	s.humanCodesMu.Unlock()
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	body := map[string]any{
 		"code":       code,
 		"url":        "/auth/human?code=" + url.QueryEscape(code),
 		"expires_at": expiresAt.UTC().Format(time.RFC3339),
-	})
+	}
+	if consumer != "" {
+		body["principal"] = "human:" + consumer
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func isPrefetchRequest(r *http.Request) bool {
@@ -198,8 +303,10 @@ func (s *Server) handleHumanCodeExchange(w http.ResponseWriter, r *http.Request)
 
 	s.humanCodesMu.Lock()
 	exp, ok := s.humanCodes[code]
+	consumer := s.humanCodeConsumers[code]
 	if ok {
 		delete(s.humanCodes, code)
+		delete(s.humanCodeConsumers, code)
 	}
 	s.humanCodesMu.Unlock()
 
@@ -214,9 +321,19 @@ func (s *Server) handleHumanCodeExchange(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	s.setHumanSessionCookie(w, r)
+	if consumer != "" {
+		s.setConsumerSessionCookie(w, r, consumer)
+	} else {
+		// A redeemed host-admin link always issues a fresh v1 host-admin cookie,
+		// even when the browser already carries a v2 consumer cookie.
+		s.writeHumanSessionCookie(w, r, s.signHumanSessionCookie(s.now()))
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, "/outbox", http.StatusSeeOther)
+}
+
+func consumerNameValid(name string) bool {
+	return config.NormalizeConsumersNameValid(name)
 }
 
 func writeHumanAuthCodeError(w http.ResponseWriter, r *http.Request, msg string) {
@@ -301,7 +418,7 @@ func writeHumanApprovalRequired(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireHumanApproval(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.hasValidHumanSession(r) {
+		if !s.hasAdminHumanSession(r) {
 			writeHumanApprovalRequired(w, r)
 			return
 		}

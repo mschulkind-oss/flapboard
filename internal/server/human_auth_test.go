@@ -558,7 +558,7 @@ func FuzzHumanSessionCookie(f *testing.F) {
 	f.Add(valid + "x")
 
 	f.Fuzz(func(t *testing.T, raw string) {
-		ok := srv.verifyHumanSessionValue(raw, now)
+		_, ok := srv.verifyHumanSessionValue(raw, now)
 		if ok && raw != valid {
 			// Any other valid string must have a valid v1.<ts>.<hmac> for this token.
 			parts := strings.Split(raw, ".")
