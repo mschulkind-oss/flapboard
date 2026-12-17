@@ -1030,3 +1030,82 @@ func TestRenderMarkdown_ExternalImages(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderRoadmapShowsEntriesDocsAndSeparateStatus(t *testing.T) {
+	r := NewRenderer(false, "")
+	old := time.Now().UTC().AddDate(0, 0, -400)
+	verifiedAt := time.Date(2026, 12, 10, 9, 30, 0, 0, time.UTC)
+	data := RoadmapData{
+		Sidebar: SidebarData{SelectedProj: "alpha"},
+		Sections: []RoadmapSection{
+			{
+				Slug: "alpha", DisplayName: "Alpha",
+				PublishedAt: old, ContentHash: "sha256:abc123",
+				Verification: RoadmapVerification{},
+				Entries: []RoadmapEntryView{{
+					Title: "Ship scoped docs", RepoKey: "docs/design/scoped.md", Visibility: "public",
+					Status: "now", TicketID: "ALPHA-7",
+				}, {
+					Title: "Private plan", RepoKey: "plan-x", Visibility: "private",
+				}},
+				Docs: []RoadmapDocView{{RepoPath: "docs/design/scoped.md", Title: "Scoped docs", Visibility: "public"}},
+			},
+			{
+				Slug: "beta", DisplayName: "Beta", PublishedAt: old, ContentHash: "sha256:def",
+				Verification: RoadmapVerification{Status: "verified", VerifiedAt: verifiedAt},
+				Entries:      []RoadmapEntryView{{Title: "Beta item", RepoKey: "b", Visibility: "public"}},
+			},
+			{
+				Slug: "gamma", DisplayName: "Gamma", PublishedAt: old, ContentHash: "sha256:ghi",
+				Verification: RoadmapVerification{Status: "failed", Reason: "source became private"},
+				Entries:      []RoadmapEntryView{{Title: "Gamma item", RepoKey: "g", Visibility: "public"}},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	if err := r.RenderRoadmap(&buf, data); err != nil {
+		t.Fatalf("RenderRoadmap: %v", err)
+	}
+	out := buf.String()
+	mustContain := []string{
+		"Ship scoped docs", `href="/tickets/ALPHA-7"`, "docs/design/scoped.md", "Scoped docs",
+		"sha256:abc123", "verify-unrecorded", "Verification unrecorded",
+		"Verified", verifiedAt.Format("2006-01-02 15:04 UTC"), "verify-verified",
+		"verify-failed", "source became private",
+		"pill-visibility-private",
+	}
+	for _, want := range mustContain {
+		if !strings.Contains(out, want) {
+			t.Fatalf("roadmap output missing %q", want)
+		}
+	}
+	// Failure warning appears only for the failed section, never from age of publication.
+	if n := strings.Count(out, "verify-warning"); n != 1 {
+		t.Fatalf("verification warning count = %d, want exactly 1 (failed section only)", n)
+	}
+	for _, banned := range []string{"stale", "Stale", "Out of date", "outdated"} {
+		if strings.Contains(out, banned) {
+			t.Fatalf("roadmap output derived staleness from age: found %q", banned)
+		}
+	}
+}
+
+func TestRenderRoadmapNormalizesUnverifiedStatus(t *testing.T) {
+	r := NewRenderer(false, "")
+	for _, status := range []string{"", "unverified"} {
+		var buf bytes.Buffer
+		data := RoadmapData{Sections: []RoadmapSection{{
+			Slug: "alpha", DisplayName: "Alpha", Verification: RoadmapVerification{Status: status},
+		}}}
+		if err := r.RenderRoadmap(&buf, data); err != nil {
+			t.Fatalf("RenderRoadmap(%q): %v", status, err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "Verification unrecorded") || strings.Contains(out, "verify-warning") {
+			t.Fatalf("status %q: want unrecorded without warning", status)
+		}
+		if strings.Contains(out, "Verified ") {
+			t.Fatalf("status %q fabricated a verified timestamp", status)
+		}
+	}
+}

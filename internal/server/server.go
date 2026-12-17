@@ -30,6 +30,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 	"github.com/mschulkind-oss/flapboard/internal/web"
@@ -320,6 +321,8 @@ func (s *Server) registerRoutes() {
 		protectedWebRoute("GET /{$}", s.handleWebBoard, false)
 		protectedWebRoute("GET /surveys", s.handleWebSurveys, false)
 		protectedWebRoute("GET /outbox", s.handleWebOutbox, false)
+		protectedWebRoute("GET /roadmap", s.handleWebRoadmap, false)
+		protectedWebRoute("GET /projects/{slug}/roadmap", s.handleWebRoadmap, false)
 		humanGatedWebRoute("POST /ui/outbox/{ticket}/{cid}/approve", s.handleWebOutboxApprove)
 		humanGatedWebRoute("POST /ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject)
 		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/admit", s.handleWebOutboxAdmit)
@@ -1941,6 +1944,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	sidebar, bySlug := s.web.BuildSidebar(managedSummaries, outgoingCounts, proj)
 	sidebar.ActiveSurveyCount = len(activeSurveyTickets)
 	sidebar.OutboxCount = s.outboxCountFor(visible)
+	sidebar.RoadmapCount = s.roadmapReadableCount(gate, visible)
 	s.applyHumanAuthSidebar(&sidebar, r)
 	extSummary, _ := s.hub.ExternalSummaryForProjects(visible)
 	projects, _ := s.hub.ListProjects()
@@ -3615,4 +3619,122 @@ func requestOrigin(r *http.Request) string {
 func (s *Server) applyHumanAuthSidebar(sb *web.SidebarData, r *http.Request) {
 	sb.HumanAuthenticated = s.hasAdminHumanSession(r)
 	sb.HumanAuthOrigin = requestOrigin(r)
+}
+
+// roadmapReadableCount counts roadmap entries the reader may see across the visible projects.
+// It uses the same per-item policy as the Roadmap tab, so sidebar counts never exceed the page.
+func (s *Server) roadmapReadableCount(gate *readGate, visible []string) int {
+	n := 0
+	for _, slug := range visible {
+		entries, err := s.hub.Index().ListRoadmapEntries(slug)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if gate.itemAllowed(policy.ActionRoadmapRead, slug, e.Visibility, e.AudienceTags) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// roadmapEntryView converts one synced entry into its readable page model. Ticket links are
+// emitted only when the reader may read the target ticket, so hidden tickets leave no trace.
+func (s *Server) roadmapEntryView(gate *readGate, e model.RoadmapEntry) web.RoadmapEntryView {
+	v := web.RoadmapEntryView{
+		Title:        e.Title,
+		RepoKey:      e.RepoKey,
+		Section:      e.Section,
+		Milestone:    e.Milestone,
+		Priority:     e.Priority,
+		Status:       e.Status,
+		Visibility:   model.NormalizeVisibility(e.Visibility),
+		NeedsRebind:  e.NeedsRebind,
+		AudienceTags: e.AudienceTags,
+	}
+	if id := strings.TrimSpace(e.MaterializedTicket); id != "" && gate.ticketIDReadable(id) {
+		v.TicketID = id
+	}
+	for _, id := range e.OriginatingTickets {
+		id = strings.TrimSpace(id)
+		if id != "" && gate.ticketIDReadable(id) {
+			v.OriginatingTicketIDs = append(v.OriginatingTicketIDs, id)
+		}
+	}
+	return v
+}
+
+// handleWebRoadmap serves GET /roadmap (all visible lines) and GET /projects/{slug}/roadmap.
+// Disallowed and missing projects share one 404, and hidden entries, docs, and tickets are omitted.
+func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
+	gate := s.newWebReadGateForRequest(r)
+	visible := s.webVisibleProjects(gate)
+	selected := normalizeAPISlug(r.PathValue("slug"))
+	if selected != "" && !slices.Contains(visible, selected) {
+		http.NotFound(w, r)
+		return
+	}
+	scope := visible
+	if selected != "" {
+		scope = []string{selected}
+	}
+
+	allSummaries, _ := s.hub.ListProjectSummaries()
+	displayName := map[string]string{}
+	managed := make([]model.ProjectSummary, 0, len(allSummaries))
+	for _, ps := range allSummaries {
+		if !slices.Contains(visible, ps.Slug) || ps.EffectiveType() == model.BoardTypeExternal {
+			continue
+		}
+		managed = append(managed, ps)
+		displayName[ps.Slug] = ps.DisplayName
+	}
+	sidebar, _ := s.web.BuildSidebar(managed, nil, selected)
+	sidebar.RoadmapActive = true
+	sidebar.RoadmapCount = s.roadmapReadableCount(gate, visible)
+	s.applyHumanAuthSidebar(&sidebar, r)
+
+	data := web.RoadmapData{Sidebar: sidebar, ProjectSlug: selected}
+	for _, slug := range scope {
+		entries, err := s.hub.Index().ListRoadmapEntries(slug)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		sec := web.RoadmapSection{Slug: slug, DisplayName: displayName[slug]}
+		if sec.DisplayName == "" {
+			sec.DisplayName = slug
+		}
+		for _, e := range entries {
+			if gate.itemAllowed(policy.ActionRoadmapRead, slug, e.Visibility, e.AudienceTags) {
+				sec.Entries = append(sec.Entries, s.roadmapEntryView(gate, e))
+			}
+		}
+		if docs, err := s.hub.Index().ListProjectDocs(slug); err == nil {
+			for _, d := range docs {
+				if gate.itemAllowed(policy.ActionDocRead, slug, d.Visibility, d.AudienceTags) {
+					sec.Docs = append(sec.Docs, web.RoadmapDocView{RepoPath: d.RepoPath, Title: d.Title, Visibility: model.NormalizeVisibility(d.Visibility)})
+				}
+			}
+		}
+		if hash, syncedAt, err := s.hub.Index().GetSnapshotHash(slug, "roadmap"); err == nil {
+			sec.ContentHash = hash
+			sec.PublishedAt = syncedAt
+		}
+		// Verification is a separate hub-side record that is not yet persisted; until it exists every
+		// line is reported as unrecorded. Publication age never implies a verification result.
+		sec.Verification = web.RoadmapVerification{}
+		// The aggregate page omits lines with nothing readable to show; a named line is always shown.
+		if selected == "" && len(sec.Entries) == 0 && len(sec.Docs) == 0 && sec.ContentHash == "" {
+			continue
+		}
+		data.Sections = append(data.Sections, sec)
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.web.RenderRoadmap(w, data); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
 }

@@ -89,6 +89,14 @@
             <span class="io-pill io-survey{{if gt .Sidebar.ActiveSurveyCount 0}} active{{end}}" title="{{.Sidebar.ActiveSurveyCount}} active fleet surveys">{{.Sidebar.ActiveSurveyCount}} active</span>
           </span>
         </a>
+        <a href="/roadmap" class="nav-item{{if .Sidebar.RoadmapActive}} active{{end}}">
+          <span class="nav-name-row">
+            <span class="nav-name">Roadmap &amp; Docs</span>
+          </span>
+          <span class="nav-io">
+            <span class="io-pill io-roadmap{{if gt .Sidebar.RoadmapCount 0}} active{{end}}" title="{{.Sidebar.RoadmapCount}} roadmap entries you can read">{{.Sidebar.RoadmapCount}} entries</span>
+          </span>
+        </a>
         <a href="/outbox" class="nav-item{{if .Sidebar.OutboxActive}} active{{end}}">
           <span class="nav-name-row">
             <svg class="nav-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 8.5l12-6-4.5 11.5-2.2-4.3L2 8.5z"/></svg>

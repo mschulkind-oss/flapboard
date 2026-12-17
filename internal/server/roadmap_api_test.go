@@ -149,3 +149,114 @@ func TestCompartmentWebUIHidesDeniedProjects(t *testing.T) {
 		}
 	}
 }
+
+// TestWebRoadmapRoutesIsolation checks GET /roadmap and GET /projects/{slug}/roadmap: a
+// principal without access to beta gets the same 404 as for a missing project, and beta's
+// entries, titles, and slug never appear in the aggregate page or sidebar.
+func TestWebRoadmapRoutesIsolation(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-public", Title: "Beta public roadmap", Section: "Now", Visibility: "public"},
+		{RepoKey: "beta-secret", Title: "Zebra hidden plan", Section: "Now", Visibility: "private"},
+	}}); err != nil {
+		t.Fatalf("SyncRoadmap beta: %v", err)
+	}
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "alpha-public", Title: "Alpha public roadmap", Section: "Now", Visibility: "public"},
+	}}); err != nil {
+		t.Fatalf("SyncRoadmap alpha: %v", err)
+	}
+
+	// Alpha-bound token: disallowed project and missing project share one 404 body.
+	code, missing := getReadSurface(t, ts, "tok-alpha", "/projects/nosuch/roadmap")
+	if code != http.StatusNotFound {
+		t.Fatalf("missing project status = %d, want 404", code)
+	}
+	code, denied := getReadSurface(t, ts, "tok-alpha", "/projects/beta/roadmap")
+	if code != http.StatusNotFound || denied != missing {
+		t.Fatalf("disallowed project = %d %q, want uniform 404 %q", code, denied, missing)
+	}
+	code, body := getReadSurface(t, ts, "tok-alpha", "/roadmap")
+	if code != http.StatusOK {
+		t.Fatalf("GET /roadmap as alpha status = %d", code)
+	}
+	for _, leak := range []string{"Beta public roadmap", "Zebra hidden plan", "/projects/beta", "?project=beta"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("GET /roadmap as alpha leaked %q", leak)
+		}
+	}
+	if !strings.Contains(body, "Alpha public roadmap") {
+		t.Fatalf("GET /roadmap as alpha omitted its own public entry")
+	}
+	code, body = getReadSurface(t, ts, "tok-alpha", "/projects/alpha/roadmap")
+	if code != http.StatusOK || !strings.Contains(body, "Alpha public roadmap") {
+		t.Fatalf("GET /projects/alpha/roadmap as alpha = %d, want 200 with own entry", code)
+	}
+
+	// Multi-project token sees beta; its page must match the API's per-item visibility.
+	code, body = getReadSurface(t, ts, "tok-multi", "/projects/beta/roadmap")
+	if code != http.StatusOK || !strings.Contains(body, "Beta public roadmap") {
+		t.Fatalf("GET /projects/beta/roadmap as multi = %d, want 200 with public entry", code)
+	}
+	apiCode, apiBody := doReq(t, ts.Client(), "GET", ts.URL+"/v1/projects/beta/roadmap", "tok-multi", "", "", nil)
+	if apiCode != http.StatusOK {
+		t.Fatalf("API beta roadmap as multi = %d", apiCode)
+	}
+	apiShowsSecret := strings.Contains(string(apiBody), "Zebra hidden plan")
+	if strings.Contains(body, "Zebra hidden plan") != apiShowsSecret {
+		t.Fatalf("web and API disagree on private entry visibility (api shows=%v)", apiShowsSecret)
+	}
+}
+
+// TestWebRoadmapMaterializedLinkAndBoardSeparation checks that materialized roadmap tickets are
+// linked from the Roadmap tab but stay out of the default board.
+func TestWebRoadmapMaterializedLinkAndBoardSeparation(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "alpha-feature", Title: "Quokka roadmap feature", Section: "Now", Visibility: "public"},
+	}}); err != nil {
+		t.Fatalf("SyncRoadmap: %v", err)
+	}
+	tk, _, err := h.MaterializeRoadmapEntry(hub.MaterializeRoadmapInput{Project: "alpha", RepoKey: "alpha-feature", Actor: "test"})
+	if err != nil {
+		t.Fatalf("MaterializeRoadmapEntry: %v", err)
+	}
+	_, body := getReadSurface(t, ts, "tok-hub", "/projects/alpha/roadmap")
+	if !strings.Contains(body, `href="/tickets/`+tk.ID+`"`) {
+		t.Fatalf("roadmap tab missing materialized ticket link %s", tk.ID)
+	}
+	if !strings.Contains(body, "Quokka roadmap feature") {
+		t.Fatalf("roadmap tab missing synced entry title")
+	}
+	_, board := getReadSurface(t, ts, "tok-hub", "/?project=alpha")
+	if strings.Contains(board, tk.ID) {
+		t.Fatalf("kind:roadmap ticket %s leaked onto the default board", tk.ID)
+	}
+	_, all := getReadSurface(t, ts, "tok-hub", "/roadmap")
+	if !strings.Contains(all, "Roadmap") || !strings.Contains(all, "Quokka roadmap feature") {
+		t.Fatalf("aggregate /roadmap missing alpha entry")
+	}
+}
+
+// TestWebRoadmapOriginatingTicketsFiltered checks that originating ticket refs the reader cannot
+// read are omitted from the Roadmap tab, leaving no link or ID behind.
+func TestWebRoadmapOriginatingTicketsFiltered(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	hidden, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden origin", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket beta: %v", err)
+	}
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{
+		RepoKey: "alpha-origin", Title: "Origin entry", Section: "Now", Visibility: "public",
+		OriginatingTickets: []string{hidden.ID},
+	}}}); err != nil {
+		t.Fatalf("SyncRoadmap: %v", err)
+	}
+	code, body := getReadSurface(t, ts, "tok-alpha", "/projects/alpha/roadmap")
+	if code != http.StatusOK || !strings.Contains(body, "Origin entry") {
+		t.Fatalf("alpha roadmap = %d, want 200 with entry", code)
+	}
+	if strings.Contains(body, hidden.ID) {
+		t.Fatalf("roadmap leaked hidden originating ticket %s", hidden.ID)
+	}
+}

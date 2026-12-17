@@ -3627,3 +3627,17 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
 .outbox-clear p {
   margin: 0.4rem 0;
 }
+
+/* Roadmap & Docs tab */
+.roadmap-section { margin-bottom: 1.25rem; }
+.roadmap-section-head h2 { margin: 0 0 .35rem; font-size: 1.1rem; }
+.roadmap-publication { display: grid; grid-template-columns: max-content 1fr; gap: .15rem .75rem; margin: .25rem 0; font-size: .85rem; }
+.roadmap-publication dt { opacity: .7; }
+.roadmap-publication dd { margin: 0; }
+.roadmap-verify { margin: .5rem 0; font-size: .85rem; }
+.verify-unrecorded { opacity: .75; }
+.verify-verified { color: var(--ok, #3c9d5d); }
+.verify-failed { color: var(--warn, #c9482e); border-left: 3px solid currentColor; padding-left: .5rem; }
+.roadmap-entry-list, .roadmap-doc-list { list-style: none; padding: 0; margin: .25rem 0 .75rem; }
+.roadmap-entry, .roadmap-doc-list li { padding: .25rem 0; display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.roadmap-ref { opacity: .6; font-size: .8rem; }

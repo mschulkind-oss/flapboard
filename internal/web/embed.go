@@ -69,6 +69,8 @@ type SidebarData struct {
 	OutboxCount        int
 	SurveysActive      bool
 	OutboxActive       bool
+	RoadmapActive      bool
+	RoadmapCount       int
 	SelectedProj       string
 	VantageActive      bool
 	HumanAuthenticated bool
@@ -420,6 +422,59 @@ type SurveysData struct {
 	ReadOnly       bool
 }
 
+// RoadmapVerification is the hub-side verification record shown separately from publication.
+// Status is "" or "unverified" (no check recorded), "verified", or "failed". VerifiedAt and Reason
+// are rendered only when recorded; age of publication never implies verification failure.
+type RoadmapVerification struct {
+	Status     string
+	VerifiedAt time.Time
+	Reason     string
+}
+
+// RoadmapEntryView is one readable synced roadmap entry. TicketID is set only when the viewer may
+// read the materialized ticket, so a hidden ticket never produces a link.
+type RoadmapEntryView struct {
+	Title      string
+	RepoKey    string
+	Section    string
+	Milestone  string
+	Priority   string
+	Status     string
+	Visibility string
+	TicketID   string
+	// OriginatingTicketIDs lists source tickets the reader may read (already visibility-filtered).
+	OriginatingTicketIDs []string
+	NeedsRebind          bool
+	AudienceTags         []string
+}
+
+// RoadmapDocView is one readable entry in a project's docs index.
+type RoadmapDocView struct {
+	RepoPath   string
+	Title      string
+	Visibility string
+}
+
+// RoadmapSection groups one project's publication metadata, verification record, entries, and docs.
+type RoadmapSection struct {
+	Slug         string
+	DisplayName  string
+	PublishedAt  time.Time
+	ContentHash  string
+	Verification RoadmapVerification
+	Entries      []RoadmapEntryView
+	Docs         []RoadmapDocView
+}
+
+// RoadmapData is the template model for GET /roadmap and GET /projects/{slug}/roadmap.
+type RoadmapData struct {
+	Sidebar     SidebarData
+	ProjectSlug string
+	Sections    []RoadmapSection
+	DevMode     bool
+	ReadOnly    bool
+}
+
 // OutboxItem represents one pending or failed public comment in the Web UI Outbox.
 type OutboxItem struct {
 	Ticket        model.Ticket
@@ -727,13 +782,14 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 		opt(r)
 	}
 	if !r.devMode {
-		r.tmpls = make(map[string]*template.Template, 6)
+		r.tmpls = make(map[string]*template.Template, 7)
 		_, _ = r.loadTemplate("board.html")
 		_, _ = r.loadTemplate("ticket.html")
 		_, _ = r.loadTemplate("surveys.html")
 		_, _ = r.loadTemplate("external.html")
 		_, _ = r.loadTemplate("outbox.html")
 		_, _ = r.loadTemplate("feedback.html")
+		_, _ = r.loadTemplate("roadmap.html")
 	}
 	return r
 }
@@ -869,6 +925,17 @@ func (r *Renderer) RenderExternal(w io.Writer, data ExternalData) error {
 // RenderSurveys renders the Concourse /surveys directory page.
 func (r *Renderer) RenderSurveys(w io.Writer, data SurveysData) error {
 	tmpl, err := r.loadTemplate("surveys.html")
+	if err != nil {
+		return err
+	}
+	data.DevMode = r.devMode
+	data.ReadOnly = r.readOnly
+	return tmpl.Execute(w, &data)
+}
+
+// RenderRoadmap renders the Roadmap & Docs tab (GET /roadmap and GET /projects/{slug}/roadmap).
+func (r *Renderer) RenderRoadmap(w io.Writer, data RoadmapData) error {
+	tmpl, err := r.loadTemplate("roadmap.html")
 	if err != nil {
 		return err
 	}
