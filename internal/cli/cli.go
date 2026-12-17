@@ -3371,9 +3371,14 @@ func cmdUnwatch(args []string, stdout, stderr io.Writer) error {
 func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard watch [--for <project>] [--project <slug>] [--once] [--since <cursor>] [--json] [flags]")
+		fs.PrintDefaults()
+		_, _ = fmt.Fprintln(stderr, watchOnceResumeNote)
+	}
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
-	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'")
+	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'; when re-arming --once, pass the last event's '<epoch>:<seq>' here to avoid missing events between invocations")
 	afterSeqRaw := fs.String("after-seq", "", "skip attention items and events at or below this cursor '<epoch>:<seq>' or '<seq>' (prevents parallel ack/update + re-arm bounce)")
 	skipPending := fs.Bool("skip-pending", false, "with --for, skip attention.pending catch-up and wait for live events only")
 	once := fs.Bool("once", false, "exit after first matching event or pending attention item")
@@ -3495,6 +3500,8 @@ type watchConfig struct {
 	asJSON         bool
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
+	// idleTimeout bounds silence on the stream (keepalives included); 0 uses watchIdleTimeout.
+	idleTimeout time.Duration
 }
 
 func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
@@ -3509,7 +3516,11 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 	backoff := initialBackoff
 	lastCursor := strings.TrimSpace(cfg.since)
 	printed := false
-	httpClient := &http.Client{}
+	httpClient := newWatchHTTPClient()
+	readTimeout := cfg.idleTimeout
+	if readTimeout <= 0 {
+		readTimeout = watchIdleTimeout
+	}
 	var excluded map[string]struct{}
 	if len(cfg.excludeActors) > 0 {
 		excluded = make(map[string]struct{}, len(cfg.excludeActors))
@@ -3557,8 +3568,10 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 					aq.Set("after_seq", fmt.Sprintf("%d", cfg.afterSeq))
 				}
 			}
-			attReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.client.baseURL+"/v1/attention?"+aq.Encode(), nil)
+			attCtx, attWD := newIdleWatchdog(ctx, readTimeout)
+			attReq, err := http.NewRequestWithContext(attCtx, http.MethodGet, cfg.client.baseURL+"/v1/attention?"+aq.Encode(), nil)
 			if err != nil {
+				attWD.stop()
 				return err
 			}
 			if cfg.client.token != "" {
@@ -3566,6 +3579,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			}
 			attResp, err := httpClient.Do(attReq)
 			if err != nil {
+				attWD.stop()
 				if ctx.Err() != nil {
 					if cfg.once && !printed {
 						return ctx.Err()
@@ -3580,7 +3594,8 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 				}
 				continue
 			}
-			attBody, _ := io.ReadAll(attResp.Body)
+			attBody, _ := io.ReadAll(attWD.reader(attResp.Body))
+			attWD.stop()
 			_ = attResp.Body.Close()
 			if attResp.StatusCode >= 400 && attResp.StatusCode < 500 {
 				return fmt.Errorf("attention catch-up failed (%d): %s", attResp.StatusCode, strings.TrimSpace(string(attBody)))
@@ -3663,7 +3678,8 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 		if encoded := reqQuery.Encode(); encoded != "" {
 			endpoint += "?" + encoded
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		streamCtx, wd := newIdleWatchdog(ctx, readTimeout)
+		req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return err
 		}
@@ -3677,6 +3693,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 
 		resp, err := httpClient.Do(req)
 		if err != nil {
+			wd.stop()
 			if ctx.Err() != nil {
 				if cfg.once && !printed {
 					return ctx.Err()
@@ -3693,7 +3710,8 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(resp.Body)
+			b, _ := io.ReadAll(wd.reader(resp.Body))
+			wd.stop()
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 				return fmt.Errorf("watch failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(b)))
@@ -3707,7 +3725,11 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			continue
 		}
 
-		gotEvent := consumeSSEStream(resp.Body, cfg.asJSON, cfg.once, excluded, &lastCursor, &printed, stdout)
+		gotEvent := consumeSSEStream(wd.reader(resp.Body), cfg.asJSON, cfg.once, excluded, &lastCursor, &printed, stdout)
+		wd.stop()
+		if wd.fired.Load() && cfg.stderr != nil {
+			_, _ = fmt.Fprintf(cfg.stderr, "flapboard watch: no data from hub for %s (stream presumed dead); reconnecting from cursor %q\n", readTimeout, lastCursor)
+		}
 		_ = resp.Body.Close()
 		if cfg.once && printed {
 			return nil
