@@ -206,9 +206,47 @@ func computeSnapshotHash(v any) (string, error) {
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
+// resolveSidecarVisibility applies hub-side project.yaml sidecar rules to one
+// incoming item. An empty visibility is filled from the matching rule (or the
+// default, failing closed to private); an explicit visibility is preserved and
+// normalized so a permissive rule never widens it. Rule audience tags are
+// inherited whenever the incoming audience tags are empty, regardless of
+// visibility.
+func resolveSidecarVisibility(docs *model.ProjectDocsConfig, target, visibility string, audience []string) (string, []string) {
+	ruleVis, ruleAud := docs.EffectiveVisibilityForPath(target)
+	if strings.TrimSpace(visibility) == "" {
+		visibility = ruleVis
+	} else {
+		visibility = model.NormalizeVisibility(visibility)
+	}
+	if len(audience) == 0 {
+		audience = ruleAud
+	}
+	return visibility, audience
+}
+
+// applyRoadmapSidecar resolves hub-side sidecar visibility for every roadmap entry.
+// The rule target is the entry's doc path, falling back to its roadmap path.
+func applyRoadmapSidecar(docs *model.ProjectDocsConfig, entries []model.RoadmapEntry) []model.RoadmapEntry {
+	out := make([]model.RoadmapEntry, len(entries))
+	copy(out, entries)
+	for i := range out {
+		target := model.NormalizeRepoPath(out[i].DocPath)
+		if target == "" {
+			target = model.NormalizeRepoPath(out[i].RoadmapPath)
+		}
+		if target == "" {
+			target = "docs/roadmap.md"
+		}
+		out[i].Visibility, out[i].AudienceTags = resolveSidecarVisibility(docs, target, out[i].Visibility, out[i].AudienceTags)
+	}
+	return out
+}
+
 // SyncRoadmap persists a project's roadmap snapshot to the canonical store and SQLite index.
 func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadmapResult, error) {
-	if _, err := h.store.GetProject(project); err != nil {
+	proj, err := h.store.GetProject(project)
+	if err != nil {
 		return SyncRoadmapResult{}, err
 	}
 
@@ -216,7 +254,7 @@ func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadm
 	if now.IsZero() {
 		now = time.Now().UTC().Truncate(time.Second)
 	}
-	entries, warnings := model.AssignRoadmapRepoKeys(snap.Entries)
+	entries, warnings := model.AssignRoadmapRepoKeys(applyRoadmapSidecar(proj.Docs, snap.Entries))
 	if strings.TrimSpace(snap.ContentHash) == "" {
 		hash, err := computeSnapshotHash(entries)
 		if err != nil {
@@ -266,10 +304,6 @@ func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadm
 
 	diff := DiffRoadmapSnapshots(prevEntries, entries)
 
-	proj, err := h.store.GetProject(project)
-	if err != nil {
-		return SyncRoadmapResult{}, err
-	}
 	btype := proj.EffectiveType()
 
 	reconcileDiff := diff
@@ -361,7 +395,8 @@ func (h *Hub) recoverRoadmapSync(project string) error {
 
 // SyncDocs persists a project's docs snapshot to the canonical store and SQLite index.
 func (h *Hub) SyncDocs(project string, snap model.DocsSnapshot) (SyncDocsResult, error) {
-	if _, err := h.store.GetProject(project); err != nil {
+	proj, err := h.store.GetProject(project)
+	if err != nil {
 		return SyncDocsResult{}, err
 	}
 
@@ -376,7 +411,7 @@ func (h *Hub) SyncDocs(project string, snap model.DocsSnapshot) (SyncDocsResult,
 			continue
 		}
 		d.RepoPath = rp
-		d.Visibility = model.NormalizeVisibility(d.Visibility)
+		d.Visibility, d.AudienceTags = resolveSidecarVisibility(proj.Docs, rp, d.Visibility, d.AudienceTags)
 		docs = append(docs, d)
 	}
 	if strings.TrimSpace(snap.ContentHash) == "" {

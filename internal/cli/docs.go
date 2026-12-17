@@ -57,7 +57,7 @@ var commandRegistry = []commandDoc{
 	{Name: "watch", Group: "Client", Summary: "Catch up on pending attention (--for) and stream live SSE events", Examples: []string{"flapboard watch --help"}},
 	{Name: "policy", Group: "Client", Summary: "Explain effective policy decisions and visible rules ('policy explain|rules')", Examples: []string{"flapboard policy rules"}},
 	{Name: "version", Group: "Discovery", Summary: "Print version", Examples: []string{"flapboard version"}},
-	{Name: "docs", Group: "Discovery", Summary: "List every command grouped by task (--output json or --json for agents)", Examples: []string{"flapboard docs", "flapboard docs --output json"}},
+	{Name: "docs", Group: "Discovery", Summary: "List every command grouped by task (--output json or --json for agents); 'docs sync' pushes checkout docs", Examples: []string{"flapboard docs", "flapboard docs --output json", "flapboard docs sync --project flapboard"}},
 	{Name: "__schema", Group: "Discovery", Summary: "Emit the machine-readable command schema as JSON (same data as docs --output json)", Examples: []string{"flapboard __schema"}},
 }
 
@@ -81,6 +81,9 @@ func writeCommandDocsJSON(w io.Writer) error {
 }
 
 func cmdDocs(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "sync" {
+		return cmdDocsSync(args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet("docs", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	output := fs.String("output", "table", "output format: table or json")

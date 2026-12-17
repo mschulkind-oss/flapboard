@@ -1613,3 +1613,124 @@ func TestRoadmapDuplicateCanonicalTicketRecoversIntermediateWriteAfterReindex(t 
 		}
 	}
 }
+
+func TestRoadmapSidecarVisibilityResolution(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(dir + "/flapboard.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+	h, err := New(&config.Config{}, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "alpha", Actor: "system"}); err != nil {
+		t.Fatal(err)
+	}
+	setRules := func(rules []model.DocVisibilityRule) {
+		t.Helper()
+		if _, err := st.UpdateProject("alpha", func(p *model.Project) error {
+			p.Docs = &model.ProjectDocsConfig{Rules: rules}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRules([]model.DocVisibilityRule{
+		{Pattern: "docs/roadmap.md", Visibility: model.VisibilityPublic, Audience: []string{"oss"}},
+		{Pattern: "docs/guides/*.md", Visibility: model.VisibilityPublic},
+		{Pattern: "docs/design/*.md", Visibility: model.VisibilityPeers, Audience: []string{"ops"}},
+	})
+
+	entries := []model.RoadmapEntry{
+		{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Roadmap rule"},
+		{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Guide doc", DocPath: "docs/guides/intro.md"},
+		{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Unmatched", DocPath: "docs/unlisted.md"},
+		{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Explicit private", DocPath: "docs/guides/secret.md", Visibility: model.VisibilityPrivate},
+		{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Explicit peers keeps rule audience", DocPath: "docs/design/x.md", Visibility: "PEERS"},
+		{RoadmapPath: "docs/roadmap.md", Section: "Now", Title: "Explicit keeps own audience", DocPath: "docs/design/x.md", Visibility: "peers", AudienceTags: []string{"family"}},
+	}
+	res1, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: entries})
+	if err != nil {
+		t.Fatalf("SyncRoadmap: %v", err)
+	}
+	snap, err := st.LoadRoadmapSnapshot("alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"Roadmap rule":                       model.VisibilityPublic,
+		"Guide doc":                          model.VisibilityPublic,
+		"Unmatched":                          model.VisibilityPrivate,
+		"Explicit private":                   model.VisibilityPrivate,
+		"Explicit peers keeps rule audience": model.VisibilityPeers,
+		"Explicit keeps own audience":        model.VisibilityPeers,
+	}
+	wantAud := map[string]string{
+		"Roadmap rule":                       "oss",
+		"Explicit peers keeps rule audience": "ops",
+		"Explicit keeps own audience":        "family",
+	}
+	for _, e := range snap.Entries {
+		if e.Visibility != want[e.Title] {
+			t.Errorf("roadmap %q visibility = %q, want %q", e.Title, e.Visibility, want[e.Title])
+		}
+		if w, ok := wantAud[e.Title]; ok && strings.Join(e.AudienceTags, ",") != w {
+			t.Errorf("roadmap %q audience = %v, want [%s]", e.Title, e.AudienceTags, w)
+		}
+	}
+
+	// A permissive sidecar rule must never widen an explicit private doc, and
+	// rule audience is inherited even when the incoming visibility is explicit.
+	docs, err := h.SyncDocs("alpha", model.DocsSnapshot{Docs: []model.DocEntry{
+		{RepoPath: "docs/guides/intro.md", Title: "Intro"},
+		{RepoPath: "docs/guides/locked.md", Title: "Locked", Visibility: model.VisibilityPrivate},
+		{RepoPath: "docs/design/arch.md", Title: "Arch"},
+		{RepoPath: "docs/unlisted.md", Title: "Unlisted"},
+		{RepoPath: "docs/design/explicit.md", Title: "Explicit", Visibility: model.VisibilityPublic},
+	}})
+	if err != nil {
+		t.Fatalf("SyncDocs: %v", err)
+	}
+	if docs.Count != 5 || docs.NoOp {
+		t.Fatalf("docs result = %+v", docs)
+	}
+	dsnap, err := st.LoadDocsSnapshot("alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDocs := map[string]string{
+		"docs/guides/intro.md":    model.VisibilityPublic,
+		"docs/guides/locked.md":   model.VisibilityPrivate,
+		"docs/design/arch.md":     model.VisibilityPeers,
+		"docs/unlisted.md":        model.VisibilityPrivate,
+		"docs/design/explicit.md": model.VisibilityPublic,
+	}
+	wantDocAud := map[string]string{
+		"docs/design/arch.md":     "ops",
+		"docs/design/explicit.md": "ops",
+	}
+	for _, d := range dsnap.Docs {
+		if d.Visibility != wantDocs[d.RepoPath] {
+			t.Errorf("doc %s visibility = %q, want %q", d.RepoPath, d.Visibility, wantDocs[d.RepoPath])
+		}
+		if w, ok := wantDocAud[d.RepoPath]; ok && strings.Join(d.AudienceTags, ",") != w {
+			t.Errorf("doc %s audience = %v, want [%s]", d.RepoPath, d.AudienceTags, w)
+		}
+	}
+
+	// Changing a project.yaml rule must change the server-computed content hash.
+	setRules([]model.DocVisibilityRule{{Pattern: "docs/roadmap.md", Visibility: model.VisibilityPrivate}})
+	res2, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.ContentHash == "" || res2.ContentHash == res1.ContentHash || res2.NoOp {
+		t.Fatalf("hash did not change on sidecar rule change: %q -> %q (noop=%v)", res1.ContentHash, res2.ContentHash, res2.NoOp)
+	}
+}

@@ -251,7 +251,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   watch      Catch up on pending attention (--for) and stream live SSE events
   policy     Explain effective policy decisions and visible rules ('policy explain|rules')
   version    Print version
-  docs       List every command grouped by task (--output json for agents)
+  docs       List every command grouped by task (--output json for agents; 'docs sync' pushes checkout docs)
   __schema   Emit the machine-readable command schema as JSON
 
 Examples:
