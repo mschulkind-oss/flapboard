@@ -1,5 +1,7 @@
 package model
 
+// Architecture and invariants: docs/reference/sidings-upstream-github-feedback/README.md
+
 import (
 	"fmt"
 	"path"

@@ -1,5 +1,7 @@
 package store
 
+// Architecture and invariants: docs/reference/sidings-upstream-github-feedback/README.md
+
 import (
 	"bytes"
 	"context"

@@ -22,6 +22,8 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
+// Architecture and invariants: docs/reference/sidings-upstream-github-feedback/README.md
+
 const (
 	DefaultBindAddr          = "127.0.0.1:8311"
 	DefaultWebAuthCookieName = "flapboard_web_token"

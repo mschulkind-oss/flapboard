@@ -20,6 +20,8 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
+// Architecture and invariants: docs/reference/sidings-upstream-github-feedback/README.md
+
 const (
 	eventTopic           = "events"
 	outboxPublishTimeout = 30 * time.Second

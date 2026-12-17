@@ -26,6 +26,8 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
+// Architecture and invariants: docs/reference/sidings-upstream-github-feedback/README.md
+
 // Adapter is the external_ref.adapter value for GitHub-sourced tickets.
 const Adapter = "github"
 

@@ -23,7 +23,7 @@ tags:
 
 This document describes Flapboard's shipped GitHub synchronization, org-wide repository discovery, Gate 1 author-trust admission, and human-gated `/outbox` publishing as implemented at `c5eddaf`.
 
-**Reads with:** [`github-pr-lifecycle.md`](./github-pr-lifecycle.md) (PR directions, allowlisted PR discovery, inline review sync, `head_sha` pinning, and structured `/outbox` PR actions), [`sidings-upstream-github-feedback.md`](./sidings-upstream-github-feedback.md) (opt-in upstream GitHub issue creation from Sidings).
+**Reads with:** [`github-pr-lifecycle.md`](./github-pr-lifecycle.md) (PR directions, allowlisted PR discovery, inline review sync, `head_sha` pinning, and structured `/outbox` PR actions), [`sidings-upstream-github-feedback/README.md`](./sidings-upstream-github-feedback/README.md) (quiet per-ticket Siding GitHub filing, per-siding opt-in, and self-feedback).
 
 ## Architecture Overview
 

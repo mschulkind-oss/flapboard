@@ -39,3 +39,7 @@ These are follow-ups, not instructions to deploy, approve a change or merge a pu
 22. [Review setup-uv v5 to v7](https://github.com/mschulkind-oss/flapboard/pull/10) (`FLAPBOARD-26-chore-deps-bump-astral-sh`). Verify tool selection and a dry run of package preparation against those downloaded files.
 23. [Review GoReleaser action v6 to v7](https://github.com/mschulkind-oss/flapboard/pull/9) (`FLAPBOARD-22-chore-deps-bump-goreleaser`). Check release inputs and compare a nonpublishing build's artifacts independently of the Python workflow.
 24. [Review setup-python v5 to v7](https://github.com/mschulkind-oss/flapboard/pull/8) (`FLAPBOARD-23-chore-deps-bump-actions-setup`). Verify screenshot generation last because it does not block package publishing.
+
+## Recently shipped
+
+- [Quiet, ticket-scoped GitHub filing on Siding tickets](reference/sidings-upstream-github-feedback/README.md) (`41cdf43`, `9177603`, `9dc2b2a`). Shipped the collapsed `File on GitHub…` composer with live-updating `Open pre-filled in GitHub ↗` browser filing, per-siding `github_upstream.sidings` opt-in (`flapboard github enable --siding <slug>`), and copyable host commands in place of Web UI host-config mutation on ticket pages.
