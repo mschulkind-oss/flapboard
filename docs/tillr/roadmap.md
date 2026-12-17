@@ -15,7 +15,7 @@ This roadmap orders active design documents and companion build plans by priorit
 
 ## Milestone 2: Shared Planning — Scoped Docs and Roadmaps
 
-2. [Scoped Docs and Roadmaps](../design/scoped-docs-and-roadmaps.md) ([build plan](../design/scoped-docs-and-roadmaps-plan.md)) — exposes roadmaps, charters, and registered docs through authenticated compartment-scoped requests with named readers, bounded hub bridges, and web/CLI views.
+2. [Scoped Docs and Roadmaps](../design/scoped-docs-and-roadmaps.md) ([build plan](../design/scoped-docs-and-roadmaps-plan.md)) — exposes roadmaps, charters, and registered docs through authenticated compartment-scoped requests with named readers, bounded hub bridges, and web/CLI views (`dr-1` through `dr-6` landed; `dr-7` CLI verbs remain).
 
 ## Milestone 3: Ticket Dependency Graphs and Human Requests
 

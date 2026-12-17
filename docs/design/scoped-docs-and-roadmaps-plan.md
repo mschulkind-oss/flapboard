@@ -3,7 +3,7 @@ status: accepted
 stage: DECIDED
 owner: mschulkind
 planning-actions: none
-next: "Execute Tasks dr-1 through dr-7 in order"
+next: "Execute Task dr-7 (dr-1 through dr-6 are implemented on main)."
 depends-on:
   - ./scoped-docs-and-roadmaps.md
 ---
