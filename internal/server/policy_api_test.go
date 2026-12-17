@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -890,5 +891,148 @@ func TestSanitizeEventStringAndStringSliceForms(t *testing.T) {
 	}
 	if got := srv.buildReadGate(policy.HumanPrincipal(), nil).sanitizeEvent(in); !reflect.DeepEqual(got.Payload["from_id"], beta) {
 		t.Errorf("human gate from_id = %v, want kept", got.Payload["from_id"])
+	}
+}
+
+func TestIDReadableHidesMovedFromAliasesFromHiddenProjects(t *testing.T) {
+	srv, h, _, beta, gm := newSanitizeFixture(t)
+	// beta is private and hidden from tok-ag; moving its ticket into readable gamma must not
+	// reveal the hidden moved-from alias or the ticket.moved from_id payload.
+	_, movedTicket, err := h.MoveTicket(beta, hub.MoveTicketInput{TargetProject: "gamma", Actor: "test"})
+	if err != nil {
+		t.Fatalf("MoveTicket beta->gamma: %v", err)
+	}
+	moved := movedTicket.ID
+	gate := srv.newReadGateForRequest(bearerReq("tok-ag"))
+	if gate.idReadable(beta) {
+		t.Fatalf("hidden moved-from alias %s must not be readable", beta)
+	}
+	if !gate.idReadable(moved) || !gate.idReadable(gm) {
+		t.Fatalf("readable gamma ticket %s must stay readable", moved)
+	}
+	in := model.Ticket{Project: "gamma", Aliases: []string{beta}, DependsOn: []string{beta, moved}}
+	got := gate.sanitizeTicket(in)
+	if len(got.Aliases) != 0 || !reflect.DeepEqual(got.DependsOn, []string{moved}) {
+		t.Errorf("hidden moved alias sanitized aliases=%v depends=%v, want aliases stripped and only %s kept", got.Aliases, got.DependsOn, moved)
+	}
+	ev := model.Event{Type: "ticket.moved", TicketID: moved, Payload: map[string]any{"from_id": beta, "to_id": moved}}
+	if pl := gate.sanitizeEvent(ev).Payload; pl != nil {
+		if _, leaked := pl["from_id"]; leaked {
+			t.Errorf("ticket.moved payload leaked from_id: %v", pl)
+		}
+	}
+
+	// GET /v1/policy/explain must answer a uniform 404 echoing only the requested ID.
+	req := httptest.NewRequest(http.MethodGet, "/v1/policy/explain?action="+policy.ActionTicketRead+"&ticket="+beta, nil)
+	req.Header.Set("Authorization", "Bearer tok-ag")
+	rec := httptest.NewRecorder()
+	srv.handlePolicyExplain(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("explain hidden moved alias status = %d body=%s, want 404", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), moved) {
+		t.Errorf("explain 404 body leaked destination ID %s: %s", moved, rec.Body.String())
+	}
+}
+
+func TestPolicyExplainNarrowedByTrustedScopeReturns404ForSiblingProjects(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, true)
+	// Both sibling projects are public, so the only reason to hide a ticket is the scope narrowing.
+	for _, slug := range []string{"alpha", "beta"} {
+		if _, err := h.Store().UpdateProject(slug, func(p *model.Project) error {
+			p.Visibility = "public"
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateProject(%s): %v", slug, err)
+		}
+	}
+	alphaTicket, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "alpha one", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket alpha: %v", err)
+	}
+	betaTicket, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta one", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket beta: %v", err)
+	}
+	// Go through the full handler so the token scope middleware runs as in production.
+	explain := func(token, scope, ticket string) int {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/policy/explain?action="+policy.ActionTicketRead+"&ticket="+ticket, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if scope != "" {
+			req.Header.Set("X-Scope-Project", scope)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("explain request: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	// Control: the unnarrowed multi-project token can read the public sibling ticket.
+	if code := explain("tok-multi", "", betaTicket.ID); code != http.StatusOK {
+		t.Fatalf("unnarrowed tok-multi explain beta ticket = %d, want 200", code)
+	}
+	// Narrowing the multi-project token to alpha must hide the sibling beta ticket.
+	if code := explain("tok-multi", "alpha", betaTicket.ID); code != http.StatusNotFound {
+		t.Fatalf("tok-multi narrowed to alpha, explain beta ticket = %d, want 404", code)
+	}
+	if code := explain("tok-multi", "beta", alphaTicket.ID); code != http.StatusNotFound {
+		t.Fatalf("tok-multi narrowed to beta, explain alpha ticket = %d, want 404", code)
+	}
+}
+
+func TestCandidateProjectsRequiresDiscoverBeforeConditional(t *testing.T) {
+	_, srv, h := newPolicyTestServer(t, false)
+	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
+	// alpha is private and carries a project-level attribute rule (conditional). An anonymous
+	// caller cannot discover it, so it must be excluded and must not flip hasConditional.
+	if _, err := h.Store().UpdateProject("alpha", func(p *model.Project) error {
+		p.Policy = &model.PolicyConfig{Rules: []model.PolicyRule{{ID: "alpha-bugs", Actions: []string{policy.ActionTicketRead}, Kinds: []string{"bug"}, Effect: "allow"}}}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject(alpha): %v", err)
+	}
+	gate := srv.buildReadGate(policy.AnonymousPrincipal(), nil)
+	if gate.allowsProjectDiscover("alpha") {
+		t.Fatalf("anonymous must not discover private alpha")
+	}
+	allowed, cond, ok := gate.candidateProjects(nil)
+	if !ok {
+		t.Fatalf("candidateProjects ok=false")
+	}
+	if slices.Contains(allowed, "alpha") {
+		t.Errorf("undiscoverable alpha retained in candidates %v", allowed)
+	}
+	if cond {
+		t.Errorf("excluded alpha flipped hasConditional to true (allowed=%v)", allowed)
+	}
+}
+
+func TestBuildReadGateCandidatesIncludeInboxForHubOnly(t *testing.T) {
+	_, srv, _ := newPolicyTestServer(t, true)
+	addPolicyToken(srv, "alpha-only", "tok-alpha-only", "alpha")
+	hubPrincipal := policy.Principal{ID: "web:local", Kind: policy.PrincipalHub}
+
+	for name, gate := range map[string]*readGate{
+		"human":         srv.buildReadGate(policy.HumanPrincipal(), nil),
+		"unscoped-hub":  srv.buildReadGate(hubPrincipal, nil),
+		"token-scoped":  srv.newReadGateForRequest(bearerReq("tok-alpha-only")),
+		"x-scope-human": srv.buildReadGate(policy.HumanPrincipal(), []string{"alpha"}),
+	} {
+		allowed, _, ok := gate.candidateProjects(nil)
+		if !ok {
+			t.Fatalf("%s: candidateProjects ok=false", name)
+		}
+		wantInbox := name == "human" || name == "unscoped-hub"
+		if got := slices.Contains(allowed, model.InboxProject); got != wantInbox {
+			t.Errorf("%s: inbox in candidates = %v, want %v (allowed=%v)", name, got, wantInbox, allowed)
+		}
+		if !wantInbox && gate.allowsProjectDiscover(model.InboxProject) {
+			t.Errorf("%s: scoped caller must not discover inbox", name)
+		}
 	}
 }

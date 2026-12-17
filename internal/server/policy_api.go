@@ -96,7 +96,14 @@ func (s *Server) handlePolicyExplain(w http.ResponseWriter, r *http.Request) {
 
 	if ticketID := strings.TrimSpace(q.Get("ticket")); ticketID != "" {
 		t, _, err := s.hub.GetTicket(ticketID, "")
-		if errors.Is(err, store.ErrNotFound) || (err == nil && !gate.allowsTicket(t)) {
+		hidden := errors.Is(err, store.ErrNotFound)
+		if err == nil {
+			// Judge the requested reference's prefix too, so a moved-from alias of a hidden project
+			// stays hidden even when the ticket now lives in a readable project.
+			_, prefix, _, perr := model.ParseTicketID(ticketID)
+			hidden = perr != nil || !gate.prefixReadable(prefix) || !gate.allowsTicket(t)
+		}
+		if hidden {
 			writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("ticket %q not found", ticketID))
 			return
 		}
@@ -199,6 +206,39 @@ func tokenReadContext(tok config.ResolvedToken, trustedScope string) (policy.Pri
 		return policy.PrincipalFromToken(tok, trustedScope), []string{trustedScope}
 	}
 	return policy.PrincipalFromToken(tok, ""), tokBound
+}
+
+// apiReadContext derives the authoritative principal and explicit bound projects for bearer-token
+// API requests and host human sessions. A trusted X-Scope-Project narrows both the token's
+// projects and a human session. An invalid explicit Authorization header is anonymous and never
+// falls through to cookie or session authority.
+func (s *Server) apiReadContext(r *http.Request) (policy.Principal, []string) {
+	trustedScope := ""
+	if s.opts.TrustActorHeader {
+		trustedScope = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Scope-Project")))
+	}
+
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if strings.HasPrefix(auth, "Bearer ") {
+			token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+			if tok, ok := config.MatchTokenScope(token, s.tokens); ok {
+				return tokenReadContext(tok, trustedScope)
+			}
+		}
+		return policy.AnonymousPrincipal(), nil
+	}
+
+	if s.hasValidHumanSession(r) {
+		p := policy.HumanPrincipal()
+		if trustedScope != "" {
+			p.ScopeProject = trustedScope
+			p.Projects = []string{trustedScope}
+			return p, []string{trustedScope}
+		}
+		return p, nil
+	}
+
+	return policy.AnonymousPrincipal(), nil
 }
 
 // webReadContext derives the authoritative principal and explicit bound projects for a
@@ -311,7 +351,9 @@ func (s *Server) buildReadGate(p policy.Principal, bound []string) *readGate {
 			if err != nil {
 				loadErr = true
 			} else {
-				projects = ps
+				// ListProjects omits the built-in inbox; include its fail-closed private metadata
+				// so hub-level callers can see it and scoped callers are denied it by policy.
+				projects = append(ps, model.InboxProjectMeta())
 			}
 		}
 	}
@@ -333,7 +375,8 @@ func (s *Server) buildReadGate(p policy.Principal, bound []string) *readGate {
 // newReadGateForRequest builds a gate for bearer-token and host human-session API requests
 // (the principal used by requireAuthOrHumanSession routes such as policy explain).
 func (s *Server) newReadGateForRequest(r *http.Request) *readGate {
-	return s.buildReadGate(s.principalFromRequest(r), s.boundProjects(r))
+	p, bound := s.apiReadContext(r)
+	return s.buildReadGate(p, bound)
 }
 
 // newWebReadGateForRequest builds a gate for web/UI requests using the authoritative webReadContext.
@@ -427,8 +470,11 @@ func (g *readGate) candidateProjects(requested []string) (allowed []string, hasC
 		if g.bound != nil && !slices.Contains(g.bound, slug) {
 			continue
 		}
+		if !g.allowsProjectDiscover(slug) {
+			continue
+		}
 		cond := g.hasConditionalRules(proj)
-		if !(g.allowsProjectDiscover(slug) || g.allowsProjectRead(slug) || cond) {
+		if !(g.allowsProjectRead(slug) || cond) {
 			continue
 		}
 		if slices.Contains(allowed, slug) {
@@ -553,7 +599,7 @@ func (g *readGate) idReadable(ref string) bool {
 	if g.srv != nil && g.srv.hub != nil {
 		t, _, gerr := g.srv.hub.GetTicket(canonical, "")
 		if gerr == nil {
-			return g.allowsTicket(t)
+			return g.prefixReadable(prefix) && g.allowsTicket(t)
 		}
 		if !errors.Is(gerr, store.ErrNotFound) {
 			return false
