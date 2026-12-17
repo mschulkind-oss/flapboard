@@ -2,7 +2,7 @@
 title: "Every Flapboard Web UI page must read like a dense station concourse, not stretched cards"
 status: accepted
 stage: DECIDED
-next: "Execute Tasks ui-1 through ui-8 in dense-operator-web-ui-plan.md"
+next: "Build the accepted ui-1 through ui-8 task graph in dense-operator-web-ui-plan.md"
 depends-on:
   - ./founding.md
   - ./surveys-ux.md
@@ -11,7 +11,7 @@ depends-on:
 
 # Every Flapboard Web UI page must read like a dense station concourse, not stretched cards
 
-**Status:** 2026-12-17. Settled from the operator's dense-UI overhaul request and audited against live templates at `9dec35a`. Nothing built yet.
+**Status:** 2026-12-17. Settled from the operator's dense-UI overhaul request and audited against live templates at `9dec35a`. The companion build plan is accepted: no design or planning questions remain, and the task dependency graph is the build authority. Nothing built yet.
 
 > **In short.** Flapboard's seven Web UI pages share a strong split-flap station identity, but their layouts currently behave like stacked marketing cards with middle-dot metadata soup, unbounded `1fr` whitespace deserts on wide monitors, inconsistent sidebars, and silent `0` fallbacks for unavailable metrics. Overhauling all seven pages around four concrete personas and seven strict `dense-operator-ui` rules turns every route into a single-screen, tabular `Operate`-mode console without abandoning the Softened Dark / Warm Limestone Light themes or read-only safety invariants.
 
@@ -23,7 +23,7 @@ depends-on:
 
 **Start at [§2](#2-four-personas-anchor-what-belongs-above-the-fold-on-all-seven-pages)** — the persona-to-page decision matrix. Every per-page layout and deletion choice in [§4](#4-per-page-dense-operator-audit-and-target-specifications) falls out of it.
 
-**Needs your ruling:** None. All decisions in [§7](#7-decision-ledger) are operator-requested or designer-settled and may be overturned by the owner.
+**Needs your ruling:** None. All decisions in [§7](#7-decision-ledger) are operator-requested or designer-settled and may be overturned by the owner. Planning is complete; implementers should not reopen `D-UI1`–`D-UI11` or replace the accepted persona/page contracts with new layout proposals.
 
 **Reads with:** [`dense-operator-web-ui-plan.md`](./dense-operator-web-ui-plan.md) (completed companion build plan with tasks `ui-1`–`ui-8`), [`surveys-ux.md`](./surveys-ux.md) (existing survey semantics and segmented progress bar contract), [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md) (compartment isolation and roadmap verification states).
 
