@@ -113,15 +113,28 @@
 
       <div class="sidebar-section">
         <div class="sidebar-label-row">
+          <span class="sidebar-label">Lines ({{len .Sidebar.AdoptedProjects}})</span>
+          <span class="sidebar-legend" title="Incoming open / Outgoing open">in/out</span>
+        </div>
+        {{$sidebarTop := .Sidebar.AdoptedProjects}}
+        {{if .Sidebar.OtherProjects}}{{$sidebarTop = .Sidebar.TopProjects}}{{end}}
+        {{range $sidebarTop}}
+        <a href="/?project={{.Slug}}" class="nav-item sidebar-project" title="{{.Slug}}"><span class="nav-name">{{.DisplayName}}</span><span class="nav-io"><span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open incoming for {{.Slug}}">↓{{.OpenCount}}</span><span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}" title="{{.OutgoingOpenCount}} open outgoing filed by {{.Slug}}">↑{{.OutgoingOpenCount}}</span></span></a>
+        {{end}}
+        {{if .Sidebar.OtherProjects}}
+        <details class="sidebar-all-lines"><summary>All lines (+{{len .Sidebar.OtherProjects}} more)</summary>{{range .Sidebar.OtherProjects}}<a href="/?project={{.Slug}}" class="nav-item sidebar-project" title="{{.Slug}}"><span class="nav-name">{{.DisplayName}}</span><span class="nav-io"><span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}">↓{{.OpenCount}}</span><span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}">↑{{.OutgoingOpenCount}}</span></span></a>{{end}}</details>
+        <input type="search" class="sidebar-filter" placeholder="Filter lines…" aria-label="Filter lines" oninput="(function(input){var q=input.value.toLowerCase(),section=input.closest('.sidebar-section'),details=section.querySelector('details');section.querySelectorAll('.sidebar-project').forEach(function(row){row.hidden=!!q&&!(row.textContent+' '+row.title).toLowerCase().includes(q)});if(q&&details)details.open=true})(this)">
+        {{end}}
+      </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label-row">
           <span class="sidebar-label">Sidings ({{len .Sources}})</span>
           <span class="sidebar-legend" title="Open of total per siding">open/total</span>
         </div>
         {{range .Sources}}
-        <a href="/sidings?source={{.Slug}}" class="nav-item{{if eq $.SelectedSource .Slug}} active{{end}}">
-          <span class="nav-name-stack">
-            <span class="nav-name">{{.EffectiveDisplayName}}</span>
-            <span class="nav-slug">{{.Slug}}</span>
-          </span>
+        <a href="/sidings?source={{.Slug}}" class="nav-item{{if eq $.SelectedSource .Slug}} active{{end}}" title="{{.Slug}}">
+          <span class="nav-name">{{.EffectiveDisplayName}}</span>
           <span class="nav-io">
             <span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open of {{.TotalCount}} total">{{.OpenCount}}/{{.TotalCount}}</span>
           </span>
@@ -251,11 +264,8 @@
           <tr>
             <th class="id-col">ID</th>
             {{if not .SelectedSource}}<th class="siding-col">SIDING</th>{{end}}
-            <th class="status-col">STATUS</th>
-            <th class="kind-col">KIND</th>
-            <th class="prio-col">PRIO</th>
+            <th class="state-col">STATE</th>
             <th class="friction-col">FRICTION / REPRO</th>
-            <th class="num-col replies-col">REPLIES</th>
             <th class="num-col updated-col">UPDATED</th>
             <th class="reporter-col">REPORTER</th>
           </tr>
@@ -265,15 +275,14 @@
           <tr class="sidings-row">
             <td class="code-col"><a href="/tickets/{{.DisplayID}}" class="ticket-id">{{.Ticket.ID}}</a></td>
             {{if not $.SelectedSource}}<td><span class="proj-pill">{{.Ticket.Project}}</span></td>{{end}}
-            <td><span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span></td>
-            <td><span class="kind-chip">{{.Ticket.Kind}}</span></td>
-            <td>{{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}<span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>{{else}}<span class="val-absent">—</span>{{end}}</td>
-            <td class="friction-cell">
+            <td class="state-col" data-label="STATE"><span class="state-cluster"><span class="pill {{statusClass .Ticket.Status}}">{{upper .Ticket.Status}}</span><span class="kind-chip">{{.Ticket.Kind}}</span>{{if and .Ticket.Priority (ne .Ticket.Priority "normal")}}<span class="priority-chip prio-{{.Ticket.Priority}}">{{.Ticket.Priority}}</span>{{end}}</span></td>
+            <td class="friction-cell" data-label="FRICTION / REPRO">
               <a href="/tickets/{{.DisplayID}}" class="title-text">{{.Ticket.Title}}</a>
               {{if .Ticket.Labels}}<span class="labels inline-labels">{{range .Ticket.Labels}}<span class="label">{{.}}</span>{{end}}</span>{{end}}
+              {{if $.CommentCountsUnavailable}}<span class="val-nodata">no data</span>{{else if gt .CommentCount 0}}<span class="reply-pill" title="{{.CommentCount}} replies"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2 2.5h12v8H8l-3.5 3v-3H2z"/></svg>{{.CommentCount}}</span>{{end}}
               {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
+              {{if or (gt .SurveyTotal 0) .Ticket.Severity .Ticket.IsQuarantined .Ticket.Trust .Ticket.Sensitivity}}<span class="dispatch-flags">{{if gt .SurveyTotal 0}}<span class="survey-pill" title="Survey: {{.SurveyResponded}}/{{.SurveyTotal}} responded">SURVEY {{.SurveyResponded}}/{{.SurveyTotal}}</span>{{end}}{{if .Ticket.Severity}}<span class="sev-chip sev-{{.Ticket.Severity}}">{{.Ticket.Severity}}</span>{{end}}{{if .Ticket.IsQuarantined}}<span class="badge trust-badge trust-quarantined">QUARANTINED</span>{{end}}{{if .Ticket.Trust}}<span class="badge trust-badge trust-{{.Ticket.Trust}}">{{.Ticket.Trust}}</span>{{end}}{{if .Ticket.Sensitivity}}<span class="badge sensitivity-badge sensitivity-{{.Ticket.Sensitivity}}">{{.Ticket.Sensitivity}}</span>{{end}}</span>{{end}}
             </td>
-            <td class="num-col">{{if $.CommentCountsUnavailable}}<span class="val-nodata">no data</span>{{else if gt .CommentCount 0}}{{.CommentCount}}{{else}}<span class="val-absent">—</span>{{end}}</td>
             <td class="num-col"><time class="rel-time" datetime="{{isoTime .Ticket.UpdatedAt}}" title="{{fmtTime .Ticket.UpdatedAt}}">{{relTime .Ticket.UpdatedAt}}</time></td>
             <td class="reporter-cell" title="Reporter: {{.Ticket.Reporter}}">{{shortActor .Ticket.Reporter}}</td>
           </tr>
@@ -294,9 +303,10 @@
       {{end}}
 
       <div class="table-legend">
-        <span>— = not set or zero replies</span>
+        <span>STATE = status + kind + non-normal priority</span>
+        <span>speech bubble = replies</span>
         <span>no data = metric unavailable</span>
-        <span>SIDING column hidden when filtered to one siding</span>
+        <span>SIDING hidden when filtered to one siding</span>
       </div>
     </main>
   </div>

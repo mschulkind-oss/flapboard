@@ -64,6 +64,8 @@ type ContextItem struct {
 type SidebarData struct {
 	InboxItem          *ProjectNavItem
 	AdoptedProjects    []ProjectNavItem
+	TopProjects        []ProjectNavItem
+	OtherProjects      []ProjectNavItem
 	AllOpenCount       int
 	AllTotalCount      int
 	ActiveSurveyCount  int
@@ -86,6 +88,48 @@ type SidebarData struct {
 	// ExternalSummary is the visible-project external (sidings) summary; ExternalUnavailable marks a failed read.
 	ExternalSummary     model.ExternalSummary
 	ExternalUnavailable bool
+}
+
+// PartitionSidebarProjects keeps small project lists flat and collapses larger lists into
+// a selected/active top set plus a quiet remainder. It never mutates the input slice.
+func PartitionSidebarProjects(projects []ProjectNavItem, selected string) (top, other []ProjectNavItem) {
+	if len(projects) <= 10 {
+		return append([]ProjectNavItem(nil), projects...), nil
+	}
+
+	const topLimit = 8
+	selected = strings.ToLower(strings.TrimSpace(selected))
+	ranked := append([]ProjectNavItem(nil), projects...)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		left := ranked[i].OpenCount + ranked[i].OutgoingOpenCount
+		right := ranked[j].OpenCount + ranked[j].OutgoingOpenCount
+		return left > right
+	})
+
+	selectedSlugs := make(map[string]bool, topLimit)
+	for _, p := range ranked {
+		if strings.EqualFold(p.Slug, selected) {
+			top = append(top, p)
+			selectedSlugs[strings.ToLower(p.Slug)] = true
+			break
+		}
+	}
+	for _, p := range ranked {
+		if len(top) >= topLimit {
+			break
+		}
+		if selectedSlugs[strings.ToLower(p.Slug)] {
+			continue
+		}
+		top = append(top, p)
+		selectedSlugs[strings.ToLower(p.Slug)] = true
+	}
+	for _, p := range projects {
+		if !selectedSlugs[strings.ToLower(p.Slug)] {
+			other = append(other, p)
+		}
+	}
+	return top, other
 }
 
 // FormatCountOrAbsence renders a count that is either measured (available) or absent.
@@ -976,6 +1020,7 @@ func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, outgoing map[s
 		copied := *inbox
 		sb.InboxItem = &copied
 	}
+	sb.TopProjects, sb.OtherProjects = PartitionSidebarProjects(sb.AdoptedProjects, selectedProj)
 	return sb, bySlug
 }
 

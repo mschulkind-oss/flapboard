@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1384,14 +1385,25 @@ func TestDenseOperatorCSSPrimitivesAndTokenParity(t *testing.T) {
 	if body := cssBlockBody(css, ".bar-inline"); !regexp.MustCompile(`height:\s*6px`).MatchString(body) {
 		t.Errorf(".bar-inline must be 6px tall, got block %q", body)
 	}
+	if body := cssBlockBody(css, ".sidings-table,\n.dispatch-table"); !strings.Contains(body, "table-layout: auto") {
+		t.Errorf("dispatch/sidings tables must size metadata tracks to content, got %q", body)
+	}
+	for _, want := range []string{".state-cluster", ".reply-pill", "width: 1%;", "width: 100%;"} {
+		if !strings.Contains(css, want) {
+			t.Errorf("compact dispatch/sidings CSS missing %q", want)
+		}
+	}
 	if body := cssMediaBody(css, "(min-width: 1100px)"); !strings.Contains(body, ".band-pair") || !strings.Contains(body, ".band-pair-wide") {
 		t.Errorf("@media (min-width: 1100px) must activate both .band-pair and .band-pair-wide")
 	}
 	if body := cssBlockBody(css, ".band-pair-wide"); body != "" && !strings.Contains(body, "minmax(0, 1fr)") {
 		t.Errorf(".band-pair-wide base must be single-column below 1100px")
 	}
-	if body := cssBlockBody(css, ".main-canvas"); !regexp.MustCompile(`max-width:\s*1440px`).MatchString(body) {
-		t.Errorf(".main-canvas must be bounded by max-width: 1440px, got block %q", body)
+	if body := cssBlockBody(css, ".main-canvas"); strings.Contains(body, "max-width:") || strings.Contains(body, "margin: 0 auto") {
+		t.Errorf(".main-canvas must fill the viewport without a side-gutter cap, got block %q", body)
+	} else {
+		requireDecl(".main-canvas", "width", `100%`)
+		requireDecl(".main-canvas", "padding", `12px 18px 24px`)
 	}
 	if body := cssBlockBody(css, ".main-content"); strings.Contains(body, "max-width: 720px") {
 		t.Errorf(".main-content must not keep the competing 720px cap, got block %q", body)
@@ -1399,6 +1411,75 @@ func TestDenseOperatorCSSPrimitivesAndTokenParity(t *testing.T) {
 	for _, bp := range []string{"(max-width: 860px)", "(max-width: 640px)"} {
 		if cssMediaBody(css, bp) == "" {
 			t.Errorf("missing responsive breakpoint @media %s", bp)
+		}
+	}
+}
+
+func TestSidebarActiveVsAllLinesPartition(t *testing.T) {
+	flat := make([]ProjectNavItem, 10)
+	for i := range flat {
+		flat[i] = ProjectNavItem{Slug: fmt.Sprintf("line-%02d", i), DisplayName: fmt.Sprintf("Line %02d", i)}
+	}
+	top, other := PartitionSidebarProjects(flat, "line-09")
+	if len(top) != 10 || len(other) != 0 {
+		t.Fatalf("<=10 lines must stay flat: top=%d other=%d", len(top), len(other))
+	}
+
+	projects := make([]ProjectNavItem, 12)
+	for i := range projects {
+		projects[i] = ProjectNavItem{Slug: fmt.Sprintf("line-%02d", i), DisplayName: fmt.Sprintf("Line %02d", i), OpenCount: 12 - i}
+	}
+	projects[11].OpenCount = 0
+	projects[11].OutgoingOpenCount = 0
+	top, other = PartitionSidebarProjects(projects, projects[11].Slug)
+	if len(top) != 8 || len(other) != 4 {
+		t.Fatalf(">10 lines must partition: top=%d other=%d", len(top), len(other))
+	}
+	if top[0].Slug != "line-11" {
+		t.Fatalf("selected quiet line must be promoted first, got %q", top[0].Slug)
+	}
+	if top[1].Slug != "line-00" || top[7].Slug != "line-06" {
+		t.Fatalf("top lines must rank by open incoming + outgoing, got %v", top)
+	}
+	summaries := make([]model.ProjectSummary, len(projects))
+	for i, p := range projects {
+		summaries[i] = model.ProjectSummary{Project: model.Project{Slug: p.Slug, DisplayName: p.DisplayName}, OpenCount: p.OpenCount}
+	}
+	sidebar, _ := NewRenderer(false, "").BuildSidebar(summaries, nil, "line-11")
+	if len(sidebar.TopProjects) != 8 || len(sidebar.OtherProjects) != 4 || sidebar.TopProjects[0].Slug != "line-11" {
+		t.Fatalf("BuildSidebar must wire the active/all partition: %#v", sidebar)
+	}
+	partitioned := renderToString(t, func(b *bytes.Buffer) error {
+		return NewRenderer(false, "").RenderBoard(b, BoardData{Sidebar: sidebar})
+	})
+	for _, want := range []string{`class="sidebar-all-lines"`, `class="sidebar-filter"`, `placeholder="Filter lines…"`, `details.open=true`} {
+		if !strings.Contains(partitioned, want) {
+			t.Errorf("partitioned board sidebar missing %q", want)
+		}
+	}
+	flatSidebar := sidebar
+	flatSidebar.TopProjects, flatSidebar.OtherProjects = PartitionSidebarProjects(flat[:], "")
+	flatSidebar.AdoptedProjects = flat
+	unpartitioned := renderToString(t, func(b *bytes.Buffer) error {
+		return NewRenderer(false, "").RenderBoard(b, BoardData{Sidebar: flatSidebar})
+	})
+	if strings.Contains(unpartitioned, `class="sidebar-all-lines"`) || strings.Contains(unpartitioned, `class="sidebar-filter"`) {
+		t.Errorf("a <=10-line sidebar must stay flat without collapse/filter chrome")
+	}
+
+	for _, name := range []string{"board.html", "external.html", "ticket.html", "surveys.html", "outbox.html", "roadmap.html", "feedback.html"} {
+		raw, err := embeddedFS.ReadFile("templates/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := string(raw)
+		for _, want := range []string{".Sidebar.TopProjects", `.Sidebar.OtherProjects`, `class="sidebar-all-lines"`, `class="sidebar-filter"`} {
+			if !strings.Contains(src, want) {
+				t.Errorf("%s missing compact sidebar partition markup %q", name, want)
+			}
+		}
+		if strings.Contains(src, `class="nav-name-stack"`) || strings.Contains(src, `<span class="nav-slug">{{.Slug}}</span>`) {
+			t.Errorf("%s retains a two-line sidebar name/slug stack", name)
 		}
 	}
 }
@@ -1452,9 +1533,14 @@ func TestSidingsDenseTableAndConstantColumnOmission(t *testing.T) {
 			GitHubStatus: &githubsync.GitHubStatus{GHInstalled: true, GHAuthenticated: true, UpstreamEnabled: true, Ready: true},
 		})
 	})
-	for _, h := range []string{">ID<", ">SIDING<", ">STATUS<", ">KIND<", ">PRIO<", ">FRICTION / REPRO<", ">REPLIES<", ">UPDATED<", ">REPORTER<"} {
+	for _, h := range []string{">ID<", ">SIDING<", ">STATE<", ">FRICTION / REPRO<", ">UPDATED<", ">REPORTER<"} {
 		if !strings.Contains(unfiltered, h) {
 			t.Errorf("unfiltered sidings missing dedicated header %q", h)
+		}
+	}
+	for _, gone := range []string{">KIND<", ">PRIO<", ">REPLIES<"} {
+		if strings.Contains(unfiltered, gone) {
+			t.Errorf("dense sidings still has wide column %q", gone)
 		}
 	}
 	for _, link := range []string{"Roadmap &amp; Docs", ">Outbox<", `class="dense-table sidings-table"`, "band-pair-wide", "table-legend"} {
@@ -1481,6 +1567,17 @@ func TestSidingsDenseTableAndConstantColumnOmission(t *testing.T) {
 	}
 	if !strings.Contains(filtered, ">FRICTION / REPRO<") {
 		t.Errorf("filtered sidings should keep the single-fact FRICTION / REPRO header")
+	}
+	if strings.Contains(filtered, `class="dispatch-flags"`) {
+		t.Errorf("ordinary siding rows must not render an empty dispatch-flags cluster")
+	}
+	withReply := row
+	withReply.CommentCount = 2
+	replied := renderToString(t, func(b *bytes.Buffer) error {
+		return r.RenderExternal(b, ExternalData{Tickets: []BoardRow{withReply}})
+	})
+	if !strings.Contains(replied, `class="reply-pill"`) || !strings.Contains(replied, "2 replies") {
+		t.Errorf("sidings replies must render inline in the friction cell: %s", replied)
 	}
 
 	unavailable := renderToString(t, func(b *bytes.Buffer) error {
@@ -1509,11 +1606,8 @@ func TestBoardDenseLayoutAndDeletionPass(t *testing.T) {
 	for _, want := range []string{
 		`class="dense-table dispatch-table"`,
 		`<th class="id-col">ID</th>`,
-		`<th class="status-col">STATUS</th>`,
-		`<th class="kind-col">KIND</th>`,
-		`<th class="prio-col">PRIO</th>`,
+		`<th class="state-col">STATE</th>`,
 		`<th class="dispatch-col">DISPATCH</th>`,
-		`<th class="num-col replies-col">REPLIES</th>`,
 		`<th class="num-col updated-col">CLEARED</th>`,
 		`<th class="line-col">TARGET LINE</th>`,
 		`<section class="board">`,
@@ -1524,13 +1618,26 @@ func TestBoardDenseLayoutAndDeletionPass(t *testing.T) {
 			t.Errorf("dense board missing %q", want)
 		}
 	}
-	for _, gone := range []string{"ID / LINE", "STATUS / META", "ID / TARGET", "showing 1 of", "ACTIVITY"} {
+	for _, gone := range []string{"ID / LINE", "STATUS / META", "ID / TARGET", "showing 1 of", "ACTIVITY", ">KIND<", ">PRIO<", ">REPLIES<"} {
 		if strings.Contains(filtered, gone) {
 			t.Errorf("dense board still renders %q", gone)
 		}
 	}
 	if strings.Contains(filtered, `<th class="line-col">LINE</th>`) {
 		t.Errorf("LINE column must be omitted when filtered to a single line")
+	}
+	if !strings.Contains(filtered, `class="dispatch-flags"`) {
+		t.Errorf("rows with a severity must render dispatch flags")
+	}
+	plain := tk
+	plain.Severity = ""
+	ordinary := render(BoardData{SelectedStatus: "active", Tickets: []BoardRow{{Ticket: plain, DisplayID: "PROJ-1"}}})
+	if strings.Contains(ordinary, `class="dispatch-flags"`) || strings.Contains(ordinary, `class="reply-pill"`) {
+		t.Errorf("ordinary rows must not reserve space for empty flags or replies")
+	}
+	withReply := render(BoardData{SelectedStatus: "active", Tickets: []BoardRow{{Ticket: plain, DisplayID: "PROJ-1", CommentCount: 3}}})
+	if !strings.Contains(withReply, `class="reply-pill" title="3 replies"`) {
+		t.Errorf("reply counts must render as an inline speech bubble in the dispatch title cell")
 	}
 
 	unfiltered := render(BoardData{SelectedStatus: "active", Tickets: []BoardRow{{Ticket: tk, DisplayID: "PROJ-1"}}})

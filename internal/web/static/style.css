@@ -534,16 +534,16 @@ body {
 .sidebar {
   background: var(--sidebar-bg);
   border-right: 1px solid var(--border);
-  padding: 1rem 0.75rem 2rem;
+  padding: 0.5rem 0.45rem 1.25rem;
   display: flex;
   flex-direction: column;
-  gap: 1.25rem;
+  gap: 0.55rem;
 }
 
 .sidebar-section {
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: 1px;
 }
 
 .sidebar-label {
@@ -559,10 +559,11 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.5rem 0.6rem;
-  border-radius: 6px;
+  gap: 0.35rem;
+  padding: 0.22rem 0.45rem;
+  border-radius: 4px;
   border: 1px solid transparent;
+  font-size: 0.82rem;
   transition: background 0.1s ease, border-color 0.1s ease;
 }
 
@@ -579,24 +580,19 @@ body {
   color: var(--amber);
 }
 
-.nav-name-stack {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
 .nav-name {
   font-weight: 600;
-  font-size: 0.88rem;
+  font-size: 0.82rem;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.nav-slug {
+.roadmap-slug {
   font-family: var(--mono);
   font-size: 0.7rem;
   color: var(--muted);
+  font-weight: 400;
 }
 
 .nav-hint {
@@ -637,13 +633,11 @@ body {
   margin-left: 2px;
 }
 
-/* Fluid Main Canvas — deliberate band rhythm, bounded at 1440px */
+/* Fluid Main Canvas — full-width operator surface without dead side gutters. */
 .main-canvas {
   width: 100%;
-  max-width: 1440px;
-  margin: 0 auto;
   min-width: 0;
-  padding: 14px 20px 28px;
+  padding: 12px 18px 24px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -2082,6 +2076,9 @@ a.external-id-link:hover {
 }
 
 .empty {
+  max-width: 640px;
+  margin-left: auto;
+  margin-right: auto;
   padding: 2.5rem 1.25rem;
   text-align: center;
   color: var(--muted);
@@ -2435,7 +2432,6 @@ a.external-id-link:hover {
   .sidebar-label {
     padding: 0 0.3rem 0 0;
   }
-  .nav-slug { display: none; }
   .main-canvas,
   .main-content {
     padding: 1rem;
@@ -3800,6 +3796,32 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   white-space: nowrap;
 }
 
+.sidebar-all-lines {
+  margin: 1px 0 0;
+}
+.sidebar-all-lines summary {
+  padding: 0.2rem 0.45rem;
+  border-radius: 4px;
+  color: var(--muted);
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 0.68rem;
+}
+.sidebar-all-lines[open] summary { margin-bottom: 1px; }
+.sidebar-all-lines summary:hover { background: var(--panel); color: var(--text); }
+.sidebar-filter {
+  width: calc(100% - 0.2rem);
+  margin: 0.2rem 0.1rem 0;
+  padding: 0.22rem 0.4rem;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-1);
+  color: var(--text);
+  font: 0.68rem var(--mono);
+}
+.sidebar-project[hidden] { display: none; }
+
 /* Sidings dense overhaul (dense-operator-web-ui §4.3) */
 .band-summary {
   display: flex;
@@ -3807,25 +3829,40 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   gap: 8px;
   min-width: 0;
 }
+.sidings-table,
+.dispatch-table {
+  table-layout: auto;
+}
+.sidings-table th,
+.sidings-table td,
+.dispatch-table th,
+.dispatch-table td {
+  padding: 0.22rem 0.45rem;
+}
 .sidings-table .id-col,
 .sidings-table .siding-col,
-.sidings-table .status-col,
-.sidings-table .kind-col,
-.sidings-table .prio-col,
-.sidings-table .replies-col,
+.sidings-table .state-col,
 .sidings-table .updated-col,
-.sidings-table .reporter-col {
+.sidings-table .reporter-col,
+.dispatch-table .id-col,
+.dispatch-table .line-col,
+.dispatch-table .state-col,
+.dispatch-table .updated-col,
+.dispatch-table .reporter-col {
   width: 1%;
   white-space: nowrap;
 }
-.sidings-table .friction-col {
-  width: auto;
+.sidings-table .friction-col,
+.dispatch-table .dispatch-col {
+  width: 100%;
 }
-.sidings-table .friction-cell {
+.sidings-table .friction-cell,
+.dispatch-table .dispatch-cell {
   white-space: normal;
 }
-.sidings-table .friction-cell .title-text {
-  display: block;
+.sidings-table .friction-cell .title-text,
+.dispatch-table .dispatch-cell .title-line {
+  display: inline;
 }
 @media (max-width: 860px) {
   .upstream-repo-form {
@@ -3845,27 +3882,36 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   background: var(--surface-3);
 }
 
-/* Dispatch tables: single-fact columns for the Concourse board (dense-operator-web-ui §4.1) */
-.dispatch-table .id-col { width: 13%; }
-.dispatch-table .line-col { width: 9%; }
-.dispatch-table .status-col { width: 8%; }
-.dispatch-table .kind-col { width: 7%; }
-.dispatch-table .prio-col { width: 6%; }
-.dispatch-table .replies-col { width: 6%; }
-.dispatch-table .updated-col { width: 8%; }
-.dispatch-table .reporter-col { width: 10%; }
-.dispatch-table .dispatch-cell {
-  white-space: normal;
-}
+/* Dispatch tables: shrink-to-fit metadata and one full title track. */
 .dispatch-table .dispatch-cell .title-line {
-  display: block;
   overflow-wrap: anywhere;
 }
-.dispatch-table .dispatch-flags {
+.state-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+.reply-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: .35rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: .68rem;
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.reply-pill svg { display: block; flex: 0 0 auto; }
+.dispatch-table .dispatch-flags,
+.sidings-table .dispatch-flags {
   display: inline-flex;
   flex-wrap: wrap;
   gap: .25rem;
-  margin-top: .15rem;
+  margin-left: .35rem;
+  vertical-align: middle;
 }
 .dispatch-table .reporter-cell {
   overflow: hidden;

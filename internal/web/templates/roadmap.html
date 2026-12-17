@@ -111,17 +111,14 @@
           <span class="sidebar-label">Lines ({{len .Sidebar.AdoptedProjects}})</span>
           <span class="sidebar-legend" title="Incoming open for project / Outgoing open filed by project">↓in · ↑out</span>
         </div>
-        {{range .Sidebar.AdoptedProjects}}
-        <a href="/projects/{{.Slug}}/roadmap" class="nav-item{{if eq $.ProjectSlug .Slug}} active{{end}}">
-          <span class="nav-name-stack">
-            <span class="nav-name">{{.DisplayName}}</span>
-            <span class="nav-slug">{{.Slug}}</span>
-          </span>
-          <span class="nav-io">
-            <span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open incoming for {{.Slug}}">↓{{.OpenCount}}</span>
-            <span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}" title="{{.OutgoingOpenCount}} open outgoing filed by {{.Slug}}">↑{{.OutgoingOpenCount}}</span>
-          </span>
-        </a>
+        {{$sidebarTop := .Sidebar.AdoptedProjects}}
+        {{if .Sidebar.OtherProjects}}{{$sidebarTop = .Sidebar.TopProjects}}{{end}}
+        {{range $sidebarTop}}
+        <a href="/projects/{{.Slug}}/roadmap" class="nav-item sidebar-project{{if eq $.ProjectSlug .Slug}} active{{end}}" title="{{.Slug}}"><span class="nav-name">{{.DisplayName}}</span><span class="nav-io"><span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open incoming for {{.Slug}}">↓{{.OpenCount}}</span><span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}" title="{{.OutgoingOpenCount}} open outgoing filed by {{.Slug}}">↑{{.OutgoingOpenCount}}</span></span></a>
+        {{end}}
+        {{if .Sidebar.OtherProjects}}
+        <details class="sidebar-all-lines"><summary>All lines (+{{len .Sidebar.OtherProjects}} more)</summary>{{range .Sidebar.OtherProjects}}<a href="/projects/{{.Slug}}/roadmap" class="nav-item sidebar-project{{if eq $.ProjectSlug .Slug}} active{{end}}" title="{{.Slug}}"><span class="nav-name">{{.DisplayName}}</span><span class="nav-io"><span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}">↓{{.OpenCount}}</span><span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}">↑{{.OutgoingOpenCount}}</span></span></a>{{end}}</details>
+        <input type="search" class="sidebar-filter" placeholder="Filter lines…" aria-label="Filter lines" oninput="(function(input){var q=input.value.toLowerCase(),section=input.closest('.sidebar-section'),details=section.querySelector('details');section.querySelectorAll('.sidebar-project').forEach(function(row){row.hidden=!!q&&!(row.textContent+' '+row.title).toLowerCase().includes(q)});if(q&&details)details.open=true})(this)">
         {{end}}
       </div>
 
@@ -149,7 +146,7 @@
         {{range .Sections}}
         <article class="card roadmap-section" aria-label="Roadmap for {{.Slug}}">
           <header class="roadmap-strip">
-            <h2 class="roadmap-strip-title"><a href="/projects/{{.Slug}}/roadmap">{{.DisplayName}}</a> <span class="nav-slug">{{.Slug}}</span></h2>
+            <h2 class="roadmap-strip-title"><a href="/projects/{{.Slug}}/roadmap">{{.DisplayName}}</a> <span class="roadmap-slug">{{.Slug}}</span></h2>
             <dl class="roadmap-publication">
               <dt>PUBLISHED</dt>
               <dd>{{if .PublishedAt.IsZero}}not synced{{else}}<time datetime="{{isoTime .PublishedAt}}">{{fmtTime .PublishedAt}}</time>{{end}}</dd>

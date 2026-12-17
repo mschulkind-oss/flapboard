@@ -117,17 +117,28 @@
           <span class="sidebar-label">Lines ({{len .Sidebar.AdoptedProjects}})</span>
           <span class="sidebar-legend" title="Incoming open for project / Outgoing open filed by project">↓in · ↑out</span>
         </div>
-        {{range .Sidebar.AdoptedProjects}}
-        <a href="/?project={{.Slug}}" class="nav-item{{if eq $selectedProj .Slug}} active{{end}}">
-          <span class="nav-name-stack">
-            <span class="nav-name">{{.DisplayName}}</span>
-            <span class="nav-slug">{{.Slug}}</span>
-          </span>
+        {{$sidebarTop := .Sidebar.AdoptedProjects}}
+        {{if .Sidebar.OtherProjects}}{{$sidebarTop = .Sidebar.TopProjects}}{{end}}
+        {{range $sidebarTop}}
+        <a href="/?project={{.Slug}}" class="nav-item sidebar-project{{if eq $selectedProj .Slug}} active{{end}}" title="{{.Slug}}">
+          <span class="nav-name">{{.DisplayName}}</span>
           <span class="nav-io">
             <span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open incoming for {{.Slug}}">↓{{.OpenCount}}</span>
             <span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}" title="{{.OutgoingOpenCount}} open outgoing filed by {{.Slug}}">↑{{.OutgoingOpenCount}}</span>
           </span>
         </a>
+        {{end}}
+        {{if .Sidebar.OtherProjects}}
+        <details class="sidebar-all-lines">
+          <summary>All lines (+{{len .Sidebar.OtherProjects}} more)</summary>
+          {{range .Sidebar.OtherProjects}}
+          <a href="/?project={{.Slug}}" class="nav-item sidebar-project{{if eq $selectedProj .Slug}} active{{end}}" title="{{.Slug}}">
+            <span class="nav-name">{{.DisplayName}}</span>
+            <span class="nav-io"><span class="io-pill io-in{{if gt .OpenCount 0}} active{{end}}" title="{{.OpenCount}} open incoming for {{.Slug}}">↓{{.OpenCount}}</span><span class="io-pill io-out{{if gt .OutgoingOpenCount 0}} active{{end}}" title="{{.OutgoingOpenCount}} open outgoing filed by {{.Slug}}">↑{{.OutgoingOpenCount}}</span></span>
+          </a>
+          {{end}}
+        </details>
+        <input type="search" class="sidebar-filter" placeholder="Filter lines…" aria-label="Filter lines" oninput="(function(input){var q=input.value.toLowerCase(),section=input.closest('.sidebar-section'),details=section.querySelector('details');section.querySelectorAll('.sidebar-project').forEach(function(row){row.hidden=!!q&&!(row.textContent+' '+row.title).toLowerCase().includes(q)});if(q&&details)details.open=true})(this)">
         {{end}}
       </div>
 
@@ -469,11 +480,8 @@
             <tr>
               <th class="id-col">ID</th>
               {{if not $selectedProj}}<th class="line-col">LINE</th>{{end}}
-              <th class="status-col">STATUS</th>
-              <th class="kind-col">KIND</th>
-              <th class="prio-col">PRIO</th>
+              <th class="state-col">STATE</th>
               <th class="dispatch-col">DISPATCH</th>
-              <th class="num-col replies-col">REPLIES</th>
               <th class="num-col updated-col">UPDATED</th>
               <th class="reporter-col">REPORTER</th>
             </tr>
@@ -502,9 +510,7 @@
                 {{end}}
             </td>
               {{if not $selectedProj}}<td class="line-col" data-label="LINE"><a class="proj-pill filter-chip{{if eq $selectedProj $ticket.Project}} is-active-filter{{end}}" href="{{if eq $selectedProj $ticket.Project}}{{$filterURLs.ClearProject}}{{else}}{{$filterURLs.SetProject}}{{$ticket.Project}}{{end}}" title="Filter by line: {{$ticket.Project}}">{{$ticket.Project}}</a></td>{{end}}
-              <td class="status-col" data-label="STATUS"><a class="pill {{statusClass $ticket.Status}} filter-chip{{if eq $selectedStatus $ticket.Status}} is-active-filter{{end}}" href="{{if and (eq $selectedStatus $ticket.Status) (ne $ticket.Status "active")}}{{$filterURLs.ResetStatus}}{{else}}{{$filterURLs.SetStatus}}{{$ticket.Status}}{{end}}" title="Filter by status: {{$ticket.Status}}">{{upper $ticket.Status}}</a></td>
-              <td class="kind-col" data-label="KIND"><a class="kind-chip filter-chip{{if eq $selectedKind $ticket.Kind}} is-active-filter{{end}}" href="{{if eq $selectedKind $ticket.Kind}}{{$filterURLs.ClearKind}}{{else}}{{$filterURLs.SetKind}}{{$ticket.Kind}}{{end}}" title="Filter by kind: {{$ticket.Kind}}">{{$ticket.Kind}}</a></td>
-              <td class="prio-col" data-label="PRIO">{{if and $ticket.Priority (ne $ticket.Priority "normal")}}<a class="priority-chip prio-{{$ticket.Priority}} filter-chip{{if eq $selectedPriority $ticket.Priority}} is-active-filter{{end}}" href="{{if eq $selectedPriority $ticket.Priority}}{{$filterURLs.ClearPriority}}{{else}}{{$filterURLs.SetPriority}}{{$ticket.Priority}}{{end}}" title="Filter by priority: {{$ticket.Priority}}">{{$ticket.Priority}}</a>{{else}}<span class="val-absent">—</span>{{end}}</td>
+              <td class="state-col" data-label="STATE"><span class="state-cluster"><a class="pill {{statusClass $ticket.Status}} filter-chip{{if eq $selectedStatus $ticket.Status}} is-active-filter{{end}}" href="{{if and (eq $selectedStatus $ticket.Status) (ne $ticket.Status "active")}}{{$filterURLs.ResetStatus}}{{else}}{{$filterURLs.SetStatus}}{{$ticket.Status}}{{end}}" title="Filter by status: {{$ticket.Status}}">{{upper $ticket.Status}}</a><a class="kind-chip filter-chip{{if eq $selectedKind $ticket.Kind}} is-active-filter{{end}}" href="{{if eq $selectedKind $ticket.Kind}}{{$filterURLs.ClearKind}}{{else}}{{$filterURLs.SetKind}}{{$ticket.Kind}}{{end}}" title="Filter by kind: {{$ticket.Kind}}">{{$ticket.Kind}}</a>{{if and $ticket.Priority (ne $ticket.Priority "normal")}}<a class="priority-chip prio-{{$ticket.Priority}} filter-chip{{if eq $selectedPriority $ticket.Priority}} is-active-filter{{end}}" href="{{if eq $selectedPriority $ticket.Priority}}{{$filterURLs.ClearPriority}}{{else}}{{$filterURLs.SetPriority}}{{$ticket.Priority}}{{end}}" title="Filter by priority: {{$ticket.Priority}}">{{$ticket.Priority}}</a>{{end}}</span></td>
               <td class="dispatch-cell" data-label="DISPATCH">
                 <span class="title-line">
                   <a class="title-text row-link" href="/tickets/{{.DisplayID}}">{{$ticket.Title}}</a>
@@ -514,17 +520,17 @@
                     {{range $ticket.Labels}}<a class="label filter-chip{{if eq $selectedLabel .}} is-active-filter{{end}}" href="{{if eq $selectedLabel .}}{{$filterURLs.ClearLabel}}{{else}}{{$filterURLs.SetLabel}}{{.}}{{end}}" title="Filter by label: {{.}}">{{.}}</a>{{end}}
                   </span>
                   {{end}}
+                  {{if $.CommentCountsUnavailable}}<span class="val-nodata">no data</span>{{else if gt .CommentCount 0}}<span class="reply-pill" title="{{.CommentCount}} replies"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2 2.5h12v8H8l-3.5 3v-3H2z"/></svg>{{.CommentCount}}</span>{{end}}
                 </span>
                 {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
-                <span class="dispatch-flags">
+                {{if or (gt .SurveyTotal 0) $ticket.Severity $ticket.IsQuarantined $ticket.Trust $ticket.Sensitivity}}<span class="dispatch-flags">
                   {{if gt .SurveyTotal 0}}<span class="survey-pill" title="Survey: {{.SurveyResponded}}/{{.SurveyTotal}} responded">SURVEY <span class="survey-frac">{{.SurveyResponded}}/{{.SurveyTotal}}</span></span>{{end}}
                   {{if $ticket.Severity}}<a class="sev-chip sev-{{$ticket.Severity}} filter-chip{{if eq $selectedSeverity $ticket.Severity}} is-active-filter{{end}}" href="{{if eq $selectedSeverity $ticket.Severity}}{{$filterURLs.ClearSeverity}}{{else}}{{$filterURLs.SetSeverity}}{{$ticket.Severity}}{{end}}" title="Filter by severity: {{$ticket.Severity}}">{{$ticket.Severity}}</a>{{end}}
                   {{if $ticket.IsQuarantined}}<span class="badge trust-badge trust-quarantined" title="Gate 1 Quarantine">QUARANTINED</span>{{end}}
                   {{if $ticket.Trust}}<span class="badge trust-badge trust-{{$ticket.Trust}}" title="Trust: {{$ticket.Trust}}">{{$ticket.Trust}}</span>{{end}}
                   {{if $ticket.Sensitivity}}<span class="badge sensitivity-badge sensitivity-{{$ticket.Sensitivity}}" title="Sensitivity: {{$ticket.Sensitivity}}">{{$ticket.Sensitivity}}</span>{{end}}
-                </span>
+                </span>{{end}}
               </td>
-              <td class="num-col replies-col" data-label="REPLIES">{{if gt .CommentCount 0}}{{.CommentCount}}{{else}}<span class="val-absent">—</span>{{end}}</td>
               <td class="num-col updated-col" data-label="UPDATED"><time class="rel-time" datetime="{{isoTime $ticket.UpdatedAt}}" title="{{fmtTime $ticket.UpdatedAt}}">{{relTime $ticket.UpdatedAt}}</time></td>
               <td class="reporter-cell" data-label="REPORTER"><span class="actor-line{{if $ticket.IsGitHub}} actor-linked{{end}}" title="{{.ReporterTitle}}">{{.ReporterDisplay}}</span></td>
           </tr>
@@ -532,9 +538,9 @@
           </tbody>
         </table>
         <div class="table-legend">
-          <span>— = not set or zero replies</span>
-          <span>PRIO shows only non-normal priority</span>
-          <span>LINE column hidden when filtered to one line</span>
+          <span>STATE = status + kind + non-normal priority</span>
+          <span>speech bubble = replies</span>
+          <span>LINE hidden when filtered to one line</span>
         </div>
         {{else}}
           {{if and (not .Sidebar.AdoptedProjects) (not .HasActiveFilter)}}
@@ -571,11 +577,8 @@
             <tr>
               <th class="id-col">ID</th>
               {{if not $selectedProj}}<th class="line-col">LINE</th>{{end}}
-              <th class="status-col">STATUS</th>
-              <th class="kind-col">KIND</th>
-              <th class="prio-col">PRIO</th>
+              <th class="state-col">STATE</th>
               <th class="dispatch-col">DISPATCH</th>
-              <th class="num-col replies-col">REPLIES</th>
               <th class="num-col updated-col">CLEARED</th>
               <th class="reporter-col">REPORTER</th>
             </tr>
@@ -604,9 +607,7 @@
                 {{end}}
             </td>
               {{if not $selectedProj}}<td class="line-col" data-label="LINE"><a class="proj-pill filter-chip{{if eq $selectedProj $ticket.Project}} is-active-filter{{end}}" href="{{if eq $selectedProj $ticket.Project}}{{$filterURLs.ClearProject}}{{else}}{{$filterURLs.SetProject}}{{$ticket.Project}}{{end}}" title="Filter by line: {{$ticket.Project}}">{{$ticket.Project}}</a></td>{{end}}
-              <td class="status-col" data-label="STATUS"><a class="pill {{statusClass $ticket.Status}} filter-chip{{if eq $selectedStatus $ticket.Status}} is-active-filter{{end}}" href="{{if and (eq $selectedStatus $ticket.Status) (ne $ticket.Status "active")}}{{$filterURLs.ResetStatus}}{{else}}{{$filterURLs.SetStatus}}{{$ticket.Status}}{{end}}" title="Filter by status: {{$ticket.Status}}">{{upper $ticket.Status}}</a></td>
-              <td class="kind-col" data-label="KIND"><a class="kind-chip filter-chip{{if eq $selectedKind $ticket.Kind}} is-active-filter{{end}}" href="{{if eq $selectedKind $ticket.Kind}}{{$filterURLs.ClearKind}}{{else}}{{$filterURLs.SetKind}}{{$ticket.Kind}}{{end}}" title="Filter by kind: {{$ticket.Kind}}">{{$ticket.Kind}}</a></td>
-              <td class="prio-col" data-label="PRIO">{{if and $ticket.Priority (ne $ticket.Priority "normal")}}<a class="priority-chip prio-{{$ticket.Priority}} filter-chip{{if eq $selectedPriority $ticket.Priority}} is-active-filter{{end}}" href="{{if eq $selectedPriority $ticket.Priority}}{{$filterURLs.ClearPriority}}{{else}}{{$filterURLs.SetPriority}}{{$ticket.Priority}}{{end}}" title="Filter by priority: {{$ticket.Priority}}">{{$ticket.Priority}}</a>{{else}}<span class="val-absent">—</span>{{end}}</td>
+              <td class="state-col" data-label="STATE"><span class="state-cluster"><a class="pill {{statusClass $ticket.Status}} filter-chip{{if eq $selectedStatus $ticket.Status}} is-active-filter{{end}}" href="{{if and (eq $selectedStatus $ticket.Status) (ne $ticket.Status "active")}}{{$filterURLs.ResetStatus}}{{else}}{{$filterURLs.SetStatus}}{{$ticket.Status}}{{end}}" title="Filter by status: {{$ticket.Status}}">{{upper $ticket.Status}}</a><a class="kind-chip filter-chip{{if eq $selectedKind $ticket.Kind}} is-active-filter{{end}}" href="{{if eq $selectedKind $ticket.Kind}}{{$filterURLs.ClearKind}}{{else}}{{$filterURLs.SetKind}}{{$ticket.Kind}}{{end}}" title="Filter by kind: {{$ticket.Kind}}">{{$ticket.Kind}}</a>{{if and $ticket.Priority (ne $ticket.Priority "normal")}}<a class="priority-chip prio-{{$ticket.Priority}} filter-chip{{if eq $selectedPriority $ticket.Priority}} is-active-filter{{end}}" href="{{if eq $selectedPriority $ticket.Priority}}{{$filterURLs.ClearPriority}}{{else}}{{$filterURLs.SetPriority}}{{$ticket.Priority}}{{end}}" title="Filter by priority: {{$ticket.Priority}}">{{$ticket.Priority}}</a>{{end}}</span></td>
               <td class="dispatch-cell" data-label="DISPATCH">
                 <span class="title-line">
                   <a class="title-text row-link" href="/tickets/{{.DisplayID}}">{{$ticket.Title}}</a>
@@ -616,17 +617,17 @@
                     {{range $ticket.Labels}}<a class="label filter-chip{{if eq $selectedLabel .}} is-active-filter{{end}}" href="{{if eq $selectedLabel .}}{{$filterURLs.ClearLabel}}{{else}}{{$filterURLs.SetLabel}}{{.}}{{end}}" title="Filter by label: {{.}}">{{.}}</a>{{end}}
                   </span>
                   {{end}}
+                  {{if $.CommentCountsUnavailable}}<span class="val-nodata">no data</span>{{else if gt .CommentCount 0}}<span class="reply-pill" title="{{.CommentCount}} replies"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2 2.5h12v8H8l-3.5 3v-3H2z"/></svg>{{.CommentCount}}</span>{{end}}
                 </span>
                 {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
-                <span class="dispatch-flags">
+                {{if or (gt .SurveyTotal 0) $ticket.Severity $ticket.IsQuarantined $ticket.Trust $ticket.Sensitivity}}<span class="dispatch-flags">
                   {{if gt .SurveyTotal 0}}<span class="survey-pill" title="Survey: {{.SurveyResponded}}/{{.SurveyTotal}} responded">SURVEY <span class="survey-frac">{{.SurveyResponded}}/{{.SurveyTotal}}</span></span>{{end}}
                   {{if $ticket.Severity}}<a class="sev-chip sev-{{$ticket.Severity}} filter-chip{{if eq $selectedSeverity $ticket.Severity}} is-active-filter{{end}}" href="{{if eq $selectedSeverity $ticket.Severity}}{{$filterURLs.ClearSeverity}}{{else}}{{$filterURLs.SetSeverity}}{{$ticket.Severity}}{{end}}" title="Filter by severity: {{$ticket.Severity}}">{{$ticket.Severity}}</a>{{end}}
                   {{if $ticket.IsQuarantined}}<span class="badge trust-badge trust-quarantined" title="Gate 1 Quarantine">QUARANTINED</span>{{end}}
                   {{if $ticket.Trust}}<span class="badge trust-badge trust-{{$ticket.Trust}}" title="Trust: {{$ticket.Trust}}">{{$ticket.Trust}}</span>{{end}}
                   {{if $ticket.Sensitivity}}<span class="badge sensitivity-badge sensitivity-{{$ticket.Sensitivity}}" title="Sensitivity: {{$ticket.Sensitivity}}">{{$ticket.Sensitivity}}</span>{{end}}
-                </span>
+                </span>{{end}}
               </td>
-              <td class="num-col replies-col" data-label="REPLIES">{{if gt .CommentCount 0}}{{.CommentCount}}{{else}}<span class="val-absent">—</span>{{end}}</td>
               <td class="num-col updated-col" data-label="UPDATED"><time class="rel-time" datetime="{{isoTime $ticket.UpdatedAt}}" title="{{fmtTime $ticket.UpdatedAt}}">{{relTime $ticket.UpdatedAt}}</time></td>
               <td class="reporter-cell" data-label="REPORTER"><span class="actor-line{{if $ticket.IsGitHub}} actor-linked{{end}}" title="{{.ReporterTitle}}">{{.ReporterDisplay}}</span></td>
           </tr>
@@ -649,11 +650,8 @@
             <tr>
               <th class="id-col">ID</th>
               <th class="line-col">TARGET LINE</th>
-              <th class="status-col">STATUS</th>
-              <th class="kind-col">KIND</th>
-              <th class="prio-col">PRIO</th>
+              <th class="state-col">STATE</th>
               <th class="dispatch-col">DISPATCH</th>
-              <th class="num-col replies-col">REPLIES</th>
               <th class="num-col updated-col">UPDATED</th>
               <th class="reporter-col">REPORTER</th>
             </tr>
@@ -682,9 +680,7 @@
                 {{end}}
             </td>
               <td class="line-col" data-label="TARGET"><a class="proj-pill filter-chip{{if eq $selectedProj $ticket.Project}} is-active-filter{{end}}" href="{{if eq $selectedProj $ticket.Project}}{{$filterURLs.ClearProject}}{{else}}{{$filterURLs.SetProject}}{{$ticket.Project}}{{end}}" title="Filter by line: {{$ticket.Project}}">{{$ticket.Project}}</a></td>
-              <td class="status-col" data-label="STATUS"><a class="pill {{statusClass $ticket.Status}} filter-chip{{if eq $selectedStatus $ticket.Status}} is-active-filter{{end}}" href="{{if and (eq $selectedStatus $ticket.Status) (ne $ticket.Status "active")}}{{$filterURLs.ResetStatus}}{{else}}{{$filterURLs.SetStatus}}{{$ticket.Status}}{{end}}" title="Filter by status: {{$ticket.Status}}">{{upper $ticket.Status}}</a></td>
-              <td class="kind-col" data-label="KIND"><a class="kind-chip filter-chip{{if eq $selectedKind $ticket.Kind}} is-active-filter{{end}}" href="{{if eq $selectedKind $ticket.Kind}}{{$filterURLs.ClearKind}}{{else}}{{$filterURLs.SetKind}}{{$ticket.Kind}}{{end}}" title="Filter by kind: {{$ticket.Kind}}">{{$ticket.Kind}}</a></td>
-              <td class="prio-col" data-label="PRIO">{{if and $ticket.Priority (ne $ticket.Priority "normal")}}<a class="priority-chip prio-{{$ticket.Priority}} filter-chip{{if eq $selectedPriority $ticket.Priority}} is-active-filter{{end}}" href="{{if eq $selectedPriority $ticket.Priority}}{{$filterURLs.ClearPriority}}{{else}}{{$filterURLs.SetPriority}}{{$ticket.Priority}}{{end}}" title="Filter by priority: {{$ticket.Priority}}">{{$ticket.Priority}}</a>{{else}}<span class="val-absent">—</span>{{end}}</td>
+              <td class="state-col" data-label="STATE"><span class="state-cluster"><a class="pill {{statusClass $ticket.Status}} filter-chip{{if eq $selectedStatus $ticket.Status}} is-active-filter{{end}}" href="{{if and (eq $selectedStatus $ticket.Status) (ne $ticket.Status "active")}}{{$filterURLs.ResetStatus}}{{else}}{{$filterURLs.SetStatus}}{{$ticket.Status}}{{end}}" title="Filter by status: {{$ticket.Status}}">{{upper $ticket.Status}}</a><a class="kind-chip filter-chip{{if eq $selectedKind $ticket.Kind}} is-active-filter{{end}}" href="{{if eq $selectedKind $ticket.Kind}}{{$filterURLs.ClearKind}}{{else}}{{$filterURLs.SetKind}}{{$ticket.Kind}}{{end}}" title="Filter by kind: {{$ticket.Kind}}">{{$ticket.Kind}}</a>{{if and $ticket.Priority (ne $ticket.Priority "normal")}}<a class="priority-chip prio-{{$ticket.Priority}} filter-chip{{if eq $selectedPriority $ticket.Priority}} is-active-filter{{end}}" href="{{if eq $selectedPriority $ticket.Priority}}{{$filterURLs.ClearPriority}}{{else}}{{$filterURLs.SetPriority}}{{$ticket.Priority}}{{end}}" title="Filter by priority: {{$ticket.Priority}}">{{$ticket.Priority}}</a>{{end}}</span></td>
               <td class="dispatch-cell" data-label="DISPATCH">
                 <span class="title-line">
                   <a class="title-text row-link" href="/tickets/{{.DisplayID}}">{{$ticket.Title}}</a>
@@ -694,17 +690,17 @@
                     {{range $ticket.Labels}}<a class="label filter-chip{{if eq $selectedLabel .}} is-active-filter{{end}}" href="{{if eq $selectedLabel .}}{{$filterURLs.ClearLabel}}{{else}}{{$filterURLs.SetLabel}}{{.}}{{end}}" title="Filter by label: {{.}}">{{.}}</a>{{end}}
                   </span>
                   {{end}}
+                  {{if $.CommentCountsUnavailable}}<span class="val-nodata">no data</span>{{else if gt .CommentCount 0}}<span class="reply-pill" title="{{.CommentCount}} replies"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2 2.5h12v8H8l-3.5 3v-3H2z"/></svg>{{.CommentCount}}</span>{{end}}
                 </span>
                 {{if .Snippet}}<span class="snippet">{{.Snippet}}</span>{{end}}
-                <span class="dispatch-flags">
+                {{if or (gt .SurveyTotal 0) $ticket.Severity $ticket.IsQuarantined $ticket.Trust $ticket.Sensitivity}}<span class="dispatch-flags">
                   {{if gt .SurveyTotal 0}}<span class="survey-pill" title="Survey: {{.SurveyResponded}}/{{.SurveyTotal}} responded">SURVEY <span class="survey-frac">{{.SurveyResponded}}/{{.SurveyTotal}}</span></span>{{end}}
                   {{if $ticket.Severity}}<a class="sev-chip sev-{{$ticket.Severity}} filter-chip{{if eq $selectedSeverity $ticket.Severity}} is-active-filter{{end}}" href="{{if eq $selectedSeverity $ticket.Severity}}{{$filterURLs.ClearSeverity}}{{else}}{{$filterURLs.SetSeverity}}{{$ticket.Severity}}{{end}}" title="Filter by severity: {{$ticket.Severity}}">{{$ticket.Severity}}</a>{{end}}
                   {{if $ticket.IsQuarantined}}<span class="badge trust-badge trust-quarantined" title="Gate 1 Quarantine">QUARANTINED</span>{{end}}
                   {{if $ticket.Trust}}<span class="badge trust-badge trust-{{$ticket.Trust}}" title="Trust: {{$ticket.Trust}}">{{$ticket.Trust}}</span>{{end}}
                   {{if $ticket.Sensitivity}}<span class="badge sensitivity-badge sensitivity-{{$ticket.Sensitivity}}" title="Sensitivity: {{$ticket.Sensitivity}}">{{$ticket.Sensitivity}}</span>{{end}}
-                </span>
+                </span>{{end}}
               </td>
-              <td class="num-col replies-col" data-label="REPLIES">{{if gt .CommentCount 0}}{{.CommentCount}}{{else}}<span class="val-absent">—</span>{{end}}</td>
               <td class="num-col updated-col" data-label="UPDATED"><time class="rel-time" datetime="{{isoTime $ticket.UpdatedAt}}" title="{{fmtTime $ticket.UpdatedAt}}">{{relTime $ticket.UpdatedAt}}</time></td>
               <td class="reporter-cell" data-label="REPORTER"><span class="actor-line{{if $ticket.IsGitHub}} actor-linked{{end}}" title="{{.ReporterTitle}}">{{.ReporterDisplay}}</span></td>
           </tr>
@@ -712,9 +708,8 @@
           </tbody>
         </table>
         <div class="table-legend">
-          <span>— = not set or zero replies</span>
-          <span>PRIO shows only non-normal priority</span>
-          <span>LINE column hidden when filtered to one line</span>
+          <span>STATE = status + kind + non-normal priority</span>
+          <span>speech bubble = replies</span>
         </div>
         {{else}}
           <div class="empty">

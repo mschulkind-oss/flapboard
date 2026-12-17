@@ -36,8 +36,9 @@ func TestRenderBoardOutput(t *testing.T) {
 	// Captured after merging PR lifecycle badges and Happy Path onboarding onto local template bindings,
 	// and again after adding the Roadmap & Docs sidebar link, and after the Concourse health table,
 	// context panel, and toolbar outbox pill replaced the telemetry cards and outbox banner,
-	// and again after the Concourse dispatch tables replaced the four-header board rows.
-	const want = "0798e157b85dd0c24126de4605b1d8a615f85875c30f76c238c589eed2f9db4b"
+	// and again after the Concourse dispatch tables replaced the four-header board rows,
+	// compacted the sidebar, and folded state/replies into the title-oriented layout.
+	const want = "3d5e23430e45b995ab195c4a4e4801b63a166c0bfa26f1b1a4c862d782a2357b"
 	if got != want {
 		t.Fatalf("board output hash = %s, want %s", got, want)
 	}
