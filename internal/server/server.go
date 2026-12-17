@@ -1749,9 +1749,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tCounts := time.Now()
-	outgoingCounts, _ := s.hub.OutgoingCountsForProjects(visible)
 	dbCountsDur := time.Since(tCounts)
 
+	var commentsUnavailable bool
 	fetchRows := func(filter index.ListFilter) ([]web.BoardRow, int, error) {
 		var out []web.BoardRow
 		if search != "" {
@@ -1769,7 +1769,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 					Snippet:   item.Snippet,
 				})
 			}
-			s.fillCommentCounts(out)
+			if err := s.fillCommentCounts(out); err != nil {
+				commentsUnavailable = true
+			}
 			return out, http.StatusOK, nil
 		}
 		tickets, err := s.hub.ListTickets(filter)
@@ -1785,7 +1787,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 				DisplayID: tk.DisplayID(),
 			})
 		}
-		s.fillCommentCounts(out)
+		if err := s.fillCommentCounts(out); err != nil {
+			commentsUnavailable = true
+		}
 		return out, http.StatusOK, nil
 	}
 
@@ -1807,6 +1811,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var recentlyCleared []web.BoardRow
+	var recentlyClearedUnavailable bool
 	if status == "active" {
 		clearedFilter := index.ListFilter{
 			Projects:    f.Projects,
@@ -1819,7 +1824,12 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 			Topics:      f.Topics,
 			Limit:       12,
 		}
-		recentlyCleared, _, _ = fetchRows(clearedFilter)
+		var clearedErr error
+		recentlyCleared, _, clearedErr = fetchRows(clearedFilter)
+		if clearedErr != nil {
+			recentlyClearedUnavailable = true
+			s.warnSidebar("recently cleared tickets", clearedErr)
+		}
 	}
 
 	var filedByRows []web.BoardRow
@@ -1845,7 +1855,11 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	dbListDur := time.Since(tList)
 
 	// Enrich survey rows with response counts and build the Active Surveys strip.
-	rawActiveSurveys, _ := s.hub.ListSurveysForProjects([]string{"open", "triaged", "in_progress", "needs_info"}, visible, 50)
+	rawActiveSurveys, surveysErr := s.hub.ListSurveysForProjects([]string{"open", "triaged", "in_progress", "needs_info"}, visible, 50)
+	surveysUnavailable := surveysErr != nil
+	if surveysUnavailable {
+		s.warnSidebar("active surveys", surveysErr)
+	}
 	activeSurveyTickets := make([]model.Ticket, 0, len(rawActiveSurveys))
 	for _, tk := range rawActiveSurveys {
 		if !gate.allowsTicket(tk) {
@@ -1876,7 +1890,11 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	for _, row := range filedByRows {
 		addSurveyID(row.Ticket)
 	}
-	surveyComments, _ := s.hub.ListCommentsForTickets(surveyTicketIDs)
+	surveyComments, surveyCommentsErr := s.hub.ListCommentsForTickets(surveyTicketIDs)
+	if surveyCommentsErr != nil {
+		s.warnSidebar("survey comments", surveyCommentsErr)
+		commentsUnavailable = true
+	}
 	enrichSurveyRows := func(list []web.BoardRow) {
 		for i := range list {
 			if len(list[i].Ticket.Targets) == 0 {
@@ -1935,35 +1953,28 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	tickerRows = append(tickerRows, filedByRows...)
 
 	tProjects := time.Now()
-	allSummaries, _ := s.hub.ListProjectSummaries()
-	managedSummaries := make([]model.ProjectSummary, 0, len(allSummaries))
-	for _, ps := range allSummaries {
-		if !slices.Contains(visible, ps.Slug) {
-			continue
-		}
-		if ps.EffectiveType() != model.BoardTypeExternal {
-			managedSummaries = append(managedSummaries, ps)
-		}
+	sidebar, bySlug := s.buildUnifiedSidebar(r, proj)
+	extSummary := sidebar.ExternalSummary
+	projects, projectsErr := s.hub.ListProjects()
+	if projectsErr != nil {
+		s.warnSidebar("project list", projectsErr)
 	}
-	sidebar, bySlug := s.web.BuildSidebar(managedSummaries, outgoingCounts, proj)
-	sidebar.ActiveSurveyCount = len(activeSurveyTickets)
-	sidebar.OutboxCount = s.outboxCountFor(visible)
-	sidebar.RoadmapCount = s.roadmapReadableCount(gate, visible)
-	s.applyHumanAuthSidebar(&sidebar, r)
-	extSummary, _ := s.hub.ExternalSummaryForProjects(visible)
-	projects, _ := s.hub.ListProjects()
 	projects = slices.DeleteFunc(projects, func(slug string) bool { return !slices.Contains(visible, slug) })
 	kinds := s.hub.AllowedKinds(proj)
 	dbProjectsDur := time.Since(tProjects)
 
 	tFlow := time.Now()
-	fs, _ := s.hub.FlowStatsForProjects(proj, visible, window)
+	fs, fsErr := s.hub.FlowStatsForProjects(proj, visible, window)
+	if fsErr != nil {
+		s.warnSidebar("flow stats", fsErr)
+	}
 	dbFlowDur := time.Since(tFlow)
 
 	done := fs.Resolved + fs.Closed
 	inTransit := fs.InProgress + fs.Triaged
 	blocked := fs.NeedsInfo + fs.HighUrgent
 	flow := web.FlowOverview{
+		Unavailable:      fsErr != nil,
 		ActiveCount:      fs.Open + fs.Triaged + fs.InProgress + fs.NeedsInfo,
 		WaitingCount:     fs.Open,
 		InboxOpen:        fs.InboxOpen,
@@ -2001,29 +2012,35 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderBoard(&buf, web.BoardData{
-		Sidebar:          sidebar,
-		SelectedDetail:   bySlug[proj],
-		Flow:             flow,
-		Projects:         projects,
-		Statuses:         model.ValidStatuses,
-		Kinds:            kinds,
-		SelectedProj:     proj,
-		SelectedStatus:   status,
-		SelectedKind:     kind,
-		SelectedPriority: priority,
-		SelectedSeverity: severity,
-		SelectedTopic:    topic,
-		SelectedLabel:    label,
-		SelectedWindow:   window,
-		Query:            search,
-		ActiveSurveys:    activeSurveys,
-		Tickets:          rows,
-		RecentlyCleared:  recentlyCleared,
-		FiledByTickets:   filedByRows,
-		TickerTickets:    tickerRows,
-		TotalCount:       len(rows),
-		FiledByCount:     len(filedByRows),
-		ExternalSummary:  extSummary,
+		Sidebar:                    sidebar,
+		SelectedDetail:             bySlug[proj],
+		Flow:                       flow,
+		Projects:                   projects,
+		Statuses:                   model.ValidStatuses,
+		Kinds:                      kinds,
+		SelectedProj:               proj,
+		SelectedStatus:             status,
+		SelectedKind:               kind,
+		SelectedPriority:           priority,
+		SelectedSeverity:           severity,
+		SelectedTopic:              topic,
+		SelectedLabel:              label,
+		SelectedWindow:             window,
+		Query:                      search,
+		ActiveSurveys:              activeSurveys,
+		Tickets:                    rows,
+		RecentlyCleared:            recentlyCleared,
+		FiledByTickets:             filedByRows,
+		TickerTickets:              tickerRows,
+		TotalCount:                 len(rows),
+		FiledByCount:               len(filedByRows),
+		ExternalSummary:            extSummary,
+		FlowUnavailable:            fsErr != nil,
+		ExternalSummaryUnavailable: sidebar.ExternalUnavailable,
+		ActiveSurveysUnavailable:   surveysUnavailable || surveyCommentsErr != nil,
+		CommentCountsUnavailable:   commentsUnavailable,
+		ProjectsUnavailable:        projectsErr != nil,
+		RecentlyClearedUnavailable: recentlyClearedUnavailable,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -2041,9 +2058,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 
 // fillCommentCounts sets CommentCount on rows using a comment-count query scoped to
 // only the displayed ticket IDs (never the whole comments table).
-func (s *Server) fillCommentCounts(rows []web.BoardRow) {
+func (s *Server) fillCommentCounts(rows []web.BoardRow) error {
 	if len(rows) == 0 {
-		return
+		return nil
 	}
 	ids := make([]string, 0, len(rows))
 	seen := make(map[string]bool, len(rows))
@@ -2053,10 +2070,35 @@ func (s *Server) fillCommentCounts(rows []web.BoardRow) {
 			ids = append(ids, row.Ticket.ID)
 		}
 	}
-	counts, _ := s.hub.CommentCountsForTickets(ids)
+	counts, err := s.hub.CommentCountsForTickets(ids)
+	if err != nil {
+		s.warnSidebar("comment counts", err)
+		return err
+	}
 	for i := range rows {
 		rows[i].CommentCount = counts[rows[i].Ticket.ID]
 	}
+	return nil
+}
+
+// openPRActionCardsChecked is the error-aware counterpart to openPRActionCards for HTML view models.
+func (s *Server) openPRActionCardsChecked(ticketID string) ([]web.PRActionCard, error) {
+	actions, err := s.hub.ListPRActions(ticketID, "", "")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]web.PRActionCard, 0, len(actions))
+	for _, action := range actions {
+		t, _, err := s.hub.GetTicket(action.TicketID, "")
+		if err != nil {
+			return out, err
+		}
+		card := web.NewPRActionCard(action, t)
+		if card.Pending || card.Stale {
+			out = append(out, card)
+		}
+	}
+	return out, nil
 }
 
 func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
@@ -2068,14 +2110,16 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 	}
 	search := strings.TrimSpace(q.Get("q"))
 
-	allSummaries, _ := s.hub.ListProjectSummaries()
+	allSummaries, summariesErr := s.hub.ListProjectSummaries()
+	if summariesErr != nil {
+		s.warnSidebar("project summaries", summariesErr)
+	}
 	var sources []model.ProjectSummary
 	for _, ps := range allSummaries {
 		if ps.EffectiveType() == model.BoardTypeExternal || (ps.Slug == model.InboxProject && ps.TotalCount > 0) {
 			sources = append(sources, ps)
 		}
 	}
-	extSummary, _ := s.hub.ExternalSummary()
 
 	f := index.ListFilter{
 		ProjectType: model.BoardTypeExternal,
@@ -2116,9 +2160,12 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.fillCommentCounts(rows)
+	commentsUnavailable := s.fillCommentCounts(rows) != nil
 	bt, _ := model.LookupBoardType(model.BoardTypeExternal)
-	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
+	activeSurveyCount, surveyErr := s.hub.ActiveSurveyCount()
+	if surveyErr != nil {
+		s.warnSidebar("active survey count", surveyErr)
+	}
 	ghStatus := s.probeGitHubStatus(r.Context(), "")
 
 	var selectedSidingRepo string
@@ -2147,24 +2194,29 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 	}
 	fallbackURL := githubsync.PrefilledIssueURL(fallbackRepo, "", "")
 
-	var extSidebar web.SidebarData
-	s.applyHumanAuthSidebar(&extSidebar, r)
+	extSidebar, _ := s.buildUnifiedSidebar(r, "")
+	extSummary := extSidebar.ExternalSummary
+	summaryUnavailable := extSidebar.ExternalUnavailable
 
 	var buf bytes.Buffer
 	if err := s.web.RenderExternal(&buf, web.ExternalData{
-		Sidebar:            extSidebar,
-		Sources:            sources,
-		SelectedSource:     source,
-		SelectedStatus:     status,
-		Query:              search,
-		Statuses:           bt.Statuses,
-		Tickets:            rows,
-		Summary:            extSummary,
-		ActiveSurveyCount:  activeSurveyCount,
-		GitHubStatus:       &ghStatus,
-		SelectedSidingRepo: selectedSidingRepo,
-		MissingRepoSidings: missingRepoSidings,
-		FallbackIssueURL:   fallbackURL,
+		Sidebar:                  extSidebar,
+		SourcesUnavailable:       summariesErr != nil,
+		Sources:                  sources,
+		SelectedSource:           source,
+		SelectedStatus:           status,
+		Query:                    search,
+		Statuses:                 bt.Statuses,
+		Tickets:                  rows,
+		Summary:                  extSummary,
+		SummaryUnavailable:       summaryUnavailable,
+		CommentCountsUnavailable: commentsUnavailable,
+		ActiveSurveyUnavailable:  surveyErr != nil,
+		ActiveSurveyCount:        activeSurveyCount,
+		GitHubStatus:             &ghStatus,
+		SelectedSidingRepo:       selectedSidingRepo,
+		MissingRepoSidings:       missingRepoSidings,
+		FallbackIssueURL:         fallbackURL,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -2197,7 +2249,10 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	t = gate.sanitizeTicket(t)
 
 	tProjects := time.Now()
-	allSummaries, _ := s.hub.ListProjectSummaries()
+	allSummaries, summariesErr := s.hub.ListProjectSummaries()
+	if summariesErr != nil {
+		s.warnSidebar("project summaries", summariesErr)
+	}
 	summaries := make([]model.ProjectSummary, 0, len(allSummaries))
 	for _, ps := range allSummaries {
 		if slices.Contains(visible, ps.Slug) {
@@ -2207,11 +2262,19 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	dbProjectsDur := time.Since(tProjects)
 
 	tCounts := time.Now()
-	outgoingCounts, _ := s.hub.OutgoingCountsForProjects(visible)
-	activeSurveyCount, _ := s.hub.ActiveSurveyCountForProjects(visible)
+	outgoingCounts, outErr := s.hub.OutgoingCountsForProjects(visible)
+	if outErr != nil {
+		s.warnSidebar("outgoing counts", outErr)
+	}
+	sideCounts, _ := s.buildUnifiedSidebar(r, t.Project)
 	var followups []model.Ticket
+	var followupsErr error
 	if len(t.Targets) > 0 {
-		all, _ := s.hub.ListSurveyFollowupsForProjects(t.ID, visible)
+		var all []model.Ticket
+		all, followupsErr = s.hub.ListSurveyFollowupsForProjects(t.ID, visible)
+		if followupsErr != nil {
+			s.warnSidebar("survey followups", followupsErr)
+		}
 		for _, fu := range all {
 			if gate.allowsTicket(fu) {
 				followups = append(followups, fu)
@@ -2219,12 +2282,19 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var fromSurvey *model.Ticket
+	var fromSurveyErr error
 	if surveyRef := strings.TrimSpace(t.Context["survey"]); surveyRef != "" && gate.ticketIDReadable(surveyRef) {
-		if st, _, gerr := s.hub.GetTicket(surveyRef, ""); gerr == nil {
+		if st, _, gerr := s.hub.GetTicket(surveyRef, ""); gerr != nil {
+			fromSurveyErr = gerr
+			s.warnSidebar("from-survey ticket", gerr)
+		} else {
 			fromSurvey = &st
 		}
 	}
-	dependsOnRefs, blocksRefs, _ := s.hub.DependencySummaries(t.ID)
+	dependsOnRefs, blocksRefs, depErr := s.hub.DependencySummaries(t.ID)
+	if depErr != nil {
+		s.warnSidebar("dependency summaries", depErr)
+	}
 	dependsOnRefs = slices.DeleteFunc(dependsOnRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
 	blocksRefs = slices.DeleteFunc(blocksRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
 	dbCountsDur := time.Since(tCounts)
@@ -2232,20 +2302,31 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	var dbFlowDur time.Duration
 
 	ghStatus := s.probeGitHubStatus(r.Context(), t.Project)
+	prActions, prActionsErr := s.openPRActionCardsChecked(t.ID)
+	if prActionsErr != nil {
+		s.warnSidebar("PR actions", prActionsErr)
+	}
 
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderTicketDetail(&buf, t, comments, summaries, outgoingCounts, web.TicketRenderOptions{
-		PRActions:          s.openPRActionCards(t.ID),
-		ActiveSurveyCount:  activeSurveyCount,
-		OutboxCount:        s.outboxCountFor(visible),
-		Followups:          followups,
-		FromSurvey:         fromSurvey,
-		DependsOnRefs:      dependsOnRefs,
-		BlocksRefs:         blocksRefs,
-		GitHubStatus:       &ghStatus,
-		HumanAuthenticated: s.hasAdminHumanSession(r),
-		HumanAuthOrigin:    requestOrigin(r),
+		PRActions:               prActions,
+		PRActionsUnavailable:    prActionsErr != nil,
+		Sidebar:                 &sideCounts,
+		SummariesUnavailable:    summariesErr != nil,
+		OutgoingUnavailable:     outErr != nil,
+		FollowupsUnavailable:    followupsErr != nil,
+		FromSurveyUnavailable:   fromSurveyErr != nil,
+		DependenciesUnavailable: depErr != nil,
+		ActiveSurveyCount:       sideCounts.ActiveSurveyCount,
+		OutboxCount:             sideCounts.OutboxCount,
+		Followups:               followups,
+		FromSurvey:              fromSurvey,
+		DependsOnRefs:           dependsOnRefs,
+		BlocksRefs:              blocksRefs,
+		GitHubStatus:            &ghStatus,
+		HumanAuthenticated:      s.hasAdminHumanSession(r),
+		HumanAuthOrigin:         requestOrigin(r),
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -2312,7 +2393,10 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 	for i, tk := range filtered {
 		surveyIDs[i] = tk.ID
 	}
-	commentsByTicket, _ := s.hub.ListCommentsForTickets(surveyIDs)
+	commentsByTicket, commentsErr := s.hub.ListCommentsForTickets(surveyIDs)
+	if commentsErr != nil {
+		s.warnSidebar("survey comments", commentsErr)
+	}
 
 	items := make([]web.SurveyListItem, 0, len(filtered))
 	for _, tk := range filtered {
@@ -2336,32 +2420,22 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	allSummaries, _ := s.hub.ListProjectSummaries()
-	managedSummaries := make([]model.ProjectSummary, 0, len(allSummaries))
-	for _, ps := range allSummaries {
-		if ps.EffectiveType() != model.BoardTypeExternal {
-			managedSummaries = append(managedSummaries, ps)
-		}
-	}
-	outgoingCounts, _ := s.hub.OutgoingCounts()
-	sidebar, _ := s.web.BuildSidebar(managedSummaries, outgoingCounts, "")
+	sidebar, _ := s.buildUnifiedSidebar(r, "")
 	sidebar.SurveysActive = true
-	sidebar.ActiveSurveyCount = activeCount
-	sidebar.OutboxCount = s.outboxCount()
-	s.applyHumanAuthSidebar(&sidebar, r)
 
 	dbDur := time.Since(tDB)
 
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderSurveys(&buf, web.SurveysData{
-		Sidebar:        sidebar,
-		SelectedStatus: status,
-		ActiveCount:    activeCount,
-		PausedCount:    pausedCount,
-		CompletedCount: completedCount,
-		AllCount:       len(allSurveys),
-		Surveys:        items,
+		Sidebar:             sidebar,
+		SelectedStatus:      status,
+		ActiveCount:         activeCount,
+		PausedCount:         pausedCount,
+		CompletedCount:      completedCount,
+		AllCount:            len(allSurveys),
+		Surveys:             items,
+		CommentsUnavailable: commentsErr != nil,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -2392,23 +2466,6 @@ func (s *Server) webVisibleProjects(gate *readGate) []string {
 	return out
 }
 
-// outboxCountFor counts outbox comments restricted to the visible project allowlist.
-func (s *Server) outboxCountFor(visible []string) int {
-	comments, err := s.hub.ListOutboxCommentsForProjects("", visible)
-	if err != nil {
-		return 0
-	}
-	return len(comments)
-}
-
-func (s *Server) outboxCount() int {
-	comments, err := s.hub.ListOutboxComments("")
-	if err != nil {
-		return 0
-	}
-	return len(comments)
-}
-
 func sanitizeRedirectPath(raw, fallback string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, `/\`) {
@@ -2424,31 +2481,34 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	// Scoped readers (named consumers, scoped tokens) see only comments, tickets, proposals,
 	// PR actions, and project counts within their allowed projects and boundaries.
 	gate := s.newWebReadGateForRequest(r)
-	visible := s.webVisibleProjects(gate)
 
-	outboxComments, err := s.hub.ListOutboxComments("")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	outboxComments, commentsErr := s.hub.ListOutboxComments("")
+	if commentsErr != nil {
+		s.warnSidebar("outbox comments", commentsErr)
 	}
 
-	allSummaries, _ := s.hub.ListProjectSummaries()
-	managedSummaries := make([]model.ProjectSummary, 0, len(allSummaries))
+	allSummaries, summariesErr := s.hub.ListProjectSummaries()
+	if summariesErr != nil {
+		s.warnSidebar("project summaries", summariesErr)
+	}
 	summaryBySlug := make(map[string]model.ProjectSummary, len(allSummaries))
 	for _, ps := range allSummaries {
 		summaryBySlug[ps.Slug] = ps
-		if ps.EffectiveType() != model.BoardTypeExternal && slices.Contains(visible, ps.Slug) {
-			managedSummaries = append(managedSummaries, ps)
-		}
 	}
 
 	ticketCache := make(map[string]model.Ticket)
+	var ticketLoadUnavailable bool
 	items := make([]web.OutboxItem, 0, len(outboxComments))
 	for _, c := range outboxComments {
 		tk, ok := ticketCache[c.TicketID]
 		if !ok {
 			loaded, _, gerr := s.hub.GetTicket(c.TicketID, "")
-			if gerr != nil || !gate.allowsTicket(loaded) {
+			if gerr != nil {
+				ticketLoadUnavailable = true
+				s.warnSidebar("outbox ticket", gerr)
+				continue
+			}
+			if !gate.allowsTicket(loaded) {
 				continue
 			}
 			tk = loaded
@@ -2496,7 +2556,10 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var quarantinedItems, buildApprovalItems, skipOutboxItems []web.OutboxGateTicket
-	if allTickets, lerr := s.hub.ListTickets(index.ListFilter{Limit: 200}); lerr == nil {
+	allTickets, ticketsErr := s.hub.ListTickets(index.ListFilter{Limit: 200})
+	if ticketsErr != nil {
+		s.warnSidebar("outbox gate tickets", ticketsErr)
+	} else {
 		for _, tk := range allTickets {
 			if !gate.allowsTicket(tk) {
 				continue
@@ -2542,7 +2605,10 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rawProposals, _ := s.hub.ListPolicyProposals(model.PolicyProposalPending)
+	rawProposals, proposalsErr := s.hub.ListPolicyProposals(model.PolicyProposalPending)
+	if proposalsErr != nil {
+		s.warnSidebar("policy proposals", proposalsErr)
+	}
 	proposals := make([]web.OutboxProposalItem, 0, len(rawProposals))
 	for _, p := range rawProposals {
 		if !gate.proposalReadable(p.Project) {
@@ -2561,7 +2627,10 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bridgeItems := make([]web.OutboxBridgeItem, 0)
-	if rawBridge, berr := s.hub.ListBridgeOutbox(""); berr == nil {
+	rawBridge, bridgeErr := s.hub.ListBridgeOutbox("")
+	if bridgeErr != nil {
+		s.warnSidebar("bridge outbox", bridgeErr)
+	} else {
 		for _, it := range rawBridge {
 			if it.Status != model.BridgeOutboxPending && it.Status != model.BridgeOutboxFailed {
 				continue
@@ -2579,36 +2648,40 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	totalPending := len(items) + len(quarantinedItems) + len(buildApprovalItems) + len(skipOutboxItems) + len(proposals) + len(bridgeItems)
-	prActions := make([]web.PRActionCard, 0)
-	for _, card := range s.openPRActionCards("") {
+	allPRActions, prActionsErr := s.openPRActionCardsChecked("")
+	if prActionsErr != nil {
+		s.warnSidebar("PR actions", prActionsErr)
+	}
+	prActions := make([]web.PRActionCard, 0, len(allPRActions))
+	for _, card := range allPRActions {
 		if gate.ticketIDReadable(card.TicketID) {
 			prActions = append(prActions, card)
 		}
 	}
 	totalPending += len(prActions)
 
-	outgoingCounts, _ := s.hub.OutgoingCountsForProjects(visible)
-	activeSurveyCount, _ := s.hub.ActiveSurveyCountForProjects(visible)
-	sidebar, _ := s.web.BuildSidebar(managedSummaries, outgoingCounts, "")
+	sidebar, _ := s.buildUnifiedSidebar(r, "")
 	sidebar.OutboxActive = true
-	sidebar.OutboxCount = len(items)
-	sidebar.ActiveSurveyCount = activeSurveyCount
-	s.applyHumanAuthSidebar(&sidebar, r)
 
 	dbDur := time.Since(tDB)
 	tRender := time.Now()
 	var buf bytes.Buffer
 	if err := s.web.RenderOutbox(&buf, web.OutboxData{
-		Sidebar:            sidebar,
-		HumanAuthenticated: sidebar.HumanAuthenticated,
-		Items:              items,
-		QuarantinedItems:   quarantinedItems,
-		BuildApprovalItems: buildApprovalItems,
-		SkipOutboxItems:    skipOutboxItems,
-		PolicyProposals:    proposals,
-		BridgeOutboxItems:  bridgeItems,
-		PRActions:          prActions,
-		TotalPending:       totalPending,
+		Sidebar:              sidebar,
+		CommentsUnavailable:  commentsErr != nil,
+		TicketsUnavailable:   ticketsErr != nil || ticketLoadUnavailable || summariesErr != nil,
+		ProposalsUnavailable: proposalsErr != nil,
+		BridgeUnavailable:    bridgeErr != nil,
+		PRActionsUnavailable: prActionsErr != nil,
+		HumanAuthenticated:   sidebar.HumanAuthenticated,
+		Items:                items,
+		QuarantinedItems:     quarantinedItems,
+		BuildApprovalItems:   buildApprovalItems,
+		SkipOutboxItems:      skipOutboxItems,
+		PolicyProposals:      proposals,
+		BridgeOutboxItems:    bridgeItems,
+		PRActions:            prActions,
+		TotalPending:         totalPending,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -2988,20 +3061,9 @@ func (s *Server) handleWebFeedback(w http.ResponseWriter, r *http.Request) {
 	allowSelf := cfg == nil || cfg.GitHubUpstream.EffectiveAllowSelfFeedback()
 	ghStatus := s.probeGitHubStatus(r.Context(), "")
 
-	allSummaries, _ := s.hub.ListProjectSummaries()
-	var managedSummaries []model.ProjectSummary
-	for _, ps := range allSummaries {
-		if ps.EffectiveType() != model.BoardTypeExternal {
-			managedSummaries = append(managedSummaries, ps)
-		}
-	}
-	outgoingCounts, _ := s.hub.OutgoingCounts()
-	sidebar, _ := s.web.BuildSidebar(managedSummaries, outgoingCounts, "")
-	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
-	sidebar.ActiveSurveyCount = activeSurveyCount
-	sidebar.OutboxCount = s.outboxCount()
-	s.applyHumanAuthSidebar(&sidebar, r)
-	extSummary, _ := s.hub.ExternalSummary()
+	sidebar, _ := s.buildUnifiedSidebar(r, "")
+	extSummary := sidebar.ExternalSummary
+	summaryUnavailable := sidebar.ExternalUnavailable
 
 	defaultTitle := strings.TrimSpace(r.URL.Query().Get("title"))
 	defaultBody := r.URL.Query().Get("body")
@@ -3014,17 +3076,19 @@ func (s *Server) handleWebFeedback(w http.ResponseWriter, r *http.Request) {
 
 	var buf bytes.Buffer
 	if err := s.web.RenderFeedback(&buf, web.FeedbackData{
-		Sidebar:           sidebar,
-		ExternalSummary:   extSummary,
-		TargetRepo:        hub.SelfFeedbackRepo,
-		FeedbackProject:   hub.SelfFeedbackProject,
-		GitHubStatus:      &ghStatus,
-		AllowSelfFeedback: allowSelf,
-		FallbackIssueURL:  fallbackURL,
-		DefaultTitle:      defaultTitle,
-		DefaultBody:       defaultBody,
-		DefaultKind:       defaultKind,
-		Kinds:             kinds,
+		Sidebar:                    sidebar,
+		ExternalSummary:            extSummary,
+		SummaryUnavailable:         summaryUnavailable,
+		ExternalSummaryUnavailable: summaryUnavailable,
+		TargetRepo:                 hub.SelfFeedbackRepo,
+		FeedbackProject:            hub.SelfFeedbackProject,
+		GitHubStatus:               &ghStatus,
+		AllowSelfFeedback:          allowSelf,
+		FallbackIssueURL:           fallbackURL,
+		DefaultTitle:               defaultTitle,
+		DefaultBody:                defaultBody,
+		DefaultKind:                defaultKind,
+		Kinds:                      kinds,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -3644,14 +3708,77 @@ func (s *Server) applyHumanAuthSidebar(sb *web.SidebarData, r *http.Request) {
 	sb.HumanAuthOrigin = requestOrigin(r)
 }
 
-// roadmapReadableCount counts roadmap entries the reader may see across the visible projects.
+// buildUnifiedSidebar is the single sidebar builder for every HTML route. Each secondary query
+// that fails is logged once at warn level and recorded as an availability flag, so a failed
+// count renders "no data" instead of a silent zero. selected is the highlighted line ("" for the Concourse).
+func (s *Server) buildUnifiedSidebar(r *http.Request, selected string) (web.SidebarData, map[string]*web.ProjectNavItem) {
+	gate := s.newWebReadGateForRequest(r)
+	visible := s.webVisibleProjects(gate)
+
+	allSummaries, err := s.hub.ListProjectSummaries()
+	openUnavailable := err != nil
+	if err != nil {
+		s.warnSidebar("project summaries", err)
+	}
+	managed := make([]model.ProjectSummary, 0, len(allSummaries))
+	for _, ps := range allSummaries {
+		if slices.Contains(visible, ps.Slug) && ps.EffectiveType() != model.BoardTypeExternal {
+			managed = append(managed, ps)
+		}
+	}
+	outgoing, err := s.hub.OutgoingCountsForProjects(visible)
+	if err != nil {
+		s.warnSidebar("outgoing counts", err)
+		outgoing = nil
+	}
+	sb, bySlug := s.web.BuildSidebar(managed, outgoing, selected)
+	sb.OpenUnavailable = openUnavailable
+	sb.OutgoingUnavailable = err != nil
+
+	if n, err := s.hub.ActiveSurveyCountForProjects(visible); err != nil {
+		s.warnSidebar("active survey count", err)
+		sb.ActiveSurveyUnavailable = true
+	} else {
+		sb.ActiveSurveyCount = n
+	}
+	if comments, err := s.hub.ListOutboxCommentsForProjects("", visible); err != nil {
+		s.warnSidebar("outbox count", err)
+		sb.OutboxUnavailable = true
+	} else {
+		sb.OutboxCount = len(comments)
+	}
+	if n, err := s.roadmapReadableCountChecked(gate, visible); err != nil {
+		s.warnSidebar("roadmap count", err)
+		sb.RoadmapUnavailable = true
+	} else {
+		sb.RoadmapCount = n
+	}
+	ext, extErr := s.hub.ExternalSummaryForProjects(visible)
+	if extErr != nil {
+		s.warnSidebar("external summary", extErr)
+	}
+	sb.ExternalSummary = ext
+	sb.ExternalUnavailable = extErr != nil
+	s.applyHumanAuthSidebar(&sb, r)
+	return sb, bySlug
+}
+
+// warnSidebar logs a degraded sidebar query once; the page still renders with the flag set.
+func (s *Server) warnSidebar(query string, err error) {
+	if s.logger != nil {
+		s.logger.Warn("web sidebar query degraded", "query", query, "error", err)
+	}
+}
+
+// roadmapReadableCountChecked counts roadmap entries the reader may see across the visible projects.
 // It uses the same per-item policy as the Roadmap tab, so sidebar counts never exceed the page.
-func (s *Server) roadmapReadableCount(gate *readGate, visible []string) int {
+// A failed per-line listing is returned instead of being skipped, so the caller can flag it.
+func (s *Server) roadmapReadableCountChecked(gate *readGate, visible []string) (int, error) {
 	n := 0
 	for _, slug := range visible {
 		entries, err := s.hub.Index().ListRoadmapEntries(slug)
 		if err != nil {
-			continue
+			return 0, err
 		}
 		for _, e := range entries {
 			if gate.itemAllowed(policy.ActionRoadmapRead, slug, e.Visibility, e.AudienceTags) {
@@ -3659,7 +3786,7 @@ func (s *Server) roadmapReadableCount(gate *readGate, visible []string) int {
 			}
 		}
 	}
-	return n
+	return n, nil
 }
 
 // roadmapEntryView converts one synced entry into its readable page model. Ticket links are
@@ -3703,29 +3830,25 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 		scope = []string{selected}
 	}
 
-	allSummaries, _ := s.hub.ListProjectSummaries()
-	displayName := map[string]string{}
-	managed := make([]model.ProjectSummary, 0, len(allSummaries))
-	for _, ps := range allSummaries {
-		if !slices.Contains(visible, ps.Slug) || ps.EffectiveType() == model.BoardTypeExternal {
-			continue
-		}
-		managed = append(managed, ps)
-		displayName[ps.Slug] = ps.DisplayName
-	}
-	sidebar, _ := s.web.BuildSidebar(managed, nil, selected)
+	sidebar, bySlug := s.buildUnifiedSidebar(r, selected)
 	sidebar.RoadmapActive = true
-	sidebar.RoadmapCount = s.roadmapReadableCount(gate, visible)
-	s.applyHumanAuthSidebar(&sidebar, r)
+	displayName := make(map[string]string, len(bySlug))
+	for slug, item := range bySlug {
+		displayName[slug] = item.DisplayName
+	}
 
-	data := web.RoadmapData{Sidebar: sidebar, ProjectSlug: selected}
+	data := web.RoadmapData{
+		Sidebar:              sidebar,
+		ProjectSlug:          selected,
+		SummariesUnavailable: sidebar.OpenUnavailable,
+	}
 	for _, slug := range scope {
-		entries, err := s.hub.Index().ListRoadmapEntries(slug)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+		entries, entriesErr := s.hub.Index().ListRoadmapEntries(slug)
+		if entriesErr != nil {
+			s.warnSidebar("roadmap entries", entriesErr)
+			data.EntriesUnavailable = true
 		}
-		sec := web.RoadmapSection{Slug: slug, DisplayName: displayName[slug]}
+		sec := web.RoadmapSection{Slug: slug, DisplayName: displayName[slug], EntriesUnavailable: entriesErr != nil}
 		if sec.DisplayName == "" {
 			sec.DisplayName = slug
 		}
@@ -3734,14 +3857,24 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 				sec.Entries = append(sec.Entries, s.roadmapEntryView(gate, e))
 			}
 		}
-		if docs, err := s.hub.Index().ListProjectDocs(slug); err == nil {
+		docs, docsErr := s.hub.Index().ListProjectDocs(slug)
+		if docsErr != nil {
+			s.warnSidebar("roadmap docs", docsErr)
+			sec.DocsUnavailable = true
+			data.DocsUnavailable = true
+		} else {
 			for _, d := range docs {
 				if gate.itemAllowed(policy.ActionDocRead, slug, d.Visibility, d.AudienceTags) {
 					sec.Docs = append(sec.Docs, web.RoadmapDocView{RepoPath: d.RepoPath, Title: d.Title, Visibility: model.NormalizeVisibility(d.Visibility)})
 				}
 			}
 		}
-		if hash, syncedAt, err := s.hub.Index().GetSnapshotHash(slug, "roadmap"); err == nil {
+		hash, syncedAt, snapshotErr := s.hub.Index().GetSnapshotHash(slug, "roadmap")
+		if snapshotErr != nil {
+			s.warnSidebar("roadmap snapshot", snapshotErr)
+			sec.SnapshotUnavailable = true
+			data.SnapshotsUnavailable = true
+		} else {
 			sec.ContentHash = hash
 			sec.PublishedAt = syncedAt
 		}

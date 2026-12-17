@@ -1272,3 +1272,26 @@ func TestDenseOperatorCSSPrimitivesAndTokenParity(t *testing.T) {
 		}
 	}
 }
+
+func TestHonestAbsenceFormattingHelpers(t *testing.T) {
+	cases := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"count measured zero", FormatCountOrAbsence(0, true), "0"},
+		{"count unavailable zero", FormatCountOrAbsence(0, false), "no data"},
+		{"count measured", FormatCountOrAbsence(7, true), "7"},
+		{"optional measured zero is unset", FormatOptionalCount(0, true), "—"},
+		{"optional unavailable is no data", FormatOptionalCount(0, false), "no data"},
+		{"optional measured", FormatOptionalCount(3, true), "3"},
+		{"optional text empty", FormatOptionalText(""), "—"},
+		{"optional text blank", FormatOptionalText("   "), "—"},
+		{"optional text value", FormatOptionalText(" acme "), "acme"},
+	}
+	for _, tc := range cases {
+		if tc.got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+}

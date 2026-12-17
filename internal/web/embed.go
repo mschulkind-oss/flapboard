@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,6 +76,45 @@ type SidebarData struct {
 	VantageActive      bool
 	HumanAuthenticated bool
 	HumanAuthOrigin    string
+	// Inverse availability flags: the zero value means the metric was read successfully.
+	// A set flag means the backing query failed, so the template renders "no data", never "0".
+	OpenUnavailable         bool
+	ActiveSurveyUnavailable bool
+	OutboxUnavailable       bool
+	RoadmapUnavailable      bool
+	OutgoingUnavailable     bool
+	// ExternalSummary is the visible-project external (sidings) summary; ExternalUnavailable marks a failed read.
+	ExternalSummary     model.ExternalSummary
+	ExternalUnavailable bool
+}
+
+// FormatCountOrAbsence renders a count that is either measured (available) or absent.
+// An unavailable metric renders "no data" even when n is zero, so failures never look like zeros.
+func FormatCountOrAbsence(n int, available bool) string {
+	if !available {
+		return "no data"
+	}
+	return strconv.Itoa(n)
+}
+
+// FormatOptionalCount renders an optional count. A measured zero means "not set" and renders "—";
+// an unavailable metric renders "no data".
+func FormatOptionalCount(n int, available bool) string {
+	if !available {
+		return "no data"
+	}
+	if n == 0 {
+		return "—"
+	}
+	return strconv.Itoa(n)
+}
+
+// FormatOptionalText renders an optional text cell; an empty or whitespace-only value renders "—".
+func FormatOptionalText(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "—"
+	}
+	return strings.TrimSpace(s)
 }
 
 // SparkPoint is a single serialized coordinate for interactive hover scrubbing on a sparkline.
@@ -201,8 +241,9 @@ func BuildSparkline(counts []int, times []time.Time, width, height int) Sparklin
 
 // FlowOverview summarizes live concourse health and throughput for human operators.
 type FlowOverview struct {
-	ActiveCount      int // open + triaged + in_progress + needs_info
-	WaitingCount     int // open (untriaged)
+	Unavailable      bool // flow stats query failed; renders "no data" instead of zero
+	ActiveCount      int  // open + triaged + in_progress + needs_info
+	WaitingCount     int  // open (untriaged)
 	InboxOpen        int
 	InTransitCount   int // triaged + in_progress
 	InProgressCount  int
@@ -236,32 +277,38 @@ type WaitingProject struct {
 
 // BoardData is the template model for GET /.
 type BoardData struct {
-	Sidebar          SidebarData
-	SelectedDetail   *ProjectNavItem
-	Flow             FlowOverview
-	Projects         []string
-	Statuses         []string
-	Kinds            []string
-	SelectedProj     string
-	SelectedStatus   string
-	SelectedKind     string
-	SelectedPriority string
-	SelectedSeverity string
-	SelectedTopic    string
-	SelectedLabel    string
-	SelectedWindow   string
-	Query            string
-	ActiveSurveys    []ActiveSurveyStripItem
-	Tickets          []BoardRow
-	RecentlyCleared  []BoardRow
-	FiledByTickets   []BoardRow
-	TickerTickets    []BoardRow
-	DevMode          bool
-	ReadOnly         bool
-	TotalCount       int
-	FiledByCount     int
-	ExternalSummary  model.ExternalSummary
-	FilterURLs       BoardFilterURLs
+	Sidebar                    SidebarData
+	FlowUnavailable            bool
+	ExternalSummaryUnavailable bool
+	ActiveSurveysUnavailable   bool
+	CommentCountsUnavailable   bool
+	ProjectsUnavailable        bool
+	RecentlyClearedUnavailable bool
+	SelectedDetail             *ProjectNavItem
+	Flow                       FlowOverview
+	Projects                   []string
+	Statuses                   []string
+	Kinds                      []string
+	SelectedProj               string
+	SelectedStatus             string
+	SelectedKind               string
+	SelectedPriority           string
+	SelectedSeverity           string
+	SelectedTopic              string
+	SelectedLabel              string
+	SelectedWindow             string
+	Query                      string
+	ActiveSurveys              []ActiveSurveyStripItem
+	Tickets                    []BoardRow
+	RecentlyCleared            []BoardRow
+	FiledByTickets             []BoardRow
+	TickerTickets              []BoardRow
+	DevMode                    bool
+	ReadOnly                   bool
+	TotalCount                 int
+	FiledByCount               int
+	ExternalSummary            model.ExternalSummary
+	FilterURLs                 BoardFilterURLs
 }
 
 // HasActiveFilter reports whether any board filter or search narrows the Concourse view.
@@ -299,38 +346,44 @@ type BoardFilterURLs struct {
 
 // ExternalData is the template model for GET /external (walled-off external feedback shelf).
 type ExternalData struct {
-	Sidebar            SidebarData
-	Sources            []model.ProjectSummary
-	SelectedSource     string
-	SelectedStatus     string
-	Query              string
-	Statuses           []string
-	Tickets            []BoardRow
-	Summary            model.ExternalSummary
-	ActiveSurveyCount  int
-	GitHubStatus       *githubsync.GitHubStatus
-	SelectedSidingRepo string
-	MissingRepoSidings []model.ProjectSummary
-	FallbackIssueURL   string
-	DevMode            bool
-	ReadOnly           bool
+	Sidebar                  SidebarData
+	SourcesUnavailable       bool
+	SummaryUnavailable       bool
+	CommentCountsUnavailable bool
+	ActiveSurveyUnavailable  bool
+	Sources                  []model.ProjectSummary
+	SelectedSource           string
+	SelectedStatus           string
+	Query                    string
+	Statuses                 []string
+	Tickets                  []BoardRow
+	Summary                  model.ExternalSummary
+	ActiveSurveyCount        int
+	GitHubStatus             *githubsync.GitHubStatus
+	SelectedSidingRepo       string
+	MissingRepoSidings       []model.ProjectSummary
+	FallbackIssueURL         string
+	DevMode                  bool
+	ReadOnly                 bool
 }
 
 // FeedbackData is the template model for GET /feedback ("Send Feedback to Flapboard").
 type FeedbackData struct {
-	Sidebar           SidebarData
-	ExternalSummary   model.ExternalSummary
-	TargetRepo        string
-	FeedbackProject   string
-	GitHubStatus      *githubsync.GitHubStatus
-	AllowSelfFeedback bool
-	FallbackIssueURL  string
-	DefaultTitle      string
-	DefaultBody       string
-	DefaultKind       string
-	Kinds             []string
-	DevMode           bool
-	ReadOnly          bool
+	Sidebar                    SidebarData
+	SummaryUnavailable         bool
+	ExternalSummaryUnavailable bool
+	ExternalSummary            model.ExternalSummary
+	TargetRepo                 string
+	FeedbackProject            string
+	GitHubStatus               *githubsync.GitHubStatus
+	AllowSelfFeedback          bool
+	FallbackIssueURL           string
+	DefaultTitle               string
+	DefaultBody                string
+	DefaultKind                string
+	Kinds                      []string
+	DevMode                    bool
+	ReadOnly                   bool
 }
 
 // SurveyProgress holds precomputed segmented bar counts and percentages.
@@ -411,15 +464,16 @@ type SurveyListItem struct {
 
 // SurveysData is the template model for GET /surveys.
 type SurveysData struct {
-	Sidebar        SidebarData
-	SelectedStatus string
-	ActiveCount    int
-	PausedCount    int
-	CompletedCount int
-	AllCount       int
-	Surveys        []SurveyListItem
-	DevMode        bool
-	ReadOnly       bool
+	Sidebar             SidebarData
+	CommentsUnavailable bool
+	SelectedStatus      string
+	ActiveCount         int
+	PausedCount         int
+	CompletedCount      int
+	AllCount            int
+	Surveys             []SurveyListItem
+	DevMode             bool
+	ReadOnly            bool
 }
 
 // RoadmapVerification is the hub-side verification record shown separately from publication.
@@ -457,22 +511,29 @@ type RoadmapDocView struct {
 
 // RoadmapSection groups one project's publication metadata, verification record, entries, and docs.
 type RoadmapSection struct {
-	Slug         string
-	DisplayName  string
-	PublishedAt  time.Time
-	ContentHash  string
-	Verification RoadmapVerification
-	Entries      []RoadmapEntryView
-	Docs         []RoadmapDocView
+	EntriesUnavailable  bool
+	DocsUnavailable     bool
+	SnapshotUnavailable bool
+	Slug                string
+	DisplayName         string
+	PublishedAt         time.Time
+	ContentHash         string
+	Verification        RoadmapVerification
+	Entries             []RoadmapEntryView
+	Docs                []RoadmapDocView
 }
 
 // RoadmapData is the template model for GET /roadmap and GET /projects/{slug}/roadmap.
 type RoadmapData struct {
-	Sidebar     SidebarData
-	ProjectSlug string
-	Sections    []RoadmapSection
-	DevMode     bool
-	ReadOnly    bool
+	Sidebar              SidebarData
+	SummariesUnavailable bool
+	EntriesUnavailable   bool
+	DocsUnavailable      bool
+	SnapshotsUnavailable bool
+	ProjectSlug          string
+	Sections             []RoadmapSection
+	DevMode              bool
+	ReadOnly             bool
 }
 
 // OutboxItem represents one pending or failed public comment in the Web UI Outbox.
@@ -515,18 +576,23 @@ type OutboxBridgeItem struct {
 
 // OutboxData is the template model for GET /outbox.
 type OutboxData struct {
-	Sidebar            SidebarData
-	HumanAuthenticated bool
-	Items              []OutboxItem
-	QuarantinedItems   []OutboxGateTicket
-	BuildApprovalItems []OutboxGateTicket
-	SkipOutboxItems    []OutboxGateTicket
-	PolicyProposals    []OutboxProposalItem
-	BridgeOutboxItems  []OutboxBridgeItem
-	PRActions          []PRActionCard
-	TotalPending       int
-	DevMode            bool
-	ReadOnly           bool
+	Sidebar              SidebarData
+	CommentsUnavailable  bool
+	TicketsUnavailable   bool
+	ProposalsUnavailable bool
+	BridgeUnavailable    bool
+	PRActionsUnavailable bool
+	HumanAuthenticated   bool
+	Items                []OutboxItem
+	QuarantinedItems     []OutboxGateTicket
+	BuildApprovalItems   []OutboxGateTicket
+	SkipOutboxItems      []OutboxGateTicket
+	PolicyProposals      []OutboxProposalItem
+	BridgeOutboxItems    []OutboxBridgeItem
+	PRActions            []PRActionCard
+	TotalPending         int
+	DevMode              bool
+	ReadOnly             bool
 }
 
 // PRActionCard is one SHA-pinned PR action rendered as a card on /outbox or ticket detail.
@@ -666,51 +732,69 @@ type UpstreamCommentOption struct {
 
 // TicketRenderOptions supplies optional cross-ticket survey and dependency metadata to RenderTicketDetail.
 type TicketRenderOptions struct {
-	PRActions          []PRActionCard
-	ActiveSurveyCount  int
-	OutboxCount        int
-	Followups          []model.Ticket
-	FromSurvey         *model.Ticket
-	DependsOnRefs      []model.DependencyRef
-	BlocksRefs         []model.DependencyRef
-	GitHubStatus       *githubsync.GitHubStatus
-	HumanAuthenticated bool
-	HumanAuthOrigin    string
+	PRActions []PRActionCard
+	// Sidebar is the unified sidebar built by the server; it is used verbatim so ticket detail
+	// cannot drift from or overwrite the data shown by the other HTML routes.
+	Sidebar                 *SidebarData
+	SummariesUnavailable    bool
+	OutgoingUnavailable     bool
+	FollowupsUnavailable    bool
+	FromSurveyUnavailable   bool
+	DependenciesUnavailable bool
+	PRActionsUnavailable    bool
+	ActiveSurveyCount       int
+	OutboxCount             int
+	ActiveSurveyUnavailable bool
+	OutboxUnavailable       bool
+	RoadmapUnavailable      bool
+	Followups               []model.Ticket
+	FromSurvey              *model.Ticket
+	DependsOnRefs           []model.DependencyRef
+	BlocksRefs              []model.DependencyRef
+	GitHubStatus            *githubsync.GitHubStatus
+	HumanAuthenticated      bool
+	HumanAuthOrigin         string
 }
 
 // TicketPageData is the template model for GET /tickets/{id}.
 type TicketPageData struct {
-	Sidebar               SidebarData
-	ProjectInfo           *ProjectNavItem
-	Ticket                model.Ticket
-	DisplayID             string
-	ReporterHTML          template.HTML
-	WatcherHTML           []template.HTML
-	ProjectDirectoryJSON  template.JS
-	BodyHTML              template.HTML
-	ContextItems          []ContextItem
-	SurveyStatus          *model.SurveyStatus
-	SurveyProgress        SurveyProgress
-	SurveyRespondedChips  []SurveyChip
-	SurveyFollowups       []SurveyFollowupItem
-	FromSurvey            *FromSurveyRef
-	DependsOnRefs         []model.DependencyRef
-	BlocksRefs            []model.DependencyRef
-	CommentCount          int
-	CommentTree           []*RenderedCommentNode
-	GitHubStatus          *githubsync.GitHubStatus
-	IsSidingTicket        bool
-	SidingRepo            string
-	ShowFileOnGitHubPanel bool
-	CanReviewUpstream     bool
-	ShowUpstreamSyncTip   bool
-	UpstreamTitle         string
-	UpstreamBody          string
-	UpstreamComments      []UpstreamCommentOption
-	FallbackIssueURL      string
-	PRActions             []PRActionCard
-	DevMode               bool
-	ReadOnly              bool
+	Sidebar                 SidebarData
+	SummariesUnavailable    bool
+	OutgoingUnavailable     bool
+	FollowupsUnavailable    bool
+	FromSurveyUnavailable   bool
+	DependenciesUnavailable bool
+	PRActionsUnavailable    bool
+	ProjectInfo             *ProjectNavItem
+	Ticket                  model.Ticket
+	DisplayID               string
+	ReporterHTML            template.HTML
+	WatcherHTML             []template.HTML
+	ProjectDirectoryJSON    template.JS
+	BodyHTML                template.HTML
+	ContextItems            []ContextItem
+	SurveyStatus            *model.SurveyStatus
+	SurveyProgress          SurveyProgress
+	SurveyRespondedChips    []SurveyChip
+	SurveyFollowups         []SurveyFollowupItem
+	FromSurvey              *FromSurveyRef
+	DependsOnRefs           []model.DependencyRef
+	BlocksRefs              []model.DependencyRef
+	CommentCount            int
+	CommentTree             []*RenderedCommentNode
+	GitHubStatus            *githubsync.GitHubStatus
+	IsSidingTicket          bool
+	SidingRepo              string
+	ShowFileOnGitHubPanel   bool
+	CanReviewUpstream       bool
+	ShowUpstreamSyncTip     bool
+	UpstreamTitle           string
+	UpstreamBody            string
+	UpstreamComments        []UpstreamCommentOption
+	FallbackIssueURL        string
+	PRActions               []PRActionCard
+	DevMode                 bool
+	ReadOnly                bool
 }
 
 // RenderedCommentNode pairs a comment tree node with its safely rendered Markdown HTML.
@@ -785,6 +869,9 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 			"shortSHA":         ShortSHA,
 			"ciStatusClass":    ciStatusClass,
 			"humanAuthBadge":   renderHumanAuthBadge,
+			"fmtCount":         FormatCountOrAbsence,
+			"fmtOptCount":      FormatOptionalCount,
+			"fmtOpt":           FormatOptionalText,
 		},
 	}
 	for _, opt := range opts {
@@ -882,6 +969,10 @@ func (r *Renderer) BuildSidebar(summaries []model.ProjectSummary, outgoing map[s
 		sb.AllOpenCount += s.OpenCount
 		sb.AllTotalCount += s.TotalCount
 		sb.AdoptedProjects = append(sb.AdoptedProjects, item)
+	}
+	if inbox, ok := bySlug[model.InboxProject]; ok {
+		copied := *inbox
+		sb.InboxItem = &copied
 	}
 	return sb, bySlug
 }
@@ -990,10 +1081,19 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		return err
 	}
 	sb, bySlug := r.BuildSidebar(summaries, outgoing, t.Project)
-	sb.ActiveSurveyCount = opts.ActiveSurveyCount
-	sb.OutboxCount = opts.OutboxCount
-	sb.HumanAuthenticated = opts.HumanAuthenticated
-	sb.HumanAuthOrigin = opts.HumanAuthOrigin
+	if opts.Sidebar != nil {
+		sb = *opts.Sidebar
+	} else {
+		sb.ActiveSurveyCount = opts.ActiveSurveyCount
+		sb.OutboxCount = opts.OutboxCount
+		sb.ActiveSurveyUnavailable = opts.ActiveSurveyUnavailable
+		sb.OutboxUnavailable = opts.OutboxUnavailable
+		sb.RoadmapUnavailable = opts.RoadmapUnavailable
+	}
+	sb.HumanAuthenticated = opts.HumanAuthenticated || sb.HumanAuthenticated
+	if opts.HumanAuthOrigin != "" {
+		sb.HumanAuthOrigin = opts.HumanAuthOrigin
+	}
 	projInfo := bySlug[t.Project]
 
 	var repo string
@@ -1144,37 +1244,43 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		prActions[i].Redirect = "/tickets/" + t.DisplayID()
 	}
 	return tmpl.Execute(w, TicketPageData{
-		Sidebar:               sb,
-		ProjectInfo:           projInfo,
-		Ticket:                t,
-		DisplayID:             t.DisplayID(),
-		BodyHTML:              r.RenderMarkdown(t.Body, lctx),
-		ContextItems:          contextItems,
-		SurveyStatus:          ss,
-		SurveyProgress:        BuildSurveyProgress(ss),
-		SurveyRespondedChips:  respondedChips,
-		SurveyFollowups:       followupItems,
-		FromSurvey:            fromSurvey,
-		DependsOnRefs:         opts.DependsOnRefs,
-		BlocksRefs:            opts.BlocksRefs,
-		CommentCount:          len(comments),
-		CommentTree:           buildRendered(model.BuildCommentTree(comments)),
-		GitHubStatus:          opts.GitHubStatus,
-		PRActions:             prActions,
-		IsSidingTicket:        isSiding,
-		SidingRepo:            sidingRepo,
-		ShowFileOnGitHubPanel: showFileOnGitHub,
-		CanReviewUpstream:     canReviewUpstream,
-		ShowUpstreamSyncTip:   showUpstreamSyncTip,
-		UpstreamTitle:         t.Title,
-		UpstreamBody:          upstreamBody,
-		UpstreamComments:      upstreamComments,
-		FallbackIssueURL:      fallbackIssueURL,
-		ReporterHTML:          renderReporterHTML(lctx, t),
-		WatcherHTML:           watcherHTML,
-		ProjectDirectoryJSON:  lctx.DirectoryJSON(),
-		DevMode:               r.devMode,
-		ReadOnly:              r.readOnly,
+		Sidebar:                 sb,
+		SummariesUnavailable:    opts.SummariesUnavailable,
+		OutgoingUnavailable:     opts.OutgoingUnavailable,
+		FollowupsUnavailable:    opts.FollowupsUnavailable,
+		FromSurveyUnavailable:   opts.FromSurveyUnavailable,
+		DependenciesUnavailable: opts.DependenciesUnavailable,
+		PRActionsUnavailable:    opts.PRActionsUnavailable,
+		ProjectInfo:             projInfo,
+		Ticket:                  t,
+		DisplayID:               t.DisplayID(),
+		BodyHTML:                r.RenderMarkdown(t.Body, lctx),
+		ContextItems:            contextItems,
+		SurveyStatus:            ss,
+		SurveyProgress:          BuildSurveyProgress(ss),
+		SurveyRespondedChips:    respondedChips,
+		SurveyFollowups:         followupItems,
+		FromSurvey:              fromSurvey,
+		DependsOnRefs:           opts.DependsOnRefs,
+		BlocksRefs:              opts.BlocksRefs,
+		CommentCount:            len(comments),
+		CommentTree:             buildRendered(model.BuildCommentTree(comments)),
+		GitHubStatus:            opts.GitHubStatus,
+		PRActions:               prActions,
+		IsSidingTicket:          isSiding,
+		SidingRepo:              sidingRepo,
+		ShowFileOnGitHubPanel:   showFileOnGitHub,
+		CanReviewUpstream:       canReviewUpstream,
+		ShowUpstreamSyncTip:     showUpstreamSyncTip,
+		UpstreamTitle:           t.Title,
+		UpstreamBody:            upstreamBody,
+		UpstreamComments:        upstreamComments,
+		FallbackIssueURL:        fallbackIssueURL,
+		ReporterHTML:            renderReporterHTML(lctx, t),
+		WatcherHTML:             watcherHTML,
+		ProjectDirectoryJSON:    lctx.DirectoryJSON(),
+		DevMode:                 r.devMode,
+		ReadOnly:                r.readOnly,
 	})
 }
 

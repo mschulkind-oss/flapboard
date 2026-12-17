@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -4580,5 +4582,295 @@ func TestRoadmapMaterializationTokenScope(t *testing.T) {
 	}
 	if code, body := doReq(t, client, "POST", ts.URL+"/v1/tickets/beta:beta.md/watchers", multi, "project:alpha/agent", "", map[string]any{"watcher": "project:alpha/agent"}); code != http.StatusOK {
 		t.Fatalf("authorized watch: %d %s", code, body)
+	}
+}
+
+// TestWebHandlersPopulateUnifiedSidebarAndAvailability checks that every HTML route renders the
+// shared sidebar when healthy, and that once the backing index queries fail every route still answers
+// 200 while the shared sidebar flags each failed metric as unavailable (never a silent 0).
+func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
+	collectionRoutes := []string{"/", "/surveys", "/outbox", "/sidings", "/roadmap", "/feedback"}
+
+	ts, token, h := newTestServer(t, false)
+	defer ts.Close()
+	code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "project:acme/agent", "", map[string]any{
+		"slug": "acme", "display_name": "Acme",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("adopt status = %d, want 201", code)
+	}
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "project:podman/agent", "", map[string]any{
+		"slug": "podman", "display_name": "Podman", "type": "external",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("adopt external status = %d, want 201", code)
+	}
+	code, _ = doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:podman/agent", "", map[string]any{
+		"project": "podman", "kind": "bug", "title": "Sidebar siding item", "priority": "normal",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create external status = %d, want 201", code)
+	}
+	code, raw := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:ui/agent", "", map[string]any{
+		"project": "acme", "kind": "bug", "title": "Sidebar count item", "priority": "high", "severity": "major", "targets": []string{"acme"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create status = %d, want 201", code)
+	}
+	var created struct {
+		DisplayID string `json:"display_id"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil || created.DisplayID == "" {
+		t.Fatalf("decode created ticket: %v (%s)", err, raw)
+	}
+
+	// Give every shared sidebar aggregate a nonzero value. In particular, a measured zero in the
+	// outbox or roadmap field would let an accidentally dropped field look healthy in an HTTP test.
+	ghTicket, err := h.Store().CreateTicket(model.Ticket{
+		Project:  "acme",
+		Kind:     "bug",
+		Title:    "Sidebar outbox item",
+		Status:   "open",
+		Priority: "normal",
+		Reporter: "github:octocat",
+		ExternalRef: &model.ExternalRef{
+			Adapter: ghsync.Adapter,
+			Key:     "acme/acme#1",
+			Kind:    "issue",
+			URL:     "https://github.com/acme/acme/issues/1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create sidebar GitHub ticket: %v", err)
+	}
+	if _, err := h.Index().UpsertTicketAndEvent(ghTicket, model.Event{
+		Type:      "ticket.created",
+		Project:   ghTicket.Project,
+		TicketID:  ghTicket.ID,
+		DisplayID: ghTicket.DisplayID(),
+		Status:    ghTicket.Status,
+		Kind:      ghTicket.Kind,
+		Actor:     "test",
+	}, ""); err != nil {
+		t.Fatalf("index sidebar GitHub ticket: %v", err)
+	}
+	if _, _, _, err := h.AddComment(ghTicket.ID, hub.AddCommentInput{
+		Body:       "Public sidebar outbox item",
+		Visibility: model.VisibilityPublic,
+		Actor:      "human",
+	}); err != nil {
+		t.Fatalf("create sidebar outbox comment: %v", err)
+	}
+	if _, err := h.SyncRoadmap("acme", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{
+		RepoKey:    "sidebar-roadmap",
+		Title:      "Sidebar roadmap item",
+		Section:    "Now",
+		Visibility: model.VisibilityPublic,
+	}}}); err != nil {
+		t.Fatalf("sync sidebar roadmap: %v", err)
+	}
+	// A deliberately tiny test template lets these HTTP tests observe the ui-2 view model without
+	// moving the ui-3..ui-7 presentation work into this four-file fence. Every real handler renders
+	// this same data binding, including the ticket renderer.
+	devDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(devDir, "templates"), 0o755); err != nil {
+		t.Fatalf("mkdir templates: %v", err)
+	}
+	probeTemplate := `{{fmtCount .Sidebar.AllOpenCount (not .Sidebar.OpenUnavailable)}}|{{fmtCount .Sidebar.ActiveSurveyCount (not .Sidebar.ActiveSurveyUnavailable)}}|{{fmtCount .Sidebar.OutboxCount (not .Sidebar.OutboxUnavailable)}}|{{fmtCount .Sidebar.RoadmapCount (not .Sidebar.RoadmapUnavailable)}}|{{fmtCount .Sidebar.ExternalSummary.OpenCount (not .Sidebar.ExternalUnavailable)}}`
+	pageTemplates := map[string]string{
+		"board.html":    probeTemplate + `|{{fmtCount 0 (not .CommentCountsUnavailable)}}`,
+		"surveys.html":  probeTemplate + `|{{fmtCount 0 (not .CommentsUnavailable)}}`,
+		"outbox.html":   probeTemplate + `|{{fmtCount 0 (not .CommentsUnavailable)}}`,
+		"external.html": probeTemplate + `|{{fmtCount 0 (not .CommentCountsUnavailable)}}`,
+		"roadmap.html":  probeTemplate + `|{{fmtCount 0 (not .DocsUnavailable)}}`,
+		"feedback.html": probeTemplate + `|{{fmtCount 0 (not .SummaryUnavailable)}}`,
+	}
+	for name, body := range pageTemplates {
+		if err := os.WriteFile(filepath.Join(devDir, "templates", name), []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(devDir, "templates", "ticket.html"), []byte(probeTemplate+`|{{fmtCount 0 (not .DependenciesUnavailable)}}`), 0o644); err != nil {
+		t.Fatalf("write ticket template: %v", err)
+	}
+	probeServer, err := New(h, Options{DevMode: true, DevWebDir: devDir, HeartbeatInterval: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("probe server.New: %v", err)
+	}
+	probeTS := httptest.NewServer(probeServer.Handler())
+	defer probeTS.Close()
+	defer probeServer.Close()
+
+	get := func(url string) (int, string) {
+		t.Helper()
+		resp, err := http.Get(url)
+		if err != nil {
+			t.Fatalf("GET %s: %v", url, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+
+	// Healthy: every route, including ticket detail, renders the same fully populated sidebar.
+	// All five aggregate fields are deliberately nonzero so this catches routes that rebuild,
+	// overwrite, or drop any one of them.
+	ticketRoute := "/tickets/" + created.DisplayID
+	allRoutes := append(append([]string(nil), collectionRoutes...), ticketRoute)
+	assertHealthySidebar := func(path string) {
+		t.Helper()
+		status, body := get(probeTS.URL + path)
+		if status != http.StatusOK {
+			t.Fatalf("healthy GET %s status = %d, want 200", path, status)
+		}
+		if strings.Contains(body, "no data") {
+			t.Fatalf("healthy GET %s rendered no data; sidebar should be measured: %q", path, body)
+		}
+		fields := strings.Split(body, "|")
+		if len(fields) < 5 {
+			t.Fatalf("healthy GET %s body = %q, want unified sidebar fields", path, body)
+		}
+		for field := 0; field < 5; field++ {
+			count, err := strconv.Atoi(fields[field])
+			if err != nil || count <= 0 {
+				t.Fatalf("healthy GET %s sidebar field %d = %q, want nonzero measured count (body %q)", path, field, fields[field], body)
+			}
+		}
+	}
+	for _, path := range allRoutes {
+		assertHealthySidebar(path)
+	}
+
+	// Healthy sidebar: no flag set, measured open count, and the Inbox rail item populated.
+	srv, err := New(h, Options{HeartbeatInterval: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	healthy, _ := srv.buildUnifiedSidebar(httptest.NewRequest(http.MethodGet, "/", nil), "")
+	if healthy.OpenUnavailable || healthy.OutgoingUnavailable || healthy.ActiveSurveyUnavailable || healthy.OutboxUnavailable || healthy.RoadmapUnavailable || healthy.ExternalUnavailable {
+		t.Fatalf("healthy sidebar flagged a metric unavailable: %+v", healthy)
+	}
+	if healthy.AllOpenCount == 0 {
+		t.Fatalf("healthy AllOpenCount = %d, want nonzero", healthy.AllOpenCount)
+	}
+	if healthy.InboxItem == nil {
+		t.Fatalf("healthy sidebar missing InboxItem")
+	}
+
+	// Failure in a shared sidebar query: removing roadmap entries leaves every page's primary data
+	// readable, but all seven routes must preserve RoadmapUnavailable on their SidebarData and render
+	// "no data" instead of a measured zero.
+	db, err := sql.Open("sqlite", h.Config().DBPath)
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	if _, err := db.Exec(`DROP TABLE roadmap_entries`); err != nil {
+		_ = db.Close()
+		t.Fatalf("drop roadmap entries table: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close test db: %v", err)
+	}
+	for _, path := range allRoutes {
+		status, body := get(probeTS.URL + path)
+		if status != http.StatusOK {
+			t.Fatalf("degraded sidebar GET %s status = %d, want 200", path, status)
+		}
+		if !strings.Contains(body, "no data") {
+			t.Fatalf("degraded sidebar GET %s body = %q, want rendered no data", path, body)
+		}
+	}
+
+	// Failure in comment-backed aggregates: remove the comments table so secondary outbox and
+	// comment-count queries fail. Collection routes still return 200 and retain their page-level
+	// availability flags (ticket loading is tested after comments are restored below).
+	db, err = sql.Open("sqlite", h.Config().DBPath)
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	if _, err := db.Exec(`DROP TABLE comments`); err != nil {
+		_ = db.Close()
+		t.Fatalf("drop comments table: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close test db: %v", err)
+	}
+	for _, path := range collectionRoutes {
+		status, body := get(probeTS.URL + path)
+		if status != http.StatusOK {
+			t.Fatalf("degraded GET %s status = %d, want 200", path, status)
+		}
+		if !strings.Contains(body, "no data") {
+			t.Fatalf("degraded GET %s body = %q, want rendered no data", path, body)
+		}
+	}
+
+	degraded, _ := srv.buildUnifiedSidebar(httptest.NewRequest(http.MethodGet, "/", nil), "")
+	if !degraded.OutboxUnavailable || !degraded.RoadmapUnavailable {
+		t.Fatal("degraded sidebar did not retain failed outbox and roadmap availability flags")
+	}
+	if degraded.OpenUnavailable || degraded.OutgoingUnavailable || degraded.ActiveSurveyUnavailable || degraded.ExternalUnavailable {
+		t.Fatalf("unrelated sidebar queries were incorrectly marked unavailable: %+v", degraded)
+	}
+
+	// Restore comments for ticket loading, then remove the secondary dependency table. The ticket
+	// route must record that failure on TicketPageData without rebuilding or dropping its sidebar.
+	db, err = sql.Open("sqlite", h.Config().DBPath)
+	if err != nil {
+		t.Fatalf("reopen test db: %v", err)
+	}
+	commentsDDL := `CREATE TABLE comments (
+		id TEXT NOT NULL, ticket_id TEXT NOT NULL, parent_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL,
+		to_json TEXT NOT NULL DEFAULT '[]', body TEXT NOT NULL, resolved INTEGER NOT NULL DEFAULT 0,
+		resolved_by TEXT NOT NULL DEFAULT '', resolved_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+		visibility TEXT NOT NULL DEFAULT 'internal', external_state TEXT NOT NULL DEFAULT '', external_id TEXT NOT NULL DEFAULT '',
+		external_url TEXT NOT NULL DEFAULT '', approved_by TEXT NOT NULL DEFAULT '', provenance TEXT NOT NULL DEFAULT '',
+		trust TEXT NOT NULL DEFAULT '', sensitivity TEXT NOT NULL DEFAULT '', source_ref TEXT NOT NULL DEFAULT '',
+		lifecycle_state TEXT NOT NULL DEFAULT '', edit_history_json TEXT NOT NULL DEFAULT '[]', close_issue INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (ticket_id, id))`
+	if _, err := db.Exec(commentsDDL); err != nil {
+		_ = db.Close()
+		t.Fatalf("restore comments table: %v", err)
+	}
+	if _, err := db.Exec(`DROP TABLE ticket_dependencies`); err != nil {
+		_ = db.Close()
+		t.Fatalf("drop dependency table: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close test db: %v", err)
+	}
+	if status, body := get(probeTS.URL + ticketRoute); status != http.StatusOK || !strings.HasSuffix(body, "|no data") {
+		t.Fatalf("degraded GET %s = %d %q, want 200, preserved sidebar fields, and ticket dependency no data", ticketRoute, status, body)
+	}
+
+	// Roadmap and feedback each have a page-level aggregate independent of the shared outbox count.
+	db, err = sql.Open("sqlite", h.Config().DBPath)
+	if err != nil {
+		t.Fatalf("reopen aggregate test db: %v", err)
+	}
+	if _, err := db.Exec(`DROP TABLE project_docs`); err != nil {
+		_ = db.Close()
+		t.Fatalf("drop project docs table: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close aggregate test db: %v", err)
+	}
+	if status, body := get(probeTS.URL + "/roadmap"); status != http.StatusOK || !strings.HasSuffix(body, "|no data") {
+		t.Fatalf("degraded roadmap = %d %q, want page-level docs unavailability", status, body)
+	}
+
+	db, err = sql.Open("sqlite", h.Config().DBPath)
+	if err != nil {
+		t.Fatalf("reopen feedback test db: %v", err)
+	}
+	if _, err := db.Exec(`DROP TABLE projects`); err != nil {
+		_ = db.Close()
+		t.Fatalf("drop projects table: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close feedback test db: %v", err)
+	}
+	if status, body := get(probeTS.URL + "/feedback"); status != http.StatusOK || !strings.HasSuffix(body, "|no data") {
+		t.Fatalf("degraded feedback = %d %q, want page-level summary unavailability", status, body)
 	}
 }
