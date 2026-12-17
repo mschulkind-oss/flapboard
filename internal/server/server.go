@@ -287,7 +287,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/policy/rules", s.requireAuthOrHumanSession(http.HandlerFunc(s.handlePolicyRules)))
 	s.mux.Handle("POST /v1/policy/proposals", s.requireAuth(http.HandlerFunc(s.handleCreatePolicyProposal)))
 	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
-	s.mux.Handle("GET /v1/events", s.requireAuth(http.HandlerFunc(s.handleEvents)))
+	s.mux.Handle("GET /v1/events", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleEvents)))
 	s.mux.Handle("POST /v1/admin/reindex", s.requireAuth(http.HandlerFunc(s.handleReindex)))
 	s.mux.Handle("POST /v1/projects/{slug}/roadmap/sync", s.requireAuth(http.HandlerFunc(s.handleSyncRoadmap)))
 	s.mux.Handle("GET /v1/projects/{slug}/roadmap", s.requireAuth(http.HandlerFunc(s.handleListRoadmap)))
@@ -1054,6 +1054,9 @@ func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	gate := s.newReadGateForRequest(r)
 	t = gate.sanitizeTicket(t)
+	for i := range comments {
+		comments[i] = gate.sanitizeComment(comments[i])
+	}
 	dependsOnRefs, blocksRefs, _ := s.hub.DependencySummaries(t.ID)
 	dependsOnRefs = slices.DeleteFunc(dependsOnRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
 	blocksRefs = slices.DeleteFunc(blocksRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
@@ -1449,7 +1452,7 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	items = slices.DeleteFunc(items, func(it model.AttentionItem) bool {
-		return !gate.allowsProjectDiscover(it.Project) || !gate.allowsProjectDiscover(it.ForProject)
+		return !gate.allowsProjectDiscover(it.Project) || !gate.allowsProjectDiscover(it.ForProject) || !gate.ticketIDReadable(it.TicketID)
 	})
 	if afterSeq > 0 {
 		// An epoch mismatch, or a bare cursor beyond the current head, means the hub was

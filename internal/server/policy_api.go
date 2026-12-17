@@ -184,12 +184,32 @@ func (s *Server) handlePolicyRules(w http.ResponseWriter, r *http.Request) {
 	// A project the principal cannot discover yields no rules, so hidden projects are not revealed.
 	if projectFilter == "" || s.newReadGateForRequest(r).allowsProjectDiscover(projectFilter) {
 		rules = eng.RulesForPrincipal(principal, projectFilter)
+		gate := s.newReadGateForRequest(r)
+		rules = sanitizeRuleProjects(rules, gate)
 	}
 	writeJSON(w, http.StatusOK, policyRulesResponse{
 		Principal: principal,
 		Rules:     rules,
 		Defaults:  eng.Defaults(),
 	})
+}
+
+// sanitizeRuleProjects returns rules with each Projects slice reduced to the projects the gate may
+// discover. A rule whose every listed project is hidden is dropped, since an empty list would read as
+// an unrestricted rule. The input slice and its Projects slices are never mutated.
+func sanitizeRuleProjects(rules []policy.RuleSummary, gate *readGate) []policy.RuleSummary {
+	out := make([]policy.RuleSummary, 0, len(rules))
+	for _, rule := range rules {
+		if len(rule.Projects) > 0 {
+			visible := filterRefs(rule.Projects, gate.allowsProjectDiscover)
+			if len(visible) == 0 {
+				continue
+			}
+			rule.Projects = visible
+		}
+		out = append(out, rule)
+	}
+	return out
 }
 
 // tokenReadContext derives the principal and explicit bound projects for a verified
@@ -706,6 +726,18 @@ func (g *readGate) sanitizeTicket(t model.Ticket) model.Ticket {
 			delete(out.Context, "survey")
 		}
 	}
+	return out
+}
+
+// sanitizeComment returns a copy of c whose structured Author and To references the gate's principal
+// cannot read are blanked or removed, so hidden project names are not disclosed on readable tickets.
+// The input and its slices are never mutated.
+func (g *readGate) sanitizeComment(c model.Comment) model.Comment {
+	out := c
+	if !g.refReadable(refActor, c.Author) {
+		out.Author = ""
+	}
+	out.To = filterRefs(c.To, func(s string) bool { return g.refReadable(refActor, s) })
 	return out
 }
 

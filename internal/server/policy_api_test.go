@@ -1323,14 +1323,23 @@ type sseMsg struct{ event, data string }
 // stream is closed when the test ends.
 func openEventStream(t *testing.T, ts *httptest.Server, token, query string) <-chan sseMsg {
 	t.Helper()
+	return openEventStreamWith(t, ts, ts.Client(), query, func(req *http.Request) {
+		req.Header.Set("Authorization", "Bearer "+token)
+	})
+}
+
+// openEventStreamWith is openEventStream for an arbitrary client and request authorization, such as a
+// host human session cookie jar instead of a bearer token.
+func openEventStreamWith(t *testing.T, ts *httptest.Server, client *http.Client, query string, authorize func(*http.Request)) <-chan sseMsg {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events?"+query, nil)
 	if err != nil {
 		t.Fatalf("NewRequest events: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := ts.Client().Do(req)
+	authorize(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("GET /v1/events: %v", err)
 	}
@@ -1450,5 +1459,130 @@ func TestEventsSSEReplayLiveAndMidStreamRevocation(t *testing.T) {
 	}
 	if hubAfter := collectUntil(t, hubCh, "revoked question two"); !anyContains(hubAfter, "revoked question two") {
 		t.Fatalf("unbound hub stream lost access after alpha revocation")
+	}
+}
+
+// TestGetTicketSanitizesCommentReferences checks that a readable ticket does not disclose hidden
+// project names through comment Author or To references, while visible recipients are kept.
+func TestGetTicketSanitizesCommentReferences(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	alpha, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "alpha public", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket alpha: %v", err)
+	}
+	if _, _, _, err := h.AddComment(alpha.ID, hub.AddCommentInput{Body: "hello", Actor: "project:beta/agent", To: []string{"project:beta", "project:alpha"}}); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+
+	code, body := getReadSurface(t, ts, "tok-alpha", "/v1/tickets/"+alpha.ID)
+	if code != http.StatusOK {
+		t.Fatalf("alpha ticket GET = %d: %s", code, body)
+	}
+	if strings.Contains(body, "beta") {
+		t.Fatalf("ticket GET leaked hidden project through comment references: %s", body)
+	}
+	var detail model.TicketDetail
+	if err := json.Unmarshal([]byte(body), &detail); err != nil {
+		t.Fatalf("decode ticket detail: %v: %s", err, body)
+	}
+	if len(detail.Comments) != 1 {
+		t.Fatalf("comments = %+v, want one comment", detail.Comments)
+	}
+	c := detail.Comments[0]
+	if c.Author != "" || !slices.Equal(c.To, []string{"alpha"}) {
+		t.Fatalf("comment references = author %q to %v, want hidden author blanked and visible recipient kept", c.Author, c.To)
+	}
+
+	_, hubBody := getReadSurface(t, ts, "tok-hub", "/v1/tickets/"+alpha.ID)
+	if !strings.Contains(hubBody, "project:beta/agent") {
+		t.Fatalf("hub ticket GET lost unrestricted comment author: %s", hubBody)
+	}
+}
+
+// TestAttentionFiltersConditionallyForbiddenTickets checks that attention hides a ticket a principal
+// may not read even when its project is discoverable.
+func TestAttentionFiltersConditionallyForbiddenTickets(t *testing.T) {
+	ts, srv, h := newPolicyTestServer(t, false)
+	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
+	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "gamma-no-bugs-attention", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Kinds: []string{"bug"}, Effect: "forbid",
+	})
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "gamma", Title: "gamma hidden bug", Kind: "bug", Actor: "project:other/agent"}); err != nil {
+		t.Fatalf("CreateTicket bug: %v", err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "gamma", Title: "gamma visible task", Kind: "task", Actor: "project:other/agent"}); err != nil {
+		t.Fatalf("CreateTicket task: %v", err)
+	}
+
+	code, body := getReadSurface(t, ts, "tok-ag", "/v1/attention?for=gamma")
+	if code != http.StatusOK || !strings.Contains(body, "gamma visible task") {
+		t.Fatalf("attention control = %d, want visible task listed: %s", code, body)
+	}
+	if strings.Contains(body, "gamma hidden bug") {
+		t.Fatalf("attention leaked conditionally forbidden ticket: %s", body)
+	}
+}
+
+// TestPolicyRulesHideHiddenProjectNames checks that rule summaries list only projects the caller may
+// discover, and that a rule naming only hidden projects is omitted.
+func TestPolicyRulesHideHiddenProjectNames(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules,
+		model.PolicyRule{ID: "alpha-beta-mixed", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Projects: []string{"alpha", "beta"}, Effect: "allow"},
+		model.PolicyRule{ID: "beta-only", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Projects: []string{"beta"}, Effect: "allow"},
+	)
+
+	code, body := getReadSurface(t, ts, "tok-alpha", "/v1/policy/rules")
+	if code != http.StatusOK {
+		t.Fatalf("rules GET = %d: %s", code, body)
+	}
+	var out policyRulesResponse
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("decode rules: %v", err)
+	}
+	var sawMixed bool
+	for _, r := range out.Rules {
+		if r.ID == "beta-only" {
+			t.Fatalf("rule naming only hidden project was listed: %+v", r)
+		}
+		if r.ID == "alpha-beta-mixed" {
+			sawMixed = true
+			if !slices.Equal(r.Projects, []string{"alpha"}) {
+				t.Fatalf("mixed rule projects = %v, want [alpha]", r.Projects)
+			}
+		}
+	}
+	if !sawMixed {
+		t.Fatalf("mixed rule missing from alpha view: %s", body)
+	}
+	if strings.Contains(body, `"beta"`) {
+		t.Fatalf("rules leaked hidden project name: %s", body)
+	}
+}
+
+// TestEventsSSEAcceptsHumanSession checks that an authorized host human session can open /v1/events
+// and receives unrestricted replay and live events, as the hub bearer token does.
+func TestEventsSSEAcceptsHumanSession(t *testing.T) {
+	ts, srv, h := newPolicyTestServer(t, false)
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta human secret", Kind: "task", Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket beta: %v", err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "human replay marker", Kind: "task", Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket alpha: %v", err)
+	}
+
+	humanClient := mintHumanSessionClient(t, ts, srv)
+	noAuth := func(*http.Request) {}
+	humanCh := openEventStreamWith(t, ts, humanClient, "since=0", noAuth)
+	if replay := collectUntil(t, humanCh, "human replay marker"); !anyContains(replay, "beta human secret") {
+		t.Fatalf("human session replay lost unrestricted access: %+v", replay)
+	}
+
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "human live marker", Kind: "task", Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket live: %v", err)
+	}
+	if live := collectUntil(t, humanCh, "human live marker"); !anyContains(live, "human live marker") {
+		t.Fatalf("human session live delivery failed: %+v", live)
 	}
 }
