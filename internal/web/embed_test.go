@@ -1768,3 +1768,19 @@ func TestSurveysRoadmapFeedbackDenseTables(t *testing.T) {
 		t.Errorf("feedback.html reuses duplicate feedback-github-fallback ID")
 	}
 }
+
+func TestStyleCSS_BarInlineColumnsDoNotEllipsize(t *testing.T) {
+	cssBytes, err := os.ReadFile("static/style.css")
+	if err != nil {
+		t.Fatalf("read static/style.css: %v", err)
+	}
+	css := string(cssBytes)
+	for _, want := range []string{
+		".health-table .trend-col { width: 96px; text-overflow: clip; }",
+		".surveys-table .progress-col { width: 96px; text-overflow: clip; }",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("style.css missing %q (inline bars in dense-table cells would render clipped ellipsis dots)", want)
+		}
+	}
+}

@@ -3698,7 +3698,7 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
 .surveys-table .status-col { width: 12%; }
 .surveys-table .survey-col { width: 26%; }
 .surveys-table .num-col-w { width: 6%; }
-.surveys-table .progress-col { width: 88px; }
+.surveys-table .progress-col { width: 96px; text-overflow: clip; }
 .surveys-table .updated-col { width: 9%; }
 .surveys-table .survey-col { white-space: normal; }
 .surveys-table .survey-targets-details { margin-top: .2rem; }
@@ -3770,7 +3770,7 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
 
 /* Concourse health table and context panel (dense-operator-web-ui §4.1) */
 .health-table .now-col { width: 72px; }
-.health-table .trend-col { width: 88px; }
+.health-table .trend-col { width: 96px; text-overflow: clip; }
 .health-table td a { color: inherit; text-decoration: none; }
 .health-table td a:hover { color: var(--amber); }
 .health-table .spark-wrap { width: 72px; margin-top: 0; }
