@@ -99,6 +99,8 @@ tokens:
     projects: [beacon-cli, orbit-ui]
 ```
 
+To move a live hub from the shared `hub:default` token to per-project principals, follow the [per-project auth migration guide](docs/reference/per-project-auth-migration.md).
+
 ### 2. Wire into `yolo-jail` workspaces (pack)
 
 This repository is a `yolo-jail` pack ([`pack.toml`](pack.toml), [`briefing/flapboard.md`](briefing/flapboard.md), [`skills/flapboard/SKILL.md`](skills/flapboard/SKILL.md)) using `via = "pack"`, so `yolo-jail` builds `flapboard` in a sealed build (no host binary required, works for both local and remote hubs). Select a full commit SHA verified with your launcher, rather than following a moving branch:
