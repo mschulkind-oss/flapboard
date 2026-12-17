@@ -13,7 +13,7 @@ depends-on:
 **Status:** 2026-12-13. Completed against the tree, written against `4e24556`.
 **Design:** [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md).
 
-> **Precedence.** [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md) owns all behavioral decisions (`D1`–`D5`, [`OQ-DR1`](./scoped-docs-and-roadmaps.md#OQ-DR1), [`OQ-DR2`](./scoped-docs-and-roadmaps.md#OQ-DR2), [`OQ-DR3`](./scoped-docs-and-roadmaps.md#OQ-DR3)). The tree wins on cosmetic fact; this plan is advice and is the first thing to be wrong. Never twist the code to match the plan.
+> **Precedence.** [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md) owns all behavioral decisions (`D1`–`D6`, [`OQ-DR1`](./scoped-docs-and-roadmaps.md#OQ-DR1), [`OQ-DR2`](./scoped-docs-and-roadmaps.md#OQ-DR2), [`OQ-DR3`](./scoped-docs-and-roadmaps.md#OQ-DR3)). The tree wins on cosmetic fact; this plan is advice and is the first thing to be wrong. Never twist the code to match the plan.
 >
 > **Stop and report; do not commit** if a predicted red test fails to fail, a named file is dirty with unrelated work, a named symbol is missing, the fix requires files outside the task's fence, or an unrelated gate fails.
 
@@ -50,8 +50,8 @@ depends-on:
 | `internal/web/templates/outbox.html` | Render pending `cross_trust` outbound bridge writes with host-admin approve/reject forms |
 | `internal/web/templates/roadmap.html` | **new** — per-project Roadmap & Docs tab template |
 | `internal/web/templates/board.html` | Add Roadmap tab link in project navigation |
-| `internal/web/static/style.css` | Styles for Roadmap tab, stale badge, visibility pills |
-| `internal/web/embed_test.go` | Render tests for Roadmap tab, stale badge, visibility pills |
+| `internal/web/static/style.css` | Styles for Roadmap tab, verification status/warning banner, visibility pills |
+| `internal/web/embed_test.go` | Render tests for Roadmap tab, publication/verification status, visibility pills |
 | `internal/cli/cli.go` | `flapboard roadmap sync`, `flapboard docs sync`, `flapboard roadmap <project>`, `policy explain` read/discover flags |
 | `internal/cli/cli_test.go` | CLI tests for sync, no repo mutation on failure, `policy explain --action read` |
 
@@ -252,25 +252,26 @@ Fences list exact repository-relative files, including planned new files, not di
 - **Waits on questions:** none
 - **Settled (do not re-open):**
   - Synced roadmap entries and `kind: roadmap` tickets appear on a dedicated per-project **Roadmap** tab (plus Docs index), excluded from the default ticket queue.
-  - Show publication and last verification separately; age alone does not establish staleness.
-  - Sidebar counts and listings omit projects/items unreadable to the current principal.
+  - Show publication (`PublishedAt` and `ContentHash` from `s.hub.Index().GetSnapshotHash(slug, "roadmap")`) and verification (`RoadmapVerification{Status, VerifiedAt, Reason}`) separately; age alone never establishes staleness or verification failure, and `RoadmapSnapshot.Warnings` (duplicate-slug ordinal warnings from `model.AssignRoadmapRepoKeys`) are not verification failures (designer decision `D6` in [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md#verification-record-contract); owner may overturn).
+  - Hub-side verification persistence and public-source checks land in `tg-5` and `tg-6` ([`ticket-dependency-graphs-plan.md`](./ticket-dependency-graphs-plan.md)). In `dr-6`, `server.go` passes an unrecorded (`Status: ""`) `RoadmapVerification` rather than modifying `internal/model`/`internal/store`/`internal/index` or aliasing `synced_at`; `RenderRoadmap` renders all three states (`""`/`"unverified"`, `"verified"`, `"failed"`) so `tg-5`/`tg-6` can wire persisted records directly into `RoadmapData`.
+  - Sidebar counts and listings omit projects/items unreadable to the current principal (reusing `s.newWebReadGateForRequest(r)`, `s.webVisibleProjects(gate)`, and `s.web.BuildSidebar`).
 - **Preconditions:** `dr-4` landed; `internal/web/embed.go` and `internal/web/templates/board.html` match the map.
 - **Tests first:** Add tests in `internal/web/embed_test.go` and `internal/server/roadmap_api_test.go`:
-  1. `RenderRoadmap` renders synced entries, materialized ticket links, visibility pills, and a verification warning for failed checks, never from elapsed time alone.
-  2. `GET /roadmap` / `GET /projects/{slug}/roadmap` enforces compartment isolation (`404` when disallowed).
+  1. `RenderRoadmap` renders synced entries, materialized ticket links (`/tickets/<ID>`), docs index, visibility pills, and separate publication and verification metadata across all three states (`""`/`"unverified"` with no warning and no fabricated verification timestamp, `"verified"` with separate `VerifiedAt`, and `"failed"` with a verification warning banner and `Reason`), and renders no stale or failure warning when `PublishedAt`/`SyncedAt` is arbitrarily old (e.g., > 30 days ago).
+  2. `GET /roadmap` and `GET /projects/{slug}/roadmap` enforce compartment and per-item visibility isolation (`404` when disallowed or missing, unreadable entries/docs omitted, sidebar counts/listings restricted to visible projects, publication fields populated from `s.hub.Index().GetSnapshotHash`, verification rendered as unrecorded).
   - Red command: `go test -timeout 60s -run 'Test(RenderRoadmap|WebRoadmap)' ./internal/web/... ./internal/server/...`
 - **Change:**
-  - `internal/web/embed.go`: add `RoadmapData`, `RenderRoadmap`, verification and publication evidence, and compartment-filtered sidebar builder.
-  - `internal/web/templates/roadmap.html` (new), `internal/web/templates/board.html`, `internal/web/static/style.css`: add Roadmap tab, stale badge, and docs list.
-  - `internal/server/server.go`: register `GET /roadmap` / `GET /projects/{slug}/roadmap` Web UI routes.
+  - `internal/web/embed.go`: add `RoadmapVerification` (`Status`, `VerifiedAt`, `Reason`), `RoadmapData` (with separate `PublishedAt`/`ContentHash` and `Verification`, plus `Entries`, `Docs`, `Sidebar`, project metadata), `RenderRoadmap`, preload `"roadmap.html"` in `NewRenderer`, and add `RoadmapActive` on `SidebarData` as needed.
+  - `internal/web/templates/roadmap.html` (new), `internal/web/templates/board.html`, `internal/web/static/style.css`: add Roadmap tab navigation link, synced roadmap entries with materialized ticket links and visibility pills, docs list, and separate publication and verification status display (rendering a verification warning only when `Verification.Status == "failed"`).
+  - `internal/server/server.go`: register `GET /roadmap` and `GET /projects/{slug}/roadmap` Web UI routes using `s.newWebReadGateForRequest`, `s.webVisibleProjects`, `allowsProjectDiscover`/`allowsProjectRead`, per-item `itemAllowed` (`policy.ActionRoadmapRead`/`policy.ActionDocRead`), `s.hub.Index().ListRoadmapEntries`, `s.hub.Index().ListProjectDocs`, and `s.hub.Index().GetSnapshotHash`; pass an unrecorded `RoadmapVerification{}` until `tg-5`/`tg-6` persist verification records.
 - **Gates:**
   - `go test -timeout 60s ./internal/web/... ./internal/server/...`
   - `just check-fast`
 - **Fences:** `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/templates/roadmap.html`, `internal/web/templates/board.html`, `internal/web/static/style.css`, `internal/server/server.go`, `internal/server/roadmap_api_test.go`.
-- **Commit message:** `feat(web): add per-project Roadmap and Docs Web UI tab with stale sync indicator`
+- **Commit message:** `feat(web): add per-project Roadmap and Docs Web UI tab with publication and verification status`
 - **Criteria:**
-  - **c1:** Dedicated Roadmap & Docs tab renders synced entries, materialized ticket links, and verification status while keeping `kind: roadmap` out of the default board.
-  - **c2:** Web UI routes and sidebar counts enforce compartment isolation.
+  - **c1:** Dedicated Roadmap & Docs tab renders synced entries, materialized ticket links, docs index, and separate publication/verification status (supporting unrecorded, verified, and failed-check warning states without deriving staleness from elapsed time) while keeping `kind: roadmap` out of the default board.
+  - **c2:** Web UI routes (`GET /roadmap`, `GET /projects/{slug}/roadmap`) and sidebar counts enforce compartment and visibility isolation (`404` on disallowed projects, zero existence leakage).
 
 ### Task dr-7: CLI verbs (`roadmap sync`, `docs sync`, `roadmap <project>`, `policy explain --action read`)
 
