@@ -648,12 +648,37 @@ func (g *readGate) proposalReadable(project string) bool {
 
 // ticketIDReadable reports whether the ticket named by id (canonical, slugged, or moved-from alias)
 // exists and passes allowsTicket on its current state. A missing or unloadable ticket is hidden.
+// The reference's own prefix must also be readable, so a moved-from alias of an undiscoverable
+// project stays hidden even when the ticket now lives in a readable project.
 func (g *readGate) ticketIDReadable(id string) bool {
-	if g.srv == nil || g.srv.hub == nil {
+	if g == nil || g.srv == nil || g.srv.hub == nil {
+		return false
+	}
+	_, prefix, _, perr := model.ParseTicketID(id)
+	if perr != nil || !g.prefixReadable(prefix) {
 		return false
 	}
 	t, _, err := g.srv.hub.GetTicket(id, "")
 	return err == nil && g.allowsTicket(t)
+}
+
+// discoverableProjects returns the sorted, always non-nil set of projects the reader may discover,
+// honoring the fail-closed catalog load and the token's bound project list.
+func (g *readGate) discoverableProjects() []string {
+	out := []string{}
+	if g == nil || g.loadErr {
+		return out
+	}
+	for slug := range g.projects {
+		if g.bound != nil && !slices.Contains(g.bound, slug) {
+			continue
+		}
+		if g.allowsProjectDiscover(slug) {
+			out = append(out, slug)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // prefixReadable resolves a ticket ID prefix to its project (matching custom id_prefix first)

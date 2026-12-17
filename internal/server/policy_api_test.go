@@ -1586,3 +1586,35 @@ func TestEventsSSEAcceptsHumanSession(t *testing.T) {
 		t.Fatalf("human session live delivery failed: %+v", live)
 	}
 }
+
+func TestReadGateDiscoverableProjectsAndTicketIDReadable(t *testing.T) {
+	_, srv, h := newPolicyTestServer(t, false)
+	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
+	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
+	task, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "gamma", Title: "gamma task", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	gate := srv.newWebReadGateForRequest(bearerReq("tok-ag"))
+	got := gate.discoverableProjects()
+	if got == nil || !sameStrings(got, []string{"alpha", "gamma"}) {
+		t.Fatalf("discoverableProjects = %v, want sorted [alpha gamma]", got)
+	}
+	if !gate.ticketIDReadable(task.ID) {
+		t.Fatalf("ticketIDReadable(%s) = false, want true", task.ID)
+	}
+	if gate.ticketIDReadable("ZZZ-999") || gate.ticketIDReadable("not a ticket") {
+		t.Fatalf("unknown or malformed ticket reference must be unreadable")
+	}
+	// Token bound to alpha only: gamma's ticket is unreadable even by canonical ID.
+	narrow := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+	if narrow.ticketIDReadable(task.ID) {
+		t.Fatalf("ticketIDReadable(%s) must be false for a token bound to alpha", task.ID)
+	}
+	// A loaded-failed catalog fails closed for discovery.
+	broken := *gate
+	broken.loadErr = true
+	if d := broken.discoverableProjects(); d == nil || len(d) != 0 {
+		t.Fatalf("loadErr discoverableProjects = %v, want empty non-nil", d)
+	}
+}
