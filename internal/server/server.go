@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1705,6 +1706,11 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	search := strings.TrimSpace(q.Get("q"))
 	window := index.NormalizeFlowWindow(q.Get("window"))
 
+	// Compartment/visibility gate: rows, counts, and listings only cover projects this principal
+	// can discover and read; hidden items are omitted rather than redacted.
+	gate := s.newWebReadGateForRequest(r)
+	visible := s.webVisibleProjects(gate)
+
 	f := index.ListFilter{Limit: 200}
 	if proj != "" {
 		f.Projects = []string{proj}
@@ -1734,7 +1740,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tCounts := time.Now()
-	outgoingCounts, _ := s.hub.OutgoingCounts()
+	outgoingCounts, _ := s.hub.OutgoingCountsForProjects(visible)
 	dbCountsDur := time.Since(tCounts)
 
 	fetchRows := func(filter index.ListFilter) ([]web.BoardRow, int, error) {
@@ -1745,6 +1751,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 				return nil, http.StatusBadRequest, err
 			}
 			for _, item := range res {
+				if !gate.allowsTicket(item.Ticket) {
+					continue
+				}
 				out = append(out, web.BoardRow{
 					Ticket:    item.Ticket,
 					DisplayID: item.DisplayID,
@@ -1759,6 +1768,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 			return nil, http.StatusInternalServerError, err
 		}
 		for _, tk := range tickets {
+			if !gate.allowsTicket(tk) {
+				continue
+			}
 			out = append(out, web.BoardRow{
 				Ticket:    tk,
 				DisplayID: tk.DisplayID(),
@@ -1824,9 +1836,12 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	dbListDur := time.Since(tList)
 
 	// Enrich survey rows with response counts and build the Active Surveys strip.
-	rawActiveSurveys, _ := s.hub.ListSurveys([]string{"open", "triaged", "in_progress", "needs_info"}, 50)
+	rawActiveSurveys, _ := s.hub.ListSurveysForProjects([]string{"open", "triaged", "in_progress", "needs_info"}, visible, 50)
 	activeSurveyTickets := make([]model.Ticket, 0, len(rawActiveSurveys))
 	for _, tk := range rawActiveSurveys {
+		if !gate.allowsTicket(tk) {
+			continue
+		}
 		if tk.Draft || tk.Status == "paused" || model.IsTerminalStatusForType(model.BoardTypeManaged, tk.Status) {
 			continue
 		}
@@ -1914,21 +1929,25 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	allSummaries, _ := s.hub.ListProjectSummaries()
 	managedSummaries := make([]model.ProjectSummary, 0, len(allSummaries))
 	for _, ps := range allSummaries {
+		if !slices.Contains(visible, ps.Slug) {
+			continue
+		}
 		if ps.EffectiveType() != model.BoardTypeExternal {
 			managedSummaries = append(managedSummaries, ps)
 		}
 	}
 	sidebar, bySlug := s.web.BuildSidebar(managedSummaries, outgoingCounts, proj)
 	sidebar.ActiveSurveyCount = len(activeSurveyTickets)
-	sidebar.OutboxCount = s.outboxCount()
+	sidebar.OutboxCount = s.outboxCountFor(visible)
 	s.applyHumanAuthSidebar(&sidebar, r)
-	extSummary, _ := s.hub.ExternalSummary()
+	extSummary, _ := s.hub.ExternalSummaryForProjects(visible)
 	projects, _ := s.hub.ListProjects()
+	projects = slices.DeleteFunc(projects, func(slug string) bool { return !slices.Contains(visible, slug) })
 	kinds := s.hub.AllowedKinds(proj)
 	dbProjectsDur := time.Since(tProjects)
 
 	tFlow := time.Now()
-	fs, _ := s.hub.FlowStats(proj, window)
+	fs, _ := s.hub.FlowStatsForProjects(proj, visible, window)
 	dbFlowDur := time.Since(tFlow)
 
 	done := fs.Resolved + fs.Closed
@@ -2147,6 +2166,13 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	totalStart := time.Now()
 
+	// Hidden tickets share the uniform not-found response with genuinely missing IDs.
+	gate := s.newWebReadGateForRequest(r)
+	visible := s.webVisibleProjects(gate)
+	if !gate.ticketIDReadable(r.PathValue("id")) {
+		http.NotFound(w, r)
+		return
+	}
 	tList := time.Now()
 	t, comments, err := s.hub.GetTicket(r.PathValue("id"), "")
 	dbListDur := time.Since(tList)
@@ -2158,25 +2184,39 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	t = gate.sanitizeTicket(t)
 
 	tProjects := time.Now()
-	summaries, _ := s.hub.ListProjectSummaries()
+	allSummaries, _ := s.hub.ListProjectSummaries()
+	summaries := make([]model.ProjectSummary, 0, len(allSummaries))
+	for _, ps := range allSummaries {
+		if slices.Contains(visible, ps.Slug) {
+			summaries = append(summaries, ps)
+		}
+	}
 	dbProjectsDur := time.Since(tProjects)
 
 	tCounts := time.Now()
-	outgoingCounts, _ := s.hub.OutgoingCounts()
-	activeSurveyCount, _ := s.hub.ActiveSurveyCount()
+	outgoingCounts, _ := s.hub.OutgoingCountsForProjects(visible)
+	activeSurveyCount, _ := s.hub.ActiveSurveyCountForProjects(visible)
 	var followups []model.Ticket
 	if len(t.Targets) > 0 {
-		followups, _ = s.hub.ListSurveyFollowups(t.ID)
+		all, _ := s.hub.ListSurveyFollowupsForProjects(t.ID, visible)
+		for _, fu := range all {
+			if gate.allowsTicket(fu) {
+				followups = append(followups, fu)
+			}
+		}
 	}
 	var fromSurvey *model.Ticket
-	if surveyRef := strings.TrimSpace(t.Context["survey"]); surveyRef != "" {
+	if surveyRef := strings.TrimSpace(t.Context["survey"]); surveyRef != "" && gate.ticketIDReadable(surveyRef) {
 		if st, _, gerr := s.hub.GetTicket(surveyRef, ""); gerr == nil {
 			fromSurvey = &st
 		}
 	}
 	dependsOnRefs, blocksRefs, _ := s.hub.DependencySummaries(t.ID)
+	dependsOnRefs = slices.DeleteFunc(dependsOnRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
+	blocksRefs = slices.DeleteFunc(blocksRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
 	dbCountsDur := time.Since(tCounts)
 
 	var dbFlowDur time.Duration
@@ -2188,7 +2228,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	if err := s.web.RenderTicketDetail(&buf, t, comments, summaries, outgoingCounts, web.TicketRenderOptions{
 		PRActions:          s.openPRActionCards(t.ID),
 		ActiveSurveyCount:  activeSurveyCount,
-		OutboxCount:        s.outboxCount(),
+		OutboxCount:        s.outboxCountFor(visible),
 		Followups:          followups,
 		FromSurvey:         fromSurvey,
 		DependsOnRefs:      dependsOnRefs,
@@ -2320,6 +2360,35 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, time.Since(totalStart)))
 	_, _ = w.Write(buf.Bytes())
+}
+
+// webVisibleProjects returns the sorted project slugs the Web UI principal may both discover and
+// read at project level. Conditional per-ticket rules are enforced per row, not here, so the
+// aggregate counts built from this list never include projects the principal cannot read.
+func (s *Server) webVisibleProjects(gate *readGate) []string {
+	out := []string{}
+	if gate == nil || gate.loadErr {
+		return out
+	}
+	for slug := range gate.projects {
+		if gate.bound != nil && !slices.Contains(gate.bound, slug) {
+			continue
+		}
+		if gate.allowsProjectDiscover(slug) && gate.allowsProjectRead(slug) {
+			out = append(out, slug)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// outboxCountFor counts outbox comments restricted to the visible project allowlist.
+func (s *Server) outboxCountFor(visible []string) int {
+	comments, err := s.hub.ListOutboxCommentsForProjects("", visible)
+	if err != nil {
+		return 0
+	}
+	return len(comments)
 }
 
 func (s *Server) outboxCount() int {

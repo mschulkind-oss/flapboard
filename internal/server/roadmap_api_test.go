@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
@@ -125,5 +126,26 @@ func TestRoadmapSyncAPI(t *testing.T) {
 	}
 	if again := decodeJSONMap(t, body)["ticket"].(map[string]any)["id"]; again != id {
 		t.Fatalf("materialize created a second ticket: %v vs %v", again, id)
+	}
+}
+
+// TestCompartmentWebUIHidesDeniedProjects checks that the read-only Web UI applies the same
+// isolation as the API: a token bound to alpha must not see beta tickets on the board, in
+// search, or on the ticket detail page (which must return the uniform 404).
+func TestCompartmentWebUIHidesDeniedProjects(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	beta, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "zebra compartment secret", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket beta: %v", err)
+	}
+	_, missingBody := getReadSurface(t, ts, "tok-alpha", "/tickets/NOPE-999")
+	for _, path := range []string{"/", "/?q=zebra", "/tickets/" + beta.ID} {
+		code, body := getReadSurface(t, ts, "tok-alpha", path)
+		if strings.Contains(body, "zebra compartment secret") || strings.Contains(body, beta.ID) {
+			t.Fatalf("GET %s as alpha leaked beta ticket (status=%d)", path, code)
+		}
+		if path == "/tickets/"+beta.ID && (code != http.StatusNotFound || body != missingBody) {
+			t.Fatalf("GET %s as alpha = %d %q, want uniform 404 matching missing ticket %q", path, code, body, missingBody)
+		}
 	}
 }
