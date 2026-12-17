@@ -8,6 +8,8 @@ import (
 	"strings"
 )
 
+// Architecture and invariants: docs/reference/happy-path-onboarding-and-goldfish/README.md
+
 // commandDoc is one entry in the live command index. It backs `flapboard docs`
 // and `flapboard __schema` so machine-readable discovery cannot drift from the
 // commands listed in --help (enforced by tests).

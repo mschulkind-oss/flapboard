@@ -6,6 +6,8 @@ import (
 	"strings"
 )
 
+// Architecture and invariants: docs/reference/happy-path-onboarding-and-goldfish/README.md
+
 // writeForwardPointers prints concrete next commands to stderr. Forward pointers
 // are human-only: they never touch stdout, so --json and script-consumed stdout
 // (init exports, file IDs, move mappings) stay byte-for-byte unchanged.

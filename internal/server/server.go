@@ -1,3 +1,5 @@
+// Package server implements the flapboard HTTP/SSE API server and embedded Web UI routes.
+// Architecture and invariants: docs/reference/happy-path-onboarding-and-goldfish/README.md
 package server
 
 import (

@@ -18,6 +18,8 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/config"
 )
 
+// Architecture and invariants: docs/reference/happy-path-onboarding-and-goldfish/README.md
+
 const (
 	humanSessionCookieName = "flapboard_human_session"
 	humanSessionMaxAgeSecs = 34560000 // 400 days (maximum standard browser cookie Max-Age)

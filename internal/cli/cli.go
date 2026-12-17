@@ -1,3 +1,5 @@
+// Package cli implements the flapboard command-line interface.
+// Architecture and invariants: docs/reference/happy-path-onboarding-and-goldfish/README.md
 package cli
 
 import (

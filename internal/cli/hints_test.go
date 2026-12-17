@@ -13,6 +13,8 @@ import (
 	"testing"
 )
 
+// Architecture and invariants: docs/reference/happy-path-onboarding-and-goldfish/README.md
+
 // flapboardMentionRe finds each `flapboard <args>` mention in a hint or template.
 var flapboardMentionRe = regexp.MustCompile(`flapboard[ \t]+`)
 
