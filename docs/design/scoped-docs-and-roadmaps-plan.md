@@ -13,7 +13,7 @@ depends-on:
 **Status:** 2026-12-13. Completed against the tree, written against `4e24556`.
 **Design:** [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md).
 
-> **Precedence.** [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md) owns all behavioral decisions (`D1`–`D3`, [`OQ-DR1`](./scoped-docs-and-roadmaps.md#OQ-DR1), [`OQ-DR2`](./scoped-docs-and-roadmaps.md#OQ-DR2), [`OQ-DR3`](./scoped-docs-and-roadmaps.md#OQ-DR3)). The tree wins on cosmetic fact; this plan is advice and is the first thing to be wrong. Never twist the code to match the plan.
+> **Precedence.** [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md) owns all behavioral decisions (`D1`–`D5`, [`OQ-DR1`](./scoped-docs-and-roadmaps.md#OQ-DR1), [`OQ-DR2`](./scoped-docs-and-roadmaps.md#OQ-DR2), [`OQ-DR3`](./scoped-docs-and-roadmaps.md#OQ-DR3)). The tree wins on cosmetic fact; this plan is advice and is the first thing to be wrong. Never twist the code to match the plan.
 >
 > **Stop and report; do not commit** if a predicted red test fails to fail, a named file is dirty with unrelated work, a named symbol is missing, the fix requires files outside the task's fence, or an unrelated gate fails.
 
@@ -23,23 +23,31 @@ depends-on:
 
 | Path | Change |
 | :--- | :--- |
-| `internal/model/model.go` | `Project.Boundary`, `Project.Docs`, `RoadmapSnapshot`, `RoadmapEntry`, `DocEntry`, `SnapshotDiff`, `KindRoadmap` |
-| `internal/model/model_test.go` | Unit tests for boundary defaults, visibility defaults, repo-key normalization |
-| `internal/config/config.go` | Consumer human principals (`web_auth`), `bridges` config (`BridgeConfig`) |
+| `internal/model/model.go` | `Project.Boundary`, `Project.Docs`, `RoadmapSnapshot`, `RoadmapEntry`, `DocEntry`, `SnapshotDiff`, `KindRoadmap`, `BridgeSyncPayload`, `BridgeOutboxItem` |
+| `internal/model/model_test.go` | Unit tests for boundary defaults, visibility defaults, repo-key normalization, bridge payload/outbox types |
+| `internal/config/config.go` | Consumer human principals (`WebAuthConfig.Consumers`), `Bridges []BridgeConfig` + validation & relative `TokenFile` resolution |
 | `internal/config/config_test.go` | Config parsing & validation tests for boundaries, consumers, and bridges |
-| `internal/policy/policy.go` | `read`/`discover`/`sync`/`bridge` actions, compartment matrix, visibility tier gating |
-| `internal/policy/policy_test.go` | Unit, property, and `FuzzPolicyEvaluate` seed cases for compartments & fail-closed visibility |
+| `internal/policy/policy.go` | `read`/`discover`/`sync`/`bridge` actions, compartment matrix, visibility tier gating, `PrincipalConsumer`, `PrincipalBridge` |
+| `internal/policy/policy_test.go` | Unit, property, and `FuzzPolicyEvaluate` seed cases for compartments, fail-closed visibility, consumers, and bridge principals |
 | `internal/store/snapshots.go` | **new** — atomic hub-side `<store>/<project>/snapshots/` persistence |
 | `internal/store/snapshots_test.go` | **new** — atomic snapshot round-trip and empty-snapshot tests |
+| `internal/store/bridge_outbox.go` | **new** — atomic canonical `<store>/.bridge_outbox/BO-<N>.yaml` persistence for `cross_trust` outbound bridge writes |
+| `internal/store/bridge_outbox_test.go` | **new** — bridge outbox CRUD round-trip tests |
 | `internal/index/index.go` | Schema v18 (`roadmap_entries`, `project_docs`), queue exclusion for `kind = 'roadmap'` |
 | `internal/index/index_test.go` | Update schema version assertion (`"18"`), snapshot index & queue exclusion tests |
 | `internal/hub/roadmap.go` | **new** — pure `DiffRoadmapSnapshots`, `SyncRoadmap`, `SyncDocs`, lazy materialization, rename/vanish catch-up |
-| `internal/hub/bridge.go` | **new** — bounded instance-to-instance bridge (`same_trust` auto-sync vs `cross_trust` `/outbox` gate) |
+| `internal/hub/hub.go` | `depends_on` roadmap repo-key hook; `bridgeTransport` field & `SetBridgeTransport` |
+| `internal/hub/bridge.go` | **new** — `BridgeTransport`, `HTTPBridgeTransport`, `BridgeSync`, `ExportBridgePayload`, `ApplyBridgePayload`, bridge outbox approve/reject |
 | `internal/hub/roadmap_test.go` | **new** — pure diff, Jaccard rename, vanish -> `needs_info`, lazy materialization tests |
-| `internal/server/server.go` | Compartment filtering on read/search/SSE/counts; roadmap/doc sync & read HTTP routes |
-| `internal/server/human_auth.go` | Named consumer human principals in signed session cookie |
+| `internal/hub/bridge_test.go` | **new** — `same_trust` auto-sync, `cross_trust` source/destination `/outbox` gating, direction (`push`/`pull`/`bidirectional`), loop prevention, conflict handling tests |
+| `internal/server/server.go` | Compartment filtering on read/search/SSE/counts; roadmap/doc sync & read HTTP routes; bridge routes, `humanCodes` map update, outbox bridge wiring |
+| `internal/server/human_auth.go` | Named consumer human principals (`v2` signed cookie), `hasAdminHumanSession` vs `hasValidHumanSession`, `/v1/auth/human-code?principal=...` |
+| `internal/server/policy_api.go` | Consumer principal & explicit `bound` resolution in `principalFromRequest`, `apiReadContext`, `webReadContext` |
+| `internal/server/bridge_api.go` | **new** — `POST /v1/bridges/{name}/sync`, `GET /v1/bridges/{name}/export`, `POST /ui/outbox/bridge/{id}/approve`, `POST /ui/outbox/bridge/{id}/reject` |
+| `internal/server/bridge_api_test.go` | **new** — end-to-end two-hub HTTP bridge sync & `/outbox` approval tests |
 | `internal/server/roadmap_api_test.go` | **new** — HTTP `404` isolation, `413` payload cap, `200` hash no-op, lazy materialize tests |
-| `internal/web/embed.go` | `RoadmapData`, sidebar compartment filtering, source verification display helpers |
+| `internal/web/embed.go` | `RoadmapData`, sidebar compartment filtering, source verification display helpers, `OutboxData.BridgeOutboxItems` |
+| `internal/web/templates/outbox.html` | Render pending `cross_trust` outbound bridge writes with host-admin approve/reject forms |
 | `internal/web/templates/roadmap.html` | **new** — per-project Roadmap & Docs tab template |
 | `internal/web/templates/board.html` | Add Roadmap tab link in project navigation |
 | `internal/web/static/style.css` | Styles for Roadmap tab, stale badge, visibility pills |
@@ -194,21 +202,44 @@ Fences list exact repository-relative files, including planned new files, not di
 - **Seat:** build
 - **Waits on questions:** none
 - **Settled (do not re-open):**
-  - Single-admin consumer access (`FLAPBOARD-18`): named human principals (e.g., `human:hayley`) sign in via host-minted browser link and share the board/outbox view without CLI or server admin privileges.
-  - Bounded bridge ([`OQ-DR2`](./scoped-docs-and-roadmaps.md#OQ-DR2)): administrator configures `bridge:<name>` with allowlisted projects/tags, direction, and trust mode: `same_trust` auto-syncs tickets/comments; `cross_trust` gates writes in `/outbox` for human approval.
-- **Preconditions:** `dr-4` landed; `internal/server/human_auth.go` and `internal/config/config.go` match the map.
-- **Tests first:** Add tests in `internal/server/human_auth_test.go`, `internal/config/config_test.go`, and `internal/hub/bridge_test.go`:
-  1. Consumer human principal cookie authenticates as `human:<name>` (`IsHuman: false` for server-admin-only gates or scoped consumer role, while allowing board/outbox read) and existing `v1` host-admin cookies remain valid.
-  2. `same_trust` bridge syncs allowlisted project tickets/comments; `cross_trust` bridge queues writes into `/outbox` for human approval and drops non-allowlisted projects.
-  - Red command: `go test -timeout 60s -run 'Test(ConsumerHuman|BoundedBridge)' ./internal/config/... ./internal/hub/... ./internal/server/...`
+  - **Single-admin consumer access (`FLAPBOARD-18`, designer mechanism `D4` in [`§3.2`](./scoped-docs-and-roadmaps.md#32-single-admin-family-access-and-bounded-bridging)):**
+    - `web_auth.consumers` (`[]ConsumerConfig`: required slug `name`, optional `projects`, optional `boundaries`).
+    - Host admin mints one-time links via `POST /v1/auth/human-code?principal=<name>` (accepting `<name>` or `human:<name>`, validated against `web_auth.consumers`; unknown/malformed names fail with `400`/`404`). Host-admin cookies remain `v1.<unix>.<hmac>`; consumer cookies use `v2.<unix>.<name>.<hmac>` and fail closed if `<name>` is removed from `web_auth.consumers`. Cookie refresh preserves the caller's session identity and never promotes `v2` to `v1`.
+    - `Principal.IsHuman` is strictly the host-admin human-approval flag (`EffectRequireHuman`). Only `v1` host-admin cookies yield `HumanPrincipal()` (`Kind: PrincipalHuman`, `IsHuman: true`). Consumer `v2` cookies yield `ConsumerHumanPrincipal(name, projects)` (`ID: "human:<name>"`, `Kind: PrincipalConsumer`, `IsHuman: false`).
+    - `hasValidHumanSession(r)` accepts `v1` or `v2` for shared read access (`/`, `/outbox`, `/surveys`, `/tickets/{id}`, `/ui/events`, read-only `/v1` human-session routes); `hasAdminHumanSession(r)` accepts `v1` only and gates `requireHumanApproval` (all `/ui/outbox/...` approve/reject/gate POSTs, `/ui/github/enable`, `POST /v1/tickets/{id}/upstream`) and the Web UI `HumanAuthenticated` unlock badge.
+    - `PrincipalConsumer` is excluded from `isHubLevelPrincipal` (denied `roadmap:sync`, `doc:sync`, `bridge:sync`, and all `require_human` gates) and allowed `read`/`discover` on its resolved `projects`/`boundaries` (non-nil `bound` slice failing closed when empty; all hub projects when both are empty, subject to explicit `forbid` rules).
+  - **Bounded instance-to-instance bridge ([`OQ-DR2`](./scoped-docs-and-roadmaps.md#OQ-DR2), designer mechanism `D5` in [`§3.2`](./scoped-docs-and-roadmaps.md#32-single-admin-family-access-and-bounded-bridging)):**
+    - `Config.Bridges []BridgeConfig`: `name` (unique slug -> `bridge:<name>`), `remote_url` (`http(s)`), `token_file` (relative paths resolved in `config.Load` against `config.yaml`'s dir) or inline `token`, `direction` (`push` [default] | `pull` | `bidirectional`), `trust_mode` (`cross_trust` [fail-closed default] | `same_trust`), non-empty `projects` allowlist, optional `project_map` (`local -> remote`), optional `visibilities` (subset of `public`, `peers`; `private` rejected; default `[public, peers]` for `same_trust`, `[public]` for `cross_trust`), optional `tags` (case-insensitive match on `Labels`, `Topics`, or resolved `audienceTags`).
+    - `PrincipalBridge = "bridge"` (`ID: "bridge:<name>"`, `IsHuman: false`) derived from `kind: bridge` bearer tokens; `ActionBridgeSync` permits `isHubLevelPrincipal` or `PrincipalBridge` with matching explicit policy rule or bound project ownership (`forbid > require_human > allow`).
+    - Transport is HTTP/JSON with `Authorization: Bearer <token>` behind `BridgeTransport` / `HTTPBridgeTransport` targeting `POST /v1/bridges/{name}/sync` (push) and `GET /v1/bridges/{name}/export?project=<remote_project>[&since=<RFC3339>]` (pull). Receiving hub never trusts sender-asserted `trust_mode`; it uses its own local `BridgeConfig` for `{name}`, failing closed to `cross_trust`.
+    - Identity, ID mapping, comments, loop prevention, and conflicts: destination assigns local sequential `<PROJECT>-<N>` IDs and binds via `ExternalRef{Adapter: "bridge:<name>", Kind: "ticket", Key: "<remote_project>/<remote_ticket_id>", State, SyncedAt}` (`UpsertExternalTicket`, local-wins on mutable ticket fields, `ExternalRef` refreshed). Comments deduplicate via `Comment.ExternalID = "bridge:<name>:<source_ticket_id>/<source_comment_id>"` (`ImportExternalComment`); `cross_trust` exports only `public` comments; `same_trust` exports `public` and `internal` comments unless `sensitivity == "private"`. Bridged tickets (`ExternalRef.Adapter == "bridge:<name>"`) are never re-exported as new tickets; only newly authored local eligible comments reply back via `origin_ticket_id`.
+    - Direction & `cross_trust` `/outbox` ownership:
+      - `push`: `same_trust` pushes immediately over HTTP; `cross_trust` queues canonical `<store>/.bridge_outbox/BO-<N>.yaml` (`model.BridgeOutboxItem`, deduplicated by `PayloadHash`, no SQLite schema bump) in the **source hub's `/outbox`** until the **source host admin** approves (`POST /ui/outbox/bridge/{id}/approve`) or rejects (`POST /ui/outbox/bridge/{id}/reject`).
+      - `pull` (and `cross_trust` received pushes): `same_trust` auto-admits (`trust: peer`, non-quarantined); `cross_trust` imports into the **destination hub's `/outbox`** as Gate 1 quarantined tickets (`trust: untrusted`, `lifecycle_state: quarantined`) for the **destination host admin** to Admit or Decline.
+      - `bidirectional`: executes `pull` then `push` in one `BridgeSync` invocation with loop prevention.
+- **Preconditions:** `dr-4` landed; `internal/server/human_auth.go`, `internal/server/policy_api.go`, `internal/config/config.go`, `internal/hub/external.go`, and `internal/store/policy_proposals.go` match the map.
+- **Tests first:** Add tests in `internal/config/config_test.go`, `internal/policy/policy_test.go`, `internal/store/bridge_outbox_test.go`, `internal/hub/bridge_test.go`, `internal/server/human_auth_test.go`, `internal/server/policy_api_test.go`, `internal/server/bridge_api_test.go`, and `internal/web/embed_test.go`:
+  1. Named consumer `v2` cookie authenticates as `human:<name>` (`Kind: PrincipalConsumer`, `IsHuman: false`), reads allowed board/outbox pages, is denied (`403`) on `requireHumanApproval` routes and `ActionRoadmapSync`/`ActionBridgeSync`, is revoked when removed from `web_auth.consumers`, stays `v2` across cookie refreshes, and keeps `v1` host-admin cookies valid.
+  2. `BridgeConfig` validation rejects empty `projects`, `"private"` visibility, invalid `direction`/`trust_mode`, duplicate names, and resolves relative `token_file`.
+  3. `same_trust` bridge auto-syncs allowlisted project tickets/comments (`push`, `pull`, `bidirectional`) with `ExternalRef` local-ID mapping, local-wins conflict preservation, comment dedup, and zero echo loops; drops non-allowlisted projects, `private` tickets, and non-matching tags.
+  4. `cross_trust` bridge holds outbound pushes in the **source** hub's `/outbox` (`<store>/.bridge_outbox/BO-<N>.yaml`, deduplicated by `PayloadHash`, zero bytes sent before host-admin approval) and holds inbound pulls/pushes in the **destination** hub's Gate 1 `/outbox` (`quarantined`), enforcing host-admin-only approval on both sides and ignoring sender-asserted `trust_mode`.
+  - Red command: `go test -timeout 60s -run 'Test(ConsumerHuman|BoundedBridge|BridgeConfig|BridgeOutbox|BridgeAPI|RenderOutboxBridge)' ./internal/model/... ./internal/config/... ./internal/policy/... ./internal/store/... ./internal/hub/... ./internal/server/... ./internal/web/...`
 - **Change:**
-  - `internal/config/config.go`: add `Consumers []ConsumerConfig` under `WebAuthConfig` and `Bridges []BridgeConfig` under `Config`.
-  - `internal/server/human_auth.go`: support named consumer principal in signed session cookie and `/v1/auth/human-code?principal=...`.
-  - `internal/hub/bridge.go` (new): implement `BridgeSync` with project/visibility allowlist and `same_trust` vs `cross_trust` (`/outbox` gate) modes.
+  - `internal/model/model.go`: add `BridgeSyncPayload`, `BridgeTicketPayload`, `BridgeCommentPayload`, `BridgeApplyResult`, `BridgeOutboxItem`, and bridge direction/trust/status constants.
+  - `internal/config/config.go`: add `ConsumerConfig` + `Consumers []ConsumerConfig` under `WebAuthConfig`, and `BridgeConfig` + `Bridges []BridgeConfig` under `Config` with validation and relative `TokenFile` resolution in `Load`.
+  - `internal/policy/policy.go`: add `PrincipalConsumer`, `PrincipalBridge`, `ConsumerHumanPrincipal`, `kind: bridge` handling in `PrincipalFromToken`, consumer read/discover handling in `evalReadDiscover`, and `PrincipalBridge` handling for `ActionBridgeSync`.
+  - `internal/store/bridge_outbox.go` (new): atomic `<store>/.bridge_outbox/BO-<N>.yaml` CRUD (`CreateBridgeOutboxItem`, `GetBridgeOutboxItem`, `ListBridgeOutboxItems`, `UpdateBridgeOutboxItem`).
+  - `internal/hub/hub.go`: add `bridgeTransport BridgeTransport` field and `SetBridgeTransport`.
+  - `internal/hub/bridge.go` (new): implement `BridgeTransport`, `HTTPBridgeTransport`, `Hub.BridgeSync`, `Hub.ExportBridgePayload`, `Hub.ApplyBridgePayload`, `Hub.ListBridgeOutbox`, `Hub.ApproveBridgeOutboxItem`, `Hub.RejectBridgeOutboxItem`.
+  - `internal/server/human_auth.go`: add `humanAuthCode`/`humanSession`, `v2` consumer cookie sign/verify (checking `web_auth.consumers`), `/v1/auth/human-code?principal=...`, `hasAdminHumanSession` vs `hasValidHumanSession`, and session-preserving refresh.
+  - `internal/server/policy_api.go`: resolve consumer `v2` sessions to `ConsumerHumanPrincipal` with explicit `bound` projects when `projects`/`boundaries` are configured; keep `HumanPrincipal()` exclusively for `v1` host-admin sessions.
+  - `internal/server/bridge_api.go` (new): handlers for `POST /v1/bridges/{name}/sync`, `GET /v1/bridges/{name}/export`, `POST /ui/outbox/bridge/{id}/approve`, `POST /ui/outbox/bridge/{id}/reject`.
+  - `internal/server/server.go`: update `Server.humanCodes` type, register bridge API and human-gated `/ui/outbox/bridge/{id}/{approve,reject}` routes, wire `BridgeOutboxItems` and `hasAdminHumanSession` into `/outbox` & sidebar, and preserve consumer session on `protectedWebRoute` refresh.
+  - `internal/web/embed.go`, `internal/web/templates/outbox.html`: add `OutboxData.BridgeOutboxItems` and render pending `cross_trust` bridge writes in `/outbox`.
 - **Gates:**
-  - `go test -timeout 60s ./internal/config/... ./internal/hub/... ./internal/server/...`
+  - `go test -timeout 60s ./internal/model/... ./internal/config/... ./internal/policy/... ./internal/store/... ./internal/hub/... ./internal/server/... ./internal/web/...`
   - `just check-fast`
-- **Fences:** `internal/config/config.go`, `internal/config/config_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/hub/bridge.go`, `internal/hub/bridge_test.go`, `internal/server/human_auth.go`, `internal/server/human_auth_test.go`.
+- **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/config/config.go`, `internal/config/config_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/store/bridge_outbox.go`, `internal/store/bridge_outbox_test.go`, `internal/hub/hub.go`, `internal/hub/bridge.go`, `internal/hub/bridge_test.go`, `internal/server/server.go`, `internal/server/human_auth.go`, `internal/server/human_auth_test.go`, `internal/server/policy_api.go`, `internal/server/policy_api_test.go`, `internal/server/bridge_api.go`, `internal/server/bridge_api_test.go`, `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/templates/outbox.html`.
 - **Commit message:** `feat(bridge): add named human consumer auth and bounded cross-hub bridges`
 - **Criteria:**
   - **c1:** Named human consumers authenticate via host-minted browser links without server admin privileges.
