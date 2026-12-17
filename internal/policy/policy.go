@@ -59,6 +59,9 @@ const (
 	// PrincipalConsumer is a named human consumer (web_auth.consumers) signed
 	// in with a host-minted link. It is never a host-admin human.
 	PrincipalConsumer PrincipalKind = "consumer"
+	// PrincipalBridge is a bounded instance-to-instance bridge peer
+	// authenticated by a kind: bridge bearer token. Never human.
+	PrincipalBridge PrincipalKind = "bridge"
 )
 
 // Principal is the server-derived identity used for authorization.
@@ -130,6 +133,21 @@ func PrincipalFromToken(tok config.ResolvedToken, trustedScopeProject string) Pr
 		return Principal{
 			ID:           id,
 			Kind:         PrincipalPoller,
+			Projects:     bound,
+			ScopeProject: scopeProj,
+			TokenName:    name,
+			IsHuman:      false,
+		}
+	}
+
+	if kind == string(PrincipalBridge) {
+		id := "bridge:" + name
+		if name == "" {
+			id = "bridge:default"
+		}
+		return Principal{
+			ID:           id,
+			Kind:         PrincipalBridge,
 			Projects:     bound,
 			ScopeProject: scopeProj,
 			TokenName:    name,
@@ -533,6 +551,14 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 				Origin: "default",
 				Effect: EffectAllow,
 				Reason: "default policy permits bridge:sync for hub principals",
+			}, true
+		}
+		if p.Kind == PrincipalBridge && principalOwnsProject(p, res.Project) {
+			return RuleMatch{
+				ID:     "default:bridge-sync-owned",
+				Origin: "default",
+				Effect: EffectAllow,
+				Reason: fmt.Sprintf("bridge principal %q bound to project %q may sync it", p.ID, res.Project),
 			}, true
 		}
 		return RuleMatch{}, false

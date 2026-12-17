@@ -947,3 +947,107 @@ github_sync:
 		}
 	})
 }
+
+func TestNormalizeBridgesAppliesFailClosedDefaults(t *testing.T) {
+	got, err := NormalizeBridges([]BridgeConfig{
+		{Name: " Family ", RemoteURL: "https://family.example.net", Projects: []string{" Demo "}},
+		{Name: "work", RemoteURL: "http://work.lan:8080", Projects: []string{"oss"}, TrustMode: "SAME_TRUST"},
+	}, "/cfg")
+	if err != nil {
+		t.Fatalf("NormalizeBridges: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2", len(got))
+	}
+	cross := got[0]
+	if cross.Name != "family" || cross.Direction != "push" || cross.TrustMode != "cross_trust" {
+		t.Fatalf("cross defaults = %+v, want push/cross_trust", cross)
+	}
+	if !reflect.DeepEqual(cross.Visibilities, []string{"public"}) {
+		t.Fatalf("cross_trust default visibilities = %v, want [public]", cross.Visibilities)
+	}
+	if !reflect.DeepEqual(cross.Projects, []string{"demo"}) {
+		t.Fatalf("projects = %v, want [demo]", cross.Projects)
+	}
+	same := got[1]
+	if same.TrustMode != "same_trust" {
+		t.Fatalf("trust_mode = %q, want same_trust", same.TrustMode)
+	}
+	if !reflect.DeepEqual(same.Visibilities, []string{"public", "peers"}) {
+		t.Fatalf("same_trust default visibilities = %v, want [public peers]", same.Visibilities)
+	}
+}
+
+func TestNormalizeBridgesRejectsInvalidConfig(t *testing.T) {
+	valid := func() BridgeConfig {
+		return BridgeConfig{Name: "family", RemoteURL: "https://family.example.net", Projects: []string{"demo"}}
+	}
+	cases := map[string]func(*BridgeConfig){
+		"empty projects":        func(b *BridgeConfig) { b.Projects = []string{" ", ""} },
+		"private visibility":    func(b *BridgeConfig) { b.Visibilities = []string{"public", "private"} },
+		"unknown visibility":    func(b *BridgeConfig) { b.Visibilities = []string{"secret"} },
+		"invalid direction":     func(b *BridgeConfig) { b.Direction = "sideways" },
+		"invalid trust_mode":    func(b *BridgeConfig) { b.TrustMode = "open" },
+		"ftp remote_url":        func(b *BridgeConfig) { b.RemoteURL = "ftp://family.example.net" },
+		"missing remote host":   func(b *BridgeConfig) { b.RemoteURL = "https://" },
+		"bad name":              func(b *BridgeConfig) { b.Name = "Bad Name" },
+		"empty project map key": func(b *BridgeConfig) { b.ProjectMap = map[string]string{"": "x"} },
+	}
+	for label, mutate := range cases {
+		b := valid()
+		mutate(&b)
+		if _, err := NormalizeBridges([]BridgeConfig{b}, "/cfg"); err == nil {
+			t.Errorf("%s: NormalizeBridges = nil error, want rejection", label)
+		}
+	}
+	dup := []BridgeConfig{valid(), valid()}
+	if _, err := NormalizeBridges(dup, "/cfg"); err == nil {
+		t.Error("duplicate bridge names must be rejected")
+	}
+}
+
+func TestNormalizeBridgesEmptyIsNil(t *testing.T) {
+	got, err := NormalizeBridges(nil, "/cfg")
+	if err != nil || got != nil {
+		t.Fatalf("NormalizeBridges(nil) = %v, %v; want nil, nil", got, err)
+	}
+}
+
+func TestLoadResolvesBridgeTokenFileAndValidates(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgYAML := `store_dir: store
+db_path: flapboard.db
+bridges:
+  - name: family
+    remote_url: https://family.example.net
+    token_file: secrets/family.token
+    projects: [demo]
+    tags: [Home]
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Bridges) != 1 {
+		t.Fatalf("Bridges = %+v, want one bridge", cfg.Bridges)
+	}
+	b := cfg.Bridges[0]
+	if want := filepath.Join(dir, "secrets/family.token"); b.TokenFile != want {
+		t.Fatalf("TokenFile = %q, want %q", b.TokenFile, want)
+	}
+	if b.Direction != "push" || b.TrustMode != "cross_trust" || !reflect.DeepEqual(b.Tags, []string{"home"}) {
+		t.Fatalf("bridge defaults/tags not applied: %+v", b)
+	}
+
+	bad := strings.Replace(cfgYAML, "projects: [demo]", "projects: []", 1)
+	if err := os.WriteFile(cfgPath, []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(cfgPath); err == nil {
+		t.Fatal("Load with empty bridge projects = nil error, want rejection")
+	}
+}

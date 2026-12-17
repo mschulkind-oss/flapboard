@@ -46,6 +46,8 @@ type Config struct {
 	GitHubUpstream    GitHubUpstreamConfig     `yaml:"github_upstream,omitempty"`
 	GitHubSync        GitHubOrgSyncConfig      `yaml:"github_sync,omitempty"`
 	Policy            model.PolicyConfig       `yaml:"policy,omitempty"`
+	// Bridges declares bounded instance-to-instance bridges to peer hubs.
+	Bridges []BridgeConfig `yaml:"bridges,omitempty"`
 }
 
 const (
@@ -834,6 +836,12 @@ func Load(configPath string) (*Config, error) {
 		return nil, err
 	}
 	cfg.WebAuth.Consumers = consumers
+	cfgDirForBridges := filepath.Dir(configPath)
+	bridges, err := NormalizeBridges(cfg.Bridges, cfgDirForBridges)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Bridges = bridges
 	if cfg.BindAddr == "" {
 		cfg.BindAddr = cfg.EffectiveBindAddrs()[0]
 	}
@@ -1426,4 +1434,122 @@ func isValidPort(p string) bool {
 	}
 	n, err := strconv.Atoi(p)
 	return err == nil && n >= 1 && n <= 65535
+}
+
+// BridgeConfig declares one bounded instance-to-instance bridge to a peer hub
+// (config.yaml `bridges:`). Name becomes principal "bridge:<name>". Credentials
+// come from TokenFile (resolved relative to config.yaml) or inline Token.
+type BridgeConfig struct {
+	Name         string            `yaml:"name"`
+	RemoteURL    string            `yaml:"remote_url"`
+	TokenFile    string            `yaml:"token_file,omitempty"`
+	Token        string            `yaml:"token,omitempty"`
+	Direction    string            `yaml:"direction,omitempty"`
+	TrustMode    string            `yaml:"trust_mode,omitempty"`
+	Projects     []string          `yaml:"projects"`
+	ProjectMap   map[string]string `yaml:"project_map,omitempty"`
+	Visibilities []string          `yaml:"visibilities,omitempty"`
+	Tags         []string          `yaml:"tags,omitempty"`
+}
+
+var bridgeNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// NormalizeBridges validates and normalizes config bridges. It applies fail-closed
+// defaults (direction push, trust_mode cross_trust, visibilities [public] for
+// cross_trust and [public, peers] for same_trust) and resolves relative token_file
+// paths against cfgDir. Empty input yields nil.
+func NormalizeBridges(in []BridgeConfig, cfgDir string) ([]BridgeConfig, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]BridgeConfig, 0, len(in))
+	for _, b := range in {
+		name := strings.ToLower(strings.TrimSpace(b.Name))
+		if !bridgeNameRe.MatchString(name) {
+			return nil, fmt.Errorf("bridges: invalid bridge name %q (want [a-z0-9][a-z0-9_-]*)", b.Name)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("bridges: duplicate bridge name %q", name)
+		}
+		seen[name] = true
+
+		remote := strings.TrimSpace(b.RemoteURL)
+		u, err := url.Parse(remote)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("bridge %q: remote_url %q must be an http:// or https:// URL", name, b.RemoteURL)
+		}
+
+		direction := strings.ToLower(strings.TrimSpace(b.Direction))
+		switch direction {
+		case "":
+			direction = model.BridgeDirectionPush
+		case model.BridgeDirectionPush, model.BridgeDirectionPull, model.BridgeDirectionBidirectional:
+		default:
+			return nil, fmt.Errorf("bridge %q: invalid direction %q (want push, pull, or bidirectional)", name, b.Direction)
+		}
+
+		trust := strings.ToLower(strings.TrimSpace(b.TrustMode))
+		switch trust {
+		case "":
+			trust = model.BridgeTrustCross
+		case model.BridgeTrustSame, model.BridgeTrustCross:
+		default:
+			return nil, fmt.Errorf("bridge %q: invalid trust_mode %q (want same_trust or cross_trust)", name, b.TrustMode)
+		}
+
+		projects := lowerTrimList(b.Projects)
+		if len(projects) == 0 {
+			return nil, fmt.Errorf("bridge %q: projects allowlist must be non-empty", name)
+		}
+
+		var projectMap map[string]string
+		for local, remoteSlug := range b.ProjectMap {
+			l := strings.ToLower(strings.TrimSpace(local))
+			r := strings.ToLower(strings.TrimSpace(remoteSlug))
+			if l == "" || r == "" {
+				return nil, fmt.Errorf("bridge %q: project_map entries must be non-empty slugs", name)
+			}
+			if projectMap == nil {
+				projectMap = make(map[string]string, len(b.ProjectMap))
+			}
+			projectMap[l] = r
+		}
+
+		visibilities := lowerTrimList(b.Visibilities)
+		if len(visibilities) == 0 {
+			if trust == model.BridgeTrustSame {
+				visibilities = []string{model.VisibilityPublic, model.VisibilityPeers}
+			} else {
+				visibilities = []string{model.VisibilityPublic}
+			}
+		}
+		for _, v := range visibilities {
+			if v == model.VisibilityPrivate {
+				return nil, fmt.Errorf("bridge %q: visibility %q can never cross a bridge", name, v)
+			}
+			if v != model.VisibilityPublic && v != model.VisibilityPeers {
+				return nil, fmt.Errorf("bridge %q: invalid visibility %q (want public or peers)", name, v)
+			}
+		}
+
+		tokenFile := strings.TrimSpace(b.TokenFile)
+		if tokenFile != "" && !filepath.IsAbs(tokenFile) {
+			tokenFile = filepath.Join(cfgDir, tokenFile)
+		}
+
+		out = append(out, BridgeConfig{
+			Name:         name,
+			RemoteURL:    remote,
+			TokenFile:    tokenFile,
+			Token:        strings.TrimSpace(b.Token),
+			Direction:    direction,
+			TrustMode:    trust,
+			Projects:     projects,
+			ProjectMap:   projectMap,
+			Visibilities: visibilities,
+			Tags:         lowerTrimList(b.Tags),
+		})
+	}
+	return out, nil
 }

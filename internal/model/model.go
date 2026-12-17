@@ -1395,6 +1395,94 @@ type PolicyProposal struct {
 	UpdatedAt  time.Time      `yaml:"updated_at" json:"updated_at"`
 }
 
+// Bridge direction values (BridgeConfig.Direction).
+const (
+	BridgeDirectionPush          = "push"
+	BridgeDirectionPull          = "pull"
+	BridgeDirectionBidirectional = "bidirectional"
+)
+
+// Bridge trust mode values (BridgeConfig.TrustMode).
+const (
+	BridgeTrustSame  = "same_trust"
+	BridgeTrustCross = "cross_trust"
+)
+
+// BridgeOutboxItem status values.
+const (
+	BridgeOutboxPending   = "pending"
+	BridgeOutboxPublished = "published"
+	BridgeOutboxFailed    = "failed"
+	BridgeOutboxRejected  = "rejected"
+)
+
+// BridgeSyncPayload is the body of POST /v1/bridges/{name}/sync and the export of
+// GET /v1/bridges/{name}/export. It carries allowlisted tickets and their comments.
+type BridgeSyncPayload struct {
+	Bridge  string                `yaml:"bridge" json:"bridge"`
+	Tickets []BridgeTicketPayload `yaml:"tickets" json:"tickets"`
+}
+
+// BridgeTicketPayload is one ticket crossing a bounded bridge. RemoteID is the
+// source hub's ticket ID; OriginTicketID is set on reply comments that target a
+// ticket which originated on the receiving hub.
+type BridgeTicketPayload struct {
+	RemoteID       string                 `yaml:"remote_id" json:"remote_id"`
+	OriginTicketID string                 `yaml:"origin_ticket_id,omitempty" json:"origin_ticket_id,omitempty"`
+	Project        string                 `yaml:"project" json:"project"`
+	Kind           string                 `yaml:"kind,omitempty" json:"kind,omitempty"`
+	Title          string                 `yaml:"title" json:"title"`
+	Body           string                 `yaml:"body,omitempty" json:"body,omitempty"`
+	Status         string                 `yaml:"status,omitempty" json:"status,omitempty"`
+	Priority       string                 `yaml:"priority,omitempty" json:"priority,omitempty"`
+	Labels         []string               `yaml:"labels,omitempty" json:"labels,omitempty"`
+	Topics         []string               `yaml:"topics,omitempty" json:"topics,omitempty"`
+	Reporter       string                 `yaml:"reporter,omitempty" json:"reporter,omitempty"`
+	Visibility     string                 `yaml:"visibility,omitempty" json:"visibility,omitempty"`
+	AudienceTags   []string               `yaml:"audience_tags,omitempty" json:"audience_tags,omitempty"`
+	SourceRef      string                 `yaml:"source_ref,omitempty" json:"source_ref,omitempty"`
+	CreatedAt      time.Time              `yaml:"created_at" json:"created_at"`
+	UpdatedAt      time.Time              `yaml:"updated_at" json:"updated_at"`
+	Comments       []BridgeCommentPayload `yaml:"comments,omitempty" json:"comments,omitempty"`
+}
+
+// BridgeCommentPayload is one comment on a BridgeTicketPayload.
+type BridgeCommentPayload struct {
+	RemoteID   string    `yaml:"remote_id" json:"remote_id"`
+	Author     string    `yaml:"author,omitempty" json:"author,omitempty"`
+	Body       string    `yaml:"body" json:"body"`
+	Visibility string    `yaml:"visibility,omitempty" json:"visibility,omitempty"`
+	CreatedAt  time.Time `yaml:"created_at" json:"created_at"`
+}
+
+// BridgeApplyResult summarizes what ApplyBridgePayload did with a received payload.
+type BridgeApplyResult struct {
+	Bridge         string   `yaml:"bridge" json:"bridge"`
+	TicketsCreated int      `yaml:"tickets_created" json:"tickets_created"`
+	TicketsUpdated int      `yaml:"tickets_updated" json:"tickets_updated"`
+	CommentsAdded  int      `yaml:"comments_added" json:"comments_added"`
+	Held           int      `yaml:"held,omitempty" json:"held,omitempty"`
+	Skipped        int      `yaml:"skipped,omitempty" json:"skipped,omitempty"`
+	Errors         []string `yaml:"errors,omitempty" json:"errors,omitempty"`
+}
+
+// BridgeOutboxItem is a pending cross_trust bridge write held in the source hub's
+// /outbox, persisted as <store>/.bridge_outbox/BO-<N>.yaml. Nothing leaves the hub
+// until a host admin approves it.
+type BridgeOutboxItem struct {
+	ID          string            `yaml:"id" json:"id"`
+	Bridge      string            `yaml:"bridge" json:"bridge"`
+	Direction   string            `yaml:"direction" json:"direction"`
+	PayloadHash string            `yaml:"payload_hash" json:"payload_hash"`
+	Payload     BridgeSyncPayload `yaml:"payload" json:"payload"`
+	Status      string            `yaml:"status" json:"status"`
+	LastError   string            `yaml:"last_error,omitempty" json:"last_error,omitempty"`
+	ReviewedBy  string            `yaml:"reviewed_by,omitempty" json:"reviewed_by,omitempty"`
+	ReviewedAt  *time.Time        `yaml:"reviewed_at,omitempty" json:"reviewed_at,omitempty"`
+	CreatedAt   time.Time         `yaml:"created_at" json:"created_at"`
+	UpdatedAt   time.Time         `yaml:"updated_at" json:"updated_at"`
+}
+
 // PRAction types for structured outbound GitHub PR mutations.
 const (
 	PRActionReply     = "reply"

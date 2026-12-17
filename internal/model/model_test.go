@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -725,5 +726,108 @@ func TestProjectEffectiveVisibilityFailsClosed(t *testing.T) {
 		if got := c.p.EffectiveVisibility(); got != c.want {
 			t.Errorf("%s: EffectiveVisibility() = %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+func TestBridgeConstants(t *testing.T) {
+	if BridgeDirectionPush != "push" || BridgeDirectionPull != "pull" || BridgeDirectionBidirectional != "bidirectional" {
+		t.Fatal("bridge direction constants changed")
+	}
+	if BridgeTrustSame != "same_trust" || BridgeTrustCross != "cross_trust" {
+		t.Fatal("bridge trust constants changed")
+	}
+	if BridgeOutboxPending != "pending" || BridgeOutboxPublished != "published" ||
+		BridgeOutboxFailed != "failed" || BridgeOutboxRejected != "rejected" {
+		t.Fatal("bridge outbox status constants changed")
+	}
+}
+
+func sampleBridgeOutboxItem() BridgeOutboxItem {
+	ts := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
+	reviewed := ts.Add(time.Hour)
+	return BridgeOutboxItem{
+		ID:          "BO-7",
+		Bridge:      "family",
+		Direction:   BridgeDirectionPush,
+		PayloadHash: "sha256:abc123",
+		Payload: BridgeSyncPayload{
+			Bridge: "family",
+			Tickets: []BridgeTicketPayload{{
+				RemoteID:       "DEMO-3",
+				OriginTicketID: "FAM-9",
+				Project:        "demo",
+				Kind:           "task",
+				Title:          "Groceries",
+				Body:           "milk",
+				Status:         "open",
+				Priority:       "high",
+				Labels:         []string{"home"},
+				Topics:         []string{"errands"},
+				Reporter:       "human:hayley",
+				Visibility:     "public",
+				AudienceTags:   []string{"family"},
+				SourceRef:      "bridge:family:DEMO-3",
+				CreatedAt:      ts,
+				UpdatedAt:      ts,
+				Comments: []BridgeCommentPayload{{
+					RemoteID:   "DEMO-3/c1",
+					Author:     "agent:x",
+					Body:       "done",
+					Visibility: "public",
+					CreatedAt:  ts,
+				}},
+			}},
+		},
+		Status:     BridgeOutboxFailed,
+		LastError:  "connection refused",
+		ReviewedBy: "human:cookie",
+		ReviewedAt: &reviewed,
+		CreatedAt:  ts,
+		UpdatedAt:  reviewed,
+	}
+}
+
+func TestBridgeOutboxItemYAMLRoundTrip(t *testing.T) {
+	want := sampleBridgeOutboxItem()
+	raw, err := yaml.Marshal(want)
+	if err != nil {
+		t.Fatalf("yaml.Marshal: %v", err)
+	}
+	var got BridgeOutboxItem
+	if err := yaml.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("yaml round-trip mismatch:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestBridgeSyncPayloadJSONRoundTrip(t *testing.T) {
+	want := sampleBridgeOutboxItem().Payload
+	raw, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var got BridgeSyncPayload
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("json round-trip mismatch:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestBridgeApplyResultJSONRoundTrip(t *testing.T) {
+	want := BridgeApplyResult{Bridge: "family", TicketsCreated: 2, TicketsUpdated: 1, CommentsAdded: 3, Held: 1, Skipped: 4, Errors: []string{"bad ticket"}}
+	raw, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var got BridgeApplyResult
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round-trip mismatch: got %+v want %+v", got, want)
 	}
 }

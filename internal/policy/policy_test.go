@@ -887,3 +887,63 @@ func TestTrustedAuthorsWildcardAndDefaultGate1(t *testing.T) {
 		t.Fatalf("guarded project without wildcard: got (%s, allowed=%v), want (require_human, false)", dec.Effect, dec.Allowed)
 	}
 }
+
+func TestBridgeTokenDerivesNonHumanBridgePrincipal(t *testing.T) {
+	p := PrincipalFromToken(config.ResolvedToken{Name: "family", Kind: "bridge", Projects: []string{"Demo"}}, "")
+	if p.Kind != PrincipalBridge || p.ID != "bridge:family" || p.IsHuman {
+		t.Fatalf("bridge principal = %+v, want PrincipalBridge bridge:family IsHuman=false", p)
+	}
+	if !reflect.DeepEqual(p.Projects, []string{"demo"}) {
+		t.Fatalf("bridge projects = %v, want [demo]", p.Projects)
+	}
+}
+
+func TestBridgeSyncPolicy(t *testing.T) {
+	ctx := context.Background()
+	projects := []model.Project{{Slug: "demo"}, {Slug: "other"}}
+	bridge := PrincipalFromToken(config.ResolvedToken{Name: "family", Kind: "bridge", Projects: []string{"demo"}}, "")
+	unbound := PrincipalFromToken(config.ResolvedToken{Name: "family", Kind: "bridge"}, "")
+	project := PrincipalFromToken(config.ResolvedToken{Name: "demo", Projects: []string{"demo"}}, "")
+	consumer := ConsumerHumanPrincipal("hayley", []string{"demo"})
+	human := HumanPrincipal()
+	req := func(p Principal, proj string) Request {
+		return Request{Principal: p, Action: ActionBridgeSync, Resource: Resource{Project: proj}}
+	}
+
+	eng := NewEngine(model.PolicyConfig{}, projects)
+	if dec := eng.Evaluate(ctx, req(bridge, "demo")); !dec.Allowed {
+		t.Fatalf("bridge bound to demo should sync demo: %+v", dec)
+	}
+	if dec := eng.Evaluate(ctx, req(bridge, "other")); dec.Allowed {
+		t.Fatalf("bridge bound to demo must not sync other: %+v", dec)
+	}
+	if dec := eng.Evaluate(ctx, req(unbound, "demo")); dec.Allowed {
+		t.Fatalf("unbound bridge must not sync: %+v", dec)
+	}
+	if dec := eng.Evaluate(ctx, req(human, "demo")); !dec.Allowed {
+		t.Fatalf("hub-level human should sync: %+v", dec)
+	}
+	for label, p := range map[string]Principal{"project token": project, "consumer": consumer} {
+		if dec := eng.Evaluate(ctx, req(p, "demo")); dec.Allowed {
+			t.Fatalf("%s must not sync bridge: %+v", label, dec)
+		}
+	}
+
+	// Precedence: an explicit forbid beats the bound-owner allow; require_human
+	// beats allow; neither is satisfied by a bridge principal on its own.
+	forbid := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{{
+		ID: "no-bridge", Principals: []string{"bridge:family"}, Actions: []string{ActionBridgeSync}, Effect: "deny",
+	}}}, projects)
+	if dec := forbid.Evaluate(ctx, req(bridge, "demo")); dec.Allowed {
+		t.Fatalf("explicit deny must beat bound allow: %+v", dec)
+	}
+	gated := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{{
+		ID: "bridge-human", Principals: []string{"bridge:family"}, Actions: []string{ActionBridgeSync}, Effect: "require_human",
+	}}}, projects)
+	if dec := gated.Evaluate(ctx, req(bridge, "demo")); dec.Allowed {
+		t.Fatalf("require_human must not be satisfied by a bridge principal: %+v", dec)
+	}
+	if dec := gated.Evaluate(ctx, req(human, "demo")); !dec.Allowed {
+		t.Fatalf("require_human must be satisfied by host admin: %+v", dec)
+	}
+}
