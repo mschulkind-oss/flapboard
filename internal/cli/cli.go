@@ -1125,6 +1125,8 @@ func doctorRepair(name string, err error, detail string) string {
 		return "stop the process using that port, or change bind_addr in config.yaml, then run: flapboard serve"
 	case name == "client_url":
 		return "flapboard doctor --client --url http://" + config.DefaultBindAddr + "  (or set client_url in config.yaml)"
+	case name == "health" && strings.Contains(msg, "401"):
+		return "the hub or proxy rejected the request (401): pass the caller/proxy token via FLAPBOARD_TOKEN (or FLAPBOARD_TOKEN_FILE) or proxy auth, then rerun: flapboard doctor --client"
 	case name == "health":
 		return "flapboard serve  (run on the hub host), or point at the right hub with --url / FLAPBOARD_URL"
 	case name == "auth":
@@ -1333,7 +1335,13 @@ func doctorClientChecks(check func(string, error, string), stderr io.Writer, cfg
 	if urlErr != nil {
 		check("health", errors.New("skipped: client_url invalid"), "")
 	} else {
-		resp, err := get("/v1/health", "")
+		// Send the resolved token on health too, so token-gated proxies that
+		// require Authorization on every route (e.g. yolo-jail) let the probe through.
+		healthTok := ""
+		if tokErr == nil && authRes.token != "" {
+			healthTok = authRes.token
+		}
+		resp, err := get("/v1/health", healthTok)
 		if err == nil {
 			defer func() { _ = resp.Body.Close() }()
 			if resp.StatusCode != http.StatusOK {

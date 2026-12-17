@@ -5402,3 +5402,62 @@ func assertDirEmpty(t *testing.T, dir, label string) {
 		t.Fatalf("%s left filesystem side effects in %s: %d entries", label, dir, len(entries))
 	}
 }
+
+func TestDoctorClientSendsTokenOnHealth(t *testing.T) {
+	// A proxy-style hub requires the bearer token on both /v1/health and /v1/projects.
+	const token = "proxy-token"
+	var healthAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/health":
+			healthAuth = r.Header.Get("Authorization")
+			_, _ = w.Write([]byte(`{"status":"ok","epoch":"abc123","head_seq":0}`))
+		case "/v1/projects":
+			_, _ = w.Write([]byte(`{"projects":[{"slug":"a"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("FLAPBOARD_URL", "")
+	t.Setenv("FLAPBOARD_TOKEN", "")
+	t.Setenv("FLAPBOARD_TOKEN_FILE", "")
+	d, rc, errOut := runDoctorJSON(t, "--client", "--url", ts.URL, "--token", token)
+	if rc != 0 || !d.OK {
+		t.Fatalf("doctor rc=%d doc=%+v err=%q", rc, d, errOut)
+	}
+	if healthAuth != "Bearer "+token {
+		t.Fatalf("health Authorization = %q, want Bearer token", healthAuth)
+	}
+}
+
+func TestDoctorHealth401HintMentionsProxyAuth(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+	}))
+	t.Cleanup(ts.Close)
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("FLAPBOARD_URL", "")
+	d, rc, _ := runDoctorJSON(t, "--client", "--url", ts.URL, "--token", "good")
+	if rc == 0 || d.OK {
+		t.Fatalf("expected failure, rc=%d doc=%+v", rc, d)
+	}
+	hint := checkByName(t, d, "health").Hint
+	if !strings.Contains(hint, "401") && !strings.Contains(hint, "FLAPBOARD_TOKEN") {
+		t.Fatalf("health hint lacks 401/token guidance: %q", hint)
+	}
+	if !strings.Contains(hint, "proxy") || !strings.Contains(hint, "FLAPBOARD_TOKEN") {
+		t.Fatalf("health 401 hint must mention proxy/caller-token auth and FLAPBOARD_TOKEN: %q", hint)
+	}
+}
