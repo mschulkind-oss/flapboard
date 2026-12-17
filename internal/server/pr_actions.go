@@ -94,9 +94,8 @@ func (s *Server) handleListPRActions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "list_failed", err.Error())
 		return
 	}
-	if bound := s.boundProjects(r); len(bound) > 0 && s.scopeProject(r) == "" {
-		actions = s.filterPRActionsToProjects(actions, bound)
-	}
+	gate := s.newReadGateForRequest(r)
+	actions = slices.DeleteFunc(actions, func(a model.PRAction) bool { return !gate.ticketIDReadable(a.TicketID) })
 	if actions == nil {
 		actions = []model.PRAction{}
 	}
@@ -210,17 +209,6 @@ func writePRActionWebError(w http.ResponseWriter, err error) {
 	default:
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	}
-}
-
-// filterPRActionsToProjects keeps actions whose ticket lives in one of the bound projects.
-func (s *Server) filterPRActionsToProjects(actions []model.PRAction, bound []string) []model.PRAction {
-	out := make([]model.PRAction, 0, len(actions))
-	for _, a := range actions {
-		if t, _, err := s.hub.GetTicket(a.TicketID, ""); err == nil && slices.Contains(bound, t.Project) {
-			out = append(out, a)
-		}
-	}
-	return out
 }
 
 // openPRActionCards returns pending and stale PR action cards (empty ticketID means all tickets).

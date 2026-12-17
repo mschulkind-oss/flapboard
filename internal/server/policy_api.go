@@ -180,7 +180,11 @@ func (s *Server) handlePolicyRules(w http.ResponseWriter, r *http.Request) {
 	}
 
 	eng := s.policyEngine()
-	rules := eng.RulesForPrincipal(principal, projectFilter)
+	rules := []policy.RuleSummary{}
+	// A project the principal cannot discover yields no rules, so hidden projects are not revealed.
+	if projectFilter == "" || s.newReadGateForRequest(r).allowsProjectDiscover(projectFilter) {
+		rules = eng.RulesForPrincipal(principal, projectFilter)
+	}
 	writeJSON(w, http.StatusOK, policyRulesResponse{
 		Principal: principal,
 		Rules:     rules,
@@ -551,6 +555,16 @@ func (g *readGate) allowsTicket(t model.Ticket) bool {
 		Action:    policy.ActionTicketRead,
 		Resource:  g.ticketResource(t),
 	}).Allowed
+}
+
+// ticketIDReadable reports whether the ticket named by id (canonical, slugged, or moved-from alias)
+// exists and passes allowsTicket on its current state. A missing or unloadable ticket is hidden.
+func (g *readGate) ticketIDReadable(id string) bool {
+	if g.srv == nil || g.srv.hub == nil {
+		return false
+	}
+	t, _, err := g.srv.hub.GetTicket(id, "")
+	return err == nil && g.allowsTicket(t)
 }
 
 // prefixReadable resolves a ticket ID prefix to its project (matching custom id_prefix first)

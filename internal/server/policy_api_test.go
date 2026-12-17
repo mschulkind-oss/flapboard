@@ -1164,3 +1164,152 @@ func TestSanitizeEventCommentAndMoveReferences(t *testing.T) {
 		t.Errorf("status_changed to = %v, want kept", status.Payload["to"])
 	}
 }
+
+// getReadSurface performs an authorized GET against a /v1 read route and returns status and body.
+func getReadSurface(t *testing.T, ts *httptest.Server, token, path string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+	if err != nil {
+		t.Fatalf("NewRequest %s: %v", path, err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+// TestReadSurfacesHideRestrictedTicketsAndLinks checks that a token bound to alpha cannot learn
+// about beta tickets through ticket, list, or search responses, and that hidden lookups share the
+// uniform not-found response.
+func TestReadSurfacesHideRestrictedTicketsAndLinks(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	beta, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta secret", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket beta: %v", err)
+	}
+	alpha, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "alpha public", Kind: "task", DependsOn: []string{beta.ID}, Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket alpha: %v", err)
+	}
+
+	code, hiddenBody := getReadSurface(t, ts, "tok-alpha", "/v1/tickets/"+beta.ID)
+	_, missingBody := getReadSurface(t, ts, "tok-alpha", "/v1/tickets/NOPE-999")
+	if code != http.StatusNotFound || hiddenBody != missingBody {
+		t.Fatalf("hidden ticket GET = %d %q, want uniform 404 matching missing ticket %q", code, hiddenBody, missingBody)
+	}
+
+	code, body := getReadSurface(t, ts, "tok-alpha", "/v1/tickets/"+alpha.ID)
+	if code != http.StatusOK || strings.Contains(body, beta.ID) {
+		t.Fatalf("alpha ticket GET = %d, leaked restricted dependency %s: %s", code, beta.ID, body)
+	}
+
+	for _, path := range []string{"/v1/tickets", "/v1/tickets?limit=50", "/v1/search?q=alpha"} {
+		code, body := getReadSurface(t, ts, "tok-alpha", path)
+		if code != http.StatusOK || strings.Contains(body, beta.ID) || strings.Contains(body, "beta secret") {
+			t.Fatalf("GET %s = %d, leaked beta ticket: %s", path, code, body)
+		}
+	}
+}
+
+// TestReadSurfacesPaginateOnlyPermittedTickets checks that a conditional ticket rule does not let
+// hidden tickets consume the requested page size on list and search.
+func TestReadSurfacesPaginateOnlyPermittedTickets(t *testing.T) {
+	ts, srv, h := newPolicyTestServer(t, false)
+	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
+	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "gamma-no-bugs-page", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Kinds: []string{"bug"}, Effect: "forbid",
+	})
+	for i := 0; i < 4; i++ {
+		if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "gamma", Title: "gamma bug", Kind: "bug", Actor: "test"}); err != nil {
+			t.Fatalf("CreateTicket bug: %v", err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "gamma", Title: "gamma task", Kind: "task", Actor: "test"}); err != nil {
+			t.Fatalf("CreateTicket task: %v", err)
+		}
+	}
+
+	_, body := getReadSurface(t, ts, "tok-ag", "/v1/tickets?limit=2")
+	var list struct {
+		Tickets []model.Ticket `json:"tickets"`
+	}
+	if err := json.Unmarshal([]byte(body), &list); err != nil {
+		t.Fatalf("decode list: %v: %s", err, body)
+	}
+	if len(list.Tickets) != 2 {
+		t.Fatalf("limit=2 list returned %d tickets, want 2 permitted: %s", len(list.Tickets), body)
+	}
+	for _, tk := range list.Tickets {
+		if tk.Kind == "bug" {
+			t.Fatalf("list leaked hidden bug %s", tk.ID)
+		}
+	}
+
+	_, body = getReadSurface(t, ts, "tok-ag", "/v1/search?q=gamma&limit=2")
+	var search struct {
+		Results []model.SearchResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(body), &search); err != nil {
+		t.Fatalf("decode search: %v: %s", err, body)
+	}
+	if len(search.Results) != 2 {
+		t.Fatalf("limit=2 search returned %d results, want 2 permitted: %s", len(search.Results), body)
+	}
+	for _, res := range search.Results {
+		if res.Kind == "bug" {
+			t.Fatalf("search leaked hidden bug %s", res.ID)
+		}
+	}
+}
+
+// TestReadSurfacesDenyUnboundJailToken checks that a jail principal denied every action sees no
+// projects, tickets, attention items, or rules through the existing read routes.
+func TestReadSurfacesDenyUnboundJailToken(t *testing.T) {
+	ts, srv, h := newPolicyTestServer(t, false)
+	srv.tokens = append(srv.tokens, config.ResolvedToken{Name: "other", Value: "tok-other", Jail: "other"})
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "alpha item", Kind: "task", Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket alpha: %v", err)
+	}
+
+	for _, path := range []string{"/v1/projects", "/v1/tickets", "/v1/search?q=alpha", "/v1/attention?for=alpha", "/v1/outbox/pr-actions"} {
+		code, body := getReadSurface(t, ts, "tok-other", path)
+		if code != http.StatusOK && code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d: %s", path, code, body)
+		}
+		if strings.Contains(body, "alpha") {
+			t.Fatalf("GET %s leaked restricted project/ticket: %s", path, body)
+		}
+	}
+
+	code, body := getReadSurface(t, ts, "tok-other", "/v1/policy/rules?project=alpha")
+	if code != http.StatusOK || strings.Contains(body, `"alpha-allow"`) {
+		t.Fatalf("GET policy rules for hidden project = %d: %s", code, body)
+	}
+}
+
+// TestReadSurfacesHideDeniedSidingAndAttention checks that github status and attention responses
+// never name a project the token cannot discover.
+func TestReadSurfacesHideDeniedSidingAndAttention(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta incoming", Kind: "task", Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket beta: %v", err)
+	}
+
+	code, body := getReadSurface(t, ts, "tok-alpha", "/v1/github/status?siding=beta")
+	if code != http.StatusNotFound {
+		t.Fatalf("github status for denied siding = %d, want 404: %s", code, body)
+	}
+
+	code, body = getReadSurface(t, ts, "tok-alpha", "/v1/attention?for=beta")
+	if strings.Contains(body, "beta incoming") || strings.Contains(body, "beta") && code == http.StatusOK {
+		t.Fatalf("attention for denied project = %d, leaked beta item: %s", code, body)
+	}
+}

@@ -778,15 +778,14 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		}
 		summaries = filtered
 	}
-	if bound := s.boundProjects(r); len(bound) > 0 {
-		filtered := make([]model.ProjectSummary, 0, len(bound))
-		for _, p := range summaries {
-			if slices.Contains(bound, p.Slug) {
-				filtered = append(filtered, p)
-			}
+	gate := s.newReadGateForRequest(r)
+	filtered := make([]model.ProjectSummary, 0, len(summaries))
+	for _, p := range summaries {
+		if gate.allowsProjectDiscover(p.Slug) {
+			filtered = append(filtered, p)
 		}
-		summaries = filtered
 	}
+	summaries = filtered
 	if summaries == nil {
 		summaries = []model.ProjectSummary{}
 	}
@@ -1009,10 +1008,23 @@ func (s *Server) handleListTickets(w http.ResponseWriter, r *http.Request) {
 			f.Projects = bound
 		}
 	}
-	tickets, err := s.hub.ListTickets(f)
+	// Filter by readGate before applying the limit so hidden tickets never consume the page.
+	gate := s.newReadGateForRequest(r)
+	limit := f.Limit
+	f.Limit = 0
+	all, err := s.hub.ListTickets(f)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "list_failed", err.Error())
 		return
+	}
+	tickets := make([]model.Ticket, 0, len(all))
+	for _, t := range all {
+		if gate.allowsTicket(t) {
+			tickets = append(tickets, gate.sanitizeTicket(t))
+		}
+	}
+	if limit > 0 && len(tickets) > limit {
+		tickets = tickets[:limit]
 	}
 	out := make([]map[string]any, 0, len(tickets))
 	for _, t := range tickets {
@@ -1023,11 +1035,12 @@ func (s *Server) handleListTickets(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	scope, ok := s.checkTicketInScope(w, r, id)
-	if !ok {
+	// Hidden tickets share the uniform not-found response with genuinely missing IDs.
+	if !s.newReadGateForRequest(r).ticketIDReadable(id) {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
 		return
 	}
-	t, comments, err := s.hub.GetTicket(id, scope)
+	t, comments, err := s.hub.GetTicket(id, s.scopeProject(r))
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
 		return
@@ -1039,7 +1052,11 @@ func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 	if comments == nil {
 		comments = []model.Comment{}
 	}
+	gate := s.newReadGateForRequest(r)
+	t = gate.sanitizeTicket(t)
 	dependsOnRefs, blocksRefs, _ := s.hub.DependencySummaries(t.ID)
+	dependsOnRefs = slices.DeleteFunc(dependsOnRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
+	blocksRefs = slices.DeleteFunc(blocksRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
 	writeJSON(w, http.StatusOK, model.TicketDetail{
 		Ticket:        t,
 		DisplayID:     t.DisplayID(),
@@ -1416,15 +1433,24 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 		hasAfterSeq = true
 	}
 	curEpoch := s.hub.Epoch()
-	items, err := s.hub.ListAttention(forProjs, incResolved)
-	if errors.Is(err, store.ErrProjectNotAdopted) {
-		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
-		return
+	gate := s.newReadGateForRequest(r)
+	forProjs = slices.DeleteFunc(forProjs, func(p string) bool { return !gate.allowsProjectDiscover(p) })
+	var items []model.AttentionItem
+	if len(forProjs) > 0 {
+		var err error
+		items, err = s.hub.ListAttention(forProjs, incResolved)
+		if errors.Is(err, store.ErrProjectNotAdopted) {
+			writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "attention_failed", err.Error())
+			return
+		}
 	}
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "attention_failed", err.Error())
-		return
-	}
+	items = slices.DeleteFunc(items, func(it model.AttentionItem) bool {
+		return !gate.allowsProjectDiscover(it.Project) || !gate.allowsProjectDiscover(it.ForProject)
+	})
 	if afterSeq > 0 {
 		// An epoch mismatch, or a bare cursor beyond the current head, means the hub was
 		// rebuilt: the cursor belongs to a previous epoch, so keep every pending item.
@@ -1481,10 +1507,23 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	q := r.URL.Query().Get("q")
-	results, err := s.hub.SearchTickets(q, f)
+	gate := s.newReadGateForRequest(r)
+	limit := f.Limit
+	f.Limit = 0
+	all, err := s.hub.SearchTickets(q, f)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "search_failed", err.Error())
 		return
+	}
+	results := make([]model.SearchResult, 0, len(all))
+	for _, res := range all {
+		if gate.allowsTicket(res.Ticket) {
+			res.Ticket = gate.sanitizeTicket(res.Ticket)
+			results = append(results, res)
+		}
+	}
+	if limit > 0 && len(results) > limit {
+		results = results[:limit]
 	}
 	if results == nil {
 		results = []model.SearchResult{}
@@ -2606,10 +2645,19 @@ func withRateLimit(st githubsync.GitHubStatus) githubsync.GitHubStatus {
 
 func (s *Server) handleGitHubStatus(w http.ResponseWriter, r *http.Request) {
 	siding := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("siding")))
+	gate := s.newWebReadGateForRequest(r)
+	if siding != "" && !gate.allowsProjectDiscover(siding) {
+		writeError(w, http.StatusNotFound, "not_found", "siding not found")
+		return
+	}
 	st := s.probeGitHubStatus(r.Context(), siding)
 	st.Siding = siding
 	if cfg := s.hub.Config(); cfg != nil {
-		st.EnabledSidings = append([]string(nil), cfg.GitHubUpstream.Sidings...)
+		for _, sd := range cfg.GitHubUpstream.Sidings {
+			if gate.allowsProjectDiscover(sd) {
+				st.EnabledSidings = append(st.EnabledSidings, sd)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, st)
 }

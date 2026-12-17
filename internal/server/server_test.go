@@ -2419,8 +2419,8 @@ func TestScopedTokenMultiProject(t *testing.T) {
 		t.Errorf("GET /v1/tickets?project=gamma status=%d, want 403", code)
 	}
 	code, _ = doReq(t, client, "GET", ts.URL+"/v1/tickets/GAMMA-1", multiTok, "", "", nil)
-	if code != http.StatusForbidden {
-		t.Errorf("GET /v1/tickets/GAMMA-1 status=%d, want 403", code)
+	if code != http.StatusNotFound {
+		t.Errorf("GET /v1/tickets/GAMMA-1 status=%d, want 404", code)
 	}
 	code, _ = doReq(t, client, "GET", ts.URL+"/v1/attention?for=gamma", multiTok, "", "", nil)
 	if code != http.StatusForbidden {
@@ -2661,8 +2661,8 @@ func TestScopedTokenAllowCrossProjectFile(t *testing.T) {
 	}); code != http.StatusForbidden {
 		t.Errorf("multi cross bad actor status=%d, want 403", code)
 	}
-	if code, _ := doReq(t, client, "GET", ts.URL+"/v1/tickets/"+gammaID, multiCrossTok, "", "", nil); code != http.StatusForbidden {
-		t.Errorf("GET foreign gamma ticket with multi token status=%d, want 403", code)
+	if code, _ := doReq(t, client, "GET", ts.URL+"/v1/tickets/"+gammaID, multiCrossTok, "", "", nil); code != http.StatusNotFound {
+		t.Errorf("GET foreign gamma ticket with multi token status=%d, want 404", code)
 	}
 }
 
