@@ -3,7 +3,7 @@ status: accepted
 stage: DECIDED
 owner: mschulkind
 planning-actions: none
-next: "Execute the remaining Tasks ui-7 and ui-8; ui-1 through ui-6 have landed"
+next: "Execute the remaining Task ui-8; ui-1 through ui-7b have landed"
 depends-on:
   - ./dense-operator-web-ui.md
 ---
@@ -23,7 +23,7 @@ depends-on:
 
 | Path | Change |
 | :--- | :--- |
-| [`internal/web/static/style.css`](../../internal/web/static/style.css) | Fix undeclared `--text-muted`, `--surface`, `--font-mono`, `--ok`, `--warn`, and `--btn-ink` token references; unify `.main-canvas` (`max-width: 1440px`); add `.dense-table`, `.num-col`, `.code-col`, `.bar-inline` (`72px`), `.band-pair` / `.band-pair-wide` (`>= 1100px`), `.val-absent`, `.val-nodata`, `.table-legend`, and per-page dense table and responsive rules |
+| [`internal/web/static/style.css`](../../internal/web/static/style.css) | Fix undeclared `--text-muted`, `--surface`, `--font-mono`, `--ok`, `--warn`, and `--btn-ink` token references; unify `.main-canvas` (full-width `width: 100%` per `D-UI1b` / `ui-7b`); add `.dense-table`, `.num-col`, `.code-col`, `.bar-inline` (`72px`), `.band-pair` / `.band-pair-wide` (`>= 1100px`), `.val-absent`, `.val-nodata`, `.table-legend`, and per-page dense table and responsive rules |
 | [`internal/web/embed.go`](../../internal/web/embed.go) | Add pure honest-absence helpers (`FormatCountOrAbsence`, `FormatOptionalCount`, `FormatOptionalText`), add availability flags to `SidebarData` (`~L63`), `FlowOverview` (`~L203`), `BoardData` (`~L238`), `ExternalData` (`~L301`), `FeedbackData` (`~L320`), `SurveysData` (`~L413`), `RoadmapData` (`~L470`), `OutboxData` (`~L517`), and `TicketPageData` (`~L682`), and register shared template funcs / optional shell partial in `NewRenderer` (`~L749`) |
 | [`internal/server/server.go`](../../internal/server/server.go) | Extract one shared unified-sidebar builder used by all 7 HTML handlers (`handleWebBoard` `~L1702`, `handleWebExternal` `~L2062`, `handleWebTicket` `~L2176`, `handleWebSurveys` `~L2264`, `handleWebOutbox` `~L2420`, `handleWebFeedback` `~L2986`, and `handleWebRoadmap` `~L3693`); capture secondary SQLite/store query errors instead of discarding with `_` and set availability flags |
 | [`internal/web/templates/board.html`](../../internal/web/templates/board.html) | Side-by-side Health + Waiting/Surveys band at `>= 1100px`, single-fact dispatch tables (`ID`, conditional `LINE`, `STATUS`, `KIND`, `PRIO`, `DISPATCH`, `REPLIES`, `UPDATED`, `REPORTER`), deletion pass, honest-absence cells |
@@ -41,6 +41,7 @@ depends-on:
 | [`internal/web/bridge_outbox_test.go`](../../internal/web/bridge_outbox_test.go) | Preserve Bridge Outbox gate and `v2` consumer action-stripping assertions |
 | [`internal/server/server_test.go`](../../internal/server/server_test.go) | Add HTTP tests verifying unified sidebar population and degraded query honest-absence flags across all 7 HTML routes; update `/surveys` HTML assertions in `TestWebSurveysUXAndFollowups` and `TestWebSurveysPausedDraftAndActiveStrip` for the dense tabular layout |
 | `internal/web/dense_ui_contract_test.go` | **new** — deterministic Go CSS token parity, breakpoint, bar-width, DOM column-header, zero-middle-dot-soup, constant-column omission, and honest-absence contract tests across all 7 templates |
+| [`scripts/web-ui-density-metrics.mjs`](../../scripts/web-ui-density-metrics.mjs) | Tighten `aboveFoldRows` from `rect.bottom <= vh + 8` to strict `rect.bottom <= vh` so `visible_rows_above_fold` strictly measures rows fitting within `y <= 800` at `1280×800` |
 | `scripts/verify-web-ui-viewports.sh` | **new** — opt-in headless browser geometry & screenshot verifier at `1280×800`, `1440×900`, `1920×1080`, and `390×844` in Softened Dark and Warm Limestone Light |
 
 ---
@@ -315,24 +316,43 @@ Fences list exact repository-relative files, including planned new files, not di
 - **Seat:** build
 - **Waits on questions:** none
 - **Settled (do not re-open):**
-  - Implement [`§5`](./dense-operator-web-ui.md#5-dual-viewport-and-dual-theme-verification-contract) (`D-UI11`) and verify every per-page Rule 7 check in [`§4`](./dense-operator-web-ui.md#4-per-page-dense-operator-audit-and-target-specifications):
-    1. Deterministic Go DOM/CSS contract test suite `internal/web/dense_ui_contract_test.go` running in `just check-ci` without any browser binary, asserting across all 7 pages: unified dense single-line sidebar + working `#theme-toggle` script, Dark + Light CSS variable completeness (allowing only `--flap-delay` / `--flap-dur`), explicit `1100px`/`860px`/`640px` breakpoints and full-width `.main-canvas` (no `max-width: 1440px` gutter cap), `64–88px` inline bars, `tabular-nums` on `.num-col`, matching `<th>`/`<td>` counts on every `.dense-table`, inline `.reply-pill` on dispatch/sidings rows (no wide `REPLIES` column), zero middle-dot metadata soup in metric cells, constant column omission on filtered views, and honest `no data` / `—` + `.table-legend` rendering.
-    2. Opt-in headless browser geometry verification script `scripts/verify-web-ui-viewports.sh` testing a live `flapboard serve --read-only` demo hub on all 7 routes (`/`, `/tickets/{id}`, `/sidings`, `/surveys`, `/outbox`, `/roadmap`, `/feedback`) at `1280×800`, `1440×900`, `1920×1080`, and `390×844` across both Softened Dark and Warm Limestone Light themes (zero horizontal overflow, per-page above-the-fold primary decision visibility at `1280×800`, aligned `.num-col` edges, working `#theme-toggle` on `/roadmap`, graceful exit with setup hint when no headless browser binary is present).
-- **Preconditions:** Tasks `ui-3` through `ui-7` all landed.
-- **Tests first:** Write `internal/web/dense_ui_contract_test.go` covering all 7 templates and CSS invariants; run `go test -timeout 60s -run TestDenseOperatorUIContract ./internal/web/...` (confirm every assertion exercises live rendered output across all 7 pages).
+  - Implement [`§5`](./dense-operator-web-ui.md#5-dual-viewport-and-dual-theme-verification-contract) (`D-UI11`), verify every per-page Rule 7 check in [`§4`](./dense-operator-web-ui.md#4-per-page-dense-operator-audit-and-target-specifications), and fix the concrete template/CSS conformance gaps caught by the new suite rather than landing red or weakening the contract:
+    1. **Deterministic Go DOM/CSS contract test suite (`internal/web/dense_ui_contract_test.go`):** runs in `just check-ci` without any browser binary, asserting across all 7 pages: unified dense single-line sidebar + working `#theme-toggle` script, Dark + Light CSS variable completeness (allowing only JS-driven `--flap-delay` / `--flap-dur` and theme-agnostic spacing/font tokens), explicit `1100px`/`860px`/`640px` breakpoints and full-width `.main-canvas` (`width: 100%`, zero `max-width: 1440px` gutter cap), `64–88px` inline bars, `tabular-nums` on `.num-col`, matching `<th>`/`<td>` counts on every `.dense-table`, no combined multi-fact slash headers (`ID / LINE`, `STATUS / META`, `ID / SOURCE` — single-column labels `FRICTION / REPRO` and `PR / REF` remain valid), inline `.reply-pill` on dispatch/sidings rows (no wide `REPLIES` column), zero middle-dot metadata soup inside `<td>` or metric containers, constant column omission on filtered views, zero `0/0` fractions, and honest `no data` / `—` + `.table-legend` rendering.
+    2. **Opt-in headless browser geometry verification script (`scripts/verify-web-ui-viewports.sh`) and strict fold measurement (`scripts/web-ui-density-metrics.mjs`):**
+       - Tighten `aboveFoldRows` in `scripts/web-ui-density-metrics.mjs` from `rect.bottom <= vh + 8` to strict `rect.bottom <= vh` (`rect.top >= 0 && rect.top < vh && rect.bottom <= vh`) so `visible_rows_above_fold` strictly counts only rows whose bottom edge sits at or above `y = vh` (`y <= 800` at `1280×800`) without an `8px` below-the-fold tolerance.
+       - `scripts/verify-web-ui-viewports.sh` seeds a temporary demo store (`flapboard seed-demo`), launches `flapboard serve --read-only`, and drives `scripts/web-ui-density-metrics.mjs` across all 7 routes (`/`, `/tickets/{id}`, `/sidings`, `/surveys`, `/outbox`, `/roadmap`, `/feedback`) at `1280×800`, `1440×900`, `1920×1080`, and `390×844` in both Softened Dark and Warm Limestone Light themes (asserting complete route × viewport × theme coverage, zero horizontal overflow, and `visible_rows_above_fold >= 6` on `/` at `1280×800`; exiting `0` with clear setup hints when Chromium/Chrome or Node is absent).
+    3. **Template & CSS conformance fixes revealed by the contract suite and viewport verifier (in scope for this task):**
+       - **Eliminate `0/0` fractions (`board.html`, `surveys.html`):**
+         - `internal/web/templates/board.html`: in `.flow-bar-wrap`, when `.Flow.TotalCount == 0` (and not `.FlowUnavailable`), render `<span class="val-nodata">no data</span>` instead of `0/0 cleared` and omit the empty `.flow-bar`; in `.active-surveys-strip` (`.survey-frac-text`), when `.Progress.TotalTargets == 0`, render `<span class="val-nodata">no data</span>` instead of `0/0`.
+         - `internal/web/templates/surveys.html`: in the `RESP` `<td>`, guard `eq .Progress.TotalTargets 0` identically to `PROGRESS` (`{{if or $.CommentsUnavailable (eq .Progress.TotalTargets 0)}}<span class="val-nodata">no data</span>{{else}}{{.Progress.RespondedCount}}/{{.Progress.TotalTargets}}{{end}}`) so zero-target surveys never emit `0/0`.
+       - **Always pair `val-absent` (`—`) tables with `.table-legend` (`board.html`, `outbox.html`) and align `line-context-table` (`board.html`):**
+         - `internal/web/templates/board.html`: render a compact `<div class="table-legend">` directly beneath `health-table` (e.g. `— = no trend data`, `no data = metric unavailable`) so empty-board renders displaying `—` in `health-table` always include a `.table-legend`. Give `line-context-table` (when `.SelectedDetail != nil`) an explicit `<thead>` (`DIRECTION` | `OPEN` | `TOTAL` with `.num-col`) and separate `OPEN`/`TOTAL` cells with zero `open · total` middle-dot soup.
+         - `internal/web/templates/outbox.html`: render a compact `<p class="table-legend">` directly beneath `.band-pair-wide.outbox-band` (e.g. `— = none pending or not applicable`, `no data = metric unavailable`) so `gate-summary-table` and `safety-table` always carry a `.table-legend` even when all gate queues are empty.
+       - **Meet `>= 6` visible dispatch rows strictly above the fold (`rect.bottom <= 800`) on `/` at `1280×800` (`board.html`, `style.css`):**
+         - Compact vertical chrome above `.dispatch-table tbody` on the Concourse board so at least 6 dispatch rows sit strictly within `y <= 800` (`visible_rows_above_fold >= 6` under strict `rect.bottom <= vh`) at `1280×800` on `flapboard seed-demo` in both Dark and Light themes: tighten `.solari-bar` (`<= 34px` height), `.main-canvas` / `.band` vertical spacing, `.concourse-panel-head`, `.health-table th/td` padding, `.concourse-context-body` / `.waiting-chips` / `.active-surveys-strip` spacing (keeping the right context panel compact so it does not push `.band-pair-wide` taller than `health-table`), and keep the Dispatch heading + `.toolbar` compact on a single row at `1280px` width without wrapping.
+         - Update the pinned SHA-256 digest in `internal/web/board_perf_test.go` (`TestRenderBoardOutput`) to match the verified `board.html` output while keeping `TestBoardTemplateBindsRepeatedFields` green (do not introduce `.Ticket.`, `$.FilterURLs`, or `$.Selected` reflective chains).
+- **Preconditions:** Tasks `ui-3` through `ui-7b` all landed.
+- **Tests first:** Write `internal/web/dense_ui_contract_test.go` and `scripts/verify-web-ui-viewports.sh` (after tightening `aboveFoldRows` to `rect.bottom <= vh` in `scripts/web-ui-density-metrics.mjs`) covering all 7 templates and CSS/viewport invariants; run `go test -timeout 60s -run TestDenseOperatorUIContract ./internal/web/...` (and `scripts/verify-web-ui-viewports.sh` if Chromium + Node are present) to confirm the conformance gaps fail red before applying the template/CSS fixes.
 - **Change:**
-  - `internal/web/dense_ui_contract_test.go` (new): comprehensive Go HTML-tokenizer + CSS-rule contract suite covering all 7 dense-operator-ui rules across all 7 pages.
-  - `scripts/verify-web-ui-viewports.sh` (new, `chmod +x`): seeds temporary store, launches `flapboard serve --read-only`, runs dual-viewport/dual-theme geometry & screenshot checks across all 7 routes if Playwright/Chromium is available (or prints clean skip/setup instructions), and tears down the temporary server cleanly on `EXIT`.
+  - `internal/web/dense_ui_contract_test.go` (new): comprehensive Go HTML + CSS contract suite covering all 7 dense-operator-ui rules across all 7 pages.
+  - `scripts/web-ui-density-metrics.mjs`: tighten `aboveFoldRows` from `rect.bottom <= vh + 8` to strict `rect.bottom <= vh` so `visible_rows_above_fold` strictly enforces `y <= 800` at `1280×800`.
+  - `scripts/verify-web-ui-viewports.sh` (new, `chmod +x`): seeds temporary store, launches `flapboard serve --read-only`, runs dual-viewport/dual-theme geometry & coverage checks across all 7 routes via `scripts/web-ui-density-metrics.mjs` if Chromium + Node are available (or prints clean skip/setup instructions), and tears down the temporary server cleanly on `EXIT`.
+  - `internal/web/templates/board.html`, `internal/web/templates/surveys.html`, `internal/web/templates/outbox.html`, `internal/web/static/style.css`: apply the `0/0` guards, `.table-legend` footnotes, `line-context-table` header/cell cleanup, and `1280×800` board fold-density tightening specified above.
+  - `internal/web/board_perf_test.go`: update `TestRenderBoardOutput` SHA-256 snapshot after `board.html` changes.
+  - `internal/web/embed_test.go`: update any existing test assertion affected by the template/CSS fixes, if needed.
 - **Gates:**
   - `go test -timeout 60s -run TestDenseOperatorUIContract ./internal/web/...`
+  - `go test -timeout 60s ./internal/web/...`
   - `sh -n scripts/verify-web-ui-viewports.sh`
+  - `scripts/verify-web-ui-viewports.sh`
   - `just check-ci`
-- **Fences:** `internal/web/dense_ui_contract_test.go`, `scripts/verify-web-ui-viewports.sh` (tier-3 reminder).
-- **Commit message:** `test(web): add dense operator UI contract suite and dual-viewport verification script`
-- **Report:** Paste the `TestDenseOperatorUIContract`, `sh -n`, and `just check-ci` outputs, plus browser-script run output (or skip message if Chromium/Playwright is absent).
+- **Fences:** `internal/web/dense_ui_contract_test.go`, `scripts/web-ui-density-metrics.mjs`, `scripts/verify-web-ui-viewports.sh`, `internal/web/templates/board.html`, `internal/web/templates/surveys.html`, `internal/web/templates/outbox.html`, `internal/web/static/style.css`, `internal/web/board_perf_test.go`, `internal/web/embed_test.go` (tier-3 reminder).
+- **Commit message:** `test(web): add dense operator UI contract suite, viewport script, and template conformance fixes`
+- **Report:** Paste the `TestDenseOperatorUIContract`, `sh -n`, `scripts/verify-web-ui-viewports.sh` (or skip message if Chromium/Node is absent), updated `TestRenderBoardOutput` digest, and `just check-ci` outputs.
 - **Criteria:**
-  - **c1:** `internal/web/dense_ui_contract_test.go` enforces all 7 `dense-operator-ui` rules and Dark + Light CSS token parity across all 7 templates inside `just check-ci`.
-  - **c2:** `scripts/verify-web-ui-viewports.sh` passes shell syntax validation and verifies all 7 pages at `1280×800`, `>= 1440px`, and narrow viewports across Dark and Light themes against a seeded demo store (exiting cleanly with instructions if no browser binary is installed).
+  - **c1:** `internal/web/dense_ui_contract_test.go` enforces all 7 `dense-operator-ui` rules and Dark + Light CSS token parity across all 7 templates inside `just check-ci`, with zero `0/0` fractions on `board.html`/`surveys.html`, `.table-legend` paired with every table rendering `—` on `board.html`/`outbox.html`, and `line-context-table` using dedicated header columns without middle-dot soup.
+  - **c2:** `scripts/web-ui-density-metrics.mjs` enforces strict `rect.bottom <= vh` for `visible_rows_above_fold`, and `scripts/verify-web-ui-viewports.sh` passes shell syntax validation and verifies all 7 pages at `1280×800`, `1440×900`, `1920×1080`, and `390×844` across Dark and Light themes against a seeded demo store — including `visible_rows_above_fold >= 6` (strictly `<= 800`) on `/` at `1280×800` and zero horizontal overflow (exiting cleanly with instructions if no browser binary is installed).
+  - **c3:** `TestRenderBoardOutput` (updated SHA-256 snapshot), `TestBoardTemplateBindsRepeatedFields`, and `just check-ci` all pass cleanly.
 
 ---
 
@@ -348,7 +368,7 @@ Fences list exact repository-relative files, including planned new files, not di
 - **Cheap and yours:**
   - Whether shared sidebar/topbar markup is extracted into an embedded `_shell.html` partial parsed by `Renderer` or kept inline per template (advice: extract `_shell.html` in `ui-1`/`ui-2` so sidebar drift becomes mechanically impossible, making sure `--dev` reload re-parses it).
   - Exact HTML `<table>` vs. semantic ARIA CSS-grid `role="table"` for clickable row navigation on `board.html` (advice: real `<table>` everywhere; `tr[data-href]` handles row click navigation cleanly).
-  - Exact `ch` / `px` widths of individual fixed columns within the design's `64–88px` bar and `<= 1440px` canvas constraints.
+  - Exact `ch` / `px` widths of individual fixed columns within the design's `64–88px` bar and full-width `.main-canvas` constraints.
 
 ## Don't
 
