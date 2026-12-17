@@ -1,16 +1,15 @@
 ---
 status: accepted
-stage: DECIDED
+stage: BUILT
 owner: mschulkind
 planning-actions: none
-next: "Execute Tasks hp-1 through hp-4 in order."
 depends-on:
   - ./happy-path-onboarding-and-goldfish.md
 ---
 
 # Happy Path Onboarding & Goldfish Level 2 Conformance — Companion Build Plan
 
-**Status:** 2026-12-16 — Ready to build against `main`.
+**Status:** 2026-12-16. Built and verified on main (hp-1: 640fbf0, hp-2: 3c27a03, hp-3: 6d4277c, hp-4: cccbf96).
 
 > **Precedence.** [`happy-path-onboarding-and-goldfish.md`](./happy-path-onboarding-and-goldfish.md) owns all behavioral decisions (`D-HP1`–`D-HP4`). Every CLI, route, and JSON addition must remain additive and backwards-compatible (`AGENTS.md`).
 

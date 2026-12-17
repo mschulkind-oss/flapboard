@@ -1,9 +1,8 @@
 ---
 title: "Quiet, Ticket-Scoped GitHub Filing on Siding Tickets"
 status: accepted
-stage: DECIDED
+stage: BUILT
 owner: mschulkind
-next: "Implement Task sgf-3 per companion build plan (sgf-1 and sgf-2 are implemented)."
 reads-with:
   - ./siding-github-filing-plan.md
   - ./board-types-and-external-feedback.md
@@ -11,7 +10,7 @@ reads-with:
 
 # Quiet, Ticket-Scoped GitHub Filing on Siding Tickets
 
-**Status:** 2026-12-16. Settled design brief (Impeccable `shape`, Operate mode). Tasks `sgf-1` and `sgf-2` are implemented in the tree; Task `sgf-3` remains to build.
+**Status:** 2026-12-16. Built and verified on main (sgf-1: 41cdf43, sgf-2: 9177603, sgf-3: 9dc2b2a).
 
 > **In short.** Remove the uninvited amber `GITHUB UPSTREAM` setup banner from Siding ticket pages, replace it with a quiet **`File on GitHub…`** trigger that opens a per-ticket composer with **Open pre-filled in GitHub ↗** as the primary zero-setup action, scope optional direct `gh` filing per siding by default, and never mutate host `config.yaml` from a Web UI button.
 

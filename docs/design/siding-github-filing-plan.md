@@ -1,16 +1,15 @@
 ---
 status: accepted
-stage: DECIDED
+stage: BUILT
 owner: mschulkind
 planning-actions: none
-next: "Execute Task sgf-3 (sgf-1 and sgf-2 are implemented in the tree)."
 depends-on:
   - ./siding-github-filing.md
 ---
 
 # Quiet, Ticket-Scoped GitHub Filing on Siding Tickets: Companion Build Plan
 
-**Status:** 2026-12-16. Tasks `sgf-1` and `sgf-2` are implemented in the tree; Task `sgf-3` is ready to build.
+**Status:** 2026-12-16. Built and verified on main (sgf-1: 41cdf43, sgf-2: 9177603, sgf-3: 9dc2b2a).
 
 > **Precedence.** [`siding-github-filing.md`](./siding-github-filing.md) owns all behavioral decisions (D-SGF1 through D-SGF3). Every wire, CLI, route, and YAML change must remain additive and backwards-compatible across skewed client/server versions (`AGENTS.md`).
 

@@ -1,9 +1,8 @@
 ---
 title: "Happy Path Onboarding & Goldfish Level 2 Conformance"
 status: accepted
-stage: DECIDED
+stage: BUILT
 owner: mschulkind
-next: "Implement hp-1 through hp-4 per companion build plan."
 reads-with:
   - ./happy-path-onboarding-and-goldfish-plan.md
   - ./siding-github-filing.md
@@ -12,7 +11,7 @@ reads-with:
 
 # Happy Path Onboarding & Goldfish Level 2 Conformance
 
-**Status:** 2026-12-16 — Settled design brief (`impeccable` `onboard`/`operate` × Happy Path Principle × Goldfish L2 audit). Ready to build.
+**Status:** 2026-12-16. Built and verified on main (hp-1: 640fbf0, hp-2: 3c27a03, hp-3: 6d4277c, hp-4: cccbf96).
 
 > **In short.** Eliminate dead ends across both agent CLI interactions and human Web UI views by pairing contextual, copy-ready Happy Path next steps with Goldfish Level 2 self-teaching discovery (`Usage:`, `Examples:`, `docs --output json` / `__schema`) and automated anti-rot hint tests.
 
