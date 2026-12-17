@@ -244,21 +244,22 @@ type MoveTicketInput struct {
 
 // Hub coordinates canonical Markdown storage, ephemeral SQLite indexing, and live pub/sub.
 type Hub struct {
-	cfgMu          sync.RWMutex
-	cfg            *config.Config
-	store          *store.MarkdownStore
-	index          *index.Index
-	bus            *pubsub.PubSub[string, model.Event]
-	busMu          sync.Mutex
-	closed         bool
-	pubMu          sync.RWMutex
-	publisher      CommentPublisher
-	issueCreator   IssueCreator
-	issueCloser    IssueCloser
-	prMutator      PRMutator
-	outboxMu       sync.Mutex
-	outboxInFlight map[string]bool
-	roadmapMu      sync.Mutex
+	cfgMu           sync.RWMutex
+	cfg             *config.Config
+	store           *store.MarkdownStore
+	index           *index.Index
+	bus             *pubsub.PubSub[string, model.Event]
+	busMu           sync.Mutex
+	closed          bool
+	pubMu           sync.RWMutex
+	publisher       CommentPublisher
+	issueCreator    IssueCreator
+	issueCloser     IssueCloser
+	prMutator       PRMutator
+	bridgeTransport BridgeTransport
+	outboxMu        sync.Mutex
+	outboxInFlight  map[string]bool
+	roadmapMu       sync.Mutex
 }
 
 // SetCommentPublisher configures the outbound external comment publisher (e.g. GitHub `gh`).
@@ -305,6 +306,23 @@ func (h *Hub) SetPRMutator(m PRMutator) {
 	h.pubMu.Lock()
 	defer h.pubMu.Unlock()
 	h.prMutator = m
+}
+
+// SetBridgeTransport configures the outbound transport used by bridge sync. A nil
+// transport falls back to HTTPBridgeTransport.
+func (h *Hub) SetBridgeTransport(t BridgeTransport) {
+	h.pubMu.Lock()
+	defer h.pubMu.Unlock()
+	h.bridgeTransport = t
+}
+
+func (h *Hub) bridgeTransportOrDefault() BridgeTransport {
+	h.pubMu.RLock()
+	defer h.pubMu.RUnlock()
+	if h.bridgeTransport != nil {
+		return h.bridgeTransport
+	}
+	return &HTTPBridgeTransport{}
 }
 
 func (h *Hub) prMutatorOrNil() PRMutator {
