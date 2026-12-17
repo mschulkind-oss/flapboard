@@ -13,7 +13,7 @@ depends-on:
 **Status:** 2026-12-13. Completed against the tree, written against `4e24556`.
 **Design:** [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md).
 
-> **Precedence.** [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md) owns all behavioral decisions (`D1`–`D6`, [`OQ-DR1`](./scoped-docs-and-roadmaps.md#OQ-DR1), [`OQ-DR2`](./scoped-docs-and-roadmaps.md#OQ-DR2), [`OQ-DR3`](./scoped-docs-and-roadmaps.md#OQ-DR3)). The tree wins on cosmetic fact; this plan is advice and is the first thing to be wrong. Never twist the code to match the plan.
+> **Precedence.** [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md) owns all behavioral decisions (`D1`–`D7`, [`OQ-DR1`](./scoped-docs-and-roadmaps.md#OQ-DR1), [`OQ-DR2`](./scoped-docs-and-roadmaps.md#OQ-DR2), [`OQ-DR3`](./scoped-docs-and-roadmaps.md#OQ-DR3)). The tree wins on cosmetic fact; this plan is advice and is the first thing to be wrong. Never twist the code to match the plan.
 >
 > **Stop and report; do not commit** if a predicted red test fails to fail, a named file is dirty with unrelated work, a named symbol is missing, the fix requires files outside the task's fence, or an unrelated gate fails.
 
@@ -35,7 +35,7 @@ depends-on:
 | `internal/store/bridge_outbox_test.go` | **new** — bridge outbox CRUD round-trip tests |
 | `internal/index/index.go` | Schema v18 (`roadmap_entries`, `project_docs`), queue exclusion for `kind = 'roadmap'` |
 | `internal/index/index_test.go` | Update schema version assertion (`"18"`), snapshot index & queue exclusion tests |
-| `internal/hub/roadmap.go` | **new** — pure `DiffRoadmapSnapshots`, `SyncRoadmap`, `SyncDocs`, lazy materialization, rename/vanish catch-up |
+| `internal/hub/roadmap.go` | **new** — pure `DiffRoadmapSnapshots`, `SyncRoadmap`, `SyncDocs` (including hub-side `Project.Docs.EffectiveVisibilityForPath` sidecar visibility resolution), lazy materialization, rename/vanish catch-up |
 | `internal/hub/hub.go` | `depends_on` roadmap repo-key hook; `bridgeTransport` field & `SetBridgeTransport` |
 | `internal/hub/bridge.go` | **new** — `BridgeTransport`, `HTTPBridgeTransport`, `BridgeSync`, `ExportBridgePayload`, `ApplyBridgePayload`, bridge outbox approve/reject |
 | `internal/hub/roadmap_test.go` | **new** — pure diff, Jaccard rename, vanish -> `needs_info`, lazy materialization tests |
@@ -52,8 +52,13 @@ depends-on:
 | `internal/web/templates/board.html` | Add Roadmap tab link in project navigation |
 | `internal/web/static/style.css` | Styles for Roadmap tab, verification status/warning banner, visibility pills |
 | `internal/web/embed_test.go` | Render tests for Roadmap tab, publication/verification status, visibility pills |
-| `internal/cli/cli.go` | `flapboard roadmap sync`, `flapboard docs sync`, `flapboard roadmap <project>`, `policy explain` read/discover flags |
-| `internal/cli/cli_test.go` | CLI tests for sync, no repo mutation on failure, `policy explain --action read` |
+| `internal/cli/cli.go` | Dispatch `roadmap` command and update `printUsage` (matching `commandRegistry`) |
+| `internal/cli/roadmap.go` | **new** — checkout Markdown/frontmatter parsers, `flapboard roadmap sync`, `flapboard roadmap <project>`, and `flapboard docs sync` |
+| `internal/cli/roadmap_test.go` | **new** — unit & CLI tests for roadmap/doc parsing, sync, no-op, error handling without checkout mutation, and `roadmap <project>` |
+| `internal/cli/docs.go` | Dispatch `flapboard docs sync` while preserving Goldfish L2 `flapboard docs`; register `roadmap` in `commandRegistry` |
+| `internal/cli/policy.go` | Add `--visibility`, `--boundary`, and `--audience` flags to `cmdPolicyExplain` and update `printPolicyUsage` |
+| `internal/cli/policy_test.go` | CLI tests for `policy explain --action read|discover` with `--visibility`/`--boundary`/`--audience` |
+| `internal/cli/cli_test.go` | Verify Goldfish `--help`/`docs --output json` compatibility with `roadmap` and `docs sync` |
 
 ---
 
@@ -279,24 +284,33 @@ Fences list exact repository-relative files, including planned new files, not di
 - **Seat:** build
 - **Waits on questions:** none
 - **Settled (do not re-open):**
-  - `flapboard roadmap sync` and `flapboard docs sync` read local checkout (`docs/roadmap.md`, configured docs, `project.yaml` sidecar rules, `audience` frontmatter) and `POST` snapshots over HTTP.
-  - Network, auth, or `413` errors exit non-zero with the HTTP error and never mutate any repository file.
-  - `flapboard roadmap <project>` lists synced roadmap entries; `flapboard policy explain --action read ...` explains governing compartment + visibility rules.
-- **Preconditions:** `dr-4` landed; `internal/cli/cli.go` matches the map.
-- **Tests first:** Add tests in `internal/cli/cli_test.go`:
-  1. `flapboard roadmap sync` and `flapboard docs sync` parse markdown bullets/frontmatter, send snapshots, handle `200` no-op, and exit non-zero on `413`/`401` without modifying repo files.
-  2. `flapboard roadmap <project>` and `flapboard policy explain --action read --project <slug>` return expected JSON/text output.
-  - Red command: `go test -timeout 60s -run 'TestCLI(Roadmap|DocsSync|PolicyExplainRead)' ./internal/cli/...`
+  - *Designer specification (`D7` in [`scoped-docs-and-roadmaps.md`](./scoped-docs-and-roadmaps.md#checkout-parsing-grammar-and-hub-side-sidecar-visibility-resolution); owner may overturn):*
+    - **Sidecar rules live on the hub (`<store>/<project>/project.yaml`), never in the repo checkout.** The CLI never reads `project.yaml`; it leaves top-level `ContentHash` empty (`""`) on `model.RoadmapSnapshot` and `model.DocsSnapshot` (which marshals as `"content_hash": ""` because neither struct tag has `omitempty`, matching `decodeSnapshotBody` in `internal/server/roadmap_api.go`). In `Hub.SyncRoadmap` and `Hub.SyncDocs` (`internal/hub/roadmap.go`), before `NormalizeVisibility` / `AssignRoadmapRepoKeys` / `computeSnapshotHash`, resolve `proj.Docs.EffectiveVisibilityForPath(targetPath)` (normalized `e.DocPath` if non-empty, else normalized `e.RoadmapPath` with `"docs/roadmap.md"` fallback for roadmap entries; normalized `d.RepoPath` for docs) whenever an incoming entry's `visibility` is empty (`""`), and inherit rule `audience` when `audience_tags` is empty. Preserve explicit frontmatter `visibility` (including `private`) so a permissive sidecar rule never widens an explicit `private` doc; fail closed to `private` when both frontmatter and sidecar rules omit visibility. When `strings.TrimSpace(snap.ContentHash) == ""`, the hub computes `snap.ContentHash` over the post-sidecar normalized entries.
+    - **`flapboard roadmap sync [--project <slug>] [--file <path>] [--root <dir>] [--url <url>] [--token <tok>] [--json]`:** `--project` falls back to `model.CanonicalProject(os.Getenv("FLAPBOARD_ACTOR"))` when omitted (error if still empty). `--file` defaults to `docs/roadmap.md` relative to `--root` (default `.`); missing file exits non-zero without calling the hub, while an existing file with zero list items sends `entries: []`. Parses plain prose Markdown lists like `docs/roadmap.md` (H2 -> `section`, H3 inside H2 -> default `milestone`; top-level `-`/`*`/`+`/`1.` items -> `RoadmapEntry` with continuation lines in `body`; leading local `.md` link `[Text](target)` -> `title` + normalized `doc_path` resolved relative to `path.Dir(roadmap_path)` via `path.Join` + `model.NormalizeRepoPath`; leading `**Title**` or first sentence fallback -> `title` with empty `doc_path`; optional `[x]`/`[X]` checkbox -> `status: "resolved"`; optional inline `[status: ..., priority: ..., milestone: ...]` validated against `model.ValidStatuses`/`model.ValidPriorities`; canonical `\b([A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)*-[0-9]+)\b` ticket IDs -> `originating_tickets`; for doc-backed entries whose local `doc_path` exists under `--root`, read optional YAML frontmatter `visibility`/`audience`, otherwise leave `visibility: ""` for hub sidecar resolution). `POST`s `model.RoadmapSnapshot` (with `ContentHash: ""`, serialized as `"content_hash": ""`) to `/v1/projects/{slug}/roadmap/sync` and prints warnings to `stderr` (or full JSON under `--json`).
+    - **`flapboard docs sync [--project <slug>] [--path <file|dir|glob>]... [--root <dir>] [--url <url>] [--token <tok>] [--json]`:** Coexists with Goldfish L2 `flapboard docs` in `internal/cli/docs.go` — when `len(args) > 0 && args[0] == "sync"`, dispatch to `cmdDocsSync`; keep `flapboard docs` and `flapboard docs --output json|table` / `--json` unchanged. Repeatable `--path` (using `stringSlice`) defaults to `docs` (recursive `*.md` under `--root`, excluding `docs/roadmap.md` on the default scan); reject paths escaping `--root`; deduplicate and sort by normalized `repo_path`. Parse optional leading YAML frontmatter (`title`, `visibility`, `audience` string or list — unknown keys ignored; unknown non-empty `visibility` fails closed to `"private"` on client; when `visibility` is omitted and `audience` contains visibility tier names, pick the most restrictive tier `private` < `peers` < `public`, keeping non-tier tags in `audience_tags` and leaving `visibility: ""` if no tier is present), fallback `title` to first `# H1` then filename stem, strip frontmatter from `body`, set per-doc `content_hash` (`sha256:` of raw file bytes), and `POST` `model.DocsSnapshot` (with `ContentHash: ""`, serialized as `"content_hash": ""`) to `/v1/projects/{slug}/docs/sync`.
+    - **No checkout mutation:** Network, auth (`401`/`403`/`404`), or `413` errors exit non-zero with the HTTP error and never create, edit, or delete any file in the repository checkout.
+    - **`flapboard roadmap <project> [--url <url>] [--token <tok>] [--json]`** (supporting flags before or after `<project>` via `parseVariadicFlags`, and `roadmap --help` exiting 0): calls `GET /v1/projects/{slug}/roadmap` (`project`, `content_hash`, `synced_at`, `entries`) and renders synced entries (section, title, repo_key, optional status/priority/milestone, materialized ticket ID, visibility) or JSON.
+    - **`flapboard policy explain --action read|discover|doc:read|roadmap:read ...`:** `internal/server/policy_api.go` (`handlePolicyExplain`) already supports `visibility`, `boundary`/`target_boundary`, and `audience`/`audience_tags`, and `policy.NormalizeAction` already maps `read`/`discover`. Wire `--visibility`, `--boundary`, and `--audience` flags in `internal/cli/policy.go`, show them in text `resource:` output when populated, and document `read`/`discover` in `printPolicyUsage`.
+- **Preconditions:** `dr-4` landed; `internal/server/roadmap_api.go`, `internal/server/policy_api.go`, `internal/hub/roadmap.go`, `internal/cli/docs.go`, and `internal/cli/policy.go` match the map.
+- **Tests first:** Add tests in `internal/hub/roadmap_test.go`, `internal/cli/roadmap_test.go`, and `internal/cli/policy_test.go`:
+  1. Hub sidecar tests in `internal/hub/roadmap_test.go`: `SyncRoadmap` and `SyncDocs` apply `Project.Docs.EffectiveVisibilityForPath` when incoming `visibility` is omitted, preserve explicit frontmatter `visibility` (including `private` under a `public` rule), fail closed to `private` when unmatched, and change `content_hash` when a `project.yaml` rule changes.
+  2. Parser & CLI tests in `internal/cli/roadmap_test.go`: parse plain prose bullets matching `docs/roadmap.md` (leading local `.md` links resolved relative to `roadmap_path`, leading bold spans with mid-sentence non-doc links staying heading-backed, external URLs staying heading-backed, backticked `FLAPBOARD-32-...` and hyphenated `YOLO-JAIL-14` ticket extraction, optional checkbox & `[status/priority/milestone]`), parse doc YAML frontmatter (`visibility`, one-line `audience: peers`, multi-tier fail-closed `audience: [public, private]`, non-tier `audience: [ops]`, unknown keys ignored), verify `flapboard roadmap sync` and `flapboard docs sync` send snapshots, handle `200` `no_op: true`, exit non-zero on `413`/`401` without modifying repo files, keep `flapboard docs --output json` working, and render `flapboard roadmap <project>` in text and JSON.
+  3. Policy CLI tests in `internal/cli/policy_test.go`: `flapboard policy explain --action read --project <slug> --visibility peers --boundary oss --audience agents` (and `--action discover`) in text and `--json` output.
+  - Red command: `go test -timeout 60s -run 'Test(RoadmapSidecar|DocsSidecar|ParseRoadmap|ParseDocFrontmatter|CLIRoadmap|CLIDocsSync|CLIPolicyExplainRead)' ./internal/hub/... ./internal/cli/...`
 - **Change:**
-  - `internal/cli/cli.go`: add `roadmap` (`sync`, `<project>`) and `docs` (`sync`) subcommands, update `cmdPolicy` explain flags (`--action read|discover`), and update `printUsage`.
+  - `internal/hub/roadmap.go`: apply `proj.Docs.EffectiveVisibilityForPath` in `SyncRoadmap` and `SyncDocs` when incoming entry `visibility` is empty (and inherit rule `audience` when empty) before `NormalizeVisibility` / `AssignRoadmapRepoKeys` / `computeSnapshotHash`.
+  - `internal/cli/roadmap.go` (new): implement roadmap & doc checkout parsers, `cmdRoadmap` (`sync`, `<project>`, `--help`), and `cmdDocsSync`.
+  - `internal/cli/docs.go`: dispatch `sync` in `cmdDocs` without changing Goldfish `docs [--output json|table] [--json]`; add `roadmap` to `commandRegistry` and note `docs sync` in `docs` summary.
+  - `internal/cli/cli.go`: dispatch `case "roadmap":` in `Run` and add `roadmap` to `printUsage` (matching `commandRegistry`).
+  - `internal/cli/policy.go`: add `--visibility`, `--boundary`, and `--audience` flags to `cmdPolicyExplain`, include them in text `resource:` output when populated, and update `printPolicyUsage`.
 - **Gates:**
-  - `go test -timeout 60s ./internal/cli/...`
+  - `go test -timeout 60s ./internal/hub/... ./internal/cli/...`
   - `just check-fast`
-- **Fences:** `internal/cli/cli.go`, `internal/cli/cli_test.go`, `internal/cli/policy.go`, `internal/cli/policy_test.go`, `docs/roadmap.md`.
+- **Fences:** `internal/hub/roadmap.go`, `internal/hub/roadmap_test.go`, `internal/cli/cli.go`, `internal/cli/roadmap.go`, `internal/cli/roadmap_test.go`, `internal/cli/docs.go`, `internal/cli/cli_test.go`, `internal/cli/policy.go`, `internal/cli/policy_test.go`, `docs/roadmap.md`.
 - **Commit message:** `feat(cli): add roadmap sync, docs sync, roadmap list, and read/discover policy explain`
 - **Criteria:**
-  - **c1:** `flapboard roadmap sync` and `flapboard docs sync` push snapshots over HTTP and never mutate repo files on success or failure.
-  - **c2:** `flapboard roadmap <project>` and `flapboard policy explain --action read` work and pass CLI tests and `just check-fast`.
+  - **c1:** `flapboard roadmap sync` and `flapboard docs sync` parse local Markdown/frontmatter, push snapshots over HTTP with hub-side `project.yaml` sidecar visibility resolution (failing closed to `private`), preserve Goldfish `flapboard docs`, and never mutate repo files on success or failure.
+  - **c2:** `flapboard roadmap <project>` and `flapboard policy explain --action read` (with `--visibility`/`--boundary`/`--audience`) work and pass hub + CLI tests and `just check-fast`.
 
 ---
 
