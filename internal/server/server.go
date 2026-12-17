@@ -294,6 +294,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/events", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleEvents)))
 	s.mux.Handle("POST /v1/admin/reindex", s.requireAuth(http.HandlerFunc(s.handleReindex)))
 	s.mux.Handle("POST /v1/projects/{slug}/roadmap/sync", s.requireAuth(http.HandlerFunc(s.handleSyncRoadmap)))
+	s.mux.Handle("POST /v1/bridges/{name}/sync", s.requireAuth(http.HandlerFunc(s.handleBridgeSync)))
+	s.mux.Handle("GET /v1/bridges/{name}/export", s.requireAuth(http.HandlerFunc(s.handleBridgeExport)))
 	s.mux.Handle("GET /v1/projects/{slug}/roadmap", s.requireAuth(http.HandlerFunc(s.handleListRoadmap)))
 	s.mux.Handle("POST /v1/projects/{slug}/roadmap/materialize", s.requireAuth(http.HandlerFunc(s.handleMaterializeRoadmap)))
 	s.mux.Handle("POST /v1/projects/{slug}/docs/sync", s.requireAuth(http.HandlerFunc(s.handleSyncDocs)))
@@ -333,6 +335,8 @@ func (s *Server) registerRoutes() {
 		humanGatedWebRoute("POST /ui/outbox/proposals/{pid}/approve", s.handleWebOutboxProposalApprove)
 		humanGatedWebRoute("POST /ui/outbox/proposals/{pid}/reject", s.handleWebOutboxProposalReject)
 		humanGatedWebRoute("POST /ui/outbox/pr-actions/{id}/approve", s.handleWebPRActionApprove)
+		humanGatedWebRoute("POST /ui/outbox/bridge/{id}/approve", s.handleWebOutboxBridgeApprove)
+		humanGatedWebRoute("POST /ui/outbox/bridge/{id}/reject", s.handleWebOutboxBridgeReject)
 		humanGatedWebRoute("POST /ui/outbox/pr-actions/{id}/reject", s.handleWebPRActionReject)
 		protectedWebRoute("GET /sidings", s.handleWebExternal, false)
 		protectedWebRoute("GET /external", s.handleWebExternal, false)
@@ -2556,7 +2560,25 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	totalPending := len(items) + len(quarantinedItems) + len(buildApprovalItems) + len(skipOutboxItems) + len(proposals)
+	bridgeItems := make([]web.OutboxBridgeItem, 0)
+	if rawBridge, berr := s.hub.ListBridgeOutbox(""); berr == nil {
+		for _, it := range rawBridge {
+			if it.Status != model.BridgeOutboxPending && it.Status != model.BridgeOutboxFailed {
+				continue
+			}
+			locals, ok := s.bridgeOutboxVisible(gate, it)
+			if !ok {
+				continue
+			}
+			bridgeItems = append(bridgeItems, web.OutboxBridgeItem{
+				Item:          it,
+				LocalProjects: locals,
+				TicketCount:   len(it.Payload.Tickets),
+			})
+		}
+	}
+
+	totalPending := len(items) + len(quarantinedItems) + len(buildApprovalItems) + len(skipOutboxItems) + len(proposals) + len(bridgeItems)
 	prActions := make([]web.PRActionCard, 0)
 	for _, card := range s.openPRActionCards("") {
 		if gate.ticketIDReadable(card.TicketID) {
@@ -2584,6 +2606,7 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 		BuildApprovalItems: buildApprovalItems,
 		SkipOutboxItems:    skipOutboxItems,
 		PolicyProposals:    proposals,
+		BridgeOutboxItems:  bridgeItems,
 		PRActions:          prActions,
 		TotalPending:       totalPending,
 	}); err != nil {

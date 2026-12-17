@@ -505,6 +505,14 @@ type OutboxProposalItem struct {
 	ChangesJSON string
 }
 
+// OutboxBridgeItem is one held cross_trust bridge payload awaiting host-admin approval.
+// LocalProjects lists the reader-visible local projects the payload touches.
+type OutboxBridgeItem struct {
+	Item          model.BridgeOutboxItem
+	LocalProjects []string
+	TicketCount   int
+}
+
 // OutboxData is the template model for GET /outbox.
 type OutboxData struct {
 	Sidebar            SidebarData
@@ -514,6 +522,7 @@ type OutboxData struct {
 	BuildApprovalItems []OutboxGateTicket
 	SkipOutboxItems    []OutboxGateTicket
 	PolicyProposals    []OutboxProposalItem
+	BridgeOutboxItems  []OutboxBridgeItem
 	PRActions          []PRActionCard
 	TotalPending       int
 	DevMode            bool

@@ -1,0 +1,376 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+// newBridgeTestServer builds a hub with the given tokens, consumers, and bridges. Bridges are
+// set on the live config so their names and allowlists are exactly what the test declares.
+func newBridgeTestServer(t *testing.T, tokens []config.TokenEntry, consumers []config.ConsumerConfig, bridges []config.BridgeConfig) (*Server, *httptest.Server, *hub.Hub) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens:   tokens,
+		WebAuth:  config.WebAuthConfig{Consumers: consumers},
+		Bridges:  bridges,
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{HeartbeatInterval: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return srv, ts, h
+}
+
+func adoptBridgeProjects(t *testing.T, h *hub.Hub, slugs ...string) {
+	t.Helper()
+	for _, slug := range slugs {
+		if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: slug, Actor: "test"}); err != nil {
+			t.Fatalf("AdoptProject(%s): %v", slug, err)
+		}
+		publicizeBridgeProject(t, h, slug)
+	}
+}
+
+// publicizeBridgeProject sets project visibility to public so its tickets are bridge-eligible.
+// The hub exposes no visibility input, so this writes the canonical project file directly.
+func publicizeBridgeProject(t *testing.T, h *hub.Hub, slug string) {
+	t.Helper()
+	st, err := store.NewMarkdownStore(h.Config().StoreDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if _, err := st.UpdateProject(slug, func(p *model.Project) error {
+		p.Visibility = model.VisibilityPublic
+		return nil
+	}); err != nil {
+		t.Fatalf("publicize %s: %v", slug, err)
+	}
+}
+
+func publicTicket(t *testing.T, h *hub.Hub, project, title string) {
+	t.Helper()
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: project, Kind: "task", Title: title, Actor: "alice"}); err != nil {
+		t.Fatalf("CreateTicket(%s): %v", title, err)
+	}
+}
+
+func TestBridgeAPIAuthAndAllowlists(t *testing.T) {
+	const (
+		adminTok  = "fb_admin_unscoped"
+		peerTok   = "fb_bridge_demo"
+		otherTok  = "fb_bridge_other"
+		bridgeNm  = "link"
+		payloadOK = `{"bridge":"link","tickets":[]}`
+	)
+	_, ts, h := newBridgeTestServer(t, []config.TokenEntry{
+		{Name: "admin", Value: adminTok},
+		{Name: "peer", Value: peerTok, Kind: "bridge", Project: "demo"},
+		{Name: "other", Value: otherTok, Kind: "bridge", Project: "other"},
+	}, nil, []config.BridgeConfig{{
+		Name:         bridgeNm,
+		RemoteURL:    "http://peer.invalid",
+		Token:        "x",
+		Direction:    model.BridgeDirectionPush,
+		TrustMode:    model.BridgeTrustSame,
+		Projects:     []string{"demo"},
+		Visibilities: []string{model.VisibilityPublic},
+	}})
+	adoptBridgeProjects(t, h, "demo", "other")
+	client := ts.Client()
+	syncURL := ts.URL + "/v1/bridges/" + bridgeNm + "/sync"
+	exportURL := ts.URL + "/v1/bridges/" + bridgeNm + "/export?project=demo"
+
+	post := func(url, tok string, body string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.ReadAll(resp.Body)
+		return resp.StatusCode
+	}
+	get := func(url, tok string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, url, nil)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.ReadAll(resp.Body)
+		return resp.StatusCode
+	}
+
+	if code := post(syncURL, "", payloadOK); code != http.StatusUnauthorized {
+		t.Fatalf("anonymous sync = %d, want 401", code)
+	}
+	if code := get(exportURL, ""); code != http.StatusUnauthorized {
+		t.Fatalf("anonymous export = %d, want 401", code)
+	}
+	if code := post(ts.URL+"/v1/bridges/nope/sync", peerTok, payloadOK); code != http.StatusNotFound {
+		t.Fatalf("unknown bridge sync = %d, want 404", code)
+	}
+	if code := post(syncURL, peerTok, payloadOK); code != http.StatusOK {
+		t.Fatalf("in-allowlist bridge sync = %d, want 200", code)
+	}
+	if code := post(syncURL, otherTok, `{"bridge":"link","tickets":[{"remote_id":"x","project":"demo","title":"t"}]}`); code != http.StatusForbidden && code != http.StatusNotFound {
+		t.Fatalf("out-of-scope sync = %d, want 403 or 404", code)
+	}
+	if code := get(exportURL, peerTok); code != http.StatusOK {
+		t.Fatalf("in-allowlist export = %d, want 200", code)
+	}
+	// A token bound to demo is refused for other by the token-scope layer (403 project_out_of_scope).
+	if code := get(ts.URL+"/v1/bridges/"+bridgeNm+"/export?project=other", peerTok); code != http.StatusForbidden {
+		t.Fatalf("bound token export of other = %d, want 403", code)
+	}
+	// An unscoped hub token reaches the bridge allowlist, which refuses a non-allowlisted project.
+	if code := get(ts.URL+"/v1/bridges/"+bridgeNm+"/export?project=other", adminTok); code != http.StatusNotFound {
+		t.Fatalf("export of non-allowlisted project = %d, want 404", code)
+	}
+	if code := get(exportURL+"&since=yesterday", peerTok); code != http.StatusBadRequest {
+		t.Fatalf("bad since = %d, want 400", code)
+	}
+	if code := get(exportURL, otherTok); code == http.StatusOK {
+		t.Fatalf("out-of-scope export leaked with status 200")
+	}
+	if code := get(exportURL, adminTok); code != http.StatusOK {
+		t.Fatalf("hub admin export = %d, want 200", code)
+	}
+}
+
+// TestBridgeAPITwoHubRoundTrip pushes a public ticket from hub A to hub B over real HTTP and
+// checks that B applies the payload under its own trust mode, not the sender's.
+func TestBridgeAPITwoHubRoundTrip(t *testing.T) {
+	const peerTok = "fb_bridge_from_a"
+	bridge := func(remote, trust string) []config.BridgeConfig {
+		return []config.BridgeConfig{{
+			Name:         "link",
+			RemoteURL:    remote,
+			Token:        peerTok,
+			Direction:    model.BridgeDirectionPush,
+			TrustMode:    trust,
+			Projects:     []string{"demo"},
+			Visibilities: []string{model.VisibilityPublic},
+		}}
+	}
+
+	// Receiver B trusts cross_trust locally, while A (the sender) claims same_trust.
+	_, tsB, hB := newBridgeTestServer(t, []config.TokenEntry{
+		{Name: "a", Value: peerTok, Kind: "bridge", Project: "demo"},
+	}, nil, bridge("http://unused.invalid", model.BridgeTrustCross))
+	adoptBridgeProjects(t, hB, "demo")
+
+	srvA, _, hA := newBridgeTestServer(t, nil, nil, bridge(tsB.URL, model.BridgeTrustSame))
+	adoptBridgeProjects(t, hA, "demo")
+	hA.SetBridgeTransport(&hub.HTTPBridgeTransport{Client: tsB.Client()})
+	publicTicket(t, hA, "demo", "Crosses the wire")
+
+	res, err := hA.BridgeSync(context.Background(), "link")
+	if err != nil {
+		t.Fatalf("BridgeSync: %v", err)
+	}
+	if res.Direction != model.BridgeDirectionPush {
+		t.Fatalf("direction = %q", res.Direction)
+	}
+	_ = srvA
+
+	tickets, err := hB.ListTickets(index.ListFilter{Projects: []string{"demo"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *model.Ticket
+	for i := range tickets {
+		if strings.Contains(tickets[i].Title, "Crosses the wire") {
+			got = &tickets[i]
+		}
+	}
+	if got == nil {
+		t.Fatalf("ticket did not arrive on receiver; tickets=%d", len(tickets))
+	}
+	if got.Trust != model.TrustUntrusted || got.LifecycleState != model.LifecycleQuarantined {
+		t.Fatalf("receiver trusted sender-asserted mode: trust=%q lifecycle=%q", got.Trust, got.LifecycleState)
+	}
+}
+
+// TestBridgeAPIExportRoundTrip exports from hub A over HTTP and reads the payload back.
+func TestBridgeAPIExportRoundTrip(t *testing.T) {
+	const peerTok = "fb_bridge_export"
+	_, tsA, hA := newBridgeTestServer(t, []config.TokenEntry{
+		{Name: "b", Value: peerTok, Kind: "bridge", Project: "demo"},
+	}, nil, []config.BridgeConfig{{
+		Name: "link", RemoteURL: "http://unused.invalid", Token: peerTok,
+		Projects: []string{"demo"}, Visibilities: []string{model.VisibilityPublic},
+	}})
+	adoptBridgeProjects(t, hA, "demo")
+	publicTicket(t, hA, "demo", "Exported ticket")
+
+	req, _ := http.NewRequest(http.MethodGet, tsA.URL+"/v1/bridges/link/export?project=demo", nil)
+	req.Header.Set("Authorization", "Bearer "+peerTok)
+	resp, err := tsA.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("export status = %d", resp.StatusCode)
+	}
+	var payload model.BridgeSyncPayload
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Tickets) != 1 || payload.Tickets[0].Title != "Exported ticket" {
+		t.Fatalf("export payload = %+v", payload.Tickets)
+	}
+}
+
+// holdCrossTrustItem creates one pending cross_trust outbox item for project under bridge name.
+func holdCrossTrustItem(t *testing.T, h *hub.Hub, name, project, title string) {
+	t.Helper()
+	cfg := h.Config()
+	cfg.Bridges = append(cfg.Bridges, config.BridgeConfig{
+		Name: name, RemoteURL: "http://unused.invalid", Token: "x",
+		Direction: model.BridgeDirectionPush, TrustMode: model.BridgeTrustCross,
+		Projects: []string{project}, Visibilities: []string{model.VisibilityPublic},
+	})
+	publicizeBridgeProject(t, h, project)
+	publicTicket(t, h, project, title)
+	if _, err := h.BridgeSync(context.Background(), name); err != nil {
+		t.Fatalf("BridgeSync(%s): %v", name, err)
+	}
+}
+
+func pendingBridgeItemFor(t *testing.T, h *hub.Hub, name string) model.BridgeOutboxItem {
+	t.Helper()
+	items, err := h.ListBridgeOutbox(model.BridgeOutboxPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range items {
+		if it.Bridge == name {
+			return it
+		}
+	}
+	t.Fatalf("no pending bridge item for %s", name)
+	return model.BridgeOutboxItem{}
+}
+
+func TestBridgeOutboxApprovalIsHostAdminOnly(t *testing.T) {
+	srv, ts := newScopedConsumerOutboxFixture(t)
+	holdCrossTrustItem(t, srv.hub, "demolink", "demo", "Held for admin")
+	item := pendingBridgeItemFor(t, srv.hub, "demolink")
+
+	consumer := mintConsumerClient(t, ts, srv, "hayley")
+	for _, action := range []string{"approve", "reject"} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/outbox/bridge/"+item.ID+"/"+action, nil)
+		resp, err := consumer.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("consumer %s = %d, want 403", action, resp.StatusCode)
+		}
+	}
+	still := pendingBridgeItemFor(t, srv.hub, "demolink")
+	if still.Status != model.BridgeOutboxPending {
+		t.Fatalf("consumer changed item status to %q", still.Status)
+	}
+
+	anon := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/outbox/bridge/"+item.ID+"/reject", nil)
+	resp, err := anon.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusSeeOther && resp.StatusCode != http.StatusFound {
+		t.Fatalf("anonymous reject = %d, want auth refusal", resp.StatusCode)
+	}
+	if pendingBridgeItemFor(t, srv.hub, "demolink").Status != model.BridgeOutboxPending {
+		t.Fatal("anonymous reject changed item status")
+	}
+
+	admin := mintHumanSessionClient(t, ts, srv)
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/ui/outbox/bridge/"+item.ID+"/reject", nil)
+	resp, err = admin.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	items, _ := srv.hub.ListBridgeOutbox(model.BridgeOutboxRejected)
+	found := false
+	for _, it := range items {
+		found = found || it.ID == item.ID
+	}
+	if !found {
+		t.Fatalf("admin reject did not mark item rejected (status=%d)", resp.StatusCode)
+	}
+}
+
+func TestOutboxRendersBridgeCardsHostAdminOnly(t *testing.T) {
+	srv, ts := newScopedConsumerOutboxFixture(t)
+	holdCrossTrustItem(t, srv.hub, "demolink", "demo", "Demo bridge card")
+	holdCrossTrustItem(t, srv.hub, "otherlink", "other", "Other bridge card")
+	demoItem := pendingBridgeItemFor(t, srv.hub, "demolink")
+	otherItem := pendingBridgeItemFor(t, srv.hub, "otherlink")
+
+	admin := mintHumanSessionClient(t, ts, srv)
+	adminHTML := getOutboxHTML(t, admin, ts)
+	for _, id := range []string{demoItem.ID, otherItem.ID} {
+		if !strings.Contains(adminHTML, "/ui/outbox/bridge/"+id+"/approve") {
+			t.Fatalf("admin /outbox missing approve form for %s", id)
+		}
+	}
+
+	consumer := mintConsumerClient(t, ts, srv, "hayley")
+	html := getOutboxHTML(t, consumer, ts)
+	if strings.Contains(html, otherItem.ID) || strings.Contains(html, "Other bridge card") {
+		t.Fatal("consumer /outbox leaked an out-of-scope bridge item")
+	}
+	if !strings.Contains(html, demoItem.ID) {
+		t.Fatal("consumer /outbox should show the in-scope bridge card")
+	}
+	if strings.Contains(html, "/ui/outbox/bridge/") {
+		t.Fatal("consumer /outbox must not render bridge approve/reject forms")
+	}
+}

@@ -364,6 +364,45 @@
         </div>
         {{end}}
 
+        {{if .BridgeOutboxItems}}
+        <div class="outbox-section" aria-label="Bridge Outbox">
+          <h2 class="band-title">Bridge Outbox ({{len .BridgeOutboxItems}})</h2>
+          <div class="outbox-list">
+            {{range .BridgeOutboxItems}}
+            <article class="outbox-card" id="bridge-{{.Item.ID}}">
+              <div class="outbox-card-head">
+                <div class="outbox-card-title">
+                  <span class="ticket-id">{{.Item.Bridge}}</span>
+                  {{range .LocalProjects}}<span class="proj-pill">{{.}}</span>{{end}}
+                  <span class="outbox-ticket-title">{{.TicketCount}} ticket(s) to send</span>
+                </div>
+              </div>
+              <div class="outbox-card-meta">
+                <span class="outbox-author">Direction <strong>{{.Item.Direction}}</strong></span>
+                <span class="outbox-meta-right">
+                  {{if eq .Item.Status "failed"}}<span class="outbox-state-badge outbox-state-failed">FAILED</span>{{else}}<span class="outbox-state-badge outbox-state-pending">PENDING BRIDGE</span>{{end}}
+                  <time class="rel-time muted" datetime="{{isoTime .Item.CreatedAt}}" title="{{fmtTime .Item.CreatedAt}}">{{relTime .Item.CreatedAt}}</time>
+                </span>
+              </div>
+              {{if .Item.LastError}}
+              <div class="outbox-preview">{{.Item.LastError}}</div>
+              {{end}}
+              {{if and $.HumanAuthenticated (not $.ReadOnly)}}
+              <div class="outbox-actions">
+                <form method="post" action="/ui/outbox/bridge/{{.Item.ID}}/approve" class="outbox-action-form">
+                  <button type="submit" class="btn btn-approve">Approve Send</button>
+                </form>
+                <form method="post" action="/ui/outbox/bridge/{{.Item.ID}}/reject" class="outbox-action-form">
+                  <button type="submit" class="btn btn-muted btn-reject">Reject</button>
+                </form>
+              </div>
+              {{end}}
+            </article>
+            {{end}}
+          </div>
+        </div>
+        {{end}}
+
         {{if .PolicyProposals}}
         <div class="outbox-section" aria-label="Policy Change Proposals">
           <h2 class="band-title">Policy Change Proposals ({{len .PolicyProposals}})</h2>
@@ -404,7 +443,7 @@
         </div>
         {{end}}
 
-        {{if and (not .Items) (not .QuarantinedItems) (not .BuildApprovalItems) (not .SkipOutboxItems) (not .PolicyProposals) (not .PRActions)}}
+        {{if and (not .Items) (not .QuarantinedItems) (not .BuildApprovalItems) (not .SkipOutboxItems) (not .PolicyProposals) (not .BridgeOutboxItems) (not .PRActions)}}
         <div class="empty-state outbox-clear">
           <p class="muted"><strong>Outbox is clear.</strong> Nothing is waiting for a human right now. Items appear here when human approval is required:</p>
           <ul class="muted">

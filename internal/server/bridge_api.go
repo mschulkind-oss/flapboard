@@ -1,0 +1,208 @@
+package server
+
+import (
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
+)
+
+// Bounded bridge HTTP transport. Peers call these routes with a bearer token that the
+// local hub resolves to a principal. Trust mode, allowed projects, visibilities, and tags
+// come only from this hub's own BridgeConfig; nothing a sender asserts is honored.
+
+// bridgeConfigByName returns the locally configured bridge with the given name.
+func (s *Server) bridgeConfigByName(name string) (config.BridgeConfig, bool) {
+	cfg := s.hub.Config()
+	if cfg == nil {
+		return config.BridgeConfig{}, false
+	}
+	for _, b := range cfg.Bridges {
+		if b.Name == name {
+			return b, true
+		}
+	}
+	return config.BridgeConfig{}, false
+}
+
+// bridgeLocalForRemote maps a peer's project slug to a local allowlisted project. Anything
+// outside the bridge allowlist fails closed.
+func bridgeLocalForRemote(b config.BridgeConfig, remote string) (string, bool) {
+	remote = normalizeAPISlug(remote)
+	if remote == "" {
+		return "", false
+	}
+	for _, p := range b.Projects {
+		local := normalizeAPISlug(p)
+		if local == "" {
+			continue
+		}
+		mapped := local
+		for k, v := range b.ProjectMap {
+			if normalizeAPISlug(k) == local && strings.TrimSpace(v) != "" {
+				mapped = normalizeAPISlug(v)
+			}
+		}
+		if mapped == remote {
+			return local, true
+		}
+	}
+	return "", false
+}
+
+// bridgeLocalProjectsForPayload maps every ticket project in a payload to its local slug.
+// ok is false when any ticket names a project outside the bridge allowlist.
+func bridgeLocalProjectsForPayload(b config.BridgeConfig, payload model.BridgeSyncPayload) ([]string, bool) {
+	var out []string
+	for _, t := range payload.Tickets {
+		local, ok := bridgeLocalForRemote(b, t.Project)
+		if !ok {
+			return nil, false
+		}
+		if !contains(out, local) {
+			out = append(out, local)
+		}
+	}
+	return out, true
+}
+
+func contains(list []string, v string) bool {
+	for _, s := range list {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+// handleBridgeSync accepts an inbound payload for the named bridge. Each local project the
+// payload touches must be discoverable and bridge:sync-able by the caller.
+func (s *Server) handleBridgeSync(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	b, ok := s.bridgeConfigByName(name)
+	if !ok {
+		writeNotFoundItem(w)
+		return
+	}
+	var payload model.BridgeSyncPayload
+	if !decodeSnapshotBody(w, r, &payload) {
+		return
+	}
+	locals, mapped := bridgeLocalProjectsForPayload(b, payload)
+	if !mapped {
+		writeError(w, http.StatusForbidden, "forbidden", "payload names a project outside the bridge allowlist")
+		return
+	}
+	g := s.newReadGateForRequest(r)
+	for _, local := range locals {
+		if !g.allowsProjectDiscover(local) {
+			writeNotFoundItem(w)
+			return
+		}
+		if !g.allowsProject(policy.ActionBridgeSync, local) {
+			writeError(w, http.StatusForbidden, "forbidden", "caller may not bridge-sync this project")
+			return
+		}
+	}
+	res, err := s.hub.ApplyBridgePayload(name, payload)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleBridgeExport returns the outbound payload for one allowlisted remote project.
+// Optional since (RFC3339) limits output to changes after that instant.
+func (s *Server) handleBridgeExport(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	b, ok := s.bridgeConfigByName(name)
+	if !ok {
+		writeNotFoundItem(w)
+		return
+	}
+	local, ok := bridgeLocalForRemote(b, r.URL.Query().Get("project"))
+	if !ok {
+		writeNotFoundItem(w)
+		return
+	}
+	var since time.Time
+	if raw := strings.TrimSpace(r.URL.Query().Get("since")); raw != "" {
+		parsed, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_since", "since must be RFC3339")
+			return
+		}
+		since = parsed
+	}
+	g := s.newReadGateForRequest(r)
+	if !g.allowsProjectDiscover(local) {
+		writeNotFoundItem(w)
+		return
+	}
+	if !g.allowsProject(policy.ActionBridgeSync, local) || !g.allowsProject(policy.ActionTicketRead, local) {
+		writeError(w, http.StatusForbidden, "forbidden", "caller may not export this project over the bridge")
+		return
+	}
+	payload, err := s.hub.ExportBridgePayload(name, local, since)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "export_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+// bridgeOutboxVisible reports whether a held outbound item may be shown to the reader: its
+// bridge must still be configured, every ticket must map to an allowlisted local project,
+// and the reader must be able to read each of those projects.
+func (s *Server) bridgeOutboxVisible(gate *readGate, item model.BridgeOutboxItem) ([]string, bool) {
+	b, ok := s.bridgeConfigByName(item.Bridge)
+	if !ok || len(item.Payload.Tickets) == 0 {
+		return nil, false
+	}
+	locals, mapped := bridgeLocalProjectsForPayload(b, item.Payload)
+	if !mapped {
+		return nil, false
+	}
+	for _, local := range locals {
+		if !gate.allowsProjectRead(local) {
+			return nil, false
+		}
+	}
+	return locals, true
+}
+
+// handleWebOutboxBridgeApprove sends one held bridge payload to its peer. Host admin only.
+func (s *Server) handleWebOutboxBridgeApprove(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	id := r.PathValue("id")
+	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
+	updated, err := s.hub.ApproveBridgeOutboxItem(r.Context(), id, s.outboxHumanActor(r))
+	// A failed send is recorded on the item (status failed, last_error) and shown on /outbox.
+	if err != nil && updated.Status != model.BridgeOutboxFailed {
+		s.writeOutboxGateError(w, err)
+		return
+	}
+	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+}
+
+// handleWebOutboxBridgeReject discards one held bridge payload without sending. Host admin only.
+func (s *Server) handleWebOutboxBridgeReject(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		return
+	}
+	id := r.PathValue("id")
+	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
+	if _, err := s.hub.RejectBridgeOutboxItem(id, s.outboxHumanActor(r)); err != nil {
+		s.writeOutboxGateError(w, err)
+		return
+	}
+	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+}
