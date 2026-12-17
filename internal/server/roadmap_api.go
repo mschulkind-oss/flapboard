@@ -1,0 +1,260 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
+	"github.com/mschulkind-oss/flapboard/internal/store"
+)
+
+// Roadmap and docs HTTP API. Reads come from the SQLite index; sync writes the canonical
+// snapshot through the hub. Every read is gated by compartment + visibility: an unknown,
+// unreadable, or out-of-scope project or item yields the same 404 so existence never leaks.
+
+// normalizeAPISlug canonicalizes a project slug taken from a request path.
+func normalizeAPISlug(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+// writeNotFoundItem writes the single response shared by every unreadable project or item.
+func writeNotFoundItem(w http.ResponseWriter) {
+	writeError(w, http.StatusNotFound, "not_found", "not found")
+}
+
+// itemAllowed reports whether the gate's principal may read one roadmap entry or doc in project.
+// It requires project discovery, then evaluates action against the item's own visibility and
+// audience tags within the project's compartment.
+func (g *readGate) itemAllowed(action, project, visibility string, audience []string) bool {
+	if g.loadErr {
+		return false
+	}
+	slug := normalizeAPISlug(project)
+	if !g.allowsProjectDiscover(slug) {
+		return false
+	}
+	res := policy.Resource{Project: slug, Visibility: model.NormalizeVisibility(visibility), AudienceTags: audience}
+	if proj, ok := g.projects[slug]; ok {
+		res.TargetBoundary = proj.EffectiveBoundary()
+	}
+	return g.eng.Evaluate(context.Background(), policy.Request{
+		Principal: g.principal,
+		Action:    action,
+		Resource:  res,
+	}).Allowed
+}
+
+// visibleProject returns the request's read gate when the project is discoverable and exists.
+// Otherwise it writes the shared 404 and returns false.
+func (s *Server) visibleProject(w http.ResponseWriter, r *http.Request, slug string) (*readGate, bool) {
+	g := s.newReadGateForRequest(r)
+	if !g.allowsProjectDiscover(slug) {
+		writeNotFoundItem(w)
+		return nil, false
+	}
+	if _, err := s.hub.Store().GetProject(slug); err != nil {
+		writeNotFoundItem(w)
+		return nil, false
+	}
+	return g, true
+}
+
+// decodeSnapshotBody decodes a sync payload capped at model.MaxSnapshotBytes. An oversized body
+// yields 413 Payload Too Large; malformed JSON yields 400.
+func decodeSnapshotBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	body := http.MaxBytesReader(w, r.Body, model.MaxSnapshotBytes)
+	if err := json.NewDecoder(body).Decode(v); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "snapshot payload exceeds 1 MiB limit")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid snapshot payload: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// writeSyncError maps hub sync failures onto HTTP statuses.
+func writeSyncError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeNotFoundItem(w)
+	case errors.Is(err, store.ErrSnapshotTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "snapshot payload exceeds 1 MiB limit")
+	default:
+		writeError(w, http.StatusInternalServerError, "sync_failed", err.Error())
+	}
+}
+
+// authorizeSync checks that the caller may discover the project and push snapshots to it.
+// Undiscoverable projects get the shared 404; discoverable but non-owned ones get 403.
+func (s *Server) authorizeSync(w http.ResponseWriter, r *http.Request, slug, action string) bool {
+	g := s.newReadGateForRequest(r)
+	if !g.allowsProjectDiscover(slug) {
+		writeNotFoundItem(w)
+		return false
+	}
+	if !g.allowsProject(action, slug) {
+		writeError(w, http.StatusForbidden, "forbidden", "caller may not sync this project")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleSyncRoadmap(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	if !s.authorizeSync(w, r, slug, policy.ActionRoadmapSync) {
+		return
+	}
+	var snap model.RoadmapSnapshot
+	if !decodeSnapshotBody(w, r, &snap) {
+		return
+	}
+	res, err := s.hub.SyncRoadmap(slug, snap)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSyncDocs(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	if !s.authorizeSync(w, r, slug, policy.ActionDocSync) {
+		return
+	}
+	var snap model.DocsSnapshot
+	if !decodeSnapshotBody(w, r, &snap) {
+		return
+	}
+	res, err := s.hub.SyncDocs(slug, snap)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListRoadmap(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	g, ok := s.visibleProject(w, r, slug)
+	if !ok {
+		return
+	}
+	entries, err := s.hub.Index().ListRoadmapEntries(slug)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_roadmap_failed", err.Error())
+		return
+	}
+	out := make([]model.RoadmapEntry, 0, len(entries))
+	for _, e := range entries {
+		if g.itemAllowed(policy.ActionRoadmapRead, slug, e.Visibility, e.AudienceTags) {
+			out = append(out, e)
+		}
+	}
+	hash, syncedAt, err := s.hub.Index().GetSnapshotHash(slug, "roadmap")
+	if err != nil {
+		hash, syncedAt = "", time.Time{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project":      slug,
+		"content_hash": hash,
+		"synced_at":    syncedAt,
+		"entries":      out,
+	})
+}
+
+func (s *Server) handleListDocs(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	g, ok := s.visibleProject(w, r, slug)
+	if !ok {
+		return
+	}
+	docs, err := s.hub.Index().ListProjectDocs(slug)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list_docs_failed", err.Error())
+		return
+	}
+	out := make([]model.DocEntry, 0, len(docs))
+	for _, d := range docs {
+		if !g.itemAllowed(policy.ActionDocRead, slug, d.Visibility, d.AudienceTags) {
+			continue
+		}
+		// The index lists metadata; bodies are fetched per document.
+		d.Body = ""
+		out = append(out, d)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"project": slug, "docs": out})
+}
+
+func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	g, ok := s.visibleProject(w, r, slug)
+	if !ok {
+		return
+	}
+	repoPath := model.NormalizeRepoPath(r.PathValue("path"))
+	doc, err := s.hub.Index().GetProjectDoc(slug, repoPath)
+	if err != nil {
+		writeNotFoundItem(w)
+		return
+	}
+	if !g.itemAllowed(policy.ActionDocRead, slug, doc.Visibility, doc.AudienceTags) {
+		writeNotFoundItem(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, doc)
+}
+
+type materializeRoadmapReq struct {
+	RepoKey string `json:"repo_key"`
+}
+
+// handleMaterializeRoadmap lazily promotes one readable roadmap entry into a kind: roadmap
+// ticket. The first call creates it (201); later calls return the existing ticket (200).
+func (s *Server) handleMaterializeRoadmap(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	var req materializeRoadmapReq
+	if !decodeSnapshotBody(w, r, &req) {
+		return
+	}
+	repoKey := strings.TrimSpace(req.RepoKey)
+	if repoKey == "" {
+		writeError(w, http.StatusBadRequest, "missing_repo_key", "repo_key is required")
+		return
+	}
+	g, ok := s.visibleProject(w, r, slug)
+	if !ok {
+		return
+	}
+	entry, err := s.hub.Index().GetRoadmapEntry(slug, repoKey)
+	if err != nil {
+		writeNotFoundItem(w)
+		return
+	}
+	if !g.itemAllowed(policy.ActionRoadmapRead, slug, entry.Visibility, entry.AudienceTags) {
+		writeNotFoundItem(w)
+		return
+	}
+	t, created, err := s.hub.MaterializeRoadmapEntry(hub.MaterializeRoadmapInput{Project: slug, RepoKey: repoKey, Actor: actor})
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, map[string]any{"ticket": t, "created": created})
+}

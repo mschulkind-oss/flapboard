@@ -289,6 +289,12 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
 	s.mux.Handle("GET /v1/events", s.requireAuth(http.HandlerFunc(s.handleEvents)))
 	s.mux.Handle("POST /v1/admin/reindex", s.requireAuth(http.HandlerFunc(s.handleReindex)))
+	s.mux.Handle("POST /v1/projects/{slug}/roadmap/sync", s.requireAuth(http.HandlerFunc(s.handleSyncRoadmap)))
+	s.mux.Handle("GET /v1/projects/{slug}/roadmap", s.requireAuth(http.HandlerFunc(s.handleListRoadmap)))
+	s.mux.Handle("POST /v1/projects/{slug}/roadmap/materialize", s.requireAuth(http.HandlerFunc(s.handleMaterializeRoadmap)))
+	s.mux.Handle("POST /v1/projects/{slug}/docs/sync", s.requireAuth(http.HandlerFunc(s.handleSyncDocs)))
+	s.mux.Handle("GET /v1/projects/{slug}/docs", s.requireAuth(http.HandlerFunc(s.handleListDocs)))
+	s.mux.Handle("GET /v1/projects/{slug}/docs/{path...}", s.requireAuth(http.HandlerFunc(s.handleGetDoc)))
 
 	// Embedded read-only Web UI (enabled by default).
 	if !s.opts.DisableWebUI {
