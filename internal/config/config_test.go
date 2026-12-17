@@ -992,6 +992,8 @@ func TestNormalizeBridgesRejectsInvalidConfig(t *testing.T) {
 		"missing remote host":   func(b *BridgeConfig) { b.RemoteURL = "https://" },
 		"bad name":              func(b *BridgeConfig) { b.Name = "Bad Name" },
 		"empty project map key": func(b *BridgeConfig) { b.ProjectMap = map[string]string{"": "x"} },
+		"bad poll_interval":     func(b *BridgeConfig) { b.PollInterval = "soon" },
+		"zero poll_interval":    func(b *BridgeConfig) { b.PollInterval = "0s" },
 	}
 	for label, mutate := range cases {
 		b := valid()
@@ -1049,5 +1051,26 @@ bridges:
 	}
 	if _, err := Load(cfgPath); err == nil {
 		t.Fatal("Load with empty bridge projects = nil error, want rejection")
+	}
+}
+
+func TestBridgeEffectivePollIntervalDefaultsAndParses(t *testing.T) {
+	got, err := NormalizeBridges([]BridgeConfig{
+		{Name: "fast", RemoteURL: "https://fast.example.net", Projects: []string{"demo"}, PollInterval: " 5s "},
+		{Name: "plain", RemoteURL: "https://plain.example.net", Projects: []string{"demo"}},
+	}, "/cfg")
+	if err != nil {
+		t.Fatalf("NormalizeBridges: %v", err)
+	}
+	fast, err := got[0].EffectivePollInterval()
+	if err != nil || fast != 5*time.Second {
+		t.Fatalf("fast interval = %v, %v; want 5s", fast, err)
+	}
+	plain, err := got[1].EffectivePollInterval()
+	if err != nil || plain != 60*time.Second || DefaultBridgePollInterval != 60*time.Second {
+		t.Fatalf("default interval = %v, %v; want 60s", plain, err)
+	}
+	if _, err := (BridgeConfig{Name: "x", PollInterval: "-1s"}).EffectivePollInterval(); err == nil {
+		t.Fatal("negative poll_interval must be rejected")
 	}
 }

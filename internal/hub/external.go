@@ -231,14 +231,17 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 
 // ExternalCommentInput describes an inbound comment mirrored from an external tracker.
 type ExternalCommentInput struct {
-	Actor          string
-	Author         string
-	Body           string
-	ExternalID     string
-	ExternalURL    string
-	Provenance     string
-	Trust          string
-	Sensitivity    string
+	Actor       string
+	Author      string
+	Body        string
+	ExternalID  string
+	ExternalURL string
+	Provenance  string
+	Trust       string
+	Sensitivity string
+	// Visibility is the comment tier ("public" or "internal"). Empty defaults to
+	// public so existing GitHub callers are unchanged.
+	Visibility     string
 	SourceRef      string
 	LifecycleState string
 	CreatedAt      time.Time
@@ -269,6 +272,10 @@ func (h *Hub) ImportExternalComment(ticketID string, in ExternalCommentInput) (m
 	if author == "" {
 		author = in.Actor
 	}
+	visibility := strings.ToLower(strings.TrimSpace(in.Visibility))
+	if visibility == "" {
+		visibility = model.VisibilityPublic
+	}
 	trust := in.Trust
 	if trust == "" && in.Provenance != "" {
 		trust = model.DefaultTrustForProvenance(in.Provenance)
@@ -282,7 +289,7 @@ func (h *Hub) ImportExternalComment(ticketID string, in ExternalCommentInput) (m
 		Author:         author,
 		Body:           in.Body,
 		CreatedAt:      in.CreatedAt,
-		Visibility:     model.VisibilityPublic,
+		Visibility:     visibility,
 		ExternalState:  "published",
 		ExternalID:     in.ExternalID,
 		ExternalURL:    in.ExternalURL,

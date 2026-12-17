@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,17 +18,31 @@ import (
 )
 
 type fakeBridgeTransport struct {
+	mu      sync.Mutex
 	syncs   []model.BridgeSyncPayload
 	exports map[string]model.BridgeSyncPayload
 	err     error
 }
 
 func (f *fakeBridgeTransport) Sync(_ context.Context, _ config.BridgeConfig, p model.BridgeSyncPayload) (model.BridgeApplyResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.err != nil {
 		return model.BridgeApplyResult{}, f.err
 	}
 	f.syncs = append(f.syncs, p)
 	return model.BridgeApplyResult{}, nil
+}
+
+// lastSyncTickets reports how many tickets the most recent Sync carried; safe to
+// call from any goroutine. Each sync exports the full allowlisted set.
+func (f *fakeBridgeTransport) lastSyncTickets() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.syncs) == 0 {
+		return 0
+	}
+	return len(f.syncs[len(f.syncs)-1].Tickets)
 }
 
 func (f *fakeBridgeTransport) Export(_ context.Context, _ config.BridgeConfig, project string, _ time.Time) (model.BridgeSyncPayload, error) {
@@ -381,3 +396,94 @@ func TestHTTPBridgeTransportAuthAndRoutes(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// inboundCommentPayload is a remote ticket carrying one comment per visibility tier.
+func inboundCommentPayload(ticketVis string) model.BridgeSyncPayload {
+	cs := func(id, vis string) model.BridgeCommentPayload {
+		return model.BridgeCommentPayload{RemoteID: id, Author: "bob", Body: "body " + id, Visibility: vis}
+	}
+	return model.BridgeSyncPayload{Bridge: "peer", Tickets: []model.BridgeTicketPayload{{
+		RemoteID: "TILLR-9", Project: "proj", Kind: "bug", Title: "Remote", Visibility: ticketVis,
+		Comments: []model.BridgeCommentPayload{
+			cs("c-public", "public"),
+			cs("c-internal", "internal"),
+			cs("c-empty", ""),
+			cs("c-private", "private"),
+			cs("c-unknown", "secret"),
+		},
+	}}}
+}
+
+func importedCommentVisibility(t *testing.T, h *Hub) map[string]string {
+	t.Helper()
+	tk, err := h.index.FindTicketByExternalRef("bridge:peer", "proj/TILLR-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, comments, err := h.GetTicket(tk.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, c := range comments {
+		if strings.HasPrefix(c.ExternalID, "bridge:peer:") {
+			out[c.ExternalID[strings.LastIndex(c.ExternalID, "/")+1:]] = c.Visibility
+		}
+	}
+	return out
+}
+
+func TestBridgeCrossTrustInboundCommentsPublicOnly(t *testing.T) {
+	h, _, _ := newBridgeTestHub(t, model.BridgeTrustCross, model.BridgeDirectionPull, bridgePublicVis, nil)
+	res, err := h.ApplyBridgePayload("peer", inboundCommentPayload(model.VisibilityPublic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := importedCommentVisibility(t, h)
+	if len(got) != 1 || got["c-public"] != model.VisibilityPublic {
+		t.Fatalf("cross_trust imported = %v, want only c-public as public", got)
+	}
+	if res.CommentsAdded != 1 || res.Skipped != 4 {
+		t.Fatalf("result = %+v, want CommentsAdded=1 Skipped=4", res)
+	}
+}
+
+func TestBridgeSameTrustInboundCommentsPreserveInternal(t *testing.T) {
+	h, _, _ := newBridgeTestHub(t, model.BridgeTrustSame, model.BridgeDirectionPull, []string{model.VisibilityPublic, model.VisibilityPeers}, nil)
+	res, err := h.ApplyBridgePayload("peer", inboundCommentPayload(model.VisibilityPublic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := importedCommentVisibility(t, h)
+	want := map[string]string{
+		"c-public":   model.VisibilityPublic,
+		"c-internal": model.VisibilityInternal,
+		"c-empty":    model.VisibilityInternal,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("same_trust imported = %v, want %v", got, want)
+	}
+	for id, vis := range want {
+		if got[id] != vis {
+			t.Fatalf("comment %s visibility = %q, want %q", id, got[id], vis)
+		}
+	}
+	if res.CommentsAdded != 3 || res.Skipped != 2 {
+		t.Fatalf("result = %+v, want CommentsAdded=3 Skipped=2", res)
+	}
+}
+
+func TestBridgeCommentEligibleSkipsPrivateSensitivity(t *testing.T) {
+	c := model.Comment{Body: "x", Visibility: model.VisibilityInternal, Sensitivity: model.SensitivityPrivate}
+	if bridgeCommentEligible(model.BridgeTrustSame, c, time.Time{}) {
+		t.Fatal("private-sensitivity internal comment must not leave on same_trust")
+	}
+	c.Visibility = model.VisibilityPublic
+	if bridgeCommentEligible(model.BridgeTrustCross, c, time.Time{}) {
+		t.Fatal("private-sensitivity public comment must not leave on cross_trust")
+	}
+	c.Sensitivity = model.SensitivityPublic
+	if !bridgeCommentEligible(model.BridgeTrustCross, c, time.Time{}) {
+		t.Fatal("public comment without private sensitivity must remain eligible")
+	}
+}

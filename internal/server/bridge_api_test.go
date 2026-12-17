@@ -374,3 +374,79 @@ func TestOutboxRendersBridgeCardsHostAdminOnly(t *testing.T) {
 		t.Fatal("consumer /outbox must not render bridge approve/reject forms")
 	}
 }
+
+// pushInternalCommentAcrossHubs sends one ticket with an internal comment from a
+// same_trust sender (A) to a receiver (B) whose local trust_mode is receiverTrust,
+// and returns the comments B stored on the received ticket.
+func pushInternalCommentAcrossHubs(t *testing.T, receiverTrust string) []model.Comment {
+	t.Helper()
+	const peerTok = "fb_bridge_comments"
+	bridge := func(remote, trust string) []config.BridgeConfig {
+		return []config.BridgeConfig{{
+			Name:         "link",
+			RemoteURL:    remote,
+			Token:        peerTok,
+			Direction:    model.BridgeDirectionPush,
+			TrustMode:    trust,
+			Projects:     []string{"demo"},
+			Visibilities: []string{model.VisibilityPublic, model.VisibilityInternal},
+		}}
+	}
+	_, tsB, hB := newBridgeTestServer(t, []config.TokenEntry{
+		{Name: "a", Value: peerTok, Kind: "bridge", Project: "demo"},
+	}, nil, bridge("http://unused.invalid", receiverTrust))
+	adoptBridgeProjects(t, hB, "demo")
+
+	_, _, hA := newBridgeTestServer(t, nil, nil, bridge(tsB.URL, model.BridgeTrustSame))
+	adoptBridgeProjects(t, hA, "demo")
+	hA.SetBridgeTransport(&hub.HTTPBridgeTransport{Client: tsB.Client()})
+	tk, _, err := hA.CreateTicket(hub.CreateTicketInput{Project: "demo", Kind: "task", Title: "Commented", Actor: "alice"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	if _, _, _, err := hA.AddComment(tk.ID, hub.AddCommentInput{Body: "internal note", Actor: "alice", Visibility: model.VisibilityInternal}); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	if _, err := hA.BridgeSync(context.Background(), "link"); err != nil {
+		t.Fatalf("BridgeSync: %v", err)
+	}
+
+	tickets, err := hB.ListTickets(index.ListFilter{Projects: []string{"demo"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range tickets {
+		if !strings.Contains(rt.Title, "Commented") {
+			continue
+		}
+		_, comments, err := hB.GetTicket(rt.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return comments
+	}
+	t.Fatalf("received ticket not found; tickets=%d", len(tickets))
+	return nil
+}
+
+func TestBridgeAPICrossTrustReceiverSkipsInternalComment(t *testing.T) {
+	comments := pushInternalCommentAcrossHubs(t, model.BridgeTrustCross)
+	for _, c := range comments {
+		if strings.Contains(c.Body, "internal note") {
+			t.Fatalf("cross_trust receiver admitted internal comment: %+v", c)
+		}
+	}
+}
+
+func TestBridgeAPISameTrustReceiverKeepsInternalComment(t *testing.T) {
+	comments := pushInternalCommentAcrossHubs(t, model.BridgeTrustSame)
+	for _, c := range comments {
+		if strings.Contains(c.Body, "internal note") {
+			if c.Visibility != model.VisibilityInternal {
+				t.Fatalf("imported comment visibility = %q, want internal", c.Visibility)
+			}
+			return
+		}
+	}
+	t.Fatalf("same_trust receiver dropped internal comment; comments=%+v", comments)
+}

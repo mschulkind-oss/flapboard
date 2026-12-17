@@ -229,6 +229,25 @@ func bridgeCommentVisibility(v string) string {
 	return v
 }
 
+// bridgeInboundCommentVisibility applies the local trust policy to an inbound
+// comment tier. cross_trust admits only explicit public comments; same_trust
+// admits public and internal (empty means internal and stays internal). Private,
+// unknown, and other tiers are rejected. ok=false means skip.
+func bridgeInboundCommentVisibility(trust, v string) (string, bool) {
+	vis := bridgeCommentVisibility(v)
+	if trust == model.BridgeTrustSame {
+		switch vis {
+		case model.VisibilityPublic, model.VisibilityInternal:
+			return vis, true
+		}
+		return "", false
+	}
+	if strings.TrimSpace(v) != "" && vis == model.VisibilityPublic {
+		return vis, true
+	}
+	return "", false
+}
+
 // bridgeCommentEligible decides whether a local comment may leave on the bridge.
 // cross_trust sends only public comments; same_trust also sends internal ones.
 // Bridge-imported comments and unsent GitHub drafts never leave.
@@ -237,6 +256,9 @@ func bridgeCommentEligible(trust string, c model.Comment, since time.Time) bool 
 		return false
 	}
 	if c.ExternalState == "pending_approval" || c.ExternalState == "rejected" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Sensitivity), model.SensitivityPrivate) {
 		return false
 	}
 	if !since.IsZero() && !c.CreatedAt.After(since) {
@@ -464,9 +486,22 @@ func (h *Hub) ApplyBridgePayload(name string, payload model.BridgeSyncPayload) (
 
 // applyBridgeComments imports comments onto ticketID, deduplicated by a per-bridge
 // ExternalID so repeated syncs are idempotent.
+// The receiving hub's own trust_mode decides which tiers may land; the sender's
+// claimed trust is never consulted.
 func (h *Hub) applyBridgeComments(ticketID, name, actor, remoteTicketID, trust, lifecycle string, comments []model.BridgeCommentPayload, res *model.BridgeApplyResult) {
+	// The local bridge's trust_mode (not the derived trust level) gates visibility.
+	// An unresolvable bridge fails closed to cross_trust.
+	mode := model.BridgeTrustCross
+	if b, err := h.findBridge(name); err == nil {
+		mode = bridgeTrustMode(b)
+	}
 	for _, c := range comments {
 		if strings.TrimSpace(c.Body) == "" || c.RemoteID == "" {
+			continue
+		}
+		vis, ok := bridgeInboundCommentVisibility(mode, c.Visibility)
+		if !ok {
+			res.Skipped++
 			continue
 		}
 		_, created, err := h.ImportExternalComment(ticketID, ExternalCommentInput{
@@ -476,6 +511,7 @@ func (h *Hub) applyBridgeComments(ticketID, name, actor, remoteTicketID, trust, 
 			ExternalID:     bridgeAdapterPrefix + name + ":" + remoteTicketID + "/" + c.RemoteID,
 			Provenance:     bridgeAdapterPrefix + name,
 			Trust:          trust,
+			Visibility:     vis,
 			LifecycleState: lifecycle,
 			CreatedAt:      c.CreatedAt,
 		})

@@ -509,6 +509,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		go watchStoreReadOnly(ctx, cfg.StoreDir, h, logger)
 	}
 	startGitHubSyncFor(ctx, srv, h, *readOnly, githubsync.ExecRunner{}, stderr)
+	startBridgeSync(ctx, h, *readOnly, stderr)
 
 	for _, ln := range listeners {
 		_, _ = fmt.Fprintf(stdout, "flapboard listening on http://%s (store=%s, web_ui=%v, dev=%v)\n",
@@ -813,6 +814,21 @@ func cmdGithubSet(enable bool, args []string, stdout, stderr io.Writer) error {
 // enabled under --read-only. It reports whether sync was started.
 func startGitHubSync(ctx context.Context, h *hub.Hub, readOnly bool, runner githubsync.Runner, stderr io.Writer) bool {
 	return startGitHubSyncFor(ctx, nil, h, readOnly, runner, stderr)
+}
+
+// startBridgeSync runs the daemon's bridge auto-sync loop in the background. It
+// is skipped under --read-only, matching the GitHub sync gate.
+func startBridgeSync(ctx context.Context, h *hub.Hub, readOnly bool, stderr io.Writer) bool {
+	if readOnly {
+		return false
+	}
+	cfg := h.Config()
+	if cfg == nil || len(cfg.Bridges) == 0 {
+		return false
+	}
+	logger := log.New(stderr, "bridge-sync: ", log.LstdFlags)
+	go h.NewBridgeSyncer(logger).Run(ctx)
+	return true
 }
 
 // startGitHubSyncFor is startGitHubSync plus, when srv is non-nil, wiring of the

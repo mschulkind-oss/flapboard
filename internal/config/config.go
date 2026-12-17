@@ -53,6 +53,7 @@ type Config struct {
 const (
 	DefaultGitHubOrgDiscoveryInterval = 15 * time.Minute
 	DefaultGitHubOrgPollInterval      = 60 * time.Second
+	DefaultBridgePollInterval         = 60 * time.Second
 )
 
 var githubOrgNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
@@ -1450,6 +1451,24 @@ type BridgeConfig struct {
 	ProjectMap   map[string]string `yaml:"project_map,omitempty"`
 	Visibilities []string          `yaml:"visibilities,omitempty"`
 	Tags         []string          `yaml:"tags,omitempty"`
+	// PollInterval is the optional auto-sync period (Go duration, default 60s).
+	PollInterval string `yaml:"poll_interval,omitempty"`
+}
+
+// EffectivePollInterval returns the parsed bridge auto-sync interval (default 60s).
+func (b BridgeConfig) EffectivePollInterval() (time.Duration, error) {
+	raw := strings.TrimSpace(b.PollInterval)
+	if raw == "" {
+		return DefaultBridgePollInterval, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("bridge %q: invalid poll_interval %q: %w", b.Name, b.PollInterval, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("bridge %q: poll_interval must be positive (got %s)", b.Name, d)
+	}
+	return d, nil
 }
 
 var bridgeNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -1533,6 +1552,13 @@ func NormalizeBridges(in []BridgeConfig, cfgDir string) ([]BridgeConfig, error) 
 			}
 		}
 
+		pollInterval := strings.TrimSpace(b.PollInterval)
+		if pollInterval != "" {
+			if _, err := (BridgeConfig{Name: name, PollInterval: pollInterval}).EffectivePollInterval(); err != nil {
+				return nil, err
+			}
+		}
+
 		tokenFile := strings.TrimSpace(b.TokenFile)
 		if tokenFile != "" && !filepath.IsAbs(tokenFile) {
 			tokenFile = filepath.Join(cfgDir, tokenFile)
@@ -1549,6 +1575,7 @@ func NormalizeBridges(in []BridgeConfig, cfgDir string) ([]BridgeConfig, error) 
 			ProjectMap:   projectMap,
 			Visibilities: visibilities,
 			Tags:         lowerTrimList(b.Tags),
+			PollInterval: pollInterval,
 		})
 	}
 	return out, nil
