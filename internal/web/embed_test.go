@@ -506,6 +506,123 @@ func TestOutboxTemplatesAndReadOnly(t *testing.T) {
 	}
 }
 
+func TestOutboxDenseGateSummaryAndTables(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	gh := model.Ticket{
+		ID:          "FLAP-10",
+		Slug:        "gh-sync-issue",
+		Project:     "flapboard",
+		Kind:        "bug",
+		Title:       "Sync issue with GitHub",
+		Status:      "open",
+		Reporter:    "project:flapboard/agent",
+		Provenance:  "github",
+		CreatedAt:   now,
+		ExternalRef: &model.ExternalRef{Adapter: "github", Key: "acme/flapboard#42", Kind: "issue", URL: "https://github.com/acme/flapboard/issues/42"},
+	}
+	comment := model.Comment{
+		ID:            "c1",
+		TicketID:      "FLAP-10",
+		Author:        "project:flapboard/agent",
+		Body:          "Draft reply",
+		Visibility:    model.VisibilityPublic,
+		ExternalState: model.ExternalStatePendingApproval,
+		CreatedAt:     now,
+	}
+	bridge := model.BridgeOutboxItem{ID: "bo-1", Bridge: "acme-bridge", Direction: model.BridgeDirectionPush, Status: "held", CreatedAt: now}
+	data := OutboxData{
+		Sidebar:            SidebarData{OutboxActive: true, OutboxCount: 4},
+		HumanAuthenticated: true,
+		Items: []OutboxItem{{
+			Ticket:      gh,
+			DisplayID:   gh.DisplayID(),
+			Comment:     comment,
+			BodyHTML:    "<p>Draft reply</p>",
+			ExternalKey: "acme/flapboard#42",
+			ExternalURL: "https://github.com/acme/flapboard/issues/42",
+		}},
+		QuarantinedItems:   []OutboxGateTicket{{Ticket: gh, DisplayID: gh.DisplayID(), ExternalKey: "acme/flapboard#42"}},
+		BuildApprovalItems: []OutboxGateTicket{{Ticket: gh, DisplayID: gh.DisplayID()}},
+		BridgeOutboxItems:  []OutboxBridgeItem{{Item: bridge, LocalProjects: []string{"flapboard"}, TicketCount: 1}},
+		PRActions: []PRActionCard{{
+			ID: "pra-1", Type: "reply", Status: model.PRActionPendingApproval, Body: "Review body",
+			DisplayID: gh.DisplayID(), TicketTitle: gh.Title, Pending: true, Redirect: "/outbox",
+		}},
+	}
+
+	rw := NewRenderer(false, "")
+	ro := NewRenderer(false, "", WithReadOnly(true))
+
+	// Writable render: sidebar, summary band, dense tables, POST actions.
+	writable := renderToString(t, func(b *bytes.Buffer) error { return rw.RenderOutbox(b, data) })
+	for _, want := range []string{
+		`Roadmap &amp; Docs`,
+		`Sidings`,
+		`band-pair-wide`,
+		`aria-label="6-Gate Summary"`,
+		`>GATE<`, `>PENDING<`, `>JUMP<`,
+		`aria-label="Session and safety"`,
+		`>SESSION<`, `>STATE<`, `>HOST COMMAND<`,
+		`dense-table outbox-table`,
+		`>REPORTER<`, `>PROVENANCE<`, `>AUTHOR<`,
+		`/ui/outbox/tickets/FLAP-10-gh-sync-issue/admit`,
+		`/ui/outbox/FLAP-10-gh-sync-issue/c1/approve`,
+		`/ui/outbox/pr-actions/pra-1/approve`,
+		`/ui/outbox/bridge/bo-1/approve`,
+	} {
+		if !strings.Contains(writable, want) {
+			t.Errorf("writable outbox missing %q", want)
+		}
+	}
+	if strings.Contains(writable, "Read-only mode:") {
+		t.Errorf("writable outbox should not show read-only notice")
+	}
+	for _, banned := range []string{"Reporter · Provenance", "Author · c1", "QUARANTINED", "AWAITING BUILD APPROVAL"} {
+		if strings.Contains(writable, banned) {
+			t.Errorf("writable outbox contains metadata soup or constant badge %q", banned)
+		}
+	}
+
+	// Unavailable sources render an honest "no data" marker in the summary band.
+	unavailable := data
+	unavailable.TicketsUnavailable = true
+	unavailable.PRActionsUnavailable = true
+	unavailable.BridgeUnavailable = true
+	unavailable.ProposalsUnavailable = true
+	unavailable.CommentsUnavailable = true
+	noData := renderToString(t, func(b *bytes.Buffer) error { return rw.RenderOutbox(b, unavailable) })
+	if got := strings.Count(noData, `val-nodata">no data</span>`); got < 6 {
+		t.Errorf("unavailable outbox rendered %d `no data` markers, want 6", got)
+	}
+	if !strings.Contains(noData, `>Locked<`) && !strings.Contains(noData, `>Unlocked<`) {
+		t.Errorf("session panel missing auth state")
+	}
+
+	// Read-only render: POST controls disabled and read-only notice shown.
+	readOnly := renderToString(t, func(b *bytes.Buffer) error { return ro.RenderOutbox(b, data) })
+	for _, want := range []string{
+		`Read-only mode:`,
+		`--read-only`,
+		`class="btn btn-approve" disabled`,
+		`class="btn btn-muted btn-reject" disabled`,
+	} {
+		if !strings.Contains(readOnly, want) {
+			t.Errorf("read-only outbox missing %q", want)
+		}
+	}
+
+	// Unauthenticated (v2 consumer) render: no host-only approval forms.
+	consumer := data
+	consumer.HumanAuthenticated = false
+	consumerHTML := renderToString(t, func(b *bytes.Buffer) error { return rw.RenderOutbox(b, consumer) })
+	if !strings.Contains(consumerHTML, `Human approval locked:`) {
+		t.Errorf("consumer outbox missing locked-session notice")
+	}
+	if strings.Contains(consumerHTML, `/ui/outbox/bridge/bo-1/approve`) {
+		t.Errorf("consumer outbox must not expose bridge approve form")
+	}
+}
+
 func TestRenderExternalAndTicketUpstreamHappyPath(t *testing.T) {
 	rw := NewRenderer(false, "")
 	ro := NewRenderer(false, "", WithReadOnly(true))
