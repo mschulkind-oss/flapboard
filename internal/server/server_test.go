@@ -25,6 +25,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 	ghsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 )
@@ -4872,5 +4873,308 @@ func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
 	}
 	if status, body := get(probeTS.URL + "/feedback"); status != http.StatusOK || !strings.HasSuffix(body, "|no data") {
 		t.Fatalf("degraded feedback = %d %q, want page-level summary unavailability", status, body)
+	}
+}
+
+// webGet issues a GET with optional cookie and trusted-proxy scope headers and returns status and body.
+func webGet(t *testing.T, ts *httptest.Server, path, cookie, scope string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+	if err != nil {
+		t.Fatalf("NewRequest %s: %v", path, err)
+	}
+	if cookie != "" {
+		req.AddCookie(&http.Cookie{Name: "flapboard_web_token", Value: cookie})
+	}
+	if scope != "" {
+		req.Header.Set("X-Scope-Project", scope)
+	}
+	client := ts.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(raw)
+}
+
+// TestWebPolicyWiringHidesDeniedTicketsAndScope exercises the Board, Ticket Detail, and Roadmap
+// routes under a project-scoped login cookie, a trusted-proxy scope header, and the local viewer.
+func TestWebPolicyWiringHidesDeniedTicketsAndScope(t *testing.T) {
+	ts, srv, h := newPolicyTestServer(t, true)
+
+	alphaTk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "ALPHA visible probe", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket(alpha): %v", err)
+	}
+	betaTk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "task", Title: "BETA hidden probe", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket(beta): %v", err)
+	}
+	// A ticket moved from alpha into beta leaves its alpha ID behind as a moved-from alias.
+	movedTk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "MOVED probe", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket(moved): %v", err)
+	}
+	if _, _, err := h.MoveTicket(movedTk.ID, hub.MoveTicketInput{TargetProject: "beta", Actor: "test"}); err != nil {
+		t.Fatalf("MoveTicket: %v", err)
+	}
+
+	const scopedCookie = "tok-alpha" // alpha-agent token, project alpha only
+
+	// Ticket Detail: an allowed ticket renders; a hidden ticket shares the uniform 404.
+	if code, body := webGet(t, ts, "/tickets/"+alphaTk.ID, scopedCookie, ""); code != http.StatusOK || !strings.Contains(body, "ALPHA visible probe") {
+		t.Fatalf("scoped GET own ticket = %d, want 200 with title", code)
+	}
+	hiddenCode, hiddenBody := webGet(t, ts, "/tickets/"+betaTk.ID, scopedCookie, "")
+	missingCode, missingBody := webGet(t, ts, "/tickets/ALPHA-999999", scopedCookie, "")
+	if hiddenCode != http.StatusNotFound || missingCode != http.StatusNotFound {
+		t.Fatalf("hidden ticket = %d, missing = %d, want both 404", hiddenCode, missingCode)
+	}
+	if strings.Contains(hiddenBody, "BETA hidden probe") || strings.Contains(hiddenBody, "beta") {
+		t.Fatalf("hidden ticket 404 body leaks ticket or project: %q", hiddenBody)
+	}
+	if hiddenBody != missingBody {
+		t.Fatalf("hidden and missing 404 bodies differ: %q vs %q", hiddenBody, missingBody)
+	}
+
+	// The moved-from alpha alias resolves to a beta ticket the reader cannot see: uniform 404.
+	if code, body := webGet(t, ts, "/tickets/"+movedTk.ID, scopedCookie, ""); code != http.StatusNotFound || strings.Contains(body, "MOVED probe") {
+		t.Fatalf("moved-from alias GET = %d, want uniform 404 without title", code)
+	}
+
+	// Board: the scoped reader sees only alpha rows and never the beta title or project.
+	if code, body := webGet(t, ts, "/", scopedCookie, ""); code != http.StatusOK || strings.Contains(body, "BETA hidden probe") || !strings.Contains(body, "ALPHA visible probe") {
+		t.Fatalf("scoped board = %d, want alpha rows only", code)
+	}
+	if _, body := webGet(t, ts, "/?project=beta", scopedCookie, ""); strings.Contains(body, "BETA hidden probe") {
+		t.Fatalf("scoped board filtered to hidden project leaks beta title")
+	}
+
+	// Roadmap: a hidden project is 404 for the named route and absent from the aggregate page.
+	if code, _ := webGet(t, ts, "/projects/beta/roadmap", scopedCookie, ""); code != http.StatusNotFound {
+		t.Fatalf("scoped GET hidden project roadmap = %d, want 404", code)
+	}
+
+	// Trusted-proxy X-Scope-Project cannot widen an anonymous or scoped reader beyond its scope.
+	if code, body := webGet(t, ts, "/tickets/"+betaTk.ID, "", "alpha"); code != http.StatusNotFound || strings.Contains(body, "BETA hidden probe") {
+		t.Fatalf("trusted scope alpha reading beta ticket = %d, want 404", code)
+	}
+	if code, body := webGet(t, ts, "/tickets/"+alphaTk.ID, "", "beta"); code != http.StatusNotFound || strings.Contains(body, "ALPHA visible probe") {
+		t.Fatalf("trusted scope beta reading alpha ticket = %d, want 404", code)
+	}
+	if code, body := webGet(t, ts, "/", "", "alpha"); code != http.StatusOK || !strings.Contains(body, "ALPHA visible probe") || strings.Contains(body, "BETA hidden probe") {
+		t.Fatalf("trusted scope alpha board = %d, want alpha rows only", code)
+	}
+	if code, _ := webGet(t, ts, "/projects/beta/roadmap", "", "alpha"); code != http.StatusNotFound {
+		t.Fatalf("trusted scope alpha hidden roadmap = %d, want 404", code)
+	}
+
+	// Local viewer (no cookie, no scope header, web auth disabled) keeps full access.
+	if code, body := webGet(t, ts, "/tickets/"+betaTk.ID, "", ""); code != http.StatusOK || !strings.Contains(body, "BETA hidden probe") {
+		t.Fatalf("local viewer GET beta ticket = %d, want 200", code)
+	}
+
+	// A verified host-human session remains a HumanPrincipal and evaluates attribute-based rules;
+	// ordinary tasks stay readable while the explicitly forbidden beta bug is uniformly hidden.
+	betaBug, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "bug", Title: "BETA human-forbidden bug", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket(beta bug): %v", err)
+	}
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "human-beta-no-bugs", Projects: []string{"beta"}, Actions: []string{policy.ActionTicketRead}, Kinds: []string{"bug"}, Effect: "forbid",
+	})
+	human := mintHumanSessionClient(t, ts, srv)
+	getHuman := func(path string) (int, string) {
+		t.Helper()
+		resp, err := human.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("human GET %s: %v", path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read human GET %s: %v", path, err)
+		}
+		return resp.StatusCode, string(raw)
+	}
+	if code, body := getHuman("/tickets/" + betaTk.ID); code != http.StatusOK || !strings.Contains(body, "BETA hidden probe") {
+		t.Fatalf("human GET beta task = %d, want authorized 200", code)
+	}
+	if code, body := getHuman("/tickets/" + betaBug.ID); code != http.StatusNotFound || strings.Contains(body, "BETA human-forbidden bug") {
+		t.Fatalf("human GET forbidden beta bug = %d, want uniform 404", code)
+	}
+}
+
+// TestWebPolicyLoginCookieStaysScoped signs in through POST /login with a narrow scoped token and
+// proves the resulting cookie reads Board, Ticket Detail, and Roadmap under that token's scope only.
+func TestWebPolicyLoginCookieStaysScoped(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir:      filepath.Join(dir, "store"),
+		DBPath:        filepath.Join(dir, "flapboard.db"),
+		AllowProjects: []string{"alpha", "beta"},
+		Tokens:        []config.TokenEntry{{Name: "alpha-agent", Value: "tok-alpha", Project: "alpha"}},
+		WebAuth:       config.WebAuthConfig{Enabled: true, CookieName: "flapboard_web_token"},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	for _, slug := range []string{"alpha", "beta"} {
+		if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: slug, Actor: "test"}); err != nil {
+			t.Fatalf("AdoptProject(%s): %v", slug, err)
+		}
+	}
+	betaTk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "task", Title: "LOGIN beta probe", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket(beta): %v", err)
+	}
+	srv, err := New(h, Options{HeartbeatInterval: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	client := noRedirectClient(ts.Client())
+	resp, err := client.PostForm(ts.URL+"/login", url.Values{"token": {"tok-alpha"}, "next": {"/"}})
+	if err != nil {
+		t.Fatalf("POST /login: %v", err)
+	}
+	_ = resp.Body.Close()
+	var cookie string
+	for _, c := range resp.Cookies() {
+		if c.Name == "flapboard_web_token" {
+			cookie = c.Value
+		}
+	}
+	if cookie == "" {
+		t.Fatalf("POST /login set no session cookie (status %d)", resp.StatusCode)
+	}
+	if code, body := webGet(t, ts, "/tickets/"+betaTk.ID, cookie, ""); code != http.StatusNotFound || strings.Contains(body, "LOGIN beta probe") {
+		t.Fatalf("login-scoped beta ticket = %d, want uniform 404", code)
+	}
+	if code, body := webGet(t, ts, "/", cookie, ""); code != http.StatusOK || strings.Contains(body, "LOGIN beta probe") {
+		t.Fatalf("login-scoped board = %d and leaks beta ticket", code)
+	}
+	if code, _ := webGet(t, ts, "/roadmap", cookie, ""); code != http.StatusOK {
+		t.Fatalf("login-scoped /roadmap = %d, want 200", code)
+	}
+	if code, _ := webGet(t, ts, "/projects/beta/roadmap", cookie, ""); code != http.StatusNotFound {
+		t.Fatalf("login-scoped beta roadmap = %d, want 404", code)
+	}
+}
+
+// TestWebSidebarCountsExcludeUnreadableProjects proves the Board sidebar counts never include a
+// discoverable project whose ticket:read is forbidden for the reader, even though it stays listed.
+func TestWebSidebarCountsExcludeUnreadableProjects(t *testing.T) {
+	ts, srv, h := newPolicyTestServer(t, true)
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "SIDE alpha", Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket(alpha): %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "task", Title: "SIDE beta", Actor: "test"}); err != nil {
+			t.Fatalf("CreateTicket(beta): %v", err)
+		}
+	}
+	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
+		p.Policy.Rules = append(p.Policy.Rules, model.PolicyRule{ID: "beta-no-read", Actions: []string{policy.ActionTicketRead}, Effect: "forbid", Reason: "test"})
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject(beta): %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	gate := srv.newWebReadGateForRequest(req)
+	sb, _ := srv.buildUnifiedSidebarFor(req, "", gate, srv.newWebAggregates(gate))
+	var sawBeta bool
+	for _, p := range sb.AdoptedProjects {
+		if p.Slug == "beta" {
+			sawBeta = true
+		}
+		if p.Slug == "beta" && (p.TotalCount != 0 || p.OpenCount != 0) {
+			t.Fatalf("beta sidebar counts = open %d total %d, want 0/0 for unreadable project", p.OpenCount, p.TotalCount)
+		}
+	}
+	if !sawBeta {
+		t.Fatalf("discoverable beta project missing from sidebar")
+	}
+	if sb.AllTotalCount != 1 {
+		t.Fatalf("AllTotalCount = %d, want 1 (alpha only)", sb.AllTotalCount)
+	}
+
+	// A discoverable project denied ticket:read is still in project navigation, but selecting it
+	// must render exactly like a nonexistent project and disclose none of its project detail.
+	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
+		p.DisplayName = "BETA PRIVATE DISPLAY"
+		p.Description = "BETA PRIVATE DESCRIPTION"
+		p.Repo = "secret-owner/private-repo"
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject(beta metadata): %v", err)
+	}
+	deniedStatus, deniedBody := webGet(t, ts, "/?project=beta", "", "")
+	missingStatus, missingBody := webGet(t, ts, "/?project=not-a-project", "", "")
+	if deniedStatus != missingStatus || deniedStatus != http.StatusOK {
+		t.Fatalf("denied project board = %d, missing = %d, want both 200", deniedStatus, missingStatus)
+	}
+	if deniedBody != missingBody {
+		t.Fatalf("discoverable but unreadable project response differs from nonexistent project")
+	}
+	for _, secret := range []string{"BETA PRIVATE DISPLAY", "BETA PRIVATE DESCRIPTION", "secret-owner/private-repo"} {
+		if strings.Contains(deniedBody, secret) {
+			t.Fatalf("denied project metadata leaked %q", secret)
+		}
+	}
+}
+
+// TestWebRoadmapIgnoresTicketReadDenial verifies that a discoverable project remains a roadmap
+// source when ticket:read is denied: roadmap policy alone controls RoadmapCount and roadmap rows.
+func TestWebRoadmapIgnoresTicketReadDenial(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, true)
+	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{ContentHash: "web-roadmap", Entries: []model.RoadmapEntry{
+		{RoadmapPath: "roadmap.md", Section: "Now", Title: "BETA ROADMAP VISIBLE", DocPath: "beta.md", Visibility: "public"},
+		{RoadmapPath: "roadmap.md", Section: "Later", Title: "BETA ROADMAP SECOND", DocPath: "beta.md", Visibility: "public"},
+	}}); err != nil {
+		t.Fatalf("SyncRoadmap(beta): %v", err)
+	}
+	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPublic
+		p.Policy = &model.PolicyConfig{Rules: []model.PolicyRule{{
+			ID: "no-beta-ticket-read", Actions: []string{policy.ActionTicketRead}, Effect: "forbid", Reason: "roadmap independent",
+		}}}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject(beta): %v", err)
+	}
+
+	for _, path := range []string{"/", "/roadmap", "/projects/beta/roadmap"} {
+		code, body := webGet(t, ts, path, "", "")
+		if code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, code)
+		}
+		if path == "/" {
+			if !strings.Contains(body, "2 entries") {
+				t.Fatalf("Sidebar RoadmapCount missing readable entries on %s", path)
+			}
+			continue
+		}
+		for _, title := range []string{"BETA ROADMAP VISIBLE", "BETA ROADMAP SECOND"} {
+			if !strings.Contains(body, title) {
+				t.Fatalf("GET %s omitted %q", path, title)
+			}
+		}
 	}
 }

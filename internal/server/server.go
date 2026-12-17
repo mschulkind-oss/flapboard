@@ -1718,7 +1718,10 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	// Compartment/visibility gate: rows, counts, and listings only cover projects this principal
 	// can discover and read; hidden items are omitted rather than redacted.
 	gate := s.newWebReadGateForRequest(r)
-	visible := s.webVisibleProjects(gate)
+	wa := s.newWebAggregates(gate)
+	// A project the reader cannot read is treated exactly like a nonexistent one: no rows, no counts.
+	projHidden := proj != "" && !slices.Contains(wa.allowed, proj)
+	noRows := !wa.ok || len(wa.allowed) == 0 || projHidden
 
 	f := index.ListFilter{Limit: 200}
 	if proj != "" {
@@ -1726,6 +1729,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// Concourse view shows only managed boards (external feedback lives at /external).
 		f.ProjectType = model.BoardTypeManaged
+		f.Projects = wa.allowed
 	}
 	if status == "active" {
 		f.Statuses = []string{"open", "triaged", "in_progress", "needs_info"}
@@ -1752,19 +1756,27 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	dbCountsDur := time.Since(tCounts)
 
 	var commentsUnavailable bool
-	fetchRows := func(filter index.ListFilter) ([]web.BoardRow, int, error) {
+	// fetchRows applies the page cap after the authoritative per-ticket check. Conditional rules are
+	// invisible to SQL, so the SQL limit is lifted whenever they can apply.
+	fetchRows := func(filter index.ListFilter, capRows int) ([]web.BoardRow, int, error) {
 		var out []web.BoardRow
+		if wa.hasConditional {
+			filter.Limit = 0
+		}
 		if search != "" {
 			res, err := s.hub.SearchTickets(search, filter)
 			if err != nil {
 				return nil, http.StatusBadRequest, err
 			}
 			for _, item := range res {
+				if capRows > 0 && len(out) >= capRows {
+					break
+				}
 				if !gate.allowsTicket(item.Ticket) {
 					continue
 				}
 				out = append(out, web.BoardRow{
-					Ticket:    item.Ticket,
+					Ticket:    gate.sanitizeTicket(item.Ticket),
 					DisplayID: item.DisplayID,
 					Snippet:   item.Snippet,
 				})
@@ -1779,11 +1791,14 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 			return nil, http.StatusInternalServerError, err
 		}
 		for _, tk := range tickets {
+			if capRows > 0 && len(out) >= capRows {
+				break
+			}
 			if !gate.allowsTicket(tk) {
 				continue
 			}
 			out = append(out, web.BoardRow{
-				Ticket:    tk,
+				Ticket:    gate.sanitizeTicket(tk),
 				DisplayID: tk.DisplayID(),
 			})
 		}
@@ -1794,7 +1809,11 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tList := time.Now()
-	rows, code, err := fetchRows(f)
+	var rows []web.BoardRow
+	code, err := http.StatusOK, error(nil)
+	if !noRows {
+		rows, code, err = fetchRows(f, 200)
+	}
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return
@@ -1812,7 +1831,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 
 	var recentlyCleared []web.BoardRow
 	var recentlyClearedUnavailable bool
-	if status == "active" {
+	if status == "active" && !noRows {
 		clearedFilter := index.ListFilter{
 			Projects:    f.Projects,
 			ProjectType: f.ProjectType,
@@ -1825,7 +1844,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 			Limit:       12,
 		}
 		var clearedErr error
-		recentlyCleared, _, clearedErr = fetchRows(clearedFilter)
+		recentlyCleared, _, clearedErr = fetchRows(clearedFilter, 12)
 		if clearedErr != nil {
 			recentlyClearedUnavailable = true
 			s.warnSidebar("recently cleared tickets", clearedErr)
@@ -1833,8 +1852,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var filedByRows []web.BoardRow
-	if proj != "" && proj != model.InboxProject {
+	if !noRows && proj != "" && proj != model.InboxProject {
 		outFilter := index.ListFilter{
+			Projects:       wa.allowed,
 			ExcludeProject: proj,
 			ProjectType:    model.BoardTypeManaged,
 			Statuses:       f.Statuses,
@@ -1846,7 +1866,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 			ReporterPrefix: "project:" + proj,
 			Limit:          200,
 		}
-		filedByRows, code, err = fetchRows(outFilter)
+		filedByRows, code, err = fetchRows(outFilter, 200)
 		if err != nil {
 			http.Error(w, err.Error(), code)
 			return
@@ -1855,11 +1875,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	dbListDur := time.Since(tList)
 
 	// Enrich survey rows with response counts and build the Active Surveys strip.
-	rawActiveSurveys, surveysErr := s.hub.ListSurveysForProjects([]string{"open", "triaged", "in_progress", "needs_info"}, visible, 50)
-	surveysUnavailable := surveysErr != nil
-	if surveysUnavailable {
-		s.warnSidebar("active surveys", surveysErr)
-	}
+	rawActiveSurveys := wa.surveys([]string{"open", "triaged", "in_progress", "needs_info"}, 50)
 	activeSurveyTickets := make([]model.Ticket, 0, len(rawActiveSurveys))
 	for _, tk := range rawActiveSurveys {
 		if !gate.allowsTicket(tk) {
@@ -1914,6 +1930,9 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	var activeSurveys []web.ActiveSurveyStripItem
 	projLower := strings.ToLower(proj)
 	for _, tk := range activeSurveyTickets {
+		if projHidden {
+			break
+		}
 		isSponsor := projLower != "" && strings.EqualFold(tk.Project, projLower)
 		isTarget := projLower != "" && slices.Contains(tk.Targets, projLower)
 		if projLower != "" && !isSponsor && !isTarget {
@@ -1953,21 +1972,23 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	tickerRows = append(tickerRows, filedByRows...)
 
 	tProjects := time.Now()
-	sidebar, bySlug := s.buildUnifiedSidebar(r, proj)
+	selectedProj := proj
+	if projHidden || !slices.Contains(wa.discoverable, proj) {
+		selectedProj = ""
+	}
+	sidebar, bySlug := s.buildUnifiedSidebarFor(r, selectedProj, gate, wa)
 	extSummary := sidebar.ExternalSummary
 	projects, projectsErr := s.hub.ListProjects()
 	if projectsErr != nil {
 		s.warnSidebar("project list", projectsErr)
 	}
-	projects = slices.DeleteFunc(projects, func(slug string) bool { return !slices.Contains(visible, slug) })
-	kinds := s.hub.AllowedKinds(proj)
+	projects = slices.DeleteFunc(projects, func(slug string) bool { return !slices.Contains(wa.discoverable, slug) })
+	kinds := s.hub.AllowedKinds(selectedProj)
 	dbProjectsDur := time.Since(tProjects)
 
 	tFlow := time.Now()
-	fs, fsErr := s.hub.FlowStatsForProjects(proj, visible, window)
-	if fsErr != nil {
-		s.warnSidebar("flow stats", fsErr)
-	}
+	fs := wa.flowStats(proj, window)
+	var fsErr error
 	dbFlowDur := time.Since(tFlow)
 
 	done := fs.Resolved + fs.Closed
@@ -2013,12 +2034,12 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	var buf bytes.Buffer
 	if err := s.web.RenderBoard(&buf, web.BoardData{
 		Sidebar:                    sidebar,
-		SelectedDetail:             bySlug[proj],
+		SelectedDetail:             bySlug[selectedProj],
 		Flow:                       flow,
 		Projects:                   projects,
 		Statuses:                   model.ValidStatuses,
 		Kinds:                      kinds,
-		SelectedProj:               proj,
+		SelectedProj:               selectedProj,
 		SelectedStatus:             status,
 		SelectedKind:               kind,
 		SelectedPriority:           priority,
@@ -2037,7 +2058,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		ExternalSummary:            extSummary,
 		FlowUnavailable:            fsErr != nil,
 		ExternalSummaryUnavailable: sidebar.ExternalUnavailable,
-		ActiveSurveysUnavailable:   surveysUnavailable || surveyCommentsErr != nil,
+		ActiveSurveysUnavailable:   surveyCommentsErr != nil,
 		CommentCountsUnavailable:   commentsUnavailable,
 		ProjectsUnavailable:        projectsErr != nil,
 		RecentlyClearedUnavailable: recentlyClearedUnavailable,
@@ -2230,7 +2251,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 
 	// Hidden tickets share the uniform not-found response with genuinely missing IDs.
 	gate := s.newWebReadGateForRequest(r)
-	visible := s.webVisibleProjects(gate)
+	wa := s.newWebAggregates(gate)
 	if !gate.ticketIDReadable(r.PathValue("id")) {
 		http.NotFound(w, r)
 		return
@@ -2246,40 +2267,31 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// Survey membership is decided on the stored ticket; the view receives the sanitized copy.
+	hasTargets := len(t.Targets) > 0
 	t = gate.sanitizeTicket(t)
+	sanitizedComments := make([]model.Comment, 0, len(comments))
+	for _, c := range comments {
+		sanitizedComments = append(sanitizedComments, gate.sanitizeComment(c))
+	}
+	comments = sanitizedComments
 
 	tProjects := time.Now()
 	allSummaries, summariesErr := s.hub.ListProjectSummaries()
 	if summariesErr != nil {
 		s.warnSidebar("project summaries", summariesErr)
 	}
-	summaries := make([]model.ProjectSummary, 0, len(allSummaries))
-	for _, ps := range allSummaries {
-		if slices.Contains(visible, ps.Slug) {
-			summaries = append(summaries, ps)
-		}
-	}
+	summaries := wa.projectSummaries(allSummaries)
 	dbProjectsDur := time.Since(tProjects)
 
 	tCounts := time.Now()
-	outgoingCounts, outErr := s.hub.OutgoingCountsForProjects(visible)
-	if outErr != nil {
-		s.warnSidebar("outgoing counts", outErr)
-	}
-	sideCounts, _ := s.buildUnifiedSidebar(r, t.Project)
+	outgoingCounts := wa.outgoingCounts()
+	var outErr error
+	sideCounts, _ := s.buildUnifiedSidebarFor(r, t.Project, gate, wa)
 	var followups []model.Ticket
 	var followupsErr error
-	if len(t.Targets) > 0 {
-		var all []model.Ticket
-		all, followupsErr = s.hub.ListSurveyFollowupsForProjects(t.ID, visible)
-		if followupsErr != nil {
-			s.warnSidebar("survey followups", followupsErr)
-		}
-		for _, fu := range all {
-			if gate.allowsTicket(fu) {
-				followups = append(followups, fu)
-			}
-		}
+	if hasTargets {
+		followups = wa.surveyFollowups(t.ID)
 	}
 	var fromSurvey *model.Ticket
 	var fromSurveyErr error
@@ -2287,7 +2299,8 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		if st, _, gerr := s.hub.GetTicket(surveyRef, ""); gerr != nil {
 			fromSurveyErr = gerr
 			s.warnSidebar("from-survey ticket", gerr)
-		} else {
+		} else if gate.allowsTicket(st) {
+			st = gate.sanitizeTicket(st)
 			fromSurvey = &st
 		}
 	}
@@ -2302,6 +2315,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	var dbFlowDur time.Duration
 
 	ghStatus := s.probeGitHubStatus(r.Context(), t.Project)
+	ghStatus.EnabledSidings = slices.DeleteFunc(ghStatus.EnabledSidings, func(sd string) bool { return !slices.Contains(wa.discoverable, sd) })
 	prActions, prActionsErr := s.openPRActionCardsChecked(t.ID)
 	if prActionsErr != nil {
 		s.warnSidebar("PR actions", prActionsErr)
@@ -2447,8 +2461,7 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 }
 
 // webVisibleProjects returns the sorted project slugs the Web UI principal may both discover and
-// read at project level. Conditional per-ticket rules are enforced per row, not here, so the
-// aggregate counts built from this list never include projects the principal cannot read.
+// read at project level. It remains in use by Web UI handlers not yet migrated to webAggregates.
 func (s *Server) webVisibleProjects(gate *readGate) []string {
 	out := []string{}
 	if gate == nil || gate.loadErr {
@@ -3763,6 +3776,76 @@ func (s *Server) buildUnifiedSidebar(r *http.Request, selected string) (web.Side
 	return sb, bySlug
 }
 
+// buildUnifiedSidebarFor builds the sidebar from the caller's read gate and aggregates, so counts
+// never include tickets or roadmap lines the reader cannot read.
+func (s *Server) buildUnifiedSidebarFor(r *http.Request, selected string, gate *readGate, wa *webAggregates) (web.SidebarData, map[string]*web.ProjectNavItem) {
+	allSummaries, err := s.hub.ListProjectSummaries()
+	openUnavailable := err != nil
+	if err != nil {
+		s.warnSidebar("project summaries", err)
+	}
+	managed := make([]model.ProjectSummary, 0, len(allSummaries))
+	for _, ps := range wa.projectSummaries(allSummaries) {
+		if slices.Contains(wa.discoverable, ps.Slug) && ps.EffectiveType() != model.BoardTypeExternal {
+			managed = append(managed, ps)
+		}
+	}
+	// Fast path: the allowlist-scoped index queries report failures. Conditional rules route
+	// through the per-ticket aggregates, which fail closed to zero.
+	var outgoing map[string][2]int
+	outgoingErr := error(nil)
+	if !wa.hasConditional {
+		outgoing, outgoingErr = s.hub.OutgoingCountsForProjects(wa.allowed)
+	} else {
+		outgoing = wa.outgoingCounts()
+	}
+	if outgoingErr != nil {
+		s.warnSidebar("outgoing counts", outgoingErr)
+		outgoing = nil
+	}
+	sb, bySlug := s.web.BuildSidebar(managed, outgoing, selected)
+	sb.OpenUnavailable = openUnavailable
+	sb.OutgoingUnavailable = outgoingErr != nil
+
+	if !wa.hasConditional {
+		n, err := s.hub.ActiveSurveyCountForProjects(wa.allowed)
+		if err != nil {
+			s.warnSidebar("active survey count", err)
+			sb.ActiveSurveyUnavailable = true
+		} else {
+			sb.ActiveSurveyCount = n
+		}
+		comments, err := s.hub.ListOutboxCommentsForProjects("", wa.allowed)
+		if err != nil {
+			s.warnSidebar("outbox count", err)
+			sb.OutboxUnavailable = true
+		} else {
+			sb.OutboxCount = len(comments)
+		}
+	} else {
+		sb.ActiveSurveyCount = wa.activeSurveyCount()
+		sb.OutboxCount = wa.outboxCount()
+	}
+	if n, err := s.roadmapReadableCountChecked(gate, wa.discoverable); err != nil {
+		s.warnSidebar("roadmap count", err)
+		sb.RoadmapUnavailable = true
+	} else {
+		sb.RoadmapCount = n
+	}
+	ext, extErr := s.hub.ExternalSummaryForProjects(wa.allowed)
+	if extErr != nil {
+		s.warnSidebar("external summary", extErr)
+	}
+	if wa.hasConditional {
+		ext = wa.externalSummary()
+		extErr = nil
+	}
+	sb.ExternalSummary = ext
+	sb.ExternalUnavailable = extErr != nil
+	s.applyHumanAuthSidebar(&sb, r)
+	return sb, bySlug
+}
+
 // warnSidebar logs a degraded sidebar query once; the page still renders with the flag set.
 func (s *Server) warnSidebar(query string, err error) {
 	if s.logger != nil {
@@ -3819,7 +3902,8 @@ func (s *Server) roadmapEntryView(gate *readGate, e model.RoadmapEntry) web.Road
 // Disallowed and missing projects share one 404, and hidden entries, docs, and tickets are omitted.
 func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 	gate := s.newWebReadGateForRequest(r)
-	visible := s.webVisibleProjects(gate)
+	wa := s.newWebAggregates(gate)
+	visible := wa.discoverable
 	selected := normalizeAPISlug(r.PathValue("slug"))
 	if selected != "" && !slices.Contains(visible, selected) {
 		http.NotFound(w, r)
@@ -3830,7 +3914,7 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 		scope = []string{selected}
 	}
 
-	sidebar, bySlug := s.buildUnifiedSidebar(r, selected)
+	sidebar, bySlug := s.buildUnifiedSidebarFor(r, selected, gate, wa)
 	sidebar.RoadmapActive = true
 	displayName := make(map[string]string, len(bySlug))
 	for slug, item := range bySlug {
@@ -3874,7 +3958,8 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 			s.warnSidebar("roadmap snapshot", snapshotErr)
 			sec.SnapshotUnavailable = true
 			data.SnapshotsUnavailable = true
-		} else {
+		} else if len(sec.Entries) > 0 {
+			// Publication metadata is shown only when the reader can see at least one line of it.
 			sec.ContentHash = hash
 			sec.PublishedAt = syncedAt
 		}
