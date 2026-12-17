@@ -351,6 +351,11 @@ func (h *Hub) ExportBridgePayload(name, project string, since time.Time) (model.
 				if !ok {
 					continue
 				}
+				// The reply carrier is only as shareable as the local ticket is now:
+				// a ticket made private or de-tagged after import must not cross.
+				if !h.bridgeTicketAllowed(b, t) {
+					continue
+				}
 				cs := bridgeCommentPayloads(trust, comments, since)
 				if len(cs) == 0 {
 					continue
@@ -431,7 +436,7 @@ func (h *Hub) ApplyBridgePayload(name string, payload model.BridgeSyncPayload) (
 		if t.OriginTicketID != "" {
 			// Reply on a ticket this hub originated: attach comments, never re-create it.
 			origin, _, err := h.GetTicket(t.OriginTicketID, "")
-			if err != nil || origin.Project != localProj {
+			if err != nil || origin.Project != localProj || !h.bridgeTicketAllowed(b, origin) {
 				res.Skipped++
 				continue
 			}
@@ -629,6 +634,50 @@ func (h *Hub) holdBridgeOutbound(b config.BridgeConfig, payload model.BridgeSync
 	return true, nil
 }
 
+// bridgeTicketAllowed re-resolves a local ticket against the bridge's current project,
+// visibility, and tag allowlists. Visibility comes from the ticket's project (or roadmap
+// entry) as it is now, not as it was when the ticket was imported.
+func (h *Hub) bridgeTicketAllowed(b config.BridgeConfig, t model.Ticket) bool {
+	if !bridgeHasProject(b, t.Project) {
+		return false
+	}
+	vis, tags := h.ResolveTicketVisibility(t)
+	if !bridgeVisibilityAllowed(b, vis) {
+		return false
+	}
+	combined := append(append(append([]string{}, tags...), t.Topics...), t.Labels...)
+	return bridgeTagAllowed(b, combined)
+}
+
+// revalidateBridgePayload checks every ticket in a held payload against the bridge's
+// current allowlists. Reply carriers re-resolve their local ticket; new tickets are
+// checked on the visibility and tags they were staged with. The first failure is returned.
+func revalidateBridgePayload(h *Hub, b config.BridgeConfig, payload model.BridgeSyncPayload) error {
+	for _, t := range payload.Tickets {
+		if _, ok := bridgeLocalSlug(b, strings.ToLower(strings.TrimSpace(t.Project))); !ok {
+			return fmt.Errorf("ticket %s: project %q is no longer in bridge %q allowlist", t.RemoteID, t.Project, b.Name)
+		}
+		if t.OriginTicketID != "" {
+			local, _, err := h.GetTicket(t.RemoteID, "")
+			if err != nil {
+				return fmt.Errorf("reply on %s: local ticket %s: %w", t.OriginTicketID, t.RemoteID, err)
+			}
+			if !h.bridgeTicketAllowed(b, local) {
+				return fmt.Errorf("reply on %s: local ticket %s is no longer permitted by bridge %q allowlists", t.OriginTicketID, local.ID, b.Name)
+			}
+			continue
+		}
+		if !bridgeVisibilityAllowed(b, t.Visibility) {
+			return fmt.Errorf("ticket %s: visibility %q is no longer permitted by bridge %q", t.RemoteID, t.Visibility, b.Name)
+		}
+		combined := append(append(append([]string{}, t.AudienceTags...), t.Topics...), t.Labels...)
+		if !bridgeTagAllowed(b, combined) {
+			return fmt.Errorf("ticket %s: tags are no longer permitted by bridge %q allowlist", t.RemoteID, b.Name)
+		}
+	}
+	return nil
+}
+
 // ListBridgeOutbox lists cross_trust outbox items; status "" lists all.
 func (h *Hub) ListBridgeOutbox(status string) ([]model.BridgeOutboxItem, error) {
 	return h.store.ListBridgeOutboxItems(status)
@@ -658,7 +707,12 @@ func (h *Hub) ApproveBridgeOutboxItem(ctx context.Context, id, actor string) (mo
 		return model.BridgeOutboxItem{}, err
 	}
 
-	_, sendErr := h.bridgeTransportOrDefault().Sync(ctx, b, item.Payload)
+	// The saved payload was permitted when staged. Re-check it against the bridge's
+	// current project, visibility, and tag allowlists so a tightened config blocks it.
+	sendErr := revalidateBridgePayload(h, b, item.Payload)
+	if sendErr == nil {
+		_, sendErr = h.bridgeTransportOrDefault().Sync(ctx, b, item.Payload)
+	}
 	now := time.Now().UTC()
 	updated, err := h.store.UpdateBridgeOutboxItem(id, func(p *model.BridgeOutboxItem) error {
 		p.ReviewedBy = actor

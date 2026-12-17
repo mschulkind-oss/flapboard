@@ -487,3 +487,132 @@ func TestBridgeCommentEligibleSkipsPrivateSensitivity(t *testing.T) {
 		t.Fatal("public comment without private sensitivity must remain eligible")
 	}
 }
+
+// bridgeReplyFixture imports a peer-origin ticket R-1 with a public comment, then adds a
+// local reply, so the origin hub holds a reply carrier for bridge "peer".
+func bridgeReplyFixture(t *testing.T, tags []string) (*Hub, *store.MarkdownStore, *fakeBridgeTransport, model.Ticket) {
+	t.Helper()
+	h, st, fake := newBridgeTestHub(t, model.BridgeTrustSame, model.BridgeDirectionBidirectional, []string{model.VisibilityPublic, model.VisibilityPeers}, tags)
+	inbound := model.BridgeSyncPayload{Bridge: "peer", Tickets: []model.BridgeTicketPayload{{
+		RemoteID: "R-1", Project: "proj", Kind: "bug", Title: "From peer", Visibility: model.VisibilityPublic,
+		Labels: []string{"release"},
+	}}}
+	if _, err := h.ApplyBridgePayload("peer", inbound); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := h.index.FindTicketByExternalRef("bridge:peer", "proj/R-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := h.AddComment(tk.ID, AddCommentInput{Body: "local reply", Actor: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	return h, st, fake, tk
+}
+
+func TestBridgeReplyCarrierRevalidatedAfterTicketMadePrivate(t *testing.T) {
+	h, st, _, tk := bridgeReplyFixture(t, nil)
+	before, err := h.ExportBridgePayload("peer", "", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before.Tickets) != 1 || before.Tickets[0].OriginTicketID != "R-1" {
+		t.Fatalf("pre-private export = %+v, want the reply carrier", before.Tickets)
+	}
+
+	// Make the local ticket private after import.
+	if _, err := st.UpdateProject("proj", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPrivate
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := h.ExportBridgePayload("peer", "", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Tickets) != 0 {
+		t.Fatalf("export after ticket made private = %+v, want no reply carrier", after.Tickets)
+	}
+
+	// Inbound replies on the now-private origin must not be accepted either.
+	reply := model.BridgeSyncPayload{Bridge: "peer", Tickets: []model.BridgeTicketPayload{{
+		RemoteID: "R-9", OriginTicketID: tk.ID, Project: "proj",
+		Comments: []model.BridgeCommentPayload{{RemoteID: "c9", Author: "bob", Body: "late reply", Visibility: model.VisibilityPublic, CreatedAt: time.Now()}},
+	}}}
+	res, err := h.ApplyBridgePayload("peer", reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.CommentsAdded != 0 || res.Skipped != 1 {
+		t.Fatalf("inbound reply on private origin = %+v, want skipped with no comment", res)
+	}
+}
+
+func TestBridgeReplyCarrierRevalidatedAfterTagDropped(t *testing.T) {
+	h, _, _, tk := bridgeReplyFixture(t, []string{"release"})
+	if payload, _ := h.ExportBridgePayload("peer", "", time.Time{}); len(payload.Tickets) != 1 {
+		t.Fatalf("pre-drop export = %+v, want the reply carrier", payload.Tickets)
+	}
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{RemoveLabels: []string{"release"}, Actor: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := h.ExportBridgePayload("peer", "", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Tickets) != 0 {
+		t.Fatalf("export after allowed tag dropped = %+v, want no reply carrier", payload.Tickets)
+	}
+}
+
+// tightenBridge mutates the hub's live bridge "peer" config in place, as an operator would
+// after a payload was staged.
+func tightenBridge(t *testing.T, h *Hub, mutate func(*config.BridgeConfig)) {
+	t.Helper()
+	cfg := h.Config()
+	for i := range cfg.Bridges {
+		if cfg.Bridges[i].Name == "peer" {
+			mutate(&cfg.Bridges[i])
+			return
+		}
+	}
+	t.Fatal("bridge peer not configured")
+}
+
+func TestBridgeOutboxApproveRevalidatesAgainstTightenedAllowlists(t *testing.T) {
+	cases := []struct {
+		name   string
+		tags   []string
+		mutate func(*config.BridgeConfig)
+	}{
+		{"visibility", nil, func(b *config.BridgeConfig) { b.Visibilities = []string{model.VisibilityPeers} }},
+		{"tags", nil, func(b *config.BridgeConfig) { b.Tags = []string{"beta"} }},
+		{"project", nil, func(b *config.BridgeConfig) { b.Projects = []string{"elsewhere"} }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h, _, fake := newBridgeTestHub(t, model.BridgeTrustCross, model.BridgeDirectionPush, bridgePublicVis, c.tags)
+			mustCreateTicket(t, h, CreateTicketInput{Title: "Staged", Labels: []string{"release"}})
+			if _, err := h.BridgeSync(context.Background(), "peer"); err != nil {
+				t.Fatal(err)
+			}
+			items, _ := h.ListBridgeOutbox(model.BridgeOutboxPending)
+			if len(items) != 1 {
+				t.Fatalf("pending = %d, want 1", len(items))
+			}
+
+			tightenBridge(t, h, c.mutate)
+			updated, err := h.ApproveBridgeOutboxItem(context.Background(), items[0].ID, "admin")
+			if err == nil {
+				t.Fatal("approval after allowlist tightened must fail")
+			}
+			if updated.Status != model.BridgeOutboxFailed || updated.LastError == "" {
+				t.Fatalf("item = %+v, want failed with last_error", updated)
+			}
+			if len(fake.syncs) != 0 {
+				t.Fatalf("tightened item sent %d payloads", len(fake.syncs))
+			}
+		})
+	}
+}

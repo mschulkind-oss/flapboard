@@ -450,3 +450,45 @@ func TestBridgeAPISameTrustReceiverKeepsInternalComment(t *testing.T) {
 	}
 	t.Fatalf("same_trust receiver dropped internal comment; comments=%+v", comments)
 }
+
+func TestBridgeOutboxApprovalRevalidatesAfterAllowlistTightened(t *testing.T) {
+	srv, ts := newScopedConsumerOutboxFixture(t)
+	holdCrossTrustItem(t, srv.hub, "demolink", "demo", "Staged before tightening")
+	item := pendingBridgeItemFor(t, srv.hub, "demolink")
+
+	// The operator narrows the bridge's visibility allowlist after the item was staged.
+	cfg := srv.hub.Config()
+	for i := range cfg.Bridges {
+		if cfg.Bridges[i].Name == "demolink" {
+			cfg.Bridges[i].Visibilities = []string{model.VisibilityPeers}
+		}
+	}
+
+	admin := mintHumanSessionClient(t, ts, srv)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/outbox/bridge/"+item.ID+"/approve", nil)
+	resp, err := admin.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("admin approve = %d, want 303 redirect to /outbox", resp.StatusCode)
+	}
+
+	items, err := srv.hub.ListBridgeOutbox(model.BridgeOutboxFailed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *model.BridgeOutboxItem
+	for i := range items {
+		if items[i].ID == item.ID {
+			got = &items[i]
+		}
+	}
+	if got == nil {
+		t.Fatalf("approval after tightening did not record item %s as failed", item.ID)
+	}
+	if got.LastError == "" || !strings.Contains(got.LastError, "no longer permitted") {
+		t.Fatalf("last_error = %q, want a clear no-longer-permitted error", got.LastError)
+	}
+}
