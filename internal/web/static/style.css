@@ -3822,3 +3822,79 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
 .sidings-row:hover {
   background: var(--surface-3);
 }
+
+/* Dispatch tables: single-fact columns for the Concourse board (dense-operator-web-ui §4.1) */
+.dispatch-table .id-col { width: 13%; }
+.dispatch-table .line-col { width: 9%; }
+.dispatch-table .status-col { width: 8%; }
+.dispatch-table .kind-col { width: 7%; }
+.dispatch-table .prio-col { width: 6%; }
+.dispatch-table .replies-col { width: 6%; }
+.dispatch-table .updated-col { width: 8%; }
+.dispatch-table .reporter-col { width: 10%; }
+.dispatch-table .dispatch-cell {
+  white-space: normal;
+}
+.dispatch-table .dispatch-cell .title-line {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.dispatch-table .dispatch-flags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: .25rem;
+  margin-top: .15rem;
+}
+.dispatch-table .reporter-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 860px) {
+  .dispatch-table thead {
+    display: none;
+  }
+  .dispatch-table,
+  .dispatch-table tbody,
+  .dispatch-table tr,
+  .dispatch-table td {
+    display: block;
+    width: 100%;
+  }
+  .dispatch-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: .3rem;
+    padding: .5rem .75rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .dispatch-table td {
+    border: none;
+    padding: 0;
+    white-space: normal;
+    text-align: left;
+    overflow: visible;
+  }
+  .dispatch-table td::before {
+    content: attr(data-label);
+    margin-right: .4rem;
+    font-family: var(--mono);
+    font-size: .66rem;
+    letter-spacing: .04em;
+    color: var(--muted);
+  }
+  .dispatch-table td.num-col {
+    text-align: left;
+  }
+}
+@media (max-width: 640px) {
+  .dispatch-table {
+    font-size: .76rem;
+  }
+  .dispatch-table tr {
+    padding: .4rem .5rem;
+  }
+  .dispatch-table .reporter-col,
+  .dispatch-table .reporter-cell {
+    display: none;
+  }
+}

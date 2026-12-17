@@ -1360,3 +1360,59 @@ func TestSidingsDenseTableAndConstantColumnOmission(t *testing.T) {
 		t.Errorf("unavailable ExternalSummary must render no data")
 	}
 }
+
+func TestBoardDenseLayoutAndDeletionPass(t *testing.T) {
+	r := NewRenderer(false, "")
+	now := time.Now().UTC()
+	tk := model.Ticket{ID: "PROJ-1", Project: "proj", Kind: "bug", Title: "Crash", Status: "open", Priority: "high", Severity: "major", Reporter: "project:proj/agent", CreatedAt: now, UpdatedAt: now}
+	cleared := model.Ticket{ID: "PROJ-2", Project: "proj", Kind: "task", Title: "Done", Status: "resolved", Priority: "normal", Reporter: "project:proj/agent", CreatedAt: now, UpdatedAt: now}
+	render := func(d BoardData) string {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := r.RenderBoard(&buf, d); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+
+	filtered := render(BoardData{SelectedProj: "proj", SelectedStatus: "active", Tickets: []BoardRow{{Ticket: tk, DisplayID: "PROJ-1"}}, RecentlyCleared: []BoardRow{{Ticket: cleared, DisplayID: "PROJ-2"}}, FiledByTickets: []BoardRow{{Ticket: tk, DisplayID: "PROJ-1"}}, SelectedDetail: &ProjectNavItem{Slug: "proj", DisplayName: "proj"}})
+	for _, want := range []string{
+		`class="dense-table dispatch-table"`,
+		`<th class="id-col">ID</th>`,
+		`<th class="status-col">STATUS</th>`,
+		`<th class="kind-col">KIND</th>`,
+		`<th class="prio-col">PRIO</th>`,
+		`<th class="dispatch-col">DISPATCH</th>`,
+		`<th class="num-col replies-col">REPLIES</th>`,
+		`<th class="num-col updated-col">CLEARED</th>`,
+		`<th class="line-col">TARGET LINE</th>`,
+		`<section class="board">`,
+		`class="table-legend"`,
+		`<tr class="dispatch-row`,
+	} {
+		if !strings.Contains(filtered, want) {
+			t.Errorf("dense board missing %q", want)
+		}
+	}
+	for _, gone := range []string{"ID / LINE", "STATUS / META", "ID / TARGET", "showing 1 of", "ACTIVITY"} {
+		if strings.Contains(filtered, gone) {
+			t.Errorf("dense board still renders %q", gone)
+		}
+	}
+	if strings.Contains(filtered, `<th class="line-col">LINE</th>`) {
+		t.Errorf("LINE column must be omitted when filtered to a single line")
+	}
+
+	unfiltered := render(BoardData{SelectedStatus: "active", Tickets: []BoardRow{{Ticket: tk, DisplayID: "PROJ-1"}}})
+	if !strings.Contains(unfiltered, `<th class="line-col">LINE</th>`) {
+		t.Errorf("unfiltered board must show the LINE column")
+	}
+	start := strings.Index(unfiltered, `<section class="board">`)
+	end := strings.Index(unfiltered[start:], "</table>")
+	if start < 0 || end < 0 {
+		t.Fatal("dispatch table missing from unfiltered board")
+	}
+	if table := unfiltered[start : start+end]; strings.Contains(table, " · ") {
+		t.Errorf("dispatch rows must not render middle-dot metadata soup")
+	}
+}
