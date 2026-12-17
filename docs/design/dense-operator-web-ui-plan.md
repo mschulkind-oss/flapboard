@@ -274,14 +274,49 @@ Fences list exact repository-relative files, including planned new files, not di
   - **c2:** `roadmap.html` restores unified sidebar + working theme JS, renders side-by-side Entries/Docs tables with separated verification status, and fixes the hardcoded `alpha` slug bug.
   - **c3:** `feedback.html` uses `.main-canvas` with side-by-side Composer + Delivery Status table fitting above the `1280×800` fold.
 
+### Task ui-7b: Operator Density Polish — Full-Width Canvas, Compact Single-Line Sidebar with Active-vs-All Collapse, and Hyper-Dense Dispatch/Sidings Tables
+
+- **After:** ui-3, ui-5, ui-7
+- **Seat:** tricky
+- **Waits on questions:** none
+- **Settled (do not re-open):**
+  - Implement operator revisions `D-UI1b` and `D-UI4b` from [`dense-operator-web-ui.md`](./dense-operator-web-ui.md):
+    1. **Full-width `.main-canvas` (zero dead side gutters):** Remove `max-width: 1440px` and `margin: 0 auto` from `.main-canvas` in `internal/web/static/style.css` so the operator concourse fills the full viewport width cleanly (`width: 100%; padding: 12px 18px 24px;`). Keep prose/empty-state/form blocks bounded (`72ch` / `640px`) and keep `.bar-inline` / sparklines at `72px`.
+    2. **Dense single-line left sidebar + Active/Frequent vs. All Lines collapse (`> 10` projects):**
+       - Tighten `.sidebar` (`padding: 0.5rem 0.45rem 1.25rem; gap: 0.55rem;`), `.sidebar-section { gap: 1px; }`, and `.nav-item` (`padding: 0.22rem 0.45rem; font-size: 0.82rem; border-radius: 4px; gap: 0.35rem;`).
+       - Replace the 2-line `.nav-name-stack` + `.nav-slug` vertical stack on adopted project rows across all 7 templates with a crisp single-line `.nav-name` (preserving `{{.Slug}}` in the `title` tooltip so rows are ~24px tall instead of ~44px).
+       - In `SidebarData` (`internal/web/embed.go`), add pure helper partitioning when `len(AdoptedProjects) > 10`: `TopProjects` (always includes `SelectedProj` if adopted, plus top active lines ranked by `OpenCount + OutgoingOpenCount`, capped to 8–10 rows) and `OtherProjects` (the quiet remainder). Across all 7 templates, when `OtherProjects` is non-empty, render `TopProjects` first, followed by a compact `<details class="sidebar-all-lines"><summary>All lines (+{{len .Sidebar.OtherProjects}} more)</summary>...</details>` and a lightweight inline `<input type="search" class="sidebar-filter" placeholder="Filter lines…">` with tiny vanilla JS that filters both lists and auto-opens `<details>` on query. When `len(AdoptedProjects) <= 10`, render flat without extra chrome.
+    3. **Hyper-compact Dispatch (`board.html`) & Sidings (`external.html`) tables — ~2× more tickets visible:**
+       - Switch `.dispatch-table` (Dispatch, Recently Cleared, Outgoing) and `.sidings-table` from bloated percentage-width columns (`id 13%`..`reporter 10%`) to `table-layout: auto` with shrink-to-fit (`width: 1%; white-space: nowrap;`) metadata tracks and `width: 100%` primary `DISPATCH` / `FRICTION / REPRO` title column, with tight `padding: 0.22rem 0.45rem`.
+       - Collapse `STATUS` + `KIND` + non-normal `PRIO` into ONE tight shrink-to-fit `STATE` column (`display: inline-flex; align-items: center; gap: 3px; white-space: nowrap;` rendering status pill + compact kind tag + priority chip only when `priority != "normal"`), eliminating the wide `KIND` and mostly-empty `PRIO` columns.
+       - Remove the wide `REPLIES` column and restore the compact inline speech-bubble reply counter (`<span class="reply-pill" title="{{.CommentCount}} replies">` with a crisp `12px` inline speech-bubble SVG + tabular count, rendered only when `CommentCount > 0`) right inside the `DISPATCH` / `FRICTION / REPRO` cell.
+       - Render `<span class="dispatch-flags">` ONLY when at least one sub-badge (survey, severity, quarantine, trust, sensitivity) is present so ordinary rows have zero blank extra line height.
+- **Preconditions:** Tasks `ui-3`, `ui-5`, and `ui-7` landed.
+- **Tests first:** Update `internal/web/embed_test.go` (`TestDenseOperatorCSSPrimitivesAndTokenParity`, `TestBoardDenseLayoutAndDeletionPass`, `TestSidingsDenseTableAndConstantColumnOmission`) and add `TestSidebarActiveVsAllLinesPartition` covering `<= 10` flat vs `> 10` partitioned sidebar (including selected quiet project promotion) and inline `.reply-pill` rendering; run `go test -timeout 60s ./internal/web/...` and observe red before editing CSS/templates.
+- **Change:**
+  - `internal/web/static/style.css`: remove `.main-canvas` `max-width: 1440px; margin: 0 auto;`, tighten `.sidebar` / `.nav-item` / `.sidebar-all-lines` / `.sidebar-filter`, switch `.dispatch-table` and `.sidings-table` to shrink-to-fit `1%` metadata + `100%` title + `.state-cluster` + `.reply-pill`.
+  - `internal/web/embed.go`: add pure `TopProjects` / `OtherProjects` sidebar partitioning helper (`PartitionSidebarProjects`) and wire into `SidebarData`.
+  - `internal/web/templates/board.html`, `internal/web/templates/external.html`, `internal/web/templates/ticket.html`, `internal/web/templates/surveys.html`, `internal/web/templates/outbox.html`, `internal/web/templates/roadmap.html`, `internal/web/templates/feedback.html`: single-line compact sidebar + `OtherProjects` disclosure + inline filter; compact `STATE` cluster + inline `.reply-pill` + conditional `.dispatch-flags` on `board.html` and `external.html`.
+  - `internal/web/embed_test.go`, `internal/web/board_perf_test.go`: update tests and board render snapshot for the revised full-width, dense-sidebar, shrink-to-fit compact dispatch/sidings markup.
+- **Gates:**
+  - `go test -timeout 60s ./internal/web/... ./internal/server/...`
+  - `just check-fast`
+- **Fences:** `internal/web/static/style.css`, `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/board_perf_test.go`, `internal/web/templates/board.html`, `internal/web/templates/external.html`, `internal/web/templates/ticket.html`, `internal/web/templates/surveys.html`, `internal/web/templates/outbox.html`, `internal/web/templates/roadmap.html`, `internal/web/templates/feedback.html` (tier-3 reminder).
+- **Commit message:** `feat(web): remove side gutters, tighten sidebar with active-vs-all collapse, and compact dispatch rows`
+- **Report:** Paste red test output, green `go test` + `just check-fast` output, and confirm row/column count reduction on `board.html` and `external.html`.
+- **Criteria:**
+  - **c1:** `.main-canvas` has no `max-width: 1440px` side-gutter cap and fills the viewport cleanly while prose/empty-state blocks stay bounded.
+  - **c2:** All 7 templates render compact single-line sidebar rows (no 2-line `.nav-slug` stack) and partition `> 10` adopted projects into active/top lines + collapsible `<details class="sidebar-all-lines">` with inline `Filter lines…` search (flat when `<= 10`).
+  - **c3:** `board.html` and `external.html` use shrink-to-fit `1%` metadata tracks + `100%` title column, compact `STATE` cluster (eliminating separate `KIND` and `PRIO` columns), inline speech-bubble `.reply-pill` (eliminating the wide `REPLIES` column), and conditional `.dispatch-flags` with all web/server tests passing.
+
 ### Task ui-8: Dual-Viewport & Dual-Theme Contract Tests and Verification Script
 
-- **After:** ui-3, ui-4, ui-5, ui-6, ui-7
+- **After:** ui-3, ui-4, ui-5, ui-6, ui-7, ui-7b
 - **Seat:** build
 - **Waits on questions:** none
 - **Settled (do not re-open):**
   - Implement [`§5`](./dense-operator-web-ui.md#5-dual-viewport-and-dual-theme-verification-contract) (`D-UI11`) and verify every per-page Rule 7 check in [`§4`](./dense-operator-web-ui.md#4-per-page-dense-operator-audit-and-target-specifications):
-    1. Deterministic Go DOM/CSS contract test suite `internal/web/dense_ui_contract_test.go` running in `just check-ci` without any browser binary, asserting across all 7 pages: unified sidebar + working `#theme-toggle` script, Dark + Light CSS variable completeness (allowing only `--flap-delay` / `--flap-dur`), explicit `1100px`/`860px`/`640px` breakpoints and `<= 1440px` `.main-canvas`, `64–88px` inline bars, `tabular-nums` on `.num-col`, matching `<th>`/`<td>` counts on every `.dense-table`, zero middle-dot metadata soup in metric cells, constant column omission on filtered views, and honest `no data` / `—` + `.table-legend` rendering.
+    1. Deterministic Go DOM/CSS contract test suite `internal/web/dense_ui_contract_test.go` running in `just check-ci` without any browser binary, asserting across all 7 pages: unified dense single-line sidebar + working `#theme-toggle` script, Dark + Light CSS variable completeness (allowing only `--flap-delay` / `--flap-dur`), explicit `1100px`/`860px`/`640px` breakpoints and full-width `.main-canvas` (no `max-width: 1440px` gutter cap), `64–88px` inline bars, `tabular-nums` on `.num-col`, matching `<th>`/`<td>` counts on every `.dense-table`, inline `.reply-pill` on dispatch/sidings rows (no wide `REPLIES` column), zero middle-dot metadata soup in metric cells, constant column omission on filtered views, and honest `no data` / `—` + `.table-legend` rendering.
     2. Opt-in headless browser geometry verification script `scripts/verify-web-ui-viewports.sh` testing a live `flapboard serve --read-only` demo hub on all 7 routes (`/`, `/tickets/{id}`, `/sidings`, `/surveys`, `/outbox`, `/roadmap`, `/feedback`) at `1280×800`, `1440×900`, `1920×1080`, and `390×844` across both Softened Dark and Warm Limestone Light themes (zero horizontal overflow, per-page above-the-fold primary decision visibility at `1280×800`, aligned `.num-col` edges, working `#theme-toggle` on `/roadmap`, graceful exit with setup hint when no headless browser binary is present).
 - **Preconditions:** Tasks `ui-3` through `ui-7` all landed.
 - **Tests first:** Write `internal/web/dense_ui_contract_test.go` covering all 7 templates and CSS invariants; run `go test -timeout 60s -run TestDenseOperatorUIContract ./internal/web/...` (confirm every assertion exercises live rendered output across all 7 pages).

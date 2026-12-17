@@ -87,9 +87,9 @@ Today, sidebar navigation drifts across pages:
 
 Every rule from `dense-operator-ui` maps to a reusable primitive in [`style.css`](../../internal/web/static/style.css) (Designer-settled, `D-UI2`):
 
-1. **Rule 1 — Compact tables with fixed/`max-content` tracks, never stretched cards.**
-   - Cap `.main-canvas` content width to `max-width: 1440px` (aligned left within the shell or centered with modest gutter, never stretching sparse 2–5 row tables across 1920–2560px ultrawide screens).
-   - Provide `.dense-table` (real `<table>` or semantic CSS grid with explicit `max-content` / fixed `px` tracks for IDs, statuses, counts, dates, and compact `64–88px` bars, and `minmax(240px, 1fr)` reserved strictly for the primary title/prose column, capped with a sensible max column measure when sparse).
+1. **Rule 1 — Compact tables with shrink-to-fit metadata tracks, full-width operator canvas, never stretched cards.**
+   - Keep `.main-canvas` **full-width** (`width: 100%`, zero `max-width: 1440px` dead side gutters on desktop/ultrawide monitors) so high-density dispatch and sidings tables use the full viewport width cleanly; bound only prose/form/empty-state blocks (`max-width: 72ch` / `640px`) and keep sparse summary panels from stretching via `band-pair-wide` / fixed `72px` bars.
+   - Provide `.dense-table` with explicit shrink-to-fit (`width: 1%; white-space: nowrap;` / fixed `px`) tracks for IDs, compact state/tag clusters, counts, dates, and `64–88px` bars, and `width: 100%` reserved strictly for the primary title column so titles stay on one crisp line (~28px row height) instead of wrapping under bloated percentage-width metadata columns.
    - Standardize all inline progress/mix bars (`.bar-inline`) to `width: 72px` (`64–88px` envelope), `height: 6px`, rounded pill track. Replace the `140px` `.flow-bar` and unbounded `100%` `.survey-progress-bar` inside list rows with `.bar-inline`.
 2. **Rule 2 — Single fact per aligned tabular-numeral column.**
    - Provide `.num-col` (`font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap;`) and `.code-col` (`font-family: var(--mono); white-space: nowrap;`).
@@ -149,24 +149,24 @@ Each subsection below audits the current template against all 7 `dense-operator-
   - **Right panel — Attention & Active Context (`.dense-table`, compact):**
     - On **All Lines (`/`):** Pairs **Waiting on Other Lines** (compact 3-column table: `LINE`, `WAITING`, `FILED` — max 5 rows with `View all` if longer) and/or **Active Surveys** (compact 4-column table: `ID`, `SURVEY`, `PROGRESS` `72px` `.bar-inline`, `RESP` `X/N`). When neither exists, collapses so the Health table stays compact (`max-width: 720px`) instead of stretching across the viewport.
     - On **Single Line (`/?project=<slug>`):** Compact **Line Context** table (`Repo`, `Docs`, `Feedback Style`, `Metadata/Keywords` in clean `<dl>` rows with external Vantage/GitHub links) + line-scoped **Active Surveys** table (`ID`, `SURVEY`, `YOUR STATE`, `PROGRESS` `72px` bar).
-- **Primary Dispatch Table (`.dense-table.dispatch-table`):**
+- **Dense left sidebar & active-vs-all project scaling (Operator-revised, `D-UI1b`):**
+  - Keep `.sidebar` tightly packed (`padding: 0.5rem 0.45rem 1.25rem; gap: 0.55rem;`), single-line `.nav-item` rows (`padding: 0.22rem 0.45rem; font-size: 0.82rem;`), dropping the two-line `.nav-slug` stack under adopted project names (preserve `slug` in the `title` tooltip so ~2× as many lines fit without scrolling).
+  - When `len(AdoptedProjects) > 10`, show **Active / Frequent Lines** first (always including `SelectedProj` if adopted, plus top active lines ranked by open incoming + outgoing ticket counts, capped at 8–10 rows) followed by a compact `<details class="sidebar-all-lines"><summary>All lines (+N more)</summary>...</details>` disclosure and a lightweight inline `Filter lines…` input that filters across all lines and auto-expands matches. When `<= 10` projects exist, render flat with zero extra chrome.
+- **Primary Dispatch Table (`.dense-table.dispatch-table`, Operator-revised `D-UI4b`):**
   - Toolbar sits on one compact row: status filter tabs (`Active`, `All`, `Open`, `Triaged`, `In Progress`, `Resolved`) + inline FTS5 search input + Kind dropdown + Clear button.
-  - **Dedicated single-fact columns:**
-    - `ID` (`max-content`, mono, clickable to `/tickets/{DisplayID}` + compact GitHub/PR icon link if linked)
-    - `LINE` (`max-content`, **hidden when `SelectedProj != ""`** — promoted into the heading per Rule 5!)
-    - `STATUS` (`max-content`, status pill filter chip)
-    - `KIND` (`max-content`, kind chip + `SURVEY` pill if survey)
-    - `PRIO` (`max-content`, priority/severity chip or `—` when normal/unset)
-    - `DISPATCH` (`minmax(260px, 1fr)`, title link + compact inline topic/label chips + FTS5 snippet on search)
-    - `REPLIES` (`max-content`, `.num-col`, comment count or `—` when 0)
-    - `UPDATED` (`max-content`, `.num-col`, relative `<time>`)
-    - `REPORTER` (`max-content`, truncated `120px` max, full actor in `title`)
-  - PR metadata (`direction`, `shortSHA`, `ci_status`, `source_ref`) and trust/quarantine badges remain rendered cleanly in compact sub-badges without cramming into a combined header; `Recently Cleared` and `Outgoing` tables reuse the exact same column schema (promoting `CLEARED` as the timestamp header on Recently Cleared, and showing `TARGET LINE` instead of `LINE` on Outgoing).
+  - **Compact shrink-to-fit columns (`table-layout: auto`, `1%` `nowrap` metadata + `100%` `DISPATCH`, ~28px single-line rows):**
+    - `ID` (`1%`, `nowrap`, mono, clickable to `/tickets/{DisplayID}` + compact GitHub/PR icon link if linked)
+    - `LINE` (`1%`, `nowrap`, **hidden when `SelectedProj != ""`** — promoted into the heading per Rule 5!)
+    - `STATE` (`1%`, `nowrap`, tight inline flex cluster with `gap: 3px`: crisp status pill + compact inline `kind` tag + non-normal `prio` chip only when `priority != "normal"` — eliminating separate wide `KIND` and mostly-empty `PRIO` columns)
+    - `DISPATCH` (`100%`, primary single-line title link + compact inline speech-bubble reply counter `<span class="reply-pill">` with SVG bubble icon + tabular count when `CommentCount > 0`, eliminating the wide `REPLIES` column + inline topic/label chips + FTS5 snippet on search; render `.dispatch-flags` sub-badges ONLY when non-empty so ordinary rows carry zero extra vertical height)
+    - `REPORTER` (`1%`, `nowrap`, `max-width: 14ch` ellipsis, full actor in `title`)
+    - `UPDATED` (`1%`, `nowrap`, `.num-col`, relative `<time>`)
+  - PR metadata (`direction`, `shortSHA`, `ci_status`, `source_ref`) and trust/quarantine badges remain rendered cleanly in compact sub-badges; `Recently Cleared` (`CLEARED`) and `Outgoing` (`TARGET LINE`) and `/sidings` (`external.html`, `SIDING` / `FRICTION / REPRO`) reuse the exact same shrink-to-fit + inline speech-bubble reply counter schema.
 - **Deletion pass:** Delete topbar `station concourse` subtitle, `Concourse Telemetry` eyebrow, standalone `.outbox-banner` (sidebar `Outbox` badge already highlights pending count in amber/red — keep a compact inline pill inside the toolbar only if `OutboxCount > 0` so approval urgency is never missed while saving 56px of vertical height), redundant `.project-banner` open/total pills, redundant `.band-meta` count, `showing N of M cleared` prose, and constant `LINE` column on single-project views.
 - **Degenerate inputs:** Brand-new hub with zero adopted projects preserves `#first-run` welcome card with copyable `flapboard adopt` / `flapboard file --siding` commands (`TestBoardFirstRunCardOnBrandNewHub`); filtered-empty state preserves `Clear filters` (`TestBoardFilteredEmptyOffersClearFilters`); calm empty hub with adopted projects preserves calm empty message; failed `FlowStats` query renders `no data` across numeric cells instead of `0`.
 - **Rule 7 — Dual-viewport & dual-theme acceptance (`board.html`):**
   - **`1280×800`:** Slim `.solari-bar` (`<= 36px`), side-by-side `.band-pair-wide` (Health table + Attention/Surveys), single-row `.toolbar`, and at least 6 `.dispatch-table` rows render above `y = 800` with zero horizontal scroll.
-  - **`>= 1440px` (`1440×900`, `1920×1080`):** `.main-canvas` stays bounded (`<= 1440px`), `.bar-inline` and sparkline tracks stay `72px`, `.num-col` right edges (`NOW`, `REPLIES`, `UPDATED`) align cleanly, and Health + Context never stretch into whitespace deserts even when only 1–2 rows exist.
+  - **`>= 1440px` (`1440×900`, `1920×1080`):** `.main-canvas` fills the full viewport width with zero dead side gutters, `.bar-inline` and sparkline tracks stay `72px`, `.num-col` right edges (`NOW`, `UPDATED`) align cleanly, and `.dispatch-table` rows stay single-line (~28px) with `>= 70%` width for titles.
   - **Narrow (`390×844`, `<= 860px` / `<= 640px`):** Sidebar collapses cleanly, `.band-pair-wide` stacks to 1 column below `1100px`, `.toolbar` wraps without clipping search/kind controls, secondary columns (`REPORTER`, `PRIO`) stack or fold cleanly into compact sub-lines so `scrollWidth <= innerWidth` with zero clipped links.
   - **Both themes (Softened Dark & Warm Limestone Light):** Split-flap logo, sparkline strokes, `.bar-inline` segments, `.win-btn.active`, `.ext-state` pills, and `.table-legend` resolve 100% declared tokens with legible contrast in both `:root` and `[data-theme="light"]`.
 
