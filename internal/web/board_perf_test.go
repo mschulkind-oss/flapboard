@@ -34,8 +34,9 @@ func TestRenderBoardOutput(t *testing.T) {
 	}
 	got := fmt.Sprintf("%x", sha256.Sum256(out.Bytes()))
 	// Captured after merging PR lifecycle badges and Happy Path onboarding onto local template bindings,
-	// and again after adding the Roadmap & Docs sidebar link.
-	const want = "fa509cc0f3b4fbdbfc8b5bf9ceeb99bfd93ed5c5ecc2c26e4495aaf6084acb0f"
+	// and again after adding the Roadmap & Docs sidebar link, and after the Concourse health table,
+	// context panel, and toolbar outbox pill replaced the telemetry cards and outbox banner.
+	const want = "2d50491e4bd33024c78b1009646743a1133bffcb99e158561185dcd98dec1fcb"
 	if got != want {
 		t.Fatalf("board output hash = %s, want %s", got, want)
 	}

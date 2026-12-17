@@ -40,13 +40,6 @@
         </svg>
         <span class="flap">F</span><span class="flap">L</span><span class="flap">A</span><span class="flap">P</span><span class="flap">B</span><span class="flap">O</span><span class="flap">A</span><span class="flap">R</span><span class="flap">D</span>
       </a>
-      <span class="subtitle">
-        {{if .SelectedDetail}}
-          <a href="/">concourse</a> / <strong>{{.SelectedDetail.Slug}}</strong>
-        {{else}}
-          station concourse
-        {{end}}
-      </span>
       {{if .DevMode}}<span class="badge dev-badge">DEV</span>{{end}}
       {{if .ReadOnly}}<span class="badge ro-badge">READ-ONLY</span>{{end}}
     </div>
@@ -167,149 +160,186 @@
       </section>
       {{end}}
 
-      <section class="concourse-panel" aria-label="Concourse flow and health">
-        <div class="concourse-panel-head">
-          <div class="concourse-head-left">
-            <span class="eyebrow">
-              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 12h12M3 9l3-3 3 2 4-5"/></svg>
-              {{if .SelectedDetail}}{{.SelectedDetail.DisplayName}} · Line Health{{else}}Concourse Telemetry{{end}}
-            </span>
+      <section class="band-pair-wide" aria-label="Concourse health and context">
+        <section class="concourse-panel" aria-label="Concourse flow and health">
+          <div class="concourse-panel-head">
             <div class="window-switcher" role="group" aria-label="Activity window">
               <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .SelectedPriority}}priority={{.SelectedPriority}}&amp;{{end}}{{if .SelectedSeverity}}severity={{.SelectedSeverity}}&amp;{{end}}{{if .SelectedTopic}}topic={{.SelectedTopic}}&amp;{{end}}{{if .SelectedLabel}}label={{.SelectedLabel}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=6h" class="win-btn{{if eq .SelectedWindow "6h"}} active{{end}}" title="Last 6 hours (30m buckets)">6h</a>
               <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .SelectedPriority}}priority={{.SelectedPriority}}&amp;{{end}}{{if .SelectedSeverity}}severity={{.SelectedSeverity}}&amp;{{end}}{{if .SelectedTopic}}topic={{.SelectedTopic}}&amp;{{end}}{{if .SelectedLabel}}label={{.SelectedLabel}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=24h" class="win-btn{{if eq .SelectedWindow "24h"}} active{{end}}" title="Last 24 hours (hourly buckets)">24h</a>
               <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}{{if .SelectedStatus}}status={{.SelectedStatus}}&amp;{{end}}{{if .SelectedKind}}kind={{.SelectedKind}}&amp;{{end}}{{if .SelectedPriority}}priority={{.SelectedPriority}}&amp;{{end}}{{if .SelectedSeverity}}severity={{.SelectedSeverity}}&amp;{{end}}{{if .SelectedTopic}}topic={{.SelectedTopic}}&amp;{{end}}{{if .SelectedLabel}}label={{.SelectedLabel}}&amp;{{end}}{{if .Query}}q={{.Query}}&amp;{{end}}window=7d" class="win-btn{{if eq .SelectedWindow "7d"}} active{{end}}" title="Last 7 days (daily buckets)">7d</a>
             </div>
-          </div>
-          <div class="flow-bar-wrap" title="All-time flow mix: {{.Flow.DoneCount}} cleared, {{.Flow.InTransitCount}} in transit, {{.Flow.WaitingCount}} waiting">
-            <span class="flow-bar-label">{{.Flow.DoneCount}}/{{.Flow.TotalCount}} cleared</span>
-            <div class="flow-bar">
-              <span class="fb-done" style="width:{{.Flow.PctDone}}%"></span>
-              <span class="fb-transit" style="width:{{.Flow.PctInTransit}}%"></span>
-              <span class="fb-wait" style="width:{{.Flow.PctWaiting}}%"></span>
-              <span class="fb-blocked" style="width:{{.Flow.PctBlocked}}%"></span>
+            <div class="flow-bar-wrap" title="All-time flow mix: {{.Flow.DoneCount}} cleared, {{.Flow.InTransitCount}} in transit, {{.Flow.WaitingCount}} waiting">
+              {{if .FlowUnavailable}}
+              <span class="flow-bar-label"><span class="val-nodata">no data</span></span>
+              {{else}}
+              <span class="flow-bar-label">{{.Flow.DoneCount}}/{{.Flow.TotalCount}} cleared</span>
+              <div class="flow-bar">
+                <span class="fb-done" style="width:{{.Flow.PctDone}}%"></span>
+                <span class="fb-transit" style="width:{{.Flow.PctInTransit}}%"></span>
+                <span class="fb-wait" style="width:{{.Flow.PctWaiting}}%"></span>
+                <span class="fb-blocked" style="width:{{.Flow.PctBlocked}}%"></span>
+              </div>
+              {{end}}
             </div>
           </div>
-        </div>
 
-        <div class="telemetry-grid">
-          <div class="metric-cell{{if gt .Flow.WaitingCount 0}} tone-amber{{end}}">
-            <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=open&amp;window={{.SelectedWindow}}" class="metric-link">
-              <div class="metric-head">
-                <span class="metric-label">Waiting</span>
-                <span class="signal-dot{{if gt .Flow.WaitingCount 0}} sig-amber{{else}} sig-green{{end}}"></span>
-              </div>
-              <div class="metric-main">
-                <div class="metric-num">{{.Flow.WaitingCount}}</div>
-                <span class="metric-context">{{if gt .Flow.InboxOpen 0}}{{.Flow.InboxOpen}} inbox{{else}}untriaged{{end}}</span>
-              </div>
-              <div class="metric-period">
-                <strong class="period-val{{if gt .Flow.CreatedInWindow 0}} val-amber{{end}}">{{if gt .Flow.CreatedInWindow 0}}+{{.Flow.CreatedInWindow}}{{else}}0{{end}} filed</strong>
-                <span class="period-span">in last {{.Flow.WindowLabel}}</span>
-              </div>
-            </a>
-            {{if .Flow.CreatedSparkline.LinePath}}
-            <div class="spark-wrap" data-spark-points="{{.Flow.CreatedSparkline.PointsJSON}}" data-spark-unit="{{.Flow.BucketUnit}}" data-spark-noun="filed" data-spark-window="{{.Flow.WindowLabel}}" data-spark-peak="{{.Flow.CreatedSparkline.Peak}}">
-              <svg class="sparkline spark-amber" viewBox="0 0 {{.Flow.CreatedSparkline.Width}} {{.Flow.CreatedSparkline.Height}}" preserveAspectRatio="none" aria-label="Tickets filed over last {{.Flow.WindowLabel}}">
-                <defs>
-                  <linearGradient id="grad-amber" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="var(--amber)" stop-opacity="0.26"/>
-                    <stop offset="100%" stop-color="var(--amber)" stop-opacity="0.01"/>
-                  </linearGradient>
-                </defs>
-                <path class="spark-area" d="{{.Flow.CreatedSparkline.AreaPath}}" fill="url(#grad-amber)"/>
-                <path class="spark-line" d="{{.Flow.CreatedSparkline.LinePath}}" vector-effect="non-scaling-stroke"/>
-                <line class="spark-guide" x1="0" y1="0" x2="0" y2="{{.Flow.CreatedSparkline.Height}}" vector-effect="non-scaling-stroke"/>
-              </svg>
-              <span class="spark-dot" aria-hidden="true"></span>
-              <div class="spark-footer">
-                <span class="spark-readout">{{if .Flow.CreatedSparkline.HasAny}}peak {{.Flow.CreatedSparkline.Peak}}/{{.Flow.BucketUnit}}{{else}}no activity{{end}}</span>
-                <span class="spark-range">{{.Flow.WindowLabel}} → now</span>
-              </div>
+          <table class="dense-table health-table" aria-label="Health">
+            <thead>
+              <tr>
+                <th>STATE</th>
+                <th class="num-col now-col">NOW</th>
+                <th>DETAIL</th>
+                <th>WINDOW</th>
+                <th class="trend-col">TREND</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=open&amp;window={{.SelectedWindow}}"><span class="signal-dot{{if gt .Flow.WaitingCount 0}} sig-amber{{else}} sig-green{{end}}"></span> Waiting</a></td>
+                <td class="num-col now-col">{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}{{.Flow.WaitingCount}}{{end}}</td>
+                <td>{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}{{if gt .Flow.InboxOpen 0}}{{.Flow.InboxOpen}} inbox{{else}}untriaged{{end}}{{end}}</td>
+                <td>{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}<strong class="period-val{{if gt .Flow.CreatedInWindow 0}} val-amber{{end}}">{{if gt .Flow.CreatedInWindow 0}}+{{.Flow.CreatedInWindow}}{{else}}0{{end}} filed</strong> in last {{.Flow.WindowLabel}}{{end}}</td>
+                <td class="trend-col">
+                  {{if .FlowUnavailable}}<span class="val-nodata">no data</span>
+                  {{else if .Flow.CreatedSparkline.LinePath}}
+                  <div class="spark-wrap" data-spark-points="{{.Flow.CreatedSparkline.PointsJSON}}" data-spark-unit="{{.Flow.BucketUnit}}" data-spark-noun="filed" data-spark-window="{{.Flow.WindowLabel}}" data-spark-peak="{{.Flow.CreatedSparkline.Peak}}">
+                    <svg class="sparkline spark-amber" viewBox="0 0 {{.Flow.CreatedSparkline.Width}} {{.Flow.CreatedSparkline.Height}}" preserveAspectRatio="none" aria-label="Tickets filed over last {{.Flow.WindowLabel}}">
+                      <defs>
+                        <linearGradient id="grad-amber" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stop-color="var(--amber)" stop-opacity="0.26"/>
+                          <stop offset="100%" stop-color="var(--amber)" stop-opacity="0.01"/>
+                        </linearGradient>
+                      </defs>
+                      <path class="spark-area" d="{{.Flow.CreatedSparkline.AreaPath}}" fill="url(#grad-amber)"/>
+                      <path class="spark-line" d="{{.Flow.CreatedSparkline.LinePath}}" vector-effect="non-scaling-stroke"/>
+                      <line class="spark-guide" x1="0" y1="0" x2="0" y2="{{.Flow.CreatedSparkline.Height}}" vector-effect="non-scaling-stroke"/>
+                    </svg>
+                    <span class="spark-dot" aria-hidden="true"></span>
+                    <span class="spark-readout">{{if .Flow.CreatedSparkline.HasAny}}peak {{.Flow.CreatedSparkline.Peak}}/{{.Flow.BucketUnit}}{{else}}no activity{{end}}</span>
+                  </div>
+                  {{else}}<span class="val-absent">—</span>{{end}}
+                </td>
+              </tr>
+              <tr>
+                <td><a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress&amp;window={{.SelectedWindow}}"><span class="signal-dot{{if gt .Flow.InProgressCount 0}} sig-blue{{end}}"></span> In Transit</a></td>
+                <td class="num-col now-col">{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}{{.Flow.InTransitCount}}{{end}}</td>
+                <td>{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}{{.Flow.InProgressCount}} moving, {{.Flow.TriagedCount}} triaged{{end}}</td>
+                <td>{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}active now{{end}}</td>
+                <td class="trend-col">{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}<span class="bar-inline" title="{{.Flow.PctInTransit}}% of all tickets in transit"><i style="width:{{.Flow.PctInTransit}}%"></i></span>{{end}}</td>
+              </tr>
+              <tr>
+                <td><a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=active&amp;window={{.SelectedWindow}}"><span class="signal-dot{{if gt .Flow.BlockedCount 0}} sig-red{{else}} sig-green{{end}}"></span> Friction</a></td>
+                <td class="num-col now-col">{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}{{.Flow.OpenBugsCount}}{{end}}</td>
+                <td>{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}open bugs, {{.Flow.HighUrgentCount}} urgent, {{.Flow.NeedsInfoCount}} stalled{{end}}</td>
+                <td>{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}active now{{end}}</td>
+                <td class="trend-col">{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}<span class="bar-inline" title="{{.Flow.PctBlocked}}% of all tickets stalled"><i style="width:{{.Flow.PctBlocked}}%"></i></span>{{end}}</td>
+              </tr>
+              <tr>
+                <td><a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=resolved&amp;window={{.SelectedWindow}}"><span class="signal-dot sig-green"></span> Cleared</a></td>
+                <td class="num-col now-col">{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}{{.Flow.DoneCount}}{{end}}</td>
+                <td>{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}all time{{end}}</td>
+                <td>{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}<strong class="period-val{{if gt .Flow.ClearedInWindow 0}} val-green{{end}}">{{if gt .Flow.ClearedInWindow 0}}+{{.Flow.ClearedInWindow}}{{else}}0{{end}} cleared</strong> in last {{.Flow.WindowLabel}}{{end}}</td>
+                <td class="trend-col">
+                  {{if .FlowUnavailable}}<span class="val-nodata">no data</span>
+                  {{else if .Flow.ClearedSparkline.LinePath}}
+                  <div class="spark-wrap" data-spark-points="{{.Flow.ClearedSparkline.PointsJSON}}" data-spark-unit="{{.Flow.BucketUnit}}" data-spark-noun="cleared" data-spark-window="{{.Flow.WindowLabel}}" data-spark-peak="{{.Flow.ClearedSparkline.Peak}}">
+                    <svg class="sparkline spark-green" viewBox="0 0 {{.Flow.ClearedSparkline.Width}} {{.Flow.ClearedSparkline.Height}}" preserveAspectRatio="none" aria-label="Tickets cleared over last {{.Flow.WindowLabel}}">
+                      <defs>
+                        <linearGradient id="grad-green" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stop-color="var(--green)" stop-opacity="0.26"/>
+                          <stop offset="100%" stop-color="var(--green)" stop-opacity="0.01"/>
+                        </linearGradient>
+                      </defs>
+                      <path class="spark-area" d="{{.Flow.ClearedSparkline.AreaPath}}" fill="url(#grad-green)"/>
+                      <path class="spark-line" d="{{.Flow.ClearedSparkline.LinePath}}" vector-effect="non-scaling-stroke"/>
+                      <line class="spark-guide" x1="0" y1="0" x2="0" y2="{{.Flow.ClearedSparkline.Height}}" vector-effect="non-scaling-stroke"/>
+                    </svg>
+                    <span class="spark-dot" aria-hidden="true"></span>
+                    <span class="spark-readout">{{if .Flow.ClearedSparkline.HasAny}}peak {{.Flow.ClearedSparkline.Peak}}/{{.Flow.BucketUnit}}{{else}}no activity{{end}}</span>
+                  </div>
+                  {{else}}<span class="val-absent">—</span>{{end}}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section class="concourse-panel concourse-context" aria-label="Concourse context">
+          {{if .SelectedDetail}}
+          <div class="concourse-panel-head"><h2 class="band-title">Line Context</h2></div>
+          <div class="concourse-context-body">
+            <table class="dense-table line-context-table" aria-label="Line context">
+              <tbody>
+                <tr>
+                  <td>For {{.SelectedDetail.Slug}}</td>
+                  <td class="num-col">{{if .FlowUnavailable}}<span class="val-nodata">no data</span>{{else}}{{.SelectedDetail.OpenCount}} open · {{.SelectedDetail.TotalCount}} total{{end}}</td>
+                </tr>
+                {{if not .SelectedDetail.IsInbox}}
+                <tr>
+                  <td>Filed by {{.SelectedDetail.Slug}}</td>
+                  <td class="num-col">{{.SelectedDetail.OutgoingOpenCount}} open · {{.SelectedDetail.OutgoingTotalCount}} total</td>
+                </tr>
+                {{end}}
+              </tbody>
+            </table>
+          {{else}}
+          <div class="concourse-panel-head"><h2 class="band-title">Waiting on Other Lines</h2></div>
+          <div class="concourse-context-body">
+            {{if .FlowUnavailable}}
+            <p class="val-nodata">no data</p>
+            {{else if .Flow.WaitingProjects}}
+            <div class="waiting-chips">
+              {{range .Flow.WaitingProjects}}
+              <a href="/?project={{.Project}}#outgoing" class="wait-chip">
+                <span class="wait-proj">{{.Project}}</span>
+                <span class="wait-num">{{.OpenWaiting}}</span>
+              </a>
+              {{end}}
             </div>
+            {{else}}
+            <p class="val-absent">No line is waiting on another line.</p>
             {{end}}
+          {{end}}
+
+          {{if .ActiveSurveysUnavailable}}
+          <p class="val-nodata">Active surveys: no data</p>
+          {{else if .ActiveSurveys}}
+          <section class="active-surveys-strip" aria-label="Active surveys">
+            <div class="active-surveys-head">
+              <span class="active-surveys-title">
+                <span class="survey-pill">SURVEY</span>
+                <span>Active Surveys ({{len .ActiveSurveys}})</span>
+              </span>
+              <a href="/surveys" class="section-link">View all surveys →</a>
+            </div>
+            <div class="active-surveys-list">
+              {{range .ActiveSurveys}}{{$ticket := .Ticket}}
+              <a href="/tickets/{{.DisplayID}}" class="active-survey-item">
+                <span class="active-survey-main">
+                  <span class="ticket-id">{{$ticket.ID}}</span>
+                  <span class="proj-pill">{{$ticket.Project}}</span>
+                  <span class="active-survey-name">{{$ticket.Title}}</span>
+                </span>
+                <span class="active-survey-meta">
+                  {{if .TargetState}}
+                  <span class="survey-state-pill {{.TargetStateClass}}">{{.TargetState}}</span>
+                  {{end}}
+                  <span class="survey-progress-bar survey-progress-compact" title="{{.Progress.RespondedCount}} responded · {{.Progress.AckedCount}} acked · {{.Progress.PendingCount}} pending">
+                    {{if gt .Progress.RespondedPct 0}}<span class="sp-seg sp-responded" style="width:{{.Progress.RespondedPct}}%"></span>{{end}}
+                    {{if gt .Progress.AckedPct 0}}<span class="sp-seg sp-acked" style="width:{{.Progress.AckedPct}}%"></span>{{end}}
+                    {{if gt .Progress.PendingPct 0}}<span class="sp-seg sp-pending" style="width:{{.Progress.PendingPct}}%"></span>{{end}}
+                  </span>
+                  <span class="survey-frac-text">{{.Progress.RespondedCount}}/{{.Progress.TotalTargets}}</span>
+                </span>
+              </a>
+              {{end}}
+            </div>
+          </section>
+          {{else}}
+          <p class="val-absent">No active surveys.</p>
+          {{end}}
           </div>
-
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=in_progress&amp;window={{.SelectedWindow}}" class="metric-cell metric-cell-link{{if gt .Flow.InTransitCount 0}} tone-blue{{end}}">
-            <div class="metric-head">
-              <span class="metric-label">In Transit</span>
-              <span class="signal-dot{{if gt .Flow.InProgressCount 0}} sig-blue{{end}}"></span>
-            </div>
-            <div class="metric-main">
-              <div class="metric-num">{{.Flow.InTransitCount}}</div>
-              <span class="metric-context">active</span>
-            </div>
-            <div class="metric-period">
-              <strong class="period-val val-blue">{{.Flow.InProgressCount}} moving</strong>
-              <span class="period-span">· {{.Flow.TriagedCount}} triaged</span>
-            </div>
-          </a>
-
-          <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=active&amp;window={{.SelectedWindow}}" class="metric-cell metric-cell-link{{if gt .Flow.BlockedCount 0}} tone-red{{end}}">
-            <div class="metric-head">
-              <span class="metric-label">Friction</span>
-              <span class="signal-dot{{if gt .Flow.BlockedCount 0}} sig-red{{else}} sig-green{{end}}"></span>
-            </div>
-            <div class="metric-main">
-              <div class="metric-num">{{.Flow.OpenBugsCount}}</div>
-              <span class="metric-context">open bugs</span>
-            </div>
-            <div class="metric-period">
-              <strong class="period-val{{if gt .Flow.HighUrgentCount 0}} val-red{{end}}">{{.Flow.HighUrgentCount}} urgent</strong>
-              <span class="period-span">· {{.Flow.NeedsInfoCount}} stalled</span>
-            </div>
-          </a>
-
-          <div class="metric-cell tone-green">
-            <a href="/?{{if .SelectedProj}}project={{.SelectedProj}}&amp;{{end}}status=resolved&amp;window={{.SelectedWindow}}" class="metric-link">
-              <div class="metric-head">
-                <span class="metric-label">Cleared</span>
-                <span class="signal-dot sig-green"></span>
-              </div>
-              <div class="metric-main">
-                <div class="metric-num">{{.Flow.DoneCount}}</div>
-                <span class="metric-context">all time</span>
-              </div>
-              <div class="metric-period">
-                <strong class="period-val{{if gt .Flow.ClearedInWindow 0}} val-green{{end}}">{{if gt .Flow.ClearedInWindow 0}}+{{.Flow.ClearedInWindow}}{{else}}0{{end}} cleared</strong>
-                <span class="period-span">in last {{.Flow.WindowLabel}}</span>
-              </div>
-            </a>
-            {{if .Flow.ClearedSparkline.LinePath}}
-            <div class="spark-wrap" data-spark-points="{{.Flow.ClearedSparkline.PointsJSON}}" data-spark-unit="{{.Flow.BucketUnit}}" data-spark-noun="cleared" data-spark-window="{{.Flow.WindowLabel}}" data-spark-peak="{{.Flow.ClearedSparkline.Peak}}">
-              <svg class="sparkline spark-green" viewBox="0 0 {{.Flow.ClearedSparkline.Width}} {{.Flow.ClearedSparkline.Height}}" preserveAspectRatio="none" aria-label="Tickets cleared over last {{.Flow.WindowLabel}}">
-                <defs>
-                  <linearGradient id="grad-green" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="var(--green)" stop-opacity="0.26"/>
-                    <stop offset="100%" stop-color="var(--green)" stop-opacity="0.01"/>
-                  </linearGradient>
-                </defs>
-                <path class="spark-area" d="{{.Flow.ClearedSparkline.AreaPath}}" fill="url(#grad-green)"/>
-                <path class="spark-line" d="{{.Flow.ClearedSparkline.LinePath}}" vector-effect="non-scaling-stroke"/>
-                <line class="spark-guide" x1="0" y1="0" x2="0" y2="{{.Flow.ClearedSparkline.Height}}" vector-effect="non-scaling-stroke"/>
-              </svg>
-              <span class="spark-dot" aria-hidden="true"></span>
-              <div class="spark-footer">
-                <span class="spark-readout">{{if .Flow.ClearedSparkline.HasAny}}peak {{.Flow.ClearedSparkline.Peak}}/{{.Flow.BucketUnit}}{{else}}no activity{{end}}</span>
-                <span class="spark-range">{{.Flow.WindowLabel}} → now</span>
-              </div>
-            </div>
-            {{end}}
-          </div>
-        </div>
-
-        {{if and (eq .SelectedProj "") .Flow.WaitingProjects}}
-        <div class="concourse-panel-foot" aria-label="Projects waiting on other lines">
-          <span class="waiting-label">WAITING ON OTHER LINES</span>
-          <div class="waiting-chips">
-            {{range .Flow.WaitingProjects}}
-            <a href="/?project={{.Project}}#outgoing" class="wait-chip">
-              <span class="wait-proj">{{.Project}}</span>
-              <span class="wait-num">{{.OpenWaiting}}</span>
-            </a>
-            {{end}}
-          </div>
-        </div>
-        {{end}}
+        </section>
       </section>
 
       {{if .SelectedDetail}}
@@ -367,66 +397,24 @@
       </section>
       {{end}}
 
-      {{if gt .Sidebar.OutboxCount 0}}
-      <section class="outbox-banner" aria-label="Pending External Outbox">
-        <div class="outbox-banner-main">
-          <span class="outbox-pill">OUTBOX</span>
-          <span>Pending External Outbox: <strong>{{.Sidebar.OutboxCount}}</strong> public {{if eq .Sidebar.OutboxCount 1}}comment{{else}}comments{{end}} awaiting approval</span>
-        </div>
-        <a href="/outbox" class="section-link">Review Outbox →</a>
-      </section>
-      {{end}}
-
-      {{if .ActiveSurveys}}
-      <section class="active-surveys-strip" aria-label="Active surveys">
-        <div class="active-surveys-head">
-          <span class="active-surveys-title">
-            <span class="survey-pill">SURVEY</span>
-            <span>Active Surveys ({{len .ActiveSurveys}})</span>
-          </span>
-          <a href="/surveys" class="section-link">View all surveys →</a>
-        </div>
-        <div class="active-surveys-list">
-          {{range .ActiveSurveys}}{{$ticket := .Ticket}}
-          <a href="/tickets/{{.DisplayID}}" class="active-survey-item">
-            <span class="active-survey-main">
-              <span class="ticket-id">{{$ticket.ID}}</span>
-              <span class="proj-pill">{{$ticket.Project}}</span>
-              <span class="active-survey-name">{{$ticket.Title}}</span>
-            </span>
-            <span class="active-survey-meta">
-              {{if .TargetState}}
-              <span class="survey-state-pill {{.TargetStateClass}}">{{.TargetState}}</span>
-              {{end}}
-              <span class="survey-progress-bar survey-progress-compact" title="{{.Progress.RespondedCount}} responded · {{.Progress.AckedCount}} acked · {{.Progress.PendingCount}} pending">
-                {{if gt .Progress.RespondedPct 0}}<span class="sp-seg sp-responded" style="width:{{.Progress.RespondedPct}}%"></span>{{end}}
-                {{if gt .Progress.AckedPct 0}}<span class="sp-seg sp-acked" style="width:{{.Progress.AckedPct}}%"></span>{{end}}
-                {{if gt .Progress.PendingPct 0}}<span class="sp-seg sp-pending" style="width:{{.Progress.PendingPct}}%"></span>{{end}}
-              </span>
-              <span class="survey-frac-text">{{.Progress.RespondedCount}}/{{.Progress.TotalTargets}}</span>
-            </span>
-          </a>
-          {{end}}
-        </div>
-      </section>
-      {{end}}
-
       <section class="band band-dispatch" aria-label="Ticket dispatch">
         <div class="band-head">
           <h2 class="band-title">{{if .SelectedDetail}}Line Dispatch{{else}}Dispatch Board{{end}}</h2>
-          <span class="band-meta">{{.TotalCount}} {{.SelectedStatus}} tickets{{if gt .FiledByCount 0}} · {{.FiledByCount}} outgoing{{end}}</span>
         </div>
 
         <div class="toolbar">
         <div class="status-tabs" role="tablist">
-          <a href="{{boardFilterURL $ "status" "active"}}" class="tab{{if eq .SelectedStatus "active"}} active{{end}}">Active <span class="tab-count">{{.Flow.ActiveCount}}</span></a>
-          <a href="{{boardFilterURL $ "status" "all"}}" class="tab{{if eq .SelectedStatus "all"}} active{{end}}">All <span class="tab-count">{{.Flow.TotalCount}}</span></a>
-          <a href="{{boardFilterURL $ "status" "open"}}" class="tab{{if eq .SelectedStatus "open"}} active{{end}}">Open <span class="tab-count">{{.Flow.WaitingCount}}</span></a>
-          <a href="{{boardFilterURL $ "status" "triaged"}}" class="tab{{if eq .SelectedStatus "triaged"}} active{{end}}">Triaged <span class="tab-count">{{.Flow.TriagedCount}}</span></a>
-          <a href="{{boardFilterURL $ "status" "in_progress"}}" class="tab{{if eq .SelectedStatus "in_progress"}} active{{end}}">In Progress <span class="tab-count">{{.Flow.InProgressCount}}</span></a>
-          <a href="{{boardFilterURL $ "status" "resolved"}}" class="tab{{if eq .SelectedStatus "resolved"}} active{{end}}">Resolved <span class="tab-count">{{.Flow.DoneCount}}</span></a>
+          <a href="{{boardFilterURL $ "status" "active"}}" class="tab{{if eq .SelectedStatus "active"}} active{{end}}">Active <span class="tab-count">{{if .FlowUnavailable}}no data{{else}}{{.Flow.ActiveCount}}{{end}}</span></a>
+          <a href="{{boardFilterURL $ "status" "all"}}" class="tab{{if eq .SelectedStatus "all"}} active{{end}}">All <span class="tab-count">{{if .FlowUnavailable}}no data{{else}}{{.Flow.TotalCount}}{{end}}</span></a>
+          <a href="{{boardFilterURL $ "status" "open"}}" class="tab{{if eq .SelectedStatus "open"}} active{{end}}">Open <span class="tab-count">{{if .FlowUnavailable}}no data{{else}}{{.Flow.WaitingCount}}{{end}}</span></a>
+          <a href="{{boardFilterURL $ "status" "triaged"}}" class="tab{{if eq .SelectedStatus "triaged"}} active{{end}}">Triaged <span class="tab-count">{{if .FlowUnavailable}}no data{{else}}{{.Flow.TriagedCount}}{{end}}</span></a>
+          <a href="{{boardFilterURL $ "status" "in_progress"}}" class="tab{{if eq .SelectedStatus "in_progress"}} active{{end}}">In Progress <span class="tab-count">{{if .FlowUnavailable}}no data{{else}}{{.Flow.InProgressCount}}{{end}}</span></a>
+          <a href="{{boardFilterURL $ "status" "resolved"}}" class="tab{{if eq .SelectedStatus "resolved"}} active{{end}}">Resolved <span class="tab-count">{{if .FlowUnavailable}}no data{{else}}{{.Flow.DoneCount}}{{end}}</span></a>
         </div>
 
+        {{if gt .Sidebar.OutboxCount 0}}
+        <a href="/outbox" class="outbox-toolbar-pill" aria-label="Pending External Outbox" title="{{.Sidebar.OutboxCount}} public {{if eq .Sidebar.OutboxCount 1}}comment{{else}}comments{{end}} awaiting approval">OUTBOX <strong>{{.Sidebar.OutboxCount}}</strong> pending</a>
+        {{end}}
         <form class="filters" method="get" action="/">
           {{if .SelectedProj}}<input type="hidden" name="project" value="{{.SelectedProj}}">{{end}}
           {{if .SelectedStatus}}<input type="hidden" name="status" value="{{.SelectedStatus}}">{{end}}
@@ -1414,7 +1402,7 @@
           dot.style.left = pxX.toFixed(1) + "px";
           dot.style.top = pxY.toFixed(1) + "px";
           const tLabel = fmtBucketTime(p.t);
-          readout.textContent = (tLabel ? tLabel + " · " : "") + p.v + " " + noun;
+          readout.textContent = (tLabel ? tLabel + ", " : "") + p.v + " " + noun;
         }
 
         function reset() {
