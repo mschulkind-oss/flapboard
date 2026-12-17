@@ -3,7 +3,7 @@ status: accepted
 stage: DECIDED
 owner: mschulkind
 planning-actions: none
-next: "Execute Tasks ui-1 through ui-8 in order"
+next: "Execute the remaining Tasks ui-7 and ui-8; ui-1 through ui-6 have landed"
 depends-on:
   - ./dense-operator-web-ui.md
 ---
