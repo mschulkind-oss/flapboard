@@ -5047,6 +5047,9 @@ func TestWebPolicyLoginCookieStaysScoped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTicket(beta): %v", err)
 	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "task", Title: "LOGIN beta survey", Targets: []string{"alpha"}, Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket(beta survey): %v", err)
+	}
 	srv, err := New(h, Options{HeartbeatInterval: 5 * time.Second})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -5072,9 +5075,53 @@ func TestWebPolicyLoginCookieStaysScoped(t *testing.T) {
 	if code, body := webGet(t, ts, "/tickets/"+betaTk.ID, cookie, ""); code != http.StatusNotFound || strings.Contains(body, "LOGIN beta probe") {
 		t.Fatalf("login-scoped beta ticket = %d, want uniform 404", code)
 	}
-	if code, body := webGet(t, ts, "/", cookie, ""); code != http.StatusOK || strings.Contains(body, "LOGIN beta probe") {
-		t.Fatalf("login-scoped board = %d and leaks beta ticket", code)
+	for _, path := range []string{"/", "/surveys?status=all", "/outbox", "/sidings", "/external", "/feedback"} {
+		code, body := webGet(t, ts, path, cookie, "")
+		if code != http.StatusOK || strings.Contains(body, "LOGIN beta probe") || strings.Contains(body, "LOGIN beta survey") {
+			t.Fatalf("login-scoped GET %s = %d and leaks beta data", path, code)
+		}
 	}
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	streamReq, err := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/ui/events?ticket="+betaTk.ID, nil)
+	if err != nil {
+		t.Fatalf("NewRequest /ui/events: %v", err)
+	}
+	streamReq.AddCookie(&http.Cookie{Name: "flapboard_web_token", Value: cookie})
+	streamResp, err := ts.Client().Do(streamReq)
+	if err != nil {
+		t.Fatalf("GET /ui/events: %v", err)
+	}
+	streamLines := make(chan string, 8)
+	go func() {
+		defer close(streamLines)
+		scanner := bufio.NewScanner(streamResp.Body)
+		for scanner.Scan() {
+			streamLines <- scanner.Text()
+		}
+	}()
+	if line := <-streamLines; line != ": connected" {
+		t.Fatalf("login-scoped /ui/events first line = %q, want connected marker", line)
+	}
+	updated := "LOGIN beta event after auth"
+	if _, err := h.UpdateTicket(betaTk.ID, hub.UpdateTicketInput{Title: &updated, Actor: "test"}); err != nil {
+		t.Fatalf("UpdateTicket(beta): %v", err)
+	}
+	streamDeadline := time.After(300 * time.Millisecond)
+	for {
+		select {
+		case line := <-streamLines:
+			if strings.HasPrefix(line, "data:") {
+				t.Fatalf("login-scoped /ui/events leaked hidden event: %q", line)
+			}
+		case <-streamDeadline:
+			goto streamDone
+		}
+	}
+streamDone:
+	streamCancel()
+	_ = streamResp.Body.Close()
+
 	if code, _ := webGet(t, ts, "/roadmap", cookie, ""); code != http.StatusOK {
 		t.Fatalf("login-scoped /roadmap = %d, want 200", code)
 	}
@@ -5184,3 +5231,553 @@ func TestWebRoadmapIgnoresTicketReadDenial(t *testing.T) {
 		}
 	}
 }
+
+// TestRemainingWebPagesStayWithinExplicitScope covers the second Web UI group with both login
+// cookies and trusted-proxy scopes. It also seeds a real siding ticket, pending reply, and PR action
+// so Outbox and External must make policy decisions rather than merely hiding an empty fixture.
+func TestRemainingWebPagesStayWithinExplicitScope(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, true)
+	if _, err := h.UpdateProject("beta", hub.UpdateProjectInput{
+		Type:  stringPtrForTest(model.BoardTypeExternal),
+		Repo:  stringPtrForTest("secret-owner/private-siding"),
+		Actor: "test",
+	}); err != nil {
+		t.Fatalf("UpdateProject(beta): %v", err)
+	}
+	betaPR, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "beta", Actor: "test",
+		Ref: model.ExternalRef{Adapter: "github", Key: "secret/pr#41", Kind: "pr", State: "open",
+			URL: "https://github.com/secret/pr/pull/41", HeadSHA: strings.Repeat("b", 40)},
+		Kind: "pr", Title: "BETA REMAINING SECRET PR", Provenance: "github:secret/pr",
+		Trust: model.TrustUntrusted, Sensitivity: model.SensitivityPublic, SourceRef: "secret/pr#41",
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket(beta): %v", err)
+	}
+	if _, _, _, err := h.AddComment(betaPR.ID, hub.AddCommentInput{
+		Body: "BETA SECRET OUTBOX COMMENT", Visibility: model.VisibilityPublic, Actor: "agent",
+	}); err != nil {
+		t.Fatalf("AddComment(beta): %v", err)
+	}
+	if _, _, err := h.ProposePRAction(context.Background(), hub.ProposePRActionInput{
+		TicketID: betaPR.ID, Type: "reply", HeadSHA: strings.Repeat("b", 40), Body: "BETA SECRET PR ACTION", Actor: "agent",
+	}); err != nil {
+		t.Fatalf("ProposePRAction(beta): %v", err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "alpha", Kind: "task", Title: "ALPHA SURVEY TARGETS", Targets: []string{"beta"}, Actor: "test",
+	}); err != nil {
+		t.Fatalf("CreateTicket(alpha survey): %v", err)
+	}
+
+	for _, auth := range []struct {
+		name, cookie, scope string
+	}{
+		{name: "login-cookie", cookie: "tok-alpha"},
+		{name: "trusted-proxy", scope: "alpha"},
+	} {
+		for _, path := range []string{"/surveys?status=all", "/outbox", "/sidings", "/external", "/external?source=beta", "/feedback"} {
+			code, body := webGet(t, ts, path, auth.cookie, auth.scope)
+			if code != http.StatusOK {
+				t.Fatalf("%s GET %s = %d, want 200", auth.name, path, code)
+			}
+			for _, secret := range []string{"BETA REMAINING SECRET PR", "BETA SECRET OUTBOX COMMENT", "BETA SECRET PR ACTION", "secret-owner/private-siding"} {
+				if strings.Contains(body, secret) {
+					t.Fatalf("%s GET %s leaked %q", auth.name, path, secret)
+				}
+			}
+			if path == "/external?source=beta" && strings.Contains(body, `name="source" value="beta"`) {
+				t.Fatalf("%s undiscoverable source was echoed into the response", auth.name)
+			}
+		}
+		_, surveys := webGet(t, ts, "/surveys?status=all", auth.cookie, auth.scope)
+		if !strings.Contains(surveys, "ALPHA SURVEY TARGETS") || strings.Contains(surveys, `/?project=beta`) {
+			t.Fatalf("%s survey targets were not sanitized: beta project reference remains", auth.name)
+		}
+	}
+}
+
+// TestRemainingWebPagesUseConditionalTicketRead verifies the conditional Go path at the HTTP
+// surface: discoverable siding metadata remains visible, while denied tickets, comments, PR cards,
+// and survey counts do not. A matching allowed alpha ticket is the positive control.
+func TestRemainingWebPagesUseConditionalTicketRead(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, true)
+	if _, err := h.UpdateProject("beta", hub.UpdateProjectInput{
+		Type:  stringPtrForTest(model.BoardTypeExternal),
+		Repo:  stringPtrForTest("owner/discoverable-beta"),
+		Actor: "test",
+	}); err != nil {
+		t.Fatalf("UpdateProject(beta): %v", err)
+	}
+	makePR := func(project, title, key, sha string) model.Ticket {
+		t.Helper()
+		tk, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+			Project: project, Actor: "test",
+			Ref: model.ExternalRef{Adapter: "github", Key: key, Kind: "pr", State: "open",
+				URL: "https://github.com/" + strings.Replace(key, "#", "/pull/", 1), HeadSHA: sha},
+			Kind: "pr", Title: title, Provenance: "github:" + strings.Split(key, "#")[0],
+			Trust: model.TrustUntrusted, Sensitivity: model.SensitivityPublic, SourceRef: key,
+		})
+		if err != nil {
+			t.Fatalf("UpsertExternalTicket(%s): %v", project, err)
+		}
+		return tk
+	}
+	alphaPR := makePR("alpha", "ALPHA CONDITIONAL VISIBLE PR", "alpha/pr#1", strings.Repeat("a", 40))
+	betaPR := makePR("beta", "BETA CONDITIONAL HIDDEN PR", "beta/pr#2", strings.Repeat("b", 40))
+	for _, item := range []struct {
+		tk      model.Ticket
+		body    string
+		action  string
+		headSHA string
+	}{
+		{tk: alphaPR, body: "ALPHA CONDITIONAL VISIBLE COMMENT", action: "ALPHA CONDITIONAL VISIBLE ACTION", headSHA: strings.Repeat("a", 40)},
+		{tk: betaPR, body: "BETA CONDITIONAL HIDDEN COMMENT", action: "BETA CONDITIONAL HIDDEN ACTION", headSHA: strings.Repeat("b", 40)},
+	} {
+		if _, _, _, err := h.AddComment(item.tk.ID, hub.AddCommentInput{Body: item.body, Visibility: model.VisibilityPublic, Actor: "agent"}); err != nil {
+			t.Fatalf("AddComment(%s): %v", item.tk.ID, err)
+		}
+		if _, _, err := h.ProposePRAction(context.Background(), hub.ProposePRActionInput{
+			TicketID: item.tk.ID, Type: "reply", HeadSHA: item.headSHA, Body: item.action, Actor: "agent",
+		}); err != nil {
+			t.Fatalf("ProposePRAction(%s): %v", item.tk.ID, err)
+		}
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "ALPHA CONDITIONAL SURVEY", Targets: []string{"beta"}, Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket(alpha task survey): %v", err)
+	}
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "bug", Title: "ALPHA FORBIDDEN BUG SURVEY", Targets: []string{"beta"}, Actor: "test"}); err != nil {
+		t.Fatalf("CreateTicket(alpha bug survey): %v", err)
+	}
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules,
+		model.PolicyRule{ID: "conditional-beta-pr", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Projects: []string{"beta"}, Kinds: []string{"pr"}, Effect: "forbid"},
+		model.PolicyRule{ID: "conditional-alpha-bug", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Projects: []string{"alpha"}, Kinds: []string{"bug"}, Effect: "forbid"},
+	)
+
+	for _, path := range []string{"/external", "/sidings", "/feedback"} {
+		code, body := webGet(t, ts, path, "tok-multi", "")
+		if code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, code)
+		}
+		if path != "/feedback" && !strings.Contains(body, "owner/discoverable-beta") {
+			t.Fatalf("GET %s dropped discoverable siding metadata", path)
+		}
+		if strings.Contains(body, "BETA CONDITIONAL HIDDEN PR") {
+			t.Fatalf("GET %s leaked conditionally forbidden siding ticket", path)
+		}
+	}
+	code, surveys := webGet(t, ts, "/surveys?status=all", "tok-multi", "")
+	if code != http.StatusOK || !strings.Contains(surveys, "ALPHA CONDITIONAL SURVEY") || strings.Contains(surveys, "ALPHA FORBIDDEN BUG SURVEY") {
+		t.Fatalf("conditional surveys = %d with wrong rows", code)
+	}
+	if !strings.Contains(surveys, `>All <span class="tab-count">1</span>`) || !strings.Contains(surveys, `>Active <span class="tab-count">1</span>`) {
+		t.Fatalf("conditional survey counts included forbidden tickets")
+	}
+	code, outbox := webGet(t, ts, "/outbox", "tok-multi", "")
+	if code != http.StatusOK {
+		t.Fatalf("GET /outbox = %d, want 200", code)
+	}
+	for _, visible := range []string{"ALPHA CONDITIONAL VISIBLE COMMENT", "ALPHA CONDITIONAL VISIBLE ACTION"} {
+		if !strings.Contains(outbox, visible) {
+			t.Fatalf("conditional /outbox omitted allowed item %q", visible)
+		}
+	}
+	for _, hidden := range []string{"BETA CONDITIONAL HIDDEN COMMENT", "BETA CONDITIONAL HIDDEN ACTION", "BETA CONDITIONAL HIDDEN PR"} {
+		if strings.Contains(outbox, hidden) {
+			t.Fatalf("conditional /outbox leaked %q", hidden)
+		}
+	}
+	if !strings.Contains(outbox, "PR Actions (1)") {
+		t.Fatalf("conditional /outbox PR action count included a forbidden card")
+	}
+
+	// A uniform ticket:read denial must make selecting the discoverable siding indistinguishable from
+	// selecting a nonexistent one. Discovery still keeps beta in the general source list, but the
+	// selected view must not retain its repository metadata or a distinct selection marker.
+	// Keep the unrelated alpha-only conditional rule. candidateProjects must remain conservative
+	// in that situation, but authoritative siding selection must still recognize beta's uniform deny.
+	h.Config().Policy.Rules = slices.DeleteFunc(h.Config().Policy.Rules, func(rule model.PolicyRule) bool {
+		return rule.ID == "conditional-beta-pr"
+	})
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "uniform-beta-ticket-denial", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Projects: []string{"beta"}, Effect: "forbid",
+	})
+	for _, route := range []string{"/sidings", "/external"} {
+		_, denied := webGet(t, ts, route+"?source=beta", "tok-multi", "")
+		_, missing := webGet(t, ts, route+"?source=missing", "tok-multi", "")
+		if denied != missing {
+			n := 0
+			for n < len(denied) && n < len(missing) && denied[n] == missing[n] {
+				n++
+			}
+			start := max(0, n-80)
+			deniedEnd := min(len(denied), n+160)
+			missingEnd := min(len(missing), n+160)
+			t.Fatalf("%s denied and nonexistent siding selections differ at %d:\ndenied: %q\nmissing: %q", route, n, denied[start:deniedEnd], missing[start:missingEnd])
+		}
+		for _, secret := range []string{"owner/discoverable-beta", `name="source" value="beta"`} {
+			if strings.Contains(denied, secret) {
+				t.Fatalf("%s denied siding selection leaked %q", route, secret)
+			}
+		}
+	}
+}
+
+func TestOutboxBridgePayloadHonorsConditionalTicketRead(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, true)
+	h.Config().Bridges = append(h.Config().Bridges, config.BridgeConfig{
+		Name: "conditional-link", RemoteURL: "http://unused.invalid", Token: "x",
+		Direction: model.BridgeDirectionPush, TrustMode: model.BridgeTrustCross,
+		Projects: []string{"alpha"}, Visibilities: []string{model.VisibilityPublic},
+	})
+	if _, err := h.Store().UpdateProject("alpha", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPublic
+		return nil
+	}); err != nil {
+		t.Fatalf("publicize alpha: %v", err)
+	}
+	publicTicket(t, h, "alpha", "BRIDGE CONDITIONAL PAYLOAD")
+	if _, err := h.BridgeSync(context.Background(), "conditional-link"); err != nil {
+		t.Fatalf("BridgeSync: %v", err)
+	}
+	item := pendingBridgeItemFor(t, h, "conditional-link")
+	if len(item.Payload.Tickets) != 1 {
+		t.Fatalf("held payload tickets = %d, want 1", len(item.Payload.Tickets))
+	}
+
+	code, body := webGet(t, ts, "/outbox", "tok-alpha", "")
+	if code != http.StatusOK || !strings.Contains(body, "Bridge Outbox (1)") {
+		t.Fatalf("visible bridge payload = %d, missing card", code)
+	}
+
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "forbid-alpha-task-bridge", Principals: []string{"project:alpha"},
+		Actions: []string{policy.ActionTicketRead}, Projects: []string{"alpha"},
+		Kinds: []string{"task"}, Effect: "forbid",
+	})
+	code, body = webGet(t, ts, "/outbox", "tok-alpha", "")
+	if code != http.StatusOK {
+		t.Fatalf("denied bridge payload GET = %d, want 200", code)
+	}
+	for _, secret := range []string{item.ID, "conditional-link", "Bridge Outbox (1)"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("conditionally denied bridge payload leaked %q", secret)
+		}
+	}
+}
+
+func TestWebFeedbackHidesUndiscoverableLocalSidingMetadata(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, true)
+	h.Config().AllowProjects = append(h.Config().AllowProjects, hub.SelfFeedbackProject)
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
+		Slug: hub.SelfFeedbackProject, Type: model.BoardTypeExternal,
+		Repo: hub.SelfFeedbackRepo, Actor: "test",
+	}); err != nil {
+		t.Fatalf("AdoptProject(self feedback): %v", err)
+	}
+	if _, err := h.Store().UpdateProject(hub.SelfFeedbackProject, func(p *model.Project) error {
+		p.Kinds = []string{"feedback-secret-kind"}
+		p.Visibility = model.VisibilityPublic
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject(self feedback): %v", err)
+	}
+
+	for _, auth := range []struct {
+		name, cookie, scope string
+	}{
+		{name: "login-cookie", cookie: "tok-alpha"},
+		{name: "trusted-proxy", scope: "alpha"},
+	} {
+		code, body := webGet(t, ts, "/feedback", auth.cookie, auth.scope)
+		if code != http.StatusOK {
+			t.Fatalf("%s GET /feedback = %d, want 200", auth.name, code)
+		}
+		for _, secret := range []string{hub.SelfFeedbackProject, "feedback-secret-kind"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("%s GET /feedback leaked local siding metadata %q", auth.name, secret)
+			}
+		}
+		if !strings.Contains(body, hub.SelfFeedbackRepo) || !strings.Contains(body, "Open pre-filled issue on GitHub") {
+			t.Fatalf("%s GET /feedback dropped the public GitHub fallback", auth.name)
+		}
+	}
+}
+
+func TestWebEventReadableRejectsMovedFromAliasFromHiddenProject(t *testing.T) {
+	_, srv, h := newPolicyTestServer(t, true)
+	created, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "beta", Kind: "task", Title: "event alias probe", Actor: "test",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket(beta): %v", err)
+	}
+	oldID := created.ID
+	_, moved, err := h.MoveTicket(oldID, hub.MoveTicketInput{TargetProject: "alpha", Actor: "test"})
+	if err != nil {
+		t.Fatalf("MoveTicket(beta->alpha): %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/ui/events", nil)
+	req.Header.Set("Authorization", "Bearer tok-alpha")
+	gate := srv.newWebReadGateForRequest(req)
+	readable := model.Event{Project: "alpha", TicketID: moved.ID, DisplayID: moved.DisplayID()}
+	if !srv.webEventReadable(gate, readable) {
+		t.Fatalf("canonical destination event was rejected: %+v", readable)
+	}
+	for _, ev := range []model.Event{
+		{Project: "alpha", TicketID: oldID, DisplayID: moved.DisplayID()},
+		{Project: "alpha", TicketID: moved.ID, DisplayID: oldID},
+	} {
+		if srv.webEventReadable(gate, ev) {
+			t.Fatalf("event exposed moved-from alias %q: %+v", oldID, ev)
+		}
+	}
+}
+
+// TestWebEventsPolicyRevocationStopsDelivery rechecks policy for every live item on the same SSE
+// connection, and suppresses an initially unreadable ticket filter without closing the stream.
+func TestWebEventsPolicyRevocationStopsDelivery(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, true)
+	alpha, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "SSE POLICY VISIBLE", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket(alpha): %v", err)
+	}
+	beta, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "task", Title: "SSE POLICY HIDDEN", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket(beta): %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	open := func(path, cookie, scope string) (*http.Response, <-chan string) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+path, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "flapboard_web_token", Value: cookie})
+		}
+		if scope != "" {
+			req.Header.Set("X-Scope-Project", scope)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		lines := make(chan string, 32)
+		go func() {
+			defer close(lines)
+			sc := bufio.NewScanner(resp.Body)
+			for sc.Scan() {
+				lines <- sc.Text()
+			}
+		}()
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp, lines
+	}
+	waitLine := func(lines <-chan string, want string) []string {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		var seen []string
+		for {
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					t.Fatalf("stream closed waiting for %q; saw %q", want, seen)
+				}
+				seen = append(seen, line)
+				if strings.Contains(line, want) {
+					return seen
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %q; saw %q", want, seen)
+			}
+		}
+	}
+
+	resp, live := open("/ui/events", "tok-alpha", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /ui/events = %d, want 200", resp.StatusCode)
+	}
+	waitLine(live, ": connected")
+	first := "SSE before revoke"
+	if _, err := h.UpdateTicket(alpha.ID, hub.UpdateTicketInput{Title: &first, Actor: "test"}); err != nil {
+		t.Fatalf("UpdateTicket before revoke: %v", err)
+	}
+	waitLine(live, alpha.ID)
+
+	resp, hidden := open("/ui/events?ticket="+beta.ID, "tok-alpha", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("hidden filter GET /ui/events = %d, want 200", resp.StatusCode)
+	}
+	waitLine(hidden, ": connected")
+	resp, proxyHidden := open("/ui/events?ticket="+beta.ID, "", "alpha")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("trusted-proxy hidden filter GET /ui/events = %d, want 200", resp.StatusCode)
+	}
+	waitLine(proxyHidden, ": connected")
+
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "midstream-alpha-revoke", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Projects: []string{"alpha"}, Effect: "forbid",
+	})
+	second := "SSE after revoke"
+	if _, err := h.UpdateTicket(alpha.ID, hub.UpdateTicketInput{Title: &second, Actor: "test"}); err != nil {
+		t.Fatalf("UpdateTicket after revoke: %v", err)
+	}
+	hiddenTitle := "SSE hidden beta"
+	if _, err := h.UpdateTicket(beta.ID, hub.UpdateTicketInput{Title: &hiddenTitle, Actor: "test"}); err != nil {
+		t.Fatalf("UpdateTicket hidden beta: %v", err)
+	}
+	for _, stream := range []struct {
+		name  string
+		lines <-chan string
+	}{{"live", live}, {"hidden-filter", hidden}, {"trusted-proxy-hidden-filter", proxyHidden}} {
+		deadline := time.After(500 * time.Millisecond)
+		for draining := true; draining; {
+			select {
+			case line := <-stream.lines:
+				if strings.HasPrefix(line, "data:") && (strings.Contains(line, alpha.ID) || strings.Contains(line, beta.ID)) {
+					t.Fatalf("%s delivered a revoked event: %q", stream.name, line)
+				}
+			case <-deadline:
+				draining = false
+			}
+		}
+	}
+}
+
+func TestOutboxConditionalRoadmapsDoNotConsumeGateTicketCap(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, true)
+	gate, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "alpha", Actor: "test", Kind: "task", Title: "CAP VISIBLE GATE TICKET",
+		Ref:        model.ExternalRef{Adapter: "github", Key: "cap/issue#1", Kind: "issue", State: "open", URL: "https://example.test/1"},
+		Provenance: "github:cap/issue", Trust: model.TrustUntrusted, Sensitivity: model.SensitivityPublic,
+		LifecycleState: "quarantined",
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket(gate): %v", err)
+	}
+	for i := 0; i < 205; i++ {
+		created, err := h.Store().CreateTicket(model.Ticket{
+			Project: "alpha", Kind: model.KindRoadmap, Title: fmt.Sprintf("ROADMAP CAP %03d", i),
+			Status: "open", Priority: "normal", Reporter: "test", SourceRef: fmt.Sprintf("roadmap.md#item-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("Store.CreateTicket(roadmap %d): %v", i, err)
+		}
+		if _, err := h.Index().UpsertTicketAndEvent(created, model.Event{
+			Type: "ticket.created", Project: created.Project, TicketID: created.ID, DisplayID: created.DisplayID(), Status: created.Status, Kind: created.Kind,
+		}, ""); err != nil {
+			t.Fatalf("Index.UpsertTicketAndEvent(roadmap %d): %v", i, err)
+		}
+	}
+	// A conditional kind rule forces the Go path. Roadmap rows are outside the Outbox population;
+	// they must be removed before the 200-ticket Outbox cap is applied.
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "conditional-outbox-cap", Actions: []string{policy.ActionTicketRead}, Kinds: []string{"bug"}, Effect: "forbid",
+	})
+	code, body := webGet(t, ts, "/outbox", "tok-alpha", "")
+	if code != http.StatusOK || !strings.Contains(body, gate.Title) {
+		t.Fatalf("conditional /outbox cap = %d, gate ticket omitted", code)
+	}
+	if strings.Contains(body, "ROADMAP CAP 204") {
+		t.Fatal("conditional /outbox rendered a roadmap ticket")
+	}
+}
+
+func TestWebOutboxReadFailureIsUnavailableNotEmpty(t *testing.T) {
+	_, srv, h := newPolicyTestServer(t, true)
+	created, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "alpha", Actor: "test", Kind: "task", Title: "OUTBOX FAILED PARENT",
+		Ref:        model.ExternalRef{Adapter: "github", Key: "failure/issue#1", Kind: "issue", State: "open", URL: "https://example.test/failure"},
+		Provenance: "github:failure/issue", Trust: model.TrustUntrusted, Sensitivity: model.SensitivityPublic,
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket: %v", err)
+	}
+	if _, _, _, err := h.AddComment(created.ID, hub.AddCommentInput{Body: "pending body", Visibility: model.VisibilityPublic, Actor: "agent"}); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/outbox", nil)
+	req.AddCookie(&http.Cookie{Name: "flapboard_web_token", Value: "tok-alpha"})
+	gate := srv.newWebReadGateForRequest(req)
+	wa := srv.newWebAggregates(gate)
+	if err := h.Index().Close(); err != nil {
+		t.Fatalf("close index: %v", err)
+	}
+	_, _, readErr := srv.webOutboxCommentsChecked(wa)
+	if readErr == nil {
+		t.Fatal("outbox comment read failure was reported as an empty collection")
+	}
+	sidebar, _ := srv.buildUnifiedSidebarFor(req, "", gate, wa)
+	if !sidebar.OutboxUnavailable {
+		t.Fatal("sidebar OutboxUnavailable did not retain the failed read")
+	}
+}
+
+func TestWebOutboxScopedReaderHidesHubPolicyProposal(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, true)
+	proposal, err := h.CreatePolicyProposal(hub.CreatePolicyProposalInput{
+		Title:      "HUB WIDE SECRET PROPOSAL",
+		Rationale:  "not visible to a project-scoped reader",
+		ProposedBy: "agent",
+		Changes:    map[string]any{"default": "secret"},
+	})
+	if err != nil {
+		t.Fatalf("CreatePolicyProposal: %v", err)
+	}
+
+	for _, auth := range []struct{ name, cookie, scope string }{
+		{name: "login-cookie", cookie: "tok-alpha"},
+		{name: "trusted-proxy", scope: "alpha"},
+	} {
+		code, body := webGet(t, ts, "/outbox", auth.cookie, auth.scope)
+		if code != http.StatusOK {
+			t.Fatalf("%s GET /outbox = %d, want 200", auth.name, code)
+		}
+		if strings.Contains(body, proposal.Title) || strings.Contains(body, proposal.ID) {
+			t.Fatalf("%s /outbox leaked hub-level proposal %q", auth.name, proposal.ID)
+		}
+	}
+
+	code, body := webGet(t, ts, "/outbox", "", "")
+	if code != http.StatusOK || !strings.Contains(body, proposal.Title) {
+		t.Fatalf("unscoped local GET /outbox = %d, want hub proposal visible", code)
+	}
+}
+
+func TestWebSurveysReadFailureIsNotRenderedAsEmpty(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, true)
+	if err := h.Index().Close(); err != nil {
+		t.Fatalf("close index: %v", err)
+	}
+	code, body := webGet(t, ts, "/surveys", "tok-alpha", "")
+	if code < http.StatusInternalServerError || strings.Contains(body, "No active surveys yet") {
+		t.Fatalf("GET /surveys after read failure = %d %q, want unavailable response rather than measured empty", code, body)
+	}
+}
+
+func TestVisibleEnabledSidingsUsesConfiguredDiscovery(t *testing.T) {
+	_, srv, h := newPolicyTestServer(t, true)
+	h.Config().GitHubUpstream.Sidings = []string{"alpha", "beta"}
+	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPublic
+		p.Policy = &model.PolicyConfig{Rules: []model.PolicyRule{{
+			ID: "beta-undiscoverable", Actions: []string{policy.ActionProjectDiscover}, Effect: "forbid",
+		}}}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject(beta): %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/sidings", nil)
+	req.AddCookie(&http.Cookie{Name: "flapboard_web_token", Value: "tok-multi"})
+	wa := srv.newWebAggregates(srv.newWebReadGateForRequest(req))
+	got := srv.visibleEnabledSidings(wa)
+	if !slices.Equal(got, []string{"alpha"}) {
+		t.Fatalf("visible enabled sidings = %v, want [alpha]", got)
+	}
+}
+
+func stringPtrForTest(v string) *string { return &v }
