@@ -947,3 +947,117 @@ func TestBridgeSyncPolicy(t *testing.T) {
 		t.Fatalf("require_human must be satisfied by host admin: %+v", dec)
 	}
 }
+
+func TestRequestMaintainGrantedOnlyByQualifyingPair(t *testing.T) {
+	ctx := context.Background()
+	projects := []model.Project{{Slug: "alpha"}, {Slug: "beta"}}
+	pair := func(id string, role, project string) Principal {
+		return Principal{ID: id, Kind: PrincipalParticipant, Bindings: []model.ProjectBinding{{Project: project, Role: role}}}
+	}
+	reporter := pair("participant:req", "reporter", "alpha")
+	maintainer := pair("participant:mnt", "maintainer", "alpha")
+	viewer := pair("participant:view", "viewer", "alpha")
+	otherProj := pair("participant:other", "reporter", "beta")
+	human := HumanPrincipal()
+	req := func(p Principal, requester string) Request {
+		return Request{Principal: p, Action: ActionRequestMaintain, Resource: Resource{Project: "alpha", Requester: requester}}
+	}
+	allowAll := []model.PolicyRule{
+		{ID: "allow-rm", Principals: []string{"*"}, Actions: []string{ActionRequestMaintain}, Effect: "allow"},
+		{ID: "allow-tu", Principals: []string{"*"}, Actions: []string{ActionTicketUpdate}, Effect: "allow"},
+		{ID: "allow-star", Principals: []string{"*"}, Actions: []string{"*"}, Effect: "allow"},
+	}
+	eng := NewEngine(model.PolicyConfig{Rules: allowAll}, projects)
+
+	if dec := eng.Evaluate(ctx, req(reporter, reporter.ID)); !dec.Allowed {
+		t.Fatalf("reporter requester should be allowed: %+v", dec)
+	}
+	if dec := eng.Evaluate(ctx, req(maintainer, maintainer.ID)); !dec.Allowed {
+		t.Fatalf("maintainer requester should be allowed: %+v", dec)
+	}
+	refused := map[string]Request{
+		"empty requester":     req(reporter, ""),
+		"different requester": req(reporter, "participant:someone"),
+		"padded requester":    req(reporter, " "+reporter.ID+" "),
+		"viewer pair":         req(viewer, viewer.ID),
+		"pair on other proj":  req(otherProj, otherProj.ID),
+		"no pair":             req(AnonymousPrincipal(), ""),
+	}
+	for label, r := range refused {
+		if dec := eng.Evaluate(ctx, r); dec.Allowed {
+			t.Fatalf("%s must be refused, got %+v", label, dec)
+		}
+	}
+	if dec := eng.Evaluate(ctx, req(human, "")); dec.Allowed {
+		t.Fatalf("hub human without pair must be refused by allow rules: %+v", dec)
+	}
+
+	// require_human matching a human principal must not grant without a pair.
+	gated := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{
+		{ID: "human-rm", Principals: []string{"*"}, Actions: []string{ActionRequestMaintain}, Effect: "require_human"},
+	}}, projects)
+	if dec := gated.Evaluate(ctx, req(human, human.ID)); dec.Allowed {
+		t.Fatalf("require_human must not grant request:maintain: %+v", dec)
+	}
+
+	// A require_human rule naming request:maintain directly: an eligible non-human is refused, an eligible human is allowed.
+	directRH := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{
+		{ID: "human-rm-direct", Principals: []string{"*"}, Actions: []string{ActionRequestMaintain}, Effect: "require_human"},
+		{ID: "allow-star", Principals: []string{"*"}, Actions: []string{"*"}, Effect: "allow"},
+	}}, projects)
+	if dec := directRH.Evaluate(ctx, req(reporter, reporter.ID)); dec.Allowed {
+		t.Fatalf("eligible non-human must be refused by require_human on request:maintain: %+v", dec)
+	}
+	if dec := directRH.Evaluate(ctx, req(maintainer, maintainer.ID)); dec.Allowed {
+		t.Fatalf("eligible non-human maintainer must be refused by require_human on request:maintain: %+v", dec)
+	}
+	humanReporter := Principal{ID: "human:cookie", Kind: PrincipalHuman, IsHuman: true, Bindings: []model.ProjectBinding{{Project: "alpha", Role: "reporter"}}}
+	if dec := directRH.Evaluate(ctx, Request{Principal: humanReporter, Action: ActionRequestMaintain, Resource: Resource{Project: "alpha", Requester: "human:cookie"}}); !dec.Allowed {
+		t.Fatalf("eligible human must be allowed by require_human on request:maintain: %+v", dec)
+	}
+
+	// deny and require_human naming ticket:update constrain request:maintain; allow does not carry over.
+	denyTU := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{
+		{ID: "deny-tu", Principals: []string{"*"}, Actions: []string{ActionTicketUpdate}, Effect: "deny"},
+	}}, projects)
+	if dec := denyTU.Evaluate(ctx, req(reporter, reporter.ID)); dec.Allowed {
+		t.Fatalf("deny on ticket:update must refuse request:maintain: %+v", dec)
+	}
+	humanTU := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{
+		{ID: "human-tu", Principals: []string{"*"}, Actions: []string{ActionTicketUpdate}, Effect: "require_human"},
+	}}, projects)
+	if dec := humanTU.Evaluate(ctx, req(reporter, reporter.ID)); dec.Allowed {
+		t.Fatalf("require_human on ticket:update must refuse non-human request:maintain: %+v", dec)
+	}
+	if dec := humanTU.Evaluate(ctx, Request{Principal: Principal{ID: "human:cookie", Kind: PrincipalHuman, IsHuman: true, Bindings: []model.ProjectBinding{{Project: "alpha", Role: "reporter"}}}, Action: ActionRequestMaintain, Resource: Resource{Project: "alpha", Requester: "human:cookie"}}); !dec.Allowed {
+		t.Fatalf("eligible human should pass require_human on ticket:update: %+v", dec)
+	}
+	allowTU := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{
+		{ID: "allow-tu", Principals: []string{"*"}, Actions: []string{ActionTicketUpdate}, Effect: "allow"},
+	}}, projects)
+	if dec := allowTU.Evaluate(ctx, req(AnonymousPrincipal(), "")); dec.Allowed {
+		t.Fatalf("allow on ticket:update must not grant request:maintain: %+v", dec)
+	}
+	if dec := allowTU.Evaluate(ctx, req(viewer, viewer.ID)); dec.Allowed {
+		t.Fatalf("allow on ticket:update must not grant request:maintain to viewer: %+v", dec)
+	}
+
+	// Eligible request refused by a matching deny naming request:maintain.
+	denyRM := NewEngine(model.PolicyConfig{Rules: append([]model.PolicyRule{
+		{ID: "deny-rm", Principals: []string{"*"}, Actions: []string{ActionRequestMaintain}, Effect: "deny"},
+	}, allowAll...)}, projects)
+	if dec := denyRM.Evaluate(ctx, req(reporter, reporter.ID)); dec.Allowed {
+		t.Fatalf("deny must refuse eligible request: %+v", dec)
+	}
+
+	// Alias normalizes.
+	if NormalizeAction("maintain_request") != ActionRequestMaintain {
+		t.Fatalf("maintain_request must normalize to %s", ActionRequestMaintain)
+	}
+
+	// ticket:update decisions unchanged: a reporter still cannot update.
+	bare := NewEngine(model.PolicyConfig{}, projects)
+	if dec := bare.Evaluate(ctx, Request{Principal: reporter, Action: ActionTicketUpdate, Resource: Resource{Project: "alpha"}}); dec.Allowed {
+		t.Fatalf("reporter must still not ticket:update: %+v", dec)
+	}
+}

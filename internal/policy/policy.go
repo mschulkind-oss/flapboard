@@ -229,6 +229,7 @@ const (
 	ActionTicketFile        = "ticket:file"
 	ActionTicketRead        = "ticket:read"
 	ActionTicketUpdate      = "ticket:update"
+	ActionRequestMaintain   = "request:maintain"
 	ActionTicketMove        = "ticket:move"
 	ActionTicketComment     = "ticket:comment"
 	ActionProjectDiscover   = "project:discover"
@@ -278,6 +279,8 @@ func NormalizeAction(raw string) string {
 		return ActionTicketComment
 	case "update":
 		return ActionTicketUpdate
+	case "maintain_request":
+		return ActionRequestMaintain
 	case "move":
 		return ActionTicketMove
 	case "admit", "gate1":
@@ -328,6 +331,7 @@ type Resource struct {
 	GitHubRepo     string   `json:"github_repo,omitempty"`
 	PRReviewEvent  string   `json:"pr_review_event,omitempty"`
 	SourceRef      string   `json:"source_ref,omitempty"`
+	Requester      string   `json:"requester,omitempty"`
 }
 
 // Request is the input to Engine.Evaluate.
@@ -435,8 +439,13 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 	policyRuleMatched := false
 
 	// 1. Evaluate explicit policy rules from config.yaml and target project.yaml.
+	// request:maintain is never granted by an allow rule: allow matches are dropped.
+	maintain := action == ActionRequestMaintain
 	for i, r := range e.hubPolicy.Rules {
 		if m, ok := evalPolicyRule(fmt.Sprintf("hub:rule:%d", i+1), "config.yaml", r, req.Principal, srcBounds, action, res, targetBound); ok {
+			if maintain && m.Effect == EffectAllow {
+				continue
+			}
 			matches = append(matches, m)
 			policyRuleMatched = true
 		}
@@ -445,6 +454,9 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 		origin := "project.yaml:" + proj.Slug
 		for i, r := range proj.Policy.Rules {
 			if m, ok := evalPolicyRule(fmt.Sprintf("project:%s:rule:%d", proj.Slug, i+1), origin, r, req.Principal, srcBounds, action, res, targetBound); ok {
+				if maintain && m.Effect == EffectAllow {
+					continue
+				}
 				matches = append(matches, m)
 				policyRuleMatched = true
 			}
@@ -507,10 +519,17 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 		}
 	}
 	// 4b. Independent per-pair grants: each (project, role) grants only on its own project.
+	// request:maintain additionally requires the requester to be the principal.
+	requesterMatches := res.Requester != "" && res.Requester == req.Principal.ID
+	pairGranted := false
 	for _, b := range req.Principal.Bindings {
 		if b.Project != res.Project || !roleAllowsAction(b.Role, action) {
 			continue
 		}
+		if maintain && !requesterMatches {
+			continue
+		}
+		pairGranted = true
 		key := b.Key()
 		matches = append(matches, RuleMatch{
 			ID:      "binding:" + key,
@@ -519,6 +538,31 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 			Reason:  fmt.Sprintf("approved %s on project %q permits %s", b.Role, b.Project, action),
 			Binding: key,
 		})
+	}
+
+	// 4c. Eligibility gate: request:maintain is refused before rule effects are
+	// weighed unless a reporter or maintainer pair on the project covers the requester.
+	if maintain && !pairGranted {
+		var why string
+		switch {
+		case !requesterMatches:
+			why = "request:maintain requires a non-empty requester equal to the principal ID"
+		default:
+			why = fmt.Sprintf("request:maintain requires a reporter or maintainer pair on project %q", res.Project)
+		}
+		participant := ""
+		if bound {
+			participant = req.Principal.ID
+		}
+		return Decision{
+			Effect:       EffectDeny,
+			Allowed:      false,
+			MatchedRules: matches,
+			Origin:       "default",
+			Rationale:    "default-deny: " + why,
+			Remedy:       "file or update the request as its requester, through a project reporter or maintainer pair",
+			Participant:  participant,
+		}
 	}
 
 	// 5. Default-deny when no rule matched.
@@ -590,7 +634,7 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 // roleAllowsAction reports whether an approved role directly grants action on its own project.
 func roleAllowsAction(role, action string) bool {
 	viewer := []string{ActionProjectDiscover, ActionTicketRead, ActionDocRead, ActionRoadmapRead}
-	reporter := append([]string{ActionTicketFile, ActionTicketComment, ActionPolicyPropose}, viewer...)
+	reporter := append([]string{ActionTicketFile, ActionTicketComment, ActionPolicyPropose, ActionRequestMaintain}, viewer...)
 	maintainer := append([]string{ActionTicketUpdate, ActionTicketMove, ActionRoadmapSync, ActionDocSync,
 		ActionGateTriage, ActionGatePublish, ActionGateAdmit, ActionGateBuild, ActionGateReply,
 		ActionGateCloseExternal, ActionGatePRReview, ActionGatePRMerge, ActionGatePRClose,
@@ -1396,6 +1440,7 @@ func normalizeResource(r Resource) Resource {
 		GitHubRepo:     strings.ToLower(strings.TrimSpace(r.GitHubRepo)),
 		PRReviewEvent:  strings.ToUpper(strings.TrimSpace(r.PRReviewEvent)),
 		SourceRef:      strings.TrimSpace(r.SourceRef),
+		Requester:      r.Requester, // compared exactly to the principal ID; never trimmed
 	}
 }
 
@@ -1426,7 +1471,9 @@ func evalPolicyRule(defaultID, origin string, r model.PolicyRule, p Principal, s
 		matched := false
 		for _, a := range r.Actions {
 			norm := NormalizeAction(a)
-			if norm == "*" || norm == action {
+			// deny and require_human rules naming ticket:update also constrain request:maintain.
+			carried := action == ActionRequestMaintain && norm == ActionTicketUpdate && eff != EffectAllow
+			if norm == "*" || norm == action || carried {
 				matched = true
 				break
 			}
