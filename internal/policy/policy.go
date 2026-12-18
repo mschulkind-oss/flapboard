@@ -244,6 +244,7 @@ const (
 	ActionTicketComment     = "ticket:comment"
 	ActionProjectDiscover   = "project:discover"
 	ActionDocRead           = "doc:read"
+	ActionCharterRead       = "charter:read"
 	ActionRoadmapRead       = "roadmap:read"
 	ActionRoadmapSync       = "roadmap:sync"
 	ActionDocSync           = "doc:sync"
@@ -278,6 +279,8 @@ func NormalizeAction(raw string) string {
 		return ActionProjectDiscover
 	case "doc_read", "read_doc":
 		return ActionDocRead
+	case "charter", "charter_read", "read_charter":
+		return ActionCharterRead
 	case "roadmap_read", "read_roadmap":
 		return ActionRoadmapRead
 	case "roadmap_sync":
@@ -675,7 +678,7 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 
 // roleAllowsAction reports whether an approved role directly grants action on its own project.
 func roleAllowsAction(role, action string) bool {
-	viewer := []string{ActionProjectDiscover, ActionTicketRead, ActionDocRead, ActionRoadmapRead}
+	viewer := []string{ActionProjectDiscover, ActionTicketRead, ActionDocRead, ActionCharterRead, ActionRoadmapRead}
 	reporter := append([]string{ActionTicketFile, ActionTicketComment, ActionPolicyPropose, ActionRequestMaintain}, viewer...)
 	maintainer := append([]string{ActionTicketUpdate, ActionTicketMove, ActionRoadmapSync, ActionDocSync,
 		ActionGateTriage, ActionGatePublish, ActionGateAdmit, ActionGateBuild, ActionGateDesign, ActionGateReply,
@@ -712,7 +715,7 @@ func narrowBindingsToScope(bindings []model.ProjectBinding, scope string) []mode
 
 func isReadDiscoverAction(action string) bool {
 	switch action {
-	case ActionTicketRead, ActionProjectDiscover, ActionDocRead, ActionRoadmapRead:
+	case ActionTicketRead, ActionProjectDiscover, ActionDocRead, ActionCharterRead, ActionRoadmapRead:
 		return true
 	}
 	return false
@@ -806,7 +809,7 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 			Reason: "default internal cross-project filing policy: allow",
 		}, true
 
-	case ActionTicketRead, ActionProjectDiscover, ActionDocRead, ActionRoadmapRead:
+	case ActionTicketRead, ActionProjectDiscover, ActionDocRead, ActionCharterRead, ActionRoadmapRead:
 		return e.evalReadDiscover(p, action, res, policyRuleMatched)
 
 	case ActionRoadmapSync, ActionDocSync:
@@ -1178,6 +1181,93 @@ func (e *Engine) principalBoundaries(p Principal) []string {
 func isHubLevelPrincipal(p Principal) bool {
 	return (p.Kind == PrincipalHuman || p.Kind == PrincipalHub || p.Kind == PrincipalPoller) &&
 		p.ScopeProject == "" && len(p.Projects) == 0
+}
+
+// IsOwnerPrincipal reports whether p owns slug: a hub-level principal, a principal
+// whose scope or project list covers slug (ScopeProject takes precedence), or a
+// maintainer binding on slug whose scope is empty or equal to slug.
+func IsOwnerPrincipal(p Principal, slug string) bool {
+	if isHubLevelPrincipal(p) || principalOwnsProject(p, slug) {
+		return true
+	}
+	if p.ScopeProject != "" && p.ScopeProject != slug {
+		return false
+	}
+	return slices.Contains(p.Bindings, model.ProjectBinding{Project: slug, Role: model.RoleMaintainer})
+}
+
+// PrincipalMatchesSelectors reports whether p matches any of selectors for project.
+// It uses the same two checks evalPolicyRule applies to PolicyRule.Principals.
+// Empty selectors match nobody.
+func (e *Engine) PrincipalMatchesSelectors(p Principal, project string, selectors []string) bool {
+	srcBounds := e.principalBoundaries(p)
+	for _, sel := range selectors {
+		if principalSelectorMatchesWithBoundaries(sel, p, srcBounds) {
+			return true
+		}
+		if _, ok := bindingSelectorMatch(sel, p, project); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// AudienceForbidCovered reports whether a structural deny rule in the hub policy or
+// the project's policy covers an audience of selectors for project: it must deny
+// project:discover, roadmap:read and ticket:read (or *) for those principals, with
+// no narrowing list. Empty selectors match nobody, so they are trivially covered.
+func (e *Engine) AudienceForbidCovered(project string, selectors []string) bool {
+	if len(selectors) == 0 {
+		return true
+	}
+	proj := strings.ToLower(strings.TrimSpace(project))
+	rules := slices.Clone(e.hubPolicy.Rules)
+	if pr, ok := e.projects[proj]; ok && pr.Policy != nil {
+		rules = append(rules, pr.Policy.Rules...)
+	}
+	want := make([]string, 0, len(selectors))
+	for _, s := range selectors {
+		want = append(want, strings.ToLower(strings.TrimSpace(s)))
+	}
+	for _, r := range rules {
+		if ruleCoversAudience(r, proj, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func ruleCoversAudience(r model.PolicyRule, project string, selectors []string) bool {
+	if eff, ok := NormalizeEffect(r.Effect); !ok || eff != EffectDeny {
+		return false
+	}
+	actions := make([]string, 0, len(r.Actions))
+	for _, a := range r.Actions {
+		actions = append(actions, NormalizeAction(a))
+	}
+	if !slices.Contains(actions, "*") {
+		for _, need := range []string{ActionProjectDiscover, ActionRoadmapRead, ActionTicketRead} {
+			if !slices.Contains(actions, need) {
+				return false
+			}
+		}
+	}
+	if !listMatchesValue(r.Projects, project) {
+		return false
+	}
+	principals := make([]string, 0, len(r.Principals))
+	for _, p := range r.Principals {
+		principals = append(principals, strings.ToLower(strings.TrimSpace(p)))
+	}
+	if !slices.Contains(principals, "*") {
+		for _, sel := range selectors {
+			if !slices.Contains(principals, sel) {
+				return false
+			}
+		}
+	}
+	return len(r.Boundaries) == 0 && len(r.Visibilities) == 0 && len(r.AudienceTags) == 0 &&
+		len(r.Kinds) == 0 && len(r.Provenances) == 0 && len(r.Trusts) == 0 && len(r.Authors) == 0
 }
 
 func principalOwnsProject(p Principal, projectSlug string) bool {

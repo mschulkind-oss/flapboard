@@ -1060,3 +1060,161 @@ func TestRequestMaintainGrantedOnlyByQualifyingPair(t *testing.T) {
 		t.Fatalf("reporter must still not ticket:update: %+v", dec)
 	}
 }
+
+func TestIsOwnerPrincipal(t *testing.T) {
+	const slug = "alpha"
+	cases := []struct {
+		name string
+		p    Principal
+		want bool
+	}{
+		{"admin human", HumanPrincipal(), true},
+		{"unscoped hub token", Principal{ID: "hub", Kind: PrincipalHub}, true},
+		{"unscoped poller", Principal{ID: "poller", Kind: PrincipalPoller}, true},
+		{"scope equals project", Principal{ID: "project:alpha", Kind: PrincipalProject, ScopeProject: slug, Projects: []string{slug}}, true},
+		{"maintainer binding unscoped", Principal{ID: "participant:m", Kind: PrincipalParticipant,
+			Bindings: []model.ProjectBinding{{Project: slug, Role: model.RoleMaintainer}}}, true},
+		{"maintainer binding matching scope", Principal{ID: "participant:m", Kind: PrincipalParticipant, ScopeProject: slug,
+			Bindings: []model.ProjectBinding{{Project: slug, Role: model.RoleMaintainer}}}, true},
+		{"scope other project with this project listed", Principal{ID: "project:beta", Kind: PrincipalProject,
+			ScopeProject: "beta", Projects: []string{"beta", slug}}, false},
+		{"reporter binding", Principal{ID: "participant:r", Kind: PrincipalParticipant,
+			Bindings: []model.ProjectBinding{{Project: slug, Role: model.RoleReporter}}}, false},
+		{"consumer human", ConsumerHumanPrincipal("c", nil), false},
+		{"anonymous", AnonymousPrincipal(), false},
+	}
+	for _, c := range cases {
+		if got := IsOwnerPrincipal(c.p, slug); got != c.want {
+			t.Errorf("%s: IsOwnerPrincipal = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestPrincipalMatchesSelectorsAgreesWithEvaluate(t *testing.T) {
+	hub := []model.Project{{Slug: "alpha", Boundary: model.BoundaryPersonal}}
+	principals := []Principal{
+		{ID: "project:alpha", Kind: PrincipalProject, Projects: []string{"alpha"}},
+		{ID: "participant:r", Kind: PrincipalParticipant, Bindings: []model.ProjectBinding{{Project: "alpha", Role: model.RoleReporter}}},
+		{ID: "poller", Kind: PrincipalPoller},
+	}
+	selectors := []string{"*", "project:alpha", "alpha", "project:*", "poller", "boundary:personal",
+		"binding:alpha:reporter", "role:reporter", "role:viewer", "consumer:*"}
+	for _, p := range principals {
+		for _, sel := range selectors {
+			e := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{{
+				ID: "r", Principals: []string{sel}, Actions: []string{ActionTicketRead}, Effect: "allow",
+			}}}, hub)
+			d := e.Evaluate(context.Background(), Request{Principal: p, Action: ActionTicketRead,
+				Resource: Resource{Project: "alpha", Visibility: "public"}})
+			want := false
+			for _, m := range d.MatchedRules {
+				if m.ID == "r" {
+					want = true
+				}
+			}
+			got := e.PrincipalMatchesSelectors(p, "alpha", []string{sel})
+			if got != want {
+				t.Errorf("principal %s selector %q: helper=%v evaluate=%v", p.ID, sel, got, want)
+			}
+		}
+	}
+	e := NewEngine(model.PolicyConfig{}, hub)
+	if e.PrincipalMatchesSelectors(HumanPrincipal(), "alpha", nil) {
+		t.Error("empty selectors must match nobody")
+	}
+}
+
+func TestAudienceForbidCovered(t *testing.T) {
+	forbid := func(actions []string, principals []string) model.PolicyRule {
+		return model.PolicyRule{Effect: "forbid", Actions: actions, Principals: principals}
+	}
+	discoverRoadmapTicket := []string{"project:discover", "roadmap:read", "ticket:read"}
+	hub := []model.Project{{Slug: "alpha"}}
+	cases := []struct {
+		name string
+		cfg  model.PolicyConfig
+		proj []model.Project
+		sels []string
+		want bool
+	}{
+		{"roadmap and ticket only", model.PolicyConfig{Rules: []model.PolicyRule{forbid([]string{"roadmap:read", "ticket:read"}, []string{"*"})}}, hub, []string{"*"}, false},
+		{"discover added", model.PolicyConfig{Rules: []model.PolicyRule{forbid(discoverRoadmapTicket, []string{"*"})}}, hub, []string{"*"}, true},
+		{"wildcard action", model.PolicyConfig{Rules: []model.PolicyRule{forbid([]string{"*"}, []string{"*"})}}, hub, []string{"*"}, true},
+		{"narrowing projects list", model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "deny", Actions: discoverRoadmapTicket, Principals: []string{"*"}, Projects: []string{"beta"}}}}, hub, []string{"*"}, false},
+		{"narrowing kinds list", model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "deny", Actions: discoverRoadmapTicket, Principals: []string{"*"}, Kinds: []string{"bug"}}}}, hub, []string{"*"}, false},
+		{"missing selector", model.PolicyConfig{Rules: []model.PolicyRule{forbid(discoverRoadmapTicket, []string{"role:viewer"})}}, hub, []string{"*", "role:viewer"}, false},
+		{"all selectors present", model.PolicyConfig{Rules: []model.PolicyRule{forbid(discoverRoadmapTicket, []string{" Role:Viewer ", "*"})}}, hub, []string{"role:viewer"}, true},
+		{"project rule counts", model.PolicyConfig{}, []model.Project{{Slug: "alpha", Policy: &model.PolicyConfig{Rules: []model.PolicyRule{forbid(discoverRoadmapTicket, []string{"*"})}}}}, []string{"*"}, true},
+		{"empty selectors", model.PolicyConfig{}, hub, nil, true},
+		{"exact selector without wildcard", model.PolicyConfig{Rules: []model.PolicyRule{forbid(discoverRoadmapTicket, []string{"role:viewer"})}}, hub, []string{"role:viewer"}, true},
+		{"narrowing boundaries list", model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "deny", Actions: discoverRoadmapTicket, Principals: []string{"*"}, Boundaries: []string{"personal"}}}}, hub, []string{"*"}, false},
+		{"narrowing visibilities list", model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "deny", Actions: discoverRoadmapTicket, Principals: []string{"*"}, Visibilities: []string{"public"}}}}, hub, []string{"*"}, false},
+		{"narrowing audience tags list", model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "deny", Actions: discoverRoadmapTicket, Principals: []string{"*"}, AudienceTags: []string{"team"}}}}, hub, []string{"*"}, false},
+		{"narrowing provenances list", model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "deny", Actions: discoverRoadmapTicket, Principals: []string{"*"}, Provenances: []string{"sync"}}}}, hub, []string{"*"}, false},
+		{"narrowing trusts list", model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "deny", Actions: discoverRoadmapTicket, Principals: []string{"*"}, Trusts: []string{"high"}}}}, hub, []string{"*"}, false},
+		{"narrowing authors list", model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "deny", Actions: discoverRoadmapTicket, Principals: []string{"*"}, Authors: []string{"alice"}}}}, hub, []string{"*"}, false},
+	}
+	for _, c := range cases {
+		e := NewEngine(c.cfg, c.proj)
+		if got := e.AudienceForbidCovered("alpha", c.sels); got != c.want {
+			t.Errorf("%s: AudienceForbidCovered = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestCharterReadLikeDocRead(t *testing.T) {
+	if NormalizeAction("charter:read") != ActionCharterRead || NormalizeAction("read_charter") != ActionCharterRead {
+		t.Fatal("charter read aliases not normalized")
+	}
+	hub := []model.Project{{Slug: "alpha", Boundary: model.BoundaryPersonal}}
+	viewer := Principal{ID: "participant:v", Kind: PrincipalParticipant, Bindings: []model.ProjectBinding{{Project: "alpha", Role: model.RoleViewer}}}
+	e := NewEngine(model.PolicyConfig{}, hub)
+	res := Resource{Project: "alpha", Visibility: "public"}
+	if d := e.Evaluate(context.Background(), Request{Principal: viewer, Action: ActionCharterRead, Resource: res}); d.Effect != EffectAllow {
+		t.Errorf("viewer charter:read = %+v, want allow", d)
+	}
+	anon := AnonymousPrincipal()
+	for _, vis := range []string{"public", "private"} {
+		r := Resource{Project: "alpha", Visibility: vis}
+		dc := e.Evaluate(context.Background(), Request{Principal: anon, Action: ActionCharterRead, Resource: r})
+		dd := e.Evaluate(context.Background(), Request{Principal: anon, Action: ActionDocRead, Resource: r})
+		if dc.Effect != dd.Effect {
+			t.Errorf("visibility %s: charter:read=%s doc:read=%s", vis, dc.Effect, dd.Effect)
+		}
+	}
+	f := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "forbid", Actions: []string{"charter:read"}, Principals: []string{"*"}}}}, hub)
+	if d := f.Evaluate(context.Background(), Request{Principal: viewer, Action: ActionCharterRead, Resource: res}); d.Effect != EffectDeny {
+		t.Errorf("forbid charter:read = %+v, want deny", d)
+	}
+}
+
+func TestCharterReadIndependentOfDiscover(t *testing.T) {
+	hub := []model.Project{{Slug: "alpha", Boundary: model.BoundaryPersonal}}
+	viewer := Principal{ID: "participant:v", Kind: PrincipalParticipant, Bindings: []model.ProjectBinding{{Project: "alpha", Role: model.RoleViewer}}}
+	res := Resource{Project: "alpha", Visibility: "public"}
+	priv := Resource{Project: "alpha", Visibility: "private"}
+	ctx := context.Background()
+
+	// An explicit project:discover forbid must not deny charter:read.
+	forbidDiscover := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{{
+		Effect: "forbid", Actions: []string{ActionProjectDiscover}, Principals: []string{"*"}}}}, hub)
+	if d := forbidDiscover.Evaluate(ctx, Request{Principal: viewer, Action: ActionCharterRead, Resource: res}); d.Effect != EffectAllow {
+		t.Errorf("discover forbid denied charter:read: %+v", d)
+	}
+	if d := forbidDiscover.Evaluate(ctx, Request{Principal: viewer, Action: ActionProjectDiscover, Resource: res}); d.Effect != EffectDeny {
+		t.Errorf("discover forbid did not deny project:discover: %+v", d)
+	}
+
+	// A charter:read allow grant must not change the project:discover decision.
+	grantCharter := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{{
+		Effect: "allow", Actions: []string{ActionCharterRead}, Principals: []string{"*"}}}}, hub)
+	baseline := NewEngine(model.PolicyConfig{}, hub)
+	unbound := Principal{ID: "participant:u", Kind: PrincipalParticipant}
+	for _, r := range []Resource{res, priv} {
+		want := baseline.Evaluate(ctx, Request{Principal: unbound, Action: ActionProjectDiscover, Resource: r}).Effect
+		got := grantCharter.Evaluate(ctx, Request{Principal: unbound, Action: ActionProjectDiscover, Resource: r}).Effect
+		if got != want {
+			t.Errorf("charter:read grant changed project:discover on %s: got %s, want %s", r.Visibility, got, want)
+		}
+	}
+}
