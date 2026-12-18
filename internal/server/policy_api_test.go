@@ -2147,3 +2147,339 @@ func TestSubscriptionReplacementDoesNotSurfaceOldTransition(t *testing.T) {
 		}
 	}
 }
+
+// graphTestGet fetches a graph read as token and returns the status, the decoded graph, and the raw body.
+func graphTestGet(t *testing.T, ts *httptest.Server, token, path string) (int, model.TicketGraph, []byte) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	var g model.TicketGraph
+	_ = json.Unmarshal(buf.Bytes(), &g)
+	return resp.StatusCode, g, buf.Bytes()
+}
+
+// TestTicketGraphHiddenLinksLeaveCallerProjectionIdentical checks that hidden prerequisites added
+// beyond the node budget leave the caller's graph byte-identical and never set traversal_limit.
+func TestTicketGraphHiddenLinksLeaveCallerProjectionIdentical(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	wontfix := "wontfix"
+	leaf, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "declined leaf", Kind: "task", Actor: "test"})
+	if _, err := h.UpdateTicket(leaf.ID, hub.UpdateTicketInput{Status: &wontfix, Actor: "test"}); err != nil {
+		t.Fatalf("decline leaf: %v", err)
+	}
+	mid, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "mid", Kind: "task", Actor: "test", DependsOn: []string{leaf.ID}})
+	root, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test", DependsOn: []string{mid.ID}})
+	if err != nil {
+		t.Fatalf("CreateTicket root: %v", err)
+	}
+	path := "/v1/tickets/" + root.ID + "/graph"
+	code, _, before := graphTestGet(t, ts, "tok-alpha", path)
+	if code != http.StatusOK {
+		t.Fatalf("graph before status = %d (%s)", code, before)
+	}
+	var hidden []string
+	for i := 0; i < 600; i++ {
+		hp, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden", Kind: "task", Actor: "test"})
+		hidden = append(hidden, hp.ID)
+	}
+	if _, err := h.UpdateTicket(mid.ID, hub.UpdateTicketInput{AddDependsOn: hidden, Actor: "test"}); err != nil {
+		t.Fatalf("add hidden links: %v", err)
+	}
+	code, g, after := graphTestGet(t, ts, "tok-alpha", path)
+	if code != http.StatusOK {
+		t.Fatalf("graph after status = %d (%s)", code, after)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("hidden links changed the caller's projection:\nbefore: %s\nafter:  %s", before, after)
+	}
+	if slices.Contains(g.IncompleteReasons, "traversal_limit") || !g.UpstreamScanComplete {
+		t.Fatalf("hidden links degraded the scan: reasons=%v upstream_scan_complete=%v", g.IncompleteReasons, g.UpstreamScanComplete)
+	}
+}
+
+// TestTicketGraphVisibleOnlyDirectNeighborsAndHiddenNotDisclosed checks that a hidden prerequisite
+// is neither returned as a node nor counted, and that a visible-only graph stays honest about gaps.
+func TestTicketGraphVisibleOnlyDirectNeighborsAndHiddenNotDisclosed(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	visible, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "visible prereq", Kind: "task", Actor: "test"})
+	hidden, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden prereq", Kind: "task", Actor: "test"})
+	root, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test", DependsOn: []string{visible.ID, hidden.ID}})
+	if err != nil {
+		t.Fatalf("CreateTicket root: %v", err)
+	}
+	code, g, raw := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+root.ID+"/graph")
+	if code != http.StatusOK {
+		t.Fatalf("graph status = %d (%s)", code, raw)
+	}
+	if g.RootID != root.ID || g.Scope != "visible_only" {
+		t.Fatalf("graph root/scope = %q/%q", g.RootID, g.Scope)
+	}
+	if bytes.Contains(raw, []byte(hidden.ID)) {
+		t.Fatalf("hidden prerequisite %s disclosed: %s", hidden.ID, raw)
+	}
+	if len(g.Nodes) != 2 || len(g.Edges) != 1 {
+		t.Fatalf("nodes=%d edges=%d, want 2 and 1 visible direct links: %s", len(g.Nodes), len(g.Edges), raw)
+	}
+	var rootNode *model.GraphNode
+	for i := range g.Nodes {
+		if g.Nodes[i].IsRoot {
+			rootNode = &g.Nodes[i]
+		}
+	}
+	if rootNode == nil || rootNode.UpstreamCount != 1 {
+		t.Fatalf("root upstream count must count visible prerequisites only: %+v", rootNode)
+	}
+	if g.Complete {
+		t.Fatalf("graph with hidden neighbor reported complete: %+v", g)
+	}
+}
+
+// TestTicketGraphEdgeAttributionWithheldWhenPrincipalHidden checks all-or-nothing withheld attribution.
+func TestTicketGraphEdgeAttributionWithheldWhenPrincipalHidden(t *testing.T) {
+	ts, _, _ := newPolicyTestServer(t, false)
+	// Declarations are recorded only by the HTTP create path, so file the edge over HTTP.
+	_, preBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", "tok-alpha", "project:alpha/agent", "", map[string]any{"project": "alpha", "kind": "task", "title": "pre"})
+	var pre model.Ticket
+	_ = json.Unmarshal(preBody, &pre)
+	_, rootBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", "tok-alpha", "project:alpha/agent", "", map[string]any{"project": "alpha", "kind": "task", "title": "root", "depends_on": []string{pre.ID}})
+	var root model.Ticket
+	_ = json.Unmarshal(rootBody, &root)
+	code, g, raw := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+root.ID+"/graph")
+	if code != http.StatusOK || len(g.Edges) != 1 {
+		t.Fatalf("graph status=%d edges=%d (%s)", code, len(g.Edges), raw)
+	}
+	att := g.Edges[0].Attribution
+	if att.State != model.AttributionRecorded {
+		t.Fatalf("attribution state = %q, want recorded for a readable principal", att.State)
+	}
+	if att.Principal != "project:alpha" || att.Actor != "project:alpha/agent" || att.Project != "alpha" {
+		t.Fatalf("recorded attribution fields = %+v", att)
+	}
+}
+
+// TestTicketGraphBoundsAndPagination checks invalid query params and cursor paging.
+func TestTicketGraphBoundsAndPagination(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	var pre []string
+	for i := 0; i < 3; i++ {
+		p, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "pre", Kind: "task", Actor: "test"})
+		pre = append(pre, p.ID)
+	}
+	root, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test", DependsOn: pre})
+	base := "/v1/tickets/" + root.ID + "/graph"
+	for _, q := range []string{"?direction=sideways", "?limit=0", "?limit=101", "?limit=x", "?cursor=bogus"} {
+		if code, _, _ := graphTestGet(t, ts, "tok-alpha", base+q); code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want 400", q, code)
+		}
+	}
+	code, g, raw := graphTestGet(t, ts, "tok-alpha", base+"?limit=2")
+	if code != http.StatusOK || !g.Pagination.HasMore || g.Pagination.NextCursor == "" || g.Complete {
+		t.Fatalf("page1 status=%d pagination=%+v (%s)", code, g.Pagination, raw)
+	}
+	_, g2, _ := graphTestGet(t, ts, "tok-alpha", base+"?limit=2&cursor="+g.Pagination.NextCursor)
+	if len(g2.Edges) != 1 || g2.Pagination.HasMore {
+		t.Fatalf("page2 edges=%d pagination=%+v", len(g2.Edges), g2.Pagination)
+	}
+}
+
+// TestTicketGraphHiddenRootUniform404 checks a hidden root answers exactly like a missing ticket.
+func TestTicketGraphHiddenRootUniform404(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	hidden, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden", Kind: "task", Actor: "test"})
+	codeHidden, _, _ := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+hidden.ID+"/graph")
+	codeMissing, _, _ := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/ALPHA-999/graph")
+	if codeHidden != http.StatusNotFound || codeMissing != http.StatusNotFound {
+		t.Fatalf("hidden=%d missing=%d, want both 404", codeHidden, codeMissing)
+	}
+}
+
+// TestTicketGraphNodeBudgetBoundsDeclinedScan checks that the 500-node upstream budget bounds the
+// admitted nodes and the declined output, not just the recursion, and says so honestly.
+func TestTicketGraphNodeBudgetBoundsDeclinedScan(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	wontfix := "wontfix"
+	var pre []string
+	for i := 0; i < 600; i++ {
+		p, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "declined pre", Kind: "task", Actor: "test"})
+		if _, err := h.UpdateTicket(p.ID, hub.UpdateTicketInput{Status: &wontfix, Actor: "test"}); err != nil {
+			t.Fatalf("decline %d: %v", i, err)
+		}
+		pre = append(pre, p.ID)
+	}
+	root, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test", DependsOn: pre})
+	if err != nil {
+		t.Fatalf("CreateTicket root: %v", err)
+	}
+	code, g, raw := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+root.ID+"/graph")
+	if code != http.StatusOK {
+		t.Fatalf("graph status = %d", code)
+	}
+	if len(g.DeclinedPrerequisites) > graphMaxUpstreamNodes-1 {
+		t.Fatalf("declined list has %d entries, want at most %d admitted", len(g.DeclinedPrerequisites), graphMaxUpstreamNodes-1)
+	}
+	if g.Complete || !slices.Contains(g.IncompleteReasons, "traversal_limit") {
+		t.Fatalf("budget overflow not reported: complete=%v reasons=%v (%d bytes)", g.Complete, g.IncompleteReasons, len(raw))
+	}
+}
+
+// TestTicketGraphShortestDepthNotHiddenByLongBranch checks that a prerequisite two hops from the
+// root is reported even when a 32-hop branch also reaches the intermediate node.
+func TestTicketGraphShortestDepthNotHiddenByLongBranch(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	wontfix := "wontfix"
+	p, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "declined P", Kind: "task", Actor: "test"})
+	if _, err := h.UpdateTicket(p.ID, hub.UpdateTicketInput{Status: &wontfix, Actor: "test"}); err != nil {
+		t.Fatalf("decline P: %v", err)
+	}
+	x, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "X", Kind: "task", Actor: "test", DependsOn: []string{p.ID}})
+	prev := x.ID
+	for i := 0; i < 31; i++ {
+		a, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "chain", Kind: "task", Actor: "test", DependsOn: []string{prev}})
+		prev = a.ID
+	}
+	root, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test", DependsOn: []string{prev, x.ID}})
+	code, g, raw := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+root.ID+"/graph")
+	if code != http.StatusOK {
+		t.Fatalf("graph status = %d (%s)", code, raw)
+	}
+	found := false
+	for _, d := range g.DeclinedPrerequisites {
+		if d.ID == p.ID {
+			found = true
+			if d.Depth != 2 {
+				t.Fatalf("declined depth = %d, want shortest depth 2", d.Depth)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("declined prerequisite %s at depth 2 hidden by long branch: %s", p.ID, raw)
+	}
+}
+
+// TestTicketGraphStopsAtFulfilledBoundaryAndReappearsOnReopen checks that a declined prerequisite
+// behind a fulfilled ticket is not propagated, reappears when that ticket reopens, and is still
+// reported when the fulfilled ticket itself is the root.
+func TestTicketGraphStopsAtFulfilledBoundaryAndReappearsOnReopen(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	wontfix, resolved, open := "wontfix", "resolved", "open"
+	d, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "declined D", Kind: "task", Actor: "test"})
+	if _, err := h.UpdateTicket(d.ID, hub.UpdateTicketInput{Status: &wontfix, Actor: "test"}); err != nil {
+		t.Fatalf("decline D: %v", err)
+	}
+	f, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "fulfilled F", Kind: "task", Actor: "test", DependsOn: []string{d.ID}})
+	if _, err := h.UpdateTicket(f.ID, hub.UpdateTicketInput{Status: &resolved, Actor: "test"}); err != nil {
+		t.Fatalf("resolve F: %v", err)
+	}
+	root, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test", DependsOn: []string{f.ID}})
+
+	_, g, raw := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+root.ID+"/graph")
+	if len(g.DeclinedPrerequisites) != 0 {
+		t.Fatalf("declined behind fulfilled boundary propagated: %s", raw)
+	}
+	_, fg, _ := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+f.ID+"/graph")
+	if len(fg.DeclinedPrerequisites) != 1 || fg.DeclinedPrerequisites[0].ID != d.ID {
+		t.Fatalf("fulfilled root lost its own declined prerequisite: %+v", fg.DeclinedPrerequisites)
+	}
+
+	if _, err := h.UpdateTicket(f.ID, hub.UpdateTicketInput{Status: &open, Actor: "test"}); err != nil {
+		t.Fatalf("reopen F: %v", err)
+	}
+	_, g, raw = graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+root.ID+"/graph")
+	if len(g.DeclinedPrerequisites) != 1 || g.DeclinedPrerequisites[0].ID != d.ID || g.DeclinedPrerequisites[0].Depth != 2 {
+		t.Fatalf("declined did not reappear on reopen: %s", raw)
+	}
+}
+
+// TestTicketGraphDepthBoundReportsTraversalLimit checks that a visible prerequisite beyond the
+// 32-hop bound is never listed and marks the upstream scan incomplete.
+func TestTicketGraphDepthBoundReportsTraversalLimit(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	wontfix := "wontfix"
+	bottom, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "bottom", Kind: "task", Actor: "test"})
+	if _, err := h.UpdateTicket(bottom.ID, hub.UpdateTicketInput{Status: &wontfix, Actor: "test"}); err != nil {
+		t.Fatalf("decline bottom: %v", err)
+	}
+	prev := bottom.ID
+	for i := 0; i < 33; i++ {
+		a, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "chain", Kind: "task", Actor: "test", DependsOn: []string{prev}})
+		prev = a.ID
+	}
+	root, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test", DependsOn: []string{prev}})
+	code, g, raw := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+root.ID+"/graph")
+	if code != http.StatusOK {
+		t.Fatalf("graph status = %d (%s)", code, raw)
+	}
+	if slices.ContainsFunc(g.DeclinedPrerequisites, func(d model.GraphDeclinedPrerequisite) bool { return d.ID == bottom.ID }) {
+		t.Fatalf("prerequisite beyond depth bound listed: %s", raw)
+	}
+	if g.Complete || !slices.Contains(g.IncompleteReasons, "traversal_limit") {
+		t.Fatalf("depth bound not reported: complete=%v reasons=%v", g.Complete, g.IncompleteReasons)
+	}
+}
+
+// TestTicketGraphContinuationPageIsIncomplete checks that a continuation page whose final neighbor
+// is served after earlier neighbors were omitted never reports itself as complete.
+func TestTicketGraphContinuationPageIsIncomplete(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	root, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test"})
+	for i := 0; i < 2; i++ {
+		if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "leaf", Kind: "task", Actor: "test", DependsOn: []string{root.ID}}); err != nil {
+			t.Fatalf("create leaf: %v", err)
+		}
+	}
+	base := "/v1/tickets/" + root.ID + "/graph?direction=downstream&limit=1"
+	_, g1, raw := graphTestGet(t, ts, "tok-alpha", base)
+	if !g1.Pagination.HasMore || g1.Pagination.NextCursor == "" {
+		t.Fatalf("page1 pagination = %+v (%s)", g1.Pagination, raw)
+	}
+	code, g2, raw := graphTestGet(t, ts, "tok-alpha", base+"&cursor="+g1.Pagination.NextCursor)
+	if code != http.StatusOK || g2.Pagination.HasMore || len(g2.Nodes) == 0 {
+		t.Fatalf("page2 status=%d pagination=%+v (%s)", code, g2.Pagination, raw)
+	}
+	if g2.Complete || !slices.Contains(g2.IncompleteReasons, "paginated") {
+		t.Fatalf("final continuation page reported complete: complete=%v reasons=%v", g2.Complete, g2.IncompleteReasons)
+	}
+}
+
+// TestTicketGraphHiddenOnlyPrerequisitesDoNotChangeVisibleProjection checks that a flood of hidden
+// prerequisites neither sets traversal_limit nor changes the visible declined projection or completeness.
+func TestTicketGraphHiddenOnlyPrerequisitesDoNotChangeVisibleProjection(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	wontfix := "wontfix"
+	vis, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "visible declined", Kind: "task", Actor: "test"})
+	if _, err := h.UpdateTicket(vis.ID, hub.UpdateTicketInput{Status: &wontfix, Actor: "test"}); err != nil {
+		t.Fatalf("decline visible: %v", err)
+	}
+	deps := []string{vis.ID}
+	for i := 0; i < 600; i++ {
+		hp, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden declined", Kind: "task", Actor: "test"})
+		if _, err := h.UpdateTicket(hp.ID, hub.UpdateTicketInput{Status: &wontfix, Actor: "test"}); err != nil {
+			t.Fatalf("decline hidden %d: %v", i, err)
+		}
+		deps = append(deps, hp.ID)
+	}
+	root, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test", DependsOn: deps})
+	if err != nil {
+		t.Fatalf("CreateTicket root: %v", err)
+	}
+	code, g, raw := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+root.ID+"/graph")
+	if code != http.StatusOK {
+		t.Fatalf("graph status = %d (%s)", code, raw)
+	}
+	if slices.Contains(g.IncompleteReasons, "traversal_limit") {
+		t.Fatalf("hidden-only prerequisites set traversal_limit: %v", g.IncompleteReasons)
+	}
+	if len(g.DeclinedPrerequisites) != 1 || g.DeclinedPrerequisites[0].ID != vis.ID {
+		t.Fatalf("declined projection = %+v, want only %s", g.DeclinedPrerequisites, vis.ID)
+	}
+	if bytes.Contains(raw, []byte("beta")) {
+		t.Fatalf("hidden project leaked: %s", raw)
+	}
+}

@@ -990,6 +990,26 @@ func (g *readGate) redactResponse(c model.Comment) model.Comment {
 	return c
 }
 
+// redactGraphAttribution returns the attribution of one dependency link for this gate (TG-D11).
+// A link without a declaration is unknown. A declaration is recorded only when its project,
+// principal, and actor are all readable; otherwise the attribution is all-or-nothing withheld.
+func (g *readGate) redactGraphAttribution(decl *model.DependencyDeclaration) model.GraphAttribution {
+	if decl == nil {
+		return model.GraphAttribution{State: model.AttributionUnknown}
+	}
+	if g.refReadable(refProject, decl.Project) && g.refReadable(refActor, decl.Principal) && g.refReadable(refActor, decl.Actor) {
+		at := decl.DeclaredAt
+		return model.GraphAttribution{
+			State:      model.AttributionRecorded,
+			Project:    decl.Project,
+			Principal:  decl.Principal,
+			Actor:      decl.Actor,
+			DeclaredAt: &at,
+		}
+	}
+	return model.GraphAttribution{State: model.AttributionWithheld}
+}
+
 // redactLifecycleSubscription returns a copy of sub whose subscriber is blanked when the gate's
 // principal cannot discover it. The input is never mutated.
 func (g *readGate) redactLifecycleSubscription(sub model.LifecycleSubscription) model.LifecycleSubscription {

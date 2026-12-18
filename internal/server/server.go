@@ -286,6 +286,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleCreateTicket)))
 	s.mux.Handle("GET /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleListTickets)))
 	s.mux.Handle("GET /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleGetTicket)))
+	s.mux.Handle("GET /v1/tickets/{id}/graph", s.requireAuth(http.HandlerFunc(s.handleGetTicketGraph)))
 	s.mux.Handle("GET /v1/tickets/{id}/subscriptions", s.requireAuth(http.HandlerFunc(s.handleListSubscriptions)))
 	s.mux.Handle("PUT /v1/tickets/{id}/subscriptions", s.requireAuth(http.HandlerFunc(s.handlePutSubscription)))
 	s.mux.Handle("DELETE /v1/tickets/{id}/subscriptions", s.requireAuth(http.HandlerFunc(s.handleDeleteSubscription)))
