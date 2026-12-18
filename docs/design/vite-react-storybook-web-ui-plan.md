@@ -3,7 +3,7 @@ title: "Implementation Plan — Vite + React + Storybook Web UI & Design System"
 status: accepted
 stage: DECIDED
 planning-actions: none
-next: "Cut over in eight parts that each land green: fe-7 frees /v1/ui/* from the templates, fe-7b to fe-7d move server tests to /v1/ui/* JSON, fe-7e closes the React gaps (in parallel), fe-7d also records the legacy density baseline, fe-7f serves the SPA shell, fe-7g verifies 56/56 against that baseline, and fe-7h then retires the templates."
+next: "Cut over in eight parts that each land green: fe-7 frees /v1/ui/* from the templates, fe-7b to fe-7d move server tests to /v1/ui/* JSON, fe-9 relocates frontend build caches out of node_modules and wires storybook-build into check-ci (in parallel), fe-7e closes the React gaps after fe-9 (alongside fe-7 to fe-7d), fe-7d also records the legacy density baseline, fe-7f serves the SPA shell, fe-7g verifies 56/56 against that baseline after fe-7f and fe-9, and fe-7h then retires the templates."
 depends-on:
   - ./vite-react-storybook-web-ui.md
 tags: [plan, web-ui, frontend, design-system, storybook]
@@ -113,7 +113,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `internal/web/embed.go`, `internal/web/view_sink_test.go`, `internal/server/ui_api.go`, `internal/server/ui_api_test.go`, `internal/server/server.go`, `internal/server/server_timing_test.go`, `internal/server/scale_test.go`, `docs/reference/scale-spot-check-harness.md`.
 - **Criteria:**
   - **c1:** All seven `/v1/ui/*` views render through the sink without loading a template (the malformed-template fixture in `view_sink_test.go` passes). The four views whose page handlers set `Server-Timing` (board, ticket, surveys, outbox) carry it on `/v1/ui/*`; the other three (sidings, roadmap, feedback) carry none, as before. The HTML routes are byte-for-byte unchanged.
-  - **c2:** The three server timing tests and `TestScaleSpotCheck` measure `/v1/ui/*`. On `/v1/ui/board` and `/v1/ui/tickets/{id}`, the `web.perf` record's `bytes` equals the JSON body length. The HTML routes still log their HTML buffer length. `just check-ci` passes.
+  - **c2:** The three server timing tests and `TestScaleSpotCheck` measure `/v1/ui/*`. On `/v1/ui/board` and `/v1/ui/tickets/{id}`, the `web.perf` record's `bytes` equals the JSON body length. The HTML routes still log their HTML buffer length. Because this part touches no `frontend/` files, lane verification (build and review) requires `just lint-ci`, `go test -race ./internal/web ./internal/server`, `just scale-check 10k`, and `go build ./cmd/flapboard`; the full `just check-ci` gate (repo-wide `go test -race ./...` and `just frontend-check`) is deferred to the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
 
 ### Task fe-7b: Move board, ticket and sidings server tests from legacy HTML to `/v1/ui/*` JSON
 
@@ -131,7 +131,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `internal/server/server_test.go`, `internal/server/github_siding_test.go`, `internal/server/roadmap_api_test.go`, `internal/server/perf_test.go`.
 - **Criteria:**
   - **c1:** No listed test requests `/`, `/?…`, `/tickets/{id}`, `/sidings` or `/external`, and each still asserts every view-model fact it asserted before.
-  - **c2:** `just check-ci` passes, and no production file changed.
+  - **c2:** No production file changed. Lane verification runs `just lint-ci` and `go test -race ./internal/server`; full `just check-ci` is verified by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
 
 ### Task fe-7c: Move outbox server tests from legacy HTML to `/v1/ui/outbox` JSON
 
@@ -156,7 +156,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `internal/server/server_test.go`, `internal/server/consumer_outbox_test.go`, `internal/server/outbox_gates_test.go`.
 - **Criteria:**
   - **c1:** No listed test reads `/outbox` HTML, and each still asserts every view-model fact it asserted before.
-  - **c2:** `just check-ci` passes, and no production file changed.
+  - **c2:** No production file changed. Lane verification runs `just lint-ci` and `go test -race ./internal/server`; full `just check-ci` is verified by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
 
 ### Task fe-7d: Move surveys, roadmap, feedback and cross-page server tests from legacy HTML to `/v1/ui/*` JSON
 
@@ -192,7 +192,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
       These match the `flapboard show` scorecard the test already checks: `2 responded · 1 acked · 0 pending`.
     - `TestCLISurveyDraftAndPublish`: replace `GET /surveys?status=active` with `GET /v1/ui/surveys?status=active`. Assert status `200`, decode `web.SurveysData`, and assert that no `Surveys[]` entry has `Ticket.id == "TILLR-1"` while the survey is a draft. A negative check against the SPA shell or a 503 body would pass vacuously, so add a positive control. After the test's existing `survey publish` step succeeds, repeat the same request and assert that `Surveys[]` now contains `Ticket.id == "TILLR-1"`.
   - **Capture the legacy density baseline ([D-FE10](vite-react-storybook-web-ui.md#4-decision-ledger)).** This is the last part before the cutover, so the post-pass-2 template pages are still served.
-    1. Run `just build`.
+    1. Build the Go binary with `go build -trimpath -o flapboard ./cmd/flapboard` (legacy template pages do not read `web/dist/`, so this works even when `frontend/node_modules` is mounted read-only).
     2. Seed a fresh store with `go run ./cmd/flapboard seed-demo --config <dir>/config.yaml --init-if-missing` and serve it on a free port.
     3. Run the unchanged `node scripts/web-ui-density-metrics.mjs --base-url http://127.0.0.1:<port> --out-json scripts/web-ui-density-baseline.json`.
     4. Commit that report. It must list seven routes, including one `/tickets/…` path, and 56 measurements.
@@ -202,15 +202,15 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `internal/server/server_test.go`, `internal/server/human_auth_test.go`, `internal/server/roadmap_api_test.go`, `internal/cli/cli_test.go`, `scripts/web-ui-density-baseline.json`.
 - **Criteria:**
   - **c1:** Outside the status, header and cookie tests that `fe-7f` owns, no test in `internal/server/` or `internal/cli/` asserts on a legacy page body. The two CLI survey tests assert the scorecard and the draft exclusion on `/v1/ui/*` JSON, and the draft test includes its post-publish positive control.
-  - **c2:** `just check-ci` passes, and no production file changed.
+  - **c2:** No production file changed. Lane verification runs `just lint-ci` and `go test -race ./internal/server ./internal/cli`; full `just check-ci` is verified by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
   - **c3:** `scripts/web-ui-density-baseline.json` holds 56 legacy-page measurements across seven routes, two themes and four viewports.
 
 ### Task fe-7e: Close the React gaps that block the cutover
 
-- **After:** fe-4, fe-5, fe-6
+- **After:** fe-4, fe-5, fe-6, fe-9
 - **Seat:** build
 - **Waits on questions:** none
-- **Scope (Part 5 of 8):** Frontend only. It can run alongside `fe-7` to `fe-7d`. The shipped bundle has four gaps that would make serving it at the browser routes a regression, and that also make the density check impossible:
+- **Scope (Part 5 of 8):** Frontend only. It runs after `fe-9` alongside `fe-7` to `fe-7d`. The shipped bundle has four gaps that would make serving it at the browser routes a regression, and that also make the density check impossible:
   1. `frontend/src/main.tsx` never imports `design-system/tokens.css`. Only `.storybook/preview.tsx` does, so the app bundle has none of the `.ds-shell`, `.ds-main` or `.dense-table` styles.
   2. `BoardPage` and `SidingsPage` render a bare `main.ds-page` with no `AppShell`. They have no sidebar, no theme toggle and no `data-theme`, so the light theme can never apply.
   3. Board and Sidings title cells are plain text, so an operator cannot open a ticket from the board.
@@ -231,7 +231,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `frontend/src/main.tsx`, `frontend/src/App.tsx`, `frontend/src/App.test.tsx`, `frontend/src/pages/BoardPage.tsx`, `frontend/src/pages/BoardPage.test.tsx`, `frontend/src/pages/BoardPage.stories.tsx`, `frontend/src/pages/SidingsPage.tsx`, `frontend/src/pages/SidingsPage.test.tsx`, `frontend/src/pages/SidingsPage.stories.tsx`, `frontend/src/pages/RoadmapPage.tsx`, `frontend/src/pages/RoadmapPage.test.tsx`, `frontend/src/pages/SurveysPage.tsx`, `frontend/src/pages/SurveysPage.test.tsx`, `frontend/src/pages/OutboxPage.tsx`, `frontend/src/pages/OutboxPage.test.tsx`, `frontend/src/pages/FeedbackPage.tsx`, `frontend/src/pages/FeedbackPage.test.tsx`, `frontend/src/pages/TicketPage.tsx`, `frontend/src/pages/TicketPage.test.tsx`.
 - **Criteria:**
   - **c1:** The built bundle's CSS contains the `.dense-table` and `.ds-shell` rules. Every one of the seven pages renders inside a themed `AppShell` (or `TicketShell` for the ticket page), and board and sidings rows link to their tickets. Every page's loading state, and only that state, carries `aria-busy="true"`.
-  - **c2:** `just frontend-check` and `just storybook-build` pass (this part changes only `frontend/src/` and touches no Go files, so it runs the frontend half of `just check-ci` rather than the Go test suite).
+  - **c2:** In the lane (after `fe-9` moves frontend build caches to `frontend/.tmp/` and wires `storybook-build` into `check-ci`), `just frontend-check` passes (this part changes only `frontend/src/` and touches no Go files, so it runs the frontend half of `just check-ci` rather than the Go test suite), and `just storybook-build` passes when Storybook cache storage is writable. Full `just check-ci` (including repo-wide `go test -race ./...`, `just frontend-check`, and `just storybook-build`) is enforced by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
 
 ### Task fe-7f: Serve the embedded SPA shell at the browser routes
 
@@ -281,12 +281,12 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `internal/server/server.go`, `internal/server/web_spa.go`, `internal/server/web_spa_test.go`, `internal/server/server_test.go`, `internal/server/human_auth_test.go`, `internal/server/ui_api_test.go`, `.github/workflows/hero-screenshots.yml`.
 - **Criteria:**
   - **c1:** All nine browser page patterns serve the embedded SPA shell behind unchanged auth and security headers, `/assets/*` serves the bundle, and a missing bundle answers `503` naming `just web-sync`.
-  - **c2:** `just check-ci` passes without `web/dist/index.html` present, and with it present after `just web-sync`.
+  - **c2:** Lane verification runs `just lint-ci`, `go test -race ./internal/server`, and `go build ./cmd/flapboard` without `web/dist/index.html` present (and repeats `go test -race ./internal/server` and `go build ./cmd/flapboard` after `just web-sync` when the lane has writable frontend build storage or after `fe-9` lands). Full `just check-ci` without `web/dist/index.html` is verified by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`), and with `web/dist/index.html` present after `just build` (which runs `just web-sync`) by CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
   - **c3:** `hero-screenshots.yml` builds the bundle before `go build`, fails without `web/dist/index.html`, and sets each hero theme through the SPA's own toggle after the board view has loaded. It fails the job instead of capturing a 503 notice, a loading shell or the wrong theme.
 
 ### Task fe-7g: Retarget the density script to the SPA and verify 56/56 with 0px overflow against the legacy baseline
 
-- **After:** fe-7f
+- **After:** fe-7f, fe-9
 - **Seat:** build
 - **Waits on questions:** none
 - **Scope (Part 7 of 8):** This part runs before the templates are deleted. Design [§3 item 5](vite-react-storybook-web-ui.md#3-what-done-looks-like) retires them only once the parity and density checks are green, and `fe-7h` waits on this part. `scripts/web-ui-density-metrics.mjs` was written for the template pages and can't measure the SPA:
@@ -338,7 +338,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `scripts/web-ui-density-metrics.mjs`, `scripts/web-ui-density-metrics.test.mjs`, `frontend/src/design-system/`, `frontend/src/pages/`, `frontend/src/components/`.
 - **Criteria:**
   - **c1:** The script discovers all seven routes, applies each theme through the SPA's own mechanism, measures only after every `/v1/ui/` request has finished with 200 and no `[aria-busy="true"]` remains, and exits non-zero on any shortfall, overflow, theme mismatch, or (with `--fail-on-regression`) baseline regression. Its `node --test` tests pass.
-  - **c2:** Against a hub serving the embedded bundle over the seeded demo store, the script reports `56/56` route×viewport×theme checks passed. The checks show `0px` overflow, and every combination meets or beats `scripts/web-ui-density-baseline.json` on the three gated metrics. `just check-ci` and `just storybook-build` pass.
+  - **c2:** Against a hub serving the embedded bundle over the seeded demo store, the script reports `56/56` route×viewport×theme checks passed. The checks show `0px` overflow, and every combination meets or beats `scripts/web-ui-density-baseline.json` on the three gated metrics. In the lane (after `fe-9` moves frontend build caches to `frontend/.tmp/` and wires `storybook-build` into `check-ci`), `just frontend-check`, `just web-sync`, and `node --test scripts/web-ui-density-metrics.test.mjs` pass, and `just storybook-build` passes when Storybook cache storage is writable. Full `just check-ci` (including repo-wide `go test -race ./...`, `just frontend-check`, and `just storybook-build`) is enforced by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
 
 ### Task fe-7h: Retire the Go templates, their CSS, and their Go code and tests
 
@@ -403,7 +403,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/pr_actions_test.go`, `internal/web/view_sink_test.go`, `internal/web/board_perf_test.go`, `internal/web/bridge_outbox_test.go`, `internal/web/github_badges_test.go`, `internal/web/happy_path_empty_states_test.go`, `internal/web/sse_test.go`, `internal/web/ticket_inspector_test.go`, `internal/web/static/style.css`, `internal/web/templates/board.html`, `internal/web/templates/external.html`, `internal/web/templates/feedback.html`, `internal/web/templates/outbox.html`, `internal/web/templates/roadmap.html`, `internal/web/templates/surveys.html`, `internal/web/templates/ticket.html`, `internal/server/server.go`, `internal/server/server_test.go`, `internal/cli/cli.go`, `internal/cli/hints_test.go`, `docs/reference/happy-path-onboarding-and-goldfish/anti-rot-verification.md`, `AGENTS.md`.
 - **Criteria:**
   - **c1:** `internal/web/templates/` and `internal/web/static/style.css` are gone, nothing in the Go tree imports `html/template` for page rendering, and `/v1/ui/*` still serves all seven views.
-  - **c2:** `just check-ci` passes, including the retargeted hints test and `TestTSXHintSourcesStripDelimiters`. `AGENTS.md` and `anti-rot-verification.md` describe the SPA frontend and its hint scan.
+  - **c2:** Lane verification runs `just lint-ci`, `go test -race ./internal/web ./internal/server ./internal/cli` (including the retargeted hints test and `TestTSXHintSourcesStripDelimiters`), and `go build ./cmd/flapboard`; full `just check-ci` is verified by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)). `AGENTS.md` and `anti-rot-verification.md` describe the SPA frontend and its hint scan.
 
 ### Task fe-8: Release tags carry the bundle through a CI-minted tag-only commit
 
@@ -417,3 +417,25 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
   - **c1:** The predicate script's tests cover every pass and refuse case listed above, and they run in `just check-ci`.
   - **c2:** The release workflows build the bundle only in a `contents: read` job, push no branch ref, and accept a tag-only commit everywhere they previously required the tag to equal `S`.
   - **c3:** `just release` keeps its no-argument interface, and its regression test proves that retrying `just release` after a `web/dist/`-only bundle tag exists on `origin` passes local preflight and dispatches `release-request.yml` to the existing tag-only resume path (while refusing non-matching tags).
+
+### Task fe-9: Relocate frontend build caches out of `node_modules/` and wire `storybook-build` into `check-ci`
+
+- **After:** fe-2
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope:** Implement [D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger) so frontend typechecking and builds succeed in lanes whose `frontend/node_modules` mount is read-only, and so governing design [§2.4](vite-react-storybook-web-ui.md#24-build-dev-test-and-release-contract)'s `just storybook-build` requirement has a required, enforced CI and landing-gate venue.
+- **Change:**
+  - `frontend/tsconfig.app.json`: change `"tsBuildInfoFile"` from `"./node_modules/.tmp/tsconfig.app.tsbuildinfo"` to `"./.tmp/tsconfig.app.tsbuildinfo"`.
+  - `frontend/tsconfig.node.json`: change `"tsBuildInfoFile"` from `"./node_modules/.tmp/tsconfig.node.tsbuildinfo"` to `"./.tmp/tsconfig.node.tsbuildinfo"`.
+  - `frontend/vite.config.ts`: add `cacheDir: '.tmp/vite'` so Vite writes its cache inside the writable worktree instead of `frontend/node_modules/.vite`.
+  - `frontend/.storybook/main.ts`: in `viteFinal`, merge `cacheDir: '.tmp/storybook-vite'` alongside `build: { chunkSizeWarningLimit: 2000 }`.
+  - `frontend/eslint.config.js`: add `'.tmp'` to the top-level `ignores` array (`['dist', 'storybook-static', 'node_modules', '.tmp']`) so `eslint .` never lints cached files under `frontend/.tmp/`.
+  - `.gitignore`: add `frontend/.tmp/` next to `frontend/dist/` and `frontend/storybook-static/` so `git status` stays clean after frontend checks and builds.
+  - `Justfile`:
+    - In `storybook-build`, install workspace dependencies when `node_modules/.bin/storybook` is absent (`if [ ! -x node_modules/.bin/storybook ]; then npm ci; fi`), matching `frontend-check`'s guard.
+    - Change `check-ci: lint-ci test frontend-check` to `check-ci: lint-ci test frontend-check storybook-build`. Because `tools/gate/checks/go-heavy.json` executes `["just", "check-ci"]` and `.github/workflows/ci.yml` executes `just check-ci`, this enforces `just storybook-build` in both the landing gate and CI with a single source of truth.
+- **Tests first:** Before editing, confirm `frontend/tsconfig.app.json` and `frontend/tsconfig.node.json` point `tsBuildInfoFile` under `./node_modules/.tmp/` and `Justfile`'s `check-ci` omits `storybook-build`. After editing, remove any stale `frontend/.tmp/` (and `frontend/node_modules/.tmp/` when writable), run `just frontend-check`, and confirm `frontend/.tmp/tsconfig.app.tsbuildinfo` and `frontend/.tmp/tsconfig.node.tsbuildinfo` are written inside `frontend/.tmp/` while `git status --short` remains clean.
+- **Fences:** `frontend/tsconfig.app.json`, `frontend/tsconfig.node.json`, `frontend/vite.config.ts`, `frontend/.storybook/main.ts`, `frontend/eslint.config.js`, `.gitignore`, `Justfile`.
+- **Criteria:**
+  - **c1:** `frontend/tsconfig.app.json` and `frontend/tsconfig.node.json` write `tsBuildInfoFile` under `./.tmp/`, `frontend/vite.config.ts` and `frontend/.storybook/main.ts` set `cacheDir` under `.tmp/`, `frontend/eslint.config.js` ignores `.tmp`, and `.gitignore` ignores `frontend/.tmp/`. `just frontend-check` writes no build-info files under `frontend/node_modules/` and leaves `git status --short` clean.
+  - **c2:** `Justfile`'s `check-ci` runs `lint-ci`, `test`, `frontend-check`, and `storybook-build`. In the lane, `just lint-ci` and `just frontend-check` pass (and `just storybook-build` passes when Storybook cache storage is writable); full `just check-ci` (including `storybook-build`) passes in the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`).
