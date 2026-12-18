@@ -131,7 +131,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `internal/server/server_test.go`, `internal/server/github_siding_test.go`, `internal/server/roadmap_api_test.go`, `internal/server/perf_test.go`.
 - **Criteria:**
   - **c1:** No listed test requests `/`, `/?…`, `/tickets/{id}`, `/sidings` or `/external`, and each still asserts every view-model fact it asserted before.
-  - **c2:** No production file changed. Lane verification runs `just lint-ci` and `go test -race ./internal/server`; full `just check-ci` is verified by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
+  - **c2:** No production file changed. Lane verification runs `just lint-ci` and targeted `go test -race ./internal/server -run '<modified test regex>'`; package-wide `go test -race ./internal/server` and full `just check-ci` are verified by the `go-check` / `go-heavy` landing gates (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
 
 ### Task fe-7c: Move outbox server tests from legacy HTML to `/v1/ui/outbox` JSON
 
@@ -156,7 +156,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `internal/server/server_test.go`, `internal/server/consumer_outbox_test.go`, `internal/server/outbox_gates_test.go`.
 - **Criteria:**
   - **c1:** No listed test reads `/outbox` HTML, and each still asserts every view-model fact it asserted before.
-  - **c2:** No production file changed. Lane verification runs `just lint-ci` and `go test -race ./internal/server`; full `just check-ci` is verified by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
+  - **c2:** No production file changed. Lane verification runs `just lint-ci` and targeted `go test -race ./internal/server -run '<modified test regex>'`; package-wide `go test -race ./internal/server` and full `just check-ci` are verified by the `go-check` / `go-heavy` landing gates (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
 
 ### Task fe-7d: Move surveys, roadmap, feedback and cross-page server tests from legacy HTML to `/v1/ui/*` JSON
 
@@ -202,7 +202,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `internal/server/server_test.go`, `internal/server/human_auth_test.go`, `internal/server/roadmap_api_test.go`, `internal/cli/cli_test.go`, `scripts/web-ui-density-baseline.json`.
 - **Criteria:**
   - **c1:** Outside the status, header and cookie tests that `fe-7f` owns, no test in `internal/server/` or `internal/cli/` asserts on a legacy page body. The two CLI survey tests assert the scorecard and the draft exclusion on `/v1/ui/*` JSON, and the draft test includes its post-publish positive control.
-  - **c2:** No production file changed. Lane verification runs `just lint-ci` and `go test -race ./internal/server ./internal/cli`; full `just check-ci` is verified by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
+  - **c2:** No production file changed. Lane verification runs `just lint-ci` and targeted `go test -race ./internal/server -run '<modified server test regex>'` plus `go test -race ./internal/cli -run '<modified cli test regex>'`; package-wide `-race` suites and full `just check-ci` are verified by the `go-check` / `go-heavy` landing gates (`tools/gate/checks/go-heavy.json`) and CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
   - **c3:** `scripts/web-ui-density-baseline.json` holds 56 legacy-page measurements across seven routes, two themes and four viewports.
 
 ### Task fe-7e: Close the React gaps that block the cutover
@@ -281,7 +281,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `internal/server/server.go`, `internal/server/web_spa.go`, `internal/server/web_spa_test.go`, `internal/server/server_test.go`, `internal/server/human_auth_test.go`, `internal/server/ui_api_test.go`, `.github/workflows/hero-screenshots.yml`.
 - **Criteria:**
   - **c1:** All nine browser page patterns serve the embedded SPA shell behind unchanged auth and security headers, `/assets/*` serves the bundle, and a missing bundle answers `503` naming `just web-sync`.
-  - **c2:** Lane verification runs `just lint-ci`, `go test -race ./internal/server`, and `go build ./cmd/flapboard` without `web/dist/index.html` present (and repeats `go test -race ./internal/server` and `go build ./cmd/flapboard` after `just web-sync` when the lane has writable frontend build storage or after `fe-9` lands). Full `just check-ci` without `web/dist/index.html` is verified by the writable `go-heavy` landing gate (`tools/gate/checks/go-heavy.json`), and with `web/dist/index.html` present after `just build` (which runs `just web-sync`) by CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
+  - **c2:** Lane verification runs `just lint-ci`, targeted `go test -race ./internal/server -run '<modified SPA/auth/UI test regex>'`, and `go build ./cmd/flapboard` without `web/dist/index.html` present (and repeats the targeted `-run` test and `go build ./cmd/flapboard` after `just web-sync` when the lane has writable frontend build storage or after `fe-9` lands). Package-wide `go test -race ./internal/server` and full `just check-ci` without `web/dist/index.html` are verified by the `go-check` / `go-heavy` landing gates (`tools/gate/checks/go-heavy.json`), and with `web/dist/index.html` present after `just build` (which runs `just web-sync`) by CI (`.github/workflows/ci.yml`) ([D-FE11](vite-react-storybook-web-ui.md#4-decision-ledger)).
   - **c3:** `hero-screenshots.yml` builds the bundle before `go build`, fails without `web/dist/index.html`, and sets each hero theme through the SPA's own toggle after the board view has loaded. It fails the job instead of capturing a 503 notice, a loading shell or the wrong theme.
 
 ### Task fe-7g: Retarget the density script to the SPA and verify 56/56 with 0px overflow against the legacy baseline
