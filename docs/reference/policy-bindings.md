@@ -7,7 +7,7 @@ Reference for tokens that carry approved `(project, role)` bindings (plan item t
 | Role | Grants on its own project |
 | --- | --- |
 | `viewer` | discover, read tickets, docs, roadmap |
-| `reporter` | viewer grants, plus `ticket:file`, `ticket:comment`, `policy:propose` |
+| `reporter` | viewer grants, plus `ticket:file`, `ticket:comment`, `ticket:subscribe` (on the subscriber's own project), `policy:propose` |
 | `maintainer` | reporter grants, plus `ticket:update`, `ticket:move`, roadmap/doc sync, and gate actions |
 
 The `reporter` role also grants `request:maintain` (see [Request maintenance](#request-maintenance)); `maintainer` inherits it.

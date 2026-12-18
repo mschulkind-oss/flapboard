@@ -242,6 +242,7 @@ const (
 	ActionRequestMaintain   = "request:maintain"
 	ActionTicketMove        = "ticket:move"
 	ActionTicketComment     = "ticket:comment"
+	ActionTicketSubscribe   = "ticket:subscribe"
 	ActionProjectDiscover   = "project:discover"
 	ActionDocRead           = "doc:read"
 	ActionCharterRead       = "charter:read"
@@ -291,6 +292,8 @@ func NormalizeAction(raw string) string {
 		return ActionBridgeSync
 	case "comment", "ticket:comment":
 		return ActionTicketComment
+	case "subscribe", "ticket:subscribe", "lifecycle:subscribe":
+		return ActionTicketSubscribe
 	case "update":
 		return ActionTicketUpdate
 	case "maintain_request":
@@ -679,7 +682,7 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 // roleAllowsAction reports whether an approved role directly grants action on its own project.
 func roleAllowsAction(role, action string) bool {
 	viewer := []string{ActionProjectDiscover, ActionTicketRead, ActionDocRead, ActionCharterRead, ActionRoadmapRead}
-	reporter := append([]string{ActionTicketFile, ActionTicketComment, ActionPolicyPropose, ActionRequestMaintain}, viewer...)
+	reporter := append([]string{ActionTicketFile, ActionTicketComment, ActionTicketSubscribe, ActionPolicyPropose, ActionRequestMaintain}, viewer...)
 	maintainer := append([]string{ActionTicketUpdate, ActionTicketMove, ActionRoadmapSync, ActionDocSync,
 		ActionGateTriage, ActionGatePublish, ActionGateAdmit, ActionGateBuild, ActionGateDesign, ActionGateReply,
 		ActionGateCloseExternal, ActionGatePRReview, ActionGatePRMerge, ActionGatePRClose,
@@ -855,7 +858,7 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 		}
 		return RuleMatch{}, false
 
-	case ActionTicketUpdate, ActionTicketMove, ActionTicketComment, ActionGateTriage, ActionGatePublish, ActionPolicyPropose:
+	case ActionTicketUpdate, ActionTicketMove, ActionTicketComment, ActionTicketSubscribe, ActionGateTriage, ActionGatePublish, ActionPolicyPropose:
 		return RuleMatch{
 			ID:     "default:" + action,
 			Origin: "default",

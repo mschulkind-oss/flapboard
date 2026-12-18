@@ -1123,3 +1123,120 @@ func TestComputeDependencyLinks(t *testing.T) {
 		t.Fatalf("blank entries must be skipped: %+v", got)
 	}
 }
+
+func TestStatusFulfillmentClassification(t *testing.T) {
+	fulfilled := &HumanRequest{Type: RequestTypeDecision, LatestOutcome: OutcomeAnswered}
+	unfulfilled := &HumanRequest{Type: RequestTypeDecision, LatestOutcome: ""}
+	cases := []struct {
+		status string
+		req    *HumanRequest
+		want   string
+	}{
+		{"resolved", nil, FulfillmentFulfilled},
+		{"resolved", fulfilled, FulfillmentFulfilled},
+		{"resolved", unfulfilled, FulfillmentUnconfirmed},
+		{"wontfix", nil, FulfillmentDeclined},
+		{"dismissed", nil, FulfillmentDeclined},
+		{"closed", nil, FulfillmentUnconfirmed},
+		{"upstreamed", nil, FulfillmentUnconfirmed},
+		{"open", nil, FulfillmentOutstanding},
+		{"triaged", nil, FulfillmentOutstanding},
+		{"in_progress", nil, FulfillmentOutstanding},
+		{"needs_info", nil, FulfillmentOutstanding},
+		{"paused", nil, FulfillmentOutstanding},
+		{"", nil, FulfillmentUnknown},
+		{"bogus", nil, FulfillmentUnknown},
+	}
+	for _, c := range cases {
+		if got := StatusFulfillment(c.status, c.req); got != c.want {
+			t.Errorf("StatusFulfillment(%q) = %q, want %q", c.status, got, c.want)
+		}
+	}
+	if got := DependencyFulfillment(Ticket{Status: "resolved", Request: unfulfilled}); got != FulfillmentUnconfirmed {
+		t.Errorf("DependencyFulfillment = %q", got)
+	}
+}
+
+func TestNormalizeLifecycleTransitions(t *testing.T) {
+	got, err := NormalizeLifecycleTransitions([]string{" Fulfill", "decline", "fulfilled", "CLOSING"})
+	if err != nil || !reflect.DeepEqual(got, []string{TransitionClosed, TransitionDeclined, TransitionFulfilled}) {
+		t.Fatalf("normalize = %v, %v", got, err)
+	}
+	got, err = NormalizeLifecycleTransitions([]string{"started", "*"})
+	if err != nil || !reflect.DeepEqual(got, []string{TransitionAll}) {
+		t.Fatalf("all collapse = %v, %v", got, err)
+	}
+	if _, err := NormalizeLifecycleTransitions(nil); err == nil {
+		t.Fatal("empty input must fail")
+	}
+	if _, err := NormalizeLifecycleTransitions([]string{"explode"}); err == nil {
+		t.Fatal("unknown transition must fail")
+	}
+	// Every entry is validated before "all" collapses the list, in either order.
+	for _, in := range [][]string{{"all", "invalid"}, {"invalid", "all"}} {
+		if _, err := NormalizeLifecycleTransitions(in); err == nil {
+			t.Fatalf("NormalizeLifecycleTransitions(%v) must reject the unknown entry", in)
+		}
+	}
+}
+
+func TestClassifyLifecycleTransitions(t *testing.T) {
+	fulfilled := &HumanRequest{Type: RequestTypeDecision, LatestOutcome: OutcomeAnswered}
+	cases := []struct {
+		old, new string
+		oldReq   *HumanRequest
+		want     []string
+	}{
+		{"resolved", "in_progress", fulfilled, []string{TransitionReopened, TransitionStarted}},
+		{"open", "closed", nil, []string{TransitionClosed}},
+		{"wontfix", "dismissed", nil, nil},
+		{"closed", "upstreamed", nil, nil},
+		{"open", "triaged", nil, nil},
+		{"open", "open", nil, nil},
+		{"open", "wontfix", nil, []string{TransitionDeclined}},
+		{"open", "resolved", nil, []string{TransitionFulfilled}},
+		{"open", "paused", nil, []string{TransitionPaused}},
+	}
+	for _, c := range cases {
+		if got := ClassifyLifecycleTransitions(c.old, c.new, c.oldReq, nil); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("Classify(%s->%s) = %v, want %v", c.old, c.new, got, c.want)
+		}
+	}
+	if !LifecycleSubscriptionMatches([]string{TransitionAll}, nil, true) {
+		t.Error("all must match any status change")
+	}
+	if LifecycleSubscriptionMatches([]string{TransitionAll}, nil, false) {
+		t.Error("all must not match without a change")
+	}
+	if !LifecycleSubscriptionMatches([]string{TransitionDeclined}, []string{TransitionDeclined}, true) {
+		t.Error("intersection must match")
+	}
+}
+
+func TestTicketGraphCompletenessOnlyAtTopLevel(t *testing.T) {
+	raw, err := json.Marshal(TicketGraph{RootID: "A-1", Scope: "visible", Complete: true, IncompleteReasons: []string{}, Nodes: []GraphNode{{ID: "A-1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]any
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatal(err)
+	}
+	if top["complete"] != true || top["incomplete_reasons"] == nil {
+		t.Fatalf("top-level graph must carry complete and incomplete_reasons: %s", raw)
+	}
+	nodeRaw, err := json.Marshal(GraphNode{ID: "A-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var node map[string]any
+	if err := json.Unmarshal(nodeRaw, &node); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := node["complete"]; ok {
+		t.Fatalf("node must not carry complete: %s", nodeRaw)
+	}
+	if _, ok := node["incomplete_reasons"]; ok {
+		t.Fatalf("node must not carry incomplete_reasons: %s", nodeRaw)
+	}
+}

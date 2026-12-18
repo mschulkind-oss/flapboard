@@ -1,11 +1,13 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1347,5 +1349,175 @@ func TestMovePreservesDeclarationsAndDependents(t *testing.T) {
 	}
 	if len(dep.DependencyDeclarations) != 1 || dep.DependencyDeclarations[0].Target != "TILLR-2" {
 		t.Fatalf("dependent declarations changed: %+v", dep.DependencyDeclarations)
+	}
+}
+
+func TestLifecycleSubscriptionSidecar(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "alpha", DisplayName: "Alpha"}); err != nil {
+		t.Fatalf("adopt alpha: %v", err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "beta", DisplayName: "Beta"}); err != nil {
+		t.Fatalf("adopt beta: %v", err)
+	}
+	tk, err := st.CreateTicket(model.Ticket{Project: "alpha", Kind: "task", Title: "Sub target", Reporter: "human:matt"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	mdPath := filepath.Join(dir, "alpha")
+	entries, _ := os.ReadDir(mdPath)
+	var ticketDir string
+	for _, e := range entries {
+		if e.IsDir() {
+			ticketDir = filepath.Join(mdPath, e.Name())
+		}
+	}
+	before, err := os.ReadFile(filepath.Join(ticketDir, "ticket.md"))
+	if err != nil {
+		t.Fatalf("read ticket.md: %v", err)
+	}
+	pinned := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(ticketDir, "ticket.md"), pinned, pinned); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	assertTicketMarkdownPristine := func(stage string) {
+		t.Helper()
+		info, err := os.Stat(filepath.Join(ticketDir, "ticket.md"))
+		if err != nil {
+			t.Fatalf("stat ticket.md after %s: %v", stage, err)
+		}
+		if !info.ModTime().Equal(pinned) {
+			t.Fatalf("%s rewrote ticket.md (mtime %v)", stage, info.ModTime())
+		}
+	}
+
+	assertTicketMarkdownPristine("create")
+	if _, _, err := st.SetLifecycleSubscription(tk.ID, model.LifecycleSubscription{Project: "beta", Transitions: []string{"declined", "fulfill"}, Subscriber: "participant:beta-bot"}); err != nil {
+		t.Fatalf("SetLifecycleSubscription: %v", err)
+	}
+	if _, _, err := st.SetLifecycleSubscription(tk.ID, model.LifecycleSubscription{Project: "inbox", Transitions: []string{"all"}}); err == nil {
+		t.Fatal("inbox subscription must be refused")
+	}
+	_, subs, err := st.ListLifecycleSubscriptions(tk.ID)
+	if err != nil || len(subs) != 1 || subs[0].Project != "beta" || !slices.Equal(subs[0].Transitions, []string{"declined", "fulfilled"}) {
+		t.Fatalf("list = %+v, %v", subs, err)
+	}
+	created := subs[0].CreatedAt
+
+	if _, _, err := st.SetLifecycleSubscription(tk.ID, model.LifecycleSubscription{Project: "beta", Transitions: []string{"all"}}); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+	assertTicketMarkdownPristine("replace")
+	_, subs, _ = st.ListLifecycleSubscriptions(tk.ID)
+	if len(subs) != 1 || !slices.Equal(subs[0].Transitions, []string{"all"}) || !subs[0].CreatedAt.Equal(created) {
+		t.Fatalf("replace result = %+v", subs)
+	}
+
+	after, _ := os.ReadFile(filepath.Join(ticketDir, "ticket.md"))
+	if !bytes.Equal(before, after) {
+		t.Fatal("subscribing modified ticket.md")
+	}
+
+	if _, err := st.UpdateTicket(tk.ID, func(t *model.Ticket) error { t.Title = "Renamed"; return nil }); err != nil {
+		t.Fatalf("UpdateTicket: %v", err)
+	}
+	if err := os.Chtimes(filepath.Join(ticketDir, "ticket.md"), pinned, pinned); err != nil {
+		t.Fatalf("re-pin chtimes: %v", err)
+	}
+	bundles, err := st.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	var found bool
+	for _, b := range bundles {
+		if b.Ticket.ID == tk.ID {
+			found = len(b.Subscriptions) == 1 && b.Subscriptions[0].Project == "beta"
+		}
+	}
+	if !found {
+		t.Fatal("LoadAll did not surface subscriptions after update")
+	}
+
+	_, removed, err := st.RemoveLifecycleSubscription(tk.ID, "beta")
+	if err != nil || !removed {
+		t.Fatalf("remove: %v %v", removed, err)
+	}
+	assertTicketMarkdownPristine("remove")
+	_, removed, err = st.RemoveLifecycleSubscription(tk.ID, "beta")
+	if err != nil || removed {
+		t.Fatalf("second remove should be idempotent: %v %v", removed, err)
+	}
+	if _, err := os.Stat(filepath.Join(ticketDir, subscriptionsFileName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("empty sidecar should be removed, stat err=%v", err)
+	}
+}
+
+func TestLifecycleSubscriptionsSurviveMoveAndStayIsolated(t *testing.T) {
+	st, root := newRequestStore(t)
+	writeRawTicket(t, root, "tillr", "TILLR-1-a", model.Ticket{ID: "TILLR-1", Project: "tillr", Slug: "a", Title: "a", DependsOn: []string{"TILLR-2"}})
+	writeRawTicket(t, root, "tillr", "TILLR-2-b", model.Ticket{ID: "TILLR-2", Project: "tillr", Slug: "b", Title: "b"})
+	depPath := filepath.Join(root, "tillr", "TILLR-1-a", "ticket.md")
+	depBefore, err := os.ReadFile(depPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SetLifecycleSubscription("TILLR-2", model.LifecycleSubscription{Project: "tillr", Transitions: []string{"fulfilled"}}); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	if depAfter, _ := os.ReadFile(depPath); string(depAfter) != string(depBefore) {
+		t.Fatal("subscribing rewrote the dependent ticket.md")
+	}
+
+	if _, _, _, err := st.MoveTicket("TILLR-2", model.InboxProject); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	id, subs, err := st.ListLifecycleSubscriptions("TILLR-2")
+	if err != nil || id != "INBOX-1" || len(subs) != 1 || subs[0].Project != "tillr" {
+		t.Fatalf("moved-from alias list = %q %+v %v; want INBOX-1 with the subscription", id, subs, err)
+	}
+	if id, removed, err := st.RemoveLifecycleSubscription("TILLR-2", "tillr"); err != nil || !removed || id != "INBOX-1" {
+		t.Fatalf("moved-from alias remove = %q %v %v", id, removed, err)
+	}
+
+	// An orphan sidecar (no ticket.md) must be ignored by scans and never addressable.
+	orphan := filepath.Join(root, "tillr", "TILLR-9-orphan")
+	if err := os.MkdirAll(orphan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphan, subscriptionsFileName), []byte("subscriptions:\n  - project: tillr\n    transitions: [all]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bundles, err := st.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll with orphan sidecar: %v", err)
+	}
+	for _, b := range bundles {
+		if b.Ticket.ID == "TILLR-9" || len(b.Subscriptions) != 0 && b.Ticket.ID == "" {
+			t.Fatalf("orphan sidecar surfaced in LoadAll: %+v", b)
+		}
+	}
+	if _, _, err := st.ListLifecycleSubscriptions("TILLR-9"); err == nil {
+		t.Fatal("orphan ticket must not be addressable for subscriptions")
+	}
+	if _, _, err := st.RemoveLifecycleSubscription("TILLR-9", "tillr"); err == nil {
+		t.Fatal("orphan ticket must not be mutable through remove")
+	}
+	if _, err := os.Stat(filepath.Join(orphan, subscriptionsFileName)); err != nil {
+		t.Fatalf("orphan sidecar must be untouched: %v", err)
+	}
+
+	// A malformed sidecar must not block the locked dependency-graph load.
+	if err := os.WriteFile(filepath.Join(root, "tillr", "TILLR-1-a", subscriptionsFileName), []byte("subscriptions: [unclosed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st.mu.Lock()
+	_, gerr := st.loadDependencyGraphLocked()
+	st.mu.Unlock()
+	if gerr != nil {
+		t.Fatalf("malformed subscriptions.yaml blocked loadDependencyGraphLocked: %v", gerr)
 	}
 }

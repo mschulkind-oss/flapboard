@@ -1218,3 +1218,68 @@ func TestCharterReadIndependentOfDiscover(t *testing.T) {
 		}
 	}
 }
+
+func TestTicketSubscribeGrantedToReporterAndMaintainerOnly(t *testing.T) {
+	ctx := context.Background()
+	hub := []model.Project{{Slug: "alpha"}, {Slug: "beta"}}
+	e := NewEngine(model.PolicyConfig{}, hub)
+	pair := func(role, project string) Principal {
+		return Principal{ID: "participant:sub", Kind: PrincipalParticipant, Bindings: []model.ProjectBinding{{Project: project, Role: role}}}
+	}
+	res := Resource{Project: "alpha"}
+	cases := []struct {
+		name string
+		p    Principal
+		want bool
+	}{
+		{"reporter on subscriber project", pair(model.RoleReporter, "alpha"), true},
+		{"maintainer on subscriber project", pair(model.RoleMaintainer, "alpha"), true},
+		{"viewer denied", pair(model.RoleViewer, "alpha"), false},
+		{"reporter on other project denied", pair(model.RoleReporter, "beta"), false},
+	}
+	for _, c := range cases {
+		dec := e.Evaluate(ctx, Request{Principal: c.p, Action: ActionTicketSubscribe, Resource: res})
+		if dec.Allowed != c.want {
+			t.Errorf("%s: allowed=%v, want %v (%+v)", c.name, dec.Allowed, c.want, dec)
+		}
+	}
+	if NormalizeAction("lifecycle:subscribe") != ActionTicketSubscribe || NormalizeAction("subscribe") != ActionTicketSubscribe {
+		t.Error("subscribe aliases must normalize")
+	}
+}
+
+func TestTicketSubscribePrecedenceAndDefaults(t *testing.T) {
+	ctx := context.Background()
+	hub := []model.Project{{Slug: "alpha"}, {Slug: "beta"}}
+	reporter := Principal{ID: "participant:sub", Kind: PrincipalParticipant, Bindings: []model.ProjectBinding{{Project: "alpha", Role: model.RoleReporter}}}
+	human := Principal{ID: "human:cookie", Kind: PrincipalHuman, IsHuman: true, Bindings: []model.ProjectBinding{{Project: "alpha", Role: model.RoleReporter}}}
+	req := func(p Principal) Request {
+		return Request{Principal: p, Action: ActionTicketSubscribe, Resource: Resource{Project: "alpha"}}
+	}
+	deny := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{{
+		ID: "no-sub", Principals: []string{"participant:sub"}, Actions: []string{ActionTicketSubscribe}, Effect: "deny",
+	}}}, hub)
+	if dec := deny.Evaluate(ctx, req(reporter)); dec.Allowed {
+		t.Fatalf("explicit deny must beat reporter grant: %+v", dec)
+	}
+	gated := NewEngine(model.PolicyConfig{Rules: []model.PolicyRule{{
+		ID: "sub-human", Principals: []string{"participant:sub"}, Actions: []string{ActionTicketSubscribe}, Effect: "require_human",
+	}}}, hub)
+	if dec := gated.Evaluate(ctx, req(reporter)); dec.Allowed {
+		t.Fatalf("require_human must not be satisfied by a participant: %+v", dec)
+	}
+	plain := NewEngine(model.PolicyConfig{}, hub)
+	if dec := plain.Evaluate(ctx, req(reporter)); !dec.Allowed {
+		t.Fatalf("reporter on subscriber project must be allowed: %+v", dec)
+	}
+	if dec := plain.Evaluate(ctx, req(human)); !dec.Allowed {
+		t.Fatalf("human reporter on subscriber project must be allowed: %+v", dec)
+	}
+	builtin := Principal{ID: "human:unbound", Kind: PrincipalHuman, IsHuman: true}
+	if dec := plain.Evaluate(ctx, req(builtin)); !dec.Allowed {
+		t.Fatalf("authenticated non-binding principal must get built-in allow: %+v", dec)
+	}
+	if NormalizeAction("ticket:subscribe") != ActionTicketSubscribe || NormalizeAction("lifecycle:subscribe") != ActionTicketSubscribe {
+		t.Error("canonical and lifecycle aliases must normalize to ticket:subscribe")
+	}
+}

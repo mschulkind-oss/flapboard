@@ -2255,3 +2255,215 @@ func ComputeDependencyLinks(dependsOn []string, decls []DependencyDeclaration, r
 	}
 	return out
 }
+
+// Fulfillment states classify a ticket's prerequisite outcome (TG-D12).
+const (
+	FulfillmentFulfilled   = "fulfilled"
+	FulfillmentDeclined    = "declined"
+	FulfillmentUnconfirmed = "unconfirmed"
+	FulfillmentOutstanding = "outstanding"
+	FulfillmentUnknown     = "unknown"
+)
+
+// Canonical lifecycle transition names a subscriber may select (TG-D12).
+const (
+	TransitionStarted   = "started"
+	TransitionPaused    = "paused"
+	TransitionDeclined  = "declined"
+	TransitionFulfilled = "fulfilled"
+	TransitionReopened  = "reopened"
+	TransitionClosed    = "closed"
+	TransitionAll       = "all"
+)
+
+// StatusFulfillment classifies a status (and optional human request) into a fulfillment state.
+func StatusFulfillment(status string, req *HumanRequest) string {
+	switch status {
+	case "resolved":
+		if req != nil && !RequestFulfilled(req.Type, req.LatestOutcome) {
+			return FulfillmentUnconfirmed
+		}
+		return FulfillmentFulfilled
+	case "wontfix", "dismissed":
+		return FulfillmentDeclined
+	case "closed", "upstreamed":
+		return FulfillmentUnconfirmed
+	case "open", "triaged", "in_progress", "needs_info", "paused":
+		return FulfillmentOutstanding
+	}
+	return FulfillmentUnknown
+}
+
+// DependencyFulfillment classifies a ticket's fulfillment state for dependency purposes.
+func DependencyFulfillment(t Ticket) string {
+	return StatusFulfillment(t.Status, t.Request)
+}
+
+// NormalizeLifecycleTransition maps a raw transition name or alias to its canonical name.
+func NormalizeLifecycleTransition(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "started", "start", "starting":
+		return TransitionStarted, nil
+	case "paused", "pause", "pausing":
+		return TransitionPaused, nil
+	case "declined", "decline", "declining":
+		return TransitionDeclined, nil
+	case "fulfilled", "fulfill", "fulfilling":
+		return TransitionFulfilled, nil
+	case "reopened", "reopen", "reopening":
+		return TransitionReopened, nil
+	case "closed", "close", "closing":
+		return TransitionClosed, nil
+	case "all", "*":
+		return TransitionAll, nil
+	}
+	return "", fmt.Errorf("unknown lifecycle transition %q", raw)
+}
+
+// NormalizeLifecycleTransitions normalizes, deduplicates and sorts transition names.
+// TransitionAll absorbs every other entry.
+func NormalizeLifecycleTransitions(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("at least one lifecycle transition is required")
+	}
+	var out []string
+	all := false
+	for _, r := range raw {
+		c, err := NormalizeLifecycleTransition(r)
+		if err != nil {
+			return nil, err
+		}
+		if c == TransitionAll {
+			all = true
+			continue
+		}
+		if !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	if all {
+		return []string{TransitionAll}, nil
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// ClassifyLifecycleTransitions returns the transitions entered by a status change.
+func ClassifyLifecycleTransitions(oldStatus, newStatus string, oldReq, newReq *HumanRequest) []string {
+	if oldStatus == newStatus {
+		return nil
+	}
+	var out []string
+	if IsTerminalStatus(oldStatus) && !IsTerminalStatus(newStatus) {
+		out = append(out, TransitionReopened)
+	}
+	if oldStatus != "in_progress" && newStatus == "in_progress" {
+		out = append(out, TransitionStarted)
+	}
+	if oldStatus != "paused" && newStatus == "paused" {
+		out = append(out, TransitionPaused)
+	}
+	oldF := StatusFulfillment(oldStatus, oldReq)
+	newF := StatusFulfillment(newStatus, newReq)
+	if oldF != FulfillmentDeclined && newF == FulfillmentDeclined {
+		out = append(out, TransitionDeclined)
+	}
+	if oldF != FulfillmentFulfilled && newF == FulfillmentFulfilled {
+		out = append(out, TransitionFulfilled)
+	}
+	if oldStatus != "closed" && oldStatus != "upstreamed" && (newStatus == "closed" || newStatus == "upstreamed") {
+		out = append(out, TransitionClosed)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// LifecycleSubscriptionMatches reports whether a subscription matches the fired transitions.
+func LifecycleSubscriptionMatches(subscribed []string, fired []string, statusChanged bool) bool {
+	if statusChanged && slices.Contains(subscribed, TransitionAll) {
+		return true
+	}
+	for _, s := range subscribed {
+		if slices.Contains(fired, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// LifecycleSubscription is a project's canonical subscription to a ticket's lifecycle transitions.
+type LifecycleSubscription struct {
+	Project     string    `yaml:"project" json:"project"`
+	Transitions []string  `yaml:"transitions" json:"transitions"`
+	Subscriber  string    `yaml:"subscriber,omitempty" json:"subscriber,omitempty"`
+	CreatedAt   time.Time `yaml:"created_at" json:"created_at"`
+	UpdatedAt   time.Time `yaml:"updated_at" json:"updated_at"`
+}
+
+// GraphAttribution is the attribution state of a dependency link (TG-D11).
+type GraphAttribution struct {
+	State      string     `json:"state"`
+	Project    string     `json:"project,omitempty"`
+	Principal  string     `json:"principal,omitempty"`
+	Actor      string     `json:"actor,omitempty"`
+	DeclaredAt *time.Time `json:"declared_at,omitempty"`
+}
+
+// GraphNode is a visible ticket in a dependency graph read (TG-D11).
+type GraphNode struct {
+	ID                 string `json:"id"`
+	DisplayID          string `json:"display_id"`
+	Project            string `json:"project"`
+	Title              string `json:"title"`
+	Kind               string `json:"kind"`
+	Status             string `json:"status"`
+	Fulfillment        string `json:"fulfillment"`
+	Request            any    `json:"request,omitempty"`
+	UpstreamCount      int    `json:"upstream_count"`
+	DownstreamCount    int    `json:"downstream_count"`
+	UpstreamExpanded   bool   `json:"upstream_expanded"`
+	DownstreamExpanded bool   `json:"downstream_expanded"`
+	IsRoot             bool   `json:"is_root,omitempty"`
+}
+
+// GraphEdge is a visible prerequisite link from From to To (TG-D11).
+type GraphEdge struct {
+	From        string           `json:"from"`
+	To          string           `json:"to"`
+	Attribution GraphAttribution `json:"attribution"`
+}
+
+// GraphDeclinedPrerequisite is a visible declined prerequisite reachable upstream (TG-D11).
+type GraphDeclinedPrerequisite struct {
+	ID    string `json:"id"`
+	Depth int    `json:"depth"`
+}
+
+// GraphIssue is a visible damaged-graph fact (TG-D11).
+type GraphIssue struct {
+	Kind string `json:"kind"`
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// GraphPagination describes keyset pagination of a graph read (TG-D11).
+type GraphPagination struct {
+	Direction  string `json:"direction"`
+	Limit      int    `json:"limit"`
+	HasMore    bool   `json:"has_more"`
+	NextCursor string `json:"next_cursor,omitempty"`
+}
+
+// TicketGraph is the policy-filtered dependency graph read for one ticket (TG-D11).
+type TicketGraph struct {
+	RootID                string                      `json:"root_id"`
+	Scope                 string                      `json:"scope"`
+	Complete              bool                        `json:"complete"`
+	IncompleteReasons     []string                    `json:"incomplete_reasons"`
+	UpstreamScanComplete  bool                        `json:"upstream_scan_complete"`
+	Nodes                 []GraphNode                 `json:"nodes"`
+	Edges                 []GraphEdge                 `json:"edges"`
+	DeclinedPrerequisites []GraphDeclinedPrerequisite `json:"declined_prerequisites"`
+	Issues                []GraphIssue                `json:"issues"`
+	Pagination            GraphPagination             `json:"pagination"`
+}

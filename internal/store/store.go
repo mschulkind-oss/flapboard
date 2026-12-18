@@ -1151,8 +1151,9 @@ func (s *MarkdownStore) GetTicket(id string) (model.Ticket, []model.Comment, err
 
 // TicketBundle pairs a ticket with all of its comments during full store scans.
 type TicketBundle struct {
-	Ticket   model.Ticket
-	Comments []model.Comment
+	Ticket        model.Ticket
+	Comments      []model.Comment
+	Subscriptions []model.LifecycleSubscription
 }
 
 // LoadAll scans the entire canonical store directory for reindexing.
@@ -1190,7 +1191,11 @@ func (s *MarkdownStore) LoadAll() ([]TicketBundle, error) {
 			if err != nil {
 				return nil, fmt.Errorf("read ticket %s: %w", tDir, err)
 			}
-			bundles = append(bundles, TicketBundle{Ticket: t, Comments: comments})
+			subs, err := readSubscriptionsRecord(tDir)
+			if err != nil {
+				return nil, fmt.Errorf("read subscriptions %s: %w", tDir, err)
+			}
+			bundles = append(bundles, TicketBundle{Ticket: t, Comments: comments, Subscriptions: subs})
 		}
 	}
 
@@ -1599,4 +1604,153 @@ func ValidateDefectVerification(rec model.DefectVerification) error {
 		return errors.New("verified_at is missing")
 	}
 	return nil
+}
+
+// subscriptionsFileName is the canonical lifecycle subscription sidecar beside ticket.md (TG-D12).
+const subscriptionsFileName = "subscriptions.yaml"
+
+type subscriptionsFile struct {
+	Subscriptions []model.LifecycleSubscription `yaml:"subscriptions"`
+}
+
+// readSubscriptionsRecord reads <ticketDir>/subscriptions.yaml sorted by project. A missing file
+// yields nil; malformed YAML is an error.
+func readSubscriptionsRecord(ticketDir string) ([]model.LifecycleSubscription, error) {
+	raw, err := os.ReadFile(filepath.Join(ticketDir, subscriptionsFileName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", subscriptionsFileName, err)
+	}
+	var f subscriptionsFile
+	if err := yaml.Unmarshal(raw, &f); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", subscriptionsFileName, err)
+	}
+	subs := f.Subscriptions
+	sort.SliceStable(subs, func(i, j int) bool { return subs[i].Project < subs[j].Project })
+	if len(subs) == 0 {
+		return nil, nil
+	}
+	return subs, nil
+}
+
+// writeSubscriptionsRecord atomically replaces <ticketDir>/subscriptions.yaml, removing it when empty.
+func writeSubscriptionsRecord(ticketDir string, subs []model.LifecycleSubscription) error {
+	path := filepath.Join(ticketDir, subscriptionsFileName)
+	if len(subs) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", subscriptionsFileName, err)
+		}
+		return nil
+	}
+	data, err := yaml.Marshal(subscriptionsFile{Subscriptions: subs})
+	if err != nil {
+		return fmt.Errorf("marshal %s: %w", subscriptionsFileName, err)
+	}
+	return writeFileAtomic(path, data, 0o644)
+}
+
+// subscriptionTicketLocked resolves id (canonical, slugged or moved-from alias) to its current
+// ticket directory and ticket.md. Callers must hold s.mu. Orphan directories without ticket.md fail.
+func (s *MarkdownStore) subscriptionTicketLocked(id string) (string, model.Ticket, error) {
+	parsed, _, _, err := model.ParseTicketID(id)
+	if err != nil {
+		return "", model.Ticket{}, err
+	}
+	dir, err := s.findTicketDirLocked(parsed)
+	if err != nil {
+		return "", model.Ticket{}, err
+	}
+	t, err := readTicketMarkdown(filepath.Join(dir, "ticket.md"))
+	if err != nil {
+		return "", model.Ticket{}, err
+	}
+	return dir, t, nil
+}
+
+// ListLifecycleSubscriptions returns the current canonical ID and the lifecycle subscriptions on a ticket.
+func (s *MarkdownStore) ListLifecycleSubscriptions(id string) (string, []model.LifecycleSubscription, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, t, err := s.subscriptionTicketLocked(id)
+	if err != nil {
+		return "", nil, err
+	}
+	subs, err := readSubscriptionsRecord(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	return t.ID, subs, nil
+}
+
+// SetLifecycleSubscription upserts the subscription for sub.Project on a ticket, preserving
+// CreatedAt on update. ticket.md and depends_on are never modified.
+func (s *MarkdownStore) SetLifecycleSubscription(id string, sub model.LifecycleSubscription) (string, model.LifecycleSubscription, error) {
+	sub.Project = strings.ToLower(strings.TrimSpace(sub.Project))
+	if sub.Project == "" || sub.Project == model.InboxProject {
+		return "", model.LifecycleSubscription{}, fmt.Errorf("subscriber project %q cannot subscribe", sub.Project)
+	}
+	trans, err := model.NormalizeLifecycleTransitions(sub.Transitions)
+	if err != nil {
+		return "", model.LifecycleSubscription{}, err
+	}
+	sub.Transitions = trans
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, t, err := s.subscriptionTicketLocked(id)
+	if err != nil {
+		return "", model.LifecycleSubscription{}, err
+	}
+	subs, err := readSubscriptionsRecord(dir)
+	if err != nil {
+		return "", model.LifecycleSubscription{}, err
+	}
+	now := time.Now().UTC()
+	sub.CreatedAt = now
+	sub.UpdatedAt = now
+	found := false
+	for i := range subs {
+		if subs[i].Project == sub.Project {
+			sub.CreatedAt = subs[i].CreatedAt
+			subs[i] = sub
+			found = true
+			break
+		}
+	}
+	if !found {
+		subs = append(subs, sub)
+	}
+	if err := writeSubscriptionsRecord(dir, subs); err != nil {
+		return "", model.LifecycleSubscription{}, err
+	}
+	return t.ID, sub, nil
+}
+
+// RemoveLifecycleSubscription removes the subscription for project if present. It is idempotent.
+func (s *MarkdownStore) RemoveLifecycleSubscription(id, project string) (string, bool, error) {
+	project = strings.ToLower(strings.TrimSpace(project))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, t, err := s.subscriptionTicketLocked(id)
+	if err != nil {
+		return "", false, err
+	}
+	subs, err := readSubscriptionsRecord(dir)
+	if err != nil {
+		return "", false, err
+	}
+	kept := subs[:0:0]
+	for _, sub := range subs {
+		if sub.Project != project {
+			kept = append(kept, sub)
+		}
+	}
+	if len(kept) == len(subs) {
+		return t.ID, false, nil
+	}
+	if err := writeSubscriptionsRecord(dir, kept); err != nil {
+		return "", false, err
+	}
+	return t.ID, true, nil
 }
