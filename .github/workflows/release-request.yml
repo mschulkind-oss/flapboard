@@ -1,6 +1,8 @@
 # Dispatched only from main. Validates the frozen SHA before any target code
-# runs, builds target preparation in a read-only job, and only then creates
-# the immutable annotated tag and dispatches release.yml.
+# runs, builds target preparation (including the web bundle) in a read-only
+# job, and only then mints the tag-only commit carrying web/dist/, creates the
+# immutable annotated tag on it, and dispatches release.yml. No branch ref is
+# ever pushed; the tag is checked by shape with scripts/release-tag-matches.sh.
 name: Release request
 run-name: Release request v${{ inputs.version }} @ ${{ inputs.sha }}
 
@@ -29,6 +31,10 @@ jobs:
     permissions:
       contents: read
       actions: write
+    outputs:
+      # "true" when vX.Y.Z already exists and passed the tag-shape predicate: the run can
+      # only resume that tag, so no bundle is built or tagged.
+      tag_exists: ${{ steps.validate.outputs.tag_exists }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,6 +48,7 @@ jobs:
           cache: true
 
       - name: Validate trusted source, immutable input, main ancestry, tag state, and regular CI
+        id: validate
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REF_TYPE: ${{ github.ref_type }}
@@ -80,15 +87,23 @@ jobs:
           fi
           tag="v${RELEASE_VERSION}"
           refs=$(git ls-remote origin "refs/tags/${tag}" "refs/tags/${tag}^{}")
+          tag_exists=false
           if [ -n "$refs" ]; then
             tag_object=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/${tag}" '$2 == ref { print $1 }')
             peeled=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/${tag}^{}" '$2 == ref { print $1 }')
-            if [ -z "$tag_object" ] || [ "$peeled" != "$RELEASE_SHA" ]; then
-              echo "::error::${tag} is already reserved at another commit (${peeled:-$tag_object})."
+            if [ -z "$tag_object" ] || [ -z "$peeled" ]; then
+              echo "::error::${tag} is already reserved, but not as an annotated tag (${tag_object:-unknown})."
               exit 1
             fi
-            echo "${tag} already exists as an annotated tag at ${RELEASE_SHA}; allowing tag-only resume check."
+            git fetch --quiet --no-tags origin "refs/tags/${tag}"
+            if ! sh scripts/release-tag-matches.sh FETCH_HEAD "$RELEASE_SHA"; then
+              echo "::error::${tag} is already reserved at another commit (${peeled})."
+              exit 1
+            fi
+            echo "${tag} already exists as an annotated tag at ${peeled} (${RELEASE_SHA} or its tag-only bundle commit); allowing tag-only resume check."
+            tag_exists=true
           fi
+          echo "tag_exists=${tag_exists}" >> "$GITHUB_OUTPUT"
           go run ./tools/release-gate --repo "$GITHUB_REPOSITORY" --sha "$RELEASE_SHA" --timeout 60m --poll-interval 15s --dispatch-on-missing
 
   prepare-target:
@@ -117,6 +132,40 @@ jobs:
           go-version-file: target/go.mod
           cache: true
 
+      # The bundle is built only when minting a new tag. Resuming an existing tag needs
+      # none, and a tag created before tags carried the bundle points at a SHA that may
+      # predate the frontend (no package-lock.json, no `just web-sync`).
+      - uses: actions/setup-node@v4
+        if: needs.eligibility.outputs.tag_exists != 'true'
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: target/package-lock.json
+
+      - uses: extractions/setup-just@v2
+        if: needs.eligibility.outputs.tag_exists != 'true'
+
+      - name: Build the web bundle at the frozen SHA without publication credentials
+        if: needs.eligibility.outputs.tag_exists != 'true'
+        run: |
+          set -euo pipefail
+          cd target
+          npm ci
+          just web-sync
+          if [ ! -f web/dist/index.html ]; then
+            echo "::error::just web-sync produced no web/dist/index.html at the frozen SHA; refusing to release without the bundle."
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: needs.eligibility.outputs.tag_exists != 'true'
+        with:
+          name: web-dist
+          path: target/web/dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Validate CHANGELOG section and target build without publication credentials
         env:
           RELEASE_VERSION: ${{ inputs.version }}
@@ -130,6 +179,7 @@ jobs:
             exit 1
           fi
           sh scripts/changelog-section.sh "$RELEASE_VERSION" >/dev/null
+          # When minting, built after web-sync, so //go:embed all:dist compiles against the bundle the tag will carry.
           go build -trimpath -ldflags "-s -w -X github.com/mschulkind-oss/flapboard/internal/cli.Version=${RELEASE_VERSION}" -o /dev/null ./cmd/flapboard
           go run ./tools/build-wheels --version "$RELEASE_VERSION" --output-dir "$RUNNER_TEMP/wheels"
 
@@ -160,7 +210,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Re-verify CI proof, create immutable tag if absent, and dispatch release.yml
+      # Only a run minting a new tag built the bundle; a resume has no artifact.
+      - uses: actions/download-artifact@v4
+        if: needs.eligibility.outputs.tag_exists != 'true'
+        with:
+          name: web-dist
+          path: ${{ runner.temp }}/bundle/web/dist
+
+      - name: Re-verify CI proof, mint the tag-only bundle commit and immutable tag if absent, and dispatch release.yml
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_VERSION: ${{ inputs.version }}
@@ -178,14 +235,30 @@ jobs:
           tag="v${RELEASE_VERSION}"
           refs=$(git ls-remote origin "refs/tags/${tag}" "refs/tags/${tag}^{}")
           if [ -z "$refs" ]; then
+            bundle="$RUNNER_TEMP/bundle"
+            if [ ! -f "$bundle/web/dist/index.html" ]; then
+              echo "::error::The web-dist artifact is missing or has no index.html; refusing to tag."
+              exit 1
+            fi
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            git tag -a "$tag" -m "flapboard ${RELEASE_VERSION} (release-request ${REQUEST_RUN_ID})" "$RELEASE_SHA"
+            # Tag-only commit T: a scratch index seeded from the frozen SHA's tree plus
+            # web/dist/, parented on that SHA. No branch ref is created or moved.
+            export GIT_INDEX_FILE="$RUNNER_TEMP/release-index"
+            rm -f "$GIT_INDEX_FILE"
+            git read-tree "$RELEASE_SHA"
+            git --work-tree="$bundle" add -f web/dist
+            tree=$(git write-tree)
+            unset GIT_INDEX_FILE
+            bundle_commit=$(git commit-tree "$tree" -p "$RELEASE_SHA" \
+              -m "flapboard ${RELEASE_VERSION}: web bundle (release-request ${REQUEST_RUN_ID})")
+            sh scripts/release-tag-matches.sh "$bundle_commit" "$RELEASE_SHA"
+            git tag -a "$tag" -m "flapboard ${RELEASE_VERSION} (release-request ${REQUEST_RUN_ID})" "$bundle_commit"
             git push origin "refs/tags/${tag}"
           else
-            peeled=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/${tag}^{}" '$2 == ref { print $1 }')
-            if [ "$peeled" != "$RELEASE_SHA" ]; then
-              echo "::error::${tag} resolves to ${peeled}, not ${RELEASE_SHA}."
+            git fetch --quiet --no-tags origin "refs/tags/${tag}"
+            if ! sh scripts/release-tag-matches.sh FETCH_HEAD "$RELEASE_SHA"; then
+              echo "::error::${tag} is not ${RELEASE_SHA} or a tag-only bundle commit on it."
               exit 1
             fi
           fi

@@ -1094,6 +1094,7 @@ if command -v just >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
         cp "$script" scripts/changelog-section.sh
         cp "$here/release-version.sh" scripts/release-version.sh
         cp "$here/github-repo-of.sh" scripts/github-repo-of.sh
+        cp "$here/release-tag-matches.sh" scripts/release-tag-matches.sh
         # The recipe runs no Go: the pack binaries' pin check it used to run is retired
         # (docs/reference/pack-binaries.md OQ-BP8). A recording stub `go` stands in, so a
         # recipe that ran one again is caught below rather than reaching a real toolchain.

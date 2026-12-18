@@ -242,6 +242,7 @@ lint-ci:
     statemap check docs/design/external-lifecycle.sm
     statemap gen --go --check --out internal/lifecycle/lifecycle.go docs/design/external-lifecycle.sm
     sh scripts/test-changelog-section.sh
+    sh scripts/release-tag-matches_test.sh
 
 test *args:
     go test -race ./... {{args}}
@@ -299,10 +300,14 @@ release *args:
         exit 1
     fi
     if [ -n "$refs" ]; then
-        tagged="$(printf '%s\n' "$refs" | awk -v peeled="refs/tags/v$v^{}" '$2 == peeled { print $1 }')"
-        [ -n "$tagged" ] || tagged="$(printf '%s\n' "$refs" | awk 'NR == 1 { print $1 }')"
-        if [ "$tagged" = "$sha" ]; then
-            echo "v$v is already tagged at HEAD; requesting it again, which only a tag-only release can resume (docs/reference/release-process.md)."
+        # Read-only: the tag lands only in FETCH_HEAD, never in refs/tags.
+        if ! git fetch --quiet --no-tags origin "refs/tags/v$v"; then
+            echo "✗ could not fetch origin's v$v tag to check it — restore connectivity and retry. No release request was sent." >&2
+            exit 1
+        fi
+        tagged="$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}' || true)"
+        if sh scripts/release-tag-matches.sh FETCH_HEAD "$sha" 2>/dev/null; then
+            echo "v$v is already tagged at HEAD or its tag-only bundle commit ($tagged); requesting it again, which only a tag-only release can resume (docs/reference/release-process.md)."
         elif [ "$(sh scripts/release-version.sh --unreleased)" = content ]; then
             echo "✗ v$v, CHANGELOG.md's newest dated section, is already tagged at $tagged, and [Unreleased] holds the changes since — rename '## [Unreleased]' to '## [X.Y.Z] - $(date -u +%Y-%m-%d)' for the next version, commit, and run 'just release' again. No release request was sent." >&2
             exit 1

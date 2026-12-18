@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       sha:
-        description: "Exact full commit SHA tagged for this release"
+        description: "Exact full commit SHA proven for this release (the tag is its tag-only bundle commit)"
         required: true
         type: string
       request_run_id:
@@ -43,15 +43,19 @@ jobs:
           ref: refs/tags/v${{ inputs.version }}
           fetch-depth: 0
 
-      - name: Verify immutable tag resolves to requested SHA
+      - name: Verify immutable tag matches requested SHA (tag-only bundle commit)
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          actual=$(git rev-parse "refs/tags/v${RELEASE_VERSION}^{commit}")
-          if [ "$actual" != "$RELEASE_SHA" ]; then
-            echo "::error::Tag v${RELEASE_VERSION} resolves to ${actual}, expected ${RELEASE_SHA}."
+          # The tag is RELEASE_SHA's tag-only bundle commit (or, for a tag created before
+          # tags carried the bundle, RELEASE_SHA itself). The predicate comes from the
+          # trusted workflow commit on main, not the tag's tree, which may predate it.
+          git show "${GITHUB_SHA}:scripts/release-tag-matches.sh" > "$RUNNER_TEMP/release-tag-matches.sh"
+          if ! sh "$RUNNER_TEMP/release-tag-matches.sh" "refs/tags/v${RELEASE_VERSION}" "$RELEASE_SHA"; then
+            actual=$(git rev-parse "refs/tags/v${RELEASE_VERSION}^{commit}")
+            echo "::error::Tag v${RELEASE_VERSION} resolves to ${actual}, which is not ${RELEASE_SHA} or a tag-only bundle commit on it."
             exit 1
           fi
 
