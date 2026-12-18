@@ -971,3 +971,155 @@ func TestNormalizeRepoRefAndAudienceName(t *testing.T) {
 		t.Fatal("audience name validation")
 	}
 }
+
+func TestDependencyDeclarationYAMLAndJSON(t *testing.T) {
+	at := time.Date(2026, 12, 18, 1, 2, 3, 0, time.UTC)
+	tk := Ticket{ID: "A-2", Project: "a", Title: "t", DependencyDeclarations: []DependencyDeclaration{{
+		Target: "A-1", Project: "a", Principal: "p", Actor: "u", DeclaredAt: at,
+	}}}
+	out, err := yaml.Marshal(tk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Ticket
+	if err := yaml.Unmarshal(out, &back); err != nil {
+		t.Fatal(err)
+	}
+	if len(back.DependencyDeclarations) != 1 || back.DependencyDeclarations[0].Target != "A-1" ||
+		back.DependencyDeclarations[0].Principal != "p" || !back.DependencyDeclarations[0].DeclaredAt.Equal(at) {
+		t.Fatalf("yaml round-trip lost declaration: %+v", back.DependencyDeclarations)
+	}
+	plain, err := yaml.Marshal(Ticket{ID: "A-3", Project: "a", Title: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), "dependency_declarations") {
+		t.Fatalf("empty declarations must be omitted:\n%s", plain)
+	}
+	js, err := json.Marshal(tk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(js), "dependency_declarations") || strings.Contains(string(js), "principal") {
+		t.Fatalf("declarations leaked into JSON: %s", js)
+	}
+}
+
+func TestPairAndPruneDependencyDeclarations(t *testing.T) {
+	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	decls := []DependencyDeclaration{
+		{Target: "A-2", Actor: "first", DeclaredAt: t2},
+		{Target: "A-2", Actor: "dup", DeclaredAt: t1},
+		{Target: "A-9", Actor: "orphan", DeclaredAt: t1},
+		{Target: " A-1", Actor: "spaced", DeclaredAt: t1},
+	}
+	pairs := PairDependencyDeclarations([]string{"A-1", "A-2", "A-3"}, decls)
+	if len(pairs) != 3 {
+		t.Fatalf("want 3 pairs, got %d", len(pairs))
+	}
+	if pairs[0].Attribution != AttributionUnknown || pairs[0].Declaration != nil || pairs[0].Target != "A-1" {
+		t.Fatalf("A-1 must be unknown (exact match only): %+v", pairs[0])
+	}
+	if pairs[1].Attribution != AttributionRecorded || pairs[1].Declaration == nil || pairs[1].Declaration.Actor != "first" {
+		t.Fatalf("A-2 must pair with first declaration: %+v", pairs[1])
+	}
+	if pairs[2].Attribution != AttributionUnknown || pairs[2].Declaration != nil {
+		t.Fatalf("A-3 must be unknown: %+v", pairs[2])
+	}
+	pruned := PruneDependencyDeclarations([]string{"A-2"}, decls)
+	if len(pruned) != 1 || pruned[0].Actor != "first" {
+		t.Fatalf("prune must keep first A-2 only: %+v", pruned)
+	}
+	if PruneDependencyDeclarations([]string{"A-7"}, decls) != nil {
+		t.Fatal("prune must return nil when nothing remains")
+	}
+}
+
+func TestDependencyResolver(t *testing.T) {
+	r := NewDependencyResolver([]DependencyTicketNode{
+		{ID: "A-1", Aliases: []string{"A-10", "a-10", "B-5"}},
+		{ID: "A-2", Aliases: []string{"B-5"}},
+		{ID: "C-3", Aliases: []string{"OLD-7"}},
+		{ID: "C-4", Aliases: []string{"OLD-7", "OLD-7"}},
+	})
+	cases := []struct {
+		raw    string
+		target string
+		status DependencyResolution
+		key    string
+	}{
+		{"A-1", "A-1", ResolutionResolved, "A-1"},
+		{" a-1-slugged-title ", "A-1", ResolutionResolved, "A-1"},
+		{"A-10", "A-1", ResolutionResolved, "A-10"},
+		{"b-5", "", ResolutionAmbiguous, "B-5"},
+		{"OLD-7", "", ResolutionAmbiguous, "OLD-7"},
+		{"Z-9", "", ResolutionDangling, "Z-9"},
+		{"not a ref", "", ResolutionDangling, "not a ref"},
+		{"  ", "", ResolutionDangling, ""},
+	}
+	for _, c := range cases {
+		target, status, key := r.Resolve(c.raw)
+		if target != c.target || status != c.status || key != c.key {
+			t.Errorf("Resolve(%q) = (%q,%q,%q), want (%q,%q,%q)", c.raw, target, status, key, c.target, c.status, c.key)
+		}
+	}
+	// canonical ID beats an alias held by another ticket
+	r2 := NewDependencyResolver([]DependencyTicketNode{{ID: "A-1"}, {ID: "A-2", Aliases: []string{"A-1"}}})
+	if target, status, _ := r2.Resolve("A-1"); target != "A-1" || status != ResolutionResolved {
+		t.Fatalf("canonical must win, got %q %q", target, status)
+	}
+	var nilResolver *DependencyResolver
+	if _, status, key := nilResolver.Resolve("A-4"); status != ResolutionDangling || key != "A-4" {
+		t.Fatalf("nil resolver must be empty: %q %q", status, key)
+	}
+}
+
+func TestComputeDependencyLinks(t *testing.T) {
+	early := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	late := early.Add(time.Hour)
+	r := NewDependencyResolver([]DependencyTicketNode{
+		{ID: "A-1", Aliases: []string{"OLD-1"}},
+		{ID: "A-2"},
+		{ID: "B-3", Aliases: []string{"OLD-9"}},
+		{ID: "B-4", Aliases: []string{"OLD-9"}},
+	})
+
+	// Two references to one target collapse; earliest declared_at wins.
+	links := ComputeDependencyLinks([]string{"OLD-1", "A-1"}, []DependencyDeclaration{
+		{Target: "OLD-1", Actor: "late", DeclaredAt: late},
+		{Target: "A-1", Actor: "early", DeclaredAt: early},
+	}, r)
+	if len(links) != 1 || links[0].DependsOnID != "A-1" || links[0].Declaration == nil || links[0].Declaration.Actor != "early" || links[0].Attribution != AttributionRecorded {
+		t.Fatalf("earliest declaration must win: %+v", links)
+	}
+
+	// Tie goes to depends_on order; undeclared does not overwrite declared.
+	links = ComputeDependencyLinks([]string{"A-2", "OLD-1", "A-1"}, []DependencyDeclaration{
+		{Target: "A-1", Actor: "second", DeclaredAt: early},
+		{Target: "OLD-1", Actor: "first", DeclaredAt: early},
+	}, r)
+	if len(links) != 2 || links[0].DependsOnID != "A-2" || links[0].Attribution != AttributionUnknown || links[0].Declaration != nil {
+		t.Fatalf("undeclared A-2 first: %+v", links)
+	}
+	if links[1].DependsOnID != "A-1" || links[1].Declaration == nil || links[1].Declaration.Actor != "first" {
+		t.Fatalf("tie must go to earlier depends_on entry: %+v", links)
+	}
+
+	// Dangling and ambiguous rows use canonical/trimmed keys and are retained.
+	links = ComputeDependencyLinks([]string{" z-1 ", "OLD-9", "OLD-9"}, nil, r)
+	if len(links) != 2 || links[0].DependsOnID != "Z-1" || links[0].Resolution != ResolutionDangling ||
+		links[1].DependsOnID != "OLD-9" || links[1].Resolution != ResolutionAmbiguous {
+		t.Fatalf("dangling/ambiguous rows: %+v", links)
+	}
+
+	// Legacy self-loop is retained, including when named by alias and canonical ID.
+	links = ComputeDependencyLinks([]string{"A-1", "OLD-1"}, nil, r)
+	if len(links) != 1 || links[0].DependsOnID != "A-1" || links[0].Resolution != ResolutionResolved {
+		t.Fatalf("self-loop must be retained once: %+v", links)
+	}
+	// Whitespace-only entries are skipped; nil resolver is tolerated.
+	if got := ComputeDependencyLinks([]string{" "}, nil, nil); len(got) != 0 {
+		t.Fatalf("blank entries must be skipped: %+v", got)
+	}
+}

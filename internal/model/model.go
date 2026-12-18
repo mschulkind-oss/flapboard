@@ -537,18 +537,20 @@ type Ticket struct {
 	SurveyPingedAt   *time.Time           `yaml:"survey_pinged_at,omitempty" json:"survey_pinged_at,omitempty"`
 	TargetPingedAt   map[string]time.Time `yaml:"target_pinged_at,omitempty" json:"target_pinged_at,omitempty"`
 	DependsOn        []string             `yaml:"depends_on,omitempty" json:"depends_on,omitempty"`
-	Reporter         string               `yaml:"reporter" json:"reporter"`
-	Watchers         []string             `yaml:"watchers,omitempty" json:"watchers,omitempty"`
-	AckedBy          map[string]string    `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
-	Context          map[string]string    `yaml:"context,omitempty" json:"context,omitempty"`
-	ExternalRef      *ExternalRef         `yaml:"external_ref,omitempty" json:"external_ref,omitempty"`
-	Provenance       string               `yaml:"provenance,omitempty" json:"provenance,omitempty"`
-	Trust            string               `yaml:"trust,omitempty" json:"trust,omitempty"`
-	Sensitivity      string               `yaml:"sensitivity,omitempty" json:"sensitivity,omitempty"`
-	SourceRef        string               `yaml:"source_ref,omitempty" json:"source_ref,omitempty"`
-	LifecycleState   string               `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
-	CreatedAt        time.Time            `yaml:"created_at" json:"created_at"`
-	UpdatedAt        time.Time            `yaml:"updated_at" json:"updated_at"`
+	// DependencyDeclarations record attribution for each depends_on link (TG-D4); never in ticket JSON.
+	DependencyDeclarations []DependencyDeclaration `yaml:"dependency_declarations,omitempty" json:"-"`
+	Reporter               string                  `yaml:"reporter" json:"reporter"`
+	Watchers               []string                `yaml:"watchers,omitempty" json:"watchers,omitempty"`
+	AckedBy                map[string]string       `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
+	Context                map[string]string       `yaml:"context,omitempty" json:"context,omitempty"`
+	ExternalRef            *ExternalRef            `yaml:"external_ref,omitempty" json:"external_ref,omitempty"`
+	Provenance             string                  `yaml:"provenance,omitempty" json:"provenance,omitempty"`
+	Trust                  string                  `yaml:"trust,omitempty" json:"trust,omitempty"`
+	Sensitivity            string                  `yaml:"sensitivity,omitempty" json:"sensitivity,omitempty"`
+	SourceRef              string                  `yaml:"source_ref,omitempty" json:"source_ref,omitempty"`
+	LifecycleState         string                  `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
+	CreatedAt              time.Time               `yaml:"created_at" json:"created_at"`
+	UpdatedAt              time.Time               `yaml:"updated_at" json:"updated_at"`
 	// Request is the human request record (request.yaml); never written into ticket.md.
 	Request *HumanRequest `json:"request,omitempty" yaml:"-"`
 }
@@ -2072,4 +2074,184 @@ const (
 type RoadmapReview struct {
 	RequestedAt time.Time `json:"requested_at"`
 	Causes      []string  `json:"causes"`
+}
+
+// DependencyDeclaration attributes one depends_on link to the principal and actor that declared it.
+type DependencyDeclaration struct {
+	Target     string    `yaml:"target,omitempty" json:"target,omitempty"`
+	Project    string    `yaml:"project,omitempty" json:"project,omitempty"`
+	Principal  string    `yaml:"principal,omitempty" json:"principal,omitempty"`
+	Actor      string    `yaml:"actor,omitempty" json:"actor,omitempty"`
+	DeclaredAt time.Time `yaml:"declared_at" json:"declared_at"`
+}
+
+// Attribution states for a dependency link.
+const (
+	AttributionRecorded = "recorded"
+	AttributionUnknown  = "unknown"
+	AttributionWithheld = "withheld"
+)
+
+// DependencyResolution is the TG-D9 outcome of resolving a raw reference.
+type DependencyResolution string
+
+// Resolution outcomes for a dependency reference.
+const (
+	ResolutionResolved  DependencyResolution = "resolved"
+	ResolutionDangling  DependencyResolution = "dangling"
+	ResolutionAmbiguous DependencyResolution = "ambiguous"
+)
+
+// PairedDependencyLink pairs one depends_on entry with its declaration, if any.
+type PairedDependencyLink struct {
+	Target      string
+	Attribution string
+	Declaration *DependencyDeclaration
+}
+
+// PairDependencyDeclarations pairs each depends_on entry with the first declaration whose
+// Target matches it exactly. Orphans and duplicate targets are ignored.
+func PairDependencyDeclarations(dependsOn []string, decls []DependencyDeclaration) []PairedDependencyLink {
+	out := make([]PairedDependencyLink, 0, len(dependsOn))
+	for _, entry := range dependsOn {
+		link := PairedDependencyLink{Target: entry, Attribution: AttributionUnknown}
+		for i := range decls {
+			if decls[i].Target == entry {
+				d := decls[i]
+				link.Attribution = AttributionRecorded
+				link.Declaration = &d
+				break
+			}
+		}
+		out = append(out, link)
+	}
+	return out
+}
+
+// PruneDependencyDeclarations keeps the first declaration per exact Target present in
+// dependsOn, dropping orphans and duplicates. It returns nil when nothing remains.
+func PruneDependencyDeclarations(dependsOn []string, decls []DependencyDeclaration) []DependencyDeclaration {
+	want := make(map[string]bool, len(dependsOn))
+	for _, entry := range dependsOn {
+		want[entry] = true
+	}
+	seen := make(map[string]bool, len(decls))
+	var out []DependencyDeclaration
+	for _, d := range decls {
+		if !want[d.Target] || seen[d.Target] {
+			continue
+		}
+		seen[d.Target] = true
+		out = append(out, d)
+	}
+	return out
+}
+
+// DependencyTicketNode is a ticket's canonical ID and alias list, used for reference resolution.
+type DependencyTicketNode struct {
+	ID      string
+	Aliases []string
+}
+
+// DependencyResolver resolves raw references per TG-D9: canonical ID first, then a single alias holder.
+type DependencyResolver struct {
+	canonical map[string]bool
+	holders   map[string][]string
+}
+
+// dependencyRefKey canonicalizes a trimmed reference when it parses as a ticket ID.
+func dependencyRefKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if canonical, _, _, err := ParseTicketID(trimmed); err == nil {
+		return canonical
+	}
+	return trimmed
+}
+
+// NewDependencyResolver indexes canonical IDs and the distinct holders of each alias.
+func NewDependencyResolver(nodes []DependencyTicketNode) *DependencyResolver {
+	r := &DependencyResolver{canonical: map[string]bool{}, holders: map[string][]string{}}
+	for _, n := range nodes {
+		id := dependencyRefKey(n.ID)
+		if id == "" {
+			continue
+		}
+		r.canonical[id] = true
+		for _, a := range n.Aliases {
+			key := dependencyRefKey(a)
+			if key == "" {
+				continue
+			}
+			if !slices.Contains(r.holders[key], id) {
+				r.holders[key] = append(r.holders[key], id)
+			}
+		}
+	}
+	return r
+}
+
+// Resolve maps a raw reference to a target ID. key is the canonical or trimmed reference.
+func (r *DependencyResolver) Resolve(raw string) (targetID string, status DependencyResolution, key string) {
+	key = dependencyRefKey(raw)
+	if key == "" {
+		return "", ResolutionDangling, ""
+	}
+	if r == nil {
+		return "", ResolutionDangling, key
+	}
+	if r.canonical[key] {
+		return key, ResolutionResolved, key
+	}
+	holders := r.holders[key]
+	switch {
+	case len(holders) == 1:
+		return holders[0], ResolutionResolved, key
+	case len(holders) >= 2:
+		return "", ResolutionAmbiguous, key
+	}
+	return "", ResolutionDangling, key
+}
+
+// ResolvedDependencyLink is one collapsed dependent-to-target link.
+type ResolvedDependencyLink struct {
+	DependsOnID string
+	Resolution  DependencyResolution
+	Attribution string
+	Declaration *DependencyDeclaration
+}
+
+// ComputeDependencyLinks resolves and collapses a dependent's depends_on entries into one link per
+// projected target. Self-loops are retained. Collapse keeps the earliest declared_at, ties to depends_on order.
+func ComputeDependencyLinks(dependsOn []string, decls []DependencyDeclaration, resolver *DependencyResolver) []ResolvedDependencyLink {
+	if resolver == nil {
+		resolver = NewDependencyResolver(nil)
+	}
+	var out []ResolvedDependencyLink
+	index := map[string]int{}
+	for _, pair := range PairDependencyDeclarations(dependsOn, decls) {
+		if strings.TrimSpace(pair.Target) == "" {
+			continue
+		}
+		targetID, status, key := resolver.Resolve(pair.Target)
+		depID := key
+		if status == ResolutionResolved {
+			depID = targetID
+		}
+		link := ResolvedDependencyLink{DependsOnID: depID, Resolution: status, Attribution: pair.Attribution, Declaration: pair.Declaration}
+		i, ok := index[depID]
+		if !ok {
+			index[depID] = len(out)
+			out = append(out, link)
+			continue
+		}
+		cur := &out[i]
+		switch {
+		case cur.Declaration == nil && link.Declaration != nil:
+			cur.Declaration = link.Declaration
+			cur.Attribution = AttributionRecorded
+		case cur.Declaration != nil && link.Declaration != nil && link.Declaration.DeclaredAt.Before(cur.Declaration.DeclaredAt):
+			cur.Declaration = link.Declaration
+		}
+	}
+	return out
 }
