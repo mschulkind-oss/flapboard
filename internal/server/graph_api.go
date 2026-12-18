@@ -20,6 +20,10 @@ const (
 	graphMaxLimit         = 100
 )
 
+// graphMaxScannedEdges bounds total upstream dependency rows scanned across an entire walk so
+// high-fanout graphs cannot trigger unbounded SQLite or ticket loads. Var for deterministic tests.
+var graphMaxScannedEdges = 5000
+
 // errGraphNotFound signals a missing, unreadable, or hidden graph root. Callers answer with the
 // uniform not-found response so hidden tickets never reveal their existence.
 var errGraphNotFound = errors.New("graph ticket not found")
@@ -123,31 +127,34 @@ func (w *upstreamWalk) addIssue(kind, from, to string) {
 
 // run walks prerequisites level by level from root, then checks the admitted subgraph for cycles.
 // Fulfilled prerequisites are admitted but never expanded, so problems behind them do not propagate.
-// Visibility is applied to every fetched row before any budget: hidden prerequisites are skipped
-// without being counted, reported, or expanded, so they never consume the node budget or set
-// traversal_limit. The row fetch itself is unbounded, so no readable prerequisite is pushed out.
-// Issues at the depth bound are still reported.
+// Only upstream prerequisite rows (ticket_id IN frontier) are queried, and total scanned rows are
+// capped by graphMaxScannedEdges so high-fanout frontiers never scan unbounded rows or load
+// unbounded endpoint tickets. Visibility is applied before node admission so hidden prerequisites
+// never consume the visible node budget. Issues at the depth bound are still reported.
 func (w *upstreamWalk) run(root model.Ticket) {
 	w.depth = map[string]int{root.ID: 0}
 	w.adj = map[string][]string{}
 	w.tickets = map[string]model.Ticket{root.ID: root}
 	frontier := []string{root.ID}
+	scannedEdges := 0
 	for d := 0; len(frontier) > 0; d++ {
-		edges, err := w.gate.srv.hub.DependencyEdgesForTickets(frontier)
+		remaining := graphMaxScannedEdges - scannedEdges
+		if remaining <= 0 {
+			w.limited = true
+			break
+		}
+		edges, truncated, err := w.gate.srv.hub.DependencyEdgesUpstream(frontier, remaining)
 		if err != nil {
 			w.limited = true
 			break
 		}
-		inFrontier := make(map[string]bool, len(frontier))
-		for _, id := range frontier {
-			inFrontier[id] = true
+		scannedEdges += len(edges)
+		if truncated {
+			w.limited = true
 		}
 		var keys []string
 		byDependent := map[string][]index.IndexedDependencyEdge{}
 		for _, e := range edges {
-			if !inFrontier[e.TicketID] {
-				continue
-			}
 			byDependent[e.TicketID] = append(byDependent[e.TicketID], e)
 			keys = append(keys, e.DependsOnID)
 		}

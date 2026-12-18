@@ -4145,6 +4145,68 @@ func nullableDependencyString(ns sql.NullString) *string {
 	return &s
 }
 
+// DependencyEdgesUpstream returns upstream prerequisite edges where ticket_id is in ids,
+// capped at limit scanned rows (limit <= 0 returns no rows with truncated=false).
+// When more than limit rows exist, truncated is true and at most limit rows are returned.
+func (idx *Index) DependencyEdgesUpstream(ids []string, limit int) ([]IndexedDependencyEdge, bool, error) {
+	if len(ids) == 0 || limit <= 0 {
+		return nil, false, nil
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	seen := make(map[string]bool)
+	var out []IndexedDependencyEdge
+	for _, chunk := range chunkStrings(ids, sqlInChunk) {
+		remaining := limit - len(out)
+		if remaining <= 0 {
+			// Probe for at least one more row to report truncation accurately.
+			remaining = 0
+		}
+		args := append(stringArgs(chunk), remaining+1)
+		rows, err := idx.db.Query(`
+			SELECT ticket_id, depends_on_id, declared_project, declared_principal, declared_actor, declared_at
+			FROM ticket_dependencies
+			WHERE ticket_id IN (`+placeholders(len(chunk))+`)
+			ORDER BY ticket_id, depends_on_id
+			LIMIT ?`, args...)
+		if err != nil {
+			return nil, false, fmt.Errorf("upstream dependency edges: %w", err)
+		}
+		for rows.Next() {
+			var e IndexedDependencyEdge
+			var proj, prin, act, at sql.NullString
+			if err := rows.Scan(&e.TicketID, &e.DependsOnID, &proj, &prin, &act, &at); err != nil {
+				_ = rows.Close()
+				return nil, false, err
+			}
+			key := e.TicketID + "\x00" + e.DependsOnID
+			if seen[key] {
+				continue
+			}
+			if len(out) >= limit {
+				_ = rows.Close()
+				return out, true, nil
+			}
+			seen[key] = true
+			e.DeclaredProject = nullableDependencyString(proj)
+			e.DeclaredPrincipal = nullableDependencyString(prin)
+			e.DeclaredActor = nullableDependencyString(act)
+			if s := nullableDependencyString(at); s != nil {
+				if ts, perr := time.Parse(time.RFC3339Nano, *s); perr == nil {
+					e.DeclaredAt = &ts
+				}
+			}
+			out = append(out, e)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, false, err
+		}
+		_ = rows.Close()
+	}
+	return out, false, nil
+}
+
 // DependencyEdgesForTickets returns every edge where a given ticket is the dependent or the named blocker.
 func (idx *Index) DependencyEdgesForTickets(ids []string) ([]IndexedDependencyEdge, error) {
 	if len(ids) == 0 {

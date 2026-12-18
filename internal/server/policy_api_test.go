@@ -2483,3 +2483,36 @@ func TestTicketGraphHiddenOnlyPrerequisitesDoNotChangeVisibleProjection(t *testi
 		t.Fatalf("hidden project leaked: %s", raw)
 	}
 }
+
+func TestTicketGraphUpstreamScanRowBound(t *testing.T) {
+	orig := graphMaxScannedEdges
+	graphMaxScannedEdges = 5
+	t.Cleanup(func() { graphMaxScannedEdges = orig })
+
+	ts, _, h := newPolicyTestServer(t, false)
+	var deps []string
+	for i := 0; i < 8; i++ {
+		p, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: fmt.Sprintf("dep %d", i), Kind: "task", Actor: "test"})
+		if err != nil {
+			t.Fatalf("CreateTicket dep %d: %v", i, err)
+		}
+		deps = append(deps, p.ID)
+	}
+	root, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test", DependsOn: deps})
+	if err != nil {
+		t.Fatalf("CreateTicket root: %v", err)
+	}
+	code, g, raw := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+root.ID+"/graph")
+	if code != http.StatusOK {
+		t.Fatalf("graph status = %d (%s)", code, raw)
+	}
+	if g.UpstreamScanComplete {
+		t.Fatalf("expected upstream_scan_complete=false when scanned rows exceed graphMaxScannedEdges")
+	}
+	if !slices.Contains(g.IncompleteReasons, "traversal_limit") {
+		t.Fatalf("expected traversal_limit in incomplete_reasons, got %v", g.IncompleteReasons)
+	}
+	if g.Complete {
+		t.Fatalf("expected complete=false when upstream scan is bounded")
+	}
+}

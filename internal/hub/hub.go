@@ -2148,6 +2148,12 @@ func (h *Hub) ListAttention(forProjects []string, includeResolved bool) ([]model
 	return h.ListAttentionWithBlockerFilter(forProjects, includeResolved, nil)
 }
 
+// DependencyEdgesUpstream returns upstream prerequisite edges for ids, capped at limit scanned rows
+// (policy-unfiltered; callers must redact).
+func (h *Hub) DependencyEdgesUpstream(ids []string, limit int) ([]index.IndexedDependencyEdge, bool, error) {
+	return h.index.DependencyEdgesUpstream(ids, limit)
+}
+
 // DependencyEdgesForTickets returns the dependency edges whose dependent is one of ids (policy-unfiltered;
 // callers must redact).
 func (h *Hub) DependencyEdgesForTickets(ids []string) ([]index.IndexedDependencyEdge, error) {
