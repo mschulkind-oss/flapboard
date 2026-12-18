@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
@@ -129,6 +130,7 @@ func (s *Server) handlePolicyExplain(w http.ResponseWriter, r *http.Request) {
 		res.GitHubAuthor = strings.TrimSpace(q.Get("github_author"))
 	}
 
+	ticketBacked := false
 	if ticketID := strings.TrimSpace(q.Get("ticket")); ticketID != "" {
 		t, _, err := s.hub.GetTicket(ticketID, "")
 		hidden := errors.Is(err, store.ErrNotFound)
@@ -157,9 +159,31 @@ func (s *Server) handlePolicyExplain(w http.ResponseWriter, r *http.Request) {
 		res.TargetBoundary = tr.TargetBoundary
 		res.Visibility = tr.Visibility
 		res.AudienceTags = tr.AudienceTags
+		// Intake judges gate:admit on the contribution author, so Explain must too.
+		res.GitHubAuthor = firstNonEmpty(res.GitHubAuthor, strings.TrimSpace(t.Context["author"]))
+		// defect_verified comes only from the canonical sidecar, never from the query, so a
+		// caller cannot forge a defect attestation by overriding it on a ticket-backed explain.
+		dv, derr := s.hub.GetDefectVerification(t.ID)
+		if derr != nil {
+			writeError(w, http.StatusInternalServerError, "get_failed", derr.Error())
+			return
+		}
+		res.DefectVerified = dv != nil
+		ticketBacked = true
 	}
 
-	// Explicit query overrides take precedence over ticket-derived values.
+	// Explicit query overrides take precedence over ticket-derived values. defect_verified is
+	// accepted only for hypothetical requests without a ticket.
+	if !ticketBacked {
+		if v := strings.TrimSpace(q.Get("defect_verified")); v != "" {
+			b, perr := strconv.ParseBool(v)
+			if perr != nil {
+				writeError(w, http.StatusBadRequest, "invalid_defect_verified", "query parameter 'defect_verified' must be a boolean")
+				return
+			}
+			res.DefectVerified = b
+		}
+	}
 	if v := strings.TrimSpace(q.Get("visibility")); v != "" {
 		res.Visibility = v
 	}

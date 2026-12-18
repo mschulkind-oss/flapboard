@@ -200,15 +200,15 @@ func TestEvaluateNxNFilingAndProjectOverrides(t *testing.T) {
 		Action:    ActionGateAdmit,
 		Resource:  Resource{Project: "beta", Provenance: "github:issue", Trust: "untrusted", GitHubAuthor: "stranger"},
 	})
-	if admitUnknown.Effect != EffectRequireHuman || admitUnknown.Allowed {
-		t.Fatalf("unknown author should require human admit, got %+v", admitUnknown)
+	if admitUnknown.Effect != EffectAllow || !admitUnknown.Allowed || admitUnknown.Origin != "default" {
+		t.Fatalf("unknown author should be admitted for consideration by default, got %+v", admitUnknown)
 	}
 
 	// Gate 3 auto_build_kinds: default [bug], beta [bug, docs], strict [].
 	buildDefaultBug := eng.Evaluate(ctx, Request{
 		Principal: alpha,
 		Action:    ActionGateBuild,
-		Resource:  Resource{Project: "alpha", Kind: "bug", Provenance: "github:issue", Trust: "untrusted"},
+		Resource:  Resource{Project: "alpha", Kind: "bug", Provenance: "github:issue", Trust: "untrusted", DefectVerified: true},
 	})
 	if buildDefaultBug.Effect != EffectAllow || !buildDefaultBug.Allowed {
 		t.Fatalf("default auto_build_kinds should allow external bug, got %+v", buildDefaultBug)
@@ -224,7 +224,7 @@ func TestEvaluateNxNFilingAndProjectOverrides(t *testing.T) {
 	buildBetaDocs := eng.Evaluate(ctx, Request{
 		Principal: alpha,
 		Action:    ActionGateBuild,
-		Resource:  Resource{Project: "beta", Kind: "docs", Provenance: "github:issue", Trust: "untrusted"},
+		Resource:  Resource{Project: "beta", Kind: "docs", Provenance: "github:issue", Trust: "untrusted", DefectVerified: true},
 	})
 	if buildBetaDocs.Effect != EffectAllow || !buildBetaDocs.Allowed {
 		t.Fatalf("beta auto_build_kinds should allow docs, got %+v", buildBetaDocs)
@@ -232,7 +232,7 @@ func TestEvaluateNxNFilingAndProjectOverrides(t *testing.T) {
 	buildStrictBug := eng.Evaluate(ctx, Request{
 		Principal: alpha,
 		Action:    ActionGateBuild,
-		Resource:  Resource{Project: "strict", Kind: "bug", Provenance: "github:issue", Trust: "untrusted"},
+		Resource:  Resource{Project: "strict", Kind: "bug", Provenance: "github:issue", Trust: "untrusted", DefectVerified: true},
 	})
 	if buildStrictBug.Effect != EffectRequireHuman || buildStrictBug.Allowed {
 		t.Fatalf("strict empty auto_build_kinds should require human even for bug, got %+v", buildStrictBug)
@@ -343,7 +343,6 @@ func TestPropertyNonHumanNeverSatisfiesHumanGates(t *testing.T) {
 		{Action: ActionGitHubEnable, Resource: Resource{Project: "alpha"}},
 		{Action: ActionGitHubUpstream, Resource: Resource{Project: "alpha"}},
 		{Action: ActionGateReply, Resource: Resource{Project: "alpha"}},
-		{Action: ActionGateAdmit, Resource: Resource{Project: "alpha", Provenance: "github:issue", Trust: "untrusted", GitHubAuthor: "stranger"}},
 		{Action: ActionGateBuild, Resource: Resource{Project: "alpha", Kind: "feature", Provenance: "github:issue", Trust: "untrusted"}},
 	}
 
@@ -832,7 +831,7 @@ func TestTrustedAuthorsWildcardAndDefaultGate1(t *testing.T) {
 	ctx := context.Background()
 	poller := PrincipalFromToken(config.ResolvedToken{Name: "github", Kind: "poller"}, "")
 
-	// 1. Default-on Gate 1 quarantine when trusted_authors is unset, empty, or blank.
+	// 1. Gate 1 holds when consider: hold is set and trusted_authors is unset, empty, or blank.
 	for _, tc := range []struct {
 		name    string
 		trusted []string
@@ -841,7 +840,7 @@ func TestTrustedAuthorsWildcardAndDefaultGate1(t *testing.T) {
 		{name: "empty", trusted: []string{}},
 		{name: "blank", trusted: []string{"  "}},
 	} {
-		eng := NewEngine(model.PolicyConfig{TrustedAuthors: tc.trusted}, nil)
+		eng := NewEngine(model.PolicyConfig{TrustedAuthors: tc.trusted, ExternalDefaults: &model.ExternalActionDefaults{Consider: model.ConsiderHold}}, nil)
 		for _, author := range []string{"stranger", "dependabot[bot]", ""} {
 			dec := eng.Evaluate(ctx, Request{
 				Principal: poller,
@@ -870,7 +869,7 @@ func TestTrustedAuthorsWildcardAndDefaultGate1(t *testing.T) {
 	// 3. Project-level wildcard '*' opts out only for that project; other projects stay quarantined.
 	engProjWildcard := NewEngine(model.PolicyConfig{}, []model.Project{
 		{Slug: "open", Policy: &model.PolicyConfig{TrustedAuthors: []string{"*"}}},
-		{Slug: "guarded"},
+		{Slug: "guarded", Policy: nil, ExternalDefaults: &model.ExternalActionDefaults{Consider: model.ConsiderHold}},
 	})
 	if dec := engProjWildcard.Evaluate(ctx, Request{
 		Principal: poller,

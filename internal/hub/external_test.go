@@ -10,6 +10,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
@@ -280,7 +281,8 @@ func TestStartupPromotesQuarantinedTrustedTickets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{StoreDir: storeDir, DBPath: dbPath}
+	// consider: hold keeps new untrusted intake quarantined so startup promotion has work to do.
+	cfg := &config.Config{StoreDir: storeDir, DBPath: dbPath, Policy: model.PolicyConfig{ExternalDefaults: &model.ExternalActionDefaults{Consider: model.ConsiderHold}}}
 	h, err := New(cfg, st, idx)
 	if err != nil {
 		t.Fatal(err)
@@ -396,5 +398,53 @@ func TestStartupPromotesQuarantinedTrustedTickets(t *testing.T) {
 	}
 	if gotCarol.LifecycleState != model.LifecycleQuarantined {
 		t.Fatalf("carol ticket LifecycleState = %q, want quarantined", gotCarol.LifecycleState)
+	}
+}
+
+// TestIntakeAdmitRuleHonorsTicketKind guards the kind-scoped regression: intake must pass the
+// ticket Kind into the gate:admit decision, so a rule limited to kind task refuses a task but admits a bug.
+func TestIntakeAdmitRuleHonorsTicketKind(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Policy: model.PolicyConfig{
+			Rules: []model.PolicyRule{
+				{ID: "refuse-tasks", Actions: []string{policy.ActionGateAdmit}, Kinds: []string{"task"}, Effect: "forbid"},
+			},
+		},
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "proj-a", DisplayName: "proj-a", Repo: "o/a"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ kind, key, want string }{
+		{"bug", "o/a#10", model.LifecycleAdmitted},
+		{"task", "o/a#11", model.LifecycleQuarantined},
+	} {
+		tk, _, _, err := h.UpsertExternalTicket(ExternalTicketInput{
+			Project: "proj-a", Actor: "github", Kind: tc.kind, Title: tc.kind,
+			Context:    map[string]string{"author": "carol"},
+			Ref:        model.ExternalRef{Adapter: "github", Key: tc.key, Kind: "issue", State: "open"},
+			Provenance: "github:o/a", Trust: model.TrustUntrusted, Sensitivity: model.SensitivityPublic, SourceRef: tc.key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tk.LifecycleState != tc.want {
+			t.Fatalf("kind %s intake lifecycle = %q, want %q", tc.kind, tk.LifecycleState, tc.want)
+		}
 	}
 }

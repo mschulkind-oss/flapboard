@@ -2,17 +2,18 @@ machine external_lifecycle
   package lifecycle
   rationale:
     Verified 6-gate lifecycle for externally linked Flapboard tickets (e.g. GitHub issues and PRs).
-    Guarantees that untrusted inbound items are quarantined unless trusted/admitted, that feature
-    builds require explicit human authorization when configured, that linked tickets never silently
+    Guarantees that untrusted inbound items are admitted for consideration only (no build or design
+    authority) by default, or held in quarantine when consider: hold is configured, that verified defects
+    default to scoped repair while features need human judgment before design or writes, that linked tickets never silently
     clear without an outbox/reply resolution, and that all human-gated transitions require host-only
     human authentication.
 
 state inbound_received initial
-  rationale: Newly synced external ticket before Gate 1 (inbound quarantine vs auto-admit) evaluation.
+  rationale: Newly synced external ticket before Gate 1 evaluation. Under the default consider: allow it is admitted for consideration; under consider: hold it is quarantined.
 
 state quarantined human_wait
   owner human
-  rationale: Inbound external ticket from an untrusted or unknown author, hidden from agent watch/attention until admitted by a human.
+  rationale: Inbound external ticket held by consider: hold from an untrusted or unknown author, hidden from agent watch/attention until admitted by a human. Trusted_authors entries release a hold only through the built-in trusted-author match.
 
 state triaging
   rationale: Admitted ticket undergoing read-only classification (bug vs feature/discussion) and internal triage notes.

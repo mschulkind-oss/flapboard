@@ -85,7 +85,7 @@ func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, 
 	if trust == "" && in.Provenance != "" {
 		trust = model.DefaultTrustForProvenance(in.Provenance)
 	}
-	lifecycleState := h.resolveExternalLifecycleState(proj, in.Actor, in.Context["author"], in.Provenance, trust, in.LifecycleState)
+	lifecycleState := h.resolveExternalLifecycleState(proj, kind, in.Actor, in.Context["author"], in.Provenance, trust, in.LifecycleState)
 	t := model.Ticket{
 		Project:          in.Project,
 		Kind:             kind,
@@ -170,7 +170,7 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 	promoteAdmitted := false
 	if existing.LifecycleState == model.LifecycleQuarantined {
 		if proj, err := h.store.GetProject(existing.Project); err == nil {
-			if h.resolveExternalLifecycleState(proj, in.Actor, mergedCtx["author"], existing.Provenance, existing.Trust, "") == model.LifecycleAdmitted {
+			if h.externalReleaseAllowed(proj, existing.Kind, in.Actor, mergedCtx["author"], existing.Provenance, existing.Trust) {
 				promoteAdmitted = true
 			}
 		}
@@ -284,7 +284,7 @@ func (h *Hub) ImportExternalComment(ticketID string, in ExternalCommentInput) (m
 	if p, err := h.store.GetProject(existing.Project); err == nil {
 		proj = p
 	}
-	lifecycleState := h.resolveExternalLifecycleState(proj, in.Actor, strings.TrimPrefix(author, "github:"), in.Provenance, trust, in.LifecycleState)
+	lifecycleState := h.resolveExternalLifecycleState(proj, existing.Kind, in.Actor, strings.TrimPrefix(author, "github:"), in.Provenance, trust, in.LifecycleState)
 	updated, comment, err := h.store.AddCommentRecord(existing.ID, model.Comment{
 		Author:         author,
 		Body:           in.Body,
@@ -379,7 +379,7 @@ func (h *Hub) PromoteQuarantinedTrustedTickets(project, actor string) (int, erro
 		if evActor == "" {
 			evActor = "hub"
 		}
-		if h.resolveExternalLifecycleState(proj, evActor, tk.Context["author"], tk.Provenance, trust, "") != model.LifecycleAdmitted {
+		if !h.externalReleaseAllowed(proj, tk.Kind, evActor, tk.Context["author"], tk.Provenance, trust) {
 			continue
 		}
 		updated, err := h.store.UpdateTicket(tk.ID, func(t *model.Ticket) error {
@@ -425,7 +425,7 @@ func (h *Hub) PromoteQuarantinedTrustedTickets(project, actor string) (int, erro
 	return promoted, nil
 }
 
-func (h *Hub) resolveExternalLifecycleState(proj model.Project, actor, githubAuthor, provenance, trust, explicitState string) string {
+func (h *Hub) resolveExternalLifecycleState(proj model.Project, kind, actor, githubAuthor, provenance, trust, explicitState string) string {
 	if explicitState != "" {
 		return explicitState
 	}
@@ -449,12 +449,60 @@ func (h *Hub) resolveExternalLifecycleState(proj model.Project, actor, githubAut
 			Provenance:   provenance,
 			Trust:        trust,
 			GitHubAuthor: githubAuthor,
+			Kind:         kind,
 		},
 	})
 	if dec.Effect == policy.EffectAllow {
 		return model.LifecycleAdmitted
 	}
 	return model.LifecycleQuarantined
+}
+
+// externalReleaseAllowed reports whether a quarantined external ticket may be
+// released to admitted on refresh or promotion. Only an explicit trusted-author rule
+// releases a hold; the consider default admits new intake but never releases held tickets.
+func (h *Hub) externalReleaseAllowed(proj model.Project, kind, actor, githubAuthor, provenance, trust string) bool {
+	var hubPolicy model.PolicyConfig
+	if cfg := h.Config(); cfg != nil {
+		hubPolicy = cfg.Policy
+	}
+	var projects []model.Project
+	if proj.Slug != "" {
+		projects = []model.Project{proj}
+	}
+	eng := policy.NewEngine(hubPolicy, projects)
+	dec := eng.Evaluate(context.Background(), policy.Request{
+		Principal: policy.Principal{ID: actor, Kind: policy.PrincipalPoller},
+		Action:    policy.ActionGateAdmit,
+		Resource: policy.Resource{
+			Project:      proj.Slug,
+			Provenance:   provenance,
+			Trust:        trust,
+			GitHubAuthor: githubAuthor,
+			Kind:         kind,
+		},
+	})
+	if dec.Effect != policy.EffectAllow {
+		return false
+	}
+	// Only the winning allow rule may release a hold. The rule must be the built-in
+	// trusted-author match for this author, and the author must really be in
+	// trusted_authors. A configured rule whose ID merely starts with "trusted-author:" does not qualify.
+	for _, m := range dec.MatchedRules {
+		if m.Effect == dec.Effect {
+			if m.ID != policy.BuiltinTrustedAuthorRuleID(githubAuthor) {
+				return false
+			}
+			return eng.TrustedAuthorMatch(proj.Slug, githubAuthor)
+		}
+	}
+	return false
+}
+
+// GetDefectVerification returns the canonical defect-verification.md record for a ticket,
+// or nil when none exists.
+func (h *Hub) GetDefectVerification(id string) (*model.DefectVerification, error) {
+	return h.store.GetDefectVerification(id)
 }
 
 func nonNil(m map[string]string) map[string]string {

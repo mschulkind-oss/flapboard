@@ -861,6 +861,8 @@ func TestPrefilledIssueURL(t *testing.T) {
 
 func TestSyncProjectSetsProvenanceAndQuarantinesUntrustedItems(t *testing.T) {
 	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PullRequests: true}, "")
+	// consider: hold keeps the legacy quarantine path under test.
+	h.Config().Policy.ExternalDefaults = &model.ExternalActionDefaults{Consider: model.ConsiderHold}
 	s := &Syncer{Hub: h, Runner: fullRunner()}
 	if err := s.SyncProject(context.Background(), p); err != nil {
 		t.Fatal(err)
@@ -1159,7 +1161,8 @@ func TestSyncHonorsPolicyTrustedAuthors(t *testing.T) {
 		StoreDir: filepath.Join(dir, "store"),
 		DBPath:   filepath.Join(dir, "db"),
 		Policy: model.PolicyConfig{
-			TrustedAuthors: []string{"dependabot[bot]"},
+			TrustedAuthors:   []string{"dependabot[bot]"},
+			ExternalDefaults: &model.ExternalActionDefaults{Consider: model.ConsiderHold},
 		},
 	}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
@@ -1263,6 +1266,7 @@ func TestSyncPromotesQuarantinedTrustedAuthorsOn304(t *testing.T) {
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
 		DBPath:   filepath.Join(dir, "db"),
+		Policy:   model.PolicyConfig{ExternalDefaults: &model.ExternalActionDefaults{Consider: model.ConsiderHold}},
 	}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
 	if err != nil {

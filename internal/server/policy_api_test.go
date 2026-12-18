@@ -204,7 +204,8 @@ func TestPolicyExplainAndAuthoritativePrincipals(t *testing.T) {
 		t.Fatalf("out-of-scope ticket status = %d, want 404", respOutScope.StatusCode)
 	}
 
-	// Hub token can inspect BETA-1 and gets beta's auto_build_kinds (docs -> allow).
+	// Hub token can inspect BETA-1. The query's untrusted github provenance still applies, so the
+	// unverified external task is denied by the repair default rather than admitted by kind alone.
 	reqHubTkt, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/policy/explain?action=gate:build&provenance=github:issue&trust=untrusted&ticket="+created.ID, nil)
 	reqHubTkt.Header.Set("Authorization", "Bearer tok-hub")
 	respHubTkt, err := ts.Client().Do(reqHubTkt)
@@ -216,8 +217,81 @@ func TestPolicyExplainAndAuthoritativePrincipals(t *testing.T) {
 	if err := json.NewDecoder(respHubTkt.Body).Decode(&hubOut); err != nil {
 		t.Fatalf("decode hub ticket explain: %v", err)
 	}
-	if hubOut.Resource.TicketID != created.ID || hubOut.Resource.Kind != "task" || !hubOut.Decision.Allowed {
-		t.Fatalf("expected beta task auto_build_kinds allow, got %+v", hubOut)
+	if hubOut.Resource.TicketID != created.ID || hubOut.Resource.Kind != "task" || hubOut.Decision.Allowed ||
+		hubOut.Decision.MatchedRules[0].ID != "default:gate3-unverified" {
+		t.Fatalf("expected unverified external task to be denied by default:gate3-unverified, got %+v", hubOut)
+	}
+}
+
+// explainDecision calls GET /v1/policy/explain as the hub token and decodes the response.
+func explainDecision(t *testing.T, ts *httptest.Server, rawQuery string) policyExplainResponse {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/policy/explain?"+rawQuery, nil)
+	req.Header.Set("Authorization", "Bearer tok-hub")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET explain %q: %v", rawQuery, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("explain %q status = %d, want 200", rawQuery, resp.StatusCode)
+	}
+	var out policyExplainResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode explain %q: %v", rawQuery, err)
+	}
+	return out
+}
+
+func TestPolicyExplainDefectVerifiedOnlyFromCanonicalRecord(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	ticket, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project:    "beta",
+		Actor:      "poller",
+		Ref:        model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#41"},
+		Kind:       "bug",
+		Title:      "crash on save",
+		Context:    map[string]string{"author": "someone"},
+		Provenance: "github:issue",
+		Trust:      model.TrustUntrusted,
+		CreatedAt:  time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket: %v", err)
+	}
+	id := ticket.ID
+
+	// The query cannot forge a defect attestation on a ticket-backed explain.
+	forged := explainDecision(t, ts, "action=gate:build&ticket="+id+"&defect_verified=true")
+	if forged.Resource.DefectVerified || forged.Decision.Allowed || forged.Decision.MatchedRules[0].ID != "default:gate3-unverified" {
+		t.Fatalf("query defect_verified must not forge a verification, got %+v", forged)
+	}
+
+	// Recording the canonical sidecar is the only way to make the bug allowed.
+	if err := h.Store().SetDefectVerification(id, model.DefectVerification{
+		ExpectedBehavior: "saving keeps the file", Reproduction: "save twice", VerifiedBy: "verifier", VerifiedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SetDefectVerification: %v", err)
+	}
+	verified := explainDecision(t, ts, "action=gate:build&ticket="+id)
+	if !verified.Resource.DefectVerified || !verified.Decision.Allowed || verified.Decision.MatchedRules[0].ID != "verified-defect:bug" {
+		t.Fatalf("canonical record should allow a verified bug, got %+v", verified)
+	}
+	// A query value of false cannot hide the recorded verification either.
+	hidden := explainDecision(t, ts, "action=gate:build&ticket="+id+"&defect_verified=false")
+	if !hidden.Resource.DefectVerified || !hidden.Decision.Allowed {
+		t.Fatalf("query defect_verified=false must not override the canonical record, got %+v", hidden)
+	}
+
+	// Hypothetical requests without a ticket still accept defect_verified.
+	hypo := explainDecision(t, ts, "action=gate:build&project=beta&kind=bug&provenance=github:issue&trust=untrusted&defect_verified=true")
+	if !hypo.Resource.DefectVerified || !hypo.Decision.Allowed {
+		t.Fatalf("hypothetical defect_verified=true should allow, got %+v", hypo)
+	}
+	// Explain agrees with intake: the external author is passed through for the admit decision.
+	admit := explainDecision(t, ts, "action=gate:admit&ticket="+id)
+	if admit.Resource.GitHubAuthor != "someone" || !admit.Decision.Allowed || admit.Decision.MatchedRules[0].ID != "default:consider" {
+		t.Fatalf("ticket-backed admit should match intake (default:consider), got %+v", admit)
 	}
 }
 

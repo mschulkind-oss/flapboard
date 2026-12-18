@@ -79,6 +79,9 @@ type Principal struct {
 	IsHuman      bool          `json:"is_human"`
 	// Bindings are approved (project, role) pairs; each pair is evaluated independently.
 	Bindings []model.ProjectBinding `json:"bindings,omitempty"`
+	// DefectVerifier and ExternalIdentities come from the token entry and gate defect verification.
+	DefectVerifier     bool     `json:"defect_verifier,omitempty"`
+	ExternalIdentities []string `json:"external_identities,omitempty"`
 }
 
 // HumanPrincipal returns the authoritative principal for a verified host human browser cookie.
@@ -114,6 +117,13 @@ func AnonymousPrincipal() Principal {
 // PrincipalFromToken derives an authoritative non-human Principal from a resolved bearer token
 // and an optional trusted proxy scope project (e.g. X-Scope-Project when TrustActorHeader is enabled).
 func PrincipalFromToken(tok config.ResolvedToken, trustedScopeProject string) Principal {
+	p := principalFromToken(tok, trustedScopeProject)
+	p.DefectVerifier = tok.DefectVerifier
+	p.ExternalIdentities = slices.Clone(tok.ExternalIdentities)
+	return p
+}
+
+func principalFromToken(tok config.ResolvedToken, trustedScopeProject string) Principal {
 	name := strings.TrimSpace(tok.Name)
 	scopeProj := strings.ToLower(strings.TrimSpace(trustedScopeProject))
 	// bindScope is the trusted scope before legacy reset; bindings fail closed when it is set.
@@ -241,6 +251,7 @@ const (
 	ActionGateAdmit         = "gate:admit"
 	ActionGateTriage        = "gate:triage"
 	ActionGateBuild         = "gate:build"
+	ActionGateDesign        = "gate:design"
 	ActionGatePublish       = "gate:publish"
 	ActionGateReply         = "gate:reply"
 	ActionGateCloseExternal = "gate:close_external"
@@ -289,6 +300,8 @@ func NormalizeAction(raw string) string {
 		return ActionGateTriage
 	case "build", "gate3":
 		return ActionGateBuild
+	case "design":
+		return ActionGateDesign
 	case "publish", "push", "gate4":
 		return ActionGatePublish
 	case "reply", "outbox", "gate5":
@@ -332,6 +345,8 @@ type Resource struct {
 	PRReviewEvent  string   `json:"pr_review_event,omitempty"`
 	SourceRef      string   `json:"source_ref,omitempty"`
 	Requester      string   `json:"requester,omitempty"`
+	// DefectVerified is set from the canonical defect-verification record, never from a request body.
+	DefectVerified bool `json:"defect_verified,omitempty"`
 }
 
 // Request is the input to Engine.Evaluate.
@@ -348,6 +363,8 @@ type RuleMatch struct {
 	Effect  Effect `json:"effect"`
 	Reason  string `json:"reason,omitempty"`
 	Binding string `json:"binding,omitempty"`
+	// Remedy is the next step for a built-in deny or require_human decision.
+	Remedy string `json:"remedy,omitempty"`
 }
 
 // Decision is the deterministic output of Engine.Evaluate.
@@ -386,6 +403,9 @@ type EffectiveDefaults struct {
 	RequireHumanApproval bool     `json:"require_human_approval"`
 	CloseOnPublish       string   `json:"close_on_publish"`
 	TrustedAuthorsCount  int      `json:"trusted_authors_count"`
+	// ExternalDefaults are the hub-level action defaults for untrusted external contributions
+	// (config.yaml policy.external_defaults, with built-in values filled in for unset keys).
+	ExternalDefaults model.ExternalActionDefaults `json:"external_defaults"`
 }
 
 // Engine evaluates (Principal, Action, Resource) requests against hub and per-project rules.
@@ -416,7 +436,26 @@ func (e *Engine) Defaults() EffectiveDefaults {
 		RequireHumanApproval: e.hubPolicy.EffectiveRequireHumanApproval(),
 		CloseOnPublish:       e.hubPolicy.EffectiveCloseOnPublish(),
 		TrustedAuthorsCount:  len(e.hubPolicy.TrustedAuthors),
+		ExternalDefaults:     hubExternalDefaults(e.hubPolicy.ExternalDefaults),
 	}
+}
+
+// hubExternalDefaults resolves the hub external_defaults map, filling built-in values for unset keys.
+func hubExternalDefaults(d *model.ExternalActionDefaults) model.ExternalActionDefaults {
+	out := model.ExternalActionDefaults{Consider: model.ConsiderAllow, Repair: model.RepairVerified, Design: model.DesignAsk}
+	if d == nil {
+		return out
+	}
+	if d.Consider != "" {
+		out.Consider = d.Consider
+	}
+	if d.Repair != "" {
+		out.Repair = d.Repair
+	}
+	if d.Design != "" {
+		out.Design = d.Design
+	}
+	return out
 }
 
 // Evaluate computes a default-deny Decision with precedence forbid (deny) > require_human > allow.
@@ -614,6 +653,9 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 		allowed = false
 		remedy = "forbidden by policy; requires a policy change proposal approved by a human"
 	}
+	if winning.Remedy != "" && !allowed {
+		remedy = winning.Remedy
+	}
 
 	participant := ""
 	if bound {
@@ -636,7 +678,7 @@ func roleAllowsAction(role, action string) bool {
 	viewer := []string{ActionProjectDiscover, ActionTicketRead, ActionDocRead, ActionRoadmapRead}
 	reporter := append([]string{ActionTicketFile, ActionTicketComment, ActionPolicyPropose, ActionRequestMaintain}, viewer...)
 	maintainer := append([]string{ActionTicketUpdate, ActionTicketMove, ActionRoadmapSync, ActionDocSync,
-		ActionGateTriage, ActionGatePublish, ActionGateAdmit, ActionGateBuild, ActionGateReply,
+		ActionGateTriage, ActionGatePublish, ActionGateAdmit, ActionGateBuild, ActionGateDesign, ActionGateReply,
 		ActionGateCloseExternal, ActionGatePRReview, ActionGatePRMerge, ActionGatePRClose,
 		ActionGatePRApproveCI, ActionGatePRCreate}, reporter...)
 	switch role {
@@ -820,6 +862,12 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 
 	case ActionGateAdmit:
 		if isExternalUntrusted(res) {
+			// Validate the setting first so a malformed sidecar or hub value fails closed
+			// even when a trusted_authors entry would otherwise admit the item.
+			val, origin, inv := e.externalSetting(res.Project, "consider")
+			if inv != nil {
+				return *inv, true
+			}
 			if origin, ok := e.isTrustedAuthor(res.Project, res.GitHubAuthor); ok {
 				id := "trusted-author:" + res.GitHubAuthor
 				reason := fmt.Sprintf("author %q is in trusted_authors", res.GitHubAuthor)
@@ -834,11 +882,19 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 					Reason: reason,
 				}, true
 			}
+			if val == model.ConsiderHold {
+				return RuleMatch{
+					ID:     "default:gate1-quarantine",
+					Origin: origin,
+					Effect: EffectRequireHuman,
+					Reason: "untrusted external item is held for Gate 1 human admission (consider: hold)",
+				}, true
+			}
 			return RuleMatch{
-				ID:     "default:gate1-quarantine",
-				Origin: "default",
-				Effect: EffectRequireHuman,
-				Reason: "untrusted external item requires Gate 1 human admission in /outbox",
+				ID:     "default:consider",
+				Origin: origin,
+				Effect: EffectAllow,
+				Reason: "untrusted external item is admitted for consideration (consider: allow); it gets no build or design authority",
 			}, true
 		}
 		return RuleMatch{
@@ -850,13 +906,44 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 
 	case ActionGateBuild:
 		if isExternalUntrusted(res) {
+			// Validate repair before the kind check so a malformed value never falls through
+			// to the generic build-approval rule.
+			repair, rOrigin, rInv := e.externalSetting(res.Project, "repair")
+			if rInv != nil {
+				return *rInv, true
+			}
 			kinds, origin := e.effectiveAutoBuildKinds(res.Project)
 			if res.Kind != "" && slices.Contains(kinds, res.Kind) {
+				switch repair {
+				case model.RepairLabel:
+					return RuleMatch{
+						ID:     "auto-build-kind:" + res.Kind,
+						Origin: rOrigin,
+						Effect: EffectAllow,
+						Reason: fmt.Sprintf("external kind %q is in auto_build_kinds (%v) and repair: label", res.Kind, kinds),
+					}, true
+				case model.RepairAsk:
+					return RuleMatch{
+						ID:     "default:gate3-repair-ask",
+						Origin: rOrigin,
+						Effect: EffectRequireHuman,
+						Reason: fmt.Sprintf("external kind %q requires human repair approval (repair: ask)", res.Kind),
+					}, true
+				}
+				if res.DefectVerified {
+					return RuleMatch{
+						ID:     "verified-defect:" + res.Kind,
+						Origin: rOrigin,
+						Effect: EffectAllow,
+						Reason: fmt.Sprintf("external %s has a hub-recorded defect verification (repair: verified)", res.Kind),
+					}, true
+				}
 				return RuleMatch{
-					ID:     "auto-build-kind:" + res.Kind,
-					Origin: origin,
-					Effect: EffectAllow,
-					Reason: fmt.Sprintf("external kind %q is in auto_build_kinds (%v)", res.Kind, kinds),
+					ID:     "default:gate3-unverified",
+					Origin: rOrigin,
+					Effect: EffectDeny,
+					Reason: fmt.Sprintf("external %s has no hub-recorded defect verification, so it stays in investigation (repair: verified)", res.Kind),
+					Remedy: "record a defect verification with 'flapboard policy verify-defect', or ask a human for judgment if the intended behavior is unclear",
 				}, true
 			}
 			kindLabel := res.Kind
@@ -875,6 +962,34 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 			Origin: "default",
 			Effect: EffectAllow,
 			Reason: "internal ticket eligible for automatic build",
+		}, true
+
+	case ActionGateDesign:
+		if isExternalUntrusted(res) {
+			val, origin, inv := e.externalSetting(res.Project, "design")
+			if inv != nil {
+				return *inv, true
+			}
+			if val == model.DesignAllow {
+				return RuleMatch{
+					ID:     "default:design-allow",
+					Origin: origin,
+					Effect: EffectAllow,
+					Reason: "untrusted external item may be designed (design: allow)",
+				}, true
+			}
+			return RuleMatch{
+				ID:     "default:design-ask",
+				Origin: origin,
+				Effect: EffectRequireHuman,
+				Reason: "design work on an untrusted external item requires human judgment (design: ask); a defect verification does not permit design",
+			}, true
+		}
+		return RuleMatch{
+			ID:     "default:design-internal",
+			Origin: "default",
+			Effect: EffectAllow,
+			Reason: "internal or trusted item may be designed",
 		}, true
 
 	case ActionGateReply:
@@ -1082,6 +1197,22 @@ func isExternalUntrusted(res Resource) bool {
 	return strings.HasPrefix(res.Provenance, "github:")
 }
 
+// TrustedAuthorMatch reports whether author is listed in trusted_authors for the project
+// (the hub list, or the project's own list). It is the same check gate:admit uses.
+func (e *Engine) TrustedAuthorMatch(projectSlug, author string) bool {
+	_, ok := e.isTrustedAuthor(projectSlug, author)
+	return ok
+}
+
+// BuiltinTrustedAuthorRuleID returns the rule ID the built-in gate:admit trusted-author match uses for
+// an author. A configured PolicyRule cannot produce it unless it names this exact ID.
+func BuiltinTrustedAuthorRuleID(author string) string {
+	if strings.TrimSpace(author) == "" {
+		return "trusted-author:*"
+	}
+	return "trusted-author:" + author
+}
+
 func (e *Engine) isTrustedAuthor(projectSlug, author string) (string, bool) {
 	author = strings.ToLower(strings.TrimSpace(author))
 	matches := func(entries []string) bool {
@@ -1141,6 +1272,65 @@ func (e *Engine) isAutoPostNonApprovingCommentOrg(res Resource) (string, bool) {
 		return "config.yaml", true
 	}
 	return "", false
+}
+
+// externalSetting resolves one policy.external_defaults key: the project sidecar,
+// then the hub config, then the built-in default. An invalid value returns a
+// require_human match with an invalid-setting rule ID and never falls back.
+func (e *Engine) externalSetting(projectSlug, key string) (string, string, *RuleMatch) {
+	valid := map[string][]string{
+		"consider": {model.ConsiderAllow, model.ConsiderHold},
+		"repair":   {model.RepairVerified, model.RepairLabel, model.RepairAsk},
+		"design":   {model.DesignAsk, model.DesignAllow},
+	}[key]
+	defaults := map[string]string{"consider": model.ConsiderAllow, "repair": model.RepairVerified, "design": model.DesignAsk}
+	pick := func(d *model.ExternalActionDefaults) string {
+		if d == nil {
+			return ""
+		}
+		switch key {
+		case "consider":
+			return d.Consider
+		case "repair":
+			return d.Repair
+		}
+		return d.Design
+	}
+	invalid := func(id, origin, reason string) *RuleMatch {
+		return &RuleMatch{
+			ID:     id,
+			Origin: origin,
+			Effect: EffectRequireHuman,
+			Reason: reason,
+			Remedy: "fix the external_defaults value and reload; the hub never silently falls back to a default",
+		}
+	}
+	if proj, ok := e.projects[projectSlug]; ok {
+		if proj.Policy != nil && proj.Policy.ExternalDefaults != nil {
+			return "", "project.yaml:" + proj.Slug, invalid("invalid-setting:project.yaml:external_defaults", "project.yaml:"+proj.Slug,
+				"policy.external_defaults in project.yaml is not honored; move it into external-defaults.yaml")
+		}
+		if proj.ExternalDefaultsErr != "" {
+			return "", "external-defaults.yaml:" + proj.Slug, invalid("invalid-setting:external-defaults.yaml", "external-defaults.yaml:"+proj.Slug,
+				"external-defaults.yaml is malformed: "+proj.ExternalDefaultsErr)
+		}
+		if v := pick(proj.ExternalDefaults); v != "" {
+			origin := "external-defaults.yaml:" + proj.Slug
+			if !slices.Contains(valid, v) {
+				return "", origin, invalid("invalid-setting:external_defaults."+key, origin,
+					fmt.Sprintf("external_defaults.%s %q is not one of %v", key, v, valid))
+			}
+			return v, origin, nil
+		}
+	}
+	if v := pick(e.hubPolicy.ExternalDefaults); v != "" {
+		if !slices.Contains(valid, v) {
+			return "", "config.yaml", invalid("invalid-setting:external_defaults."+key, "config.yaml",
+				fmt.Sprintf("policy.external_defaults.%s %q is not one of %v", key, v, valid))
+		}
+		return v, "config.yaml", nil
+	}
+	return defaults[key], "default", nil
 }
 
 func (e *Engine) effectiveAutoBuildKinds(projectSlug string) ([]string, string) {
@@ -1441,6 +1631,7 @@ func normalizeResource(r Resource) Resource {
 		PRReviewEvent:  strings.ToUpper(strings.TrimSpace(r.PRReviewEvent)),
 		SourceRef:      strings.TrimSpace(r.SourceRef),
 		Requester:      r.Requester, // compared exactly to the principal ID; never trimmed
+		DefectVerified: r.DefectVerified,
 	}
 }
 
