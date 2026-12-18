@@ -157,7 +157,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.eligibility.outputs.tag_exists != 'true'
         with:
           name: web-dist
