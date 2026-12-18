@@ -224,6 +224,8 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusResponseWriter{ResponseWriter: w}
+		slot := &auditSlot{}
+		r = r.WithContext(context.WithValue(r.Context(), auditSlotKey{}, slot))
 		next.ServeHTTP(sw, r)
 
 		status := sw.status
@@ -238,6 +240,12 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		}
 		if actor := strings.TrimSpace(r.Header.Get("X-Actor")); actor != "" {
 			attrs = append(attrs, "actor", actor)
+		}
+		if slot.participant != "" {
+			attrs = append(attrs, "participant", slot.participant)
+		}
+		if slot.binding != "" {
+			attrs = append(attrs, "binding", slot.binding)
 		}
 		if s.opts.Verbose || status >= 400 {
 			if r.URL.RawQuery != "" {
@@ -404,6 +412,29 @@ type tokenScope struct {
 	allowCrossProjectFile bool
 }
 
+// auditSlot is a request-scoped record of the authoritative participant and the binding that
+// decided the request. It is kept separate from the informational X-Actor and logged by
+// loggingMiddleware.
+type auditSlot struct {
+	participant string
+	binding     string
+}
+
+type auditSlotKey struct{}
+
+// recordAudit stores the authoritative participant and deciding binding on the request's audit slot.
+func recordAudit(r *http.Request, participant string, binding *model.ProjectBinding) {
+	slot, ok := r.Context().Value(auditSlotKey{}).(*auditSlot)
+	if !ok || slot == nil {
+		return
+	}
+	slot.participant = participant
+	slot.binding = ""
+	if binding != nil {
+		slot.binding = binding.Key()
+	}
+}
+
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -416,8 +447,8 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeErrorHint(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token", "set FLAPBOARD_TOKEN_FILE to a valid token (check with: flapboard doctor --client), or ask the hub owner for a token")
 			return
 		}
-		if len(tok.Projects) > 0 {
-			ts, ok := s.enforceTokenScope(w, r, tok.Projects, tok.AllowCrossProjectFile)
+		if len(tok.Projects) > 0 || len(tok.Bindings) > 0 {
+			ts, ok := s.enforceTokenScope(w, r, tok)
 			if !ok {
 				return
 			}
@@ -437,18 +468,34 @@ func (s *Server) requireAuthOrWebSession(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, bound []string, allowCrossProjectFile bool) (tokenScope, bool) {
+func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, tok config.ResolvedToken) (tokenScope, bool) {
+	bound := slices.Clone(tok.Projects)
+	for _, b := range tok.Bindings {
+		if !slices.Contains(bound, b.Project) {
+			bound = append(bound, b.Project)
+		}
+	}
+	allowCrossProjectFile := tok.AllowCrossProjectFile
 	forbid := func(msg string) (tokenScope, bool) {
 		writeErrorHint(w, http.StatusForbidden, "project_out_of_scope", msg, "use a token bound to this project, or ask the hub owner to add the project to your token's scope")
 		return tokenScope{}, false
 	}
 	boundMsg := fmt.Sprintf("token is bound to project(s): %s", strings.Join(bound, ", "))
 
+	// Binding tokens are authoritative as participant:<name>; X-Actor is informational only and
+	// may name that participant or a bound project, never widen authority.
+	participant := "participant:" + tok.Name
+	isBinding := len(tok.Bindings) > 0
 	if actor := strings.TrimSpace(r.Header.Get("X-Actor")); actor != "" {
 		actorProj := model.CanonicalProject(actor)
-		if actorProj == "" || !slices.Contains(bound, actorProj) {
+		jailActor := tok.Jail != "" && actor == "jail:"+tok.Jail
+		if isBinding && (actor == participant || jailActor) {
+			// Informational identity matching the token's own participant or jail; never widens authority.
+		} else if actorProj == "" || !slices.Contains(bound, actorProj) {
 			return forbid(fmt.Sprintf("actor %q is outside token bound project(s): %s", actor, strings.Join(bound, ", ")))
 		}
+	} else if isBinding {
+		r.Header.Set("X-Actor", participant)
 	} else if len(bound) == 1 {
 		r.Header.Set("X-Actor", "project:"+bound[0]+"/agent")
 	}
@@ -831,6 +878,9 @@ func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", req.Slug, strings.Join(bound, ", ")))
 		return
 	}
+	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketUpdate, policy.Resource{Project: strings.ToLower(strings.TrimSpace(req.Slug))}); !ok {
+		return
+	}
 
 	adopted, moved, err := s.hub.AdoptProject(hub.AdoptProjectInput{
 		Slug:           req.Slug,
@@ -891,6 +941,9 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	if bound := s.boundProjects(r); len(bound) > 0 && !slices.Contains(bound, strings.ToLower(strings.TrimSpace(slug))) {
 		writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", slug, strings.Join(bound, ", ")))
+		return
+	}
+	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketUpdate, policy.Resource{Project: strings.ToLower(strings.TrimSpace(slug))}); !ok {
 		return
 	}
 	updated, err := s.hub.UpdateProject(slug, hub.UpdateProjectInput{
@@ -964,6 +1017,9 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", req.Project, strings.Join(bound, ", ")))
 			return
 		}
+	}
+	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketFile, policy.Resource{Project: strings.ToLower(strings.TrimSpace(req.Project))}); !ok {
+		return
 	}
 
 	dependencyScope := s.scopeProject(r)
@@ -1116,6 +1172,9 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
 	if !ok {
+		return
+	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketUpdate, r.PathValue("id")) {
 		return
 	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
@@ -1273,6 +1332,12 @@ func (s *Server) handleMoveTicket(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.checkTicketInScope(w, r, r.PathValue("id")); !ok {
 		return
 	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketMove, r.PathValue("id")) {
+		return
+	}
+	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketMove, policy.Resource{Project: strings.ToLower(strings.TrimSpace(req.Project))}); !ok {
+		return
+	}
 	oldID, moved, err := s.hub.MoveTicket(r.PathValue("id"), hub.MoveTicketInput{
 		TargetProject: req.Project,
 		Actor:         actor,
@@ -1317,6 +1382,9 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 	}
 	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
 	if !ok {
+		return
+	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketComment, r.PathValue("id")) {
 		return
 	}
 	_, comment, replayed, err := s.hub.AddComment(r.PathValue("id"), hub.AddCommentInput{
@@ -1371,6 +1439,9 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 	}
 	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
 	if !ok {
+		return
+	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketUpdate, r.PathValue("id")) {
 		return
 	}
 	var comment model.Comment

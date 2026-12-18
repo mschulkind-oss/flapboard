@@ -258,6 +258,12 @@ func tokenReadContext(tok config.ResolvedToken, trustedScope string) (policy.Pri
 			tokBound = append(tokBound, p)
 		}
 	}
+	// Binding tokens are bounded by their approved projects; Bindings flow into the principal below.
+	for _, b := range tok.Bindings {
+		if !slices.Contains(tokBound, b.Project) {
+			tokBound = append(tokBound, b.Project)
+		}
+	}
 	if trustedScope != "" {
 		if len(tokBound) > 0 && !slices.Contains(tokBound, trustedScope) {
 			return policy.AnonymousPrincipal(), []string{}
@@ -265,6 +271,40 @@ func tokenReadContext(tok config.ResolvedToken, trustedScope string) (policy.Pri
 		return policy.PrincipalFromToken(tok, trustedScope), []string{trustedScope}
 	}
 	return policy.PrincipalFromToken(tok, ""), tokBound
+}
+
+// enforceActionPolicy evaluates action on res for the authoritative principal of a binding (participant)
+// token and writes a 403 when denied. Legacy tokens (no bindings) keep their existing scope checks and
+// are not evaluated here. On success or denial the audit slot records the participant and deciding binding.
+func (s *Server) enforceActionPolicy(w http.ResponseWriter, r *http.Request, action string, res policy.Resource) (policy.Decision, bool) {
+	p := s.principalFromRequest(r)
+	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant {
+		return policy.Decision{Allowed: true}, true
+	}
+	dec := s.policyEngine().Evaluate(r.Context(), policy.Request{Principal: p, Action: action, Resource: res})
+	recordAudit(r, p.ID, dec.RelevantBinding)
+	if dec.Allowed {
+		return dec, true
+	}
+	code := "policy_denied"
+	if dec.Effect == policy.EffectRequireHuman {
+		code = "human_approval_required"
+	}
+	writeErrorHint(w, http.StatusForbidden, code,
+		fmt.Sprintf("action %q on project %q denied for %s: %s", action, res.Project, p.ID, dec.Rationale),
+		dec.Remedy)
+	return dec, false
+}
+
+// enforceTicketPolicy resolves the ticket's project and enforces action on it. A missing ticket is not
+// a policy decision: it returns true so the handler's own 404 applies.
+func (s *Server) enforceTicketPolicy(w http.ResponseWriter, r *http.Request, action, ticketID string) bool {
+	t, _, err := s.hub.GetTicket(ticketID, "")
+	if err != nil {
+		return true
+	}
+	_, ok := s.enforceActionPolicy(w, r, action, policy.Resource{Project: t.Project, TicketID: t.ID})
+	return ok
 }
 
 // apiReadContext derives the authoritative principal and explicit bound projects for bearer-token

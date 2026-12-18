@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/policy"
 )
 
@@ -139,6 +140,7 @@ func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
 	}
 
 	_, _ = fmt.Fprintf(stdout, "principal: %s (kind=%s, is_human=%v)\n", resp.Principal.ID, resp.Principal.Kind, resp.Principal.IsHuman)
+	writeBindings(stdout, resp.Principal.Bindings)
 	_, _ = fmt.Fprintf(stdout, "action:    %s\n", resp.Action)
 	if resp.Resource.Project != "" || resp.Resource.TicketID != "" {
 		_, _ = fmt.Fprintf(stdout, "resource:  project=%s ticket=%s kind=%s provenance=%s trust=%s",
@@ -159,6 +161,12 @@ func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
 			emptyDash(resp.Resource.Visibility), emptyDash(resp.Resource.TargetBoundary), emptyDash(strings.Join(resp.Resource.AudienceTags, ",")))
 	}
 	_, _ = fmt.Fprintf(stdout, "effect:    %s (allowed=%v)\n", resp.Decision.Effect, resp.Decision.Allowed)
+	if resp.Decision.Participant != "" {
+		_, _ = fmt.Fprintf(stdout, "participant: %s\n", resp.Decision.Participant)
+	}
+	if resp.Decision.RelevantBinding != nil {
+		_, _ = fmt.Fprintf(stdout, "binding:   %s\n", resp.Decision.RelevantBinding.Key())
+	}
 	_, _ = fmt.Fprintf(stdout, "origin:    %s\n", resp.Decision.Origin)
 	_, _ = fmt.Fprintf(stdout, "rationale: %s\n", resp.Decision.Rationale)
 	if resp.Decision.Remedy != "" {
@@ -167,7 +175,11 @@ func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
 	if len(resp.Decision.MatchedRules) > 0 {
 		_, _ = fmt.Fprintln(stdout, "matched_rules:")
 		for _, m := range resp.Decision.MatchedRules {
-			_, _ = fmt.Fprintf(stdout, "  - %s [%s] (%s): %s\n", m.ID, m.Effect, m.Origin, m.Reason)
+			binding := ""
+			if m.Binding != "" {
+				binding = " [binding=" + m.Binding + "]"
+			}
+			_, _ = fmt.Fprintf(stdout, "  - %s [%s] (%s): %s%s\n", m.ID, m.Effect, m.Origin, m.Reason, binding)
 		}
 	}
 	return nil
@@ -208,6 +220,7 @@ func cmdPolicyRules(args []string, stdout, stderr io.Writer) error {
 	}
 
 	_, _ = fmt.Fprintf(stdout, "principal: %s (kind=%s, is_human=%v)\n", resp.Principal.ID, resp.Principal.Kind, resp.Principal.IsHuman)
+	writeBindings(stdout, resp.Principal.Bindings)
 	_, _ = fmt.Fprintf(stdout, "defaults:  auto_build_kinds=%v require_human_approval=%v close_on_publish=%s\n",
 		resp.Defaults.AutoBuildKinds, resp.Defaults.RequireHumanApproval, resp.Defaults.CloseOnPublish)
 	if len(resp.Rules) == 0 {
@@ -223,6 +236,18 @@ func cmdPolicyRules(args []string, stdout, stderr io.Writer) error {
 		_, _ = fmt.Fprintln(stdout)
 	}
 	return nil
+}
+
+// writeBindings prints the principal's approved (project, role) bindings, if any.
+func writeBindings(stdout io.Writer, bindings []model.ProjectBinding) {
+	if len(bindings) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(bindings))
+	for _, b := range bindings {
+		keys = append(keys, b.Key())
+	}
+	_, _ = fmt.Fprintf(stdout, "bindings:  %s\n", strings.Join(keys, ", "))
 }
 
 func emptyDash(s string) string {

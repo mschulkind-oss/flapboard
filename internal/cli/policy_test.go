@@ -187,3 +187,61 @@ func TestCLIPolicyExplainReadVisibilityFlags(t *testing.T) {
 		t.Fatalf("text output missing visibility: %s", out.String())
 	}
 }
+
+func TestCLIPolicyExplainShowsBindings(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	cfg := &config.Config{
+		AllowProjects: []string{"alpha"},
+		Tokens: []config.TokenEntry{
+			{Name: "rep", Value: "tok-rep", Bindings: []model.ProjectBinding{{Project: "alpha", Role: "reporter"}}},
+		},
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "alpha", Actor: "test"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	srv, err := server.New(h, server.Options{})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"policy", "explain", "--url", ts.URL, "--token", "tok-rep", "--action", "ticket:file", "--project", "alpha"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("explain exit = %d, stderr=%s", code, errBuf.String())
+	}
+	for _, want := range []string{
+		"principal: participant:rep",
+		"bindings:  alpha:reporter",
+		"participant: participant:rep",
+		"binding:   alpha:reporter",
+		"effect:    allow (allowed=true)",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("explain output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"policy", "rules", "--url", ts.URL, "--token", "tok-rep"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("rules exit = %d, stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "bindings:  alpha:reporter") {
+		t.Fatalf("rules output missing bindings:\n%s", out.String())
+	}
+}
