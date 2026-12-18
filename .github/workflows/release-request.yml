@@ -211,7 +211,7 @@ jobs:
           cache: true
 
       # Only a run minting a new tag built the bundle; a resume has no artifact.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: needs.eligibility.outputs.tag_exists != 'true'
         with:
           name: web-dist

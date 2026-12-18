@@ -89,7 +89,7 @@ jobs:
           echo "::error::Publication reruns are refused; inspect partial state read-only with the owner."
           exit 1
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: flapboard-wheels
           path: dist
