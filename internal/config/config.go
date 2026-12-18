@@ -527,16 +527,73 @@ type TokenEntry struct {
 	AllowCrossProjectFile bool     `yaml:"allow_cross_project_file,omitempty"`
 	Jail                  string   `yaml:"jail,omitempty"`
 	Kind                  string   `yaml:"kind,omitempty"`
+	// Bindings are approved (project, role) pairs. Legacy project/projects
+	// narrow them when both are set. Absent bindings keep legacy behavior.
+	Bindings []model.ProjectBinding `yaml:"bindings,omitempty"`
 }
 
-// Scoped reports whether the token entry sets project or projects.
+// Scoped reports whether the token entry sets project, projects, or bindings.
 func (e TokenEntry) Scoped() bool {
-	return strings.TrimSpace(e.Project) != "" || len(e.Projects) > 0
+	return strings.TrimSpace(e.Project) != "" || len(e.Projects) > 0 || len(e.Bindings) > 0
+}
+
+// legacyProjects returns the normalized legacy project/projects list.
+func (e TokenEntry) legacyProjects() []string {
+	var out []string
+	for _, raw := range append([]string{e.Project}, e.Projects...) {
+		p := strings.ToLower(strings.TrimSpace(raw))
+		if p == "" || slices.Contains(out, p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// NormalizedBindings validates and canonicalizes the token's bindings. When
+// legacy project/projects are also set they act as a narrowing cap; an empty
+// intersection is an error. It returns nil when the token has no bindings.
+func (e TokenEntry) NormalizedBindings() ([]model.ProjectBinding, error) {
+	if len(e.Bindings) == 0 {
+		return nil, nil
+	}
+	nb, err := model.NormalizeProjectBindings(e.Bindings)
+	if err != nil {
+		return nil, fmt.Errorf("token %q: %w", e.Name, err)
+	}
+	legacy := e.legacyProjects()
+	if len(legacy) == 0 {
+		return nb, nil
+	}
+	var kept []model.ProjectBinding
+	for _, b := range nb {
+		if slices.Contains(legacy, b.Project) {
+			kept = append(kept, b)
+		}
+	}
+	if len(kept) == 0 {
+		return nil, fmt.Errorf("token %q: bindings have no project in the legacy project/projects list", e.Name)
+	}
+	return kept, nil
 }
 
 // BoundProjects returns the token's normalized (lowercase, trimmed, deduplicated)
-// bound project slugs, or nil when the token is unscoped.
+// bound project slugs, or nil when the token is unscoped. Bindings, when set,
+// define the bound projects (narrowed by legacy project/projects).
 func (e TokenEntry) BoundProjects() []string {
+	if len(e.Bindings) > 0 {
+		nb, err := e.NormalizedBindings()
+		if err != nil {
+			return nil
+		}
+		var out []string
+		for _, b := range nb {
+			if !slices.Contains(out, b.Project) {
+				out = append(out, b.Project)
+			}
+		}
+		return out
+	}
 	var out []string
 	for _, raw := range append([]string{e.Project}, e.Projects...) {
 		p := strings.ToLower(strings.TrimSpace(raw))
@@ -556,6 +613,8 @@ type ResolvedToken struct {
 	AllowCrossProjectFile bool
 	Jail                  string
 	Kind                  string
+	// Bindings are the canonical approved (project, role) pairs (nil = none).
+	Bindings []model.ProjectBinding
 }
 
 // ValidateTokens checks token entry scope fields (slug format and allow_projects membership).
@@ -564,6 +623,21 @@ func (c *Config) ValidateTokens() error {
 		return nil
 	}
 	for _, e := range c.Tokens {
+		if len(e.Bindings) > 0 {
+			if strings.TrimSpace(e.Name) == "" {
+				return fmt.Errorf("token with bindings must have a non-empty name")
+			}
+			nb, err := e.NormalizedBindings()
+			if err != nil {
+				return err
+			}
+			for _, b := range nb {
+				if err := c.ValidateProject(b.Project); err != nil {
+					return fmt.Errorf("token %q: %w", e.Name, err)
+				}
+			}
+			continue
+		}
 		if !e.Scoped() {
 			continue
 		}
@@ -1201,6 +1275,10 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 	var out []ResolvedToken
 	for _, entry := range c.Tokens {
 		bound := entry.BoundProjects()
+		bindings, err := entry.NormalizedBindings()
+		if err != nil {
+			return nil, err
+		}
 		if entry.Value != "" {
 			if v := strings.TrimSpace(entry.Value); v != "" {
 				out = append(out, ResolvedToken{
@@ -1210,6 +1288,7 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 					AllowCrossProjectFile: entry.AllowCrossProjectFile,
 					Jail:                  strings.TrimSpace(entry.Jail),
 					Kind:                  strings.ToLower(strings.TrimSpace(entry.Kind)),
+					Bindings:              bindings,
 				})
 			}
 		}
@@ -1226,6 +1305,7 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 					AllowCrossProjectFile: entry.AllowCrossProjectFile,
 					Jail:                  strings.TrimSpace(entry.Jail),
 					Kind:                  strings.ToLower(strings.TrimSpace(entry.Kind)),
+					Bindings:              bindings,
 				})
 			}
 		}

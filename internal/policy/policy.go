@@ -62,6 +62,9 @@ const (
 	// PrincipalBridge is a bounded instance-to-instance bridge peer
 	// authenticated by a kind: bridge bearer token. Never human.
 	PrincipalBridge PrincipalKind = "bridge"
+	// PrincipalParticipant is a token carrying approved (project, role) bindings.
+	// Its authoritative ID is "participant:<token name>", never a first project.
+	PrincipalParticipant PrincipalKind = "participant"
 )
 
 // Principal is the server-derived identity used for authorization.
@@ -74,6 +77,8 @@ type Principal struct {
 	Jail         string        `json:"jail,omitempty"`
 	TokenName    string        `json:"token_name,omitempty"`
 	IsHuman      bool          `json:"is_human"`
+	// Bindings are approved (project, role) pairs; each pair is evaluated independently.
+	Bindings []model.ProjectBinding `json:"bindings,omitempty"`
 }
 
 // HumanPrincipal returns the authoritative principal for a verified host human browser cookie.
@@ -111,6 +116,9 @@ func AnonymousPrincipal() Principal {
 func PrincipalFromToken(tok config.ResolvedToken, trustedScopeProject string) Principal {
 	name := strings.TrimSpace(tok.Name)
 	scopeProj := strings.ToLower(strings.TrimSpace(trustedScopeProject))
+	// bindScope is the trusted scope before legacy reset; bindings fail closed when it is set.
+	bindScope := scopeProj
+	bindings := narrowBindingsToScope(tok.Bindings, bindScope)
 	bound := make([]string, 0, len(tok.Projects))
 	for _, p := range tok.Projects {
 		p = strings.ToLower(strings.TrimSpace(p))
@@ -137,6 +145,7 @@ func PrincipalFromToken(tok config.ResolvedToken, trustedScopeProject string) Pr
 			ScopeProject: scopeProj,
 			TokenName:    name,
 			IsHuman:      false,
+			Bindings:     bindings,
 		}
 	}
 
@@ -152,6 +161,7 @@ func PrincipalFromToken(tok config.ResolvedToken, trustedScopeProject string) Pr
 			ScopeProject: scopeProj,
 			TokenName:    name,
 			IsHuman:      false,
+			Bindings:     bindings,
 		}
 	}
 
@@ -170,6 +180,19 @@ func PrincipalFromToken(tok config.ResolvedToken, trustedScopeProject string) Pr
 			Jail:         jail,
 			TokenName:    name,
 			IsHuman:      false,
+			Bindings:     bindings,
+		}
+	}
+
+	if len(tok.Bindings) > 0 {
+		return Principal{
+			ID:           "participant:" + name,
+			Kind:         PrincipalParticipant,
+			Projects:     bound,
+			ScopeProject: scopeProj,
+			TokenName:    name,
+			IsHuman:      false,
+			Bindings:     bindings,
 		}
 	}
 
@@ -207,6 +230,7 @@ const (
 	ActionTicketRead        = "ticket:read"
 	ActionTicketUpdate      = "ticket:update"
 	ActionTicketMove        = "ticket:move"
+	ActionTicketComment     = "ticket:comment"
 	ActionProjectDiscover   = "project:discover"
 	ActionDocRead           = "doc:read"
 	ActionRoadmapRead       = "roadmap:read"
@@ -250,7 +274,9 @@ func NormalizeAction(raw string) string {
 		return ActionDocSync
 	case "bridge_sync":
 		return ActionBridgeSync
-	case "update", "comment":
+	case "comment", "ticket:comment":
+		return ActionTicketComment
+	case "update":
 		return ActionTicketUpdate
 	case "move":
 		return ActionTicketMove
@@ -313,10 +339,11 @@ type Request struct {
 
 // RuleMatch records a single rule or built-in policy that matched a Request.
 type RuleMatch struct {
-	ID     string `json:"id"`
-	Origin string `json:"origin"`
-	Effect Effect `json:"effect"`
-	Reason string `json:"reason,omitempty"`
+	ID      string `json:"id"`
+	Origin  string `json:"origin"`
+	Effect  Effect `json:"effect"`
+	Reason  string `json:"reason,omitempty"`
+	Binding string `json:"binding,omitempty"`
 }
 
 // Decision is the deterministic output of Engine.Evaluate.
@@ -327,6 +354,10 @@ type Decision struct {
 	Origin       string      `json:"origin"`
 	Rationale    string      `json:"rationale"`
 	Remedy       string      `json:"remedy,omitempty"`
+	// Participant is the authoritative principal ID (never X-Actor or the first project).
+	Participant string `json:"participant,omitempty"`
+	// RelevantBinding is the (project, role) pair that decided the request, if any.
+	RelevantBinding *model.ProjectBinding `json:"relevant_binding,omitempty"`
 }
 
 // RuleSummary describes an effective rule visible to a caller principal.
@@ -388,6 +419,15 @@ func (e *Engine) Defaults() EffectiveDefaults {
 func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 	action := NormalizeAction(req.Action)
 	res := normalizeResource(req.Resource)
+	if isBindingPrincipal(req.Principal) {
+		// Canonicalize, then narrow to the trusted scope project. Invalid bindings fail closed.
+		nb, err := model.NormalizeProjectBindings(req.Principal.Bindings)
+		if err != nil {
+			nb = nil
+		}
+		req.Principal.Bindings = narrowBindingsToScope(nb, req.Principal.ScopeProject)
+	}
+	bound := isBindingPrincipal(req.Principal)
 
 	var matches []RuleMatch
 	srcBounds := e.principalBoundaries(req.Principal)
@@ -454,18 +494,46 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 	}
 
 	// 4. Built-in defaults and trust/gate rules for authenticated principals.
-	if builtin, ok := e.evalBuiltin(req.Principal, action, res, filingRuleMatched, policyRuleMatched); ok {
-		matches = append(matches, builtin)
+	// Binding principals get no built-in allow (write, gate, or read defaults):
+	// their grants come only from approved (project, role) pairs on the target
+	// project (4b). Built-in denials and require_human rules still apply.
+	if bound && isReadDiscoverAction(action) {
+		if m, ok := e.evalBoundReadDiscover(req.Principal, action, res, targetBound, policyRuleMatched); ok {
+			matches = append(matches, m)
+		}
+	} else if builtin, ok := e.evalBuiltin(req.Principal, action, res, filingRuleMatched, policyRuleMatched); ok {
+		if !(bound && builtin.Effect == EffectAllow) {
+			matches = append(matches, builtin)
+		}
+	}
+	// 4b. Independent per-pair grants: each (project, role) grants only on its own project.
+	for _, b := range req.Principal.Bindings {
+		if b.Project != res.Project || !roleAllowsAction(b.Role, action) {
+			continue
+		}
+		key := b.Key()
+		matches = append(matches, RuleMatch{
+			ID:      "binding:" + key,
+			Origin:  "binding:" + key,
+			Effect:  EffectAllow,
+			Reason:  fmt.Sprintf("approved %s on project %q permits %s", b.Role, b.Project, action),
+			Binding: key,
+		})
 	}
 
 	// 5. Default-deny when no rule matched.
 	if len(matches) == 0 {
+		participant := ""
+		if bound {
+			participant = req.Principal.ID
+		}
 		return Decision{
-			Effect:    EffectDeny,
-			Allowed:   false,
-			Origin:    "default",
-			Rationale: fmt.Sprintf("default-deny: no rule permits action %q", action),
-			Remedy:    "check action name or add an explicit rule in config.yaml or project.yaml",
+			Effect:      EffectDeny,
+			Allowed:     false,
+			Origin:      "default",
+			Rationale:   fmt.Sprintf("default-deny: no rule permits action %q", action),
+			Remedy:      "check action name or add an explicit rule in config.yaml or project.yaml",
+			Participant: participant,
 		}
 	}
 
@@ -477,6 +545,15 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 		}
 	}
 
+	var relevant *model.ProjectBinding
+	if bound {
+		for _, b := range req.Principal.Bindings {
+			if winning.Binding == b.Key() {
+				bb := b
+				relevant = &bb
+			}
+		}
+	}
 	allowed := false
 	remedy := ""
 	switch winning.Effect {
@@ -494,14 +571,140 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 		remedy = "forbidden by policy; requires a policy change proposal approved by a human"
 	}
 
-	return Decision{
-		Effect:       winning.Effect,
-		Allowed:      allowed,
-		MatchedRules: matches,
-		Origin:       winning.Origin,
-		Rationale:    winning.Reason,
-		Remedy:       remedy,
+	participant := ""
+	if bound {
+		participant = req.Principal.ID
 	}
+	return Decision{
+		Effect:          winning.Effect,
+		Allowed:         allowed,
+		MatchedRules:    matches,
+		Origin:          winning.Origin,
+		Rationale:       winning.Reason,
+		Remedy:          remedy,
+		Participant:     participant,
+		RelevantBinding: relevant,
+	}
+}
+
+// roleAllowsAction reports whether an approved role directly grants action on its own project.
+func roleAllowsAction(role, action string) bool {
+	viewer := []string{ActionProjectDiscover, ActionTicketRead, ActionDocRead, ActionRoadmapRead}
+	reporter := append([]string{ActionTicketFile, ActionTicketComment, ActionPolicyPropose}, viewer...)
+	maintainer := append([]string{ActionTicketUpdate, ActionTicketMove, ActionRoadmapSync, ActionDocSync,
+		ActionGateTriage, ActionGatePublish, ActionGateAdmit, ActionGateBuild, ActionGateReply,
+		ActionGateCloseExternal, ActionGatePRReview, ActionGatePRMerge, ActionGatePRClose,
+		ActionGatePRApproveCI, ActionGatePRCreate}, reporter...)
+	switch role {
+	case model.RoleViewer:
+		return slices.Contains(viewer, action)
+	case model.RoleReporter:
+		return slices.Contains(reporter, action)
+	case model.RoleMaintainer:
+		return slices.Contains(maintainer, action)
+	}
+	return false
+}
+
+// isBindingPrincipal reports whether p is authorized only through approved (project, role) pairs.
+func isBindingPrincipal(p Principal) bool {
+	return p.Kind == PrincipalParticipant || len(p.Bindings) > 0
+}
+
+// narrowBindingsToScope returns a copy of bindings limited to scope when scope is set.
+// A scope with no matching binding yields an empty list (fail closed).
+func narrowBindingsToScope(bindings []model.ProjectBinding, scope string) []model.ProjectBinding {
+	if len(bindings) == 0 {
+		return nil
+	}
+	out := slices.Clone(bindings)
+	if scope != "" {
+		out = slices.DeleteFunc(out, func(b model.ProjectBinding) bool { return b.Project != scope })
+	}
+	return out
+}
+
+func isReadDiscoverAction(action string) bool {
+	switch action {
+	case ActionTicketRead, ActionProjectDiscover, ActionDocRead, ActionRoadmapRead:
+		return true
+	}
+	return false
+}
+
+// evalBoundReadDiscover evaluates read/discover for binding principals without a
+// direct pair on the target project. Direct pair grants are attributed in Evaluate
+// step 4b. Private targets fail closed; other targets are readable only through a
+// pair whose project shares the target compartment, and each pair is independent.
+func (e *Engine) evalBoundReadDiscover(p Principal, action string, res Resource, targetBound string, policyRuleMatched bool) (RuleMatch, bool) {
+	for _, b := range p.Bindings {
+		if b.Project == res.Project && roleAllowsAction(b.Role, action) {
+			return RuleMatch{}, false
+		}
+	}
+	vis := model.NormalizeVisibility(res.Visibility)
+	if vis == model.VisibilityPrivate {
+		return RuleMatch{
+			ID:     "default:visibility-private",
+			Origin: "default",
+			Effect: EffectDeny,
+			Reason: fmt.Sprintf("%s denied: item visibility is private (fail-closed)", action),
+		}, true
+	}
+	for _, b := range p.Bindings {
+		if b.Project == res.Project || !roleAllowsAction(b.Role, action) {
+			continue
+		}
+		if e.projectBoundary(b.Project) != targetBound {
+			continue
+		}
+		return RuleMatch{
+			ID:      "default:same-compartment",
+			Origin:  "default",
+			Effect:  EffectAllow,
+			Reason:  fmt.Sprintf("same-compartment %s in %q via approved %s on %q (%s)", action, targetBound, b.Role, b.Project, vis),
+			Binding: b.Key(),
+		}, true
+	}
+	if policyRuleMatched {
+		return RuleMatch{}, false
+	}
+	return RuleMatch{
+		ID:     "default:cross-compartment-deny",
+		Origin: "default",
+		Effect: EffectDeny,
+		Reason: fmt.Sprintf("cross-compartment %s from %s to %q is denied by default", action, p.ID, targetBound),
+	}, true
+}
+
+// bindingSelectorMatch matches binding:<project>:<role> and role:<role> selectors.
+// Both require the bound project to equal the target project, so one project's
+// role never applies to another project. It returns the matched binding key.
+func bindingSelectorMatch(sel string, p Principal, targetProject string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(sel))
+	if targetProject == "" {
+		return "", false
+	}
+	if rest, ok := strings.CutPrefix(s, "binding:"); ok {
+		proj, role, ok := strings.Cut(rest, ":")
+		if !ok {
+			return "", false
+		}
+		for _, b := range p.Bindings {
+			if b.Project == proj && b.Role == role && b.Project == targetProject {
+				return b.Key(), true
+			}
+		}
+		return "", false
+	}
+	if rest, ok := strings.CutPrefix(s, "role:"); ok {
+		for _, b := range p.Bindings {
+			if b.Role == rest && b.Project == targetProject {
+				return b.Key(), true
+			}
+		}
+	}
+	return "", false
 }
 
 func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRuleMatched, policyRuleMatched bool) (RuleMatch, bool) {
@@ -563,7 +766,7 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 		}
 		return RuleMatch{}, false
 
-	case ActionTicketUpdate, ActionTicketMove, ActionGateTriage, ActionGatePublish, ActionPolicyPropose:
+	case ActionTicketUpdate, ActionTicketMove, ActionTicketComment, ActionGateTriage, ActionGatePublish, ActionPolicyPropose:
 		return RuleMatch{
 			ID:     "default:" + action,
 			Origin: "default",
@@ -939,7 +1142,7 @@ func (e *Engine) RulesForPrincipal(p Principal, projectFilter string) []RuleSumm
 
 	srcBounds := e.principalBoundaries(p)
 	for i, r := range e.hubPolicy.Rules {
-		if !ruleVisibleToPrincipal(r.Principals, p, srcBounds) {
+		if !ruleVisibleToPrincipal(r.Principals, p, srcBounds, func(proj string) bool { return listMatchesValue(r.Projects, proj) }) {
 			continue
 		}
 		if projectFilter != "" && !listMatchesValue(r.Projects, projectFilter) {
@@ -970,7 +1173,7 @@ func (e *Engine) RulesForPrincipal(p Principal, projectFilter string) []RuleSumm
 	}
 
 	for i, fr := range e.hubPolicy.FilingRules {
-		if !principalSelectorMatches(fr.From, p) && p.Kind != PrincipalHuman && p.Kind != PrincipalHub {
+		if !principalSelectorMatches(fr.From, p) && !bindingSelectorVisible(fr.From, p, func(proj string) bool { return fr.To == "" || valueMatches(fr.To, proj) }) && p.Kind != PrincipalHuman && p.Kind != PrincipalHub {
 			continue
 		}
 		if projectFilter != "" && !valueMatches(fr.To, projectFilter) {
@@ -1014,7 +1217,7 @@ func (e *Engine) RulesForPrincipal(p Principal, projectFilter string) []RuleSumm
 		}
 		origin := "project.yaml:" + slug
 		for i, r := range proj.Policy.Rules {
-			if !ruleVisibleToPrincipal(r.Principals, p, srcBounds) {
+			if !ruleVisibleToPrincipal(r.Principals, p, srcBounds, func(proj string) bool { return listMatchesValue(r.Projects, proj) }) {
 				continue
 			}
 			eff, ok := NormalizeEffect(r.Effect)
@@ -1041,7 +1244,7 @@ func (e *Engine) RulesForPrincipal(p Principal, projectFilter string) []RuleSumm
 			})
 		}
 		for i, fr := range proj.Policy.FilingRules {
-			if !principalSelectorMatches(fr.From, p) && p.Kind != PrincipalHuman && p.Kind != PrincipalHub {
+			if !principalSelectorMatches(fr.From, p) && !bindingSelectorVisible(fr.From, p, func(proj string) bool { return fr.To == "" || valueMatches(fr.To, proj) }) && p.Kind != PrincipalHuman && p.Kind != PrincipalHub {
 				continue
 			}
 			eff, ok := NormalizeEffect(fr.Effect)
@@ -1114,7 +1317,7 @@ func nonEmptySlice(s string) []string {
 	return []string{s}
 }
 
-func ruleVisibleToPrincipal(selectors []string, p Principal, srcBounds []string) bool {
+func ruleVisibleToPrincipal(selectors []string, p Principal, srcBounds []string, targetOK func(string) bool) bool {
 	if p.Kind == PrincipalHuman || p.Kind == PrincipalHub {
 		return true
 	}
@@ -1122,8 +1325,35 @@ func ruleVisibleToPrincipal(selectors []string, p Principal, srcBounds []string)
 		return true
 	}
 	for _, sel := range selectors {
-		if principalSelectorMatchesWithBoundaries(sel, p, srcBounds) {
+		if principalSelectorMatchesWithBoundaries(sel, p, srcBounds) || bindingSelectorVisible(sel, p, targetOK) {
 			return true
+		}
+	}
+	return false
+}
+
+// bindingSelectorVisible reports whether a binding:<project>:<role> or role:<role>
+// selector can apply to p on a target project accepted by targetOK. A selector is
+// visible only through a pair p actually holds, so other participants' pairs stay hidden.
+func bindingSelectorVisible(sel string, p Principal, targetOK func(string) bool) bool {
+	s := strings.ToLower(strings.TrimSpace(sel))
+	if rest, ok := strings.CutPrefix(s, "binding:"); ok {
+		proj, role, ok := strings.Cut(rest, ":")
+		if !ok {
+			return false
+		}
+		for _, b := range p.Bindings {
+			if b.Project == proj && b.Role == role && targetOK(proj) {
+				return true
+			}
+		}
+		return false
+	}
+	if rest, ok := strings.CutPrefix(s, "role:"); ok {
+		for _, b := range p.Bindings {
+			if b.Role == rest && targetOK(b.Project) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1174,10 +1404,16 @@ func evalPolicyRule(defaultID, origin string, r model.PolicyRule, p Principal, s
 	if !ok {
 		return RuleMatch{}, false
 	}
+	bindingKey := ""
 	if len(r.Principals) > 0 {
 		matched := false
 		for _, sel := range r.Principals {
 			if principalSelectorMatchesWithBoundaries(sel, p, srcBounds) {
+				matched = true
+				break
+			}
+			if key, ok := bindingSelectorMatch(sel, p, res.Project); ok {
+				bindingKey = key
 				matched = true
 				break
 			}
@@ -1232,10 +1468,11 @@ func evalPolicyRule(defaultID, origin string, r model.PolicyRule, p Principal, s
 		reason = fmt.Sprintf("matched rule %s (%s)", id, eff)
 	}
 	return RuleMatch{
-		ID:     id,
-		Origin: origin,
-		Effect: eff,
-		Reason: reason,
+		ID:      id,
+		Origin:  origin,
+		Effect:  eff,
+		Reason:  reason,
+		Binding: bindingKey,
 	}, true
 }
 
@@ -1244,8 +1481,13 @@ func evalFilingRule(id, origin string, fr model.FilingRule, p Principal, res Res
 	if !ok {
 		return RuleMatch{}, false
 	}
+	bindingKey := ""
 	if strings.TrimSpace(fr.From) != "" && !principalSelectorMatches(fr.From, p) {
-		return RuleMatch{}, false
+		key, ok := bindingSelectorMatch(fr.From, p, res.Project)
+		if !ok {
+			return RuleMatch{}, false
+		}
+		bindingKey = key
 	}
 	if strings.TrimSpace(fr.To) != "" && !valueMatches(fr.To, res.Project) {
 		return RuleMatch{}, false
@@ -1264,10 +1506,11 @@ func evalFilingRule(id, origin string, fr model.FilingRule, p Principal, res Res
 		reason = fmt.Sprintf("matched filing rule %s (%s -> %s: %s)", id, fr.From, fr.To, eff)
 	}
 	return RuleMatch{
-		ID:     id,
-		Origin: origin,
-		Effect: eff,
-		Reason: reason,
+		ID:      id,
+		Origin:  origin,
+		Effect:  eff,
+		Reason:  reason,
+		Binding: bindingKey,
 	}, true
 }
 
