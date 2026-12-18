@@ -97,13 +97,17 @@ func TestUIAPIEndpointsReadOnlyViewModels(t *testing.T) {
 	ts, _ := newUIReadOnlyServer(t, h)
 	client := ts.Client()
 
-	// With web auth off, credential-free reads match the anonymous HTML board; bad tokens still fail.
+	// With web auth off, credential-free reads match the anonymous HTML pages; a bad token is ignored, as on HTML.
 	for _, p := range append([]string{"/v1/ui/tickets/" + ticketID}, uiAPIPaths...) {
 		if code, _, _ := uiGet(t, client, ts.URL+p, "", ""); code != http.StatusOK {
 			t.Errorf("GET %s without token = %d, want 200", p, code)
 		}
-		if code, _, _ := uiGet(t, client, ts.URL+p, "wrong-token", ""); code != http.StatusUnauthorized {
-			t.Errorf("GET %s with bad token = %d, want 401", p, code)
+		want := http.StatusOK
+		if strings.HasPrefix(p, "/v1/ui/tickets/") {
+			want = http.StatusNotFound // a bogus bearer cannot resolve the ticket, on HTML too
+		}
+		if code, _, _ := uiGet(t, client, ts.URL+p, "wrong-token", ""); code != want {
+			t.Errorf("GET %s with bad token = %d, want %d (web auth off)", p, code, want)
 		}
 	}
 
@@ -313,74 +317,49 @@ func TestUIMutationAcceptJSONResponses(t *testing.T) {
 	rejectID := newProposal("Trust bob")
 	rejectJSONID := newProposal("Trust carol")
 
-	// Accept: application/json success returns a structured JSON body and no redirect.
+	// /ui/* keeps its 303 See Other redirect even when the caller sends Accept: application/json.
 	resp := postUIMutation(t, human, ts, "/ui/outbox/proposals/"+approveID+"/approve", url.Values{"redirect": {"/outbox"}}, true)
 	body := readBody(t, resp)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("JSON approve status = %d, want 200; body=%s", resp.StatusCode, body)
-	}
-	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
-		t.Fatalf("JSON approve Content-Type = %q, want application/json", ct)
-	}
-	var okBody struct {
-		OK       bool   `json:"ok"`
-		Redirect string `json:"redirect"`
-	}
-	if err := json.Unmarshal([]byte(body), &okBody); err != nil || !okBody.OK || okBody.Redirect != "/outbox" {
-		t.Fatalf("JSON approve body = %s, want ok=true redirect=/outbox", body)
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/outbox" {
+		t.Fatalf("JSON-accept approve = %d Location=%q, want 303 to /outbox; body=%s", resp.StatusCode, resp.Header.Get("Location"), body)
 	}
 
-	// Accept: application/json error returns the standard JSON error shape.
+	// Errors on /ui/* stay plain text, not the JSON error shape.
 	resp = postUIMutation(t, human, ts, "/ui/outbox/proposals/"+approveID+"/approve", url.Values{"redirect": {"/outbox"}}, true)
 	body = readBody(t, resp)
 	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("JSON repeat approve status = %d, want 409; body=%s", resp.StatusCode, body)
+		t.Fatalf("JSON-accept repeat approve status = %d, want 409; body=%s", resp.StatusCode, body)
 	}
-	var errBody struct {
-		Code  string `json:"code"`
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal([]byte(body), &errBody); err != nil || errBody.Code != "conflict" || errBody.Error == "" {
-		t.Fatalf("JSON repeat approve body = %s, want code=conflict with error text", body)
+	if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "application/json") || strings.Contains(body, `"code"`) {
+		t.Fatalf("JSON-accept repeat approve = Content-Type %q body %q, want plain text", ct, body)
 	}
 
 	resp = postUIMutation(t, human, ts, "/ui/outbox/proposals/PP-missing/approve", url.Values{}, true)
 	body = readBody(t, resp)
-	if resp.StatusCode != http.StatusNotFound || !strings.Contains(body, `"code":"not_found"`) {
-		t.Fatalf("JSON missing proposal = %d %s, want 404 not_found JSON", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusNotFound || strings.Contains(body, `"code"`) {
+		t.Fatalf("JSON-accept missing proposal = %d %q, want 404 plain text", resp.StatusCode, body)
 	}
 
-	// Accept: application/json reject success is JSON too.
 	resp = postUIMutation(t, human, ts, "/ui/outbox/proposals/"+rejectJSONID+"/reject", url.Values{"redirect": {"/outbox"}}, true)
-	body = readBody(t, resp)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"ok":true`) {
-		t.Fatalf("JSON reject = %d %s, want 200 ok JSON", resp.StatusCode, body)
+	_ = readBody(t, resp)
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/outbox" {
+		t.Fatalf("JSON-accept reject = %d Location=%q, want 303 to /outbox", resp.StatusCode, resp.Header.Get("Location"))
 	}
 
-	// Without Accept: application/json, form submissions keep their 303 See Other redirect.
+	// Form submissions keep their 303 See Other redirect.
 	resp = postUIMutation(t, human, ts, "/ui/outbox/proposals/"+rejectID+"/reject", url.Values{"redirect": {"/outbox"}}, false)
 	_ = readBody(t, resp)
 	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/outbox" {
 		t.Fatalf("form reject = %d Location=%q, want 303 to /outbox", resp.StatusCode, resp.Header.Get("Location"))
 	}
 
-	// Without Accept: application/json, errors keep the plain-text http.Error shape.
-	resp = postUIMutation(t, human, ts, "/ui/outbox/proposals/"+approveID+"/approve", url.Values{"redirect": {"/outbox"}}, false)
-	body = readBody(t, resp)
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("form repeat approve status = %d, want 409; body=%s", resp.StatusCode, body)
-	}
-	if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "application/json") {
-		t.Fatalf("form repeat approve Content-Type = %q, want non-JSON plain text", ct)
-	}
-
-	// PR-action routes follow the same contract: JSON on Accept, 303 for forms.
+	// PR-action routes follow the same /ui/* contract.
 	prTicket := createPRGateTicket(t, h, "o/r#32", strings.Repeat("a", 40))
 	jsonAction := createPendingReply(t, ts, prTicket.ID, strings.Repeat("a", 40), "json draft")
 	resp = postUIMutation(t, human, ts, "/ui/outbox/pr-actions/"+jsonAction.ID+"/reject", url.Values{"redirect": {"/outbox"}}, true)
-	body = readBody(t, resp)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"ok":true`) {
-		t.Fatalf("JSON PR-action reject = %d %s, want 200 ok JSON", resp.StatusCode, body)
+	_ = readBody(t, resp)
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/outbox" {
+		t.Fatalf("JSON-accept PR-action reject = %d Location=%q, want 303", resp.StatusCode, resp.Header.Get("Location"))
 	}
 	formAction := createPendingReply(t, ts, prTicket.ID, strings.Repeat("a", 40), "form draft")
 	resp = postUIMutation(t, human, ts, "/ui/outbox/pr-actions/"+formAction.ID+"/reject", url.Values{"redirect": {"/outbox"}}, false)
@@ -390,9 +369,77 @@ func TestUIMutationAcceptJSONResponses(t *testing.T) {
 	}
 }
 
+// uiPagePairs pairs each HTML page with its GET /v1/ui/* view-model twin.
+var uiPagePairs = []struct{ html, api string }{
+	{"/", "/v1/ui/board"},
+	{"/sidings", "/v1/ui/sidings"},
+	{"/surveys", "/v1/ui/surveys"},
+	{"/outbox", "/v1/ui/outbox"},
+	{"/roadmap", "/v1/ui/roadmap"},
+	{"/feedback", "/v1/ui/feedback"},
+	{"/tickets/{id}", "/v1/ui/tickets/{id}"},
+}
+
 // uiAllViewPaths returns the seven GET /v1/ui/* endpoints, with the ticket view for id.
 func uiAllViewPaths(id string) []string {
 	return append(slices.Clone(uiAPIPaths), "/v1/ui/tickets/"+id)
+}
+
+// uiStatusFor performs a GET with the given Accept header and returns status and body.
+func uiStatusFor(t *testing.T, client *http.Client, target, accept, token, scope string, cookies ...*http.Cookie) (int, string) {
+	t.Helper()
+	// Redirects are not followed: an HTML page refused by requireWebAuth answers 302 to /login.
+	client = noRedirectClient(client)
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Accept", accept)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if scope != "" {
+		req.Header.Set("X-Scope-Project", scope)
+	}
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", target, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read %s: %v", target, err)
+	}
+	return resp.StatusCode, string(body)
+}
+
+// assertUIPairParity checks every HTML page and its /v1/ui twin make the same auth decision
+// (allowed means 200) for one credential scenario, and returns the board's decision. The ticket
+// pair may answer 404 where the board answers 401 or 200; HTML and /v1/ui must still agree.
+func assertUIPairParity(t *testing.T, client *http.Client, ts *httptest.Server, ticketID, scenario, token, scope string, cookies ...*http.Cookie) bool {
+	t.Helper()
+	var decision bool
+	for i, pair := range uiPagePairs {
+		htmlPath := strings.ReplaceAll(pair.html, "{id}", ticketID)
+		apiPath := strings.ReplaceAll(pair.api, "{id}", ticketID)
+		htmlCode, _ := uiStatusFor(t, client, ts.URL+htmlPath, "text/html", token, scope, cookies...)
+		apiCode, apiBody := uiStatusFor(t, client, ts.URL+apiPath, "application/json", token, scope, cookies...)
+		htmlAllowed := htmlCode == http.StatusOK
+		apiAllowed := apiCode == http.StatusOK
+		if htmlAllowed != apiAllowed {
+			t.Errorf("%s: %s html=%d api=%d differ: %.200s", scenario, pair.api, htmlCode, apiCode, apiBody)
+		}
+		if i == 0 {
+			decision = apiAllowed
+		}
+		if !apiAllowed && apiCode != http.StatusUnauthorized && apiCode != http.StatusNotFound {
+			t.Errorf("%s: %s refused with %d, want 401 or 404", scenario, pair.api, apiCode)
+		}
+	}
+	return decision
 }
 
 func TestUIAPIWebAuthOffCredentialFreeParity(t *testing.T) {
@@ -413,40 +460,24 @@ func TestUIAPIWebAuthOffCredentialFreeParity(t *testing.T) {
 	}
 	client := ts.Client()
 
-	// The HTML board is anonymous when web auth is off; the JSON view models match it.
-	htmlResp, err := client.Get(ts.URL + "/")
-	if err != nil {
-		t.Fatalf("GET /: %v", err)
+	// With web auth off, every page and view model is anonymous, and a bad bearer changes nothing (as on HTML).
+	if !assertUIPairParity(t, client, ts, created.ID, "anonymous", "", "") {
+		t.Errorf("anonymous reads refused with web auth off")
 	}
-	_ = htmlResp.Body.Close()
-	if htmlResp.StatusCode != http.StatusOK {
-		t.Fatalf("anonymous HTML / = %d, want 200", htmlResp.StatusCode)
+	if !assertUIPairParity(t, client, ts, created.ID, "invalid bearer", "not-a-real-token", "") {
+		t.Errorf("invalid bearer refused with web auth off")
 	}
-
-	for _, p := range uiAllViewPaths(created.ID) {
-		// Anonymous reads succeed with web auth off.
-		if code, body, _ := uiGet(t, client, ts.URL+p, "", ""); code != http.StatusOK {
-			t.Errorf("anonymous GET %s = %d, want 200: %s", p, code, body)
-		}
-		// An explicit invalid bearer token is still refused.
-		if code, body, _ := uiGet(t, client, ts.URL+p, "not-a-real-token", ""); code != http.StatusUnauthorized {
-			t.Errorf("invalid-bearer GET %s = %d, want 401: %s", p, code, body)
-		}
-		// A trusted cross-project scope is refused with 404 both anonymously and with a bearer token.
-		if strings.HasPrefix(p, "/v1/ui/tickets/") {
-			for _, tok := range []string{"", token} {
-				if code, body, _ := uiGet(t, client, ts.URL+p, tok, "beta"); code != http.StatusNotFound {
-					t.Errorf("cross-project GET %s token=%q = %d, want 404: %s", p, tok, code, body)
-				} else if strings.Contains(body, "open alpha ticket") {
-					t.Errorf("cross-project GET %s leaked ticket content", p)
-				}
-			}
+	// A trusted cross-project scope is refused with 404 on the ticket view, anonymously and with a bearer.
+	for _, tok := range []string{"", token} {
+		if code, body := uiStatusFor(t, client, ts.URL+"/v1/ui/tickets/"+created.ID, "application/json", tok, "beta"); code != http.StatusNotFound {
+			t.Errorf("cross-project GET ticket token=%q = %d, want 404: %.200s", tok, code, body)
+		} else if strings.Contains(body, "open alpha ticket") {
+			t.Errorf("cross-project GET ticket leaked ticket content")
 		}
 	}
-
 	// Anonymous collection reads honor the trusted scope too.
-	if code, body, _ := uiGet(t, client, ts.URL+"/v1/ui/board", "", "beta"); code != http.StatusOK {
-		t.Fatalf("anonymous beta board = %d: %s", code, body)
+	if code, body := uiStatusFor(t, client, ts.URL+"/v1/ui/board", "application/json", "", "beta"); code != http.StatusOK {
+		t.Fatalf("anonymous beta board = %d: %.200s", code, body)
 	} else if strings.Contains(body, created.ID) {
 		t.Errorf("anonymous beta board leaked alpha ticket")
 	}
@@ -454,36 +485,32 @@ func TestUIAPIWebAuthOffCredentialFreeParity(t *testing.T) {
 
 func TestUIAPIWebAuthOnParity(t *testing.T) {
 	ts, token, _ := newTestServerWithWebAuth(t, config.WebAuthConfig{Enabled: true, CookieName: "fb_session"}, false)
-	seedUIProject(t, ts, token, "alpha")
-	code, raw := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:alpha/agent", "", map[string]any{
-		"project": "alpha", "kind": "bug", "title": "guarded ticket",
-	})
-	if code != http.StatusCreated {
-		t.Fatalf("create ticket = %d: %s", code, raw)
-	}
-	var created struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(raw, &created); err != nil || created.ID == "" {
-		t.Fatalf("decode ticket: %v %s", err, raw)
-	}
+	ticketID := seedWebAuthTicket(t, ts, token)
 	client := ts.Client()
 	session := &http.Cookie{Name: "fb_session", Value: token}
 	stale := &http.Cookie{Name: "fb_session", Value: "stale-token"}
 
-	for _, p := range uiAllViewPaths(created.ID) {
-		if code, body, _ := uiGet(t, client, ts.URL+p, "", ""); code != http.StatusUnauthorized {
-			t.Errorf("anonymous GET %s = %d, want 401: %s", p, code, body)
-		}
-		if code, body, _ := uiGet(t, client, ts.URL+p, "", "", stale); code != http.StatusUnauthorized {
-			t.Errorf("stale-cookie GET %s = %d, want 401: %s", p, code, body)
-		}
-		if code, body, _ := uiGet(t, client, ts.URL+p, "not-a-real-token", "", session); code != http.StatusUnauthorized {
-			t.Errorf("invalid-bearer GET %s with cookie = %d, want 401: %s", p, code, body)
-		}
-		code, body, _ := uiGet(t, client, ts.URL+p, "", "", session)
+	if assertUIPairParity(t, client, ts, ticketID, "anonymous", "", "") {
+		t.Errorf("anonymous reads allowed with web auth on")
+	}
+	if assertUIPairParity(t, client, ts, ticketID, "stale cookie", "", "", stale) {
+		t.Errorf("stale cookie allowed with web auth on")
+	}
+	if assertUIPairParity(t, client, ts, ticketID, "invalid bearer", "not-a-real-token", "") {
+		t.Errorf("invalid bearer allowed with web auth on")
+	}
+	if !assertUIPairParity(t, client, ts, ticketID, "valid bearer", token, "") {
+		t.Errorf("valid bearer refused with web auth on")
+	}
+	if !assertUIPairParity(t, client, ts, ticketID, "session cookie", "", "", session) {
+		t.Errorf("session cookie refused with web auth on")
+	}
+
+	// Session-backed view models report not-human and writable, like the HTML pages.
+	for _, p := range uiAllViewPaths(ticketID) {
+		code, body := uiStatusFor(t, client, ts.URL+p, "application/json", "", "", session)
 		if code != http.StatusOK {
-			t.Fatalf("session GET %s = %d: %s", p, code, body)
+			t.Fatalf("session GET %s = %d: %.200s", p, code, body)
 		}
 		var vm map[string]any
 		if err := json.Unmarshal([]byte(body), &vm); err != nil {
@@ -495,9 +522,6 @@ func TestUIAPIWebAuthOnParity(t *testing.T) {
 		}
 		if uiReadOnlyFlag(t, body) {
 			t.Errorf("GET %s: ReadOnly = true on writable server", p)
-		}
-		if code, body, _ := uiGet(t, client, ts.URL+p, token, ""); code != http.StatusOK {
-			t.Errorf("bearer GET %s = %d, want 200: %s", p, code, body)
 		}
 	}
 }

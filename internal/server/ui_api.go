@@ -73,29 +73,26 @@ func (s *Server) serveUIView(w http.ResponseWriter, r *http.Request, h http.Hand
 	writeJSON(w, http.StatusOK, view)
 }
 
-// requireUIAuth accepts a valid bearer token (with token scope enforcement) or, when web auth is
-// enabled, a valid browser session. It never grants anonymous access.
-// It mirrors requireAuthOrWebSession: with web auth disabled (or a valid session, cookie, or
-// allowlisted Tailscale identity) an unauthenticated browser reads the same view models as the
-// HTML Web UI, while explicit bearer tokens and DisableWebUI fall through to requireAuth.
-func (s *Server) requireUIAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.opts.DisableWebUI && strings.TrimSpace(r.Header.Get("Authorization")) == "" && s.isWebAuthenticated(r) {
-			if s.hasValidHumanSession(r) {
-				s.setHumanSessionCookie(w, r)
-			}
-			next.ServeHTTP(w, r)
-			return
+// requireUIWebAuth guards GET /v1/ui/* with the same middleware as the HTML Web UI routes:
+// s.requireWebAuth(..., true) answers 401 JSON whenever !s.isWebAuthenticated(r). A valid human
+// session on a GET refreshes its sliding cookie, as protectedWebRoute does for HTML reads.
+func (s *Server) requireUIWebAuth(next http.Handler) http.Handler {
+	return s.requireWebAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && s.hasValidHumanSession(r) {
+			s.setHumanSessionCookie(w, r)
 		}
-		s.requireAuth(next).ServeHTTP(w, r)
-	})
+		next.ServeHTTP(w, r)
+	}), true)
 }
 
 func (s *Server) registerUIAPIRoutes() {
+	if s.opts.DisableWebUI {
+		return
+	}
 	route := func(pattern string, h http.HandlerFunc) {
-		s.mux.Handle(pattern, s.requireUIAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mux.Handle(pattern, s.webSecurityHeaders(s.requireUIWebAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.serveUIView(w, r, h)
-		})))
+		}))))
 	}
 	route("GET /v1/ui/board", s.handleWebBoard)
 	route("GET /v1/ui/tickets/{id}", s.handleWebTicket)
@@ -119,10 +116,10 @@ func (s *Server) registerUIMutationRoutes() {
 		return
 	}
 	gated := func(pattern string, fn http.HandlerFunc) {
-		s.mux.Handle(pattern, s.webSecurityHeaders(markUIJSONMutation(s.requireUIAuth(s.requireHumanApproval(fn)))))
+		s.mux.Handle(pattern, s.webSecurityHeaders(markUIJSONMutation(s.requireWebAuth(s.requireHumanApproval(fn), true))))
 	}
 	open := func(pattern string, fn http.HandlerFunc) {
-		s.mux.Handle(pattern, s.webSecurityHeaders(markUIJSONMutation(s.requireUIAuth(fn))))
+		s.mux.Handle(pattern, s.webSecurityHeaders(markUIJSONMutation(s.requireWebAuth(fn, true))))
 	}
 	gated("POST /v1/ui/outbox/{ticket}/{cid}/approve", s.handleWebOutboxApprove)
 	gated("POST /v1/ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject)

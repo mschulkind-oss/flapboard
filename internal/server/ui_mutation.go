@@ -23,28 +23,30 @@ func wantsUIJSONMutation(r *http.Request) bool {
 	return on
 }
 
-// uiJSON reports whether a mutation handler should answer with JSON for r: always on /v1/ui/*
-// mutation routes, and on /ui/* routes only when the caller sends Accept: application/json.
+// uiJSON reports whether a handler with pre-FE-3 Accept: application/json JSON branches should
+// answer with JSON for r: always on /v1/ui/* mutation routes, and on /ui/* routes only when the
+// caller sends Accept: application/json. Only handleWebGitHubEnable, handleWebSidingRepo, and
+// handleWebFeedbackSubmit use it; the shared writeUIMutation helpers never consult Accept.
 func uiJSON(r *http.Request) bool {
 	return wantsUIJSONMutation(r) || prefersJSON(r)
 }
 
-// writeUIMutationOK answers a successful /ui/* POST mutation. Callers that send
-// Accept: application/json get a structured JSON body naming the redirect target; form
-// submissions keep the existing 303 See Other redirect.
+// writeUIMutationOK answers a successful POST mutation. Only the additive /v1/ui/* routes get a
+// structured JSON body naming the redirect target; every /ui/* route keeps its 303 See Other
+// redirect, even when the caller sends Accept: application/json.
 func writeUIMutationOK(w http.ResponseWriter, r *http.Request, redirectTarget string) {
-	if uiJSON(r) {
+	if wantsUIJSONMutation(r) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "redirect": redirectTarget})
 		return
 	}
 	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
 }
 
-// writeUIMutationError answers a failed /ui/* POST mutation. Callers that send
-// Accept: application/json get the standard JSON error shape; all other callers keep the
-// plain-text http.Error response.
+// writeUIMutationError answers a failed POST mutation. Only the additive /v1/ui/* routes get the
+// standard JSON error shape; every /ui/* route keeps its plain-text http.Error response, even
+// when the caller sends Accept: application/json.
 func writeUIMutationError(w http.ResponseWriter, r *http.Request, status int, msg string) {
-	if uiJSON(r) {
+	if wantsUIJSONMutation(r) {
 		writeError(w, status, uiMutationErrorCode(status), msg)
 		return
 	}
