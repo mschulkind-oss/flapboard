@@ -990,6 +990,15 @@ func (g *readGate) redactResponse(c model.Comment) model.Comment {
 	return c
 }
 
+// redactLifecycleSubscription returns a copy of sub whose subscriber is blanked when the gate's
+// principal cannot discover it. The input is never mutated.
+func (g *readGate) redactLifecycleSubscription(sub model.LifecycleSubscription) model.LifecycleSubscription {
+	if !g.refReadable(refActor, sub.Subscriber) {
+		sub.Subscriber = ""
+	}
+	return sub
+}
+
 // sanitizeTicket returns a copy of t with cross-project references the gate's principal cannot
 // read removed. The input and its slices and maps are never mutated.
 func (g *readGate) sanitizeTicket(t model.Ticket) model.Ticket {

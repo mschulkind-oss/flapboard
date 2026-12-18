@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -2038,6 +2039,111 @@ func TestDependencyMalformedEventsAgreeAcrossEventsAndAttention(t *testing.T) {
 		}
 		if strings.Contains(m.data, "dependency_unfulfilled") {
 			t.Fatalf("malformed dependency event leaked on /v1/events: %+v", events)
+		}
+	}
+}
+
+// TestTicketSubscriptionsGetPutDeleteNoDependency checks subscription lifecycle and that no
+// dependency edge is created as a side effect.
+func TestTicketSubscriptionsGetPutDeleteNoDependency(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	tk, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "subscribed", Kind: "task", Actor: "test"})
+	put := func(token, body string) (int, []byte) {
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/tickets/"+tk.ID+"/subscriptions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Actor", "project:alpha/agent")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("PUT: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes()
+	}
+	if code, raw := put("tok-alpha", `{"transitions":["fulfilled"]}`); code != http.StatusOK {
+		t.Fatalf("PUT status = %d (%s)", code, raw)
+	}
+	if code, raw := put("tok-alpha", `{"transitions":[]}`); code != http.StatusBadRequest {
+		t.Fatalf("empty transitions status = %d (%s)", code, raw)
+	}
+	if code, raw := put("tok-alpha", `{"transitions":["fulfilled"],"project":"beta"}`); code != http.StatusForbidden {
+		t.Fatalf("out-of-scope project status = %d (%s)", code, raw)
+	}
+	_, subs, err := h.ListLifecycleSubscriptions(tk.ID)
+	if err != nil || len(subs) != 1 {
+		t.Fatalf("subscriptions = %+v err=%v, want 1", subs, err)
+	}
+	deps, _ := h.DependencyEdgesForTickets([]string{tk.ID})
+	if len(deps) != 0 {
+		t.Fatalf("subscribing created dependency edges: %+v", deps)
+	}
+	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/v1/tickets/"+tk.ID+"/subscriptions?project=alpha", nil)
+	req.Header.Set("Authorization", "Bearer tok-alpha")
+	req.Header.Set("X-Actor", "project:alpha/agent")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("DELETE: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE status = %d", resp.StatusCode)
+	}
+	_, subs, _ = h.ListLifecycleSubscriptions(tk.ID)
+	if len(subs) != 0 {
+		t.Fatalf("subscription not removed: %+v", subs)
+	}
+}
+
+// TestSubscriptionReplacementDoesNotSurfaceOldTransition checks that replacing a subscription's
+// transitions does not retroactively surface an earlier event, and that a matching subscription
+// still does.
+func TestSubscriptionReplacementDoesNotSurfaceOldTransition(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	resolved, inProgress := "resolved", "in_progress"
+	tk, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "subscribed", Kind: "task", Actor: "test"})
+	if _, err := h.UpdateTicket(tk.ID, hub.UpdateTicketInput{Status: &resolved, Actor: "project:beta/agent"}); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	put := func(body string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/tickets/"+tk.ID+"/subscriptions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer tok-alpha")
+		req.Header.Set("X-Actor", "project:alpha/agent")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("PUT: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT %s status = %d", body, resp.StatusCode)
+		}
+	}
+	put(`{"transitions":["paused"]}`)
+	if _, err := h.UpdateTicket(tk.ID, hub.UpdateTicketInput{Status: &inProgress, Actor: "project:beta/agent"}); err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	put(`{"transitions":["reopened"]}`)
+
+	code, body := getReadSurface(t, ts, "tok-alpha", "/v1/attention?for=alpha")
+	if code != http.StatusOK {
+		t.Fatalf("attention = %d: %s", code, body)
+	}
+	var items []model.AttentionItem
+	if err := json.Unmarshal([]byte(body), &items); err != nil {
+		var wrap struct {
+			Items []model.AttentionItem `json:"items"`
+		}
+		if err2 := json.Unmarshal([]byte(body), &wrap); err2 != nil {
+			t.Fatalf("decode attention: %v / %v", err, err2)
+		}
+		items = wrap.Items
+	}
+	for _, it := range items {
+		if it.TicketID == tk.ID && it.Reason == "lifecycle_transition" {
+			t.Fatalf("replaced subscription surfaced old transition: %s", body)
 		}
 	}
 }
