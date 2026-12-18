@@ -1751,7 +1751,7 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	var items []model.AttentionItem
 	if len(forProjs) > 0 {
 		var err error
-		items, err = s.hub.ListAttention(forProjs, incResolved)
+		items, err = s.hub.ListAttentionWithBlockerFilter(forProjs, incResolved, gate.idReadable)
 		if errors.Is(err, store.ErrProjectNotAdopted) {
 			writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
 			return
@@ -1883,6 +1883,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		Kinds:       q["kind"],
 		Types:       q["type"],
 	}
+	// Dependency fulfillment events are projected after matching (a legacy-resolved event may
+	// become ticket.all_dependencies_resolved only once its visible blockers are known), so the
+	// caller's ?type= list is re-checked on the projected type.
+	requestedTypes := slices.Clone(ef.Types)
+	if slices.Contains(requestedTypes, "ticket.dependency_resolved") || slices.Contains(requestedTypes, "ticket.all_dependencies_resolved") {
+		for _, t := range []string{"ticket.dependency_resolved", "ticket.all_dependencies_resolved"} {
+			if !slices.Contains(ef.Types, t) {
+				ef.Types = append(ef.Types, t)
+			}
+		}
+	}
 	if scope := s.scopeProject(r); scope != "" {
 		ef.ScopeProject = scope
 		ef.Projects = []string{scope}
@@ -1929,9 +1940,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if len(sub.Replay) > 0 || !sub.ResyncRequired {
 		gate := s.newReadGateForRequest(r)
 		for _, ev := range sub.Replay {
-			if s.eventReadable(gate, ev) {
-				writeSSEEvent(w, gate.sanitizeEvent(ev))
+			if !s.eventReadable(gate, ev) {
+				continue
 			}
+			out := gate.sanitizeEvent(ev)
+			if !typeRequested(requestedTypes, ev, out) {
+				continue
+			}
+			writeSSEEvent(w, out)
 		}
 		flusher.Flush()
 	}
@@ -1955,10 +1971,24 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if !s.eventReadable(live, ev) {
 				continue
 			}
-			writeSSEEvent(w, live.sanitizeEvent(ev))
+			out := live.sanitizeEvent(ev)
+			if !typeRequested(requestedTypes, ev, out) {
+				continue
+			}
+			writeSSEEvent(w, out)
 			flusher.Flush()
 		}
 	}
+}
+
+// typeRequested reports whether an event that passed the subscription filter also satisfies the
+// caller's ?type= list. Only dependency fulfillment events are re-checked on their projected type;
+// other events keep the EventFilter.Matches behavior (control events such as store.reindexed bypass it).
+func typeRequested(requested []string, raw, out model.Event) bool {
+	if len(requested) == 0 || !isDependencyFulfillmentEvent(raw.Type) {
+		return true
+	}
+	return slices.Contains(requested, out.Type)
 }
 
 func (s *Server) handleReindex(w http.ResponseWriter, _ *http.Request) {

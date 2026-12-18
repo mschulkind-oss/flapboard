@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,14 @@ import (
 )
 
 func newPolicyTestServer(t *testing.T, trustProxy bool) (*httptest.Server, *Server, *hub.Hub) {
+	t.Helper()
+	ts, srv, h, _ := newPolicyTestServerIndexed(t, trustProxy)
+	return ts, srv, h
+}
+
+// newPolicyTestServerIndexed is newPolicyTestServer that also returns the index, so tests can seed
+// persisted events that predate the current publishers.
+func newPolicyTestServerIndexed(t *testing.T, trustProxy bool) (*httptest.Server, *Server, *hub.Hub, *index.Index) {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
@@ -79,7 +88,7 @@ func newPolicyTestServer(t *testing.T, trustProxy bool) (*httptest.Server, *Serv
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return ts, srv, h
+	return ts, srv, h, idx
 }
 
 func TestPolicyExplainAndAuthoritativePrincipals(t *testing.T) {
@@ -1775,5 +1784,260 @@ func TestReadGateDiscoverableProjectsAndTicketIDReadable(t *testing.T) {
 	broken.loadErr = true
 	if d := broken.discoverableProjects(); d == nil || len(d) != 0 {
 		t.Fatalf("loadErr discoverableProjects = %v, want empty non-nil", d)
+	}
+}
+
+func TestDependencyEventsFailClosedOnHiddenOrMissingBlocker(t *testing.T) {
+	_, srv, h := newPolicyTestServer(t, false)
+	dep, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "dependent", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket dep: %v", err)
+	}
+	hidden, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden blocker", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket hidden: %v", err)
+	}
+	alphaGate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+	hubGate := srv.newWebReadGateForRequest(bearerReq("tok-hub"))
+	for _, typ := range []string{"ticket.dependency_resolved", "ticket.all_dependencies_resolved", "ticket.dependency_declined", "ticket.dependency_unfulfilled"} {
+		hiddenEv := model.Event{Type: typ, Project: "alpha", TicketID: dep.ID, Payload: map[string]any{"blocker_id": hidden.ID}}
+		if srv.eventReadable(alphaGate, hiddenEv) {
+			t.Fatalf("%s with hidden blocker must not be readable by alpha", typ)
+		}
+		// A missing blocker fails closed even on an unscoped event for an unnarrowed caller.
+		missing := model.Event{Type: typ, Payload: map[string]any{}}
+		if srv.eventReadable(hubGate, missing) {
+			t.Fatalf("%s with missing blocker_id must fail closed", typ)
+		}
+		blank := model.Event{Type: typ, Payload: map[string]any{"blocker_id": "  "}}
+		if srv.eventReadable(hubGate, blank) {
+			t.Fatalf("%s with blank blocker_id must fail closed", typ)
+		}
+	}
+}
+
+func TestDependencyEventProjectionHidesSiblings(t *testing.T) {
+	_, srv, h := newPolicyTestServer(t, false)
+	dep, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "dependent", Kind: "task", Actor: "test"})
+	blocker, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "visible blocker", Kind: "task", Actor: "test"})
+	openSib, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "visible open sibling", Kind: "task", Actor: "test"})
+	hidden, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden sibling", Kind: "task", Actor: "test"})
+	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+	base := func(typ string, snapshot any, extra map[string]any) model.Event {
+		p := map[string]any{"blocker_id": blocker.ID, "blocker_display_id": blocker.DisplayID(), "blocker_status": "resolved", "all_resolved": true}
+		if snapshot != nil {
+			p["unfulfilled_blockers"] = snapshot
+		}
+		for k, v := range extra {
+			p[k] = v
+		}
+		return model.Event{Type: typ, Project: "alpha", TicketID: dep.ID, Payload: p}
+	}
+
+	// Hidden sibling only: visible scope is complete, so the event is all_dependencies_resolved.
+	out := gate.sanitizeEvent(base("ticket.dependency_resolved", []string{hidden.ID}, nil))
+	if out.Type != "ticket.all_dependencies_resolved" || out.Payload["all_resolved"] != true || out.Payload["scope"] != "visible_only" {
+		t.Fatalf("hidden-sibling projection = %s %+v", out.Type, out.Payload)
+	}
+	if _, ok := out.Payload["unfulfilled_blockers"]; ok {
+		t.Fatalf("unfulfilled_blockers leaked: %+v", out.Payload)
+	}
+	if strings.Contains(fmt.Sprint(out.Payload), hidden.ID) {
+		t.Fatalf("hidden sibling %s leaked: %+v", hidden.ID, out.Payload)
+	}
+
+	// Visible open sibling: must not be promoted.
+	out = gate.sanitizeEvent(base("ticket.all_dependencies_resolved", []string{openSib.ID, hidden.ID}, nil))
+	if out.Type != "ticket.dependency_resolved" || out.Payload["all_resolved"] != false {
+		t.Fatalf("visible open sibling was promoted: %s %+v", out.Type, out.Payload)
+	}
+
+	// Legacy pre-snapshot event: normalized, never promoted, no hidden sibling leaked.
+	out = gate.sanitizeEvent(base("ticket.all_dependencies_resolved", nil, nil))
+	if out.Type != "ticket.dependency_resolved" || out.Payload["snapshot_unavailable"] != true || out.Payload["scope"] != "visible_only" {
+		t.Fatalf("legacy projection = %s %+v", out.Type, out.Payload)
+	}
+	if _, ok := out.Payload["all_resolved"]; ok {
+		t.Fatalf("legacy all_resolved must be omitted: %+v", out.Payload)
+	}
+}
+
+// TestDependencyFulfillmentWireRedaction checks the bytes a restricted viewer receives on
+// /v1/events (live and ?type=-filtered replay) and /v1/attention when a hidden sibling is still open.
+func TestDependencyFulfillmentWireRedaction(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	blocker, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "wire visible blocker", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket blocker: %v", err)
+	}
+	hidden, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "wire hidden sibling", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket hidden: %v", err)
+	}
+	dep, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "wire dependent", Kind: "task", Actor: "test", DependsOn: []string{blocker.ID, hidden.ID}})
+	if err != nil {
+		t.Fatalf("CreateTicket dep: %v", err)
+	}
+	resolved := "resolved"
+	if _, err := h.UpdateTicket(blocker.ID, hub.UpdateTicketInput{Status: &resolved, Actor: "test"}); err != nil {
+		t.Fatalf("resolve blocker: %v", err)
+	}
+
+	alphaReplay := collectUntil(t, openEventStream(t, ts, "tok-alpha", "since=0&type=ticket.all_dependencies_resolved"), `"type":"ticket.all_dependencies_resolved"`)
+	if anyContains(alphaReplay, hidden.ID) || anyContains(alphaReplay, "unfulfilled_blockers") {
+		t.Fatalf("restricted replay leaked hidden sibling or snapshot: %+v", alphaReplay)
+	}
+	if !anyContains(alphaReplay, dep.ID) || !anyContains(alphaReplay, "all_dependencies_resolved") {
+		t.Fatalf("restricted replay should deliver all_dependencies_resolved for %s over visible blockers: %+v", dep.ID, alphaReplay)
+	}
+
+	code, body := getReadSurface(t, ts, "tok-alpha", "/v1/attention?for=alpha")
+	if code != http.StatusOK {
+		t.Fatalf("alpha attention = %d: %s", code, body)
+	}
+	if strings.Contains(body, hidden.ID) || strings.Contains(body, "unfulfilled_blockers") {
+		t.Fatalf("attention leaked hidden blocker or snapshot: %s", body)
+	}
+}
+
+// TestDependencyFulfillmentLiveWire checks live /v1/events and /v1/attention for a restricted viewer:
+// a hidden blocker's fulfillment is suppressed, a visible blocker with a hidden open sibling is
+// projected to all_dependencies_resolved, and neither the snapshot nor hidden IDs reach the wire.
+func TestDependencyFulfillmentLiveWire(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	blocker, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "live visible blocker", Kind: "task", Actor: "test"})
+	hiddenSib, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "live hidden sibling", Kind: "task", Actor: "test"})
+	hiddenBlocker, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "live hidden blocker", Kind: "task", Actor: "test"})
+	dep1, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "live dependent one", Kind: "task", Actor: "project:alpha/agent", DependsOn: []string{blocker.ID, hiddenSib.ID}})
+	dep2, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "live dependent two", Kind: "task", Actor: "test", DependsOn: []string{hiddenBlocker.ID}})
+	stream := openEventStream(t, ts, "tok-alpha", "")
+
+	resolved := "resolved"
+	if _, err := h.UpdateTicket(hiddenBlocker.ID, hub.UpdateTicketInput{Status: &resolved, Actor: "test"}); err != nil {
+		t.Fatalf("resolve hidden blocker: %v", err)
+	}
+	if _, err := h.UpdateTicket(blocker.ID, hub.UpdateTicketInput{Status: &resolved, Actor: "test"}); err != nil {
+		t.Fatalf("resolve blocker: %v", err)
+	}
+	got := collectUntil(t, stream, dep1.ID)
+	if anyContains(got, hiddenBlocker.ID) || anyContains(got, hiddenSib.ID) || anyContains(got, dep2.ID) {
+		t.Fatalf("live stream leaked hidden blocker, hidden sibling, or suppressed dependent: %+v", got)
+	}
+	if anyContains(got, "unfulfilled_blockers") {
+		t.Fatalf("live stream exposed unfulfilled_blockers: %+v", got)
+	}
+	var projected bool
+	for _, m := range got {
+		if strings.Contains(m.data, dep1.ID) && strings.Contains(m.data, `"type":"ticket.all_dependencies_resolved"`) && strings.Contains(m.data, `"all_resolved":true`) {
+			projected = true
+		}
+	}
+	if !projected {
+		t.Fatalf("live dependent did not receive projected all_dependencies_resolved: %+v", got)
+	}
+
+	code, body := getReadSurface(t, ts, "tok-alpha", "/v1/attention?for=alpha")
+	if code != http.StatusOK {
+		t.Fatalf("alpha attention = %d: %s", code, body)
+	}
+	if strings.Contains(body, hiddenSib.ID) || strings.Contains(body, hiddenBlocker.ID) || strings.Contains(body, "unfulfilled_blockers") {
+		t.Fatalf("attention leaked hidden blocker or snapshot: %s", body)
+	}
+}
+
+// TestDependencyLegacyReplayUnderTypeFilter checks that a persisted pre-snapshot
+// all_dependencies_resolved is never promoted on a ?type= replay and that its normalized form omits
+// the hidden sibling and the all_resolved flag.
+func TestDependencyLegacyReplayUnderTypeFilter(t *testing.T) {
+	ts, _, h, idx := newPolicyTestServerIndexed(t, false)
+	blocker, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "legacy blocker", Kind: "task", Actor: "test"})
+	openSib, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "legacy open sibling", Kind: "task", Actor: "test"})
+	hidden, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "legacy hidden sibling", Kind: "task", Actor: "test"})
+	dep, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "legacy dependent", Kind: "task", Actor: "test", DependsOn: []string{blocker.ID, openSib.ID, hidden.ID}})
+	if _, err := idx.AppendEvent(model.Event{
+		Type: "ticket.all_dependencies_resolved", Project: "alpha", TicketID: dep.ID,
+		Payload: map[string]any{"blocker_id": blocker.ID, "blocker_display_id": blocker.DisplayID(), "blocker_status": "resolved", "all_resolved": true},
+	}); err != nil {
+		t.Fatalf("AppendEvent legacy: %v", err)
+	}
+	resolved := "resolved"
+	if _, err := h.UpdateTicket(openSib.ID, hub.UpdateTicketInput{Status: &resolved, Actor: "test"}); err != nil {
+		t.Fatalf("resolve open sibling: %v", err)
+	}
+
+	legacy := collectUntil(t, openEventStream(t, ts, "tok-alpha", "since=0"), `"snapshot_unavailable":true`)
+	for _, m := range legacy {
+		if strings.Contains(m.data, "snapshot_unavailable") && strings.Contains(m.data, "all_resolved") {
+			t.Fatalf("legacy normalized event carried all_resolved: %s", m.data)
+		}
+		if strings.Contains(m.data, dep.ID) && strings.Contains(m.data, `"type":"ticket.all_dependencies_resolved"`) {
+			t.Fatalf("legacy event was promoted to all_dependencies_resolved: %s", m.data)
+		}
+	}
+	if anyContains(legacy, hidden.ID) || anyContains(legacy, "unfulfilled_blockers") {
+		t.Fatalf("legacy replay leaked hidden sibling or snapshot: %+v", legacy)
+	}
+	typed := collectUntil(t, openEventStream(t, ts, "tok-alpha", "since=0&type=ticket.dependency_resolved"), `"snapshot_unavailable":true`)
+	if anyContains(typed, hidden.ID) || anyContains(typed, "unfulfilled_blockers") {
+		t.Fatalf("type-filtered legacy replay leaked hidden sibling or snapshot: %+v", typed)
+	}
+}
+
+// TestDependencyEventsRedactUndiscoverableSubscribers checks that a status change's
+// lifecycle_subscribers list never names a project the restricted viewer cannot discover.
+func TestDependencyEventsRedactUndiscoverableSubscribers(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	blocker, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "subscribed blocker", Kind: "task", Actor: "test"})
+	if _, _, err := h.SetLifecycleSubscription(blocker.ID, "beta", []string{"started"}, "project:beta/agent"); err != nil {
+		t.Fatalf("SetLifecycleSubscription: %v", err)
+	}
+	inProgress := "in_progress"
+	if _, err := h.UpdateTicket(blocker.ID, hub.UpdateTicketInput{Status: &inProgress, Actor: "test"}); err != nil {
+		t.Fatalf("UpdateTicket: %v", err)
+	}
+	got := collectUntil(t, openEventStream(t, ts, "tok-alpha", "since=0&type=ticket.status_changed"), `"to":"in_progress"`)
+	if anyContains(got, "beta") {
+		t.Fatalf("status_changed leaked undiscoverable co-subscriber: %+v", got)
+	}
+}
+
+// TestDependencyMalformedEventsAgreeAcrossEventsAndAttention checks that a dependency event with a
+// readable blocker_id but a missing blocker_display_id or blocker_status is withheld from /v1/events
+// and cannot advance or create a /v1/attention item for the same viewer.
+func TestDependencyMalformedEventsAgreeAcrossEventsAndAttention(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	blocker, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "malformed visible blocker", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket blocker: %v", err)
+	}
+	dep, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "malformed dependent", Kind: "task", Actor: "test", DependsOn: []string{blocker.ID}})
+	if err != nil {
+		t.Fatalf("CreateTicket dep: %v", err)
+	}
+	_, before := getReadSurface(t, ts, "tok-alpha", "/v1/attention?for=alpha")
+	for _, payload := range []map[string]any{
+		{"blocker_id": blocker.ID, "blocker_status": "open"},
+		{"blocker_id": blocker.ID, "blocker_display_id": blocker.DisplayID()},
+	} {
+		if _, err := h.Index().AppendEvent(model.Event{Type: "ticket.dependency_unfulfilled", Project: "alpha", TicketID: dep.ID, Payload: payload}); err != nil {
+			t.Fatalf("AppendEvent: %v", err)
+		}
+	}
+	_, after := getReadSurface(t, ts, "tok-alpha", "/v1/attention?for=alpha")
+	if after != before {
+		t.Fatalf("malformed dependency events changed attention:\nbefore=%s\nafter=%s", before, after)
+	}
+	// A well-formed sentinel marks the end of the replay: nothing before it may be a dependency event.
+	if _, err := h.Index().AppendEvent(model.Event{Type: "ticket.dependency_unfulfilled", Project: "alpha", TicketID: dep.ID, Payload: map[string]any{"blocker_id": blocker.ID, "blocker_display_id": blocker.DisplayID(), "blocker_status": "sentinel"}}); err != nil {
+		t.Fatalf("AppendEvent sentinel: %v", err)
+	}
+	events := collectUntil(t, openEventStream(t, ts, "tok-alpha", "since=0&type=ticket.dependency_unfulfilled"), `"blocker_status":"sentinel"`)
+	for _, m := range events {
+		if strings.Contains(m.data, `"blocker_status":"sentinel"`) {
+			break
+		}
+		if strings.Contains(m.data, "dependency_unfulfilled") {
+			t.Fatalf("malformed dependency event leaked on /v1/events: %+v", events)
+		}
 	}
 }

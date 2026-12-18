@@ -1030,17 +1030,18 @@ func (g *readGate) sanitizeComment(c model.Comment) model.Comment {
 
 // eventPayloadRefs maps payload keys that carry references to the kind of reference they hold.
 var eventPayloadRefs = map[string]refKind{
-	"ticket_id":          refTicket,
-	"from_id":            refTicket,
-	"old_id":             refTicket,
-	"blocker_id":         refTicket,
-	"blocker_display_id": refTicket,
-	"depends_on":         refTicket,
-	"targets":            refProject,
-	"from_project":       refProject,
-	"old_project":        refProject,
-	"watchers":           refActor,
-	"acked_by":           refActor,
+	"ticket_id":             refTicket,
+	"from_id":               refTicket,
+	"old_id":                refTicket,
+	"blocker_id":            refTicket,
+	"blocker_display_id":    refTicket,
+	"depends_on":            refTicket,
+	"lifecycle_subscribers": refProject,
+	"targets":               refProject,
+	"from_project":          refProject,
+	"old_project":           refProject,
+	"watchers":              refActor,
+	"acked_by":              refActor,
 }
 
 // eventPayloadRefKind resolves the reference kind for a payload key on ev. Some keys are only
@@ -1075,6 +1076,16 @@ func eventPayloadRefKind(ev model.Event, key string) (refKind, bool) {
 // ticket's current state. Project-level events, and ticket events whose ticket no longer loads, require
 // discover and read on the event's project. Events with no project are delivered only to unnarrowed callers.
 func (s *Server) eventReadable(g *readGate, ev model.Event) bool {
+	// Fail closed before any early return: the triggering blocker must be present and readable.
+	if isDependencyFulfillmentEvent(ev.Type) {
+		blockerID, _ := ev.Payload["blocker_id"].(string)
+		blockerID = strings.TrimSpace(blockerID)
+		displayID, _ := ev.Payload["blocker_display_id"].(string)
+		blockerStatus, _ := ev.Payload["blocker_status"].(string)
+		if blockerID == "" || strings.TrimSpace(displayID) == "" || strings.TrimSpace(blockerStatus) == "" || !g.idReadable(blockerID) {
+			return false
+		}
+	}
 	if ev.Project == "" && ev.TicketID == "" {
 		return g.bound == nil
 	}
@@ -1106,7 +1117,76 @@ func (g *readGate) sanitizeEvent(ev model.Event) model.Event {
 			}
 		}
 	}
+	if isDependencyFulfillmentEvent(ev.Type) {
+		g.projectDependencyEvent(&out)
+	}
 	return out
+}
+
+// isDependencyFulfillmentEvent reports whether t is one of the ticket.dependency_* blocker events.
+func isDependencyFulfillmentEvent(t string) bool {
+	switch t {
+	case "ticket.dependency_resolved", "ticket.all_dependencies_resolved", "ticket.dependency_declined", "ticket.dependency_unfulfilled":
+		return true
+	}
+	return false
+}
+
+// nonNilStringList returns the entries of an unfulfilled_blockers payload value and whether the
+// value is a present, non-nil slice (an explicit [] counts; absent or nil does not).
+func nonNilStringList(v any) ([]string, bool) {
+	switch x := v.(type) {
+	case []string:
+		if x == nil {
+			return nil, false
+		}
+		return x, true
+	case []any:
+		if x == nil {
+			return nil, false
+		}
+		out := make([]string, 0, len(x))
+		for _, e := range x {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// projectDependencyEvent rewrites a dependency event over the gate's view of its blockers. It
+// operates on out, which must already be a copy. unfulfilled_blockers is never exposed.
+func (g *readGate) projectDependencyEvent(out *model.Event) {
+	if out.Payload == nil {
+		out.Payload = map[string]any{}
+	}
+	snapshot, ok := nonNilStringList(out.Payload["unfulfilled_blockers"])
+	delete(out.Payload, "unfulfilled_blockers")
+	switch out.Type {
+	case "ticket.dependency_resolved", "ticket.all_dependencies_resolved":
+		if ok {
+			visible := 0
+			for _, id := range snapshot {
+				// A blank entry is not provably readable, so it stays unresolved (fail closed).
+				if strings.TrimSpace(id) == "" || g.refReadable(refTicket, id) {
+					visible++
+				}
+			}
+			allResolved := visible == 0
+			out.Type = "ticket.dependency_resolved"
+			if allResolved {
+				out.Type = "ticket.all_dependencies_resolved"
+			}
+			out.Payload["all_resolved"] = allResolved
+		} else {
+			out.Type = "ticket.dependency_resolved"
+			delete(out.Payload, "all_resolved")
+			out.Payload["snapshot_unavailable"] = true
+		}
+	}
+	out.Payload["scope"] = "visible_only"
 }
 
 // sanitizePayloadRef returns a sanitized copy of one reference-bearing payload value and whether

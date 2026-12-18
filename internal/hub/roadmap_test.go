@@ -2063,3 +2063,77 @@ func TestPublishConfiguredMalformedAudienceIsInvalid(t *testing.T) {
 		t.Fatalf("unconfigured audience: err = %v, want store.ErrNotFound", err)
 	}
 }
+
+// TestRoadmapFulfillmentPublishesDependentEvents checks that a materialized roadmap blocker moving to
+// resolved publishes an enriched status_changed and exactly one all_dependencies_resolved on its
+// dependent, and that vanishing back to needs_info publishes dependency_unfulfilled without touching
+// the dependent's own status.
+func TestRoadmapFulfillmentPublishesDependentEvents(t *testing.T) {
+	h, _, idx := newTestRoadmapHub(t)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{Title: "Target", DocPath: "docs/target.md", Status: "open"},
+		{Title: "Blocker", DocPath: "docs/blocker.md", Status: "open"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	dep, err := h.UpdateTicket("alpha:docs/target.md", UpdateTicketInput{Actor: "test", AddDependsOn: []string{"docs/blocker.md"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := idx.GetRoadmapTicketBySourceRef("alpha", "docs/blocker.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	depStatus := dep.Status
+
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{Title: "Target", DocPath: "docs/target.md", Status: "open"},
+		{Title: "Blocker", DocPath: "docs/blocker.md", Status: "resolved"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var sawStatus bool
+	for _, ev := range depEvents(t, idx, blocker.ID) {
+		if ev.Type == "ticket.status_changed" && ev.Payload["to"] == "resolved" {
+			sawStatus = true
+			if ev.Payload["fulfillment"] == nil || ev.Payload["previous_fulfillment"] == nil || ev.Payload["transitions"] == nil {
+				t.Fatalf("roadmap status_changed not enriched: %+v", ev.Payload)
+			}
+		}
+	}
+	if !sawStatus {
+		t.Fatalf("roadmap resolve published no enriched status_changed")
+	}
+	var fulfilled int
+	for _, ev := range depEvents(t, idx, dep.ID) {
+		if ev.Type == "ticket.all_dependencies_resolved" && ev.Payload["blocker_id"] == blocker.ID {
+			fulfilled++
+			if ev.Payload["all_resolved"] != true {
+				t.Fatalf("all_dependencies_resolved all_resolved = %v", ev.Payload["all_resolved"])
+			}
+		}
+	}
+	if fulfilled != 1 {
+		t.Fatalf("want exactly one all_dependencies_resolved on dependent, got %d", fulfilled)
+	}
+	after, _, err := h.GetTicket(dep.ID, "")
+	if err != nil || after.Status != depStatus {
+		t.Fatalf("dependent status changed: before=%q after=%+v, %v", depStatus, after, err)
+	}
+
+	// Vanishing the blocker entry reopens it to needs_info: dependents see dependency_unfulfilled.
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{Title: "Target", DocPath: "docs/target.md", Status: "open"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var unfulfilled int
+	for _, ev := range depEvents(t, idx, dep.ID) {
+		if ev.Type == "ticket.dependency_unfulfilled" && ev.Payload["blocker_id"] == blocker.ID {
+			unfulfilled++
+		}
+	}
+	if unfulfilled != 1 {
+		t.Fatalf("want exactly one dependency_unfulfilled after vanish, got %d", unfulfilled)
+	}
+}

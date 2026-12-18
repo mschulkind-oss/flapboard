@@ -795,6 +795,7 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 			evType = "ticket.status_changed"
 			payload["from"] = oldStatus
 			payload["to"] = updated.Status
+			h.enrichStatusChangePayload(payload, updated, oldStatus, tk.Request)
 		}
 		watchers := dedupeStrings(append(updated.Watchers, "project:"+project))
 		ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
@@ -814,8 +815,8 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 			return err
 		}
 		h.bus.TryPub(ev, eventTopic)
-		if updated.Status != oldStatus && model.IsTerminalStatusForType(btype, updated.Status) && !model.IsTerminalStatusForType(btype, oldStatus) {
-			h.notifyDependentsUnblocked(updated, "system")
+		if updated.Status != oldStatus {
+			h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, tk.Request), model.DependencyFulfillment(updated), "system")
 		}
 	}
 
@@ -897,6 +898,15 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 		if oldStatus == updated.Status {
 			eventType = "ticket.updated"
 		}
+		vanishPayload := map[string]any{
+			"from":       oldStatus,
+			"to":         "needs_info",
+			"source_ref": rem.RepoKey,
+			"reason":     "vanished_key",
+		}
+		if eventType == "ticket.status_changed" {
+			h.enrichStatusChangePayload(vanishPayload, updated, oldStatus, tk.Request)
+		}
 		statusEv, err := h.index.UpsertTicketAndEvent(updated, model.Event{
 			Type:      eventType,
 			Project:   project,
@@ -908,17 +918,15 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 			Watchers:  watchers,
 			Targets:   []string{project},
 			SourceRef: updated.SourceRef,
-			Payload: map[string]any{
-				"from":       oldStatus,
-				"to":         "needs_info",
-				"source_ref": rem.RepoKey,
-				"reason":     "vanished_key",
-			},
+			Payload:   vanishPayload,
 		}, "")
 		if err != nil {
 			return err
 		}
 		h.bus.TryPub(statusEv, eventTopic)
+		if eventType == "ticket.status_changed" {
+			h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, tk.Request), model.DependencyFulfillment(updated), "system")
+		}
 
 		wakeEv, err := h.index.AppendEvent(model.Event{
 			Type:      "roadmap.key_vanished",

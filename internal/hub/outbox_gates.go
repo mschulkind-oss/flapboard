@@ -209,6 +209,8 @@ func (h *Hub) transitionLifecycle(ctx context.Context, ticketID string, event li
 	if err != nil {
 		return model.Ticket{}, err
 	}
+	oldStatus := existing.Status
+	oldReq := existing.Request
 	curState := lifecycle.State(existing.LifecycleState)
 	res, err := lifecycle.Step(ctx, curState, event, input, hubLifecycleHandlers{})
 	if err != nil {
@@ -262,6 +264,27 @@ func (h *Hub) transitionLifecycle(ctx context.Context, ticketID string, event li
 		return updated, fmt.Errorf("index ticket after disk write (run reindex): %w", err)
 	}
 	h.bus.TryPub(ev, eventTopic)
+	if updated.Status != oldStatus {
+		payload := map[string]any{"from": oldStatus, "to": updated.Status}
+		h.enrichStatusChangePayload(payload, updated, oldStatus, oldReq)
+		sev, serr := h.index.AppendEvent(model.Event{
+			Type:           "ticket.status_changed",
+			Project:        updated.Project,
+			TicketID:       updated.ID,
+			DisplayID:      updated.DisplayID(),
+			Status:         updated.Status,
+			Kind:           updated.Kind,
+			Actor:          actor,
+			LifecycleState: updated.LifecycleState,
+			Watchers:       updated.Watchers,
+			Topics:         updated.Topics,
+			Payload:        payload,
+		})
+		if serr == nil {
+			h.bus.TryPub(sev, eventTopic)
+		}
+		h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, oldReq), model.DependencyFulfillment(updated), actor)
+	}
 	return updated, nil
 }
 

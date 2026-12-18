@@ -936,6 +936,7 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 	}
 
 	oldStatus := existing.Status
+	oldReq := existing.Request
 	oldDraft := existing.Draft
 
 	mutate := func(t *model.Ticket) error {
@@ -1100,6 +1101,7 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		evType = "ticket.status_changed"
 		payload["from"] = oldStatus
 		payload["to"] = updated.Status
+		h.enrichStatusChangePayload(payload, updated, oldStatus, oldReq)
 	} else if watchersOnly {
 		evType = "ticket.watchers_changed"
 	}
@@ -1160,8 +1162,8 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 
 	// When a blocker ticket transitions to a terminal status, wake downstream dependent
 	// tickets' owning projects without requiring them to watch the blocker's noisy thread.
-	if updated.Status != oldStatus && model.IsTerminalStatusForType(btype, updated.Status) && !model.IsTerminalStatusForType(btype, oldStatus) {
-		h.notifyDependentsUnblocked(updated, in.Actor)
+	if updated.Status != oldStatus {
+		h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, oldReq), model.DependencyFulfillment(updated), in.Actor)
 	}
 
 	return updated, nil
@@ -1379,8 +1381,37 @@ func applyDependencyEdits(g *store.DependencyGraph, t *model.Ticket, addItems []
 	return nil
 }
 
-func (h *Hub) notifyDependentsUnblocked(blocker model.Ticket, actor string) {
-	deps, err := h.index.DependentTickets(blocker.ID)
+// enrichStatusChangePayload adds lifecycle transitions, fulfillment states, and the eligible
+// lifecycle subscribers of a ticket.status_changed event payload.
+func (h *Hub) enrichStatusChangePayload(payload map[string]any, updated model.Ticket, oldStatus string, oldReq *model.HumanRequest) {
+	fired := model.ClassifyLifecycleTransitions(oldStatus, updated.Status, oldReq, updated.Request)
+	if fired == nil {
+		fired = []string{}
+	}
+	oldFul := model.StatusFulfillment(oldStatus, oldReq)
+	newFul := model.DependencyFulfillment(updated)
+	payload["transitions"] = fired
+	payload["fulfillment"] = newFul
+	payload["previous_fulfillment"] = oldFul
+	if updated.Draft {
+		return
+	}
+	subs, err := h.index.LifecycleSubscribersForTransitions(updated.ID, fired, true)
+	if err == nil && len(subs) > 0 {
+		payload["lifecycle_subscribers"] = subs
+	}
+}
+
+// notifyDependentsFulfillmentChanged announces fulfillment changes of blocker to its direct,
+// non-terminal dependents. It never changes any dependent's status or dependency rows.
+func (h *Hub) notifyDependentsFulfillmentChanged(updated model.Ticket, oldFul, newFul, actor string) {
+	if oldFul == newFul {
+		return
+	}
+	if newFul != model.FulfillmentFulfilled && newFul != model.FulfillmentDeclined && oldFul != model.FulfillmentFulfilled {
+		return
+	}
+	deps, err := h.index.DependentTickets(updated.ID)
 	if err != nil || len(deps) == 0 {
 		return
 	}
@@ -1392,47 +1423,107 @@ func (h *Hub) notifyDependentsUnblocked(blocker model.Ticket, actor string) {
 		if model.IsTerminalStatusForType(depBType, dep.Status) {
 			continue
 		}
-		allResolved := true
-		for _, reqID := range dep.DependsOn {
-			reqTk, _, gerr := h.index.GetTicket(reqID)
-			if gerr != nil {
-				allResolved = false
-				break
-			}
-			reqBType := model.BoardTypeManaged
-			if proj, perr := h.store.GetProject(reqTk.Project); perr == nil {
-				reqBType = proj.EffectiveType()
-			}
-			if !model.IsTerminalStatusForType(reqBType, reqTk.Status) {
-				allResolved = false
-				break
-			}
+		var evType string
+		payload := map[string]any{
+			"blocker_id":           updated.ID,
+			"blocker_display_id":   updated.DisplayID(),
+			"blocker_status":       updated.Status,
+			"all_resolved":         false,
+			"fulfillment":          newFul,
+			"previous_fulfillment": oldFul,
 		}
-		evType := "ticket.dependency_resolved"
-		if allResolved {
-			evType = "ticket.all_dependencies_resolved"
+		switch {
+		case newFul == model.FulfillmentFulfilled:
+			unfulfilled := make([]string, 0)
+			edges, eerr := h.index.DependencyEdgesForTickets([]string{dep.ID})
+			if eerr != nil {
+				continue
+			}
+			for _, e := range edges {
+				if e.TicketID != dep.ID {
+					continue
+				}
+				bt, _, gerr := h.index.GetTicket(e.DependsOnID)
+				if gerr != nil || model.DependencyFulfillment(bt) != model.FulfillmentFulfilled {
+					if !slices.Contains(unfulfilled, e.DependsOnID) {
+						unfulfilled = append(unfulfilled, e.DependsOnID)
+					}
+				}
+			}
+			allResolved := len(unfulfilled) == 0
+			evType = "ticket.dependency_resolved"
+			if allResolved {
+				evType = "ticket.all_dependencies_resolved"
+			}
+			payload["all_resolved"] = allResolved
+			payload["unfulfilled_blockers"] = unfulfilled
+		case newFul == model.FulfillmentDeclined:
+			evType = "ticket.dependency_declined"
+		default:
+			evType = "ticket.dependency_unfulfilled"
 		}
 		depEv, aerr := h.index.AppendEvent(model.Event{
-			Type:      evType,
-			Project:   dep.Project,
-			TicketID:  dep.ID,
-			DisplayID: dep.DisplayID(),
-			Status:    dep.Status,
-			Kind:      dep.Kind,
-			Actor:     actor,
-			Watchers:  dep.Watchers,
-			Topics:    dep.Topics,
-			Payload: map[string]any{
-				"blocker_id":         blocker.ID,
-				"blocker_display_id": blocker.DisplayID(),
-				"blocker_status":     blocker.Status,
-				"all_resolved":       allResolved,
-			},
+			Type:           evType,
+			Project:        dep.Project,
+			TicketID:       dep.ID,
+			DisplayID:      dep.DisplayID(),
+			Status:         dep.Status,
+			Kind:           dep.Kind,
+			Actor:          actor,
+			LifecycleState: dep.LifecycleState,
+			Watchers:       dep.Watchers,
+			Topics:         dep.Topics,
+			Payload:        payload,
 		})
 		if aerr == nil {
 			h.bus.TryPub(depEv, eventTopic)
 		}
 	}
+}
+
+// SetLifecycleSubscription upserts a project's lifecycle subscription on a ticket. The canonical
+// sidecar is written before the SQLite index.
+func (h *Hub) SetLifecycleSubscription(ticketID, project string, transitions []string, principal string) (string, model.LifecycleSubscription, error) {
+	project = strings.ToLower(strings.TrimSpace(project))
+	if project == "" || project == model.InboxProject {
+		return "", model.LifecycleSubscription{}, fmt.Errorf("a subscribing project is required and cannot be %q", model.InboxProject)
+	}
+	if _, err := h.store.GetProject(project); err != nil {
+		return "", model.LifecycleSubscription{}, err
+	}
+	norm, err := model.NormalizeLifecycleTransitions(transitions)
+	if err != nil {
+		return "", model.LifecycleSubscription{}, err
+	}
+	id, sub, err := h.store.SetLifecycleSubscription(ticketID, model.LifecycleSubscription{
+		Project:     project,
+		Transitions: norm,
+		Subscriber:  strings.TrimSpace(principal),
+	})
+	if err != nil {
+		return "", model.LifecycleSubscription{}, err
+	}
+	if err := h.index.UpsertLifecycleSubscription(id, sub); err != nil {
+		return id, sub, fmt.Errorf("index lifecycle subscription after disk write (run reindex): %w", err)
+	}
+	return id, sub, nil
+}
+
+// RemoveLifecycleSubscription deletes a project's lifecycle subscription, canonical sidecar first.
+func (h *Hub) RemoveLifecycleSubscription(ticketID, project string) (string, bool, error) {
+	id, removed, err := h.store.RemoveLifecycleSubscription(ticketID, strings.ToLower(strings.TrimSpace(project)))
+	if err != nil {
+		return "", false, err
+	}
+	if err := h.index.DeleteLifecycleSubscription(id, strings.ToLower(strings.TrimSpace(project))); err != nil {
+		return id, removed, fmt.Errorf("index lifecycle subscription removal after disk write (run reindex): %w", err)
+	}
+	return id, removed, nil
+}
+
+// ListLifecycleSubscriptions returns the canonical ticket ID and its lifecycle subscriptions.
+func (h *Hub) ListLifecycleSubscriptions(ticketID string) (string, []model.LifecycleSubscription, error) {
+	return h.store.ListLifecycleSubscriptions(ticketID)
 }
 
 // AddComment appends a comment to canonical Markdown first, updates SQLite + FTS5, and publishes an event.
@@ -2054,6 +2145,23 @@ func (h *Hub) ExternalSummary() (model.ExternalSummary, error) {
 // ListAttention returns the persistent project-keyed attention queue for forProjects.
 // Every slug in forProjects must be an adopted project (or "inbox") to prevent silent typos.
 func (h *Hub) ListAttention(forProjects []string, includeResolved bool) ([]model.AttentionItem, error) {
+	return h.ListAttentionWithBlockerFilter(forProjects, includeResolved, nil)
+}
+
+// DependencyEdgesForTickets returns the dependency edges whose dependent is one of ids (policy-unfiltered;
+// callers must redact).
+func (h *Hub) DependencyEdgesForTickets(ids []string) ([]index.IndexedDependencyEdge, error) {
+	return h.index.DependencyEdgesForTickets(ids)
+}
+
+// TicketsByIDs returns the indexed tickets for ids keyed by canonical ID (policy-unfiltered).
+func (h *Hub) TicketsByIDs(ids []string) (map[string]model.Ticket, error) {
+	return h.index.TicketsByIDs(ids)
+}
+
+// ListAttentionWithBlockerFilter validates adopted projects, then computes attention with hidden
+// blockers excluded via visibleBlocker (a nil func permits all).
+func (h *Hub) ListAttentionWithBlockerFilter(forProjects []string, includeResolved bool, visibleBlocker func(string) bool) ([]model.AttentionItem, error) {
 	if len(forProjects) == 0 {
 		return nil, fmt.Errorf("at least one project is required")
 	}
@@ -2076,7 +2184,7 @@ func (h *Hub) ListAttention(forProjects []string, includeResolved bool) ([]model
 	if len(cleaned) == 0 {
 		return nil, fmt.Errorf("at least one project is required")
 	}
-	return h.index.ListAttention(cleaned, includeResolved)
+	return h.index.ListAttentionWithBlockerFilter(cleaned, includeResolved, visibleBlocker)
 }
 
 // AckTicket records a monotonic acknowledgement watermark for actor's canonical project on ticket id.
@@ -2600,6 +2708,8 @@ func (h *Hub) UpstreamTicket(ctx context.Context, ticketID string, in UpstreamTi
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
 	}
+	oldStatus := existing.Status
+	oldReq := existing.Request
 	if existing.ExternalRef != nil {
 		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: ticket %s already linked to %s", ErrUpstreamConflict, existing.ID, existing.ExternalRef.Key)
 	}
@@ -2718,6 +2828,27 @@ func (h *Hub) UpstreamTicket(ctx context.Context, ticketID string, in UpstreamTi
 		return updated, auditComment, fmt.Errorf("index upstreamed ticket after disk write (run reindex): %w", err)
 	}
 	h.bus.TryPub(ev, eventTopic)
+	if updated.Status != oldStatus {
+		payload := map[string]any{"from": oldStatus, "to": updated.Status}
+		h.enrichStatusChangePayload(payload, updated, oldStatus, oldReq)
+		sev, serr := h.index.AppendEvent(model.Event{
+			Type:           "ticket.status_changed",
+			Project:        updated.Project,
+			TicketID:       updated.ID,
+			DisplayID:      updated.DisplayID(),
+			Status:         updated.Status,
+			Kind:           updated.Kind,
+			Actor:          approvedBy,
+			LifecycleState: updated.LifecycleState,
+			Watchers:       updated.Watchers,
+			Topics:         updated.Topics,
+			Payload:        payload,
+		})
+		if serr == nil {
+			h.bus.TryPub(sev, eventTopic)
+		}
+		h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, oldReq), model.DependencyFulfillment(updated), approvedBy)
+	}
 	return updated, auditComment, nil
 }
 

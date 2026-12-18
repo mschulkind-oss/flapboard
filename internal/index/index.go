@@ -2580,159 +2580,7 @@ func attentionTicketsQuery(projs []string, topicsByProject map[string][]string, 
 // ListAttention computes the persistent project-keyed attention queue for forProjects.
 // Every item is derived purely from canonical ticket & comment data so reindex is lossless.
 func (idx *Index) ListAttention(forProjects []string, includeResolved bool) ([]model.AttentionItem, error) {
-	// Normalize and deduplicate requested duty projects.
-	seenProj := make(map[string]bool, len(forProjects))
-	projs := make([]string, 0, len(forProjects))
-	for _, p := range forProjects {
-		p = strings.ToLower(strings.TrimSpace(p))
-		if p != "" && !seenProj[p] {
-			seenProj[p] = true
-			projs = append(projs, p)
-		}
-	}
-	if len(projs) == 0 {
-		return nil, nil
-	}
-
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-
-	// Load subscribed topics per project for cross-project topic fan-out.
-	topicsByProject := make(map[string][]string, len(projs))
-	pRows, err := idx.db.Query(`SELECT slug, topics_json FROM projects`)
-	if err == nil {
-		for pRows.Next() {
-			var slug, tj string
-			if err := pRows.Scan(&slug, &tj); err == nil && tj != "" && tj != "[]" && tj != "null" {
-				var ts []string
-				if json.Unmarshal([]byte(tj), &ts) == nil && len(ts) > 0 {
-					topicsByProject[strings.ToLower(slug)] = ts
-				}
-			}
-		}
-		_ = pRows.Close()
-	}
-
-	q, qargs := attentionTicketsQuery(projs, topicsByProject, includeResolved)
-	rows, err := idx.db.Query(q, qargs...)
-	if err != nil {
-		return nil, fmt.Errorf("list attention tickets: %w", err)
-	}
-	var tickets []model.Ticket
-	for rows.Next() {
-		t, err := scanTicket(rows)
-		if err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		tickets = append(tickets, t)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	_ = rows.Close()
-
-	candidateIDs := make([]string, len(tickets))
-	for i, t := range tickets {
-		candidateIDs[i] = t.ID
-	}
-
-	// Load comments only for candidate tickets.
-	commentsByTicket := make(map[string][]model.Comment)
-	for _, chunk := range chunkStrings(candidateIDs, sqlInChunk) {
-		cRows, err := idx.db.Query(`
-			SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
-			       visibility, external_state, external_id, external_url, approved_by,
-			       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json
-			FROM comments WHERE ticket_id IN (`+placeholders(len(chunk))+`) ORDER BY created_at ASC, id ASC`, stringArgs(chunk)...)
-		if err != nil {
-			return nil, fmt.Errorf("list attention comments: %w", err)
-		}
-		cs, err := scanComments(cRows)
-		_ = cRows.Close()
-		if err != nil {
-			return nil, err
-		}
-		for _, c := range cs {
-			commentsByTicket[c.TicketID] = append(commentsByTicket[c.TicketID], c)
-		}
-	}
-
-	// Load latest event seq per candidate ticket so callers can filter with after_seq.
-	latestSeqByTicket := make(map[string]int64)
-	for _, chunk := range chunkStrings(candidateIDs, sqlInChunk) {
-		sRows, err := idx.db.Query(`SELECT ticket_id, MAX(seq) FROM events WHERE ticket_id IN (`+placeholders(len(chunk))+`) GROUP BY ticket_id`, stringArgs(chunk)...)
-		if err != nil {
-			continue
-		}
-		for sRows.Next() {
-			var tid string
-			var maxSeq int64
-			if err := sRows.Scan(&tid, &maxSeq); err == nil {
-				latestSeqByTicket[tid] = maxSeq
-			}
-		}
-		_ = sRows.Close()
-	}
-
-	// Load dependency blocker status/updated_at for candidate tickets' blockers only.
-	blockerInfo := make(map[string]blockerStatus)
-	for _, chunk := range chunkStrings(candidateIDs, sqlInChunk) {
-		bRows, berr := idx.db.Query(`
-			SELECT DISTINCT b.id, b.status, b.updated_at
-			FROM ticket_dependencies d
-			JOIN tickets b ON b.id = d.depends_on_id
-			WHERE d.ticket_id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
-		if berr != nil {
-			continue
-		}
-		for bRows.Next() {
-			var bid, bstatus, bts string
-			if err := bRows.Scan(&bid, &bstatus, &bts); err == nil {
-				ts, _ := time.Parse(time.RFC3339, bts)
-				blockerInfo[bid] = blockerStatus{Status: bstatus, UpdatedAt: ts}
-			}
-		}
-		_ = bRows.Close()
-	}
-
-	var out []model.AttentionItem
-	for _, t := range tickets {
-		comments := commentsByTicket[t.ID]
-		for _, p := range projs {
-			if item, ok := evaluateTicketAttention(t, comments, p, topicsByProject[p], blockerInfo, includeResolved); ok {
-				item.LatestSeq = latestSeqByTicket[t.ID]
-				out = append(out, item)
-			}
-		}
-	}
-
-	reasonRank := func(r string) int {
-		switch r {
-		case "needs_info_waiting":
-			return 0
-		case "targeted_comment", "targeted_ticket", "all_dependencies_resolved", "dependency_resolved":
-			return 1
-		case "incoming_open":
-			return 2
-		case "watched_new_ticket", "topic_ticket":
-			return 3
-		default:
-			return 4
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		ri, rj := reasonRank(out[i].Reason), reasonRank(out[j].Reason)
-		if ri != rj {
-			return ri < rj
-		}
-		if !out[i].WaitingSince.Equal(out[j].WaitingSince) {
-			return out[i].WaitingSince.Before(out[j].WaitingSince)
-		}
-		return out[i].TicketID < out[j].TicketID
-	})
-	return out, nil
+	return idx.ListAttentionWithBlockerFilter(forProjects, includeResolved, nil)
 }
 
 // SubscribedTopics returns the deduplicated union of topics subscribed by the given projects.
@@ -4475,9 +4323,16 @@ type blockerAttentionInputs struct {
 	topicsByProject   map[string][]string
 	commentsByTicket  map[string][]model.Comment
 	latestSeqByTicket map[string]int64
+	depSeqsByTicket   map[string][]attnDepSeq
 	blockersByTicket  map[string][]attnBlockerRow
 	subsByTicket      map[string]map[string]model.LifecycleSubscription
 	eventsByTicket    map[string][]attnEvent
+}
+
+// attnDepSeq is one blocker-scoped dependency event: its seq and the blocker it names.
+type attnDepSeq struct {
+	Seq       int64
+	BlockerID string
 }
 
 // loadBlockerAttentionInputs reads all attention inputs under the index read lock and returns without holding it.
@@ -4558,6 +4413,7 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 
 	commentsByTicket := make(map[string][]model.Comment)
 	latestSeqByTicket := make(map[string]int64)
+	depSeqsByTicket := make(map[string][]attnDepSeq)
 	blockersByTicket := make(map[string][]attnBlockerRow)
 	subsByTicket := make(map[string]map[string]model.LifecycleSubscription)
 	eventsByTicket := make(map[string][]attnEvent)
@@ -4579,7 +4435,7 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 			commentsByTicket[c.TicketID] = append(commentsByTicket[c.TicketID], c)
 		}
 
-		sRows, err := idx.db.Query(`SELECT ticket_id, MAX(seq) FROM events WHERE ticket_id IN (`+placeholders(len(chunk))+`) GROUP BY ticket_id`, stringArgs(chunk)...)
+		sRows, err := idx.db.Query(`SELECT ticket_id, MAX(seq) FROM events WHERE ticket_id IN (`+placeholders(len(chunk))+`) AND type NOT IN ('ticket.dependency_resolved', 'ticket.all_dependencies_resolved', 'ticket.dependency_declined', 'ticket.dependency_unfulfilled') GROUP BY ticket_id`, stringArgs(chunk)...)
 		if err != nil {
 			return zero, fmt.Errorf("list attention seq: %w", err)
 		}
@@ -4591,6 +4447,34 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 			}
 		}
 		_ = sRows.Close()
+
+		dRows, err := idx.db.Query(`SELECT ticket_id, seq, COALESCE(payload_json, '') FROM events WHERE ticket_id IN (`+placeholders(len(chunk))+`) AND type IN ('ticket.dependency_resolved', 'ticket.all_dependencies_resolved', 'ticket.dependency_declined', 'ticket.dependency_unfulfilled')`, stringArgs(chunk)...)
+		if err != nil {
+			return zero, fmt.Errorf("list attention dependency seq: %w", err)
+		}
+		for dRows.Next() {
+			var tid, pj string
+			var seq int64
+			if err := dRows.Scan(&tid, &seq, &pj); err != nil {
+				_ = dRows.Close()
+				return zero, err
+			}
+			var payload map[string]any
+			_ = json.Unmarshal([]byte(pj), &payload)
+			bid, _ := payload["blocker_id"].(string)
+			if strings.TrimSpace(bid) == "" {
+				continue
+			}
+			// Same required-field contract as server eventReadable: malformed events are never readable, so they must not advance the watermark.
+			if dispID, _ := payload["blocker_display_id"].(string); strings.TrimSpace(dispID) == "" {
+				continue
+			}
+			if st, _ := payload["blocker_status"].(string); strings.TrimSpace(st) == "" {
+				continue
+			}
+			depSeqsByTicket[tid] = append(depSeqsByTicket[tid], attnDepSeq{Seq: seq, BlockerID: strings.TrimSpace(bid)})
+		}
+		_ = dRows.Close()
 
 		// Dependency rows keep visibility filtering before any fulfillment decision.
 		bRows, err := idx.db.Query(`
@@ -4688,6 +4572,7 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 		topicsByProject:   topicsByProject,
 		commentsByTicket:  commentsByTicket,
 		latestSeqByTicket: latestSeqByTicket,
+		depSeqsByTicket:   depSeqsByTicket,
 		blockersByTicket:  blockersByTicket,
 		subsByTicket:      subsByTicket,
 		eventsByTicket:    eventsByTicket,
@@ -4695,6 +4580,21 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 }
 
 // evaluateBlockerAttention runs the attention classifier over loaded inputs. It holds no index lock.
+// visibleWatermark is the newest event seq a viewer can see on a ticket: hidden-blocker dependency
+// events are suppressed on SSE, so they must not move the attention cursor. A missing blocker fails closed.
+func visibleWatermark(base int64, deps []attnDepSeq, visibleBlocker func(string) bool) int64 {
+	latest := base
+	for _, d := range deps {
+		if visibleBlocker != nil && (d.BlockerID == "" || !visibleBlocker(d.BlockerID)) {
+			continue
+		}
+		if d.Seq > latest {
+			latest = d.Seq
+		}
+	}
+	return latest
+}
+
 func evaluateBlockerAttention(in blockerAttentionInputs, projs []string, includeResolved bool, visibleBlocker func(string) bool) []model.AttentionItem {
 	tickets := in.tickets
 	topicsByProject := in.topicsByProject
@@ -4713,7 +4613,7 @@ func evaluateBlockerAttention(in blockerAttentionInputs, projs []string, include
 		blockers := visibleBlockerRows(blockersByTicket[t.ID], visibleBlocker)
 		events := eventsByTicket[t.ID]
 		for _, p := range projs {
-			if item, ok := blockerAwareAttention(t, comments, p, topicsByProject[p], blockers, events, subsByTicket[t.ID][p], visibleBlocker, includeResolved, latestSeqByTicket[t.ID]); ok {
+			if item, ok := blockerAwareAttention(t, comments, p, topicsByProject[p], blockers, events, subsByTicket[t.ID][p], visibleBlocker, includeResolved, visibleWatermark(latestSeqByTicket[t.ID], in.depSeqsByTicket[t.ID], visibleBlocker)); ok {
 				out = append(out, item)
 			}
 		}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/lifecycle"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
@@ -3880,5 +3881,517 @@ func TestDependencyDeclarationLifecycleAcrossMovesAndAliases(t *testing.T) {
 	}
 	if d := raw.DependencyDeclarations[0]; d.Principal != "tok:carol" || d.Actor != "project:sysadmin/agent" {
 		t.Fatalf("re-add kept stale attribution: %+v", d)
+	}
+}
+
+// A close that is not a fulfillment (open->closed) must not announce dependency fulfillment,
+// and the dependent keeps its status (no downstream status change).
+func TestDependencyFulfillmentNotAnnouncedOnPlainClose(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	for _, slug := range []string{"sysadmin", "dotfiles"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, Actor: "project:" + slug + "/agent"}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+	b, _, err := h.CreateTicket(CreateTicketInput{Project: "sysadmin", Kind: "task", Title: "Blocker", Actor: "project:sysadmin/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket blocker: %v", err)
+	}
+	dep, _, err := h.CreateTicket(CreateTicketInput{Project: "dotfiles", Kind: "task", Title: "Dependent", DependsOn: []string{b.ID}, Actor: "project:dotfiles/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket dep: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub, err := h.Subscribe(ctx, index.EventFilter{ForProjects: []string{"dotfiles"}}, "", 0, false)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Cancel()
+
+	closed := "closed"
+	if _, err := h.UpdateTicket(b.ID, UpdateTicketInput{Status: &closed, Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("close blocker: %v", err)
+	}
+	after, _, err := h.GetTicket(dep.ID, "")
+	if err != nil || after.Status != dep.Status {
+		t.Fatalf("dependent status changed: before=%q after=%q err=%v", dep.Status, after.Status, err)
+	}
+	deadline := time.After(300 * time.Millisecond)
+	for {
+		select {
+		case ev := <-sub.Live:
+			if ev.TicketID == dep.ID && (ev.Type == "ticket.dependency_resolved" || ev.Type == "ticket.all_dependencies_resolved") {
+				t.Fatalf("plain close announced fulfillment: %s %+v", ev.Type, ev.Payload)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+// A hidden blocker's decline must not move the dependent's attention watermark, because the viewer
+// never receives that dependency event on SSE.
+func TestAttentionWatermarkIgnoresHiddenBlockerEvents(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	for _, slug := range []string{"sysadmin", "dotfiles"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, Actor: "project:" + slug + "/agent"}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+	b, _, err := h.CreateTicket(CreateTicketInput{Project: "sysadmin", Kind: "task", Title: "Hidden blocker", Actor: "project:sysadmin/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket blocker: %v", err)
+	}
+	dep, _, err := h.CreateTicket(CreateTicketInput{Project: "dotfiles", Kind: "task", Title: "Dependent", DependsOn: []string{b.ID}, Actor: "project:dotfiles/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket dep: %v", err)
+	}
+	hidden := func(id string) bool { return id != b.ID }
+	seqOf := func() int64 {
+		items, err := h.ListAttentionWithBlockerFilter([]string{"dotfiles"}, true, hidden)
+		if err != nil {
+			t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+		}
+		for _, it := range items {
+			if it.TicketID == dep.ID {
+				return it.LatestSeq
+			}
+		}
+		t.Fatalf("no attention item for dependent %s in %+v", dep.ID, items)
+		return 0
+	}
+	before := seqOf()
+	declined := "wontfix"
+	if _, err := h.UpdateTicket(b.ID, UpdateTicketInput{Status: &declined, Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("decline blocker: %v", err)
+	}
+	if after := seqOf(); after != before {
+		t.Fatalf("hidden blocker decline moved attention watermark: before=%d after=%d", before, after)
+	}
+}
+
+// Fulfilling the last outstanding prerequisite emits ticket.all_dependencies_resolved with an explicit
+// empty snapshot; while a sibling is still open the event is ticket.dependency_resolved listing it.
+// Declining a prerequisite emits ticket.dependency_declined and never changes the dependent.
+func TestDependencyFulfillmentSnapshotAndDecline(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	for _, slug := range []string{"sysadmin", "dotfiles"} {
+		if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: slug, Actor: "project:" + slug + "/agent"}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+	b1, _, err := h.CreateTicket(CreateTicketInput{Project: "sysadmin", Kind: "task", Title: "First", Actor: "project:sysadmin/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket b1: %v", err)
+	}
+	b2, _, err := h.CreateTicket(CreateTicketInput{Project: "sysadmin", Kind: "task", Title: "Second", Actor: "project:sysadmin/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket b2: %v", err)
+	}
+	dep, _, err := h.CreateTicket(CreateTicketInput{Project: "dotfiles", Kind: "task", Title: "Dependent", DependsOn: []string{b1.ID, b2.ID}, Actor: "project:dotfiles/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket dep: %v", err)
+	}
+	resolved := "resolved"
+	if _, err := h.UpdateTicket(b1.ID, UpdateTicketInput{Status: &resolved, Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("resolve b1: %v", err)
+	}
+	if _, err := h.UpdateTicket(b2.ID, UpdateTicketInput{Status: &resolved, Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("resolve b2: %v", err)
+	}
+	after, _, err := h.GetTicket(dep.ID, "")
+	if err != nil || after.Status != dep.Status {
+		t.Fatalf("dependent status changed: before=%q after=%q err=%v", dep.Status, after.Status, err)
+	}
+	var got []model.Event
+	all := depEvents(t, idx, dep.ID)
+	for _, ev := range all {
+		if strings.HasPrefix(ev.Type, "ticket.dependency_") || ev.Type == "ticket.all_dependencies_resolved" {
+			got = append(got, ev)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("want 2 fulfillment events, got %d: %+v", len(got), got)
+	}
+	if got[0].Type != "ticket.dependency_resolved" || got[0].Payload["blocker_id"] != b1.ID {
+		t.Fatalf("first event = %s %+v, want dependency_resolved for b1", got[0].Type, got[0].Payload)
+	}
+	if u := snapshotIDs(got[0].Payload["unfulfilled_blockers"]); len(u) != 1 || u[0] != b2.ID {
+		t.Fatalf("first unfulfilled_blockers = %#v, want [%s]", got[0].Payload["unfulfilled_blockers"], b2.ID)
+	}
+	if got[1].Type != "ticket.all_dependencies_resolved" || got[1].Payload["blocker_id"] != b2.ID {
+		t.Fatalf("second event = %s %+v, want all_dependencies_resolved for b2", got[1].Type, got[1].Payload)
+	}
+	if u, ok := got[1].Payload["unfulfilled_blockers"].([]any); !ok || u == nil || len(u) != 0 {
+		t.Fatalf("second unfulfilled_blockers = %#v, want explicit empty slice", got[1].Payload["unfulfilled_blockers"])
+	}
+
+	wontfix := "wontfix"
+	if _, err := h.UpdateTicket(b1.ID, UpdateTicketInput{Status: &wontfix, Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("decline b1: %v", err)
+	}
+	all = depEvents(t, idx, dep.ID)
+	last := all[len(all)-1]
+	if last.Type != "ticket.dependency_declined" || last.Payload["blocker_id"] != b1.ID {
+		t.Fatalf("decline event = %s %+v, want ticket.dependency_declined for b1", last.Type, last.Payload)
+	}
+	if after, _, err := h.GetTicket(dep.ID, ""); err != nil || after.Status != dep.Status {
+		t.Fatalf("decline changed dependent status: before=%q after=%q err=%v", dep.Status, after.Status, err)
+	}
+}
+
+// depEvents returns every event recorded on ticketID, oldest first.
+func depEvents(t *testing.T, idx *index.Index, ticketID string) []model.Event {
+	t.Helper()
+	evs, err := idx.EventsSince(0, index.EventFilter{})
+	if err != nil {
+		t.Fatalf("EventsSince: %v", err)
+	}
+	var out []model.Event
+	for _, ev := range evs {
+		if ev.TicketID == ticketID {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// snapshotIDs reads an unfulfilled_blockers payload value in either in-memory or JSON-decoded form.
+func snapshotIDs(v any) []string {
+	var out []string
+	switch x := v.(type) {
+	case []string:
+		out = x
+	case []any:
+		for _, e := range x {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func TestStatusChangedCarriesFulfillmentOnUpdate(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "sysadmin", Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	b, _, err := h.CreateTicket(CreateTicketInput{Project: "sysadmin", Kind: "task", Title: "Blocker", Actor: "project:sysadmin/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	ip := "in_progress"
+	if _, err := h.UpdateTicket(b.ID, UpdateTicketInput{Status: &ip, Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("UpdateTicket: %v", err)
+	}
+	var found bool
+	for _, ev := range depEvents(t, idx, b.ID) {
+		if ev.Type != "ticket.status_changed" {
+			continue
+		}
+		found = true
+		if _, ok := ev.Payload["transitions"]; !ok {
+			t.Fatalf("status_changed missing transitions: %+v", ev.Payload)
+		}
+		if ev.Payload["fulfillment"] == nil || ev.Payload["previous_fulfillment"] == nil {
+			t.Fatalf("status_changed missing fulfillment fields: %+v", ev.Payload)
+		}
+	}
+	if !found {
+		t.Fatalf("no ticket.status_changed recorded for %s", b.ID)
+	}
+}
+
+// TestDeclineQuarantinedPublishesFulfillmentDecline checks that declining a quarantined blocker
+// publishes an enriched ticket.status_changed on the blocker and exactly one dependency_declined
+// on its direct dependent, without changing the dependent's status.
+func TestDeclineQuarantinedPublishesFulfillmentDecline(t *testing.T) {
+	h := newPRTestHub(t)
+	blocker, _, _, err := h.UpsertExternalTicket(ExternalTicketInput{
+		Project:        "alpha",
+		Actor:          "github-sync",
+		Kind:           "pr",
+		Title:          "quarantined blocker",
+		LifecycleState: string(lifecycle.StateQuarantined),
+		Ref: model.ExternalRef{
+			Adapter:   "github",
+			Kind:      "pr",
+			Key:       "acme/repo#9",
+			State:     "open",
+			Direction: "incoming",
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket: %v", err)
+	}
+	dep, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Kind: "task", Title: "dependent", DependsOn: []string{blocker.ID}, Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket dep: %v", err)
+	}
+	before, _, _ := h.GetTicket(dep.ID, "")
+	if _, err := h.DeclineQuarantinedTicket(context.Background(), blocker.ID, "human:matt", "no", ""); err != nil {
+		t.Fatalf("DeclineQuarantinedTicket: %v", err)
+	}
+	after, _, _ := h.GetTicket(dep.ID, "")
+	if after.Status != before.Status {
+		t.Fatalf("decline changed dependent status: before=%q after=%q", before.Status, after.Status)
+	}
+	var sawStatus bool
+	for _, ev := range depEvents(t, h.index, blocker.ID) {
+		if ev.Type == "ticket.status_changed" {
+			sawStatus = true
+			if ev.Payload["fulfillment"] == nil || ev.Payload["previous_fulfillment"] == nil || ev.Payload["transitions"] == nil {
+				t.Fatalf("decline status_changed not enriched: %+v", ev.Payload)
+			}
+		}
+	}
+	if !sawStatus {
+		t.Fatalf("decline published no ticket.status_changed for %s", blocker.ID)
+	}
+	var declined int
+	for _, ev := range depEvents(t, h.index, dep.ID) {
+		if ev.Type == "ticket.dependency_declined" && ev.Payload["blocker_id"] == blocker.ID {
+			declined++
+		}
+		if ev.Type == "ticket.dependency_resolved" || ev.Type == "ticket.all_dependencies_resolved" {
+			t.Fatalf("decline announced fulfillment: %+v", ev)
+		}
+	}
+	if declined != 1 {
+		t.Fatalf("want exactly one dependency_declined on dependent, got %d", declined)
+	}
+}
+
+// TestUpstreamTicketPublishesNoFulfillment checks that upstreaming an open blocker publishes an
+// enriched ticket.status_changed on the blocker, but no fulfillment event on its dependent, and
+// leaves the dependent's status unchanged.
+func TestUpstreamTicketPublishesNoFulfillment(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "pi", Type: model.BoardTypeExternal, Repo: "owner/pi", Actor: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	blocker, _, err := h.CreateTicket(CreateTicketInput{Project: "pi", Kind: "bug", Title: "Crash", Actor: "project:tillr/agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep, _, err := h.CreateTicket(CreateTicketInput{Project: "pi", Kind: "task", Title: "dependent", DependsOn: []string{blocker.ID}, Actor: "project:tillr/agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetIssueCreator(CreateIssueFunc(func(ctx context.Context, repo, title, body string) (IssueResult, error) {
+		return IssueResult{Number: 7, URL: fmt.Sprintf("https://github.com/%s/issues/7", repo), Key: repo + "#7"}, nil
+	}))
+	h.SetConfig(&config.Config{
+		StoreDir:       cfg.StoreDir,
+		DBPath:         cfg.DBPath,
+		GitHubUpstream: config.GitHubUpstreamConfig{Sidings: []string{"pi"}},
+	})
+	before, _, _ := h.GetTicket(dep.ID, "")
+	if _, _, err := h.UpstreamTicket(context.Background(), blocker.ID, UpstreamTicketInput{ApprovedBy: "human:matt"}); err != nil {
+		t.Fatalf("UpstreamTicket: %v", err)
+	}
+	after, _, _ := h.GetTicket(dep.ID, "")
+	if after.Status != before.Status {
+		t.Fatalf("upstream changed dependent status: before=%q after=%q", before.Status, after.Status)
+	}
+	var sawStatus bool
+	for _, ev := range depEvents(t, idx, blocker.ID) {
+		if ev.Type == "ticket.status_changed" && ev.Payload["to"] == "upstreamed" {
+			sawStatus = true
+			if ev.Payload["fulfillment"] == nil || ev.Payload["previous_fulfillment"] == nil || ev.Payload["transitions"] == nil {
+				t.Fatalf("upstream status_changed not enriched: %+v", ev.Payload)
+			}
+		}
+	}
+	if !sawStatus {
+		t.Fatalf("upstream published no enriched status_changed")
+	}
+	for _, ev := range depEvents(t, idx, dep.ID) {
+		if ev.Type == "ticket.dependency_resolved" || ev.Type == "ticket.all_dependencies_resolved" {
+			t.Fatalf("upstream announced fulfillment: %+v", ev)
+		}
+	}
+}
+
+// TestDeclineBuildPublishesFulfillmentDecline checks the DeclineBuildTicket path (via transitionLifecycle):
+// the enriched status_changed and the dependency_declined on the direct dependent carry the ticket's
+// own lifecycle state, and the dependent's status is unchanged.
+func TestDeclineBuildPublishesFulfillmentDecline(t *testing.T) {
+	h := newPRTestHub(t)
+	blocker, _, _, err := h.UpsertExternalTicket(ExternalTicketInput{
+		Project:        "alpha",
+		Actor:          "github-sync",
+		Kind:           "pr",
+		Title:          "build-gated blocker",
+		LifecycleState: string(lifecycle.StateAwaitingBuildApproval),
+		Ref: model.ExternalRef{
+			Adapter:   "github",
+			Kind:      "pr",
+			Key:       "acme/repo#21",
+			State:     "open",
+			Direction: "incoming",
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket: %v", err)
+	}
+	dep, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Kind: "task", Title: "dependent", DependsOn: []string{blocker.ID}, Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket dep: %v", err)
+	}
+	before, _, _ := h.GetTicket(dep.ID, "")
+	if _, err := h.DeclineBuildTicket(context.Background(), blocker.ID, "human:matt", "no", ""); err != nil {
+		t.Fatalf("DeclineBuildTicket: %v", err)
+	}
+	after, _, _ := h.GetTicket(dep.ID, "")
+	if after.Status != before.Status {
+		t.Fatalf("decline changed dependent status: before=%q after=%q", before.Status, after.Status)
+	}
+	bl, _, _ := h.GetTicket(blocker.ID, "")
+	var sawStatus bool
+	for _, ev := range depEvents(t, h.index, blocker.ID) {
+		if ev.Type == "ticket.status_changed" {
+			sawStatus = true
+			if ev.LifecycleState != bl.LifecycleState {
+				t.Fatalf("status_changed lifecycle_state=%q, want ticket's %q", ev.LifecycleState, bl.LifecycleState)
+			}
+		}
+	}
+	if !sawStatus {
+		t.Fatalf("DeclineBuildTicket published no ticket.status_changed")
+	}
+	var declined int
+	for _, ev := range depEvents(t, h.index, dep.ID) {
+		if ev.Type == "ticket.dependency_resolved" || ev.Type == "ticket.all_dependencies_resolved" {
+			t.Fatalf("decline announced fulfillment: %+v", ev)
+		}
+		if ev.Type == "ticket.dependency_declined" && ev.Payload["blocker_id"] == blocker.ID {
+			declined++
+			if ev.LifecycleState != after.LifecycleState {
+				t.Fatalf("dependency_declined lifecycle_state=%q, want dependent's %q", ev.LifecycleState, after.LifecycleState)
+			}
+		}
+	}
+	if declined != 1 {
+		t.Fatalf("want exactly one dependency_declined on dependent, got %d", declined)
+	}
+}
+
+// TestUnconfirmedResolvedRequestAnnouncesNoFulfillment checks that a human request moved to resolved
+// without a fulfilling outcome (legacy shape) publishes its enriched status_changed as unconfirmed and
+// announces no fulfillment to its direct dependent.
+func TestUnconfirmedResolvedRequestAnnouncesNoFulfillment(t *testing.T) {
+	h := newRequestTestHub(t)
+	req, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Approve release", Actor: "some/agent"},
+		Type:      model.RequestTypeApproval,
+		Principal: "participant:qa-bot",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	dep, _, err := h.CreateTicket(CreateTicketInput{Project: "qa", Kind: "task", Title: "dependent", DependsOn: []string{req.ID}, Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket dep: %v", err)
+	}
+	// Persist the legacy shape directly: resolved with no fulfilling outcome. UpdateTicket refuses this write.
+	if _, err := h.store.UpdateTicket(req.ID, func(tk *model.Ticket) error {
+		tk.Status = "resolved"
+		return nil
+	}); err != nil {
+		t.Fatalf("persist legacy resolved: %v", err)
+	}
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	open := "open"
+	if _, err := h.UpdateTicket(req.ID, UpdateTicketInput{Status: &open, Actor: "test"}); err != nil {
+		t.Fatalf("UpdateTicket reopen: %v", err)
+	}
+	var sawUnconfirmed bool
+	for _, ev := range depEvents(t, h.index, req.ID) {
+		if ev.Type == "ticket.status_changed" && ev.Payload["from"] == "resolved" {
+			sawUnconfirmed = ev.Payload["previous_fulfillment"] == model.FulfillmentUnconfirmed
+		}
+	}
+	if !sawUnconfirmed {
+		t.Fatalf("legacy resolved request status_changed not marked unconfirmed previous_fulfillment")
+	}
+	for _, ev := range depEvents(t, h.index, dep.ID) {
+		if ev.Type == "ticket.dependency_resolved" || ev.Type == "ticket.all_dependencies_resolved" {
+			t.Fatalf("unconfirmed legacy resolved request announced fulfillment: %+v", ev)
+		}
 	}
 }
