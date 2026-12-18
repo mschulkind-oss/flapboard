@@ -3,6 +3,9 @@ package model
 // Architecture and invariants: docs/reference/sidings-upstream-github-feedback/README.md
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -1637,6 +1640,10 @@ type RoadmapSnapshot struct {
 	SyncedAt    time.Time      `json:"synced_at"`
 	Entries     []RoadmapEntry `json:"entries"`
 	Warnings    []string       `json:"warnings,omitempty"`
+	// SourceRepo and SourceRevision record the repository a sync came from.
+	// They are provenance only and are excluded from ContentHash.
+	SourceRepo     string `json:"source_repo,omitempty"`
+	SourceRevision string `json:"source_revision,omitempty"`
 }
 
 // DocEntry represents one synced documentation file in a project's docs snapshot.
@@ -1869,4 +1876,200 @@ func LatestRequestOutcome(comments []Comment) string {
 		}
 	}
 	return outcome
+}
+
+// NormalizeRepoRef normalizes a repository reference for sharing.yaml and sync
+// provenance. GitHub references use NormalizeGitHubRepo; other non-empty values
+// are trimmed, lowercased and stripped of trailing "/" and ".git" so they still match.
+func NormalizeRepoRef(raw string) string {
+	if n := NormalizeGitHubRepo(raw); n != "" {
+		return n
+	}
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimRight(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	return strings.TrimRight(s, "/")
+}
+
+// SharingCharter configures charter visibility in <store>/<project>/sharing.yaml.
+type SharingCharter struct {
+	Visibility string   `yaml:"visibility,omitempty" json:"visibility,omitempty"`
+	Audience   []string `yaml:"audience,omitempty" json:"audience,omitempty"`
+}
+
+// RoadmapAudience is one ordered roadmap audience in sharing.yaml.
+type RoadmapAudience struct {
+	Name              string   `yaml:"name" json:"name"`
+	Principals        []string `yaml:"principals,omitempty" json:"principals,omitempty"`
+	MaintainerUpdates bool     `yaml:"maintainer_updates,omitempty" json:"maintainer_updates,omitempty"`
+}
+
+// SharingConfig is the parsed <store>/<project>/sharing.yaml. Only the hub
+// administrator edits this file; no binary writes it.
+type SharingConfig struct {
+	Repositories     []string          `yaml:"repositories,omitempty" json:"repositories,omitempty"`
+	RoadmapSource    string            `yaml:"roadmap_source,omitempty" json:"roadmap_source,omitempty"`
+	Charter          *SharingCharter   `yaml:"charter,omitempty" json:"charter,omitempty"`
+	RoadmapAudiences []RoadmapAudience `yaml:"roadmap_audiences,omitempty" json:"roadmap_audiences,omitempty"`
+}
+
+var audienceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// ValidAudienceName reports whether name is a usable roadmap audience name.
+func ValidAudienceName(name string) bool {
+	return audienceNameRe.MatchString(name)
+}
+
+// EffectiveRepositories returns repo first, then repositories, each normalized with
+// NormalizeRepoRef, dropping empty values and duplicates in order. Safe on nil.
+func (s *SharingConfig) EffectiveRepositories(repo string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		n := NormalizeRepoRef(raw)
+		if n == "" || seen[n] {
+			return
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	add(repo)
+	if s != nil {
+		for _, r := range s.Repositories {
+			add(r)
+		}
+	}
+	return out
+}
+
+// EffectiveRoadmapSource resolves the roadmap source in four ordered steps. A set but
+// invalid roadmap_source never falls through to repo. It returns invalid=true only for that case.
+func (s *SharingConfig) EffectiveRoadmapSource(repo string) (source string, invalid bool) {
+	if s != nil {
+		if src := strings.TrimSpace(s.RoadmapSource); src != "" {
+			n := NormalizeRepoRef(src)
+			if slices.Contains(s.EffectiveRepositories(repo), n) {
+				return n, false
+			}
+			return "", true
+		}
+	}
+	if n := NormalizeRepoRef(repo); n != "" {
+		return n, false
+	}
+	if repos := s.EffectiveRepositories(repo); len(repos) == 1 {
+		return repos[0], false
+	}
+	return "", false
+}
+
+// AudienceErrors reports malformed audience entries: a bad name, a duplicate name or empty principals.
+// Safe on nil.
+func (s *SharingConfig) AudienceErrors() []string {
+	if s == nil {
+		return nil
+	}
+	var errs []string
+	seen := map[string]bool{}
+	for _, a := range s.RoadmapAudiences {
+		if !ValidAudienceName(a.Name) {
+			errs = append(errs, fmt.Sprintf("invalid audience name %q", a.Name))
+		} else if seen[a.Name] {
+			errs = append(errs, fmt.Sprintf("duplicate audience name %q", a.Name))
+		}
+		seen[a.Name] = true
+		if len(a.Principals) == 0 {
+			errs = append(errs, fmt.Sprintf("audience %q has no principals", a.Name))
+		}
+	}
+	return errs
+}
+
+// ErrCharterTitleNUL is returned when a charter title contains a NUL byte. The hash framing needs this.
+var ErrCharterTitleNUL = errors.New("charter title contains NUL")
+
+// Charter is the canonical hub-side charter record (snapshots/charter.json).
+type Charter struct {
+	Title          string    `json:"title"`
+	Body           string    `json:"body"`
+	ContentHash    string    `json:"content_hash"`
+	PublishedAt    time.Time `json:"published_at"`
+	PublishedBy    string    `json:"published_by,omitempty"`
+	SourceRepo     string    `json:"source_repo,omitempty"`
+	SourceRevision string    `json:"source_revision,omitempty"`
+}
+
+// Validate rejects a title containing NUL, which would make the hash framing ambiguous.
+func (c Charter) Validate() error {
+	if strings.ContainsRune(c.Title, 0) {
+		return ErrCharterTitleNUL
+	}
+	return nil
+}
+
+// ComputeHash returns "sha256:" plus lowercase hex of SHA-256(title + NUL + body).
+func (c Charter) ComputeHash() string {
+	h := sha256.New()
+	h.Write([]byte(c.Title))
+	h.Write([]byte{0})
+	h.Write([]byte(c.Body))
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// AudiencePublication records who published an audience version and from which source.
+type AudiencePublication struct {
+	ContentHash       string    `json:"content_hash"`
+	PublishedAt       time.Time `json:"published_at"`
+	PublishedBy       string    `json:"published_by,omitempty"`
+	SourceRepo        string    `json:"source_repo,omitempty"`
+	SourceRevision    string    `json:"source_revision,omitempty"`
+	SourceContentHash string    `json:"source_content_hash,omitempty"`
+}
+
+// ApprovalBasis values for AudienceApproval.Basis.
+const (
+	ApprovalBasisHuman             = "human"
+	ApprovalBasisMaintainerUpdates = "maintainer_updates"
+)
+
+// AudienceApproval records how an audience version was approved.
+type AudienceApproval struct {
+	ContentHash string    `json:"content_hash"`
+	ApprovedAt  time.Time `json:"approved_at"`
+	ApprovedBy  string    `json:"approved_by,omitempty"`
+	Basis       string    `json:"basis"`
+}
+
+// AudienceVersion is the shape of snapshots/audiences/<name>/pending.json and approved.json.
+type AudienceVersion struct {
+	Snapshot    RoadmapSnapshot     `json:"snapshot"`
+	Publication AudiencePublication `json:"publication"`
+	Approval    *AudienceApproval   `json:"approval,omitempty"`
+}
+
+// Verification status values for RoadmapVerificationRecord.Status.
+const (
+	VerificationVerified = "verified"
+	VerificationFailed   = "failed"
+)
+
+// RoadmapVerificationRecord is a verification result. The same shape is used for the source
+// (roadmap.verification.json) and for an audience (audiences/<name>/verification.json).
+type RoadmapVerificationRecord struct {
+	Status      string     `json:"status"`
+	VerifiedAt  *time.Time `json:"verified_at,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
+	ContentHash string     `json:"content_hash"`
+}
+
+// Review cause values for RoadmapReview.Causes.
+const (
+	ReviewCauseSourceChanged    = "source_changed"
+	ReviewCauseRefreshRequested = "refresh_requested"
+)
+
+// RoadmapReview marks an audience version as needing review (audiences/<name>/review.json).
+type RoadmapReview struct {
+	RequestedAt time.Time `json:"requested_at"`
+	Causes      []string  `json:"causes"`
 }

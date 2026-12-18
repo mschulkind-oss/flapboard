@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"slices"
 	"strings"
@@ -897,5 +898,76 @@ func TestLatestRequestOutcomeOrdersBySequence(t *testing.T) {
 	noResp := []Comment{{ID: "c1"}}
 	if got := LatestRequestOutcome(noResp); got != "" {
 		t.Errorf("no response latest = %q", got)
+	}
+}
+
+func TestSharingEffectiveRepositoriesAndSource(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     *SharingConfig
+		repo    string
+		wantRep []string
+		wantSrc string
+		wantInv bool
+	}{
+		{"repo only", nil, "owner/repo", []string{"owner/repo"}, "owner/repo", false},
+		{"dedupe spelling", &SharingConfig{Repositories: []string{"https://github.com/Owner/Repo.git"}}, "owner/repo", []string{"owner/repo"}, "owner/repo", false},
+		{"non-github kept", &SharingConfig{Repositories: []string{"https://git.example.com/x/y/"}}, "", []string{"https://git.example.com/x/y"}, "https://git.example.com/x/y", false},
+		{"valid source wins", &SharingConfig{Repositories: []string{"acme/infra"}, RoadmapSource: "acme/infra"}, "acme/app", []string{"acme/app", "acme/infra"}, "acme/infra", false},
+		{"invalid source never falls through", &SharingConfig{RoadmapSource: "not-a-repo"}, "owner/repo", []string{"owner/repo"}, "", true},
+		{"source not in list", &SharingConfig{RoadmapSource: "github.com/acme/other"}, "owner/repo", []string{"owner/repo"}, "", true},
+		{"all-space source is omitted", &SharingConfig{RoadmapSource: "   "}, "owner/repo", []string{"owner/repo"}, "owner/repo", false},
+		{"one repository, no repo", &SharingConfig{Repositories: []string{"acme/only"}}, "", []string{"acme/only"}, "acme/only", false},
+		{"two repositories, no choice", &SharingConfig{Repositories: []string{"acme/a", "acme/b"}}, "", []string{"acme/a", "acme/b"}, "", false},
+		{"nil config returns repo", nil, "acme/app", []string{"acme/app"}, "acme/app", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.cfg.EffectiveRepositories(c.repo); !slices.Equal(got, c.wantRep) {
+				t.Fatalf("repos = %v, want %v", got, c.wantRep)
+			}
+			src, inv := c.cfg.EffectiveRoadmapSource(c.repo)
+			if src != c.wantSrc || inv != c.wantInv {
+				t.Fatalf("source = (%q, %v), want (%q, %v)", src, inv, c.wantSrc, c.wantInv)
+			}
+		})
+	}
+}
+
+func TestSharingAudienceErrors(t *testing.T) {
+	cfg := &SharingConfig{RoadmapAudiences: []RoadmapAudience{
+		{Name: "family", Principals: []string{"x"}},
+		{Name: "Bad Name", Principals: []string{"x"}},
+		{Name: "family", Principals: []string{"y"}},
+		{Name: "empty"},
+	}}
+	if got := cfg.AudienceErrors(); len(got) != 3 {
+		t.Fatalf("want 3 errors (bad name, duplicate, empty principals), got %v", got)
+	}
+}
+
+func TestCharterHashFramingAndNUL(t *testing.T) {
+	ab := Charter{Title: "ab", Body: "c"}
+	a := Charter{Title: "a", Body: "bc"}
+	if ab.ComputeHash() == a.ComputeHash() {
+		t.Fatal("title/body boundary shift must not collide")
+	}
+	if !strings.HasPrefix(ab.ComputeHash(), "sha256:") || len(ab.ComputeHash()) != len("sha256:")+64 {
+		t.Fatalf("hash shape: %q", ab.ComputeHash())
+	}
+	if err := (Charter{Title: "a\x00b"}).Validate(); !errors.Is(err, ErrCharterTitleNUL) {
+		t.Fatalf("NUL title: %v", err)
+	}
+	if err := (Charter{Title: "a", Body: "b\x00c"}).Validate(); err != nil {
+		t.Fatalf("NUL in body must be allowed: %v", err)
+	}
+}
+
+func TestNormalizeRepoRefAndAudienceName(t *testing.T) {
+	if NormalizeRepoRef("   ") != "" {
+		t.Fatal("blank repo must normalize to empty")
+	}
+	if !ValidAudienceName("family-2") || ValidAudienceName("../x") || ValidAudienceName("Bad") {
+		t.Fatal("audience name validation")
 	}
 }
