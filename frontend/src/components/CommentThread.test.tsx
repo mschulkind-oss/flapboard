@@ -217,3 +217,18 @@ describe('CommentThread inline outbox controls', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })
+
+describe('CommentThread anchors and resolution', () => {
+  it('renders #comment-<cid> and #<cid> anchors and resolved_by', () => {
+    const { container } = render(
+      <CommentThread nodes={[node('c9', 0, [], { resolved: true, resolved_by: 'bob' })]} />,
+    )
+    const li = container.querySelector('#comment-c9') as HTMLElement
+    expect(li).not.toBeNull()
+    const anchor = li.querySelector('a.comment-id') as HTMLAnchorElement
+    expect(anchor).toHaveAttribute('href', '#comment-c9')
+    expect(anchor).toHaveAttribute('id', 'c9')
+    expect(anchor).toHaveTextContent('c9')
+    expect(li).toHaveTextContent('resolved by bob')
+  })
+})

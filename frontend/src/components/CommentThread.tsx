@@ -195,6 +195,7 @@ function CommentNode({
   return (
     <li
       className="comment-node"
+      id={`comment-${c.id}`}
       data-depth={depth}
       data-capped={depth > MAX_INDENT_DEPTH ? 'true' : undefined}
       data-indent-px={capped * INDENT_PX}
@@ -206,13 +207,18 @@ function CommentNode({
         data-resolved={c.resolved ? 'true' : 'false'}
       >
         <header className="comment-head">
-          <strong className="comment-id">{c.id}</strong>{' '}
+          <a href={`#comment-${c.id}`} id={c.id} className="comment-id">
+            {c.id}
+          </a>{' '}
           <span className="comment-author">{c.author}</span>
           {c.to && c.to.length > 0 && (
             <span className="comment-to"> → {c.to.map((t) => `@${t}`).join(' ')}</span>
           )}{' '}
           <time dateTime={c.created_at}>{c.created_at}</time>{' '}
           {c.resolved ? <Badge tone="ok">resolved</Badge> : <Badge tone="warn">open</Badge>}{' '}
+          {c.resolved && c.resolved_by ? (
+            <span className="comment-resolved-by">{`resolved by ${c.resolved_by}`}</span>
+          ) : null}{' '}
           {external || c.visibility ? (
             <Badge tone={isPublic ? 'info' : 'neutral'}>{isPublic ? 'public' : 'internal'}</Badge>
           ) : null}{' '}

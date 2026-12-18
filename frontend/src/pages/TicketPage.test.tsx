@@ -614,3 +614,98 @@ describe('TicketPage live updates', () => {
     expect(fetchMock.mock.calls[1][0]).toBe('/v1/ui/tickets/FLAP-20')
   })
 })
+
+describe('TicketPage Go-view parity details', () => {
+  const withRef = (ref: Record<string, unknown>) =>
+    ({
+      ...activeView,
+      Ticket: { ...activeView.Ticket, external_ref: ref },
+    }) as typeof activeView
+
+  it('renders a URL-less external badge as a non-link span with the key as title', () => {
+    const { container } = render(
+      <TicketDetail view={withRef({ adapter: 'github', kind: 'issue', key: 'owner/repo#7' })} />,
+    )
+    const badge = container.querySelector('.external-badge') as HTMLElement
+    expect(badge).not.toBeNull()
+    expect(badge.tagName).toBe('SPAN')
+    expect(badge).toHaveAttribute('title', 'owner/repo#7')
+    expect(badge).toHaveTextContent('GITHUB #7')
+  })
+
+  it('renders a URL-backed external badge as an external link', () => {
+    const { container } = render(
+      <TicketDetail
+        view={withRef({
+          adapter: 'github',
+          kind: 'issue',
+          key: 'owner/repo#7',
+          url: 'https://github.com/owner/repo/issues/7',
+        })}
+      />,
+    )
+    const badge = container.querySelector('.external-badge') as HTMLAnchorElement
+    expect(badge.tagName).toBe('A')
+    expect(badge).toHaveAttribute('href', 'https://github.com/owner/repo/issues/7')
+    expect(badge).toHaveAttribute('target', '_blank')
+  })
+
+  it('shows the Outbox visibility note on GitHub-linked discussions only', () => {
+    const { unmount } = render(
+      <TicketDetail view={withRef({ adapter: 'github', kind: 'issue', key: 'owner/repo#7' })} />,
+    )
+    const note = screen.getByText(/Internal notes stay local; public replies wait in/)
+    expect(note).toHaveTextContent('Internal notes stay local; public replies wait in Outbox.')
+    expect(within(note).getByRole('link', { name: 'Outbox' })).toHaveAttribute('href', '/outbox')
+    unmount()
+    render(<TicketDetail view={activeView} />)
+    expect(screen.queryByText(/Internal notes stay local/)).not.toBeInTheDocument()
+  })
+
+  it('exposes comment permalink anchors and resolved_by', () => {
+    const view = {
+      ...activeView,
+      CommentCount: 1,
+      CommentTree: [
+        {
+          Comment: {
+            id: 'c4',
+            author: 'alice',
+            body: 'Looks good.',
+            created_at: '2026-12-18T00:00:00Z',
+            visibility: 'internal',
+            resolved: true,
+            resolved_by: 'bob',
+          },
+          Children: null,
+          Depth: 0,
+          IsAuthor: false,
+          IsOwner: false,
+        },
+      ],
+    } as unknown as typeof activeView
+    const { container } = render(<TicketDetail view={view} />)
+    const li = container.querySelector('#comment-c4') as HTMLElement
+    expect(li).not.toBeNull()
+    const anchor = within(li).getByRole('link', { name: 'c4' })
+    expect(anchor).toHaveAttribute('href', '#comment-c4')
+    expect(anchor).toHaveAttribute('id', 'c4')
+    expect(within(li).getByText('resolved by bob')).toBeInTheDocument()
+  })
+
+  it('links PR action cards to their external item', () => {
+    render(<TicketDetail view={prActionsView} />)
+    const link = within(cardFor('pra-1')).getByRole('link', { name: /owner\/repo#7/ })
+    expect(link).toHaveAttribute('href', 'https://github.com/owner/repo/pull/7')
+  })
+
+  it('notifies the parent after direct gh filing', async () => {
+    const user = userEvent.setup()
+    const onChanged = vi.fn()
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({}))
+    render(<TicketDetail view={sidingView} onChanged={onChanged} />)
+    await user.click(screen.getByText('File on GitHub…'))
+    await user.click(screen.getByRole('button', { name: 'Create via gh' }))
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+  })
+})

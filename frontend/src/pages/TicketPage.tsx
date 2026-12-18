@@ -640,7 +640,7 @@ function RelationshipsAndContext({ view }: { view: TicketView }) {
  * Inspector is the Ticket Info aside. It is `position: sticky` (see TicketPage.css), so it stays
  * in view while the discussion scrolls.
  */
-function Inspector({ view }: { view: TicketView }) {
+function Inspector({ view, onChanged }: { view: TicketView; onChanged?: () => void }) {
   const t = view.Ticket
   const ext = t.external_ref ?? null
   return (
@@ -725,7 +725,9 @@ function Inspector({ view }: { view: TicketView }) {
         </Field>
       </dl>
       <RelationshipsAndContext view={view} />
-      {view.ShowFileOnGitHubPanel ? <UpstreamFilingPanel view={view} /> : null}
+      {view.ShowFileOnGitHubPanel ? (
+        <UpstreamFilingPanel view={view} onChanged={onChanged} />
+      ) : null}
     </aside>
   )
 }
@@ -761,9 +763,15 @@ export function TicketDetail({
               href={t.external_ref.url}
               target="_blank"
               rel="noopener noreferrer"
+              title={t.external_ref.key || undefined}
             >
               {badge}
             </a>
+          )}
+          {badge && !t.external_ref?.url && (
+            <span className="external-badge" title={t.external_ref?.key || undefined}>
+              {badge}
+            </span>
           )}{' '}
           {t.external_ref?.state && <Badge tone="info">{`GitHub ${t.external_ref.state}`}</Badge>}{' '}
           {view.SurveyStatus && <span className="survey-pill">SURVEY</span>}{' '}
@@ -811,6 +819,11 @@ export function TicketDetail({
           )}
           <SurveyScorecard view={view} />
           <Band title={`Discussion (${view.CommentCount ?? comments.length})`}>
+            {isGitHub && (
+              <p className="comments-note muted">
+                Internal notes stay local; public replies wait in <a href="/outbox">Outbox</a>.
+              </p>
+            )}
             <CommentThread
               nodes={comments}
               external={isGitHub}
@@ -832,7 +845,7 @@ export function TicketDetail({
             />
           </Band>
         </div>
-        <Inspector view={view} />
+        <Inspector view={view} onChanged={onChanged} />
       </div>
     </article>
   )

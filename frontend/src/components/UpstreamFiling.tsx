@@ -76,7 +76,13 @@ function HostGuidance({ status, project }: { status: GitHubStatusData; project: 
 }
 
 /** UpstreamFilingPanel: the ticket-scoped "File on GitHub…" disclosure for Siding tickets. */
-export function UpstreamFilingPanel({ view }: { view: UpstreamViewFields }) {
+export function UpstreamFilingPanel({
+  view,
+  onChanged,
+}: {
+  view: UpstreamViewFields
+  onChanged?: () => void
+}) {
   const project = view.Ticket.project
   const [repo, setRepo] = useState(view.SidingRepo)
   const [title, setTitle] = useState(view.UpstreamTitle)
@@ -117,6 +123,7 @@ export function UpstreamFilingPanel({ view }: { view: UpstreamViewFields }) {
       )
       setStatus(next)
       setRecheckMsg(next.ready ? 'Ready for direct filing.' : 'Still not ready.')
+      if (next.ready) onChanged?.()
     } catch (e) {
       setRecheckMsg(e instanceof Error ? `Re-check failed: ${e.message}` : 'Re-check failed.')
     }
@@ -134,6 +141,7 @@ export function UpstreamFilingPanel({ view }: { view: UpstreamViewFields }) {
         true,
       )
       setFiled(true)
+      onChanged?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'filing failed')
     } finally {
@@ -446,6 +454,13 @@ function PRActionCardView({
         <p className="pr-action-meta">
           branches: <code>{card.Repo}</code> {card.HeadBranch} → {card.BaseBranch}
           {card.Title ? ` · ${card.Title}` : ''}
+        </p>
+      ) : null}
+      {card.ExternalURL ? (
+        <p className="pr-action-source">
+          <a href={card.ExternalURL} target="_blank" rel="noopener noreferrer">
+            {card.ExternalKey || card.ExternalURL} ↗
+          </a>
         </p>
       ) : null}
       {card.SourceRef ? (
