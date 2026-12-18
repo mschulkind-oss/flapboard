@@ -13,6 +13,9 @@
     "pack_test.go",
     "Justfile",
     "docs/design/external-lifecycle.sm",
+    "frontend/",
+    "package.json",
+    "package-lock.json",
     "scripts/"
   ],
   "command": ["just", "check-ci"]
