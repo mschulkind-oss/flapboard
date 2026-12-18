@@ -69,7 +69,7 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: go run ./tools/build-wheels --version "$RELEASE_VERSION" --output-dir dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: flapboard-wheels
           path: dist/*.whl
@@ -89,12 +89,12 @@ jobs:
           echo "::error::Publication reruns are refused; inspect partial state read-only with the owner."
           exit 1
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: flapboard-wheels
           path: dist
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
 
       - name: Publish wheels to PyPI via Trusted Publishing
         run: uv publish dist/*.whl --check-url https://pypi.org/simple/ --trusted-publishing always
