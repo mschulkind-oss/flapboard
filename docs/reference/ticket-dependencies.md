@@ -63,7 +63,9 @@ The key is also the stored `depends_on_id` of a dangling or ambiguous row, so th
 
 The index resolves aliases from each ticket's stored `aliases_json`, because the `ticket_aliases` table keeps only one holder per alias. Ordinary lookups such as `show` are unchanged.
 
-Sequence allocation skips every number held as a moved-from alias or named in any `depends_on`. An ID that a reference can name is therefore never handed to a new ticket. A move writes no `depends_on` entries and never adds a link.
+Sequence allocation starts above every number that parses as a directory name in the target project directory, including empty and orphan directories. It then skips every number held as a moved-from alias or named in any `depends_on` across readable `ticket.md` files in all projects. In a healthy store, an ID named by an existing reference is therefore never handed to a new or moved ticket. A move writes no `depends_on` entries and never adds a link.
+
+This guarantee is qualified for damaged Markdown. The reservation scan skips stat errors and unreadable or malformed `ticket.md` files. An alias or `depends_on` entry present only in a damaged `ticket.md` is not reserved by that scan, so a new ticket can take that number. Checked writes fail closed on such files instead (see Store scans). Sequence allocation makes no unconditional promise for damaged Markdown.
 
 ## Index rows (`ticket_dependencies`)
 
