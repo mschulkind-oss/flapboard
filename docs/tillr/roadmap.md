@@ -9,6 +9,10 @@ summary: "Milestone-ordered design and build queue for flapboard, routing active
 
 This roadmap orders active design documents and companion build plans by priority for `flapboard` (read top to bottom). For the broader product overview and outstanding ticket follow-through, see [`docs/roadmap.md`](../roadmap.md).
 
+## Milestone 0: Vite + React + Storybook Web UI & Design System
+
+0. [Vite + React + Storybook Web UI & Design System](../design/vite-react-storybook-web-ui.md) ([build plan](../design/vite-react-storybook-web-ui-plan.md)) — replaces embedded Go `html/template` pages with a Vantage-style Vite + React + TypeScript SPA (`web/dist` gitignored on `main`, `just build`/`just dev`/`just release`), a formal `DESIGN.md` design system, and an interactive Storybook (`just storybook`) audit workbench.
+
 ## Milestone 1: Approvals, Policy Enforcement, and Verified External Lifecycle
 
 1. [Policy Engine, Host-Only Human Auth, Provenance, and Verified External Lifecycle](../design/policy-and-external-lifecycle.md) ([build plan](../design/policy-and-external-lifecycle-plan.md), [state machine](../design/external-lifecycle.sm)) — finishes pending Outbox approval completeness, enforces project visibility and per-project role isolation everywhere, and applies configurable action decisions and attributable trust changes to external reports.
