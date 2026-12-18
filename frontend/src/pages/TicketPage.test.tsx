@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
+import { Link, MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
 import { composeUpstreamBody } from '../components/upstreamFormat'
@@ -1386,5 +1386,146 @@ describe('TicketPage shared /v1/events connection', () => {
     expect(
       within(second.container).getByRole('status', { name: 'Live connection' }),
     ).toHaveTextContent('LIVE')
+  })
+})
+
+describe('TicketPage fragment arrival', () => {
+  let scrolled: string[]
+  let originalScroll: typeof Element.prototype.scrollIntoView | undefined
+
+  beforeEach(() => {
+    FakeEventSource.instances = []
+    vi.stubGlobal('EventSource', FakeEventSource)
+    scrolled = []
+    originalScroll = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = vi.fn(function (this: Element) {
+      scrolled.push(this.id)
+    })
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    if (originalScroll) Element.prototype.scrollIntoView = originalScroll
+    else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+  })
+
+  function commentNode(id: string) {
+    return {
+      Comment: {
+        id,
+        author: 'alice',
+        body: `Body ${id}`,
+        created_at: '2026-12-18T00:00:00Z',
+        visibility: 'internal',
+        resolved: false,
+      },
+      Children: null,
+      Depth: 0,
+      IsAuthor: false,
+      IsOwner: false,
+    }
+  }
+  const commentView = {
+    ...activeView,
+    CommentCount: 2,
+    CommentTree: [commentNode('c2'), commentNode('c4')],
+  } as unknown as typeof activeView
+
+  function renderAt(path: string, withLink = false) {
+    return render(
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route
+            path="/tickets/:id"
+            element={
+              <>
+                <button type="button">Nav</button>
+                {withLink && <Link to="#comment-c2">Jump to c2</Link>}
+                <TicketPage />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    )
+  }
+
+  it('arrives at the comment from a fresh load with a delayed ticket response', async () => {
+    const pending = deferred<Response>()
+    routeFetch(() => pending.promise)
+    renderAt('/tickets/FLAP-14#comment-c4')
+    expect(screen.getByText('Loading ticket…')).toBeInTheDocument()
+    expect(scrolled).toEqual([])
+    await act(async () => pending.resolve(jsonResponse(commentView)))
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    await waitFor(() => expect(scrolled).toEqual(['comment-c4']))
+    expect(scrolled).toHaveLength(1)
+  })
+
+  it('handles the #<cid> short form and focuses the permalink anchor', async () => {
+    routeFetch(() => jsonResponse(commentView))
+    renderAt('/tickets/FLAP-14#c4')
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    await waitFor(() => expect(scrolled).toEqual(['comment-c4']))
+    expect(document.activeElement).toHaveAttribute('id', 'c4')
+  })
+
+  it('decodes a percent-encoded fragment', async () => {
+    routeFetch(() => jsonResponse(commentView))
+    renderAt('/tickets/FLAP-14#comment%2Dc4')
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    await waitFor(() => expect(scrolled).toEqual(['comment-c4']))
+  })
+
+  it('treats an unknown or malformed fragment as a silent no-op', async () => {
+    routeFetch(() => jsonResponse(commentView))
+    renderAt('/tickets/FLAP-14#nope')
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    await sleep(20)
+    expect(scrolled).toEqual([])
+    expect(document.activeElement).toBe(document.body)
+  })
+
+  it('does not throw on a malformed percent-encoding', async () => {
+    routeFetch(() => jsonResponse(commentView))
+    renderAt('/tickets/FLAP-14#%E0%A4%A')
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    expect(scrolled).toEqual([])
+  })
+
+  it('does not re-scroll or steal focus after a live refresh of the same ticket', async () => {
+    const fetchMock = routeFetch(() => jsonResponse(commentView))
+    renderAt('/tickets/FLAP-14#comment-c4')
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    await waitFor(() => expect(scrolled).toEqual(['comment-c4']))
+    const nav = screen.getByRole('button', { name: 'Nav' })
+    nav.focus()
+    act(() =>
+      FakeEventSource.instances[0].named('comment.created', {
+        type: 'comment.created',
+        ticket_id: 'FLAP-14',
+      }),
+    )
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    await sleep(20)
+    expect(scrolled).toEqual(['comment-c4'])
+    expect(document.activeElement).toBe(nav)
+  })
+
+  it('arrives at a new fragment when the hash changes on the ready view', async () => {
+    routeFetch(() => jsonResponse(commentView))
+    renderAt('/tickets/FLAP-14#comment-c4', true)
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    await waitFor(() => expect(scrolled).toEqual(['comment-c4']))
+    fireEvent.click(screen.getByRole('link', { name: 'Jump to c2' }))
+    await waitFor(() => expect(scrolled).toEqual(['comment-c4', 'comment-c2']))
+  })
+
+  it('does not scroll on a 404 missing state', async () => {
+    routeFetch(() => jsonResponse({ error: 'not found' }, 404))
+    renderAt('/tickets/FLAP-404#comment-c4')
+    await waitFor(() => expect(screen.getByText('Ticket not found')).toBeInTheDocument())
+    await sleep(20)
+    expect(scrolled).toEqual([])
   })
 })

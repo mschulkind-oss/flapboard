@@ -9,6 +9,27 @@
 
 .comment-node {
   margin-top: 0.5em;
+  /* Keeps an arrived comment clear of the sticky ticket topbar. */
+  scroll-margin-top: 5rem;
+}
+
+.comment-node[data-arrived] > .comment {
+  box-shadow: 0 0 0 2px currentColor;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .comment-node[data-arrived] > .comment {
+    animation: comment-arrive 2s ease-out;
+  }
+}
+
+@keyframes comment-arrive {
+  from {
+    background-color: rgb(255 214 102 / 0.45);
+  }
+  to {
+    background-color: transparent;
+  }
 }
 
 .comment {

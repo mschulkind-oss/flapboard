@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { useParams } from 'react-router-dom'
+import { useLocation, useParams } from 'react-router-dom'
 import { useEventStream, type LiveStatus } from '../api/sse'
 import { REFRESH_DEBOUNCE_MS } from '../api/useLiveView'
 import { Badge, Band, EmptyState, HonestValue, Notice, type Tone } from '../design-system'
@@ -985,8 +985,53 @@ export function formatTicketTitle(view: TicketView): string {
   return `${prefix}${view.Ticket.id}: ${view.Ticket.title} · ${BASE_TITLE}`
 }
 
+/** fragmentID decodes a location hash to an element id, falling back to the raw text when malformed. */
+function fragmentID(hash: string): string {
+  const raw = hash.startsWith('#') ? hash.slice(1) : hash
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+/**
+ * arriveAt scrolls the element with the given id into view and focuses its permalink. A comment
+ * target scrolls its `.comment-node` and focuses the `#<cid>` anchor. Unknown ids are a no-op.
+ */
+function arriveAt(id: string) {
+  if (!id) return
+  const el = document.getElementById(id)
+  if (!el) return
+  const node = el.closest<HTMLElement>('.comment-node') ?? el
+  const focusEl = node === el ? el : (node.querySelector<HTMLElement>('a.comment-id') ?? node)
+  if (typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'start' })
+  node.setAttribute('data-arrived', 'true')
+  if (
+    !focusEl.hasAttribute('tabindex') &&
+    !focusEl.matches('a[href], button, input, textarea, select')
+  ) {
+    focusEl.tabIndex = -1
+  }
+  focusEl.focus({ preventScroll: true })
+}
+
+/**
+ * useFragmentArrival arrives at the URL fragment once the ticket view is ready (the comment targets
+ * are mounted by then). It runs once per distinct hash: live refreshes of the same view do not.
+ */
+function useFragmentArrival(hash: string, ready: boolean) {
+  const handled = useRef<string | null>(null)
+  useEffect(() => {
+    if (!ready || handled.current === hash) return
+    handled.current = hash
+    arriveAt(fragmentID(hash))
+  }, [hash, ready])
+}
+
 function TicketRoute({ id }: { id: string | undefined }) {
   const { load, live, refreshError, reload } = useTicketView(id)
+  useFragmentArrival(useLocation().hash, load.state === 'ready')
   // Title follows the loaded ticket (including live title changes) and resets off the ready state.
   useEffect(() => {
     document.title = load.state === 'ready' ? formatTicketTitle(load.view) : BASE_TITLE
