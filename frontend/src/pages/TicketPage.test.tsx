@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
+import { composeUpstreamBody } from '../components/upstreamFormat'
 import TicketPage, {
   TicketDetail,
   TicketState,
@@ -1155,5 +1156,187 @@ describe('SurveyScorecard project detail cards', () => {
     expect(a).toHaveAttribute('href', '#c2')
     expect(a).toHaveAttribute('title', "Jump to alpha's response (#c2)")
     expect(chip('beta')).not.toHaveAttribute('title')
+  })
+})
+
+describe('UpstreamFilingPanel live refresh', () => {
+  beforeEach(() => {
+    FakeEventSource.instances = []
+    vi.stubGlobal('EventSource', FakeEventSource)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const newComment = {
+    ID: 'c4',
+    Author: 'dave',
+    Visibility: 'public',
+    Body: 'New note.',
+    Selected: true,
+  }
+
+  function withView(over: Partial<typeof sidingView>): typeof sidingView {
+    return { ...sidingView, ...over }
+  }
+
+  function titleInput() {
+    return document.getElementById('fog-title') as HTMLInputElement
+  }
+
+  function bodyInput() {
+    return document.getElementById('fog-body') as HTMLTextAreaElement
+  }
+
+  function issueLink() {
+    return screen.getByRole('link', { name: /Open pre-filled in GitHub/ })
+  }
+
+  it('refreshes untouched title and body defaults on rerender', () => {
+    const { rerender } = render(<TicketDetail view={sidingView} />)
+    fireEvent.click(screen.getByText('File on GitHub…'))
+    rerender(
+      <TicketDetail
+        view={withView({ UpstreamTitle: 'Fresh title', UpstreamBody: 'Fresh body text.' })}
+      />,
+    )
+    expect(titleInput().value).toBe('Fresh title')
+    expect(bodyInput().value).toBe('Fresh body text.')
+    expect(issueLink().getAttribute('href')).toContain('title=Fresh+title')
+    expect(issueLink().getAttribute('href')).toContain('body=Fresh+body+text.')
+  })
+
+  it('adds a new comment option with its default selection and recomposes the body', () => {
+    const { rerender } = render(<TicketDetail view={sidingView} />)
+    fireEvent.click(screen.getByText('File on GitHub…'))
+    const view = withView({
+      UpstreamComments: [...sidingView.UpstreamComments!, newComment],
+      UpstreamBody: 'Ticket body.\n\n---\n\nComment (c4 · dave):\nNew note.',
+    })
+    rerender(<TicketDetail view={view} />)
+    expect((screen.getByRole('checkbox', { name: /c4/ }) as HTMLInputElement).checked).toBe(true)
+    expect(bodyInput().value).toContain('Comment (c4 · dave)')
+  })
+
+  it('updates the repo and GitHub readiness guidance on refresh', () => {
+    const { rerender } = render(<TicketDetail view={sidingView} />)
+    fireEvent.click(screen.getByText('File on GitHub…'))
+    rerender(
+      <TicketDetail
+        view={withView({
+          SidingRepo: 'acme/widgets',
+          CanReviewUpstream: false,
+          GitHubStatus: sidingNotAuthenticatedView.GitHubStatus,
+        })}
+      />,
+    )
+    expect(issueLink().getAttribute('href')).toContain('github.com/acme/widgets/issues/new')
+    expect(screen.getByText('gh auth login')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Create via gh' })).not.toBeInTheDocument()
+  })
+
+  it('keeps user-edited title, body, and repo while untouched fields update', () => {
+    const { rerender } = render(<TicketDetail view={sidingView} />)
+    fireEvent.click(screen.getByText('File on GitHub…'))
+    fireEvent.change(titleInput(), { target: { value: 'My title' } })
+    fireEvent.change(bodyInput(), { target: { value: 'My body' } })
+    fireEvent.change(screen.getByLabelText('Target repo'), { target: { value: 'me/mine' } })
+    rerender(
+      <TicketDetail
+        view={withView({
+          UpstreamTitle: 'Server title',
+          UpstreamBody: 'Server body',
+          SidingRepo: 'other/repo',
+          UpstreamComments: [...sidingView.UpstreamComments!, newComment],
+        })}
+      />,
+    )
+    expect(titleInput().value).toBe('My title')
+    expect(bodyInput().value).toBe('My body')
+    expect(screen.getByLabelText('Target repo')).toHaveValue('me/mine')
+    expect(issueLink().getAttribute('href')).toContain('github.com/me/mine/issues/new')
+    expect(issueLink().getAttribute('href')).toContain('title=My+title')
+  })
+
+  it('recomposes an unedited body from the fresh ticket body after a comment toggle', () => {
+    const { rerender } = render(<TicketDetail view={sidingView} />)
+    fireEvent.click(screen.getByText('File on GitHub…'))
+    fireEvent.click(screen.getByRole('checkbox', { name: /c1/ }))
+    rerender(
+      <TicketDetail
+        view={withView({
+          Ticket: { ...sidingView.Ticket, body: 'Fresh ticket body.' },
+          UpstreamComments: [
+            { ...sidingView.UpstreamComments![0], Selected: true },
+            sidingView.UpstreamComments![1],
+            newComment,
+          ],
+        })}
+      />,
+    )
+    // c1 stays off (user's toggle); c2 keeps its default; c4 is newly added and selected by default.
+    expect(bodyInput().value).toBe(
+      composeUpstreamBody('Fresh ticket body.', [
+        { id: 'c2', author: 'bob', body: 'Also on macOS.' },
+        { id: 'c4', author: 'dave', body: 'New note.' },
+      ]),
+    )
+  })
+
+  it('posts the refreshed values on direct filing', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({}))
+    const { rerender } = render(<TicketDetail view={sidingView} />)
+    fireEvent.click(screen.getByText('File on GitHub…'))
+    rerender(
+      <TicketDetail
+        view={withView({
+          SidingRepo: 'acme/widgets',
+          UpstreamTitle: 'Fresh title',
+          UpstreamBody: 'Fresh body.',
+        })}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Create via gh' }))
+    await waitFor(() => expect(screen.getByText('Filed on GitHub.')).toBeInTheDocument())
+    expect(fetchMock.mock.calls[0][0]).toBe('/v1/tickets/FLAP-14/upstream')
+    expect(JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)).toMatchObject({
+      repo: 'acme/widgets',
+      title: 'Fresh title',
+      body: 'Fresh body.',
+      approved_by: 'human',
+    })
+  })
+
+  it('keeps the disclosure open across a refresh', () => {
+    const { rerender } = render(<TicketDetail view={sidingView} />)
+    fireEvent.click(screen.getByText('File on GitHub…'))
+    const details = document.getElementById('file-on-github') as HTMLDetailsElement
+    expect(details.open).toBe(true)
+    rerender(<TicketDetail view={withView({ UpstreamTitle: 'Again' })} />)
+    expect(details.open).toBe(true)
+    expect(document.getElementById('file-on-github')).toBe(details)
+  })
+
+  it('reflects a live ticket refresh in the untouched filing form and issue link', async () => {
+    const fetchMock = routeFetch(() =>
+      jsonResponse(
+        fetchMock.mock.calls.length === 1
+          ? sidingView
+          : { ...sidingView, UpstreamTitle: 'Renamed over SSE' },
+      ),
+    )
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    fireEvent.click(screen.getByText('File on GitHub…'))
+    const es = FakeEventSource.instances[0]
+    act(() => es.named('ticket.updated', { type: 'ticket.updated', ticket_id: 'FLAP-14' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    await waitFor(() =>
+      expect(document.getElementById('fog-title')).toHaveValue('Renamed over SSE'),
+    )
+    expect(
+      screen.getByRole('link', { name: /Open pre-filled in GitHub/ }).getAttribute('href'),
+    ).toContain('title=Renamed+over+SSE')
   })
 })

@@ -84,14 +84,34 @@ export function UpstreamFilingPanel({
   onChanged?: () => void
 }) {
   const project = view.Ticket.project
-  const [repo, setRepo] = useState(view.SidingRepo)
-  const [title, setTitle] = useState(view.UpstreamTitle)
-  const [body, setBody] = useState(view.UpstreamBody)
+  // Each field is derived from the latest view until the user edits it; the edit slot holds the
+  // user's value (null means untouched), so refreshes never clobber an in-progress draft.
+  const [repoEdit, setRepoEdit] = useState<string | null>(null)
+  const [titleEdit, setTitleEdit] = useState<string | null>(null)
+  const [bodyEdit, setBodyEdit] = useState<string | null>(null)
+  // Per-comment overrides from user toggles; comments without one keep their server default.
+  const [toggles, setToggles] = useState<Map<string, boolean>>(() => new Map())
+  // A manual Re-check result stands only until the view's GitHubStatus changes.
+  const [recheckResult, setRecheckResult] = useState<{
+    base: GitHubStatusData | null
+    result: GitHubStatusData
+  } | null>(null)
   const comments = view.UpstreamComments ?? []
-  const [selected, setSelected] = useState<Set<string>>(
-    () => new Set(comments.filter((c) => c.Selected).map((c) => c.ID)),
-  )
-  const [status, setStatus] = useState<GitHubStatusData | null>(view.GitHubStatus)
+  const chosen = comments.filter((c) => toggles.get(c.ID) ?? c.Selected)
+  const repo = repoEdit ?? view.SidingRepo
+  const title = titleEdit ?? view.UpstreamTitle
+  const body =
+    bodyEdit ??
+    (toggles.size > 0
+      ? composeUpstreamBody(
+          view.Ticket.body ?? '',
+          chosen.map((c) => ({ id: c.ID, author: c.Author, body: c.Body })),
+        )
+      : view.UpstreamBody)
+  const status =
+    recheckResult && recheckResult.base === view.GitHubStatus
+      ? recheckResult.result
+      : view.GitHubStatus
   const [recheckMsg, setRecheckMsg] = useState('')
   const [filing, setFiling] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -102,17 +122,7 @@ export function UpstreamFilingPanel({
   const canFile = view.CanReviewUpstream && !view.ReadOnly && canonical !== ''
 
   function toggleComment(id: string, on: boolean) {
-    const next = new Set(selected)
-    if (on) next.add(id)
-    else next.delete(id)
-    setSelected(next)
-    const chosen = comments.filter((c) => next.has(c.ID))
-    setBody(
-      composeUpstreamBody(
-        view.Ticket.body ?? '',
-        chosen.map((c) => ({ id: c.ID, author: c.Author, body: c.Body })),
-      ),
-    )
+    setToggles((prev) => new Map(prev).set(id, on))
   }
 
   async function recheck() {
@@ -121,7 +131,7 @@ export function UpstreamFilingPanel({
       const next = await getUIView<GitHubStatusData>(
         `/v1/github/status?siding=${encodeURIComponent(project)}`,
       )
-      setStatus(next)
+      setRecheckResult({ base: view.GitHubStatus, result: next })
       setRecheckMsg(next.ready ? 'Ready for direct filing.' : 'Still not ready.')
       if (next.ready) onChanged?.()
     } catch (e) {
@@ -167,7 +177,7 @@ export function UpstreamFilingPanel({
             value={repo}
             placeholder="owner/repo"
             autoComplete="off"
-            onChange={(e) => setRepo(e.target.value)}
+            onChange={(e) => setRepoEdit(e.target.value)}
           />
           <label className="fog-field" htmlFor="fog-title">
             Title
@@ -178,7 +188,7 @@ export function UpstreamFilingPanel({
             type="text"
             value={title}
             autoComplete="off"
-            onChange={(e) => setTitle(e.target.value)}
+            onChange={(e) => setTitleEdit(e.target.value)}
           />
           {comments.length > 0 ? (
             <fieldset className="upstream-comment-list">
@@ -189,7 +199,7 @@ export function UpstreamFilingPanel({
                 <label key={c.ID} className="upstream-comment-opt">
                   <input
                     type="checkbox"
-                    checked={selected.has(c.ID)}
+                    checked={toggles.get(c.ID) ?? c.Selected}
                     onChange={(e) => toggleComment(c.ID, e.target.checked)}
                   />
                   <span>
@@ -208,7 +218,7 @@ export function UpstreamFilingPanel({
             className="outbox-edit-textarea"
             rows={8}
             value={body}
-            onChange={(e) => setBody(e.target.value)}
+            onChange={(e) => setBodyEdit(e.target.value)}
           />
           {canonical === '' ? (
             <p className="fog-hint" id="fog-hint" role="status">
