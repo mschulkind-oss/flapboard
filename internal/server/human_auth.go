@@ -396,7 +396,7 @@ func wantsHTML(r *http.Request) bool {
 // writeHumanApprovalRequired answers a human-gated request that lacks a human
 // session: friendly HTML with the exact command for browsers, JSON for APIs.
 func writeHumanApprovalRequired(w http.ResponseWriter, r *http.Request) {
-	if !wantsHTML(r) {
+	if wantsUIJSONMutation(r) || !wantsHTML(r) {
 		writeError(w, http.StatusForbidden, "human_approval_required", "human browser session required; run 'flapboard auth browser' on the host")
 		return
 	}

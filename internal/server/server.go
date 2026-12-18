@@ -3250,7 +3250,7 @@ func (s *Server) handleWebGitHubEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.SetConfig(updatedCfg)
-	if prefersJSON(r) {
+	if uiJSON(r) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"enabled":         updatedCfg.GitHubUpstream.Enabled,
 			"github_upstream": updatedCfg.GitHubUpstream,
@@ -3284,7 +3284,7 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 		redirectRaw = r.PostFormValue("redirect")
 	}
 	if !githubRepoRe.MatchString(repo) {
-		if prefersJSON(r) {
+		if uiJSON(r) {
 			writeError(w, http.StatusBadRequest, "invalid_repo", "repo must be in owner/repo format")
 			return
 		}
@@ -3295,7 +3295,7 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 	proj, err := s.hub.Store().GetProject(slug)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrProjectNotAdopted) {
-			if prefersJSON(r) {
+			if uiJSON(r) {
 				writeError(w, http.StatusNotFound, "not_found", err.Error())
 				return
 			}
@@ -3306,7 +3306,7 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if proj.EffectiveType() != model.BoardTypeExternal {
-		if prefersJSON(r) {
+		if uiJSON(r) {
 			writeError(w, http.StatusBadRequest, "not_siding", "project is not a siding")
 			return
 		}
@@ -3325,14 +3325,14 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 		Actor: actor,
 	})
 	if err != nil {
-		if prefersJSON(r) {
+		if uiJSON(r) {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
 		writeUIMutationError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	if prefersJSON(r) {
+	if uiJSON(r) {
 		writeJSON(w, http.StatusOK, updated)
 		return
 	}
@@ -3396,7 +3396,7 @@ func (s *Server) handleWebFeedback(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request) {
 	cfg := s.hub.Config()
 	if cfg != nil && !cfg.GitHubUpstream.EffectiveAllowSelfFeedback() {
-		if prefersJSON(r) {
+		if uiJSON(r) {
 			writeError(w, http.StatusForbidden, "self_feedback_disabled", "self-feedback upstreaming is disabled")
 			return
 		}
@@ -3404,7 +3404,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if cfg == nil || !cfg.GitHubUpstream.Enabled {
-		if prefersJSON(r) {
+		if uiJSON(r) {
 			writeError(w, http.StatusForbidden, "upstream_disabled", "github_upstream is not enabled")
 			return
 		}
@@ -3442,7 +3442,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 
 	title = strings.TrimSpace(title)
 	if title == "" {
-		if prefersJSON(r) {
+		if uiJSON(r) {
 			writeError(w, http.StatusBadRequest, "missing_title", "title is required")
 			return
 		}
@@ -3461,7 +3461,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 		approvedBy = "human"
 	}
 	if !isHumanActor(approvedBy) {
-		if prefersJSON(r) {
+		if uiJSON(r) {
 			writeError(w, http.StatusForbidden, "human_required", "upstream issue creation requires a human actor")
 			return
 		}
@@ -3479,7 +3479,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 		Actor:     approvedBy,
 	})
 	if err != nil {
-		if prefersJSON(r) {
+		if uiJSON(r) {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
@@ -3507,7 +3507,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 			status = http.StatusBadGateway
 			code = "upstream_failed"
 		}
-		if prefersJSON(r) {
+		if uiJSON(r) {
 			writeError(w, status, code, err.Error())
 			return
 		}
@@ -3515,7 +3515,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if prefersJSON(r) {
+	if uiJSON(r) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ticket":  updated,
 			"comment": comment,

@@ -75,9 +75,15 @@ func (s *Server) serveUIView(w http.ResponseWriter, r *http.Request, h http.Hand
 
 // requireUIAuth accepts a valid bearer token (with token scope enforcement) or, when web auth is
 // enabled, a valid browser session. It never grants anonymous access.
+// It mirrors requireAuthOrWebSession: with web auth disabled (or a valid session, cookie, or
+// allowlisted Tailscale identity) an unauthenticated browser reads the same view models as the
+// HTML Web UI, while explicit bearer tokens and DisableWebUI fall through to requireAuth.
 func (s *Server) requireUIAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.webAuthEnabled() && strings.TrimSpace(r.Header.Get("Authorization")) == "" && s.isWebAuthenticated(r) {
+		if !s.opts.DisableWebUI && strings.TrimSpace(r.Header.Get("Authorization")) == "" && s.isWebAuthenticated(r) {
+			if s.hasValidHumanSession(r) {
+				s.setHumanSessionCookie(w, r)
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -103,4 +109,35 @@ func (s *Server) registerUIAPIRoutes() {
 		s.handleWebRoadmap(w, r)
 	})
 	route("GET /v1/ui/feedback", s.handleWebFeedback)
+	s.registerUIMutationRoutes()
+}
+
+// registerUIMutationRoutes adds POST /v1/ui/* mirrors of the /ui/* mutation routes. They share the
+// same handlers, human-approval gate, and CSRF guard, but always answer with structured JSON.
+func (s *Server) registerUIMutationRoutes() {
+	if s.opts.DisableWebUI {
+		return
+	}
+	gated := func(pattern string, fn http.HandlerFunc) {
+		s.mux.Handle(pattern, s.webSecurityHeaders(markUIJSONMutation(s.requireUIAuth(s.requireHumanApproval(fn)))))
+	}
+	open := func(pattern string, fn http.HandlerFunc) {
+		s.mux.Handle(pattern, s.webSecurityHeaders(markUIJSONMutation(s.requireUIAuth(fn))))
+	}
+	gated("POST /v1/ui/outbox/{ticket}/{cid}/approve", s.handleWebOutboxApprove)
+	gated("POST /v1/ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject)
+	gated("POST /v1/ui/outbox/tickets/{id}/admit", s.handleWebOutboxAdmit)
+	gated("POST /v1/ui/outbox/tickets/{id}/decline", s.handleWebOutboxDecline)
+	gated("POST /v1/ui/outbox/tickets/{id}/approve-build", s.handleWebOutboxApproveBuild)
+	gated("POST /v1/ui/outbox/tickets/{id}/decline-build", s.handleWebOutboxDeclineBuild)
+	gated("POST /v1/ui/outbox/tickets/{id}/skip", s.handleWebOutboxSkip)
+	gated("POST /v1/ui/outbox/proposals/{pid}/approve", s.handleWebOutboxProposalApprove)
+	gated("POST /v1/ui/outbox/proposals/{pid}/reject", s.handleWebOutboxProposalReject)
+	gated("POST /v1/ui/outbox/pr-actions/{id}/approve", s.handleWebPRActionApprove)
+	gated("POST /v1/ui/outbox/bridge/{id}/approve", s.handleWebOutboxBridgeApprove)
+	gated("POST /v1/ui/outbox/bridge/{id}/reject", s.handleWebOutboxBridgeReject)
+	gated("POST /v1/ui/outbox/pr-actions/{id}/reject", s.handleWebPRActionReject)
+	gated("POST /v1/ui/github/enable", s.handleWebGitHubEnable)
+	open("POST /v1/ui/feedback", s.handleWebFeedbackSubmit)
+	open("POST /v1/ui/sidings/{slug}/repo", s.handleWebSidingRepo)
 }
