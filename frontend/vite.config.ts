@@ -8,6 +8,7 @@ const backend = process.env.FLAPBOARD_BACKEND ?? 'http://127.0.0.1:8312'
 
 export default defineConfig({
   plugins: [react()],
+  cacheDir: '.tmp/vite',
   build: {
     outDir: 'dist',
     emptyOutDir: true,

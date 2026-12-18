@@ -54,6 +54,7 @@ storybook-build:
         echo "✗ no 'build-storybook' script in frontend/package.json yet — Storybook is added by fe-2." >&2
         exit 1
     fi
+    if [ ! -x node_modules/.bin/storybook ]; then npm ci; fi
     npm run build-storybook -w frontend
 
 # Install the host binary into $GOBIN/<name> (default flapboard; falls back to $GOPATH/bin).
@@ -210,7 +211,7 @@ dev-ro host="" port="" store="": web-ensure
 
 check: format lint test
 
-check-ci: lint-ci test frontend-check
+check-ci: lint-ci test frontend-check storybook-build
 
 # Frontend gate: format, lint, typecheck, Vitest, and the production build.
 # Installs workspace dependencies first when a clean checkout has none.

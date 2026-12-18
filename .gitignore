@@ -26,5 +26,6 @@ yolo-jail.local.jsonc
 node_modules/
 frontend/dist/
 frontend/storybook-static/
+frontend/.tmp/
 web/dist/*
 !web/dist/.gitkeep

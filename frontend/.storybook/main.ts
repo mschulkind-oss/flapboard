@@ -9,7 +9,10 @@ const config: StorybookConfig = {
   },
   async viteFinal(cfg) {
     // The Storybook runtime itself is large; the advisory is noise for this workbench.
-    return mergeConfig(cfg, { build: { chunkSizeWarningLimit: 2000 } })
+    return mergeConfig(cfg, {
+      cacheDir: '.tmp/storybook-vite',
+      build: { chunkSizeWarningLimit: 2000 },
+    })
   },
 }
 
