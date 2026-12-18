@@ -695,3 +695,284 @@ func TestAttentionPendingItemUsesProjectedSeq(t *testing.T) {
 		t.Fatalf("stale cursor returned %d items, want all %d", len(again), len(items))
 	}
 }
+
+// lastGlobalSeqOf returns the global sequence of the newest persisted event on ticketID.
+func lastGlobalSeqOf(t *testing.T, h *hub.Hub, ticketID string) int64 {
+	t.Helper()
+	events, err := h.Index().EventsSince(0, index.EventFilter{})
+	if err != nil {
+		t.Fatalf("EventsSince: %v", err)
+	}
+	var last int64
+	for _, ev := range events {
+		if ev.TicketID == ticketID && ev.Seq > last {
+			last = ev.Seq
+		}
+	}
+	if last == 0 {
+		t.Fatalf("no persisted events for %s", ticketID)
+	}
+	return last
+}
+
+// globalHeadSeq returns the hub-wide head sequence as the JSON number a health response carries.
+func globalHeadSeq(t *testing.T, h *hub.Hub) float64 {
+	t.Helper()
+	head, err := h.HeadSeq()
+	if err != nil {
+		t.Fatalf("HeadSeq: %v", err)
+	}
+	return float64(head)
+}
+
+// fileIncomingTicket files a ticket into project from another project, making it a pending item there.
+func fileIncomingTicket(t *testing.T, h *hub.Hub, project, title string) string {
+	t.Helper()
+	tk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: project, Kind: "task", Title: title, Actor: "project:other/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket %q: %v", title, err)
+	}
+	return tk.ID
+}
+
+// attentionItemFor returns the attention item for ticketID from a /v1/attention body.
+func attentionItemFor(t *testing.T, body []byte, ticketID string) map[string]any {
+	t.Helper()
+	items, _ := decodeJSONMap(t, body)["items"].([]any)
+	for _, raw := range items {
+		if it, ok := raw.(map[string]any); ok && it["ticket_id"] == ticketID {
+			return it
+		}
+	}
+	t.Fatalf("attention item %s missing: %s", ticketID, body)
+	return nil
+}
+
+// attentionIDs returns the ticket IDs in a /v1/attention body.
+func attentionIDs(t *testing.T, body []byte) []string {
+	t.Helper()
+	items, _ := decodeJSONMap(t, body)["items"].([]any)
+	ids := make([]string, 0, len(items))
+	for _, raw := range items {
+		if it, ok := raw.(map[string]any); ok {
+			ids = append(ids, fmt.Sprint(it["ticket_id"]))
+		}
+	}
+	return ids
+}
+
+// anonymousHealthTokens are the two anonymous forms: no Authorization header and an invalid bearer,
+// which apiReadContext also treats as anonymous.
+var anonymousHealthTokens = []struct{ name, tok string }{
+	{"no-auth", ""},
+	{"invalid-bearer", "fb_prov_not_a_real_token"},
+}
+
+// TestAnonymousHealthProjectsOnAudienceHub: on a hub with audience sharing, an anonymous /v1/health gets a
+// projected epoch distinct from the global epoch, and head_seq counts only anonymous-readable events, so
+// hidden events never reach it and new hidden events leave it unchanged.
+func TestAnonymousHealthProjectsOnAudienceHub(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	client := ts.Client()
+	for _, tc := range anonymousHealthTokens {
+		code, body := doReq(t, client, http.MethodGet, ts.URL+"/v1/health", tc.tok, "", "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("%s: GET /v1/health status=%d: %s", tc.name, code, body)
+		}
+		m := decodeJSONMap(t, body)
+		epoch, _ := m["epoch"].(string)
+		if m["status"] != "ok" || m["store_mode"] != "local" {
+			t.Fatalf("%s: status/store_mode = %v/%v, want ok/local: %s", tc.name, m["status"], m["store_mode"], body)
+		}
+		if !strings.HasPrefix(epoch, h.Epoch()+"-p") || epoch == h.Epoch() {
+			t.Fatalf("%s: epoch=%q, want projected form of base %q", tc.name, epoch, h.Epoch())
+		}
+		if m["head_seq"] != float64(0) {
+			t.Fatalf("%s: head_seq=%v, want 0 (no anonymous-readable events): %s", tc.name, m["head_seq"], body)
+		}
+		if global := globalHeadSeq(t, h); m["head_seq"].(float64) >= global {
+			t.Fatalf("%s: head_seq=%v not strictly below global head %v", tc.name, m["head_seq"], global)
+		}
+	}
+
+	// New hidden events (alpha has no audience sharing and anonymous cannot read it) raise the global head
+	// but leave the anonymous projected epoch and head unchanged.
+	_, before := doReq(t, client, http.MethodGet, ts.URL+"/v1/health", "", "", "", nil)
+	beforeM := decodeJSONMap(t, before)
+	globalBefore := globalHeadSeq(t, h)
+	for _, title := range []string{"hidden alpha one", "hidden alpha two"} {
+		if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: title, Actor: "project:beta/agent"}); err != nil {
+			t.Fatalf("CreateTicket %q: %v", title, err)
+		}
+	}
+	if globalAfter := globalHeadSeq(t, h); globalAfter <= globalBefore {
+		t.Fatalf("global head did not advance: %v -> %v", globalBefore, globalAfter)
+	}
+	_, after := doReq(t, client, http.MethodGet, ts.URL+"/v1/health", "", "", "", nil)
+	afterM := decodeJSONMap(t, after)
+	if afterM["epoch"] != beforeM["epoch"] || afterM["head_seq"] != beforeM["head_seq"] {
+		t.Fatalf("hidden events changed anonymous health: before %s after %s", before, after)
+	}
+}
+
+// TestAnonymousHealthFailsClosedOnLoadErr: with the catalog unreadable, an anonymous /v1/health reports
+// head_seq 0 and the base epoch.
+func TestAnonymousHealthFailsClosedOnLoadErr(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	breakProjectCatalog(t, h)
+	for _, tc := range anonymousHealthTokens {
+		code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", tc.tok, "", "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("%s: GET /v1/health status=%d: %s", tc.name, code, body)
+		}
+		m := decodeJSONMap(t, body)
+		if m["status"] != "ok" || m["store_mode"] != "local" || m["head_seq"] != float64(0) || m["epoch"] != h.Epoch() {
+			t.Fatalf("%s: got %s, want ok/local, head_seq 0, base epoch %q", tc.name, body, h.Epoch())
+		}
+	}
+}
+
+// TestHealthLegacyOwnerExactGlobalValues: a hub-level owner on a hub with non-zero global events gets the
+// exact global epoch and head_seq on /v1/health.
+func TestHealthLegacyOwnerExactGlobalValues(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provAdminTok, "human:admin", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/health (owner) status=%d: %s", code, body)
+	}
+	m := decodeJSONMap(t, body)
+	if m["status"] != "ok" || m["store_mode"] != "local" || m["epoch"] != h.Epoch() || m["head_seq"] != globalHeadSeq(t, h) {
+		t.Fatalf("owner health=%s, want ok/local, epoch %q, head_seq %v", body, h.Epoch(), globalHeadSeq(t, h))
+	}
+	if globalHeadSeq(t, h) == 0 {
+		t.Fatalf("fixture has no global events")
+	}
+}
+
+// TestAttentionLegacyOwnerExactGlobalValues: a hub-level owner gets the global epoch, the exact global
+// latest_seq on a readable pending item, and global after_seq cursor filtering and reset.
+func TestAttentionLegacyOwnerExactGlobalValues(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	id := fileIncomingTicket(t, h, "beta", "incoming for owner")
+	seq := lastGlobalSeqOf(t, h, id)
+	client := ts.Client()
+	base := ts.URL + "/v1/attention?for=beta"
+
+	code, body := doReq(t, client, http.MethodGet, base, provAdminTok, "human:admin", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/attention (owner) status=%d: %s", code, body)
+	}
+	if m := decodeJSONMap(t, body); m["epoch"] != h.Epoch() {
+		t.Fatalf("owner attention epoch=%v, want global %q", m["epoch"], h.Epoch())
+	}
+	if got := attentionItemFor(t, body, id)["latest_seq"]; got != float64(seq) {
+		t.Fatalf("owner latest_seq=%v, want global %d", got, seq)
+	}
+
+	// Cursor at seq-1 keeps the item; cursor at seq excludes it.
+	cases := []struct {
+		after string
+		want  bool
+	}{
+		{fmt.Sprintf("%s:%d", h.Epoch(), seq-1), true},
+		{fmt.Sprintf("%s:%d", h.Epoch(), seq), false},
+	}
+	for _, c := range cases {
+		code, body = doReq(t, client, http.MethodGet, base+"&after_seq="+c.after, provAdminTok, "human:admin", "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("after_seq=%s status=%d: %s", c.after, code, body)
+		}
+		if got := slices.Contains(attentionIDs(t, body), id); got != c.want {
+			t.Fatalf("after_seq=%s contains %s=%v, want %v: %s", c.after, id, got, c.want, body)
+		}
+	}
+
+	// A bare cursor beyond the global head resets to every pending item.
+	code, body = doReq(t, client, http.MethodGet, fmt.Sprintf("%s&after_seq=%.0f", base, globalHeadSeq(t, h)+100), provAdminTok, "human:admin", "", nil)
+	if code != http.StatusOK || !slices.Contains(attentionIDs(t, body), id) {
+		t.Fatalf("bare cursor beyond head did not reset: status=%d %s", code, body)
+	}
+	// A cursor from a previous epoch resets too.
+	code, body = doReq(t, client, http.MethodGet, base+"&after_seq=stale-epoch:999", provAdminTok, "human:admin", "", nil)
+	if code != http.StatusOK || !slices.Contains(attentionIDs(t, body), id) {
+		t.Fatalf("stale epoch cursor did not reset: status=%d %s", code, body)
+	}
+}
+
+// TestHealthNonAudienceCallerGlobalValues: an authenticated principal with no audience view, on a hub with
+// audience sharing elsewhere, gets the exact global epoch and head_seq on /v1/health.
+func TestHealthNonAudienceCallerGlobalValues(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provScopedTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/health (scoped) status=%d: %s", code, body)
+	}
+	m := decodeJSONMap(t, body)
+	if m["status"] != "ok" || m["store_mode"] != "local" || m["epoch"] != h.Epoch() || m["head_seq"] != globalHeadSeq(t, h) {
+		t.Fatalf("non-audience health=%s, want ok/local, epoch %q, head_seq %v", body, h.Epoch(), globalHeadSeq(t, h))
+	}
+}
+
+// TestNonAudienceAttentionUsesGlobalSeq: an authenticated non-audience principal gets the global epoch, the
+// exact global latest_seq on a readable pending item, and global after_seq cursor filtering and reset.
+func TestNonAudienceAttentionUsesGlobalSeq(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	id := fileIncomingTicket(t, h, "alpha", "incoming for scoped")
+	seq := lastGlobalSeqOf(t, h, id)
+	client := ts.Client()
+	base := ts.URL + "/v1/attention?for=alpha"
+
+	code, body := doReq(t, client, http.MethodGet, base, provScopedTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/attention (scoped) status=%d: %s", code, body)
+	}
+	if m := decodeJSONMap(t, body); m["epoch"] != h.Epoch() {
+		t.Fatalf("scoped attention epoch=%v, want global %q", m["epoch"], h.Epoch())
+	}
+	if got := attentionItemFor(t, body, id)["latest_seq"]; got != float64(seq) {
+		t.Fatalf("scoped latest_seq=%v, want global %d", got, seq)
+	}
+	for _, c := range []struct {
+		after string
+		want  bool
+	}{
+		{fmt.Sprintf("%s:%d", h.Epoch(), seq-1), true},
+		{fmt.Sprintf("%s:%d", h.Epoch(), seq), false},
+	} {
+		code, body = doReq(t, client, http.MethodGet, base+"&after_seq="+c.after, provScopedTok, "", "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("after_seq=%s status=%d: %s", c.after, code, body)
+		}
+		if got := slices.Contains(attentionIDs(t, body), id); got != c.want {
+			t.Fatalf("after_seq=%s contains %s=%v, want %v: %s", c.after, id, got, c.want, body)
+		}
+	}
+	code, body = doReq(t, client, http.MethodGet, fmt.Sprintf("%s&after_seq=%.0f", base, globalHeadSeq(t, h)+100), provScopedTok, "", "", nil)
+	if code != http.StatusOK || !slices.Contains(attentionIDs(t, body), id) {
+		t.Fatalf("bare cursor beyond head did not reset: status=%d %s", code, body)
+	}
+}
+
+// TestAnonymousHealthLegacyNoAudienceExactValues: on a hub with no audience sharing and non-zero events, an
+// unauthenticated /v1/health returns the exact global epoch and head_seq.
+func TestAnonymousHealthLegacyNoAudienceExactValues(t *testing.T) {
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{}, projectedNoAudienceSharing)
+	seedBetaTickets(t, h)
+	if globalHeadSeq(t, h) == 0 {
+		t.Fatalf("fixture has no global events")
+	}
+	code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", "", "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/health (anonymous) status=%d: %s", code, body)
+	}
+	m := decodeJSONMap(t, body)
+	if m["status"] != "ok" || m["store_mode"] != "local" || m["epoch"] != h.Epoch() || m["head_seq"] != globalHeadSeq(t, h) {
+		t.Fatalf("anonymous legacy health=%s, want ok/local, epoch %q, head_seq %v", body, h.Epoch(), globalHeadSeq(t, h))
+	}
+}
