@@ -1,0 +1,91 @@
+/* Component-local styles for DependencyGraph. Colours and spacing come from design-system tokens. */
+.dependency-graph {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  font-family: var(--sans);
+  color: var(--text);
+}
+
+.dependency-graph .dep-center {
+  margin: 0;
+}
+
+.dependency-graph .dep-unavailable {
+  margin: 0;
+  color: var(--amber-ink);
+}
+
+.dependency-graph .dep-empty {
+  margin: 0;
+  color: var(--muted);
+}
+
+.dependency-graph .dep-graph {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.dependency-graph .dep-group-toggle,
+.dependency-graph .dep-node {
+  font: inherit;
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: var(--s-1) var(--s-2);
+  text-align: left;
+  cursor: pointer;
+}
+
+.dependency-graph .dep-group-toggle:focus-visible,
+.dependency-graph .dep-node:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.dependency-graph .dep-count,
+.dependency-graph .dep-rel,
+.dependency-graph .dep-project {
+  color: var(--muted);
+}
+
+.dependency-graph .dep-list,
+.dependency-graph .dep-children,
+.dependency-graph .dep-fallback {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.dependency-graph .dep-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+  margin-top: var(--s-1);
+}
+
+/* Indent is applied as a per-level step in the inline style, so nesting never exceeds the cap. */
+.dependency-graph .dep-item {
+  margin-top: var(--s-1);
+}
+
+.dependency-graph .dep-detail {
+  margin: var(--s-1) 0 0;
+  padding: var(--s-2);
+  border-left: 2px solid var(--border-strong);
+}
+
+.dependency-graph .dep-detail p {
+  margin: 0 0 var(--s-1);
+}
+
+.dependency-graph .dep-fallback {
+  font-size: 0.85em;
+  color: var(--muted);
+}
+
+.dependency-graph .dep-fallback li {
+  margin-top: var(--s-1);
+}
