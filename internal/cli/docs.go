@@ -65,6 +65,7 @@ var commandRegistry = []commandDoc{
 	{Name: "docs", Group: "Discovery", Summary: "List every command grouped by task (--output json or --json for agents); 'docs sync' pushes checkout docs", Examples: []string{"flapboard docs", "flapboard docs --output json", "flapboard docs sync --project flapboard"}},
 	{Name: "roadmap", Group: "Client", Summary: "Sync a checkout roadmap ('roadmap sync') or show a project's synced roadmap ('roadmap <project>', --json)", Examples: []string{"flapboard roadmap sync --project flapboard", "flapboard roadmap flapboard --json"}},
 	{Name: "charter", Group: "Client", Summary: "Show a project's published charter ('charter show') or publish one from a file ('charter publish')", Examples: []string{"flapboard charter show flapboard --json", "flapboard charter publish --project flapboard --file docs/charter.md"}},
+	{Name: "roadmap-version", Group: "Client", Summary: "Owner audience roadmap versions: 'roadmap-version list|publish|request-refresh|verify'", Examples: []string{"flapboard roadmap-version list flapboard --json", "flapboard roadmap-version publish --project flapboard --audience oss --file docs/roadmap.md"}},
 	{Name: "__schema", Group: "Discovery", Summary: "Emit the machine-readable command schema as JSON (same data as docs --output json)", Examples: []string{"flapboard __schema"}},
 }
 

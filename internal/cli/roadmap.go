@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -320,9 +321,11 @@ func cmdRoadmapSync(args []string, stdout, stderr io.Writer) error {
 	root := fs.String("root", ".", "repository checkout root")
 	baseURL := fs.String("url", "", "hub base URL (overrides FLAPBOARD_URL)")
 	token := fs.String("token", "", "bearer token (overrides FLAPBOARD_TOKEN)")
+	repo := fs.String("repo", "", "source repository (owner/name) recorded as provenance")
+	revision := fs.String("revision", "", "source revision recorded as provenance")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "usage: flapboard roadmap sync [--project <slug>] [--file <path>] [--root <dir>] [--url <url>] [--token <tok>] [--json]")
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard roadmap sync [--project <slug>] [--file <path>] [--root <dir>] [--repo <repo>] [--revision <rev>] [--url <url>] [--token <tok>] [--json]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -349,6 +352,13 @@ func cmdRoadmapSync(args []string, stdout, stderr io.Writer) error {
 	}
 	entries, warnings := parseRoadmapMarkdown(string(raw), repoPath, rootAbs)
 	snap := model.RoadmapSnapshot{Entries: entries}
+	// Provenance is sent only when given; a non-empty raw value counts as sent, so the hub can refuse it.
+	if *repo != "" {
+		snap.SourceRepo = *repo
+	}
+	if *revision != "" {
+		snap.SourceRevision = *revision
+	}
 
 	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 	if err != nil {
@@ -356,6 +366,10 @@ func cmdRoadmapSync(args []string, stdout, stderr io.Writer) error {
 	}
 	var res roadmapSyncResponse
 	if err := c.doJSON(http.MethodPost, "/v1/projects/"+url.PathEscape(slug)+"/roadmap/sync", snap, "", &res); err != nil {
+		var hs *httpStatusError
+		if errors.As(err, &hs) && hs.code == "roadmap_source_mismatch" {
+			return fmt.Errorf("%w\nhint: --repo must match the project's effective roadmap source; run 'flapboard roadmap-version list %s' to see it", err, slug)
+		}
 		return err
 	}
 	for _, w := range warnings {
