@@ -48,6 +48,9 @@ type SyncAdapter interface {
 type MarkdownStore struct {
 	root string
 	mu   sync.Mutex
+	// scanCache holds the last parsed ticket.md per path for dependency and sequence scans. It is
+	// keyed by exact file content, so a changed file is always re-parsed. Guarded by mu.
+	scanCache map[string]scanCacheEntry
 }
 
 // NewMarkdownStore initializes a MarkdownStore rooted at dir.
@@ -1244,7 +1247,7 @@ func (s *MarkdownStore) findTicketDirLocked(canonical string) (string, error) {
 	if err != nil {
 		return "", ErrNotFound
 	}
-	var fallbackAliasDir string
+	// A canonical directory match always wins, so look for it before reading any ticket.md.
 	for _, pe := range projEntries {
 		if !pe.IsDir() || strings.HasPrefix(pe.Name(), ".") {
 			continue
@@ -1262,21 +1265,29 @@ func (s *MarkdownStore) findTicketDirLocked(canonical string) (string, error) {
 			if err == nil && cid == canonical {
 				return filepath.Join(projDir, te.Name()), nil
 			}
-			if fallbackAliasDir == "" {
-				tDir := filepath.Join(projDir, te.Name())
-				if tk, rerr := readTicketMarkdown(filepath.Join(tDir, "ticket.md")); rerr == nil {
-					for _, a := range tk.Aliases {
-						if a == canonical {
-							fallbackAliasDir = tDir
-							break
-						}
-					}
+		}
+	}
+	// Otherwise fall back to the first ticket that lists canonical as a moved-from alias.
+	for _, pe := range projEntries {
+		if !pe.IsDir() || strings.HasPrefix(pe.Name(), ".") {
+			continue
+		}
+		projDir := filepath.Join(s.root, pe.Name())
+		tEntries, err := os.ReadDir(projDir)
+		if err != nil {
+			continue
+		}
+		for _, te := range tEntries {
+			if !te.IsDir() {
+				continue
+			}
+			tDir := filepath.Join(projDir, te.Name())
+			if tk, rerr := readTicketMarkdown(filepath.Join(tDir, "ticket.md")); rerr == nil {
+				if slices.Contains(tk.Aliases, canonical) {
+					return tDir, nil
 				}
 			}
 		}
-	}
-	if fallbackAliasDir != "" {
-		return fallbackAliasDir, nil
 	}
 	return "", ErrNotFound
 }
@@ -1346,6 +1357,10 @@ func readTicketMarkdown(path string) (model.Ticket, error) {
 	if err != nil {
 		return model.Ticket{}, err
 	}
+	return parseTicketMarkdown(path, raw)
+}
+
+func parseTicketMarkdown(path string, raw []byte) (model.Ticket, error) {
 	fm, body, err := splitFrontmatter(raw)
 	if err != nil {
 		return model.Ticket{}, fmt.Errorf("%s: %w", path, err)

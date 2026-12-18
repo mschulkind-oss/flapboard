@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -56,6 +57,7 @@ func (g *DependencyGraph) HasPath(fromID, wantID string) bool {
 // in depends_on by readable ticket.md files. Unreadable ticket.md files are skipped.
 func (s *MarkdownStore) reservedSeqsLocked(wantPrefix string) (map[int]bool, error) {
 	reserved := map[int]bool{}
+	next := map[string]scanCacheEntry{}
 	projEntries, err := os.ReadDir(s.root)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -88,7 +90,7 @@ func (s *MarkdownStore) reservedSeqsLocked(wantPrefix string) (map[int]bool, err
 			if _, err := os.Stat(ticketPath); err != nil {
 				continue
 			}
-			tk, err := readTicketMarkdown(ticketPath)
+			tk, err := s.readScannedTicketLocked(ticketPath, next)
 			if err != nil {
 				continue
 			}
@@ -96,6 +98,7 @@ func (s *MarkdownStore) reservedSeqsLocked(wantPrefix string) (map[int]bool, err
 			mark(tk.DependsOn)
 		}
 	}
+	s.scanCache = next
 	return reserved, nil
 }
 
@@ -110,6 +113,7 @@ func (s *MarkdownStore) loadDependencyGraphLocked() (*DependencyGraph, error) {
 		return nil, fmt.Errorf("read store root: %w", err)
 	}
 	var tickets []model.Ticket
+	next := map[string]scanCacheEntry{}
 	for _, pe := range projEntries {
 		if !pe.IsDir() || strings.HasPrefix(pe.Name(), ".") {
 			continue
@@ -127,14 +131,42 @@ func (s *MarkdownStore) loadDependencyGraphLocked() (*DependencyGraph, error) {
 			if _, err := os.Stat(ticketPath); err != nil {
 				continue
 			}
-			tk, err := readTicketMarkdown(ticketPath)
+			tk, err := s.readScannedTicketLocked(ticketPath, next)
 			if err != nil {
 				return nil, fmt.Errorf("read ticket %s: %w", ticketPath, err)
 			}
 			tickets = append(tickets, tk)
 		}
 	}
+	s.scanCache = next
 	return buildDependencyGraph(tickets), nil
+}
+
+// scanCacheEntry is a ticket.md's exact bytes and the ticket parsed from them.
+type scanCacheEntry struct {
+	raw []byte
+	tk  model.Ticket
+}
+
+// readScannedTicketLocked requires s.mu. It returns the parsed ticket for path, reusing the cached
+// parse only when the file bytes are unchanged. Parse failures are never cached, so malformed files
+// still fail closed. Entries used by this scan are carried into next; the caller installs next as
+// the new cache, which drops entries for tickets that no longer exist.
+func (s *MarkdownStore) readScannedTicketLocked(path string, next map[string]scanCacheEntry) (model.Ticket, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	if e, ok := s.scanCache[path]; ok && bytes.Equal(e.raw, raw) {
+		next[path] = e
+		return e.tk, nil
+	}
+	tk, err := parseTicketMarkdown(path, raw)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	next[path] = scanCacheEntry{raw: raw, tk: tk}
+	return tk, nil
 }
 
 func buildDependencyGraph(tickets []model.Ticket) *DependencyGraph {
