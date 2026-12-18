@@ -559,11 +559,12 @@ Fences list exact repository-relative files, including planned new files, not di
 - **After:** tg-5d
 - **Seat:** build
 - **Waits on questions:** none
-- **Scope (Part 5 of 7 — server read paths):** Build view selection and gap 5's disallowed fallback for `/v1` reads, search, counts, links and events. The Web page is not part of this task.
+- **Scope (Part 5 of 7 — server read paths):** Build view selection and gap 5's disallowed fallback for `/v1` reads, search, counts, links and events. The Web roadmap page is not part of this task (`tg-5f`); the search branches of `handleWebBoard` and `handleWebExternal` are.
 - **Designer decisions (owner may overturn):**
   - **One view per request.** The view is computed once per `(readGate, project)` and cached on the gate, so every caller in one request sees the same selection.
   - **Source view responses stay unchanged.** For a source view, `handleListRoadmap` omits the `view` object, so owners and principals that match no audience keep today's response byte for byte.
   - **Entry order.** In an audience view, public source entries come first, followed by the approved version's entries.
+  - **Search order ([D9](scoped-docs-and-roadmaps.md#audience-search-order), from an operator retry request).** When the gate selects an audience view for any project, search hits carry `rank: 0` and are sorted by `updated_at` descending, then `id` descending. BM25 scores and the order they produce depend on hidden tickets, so they are not served to that caller.
 - **Change:**
   - `internal/server/policy_api.go`:
     - **`roadmapView`.** Add a `roadmapView` type with these fields:
@@ -586,7 +587,16 @@ Fences list exact repository-relative files, including planned new files, not di
     - The top-level `synced_at` is the approved version's `published_at`, or the zero time.
     - Public source entries carry the zero `synced_at`.
     - The `view` object holds only the allowlisted fields.
-  - `internal/server/server.go`: Only as needed to route SSE and replay through the changed `eventReadable`.
+  - `internal/server/server.go`:
+    - Route SSE and replay through the changed `eventReadable`.
+    - **Search for audience callers.** Add `(*readGate).anyAudienceView()` in `policy_api.go`. It reports whether `roadmapViewFor` returns `kind: audience` for any slug in `g.projects`. When it is true, `handleSearch` and the search branches of `handleWebBoard` and `handleWebExternal` apply the [search ranking rule](scoped-docs-and-roadmaps.md#audience-search-order):
+      1. Call `SearchTickets` with `Limit: 0`.
+      2. Drop hits `allowsTicket` denies.
+      3. Set each `model.SearchResult.Rank` to `0`.
+      4. Stable-sort by `UpdatedAt` descending, then `ID` descending.
+      5. Apply the request limit or page cap last.
+
+      When it is false, the code takes today's path unchanged. `internal/index` is not edited.
 - **Tests first:**
   - **Opposing directions.** An owner and an audience member read the same project.
   - **Disallowed fallback.** The audience member gets no version in each of these cases:
@@ -596,6 +606,10 @@ Fences list exact repository-relative files, including planned new files, not di
     - the audience is malformed;
     - `sharing.yaml` is unparseable.
   - **Changed disclosure.** Adding an audience hides `peers` source entries and their `kind: roadmap` tickets from its members in search, counts, links and events.
+  - **Search statistics.** Set up an audience member, a visible public ticket and a hidden `peers` `kind: roadmap` ticket that both match the query, in two projects:
+    - Adding more hidden tickets that contain the query terms (non-public `kind: roadmap` tickets, or tickets in a project the member cannot read) leaves the member's `GET /v1/search` response byte-identical. This holds with `kind=roadmap`, with a `limit` smaller than the hit count, and when the search is narrowed to a project that has no audience.
+    - Every hit has `rank` `0` and the hits are in `updated_at` order.
+    - In the same setup, an owner and a principal with no audience view get BM25 `rank` values and BM25 order, equal to `Hub.SearchTickets` filtered by `allowsTicket`.
   - **Roadmap events.** `roadmap.key_vanished` and `roadmap.rename_suspected` for a non-public key are withheld, both live and on replay, including after the ticket stops loading.
   - **Unchanged response.**
     - A private-only source sync leaves an audience member's response byte-identical.
@@ -610,8 +624,8 @@ Fences list exact repository-relative files, including planned new files, not di
   - **Reindex.** Reindex leaves every served view unchanged.
 - **Fences:** `internal/server/policy_api.go`, `internal/server/policy_api_test.go`, `internal/server/roadmap_api.go`, `internal/server/roadmap_api_test.go`, `internal/server/server.go`, `internal/server/server_test.go`.
 - **Criteria:**
-  - **c1:** Approved private views never reveal a more detailed version, even through search, counts, links, events or response metadata.
-  - **c2:** Projects without audiences, owners and non-audience principals see exactly today's responses.
+  - **c1:** Approved private views never reveal a more detailed version, even through search (including hit rank, order and limit truncation), counts, links, events or response metadata.
+  - **c2:** Projects without audiences, owners and non-audience principals see exactly today's responses. A principal with an audience view on any project is an audience principal, and that principal's search follows the search ranking rule.
 
 ### Task tg-5f: Show the selected view and approve versions on the Web roadmap page
 
