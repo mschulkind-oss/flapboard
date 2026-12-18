@@ -40,6 +40,9 @@ func (g *readGate) itemAllowed(action, project, visibility string, audience []st
 	if !g.allowsProjectDiscover(slug) {
 		return false
 	}
+	if action == policy.ActionRoadmapRead && g.roadmapViewFor(slug).kind == viewAudience && model.NormalizeVisibility(visibility) != model.VisibilityPublic {
+		return false
+	}
 	res := policy.Resource{Project: slug, Visibility: model.NormalizeVisibility(visibility), AudienceTags: audience}
 	if proj, ok := g.projects[slug]; ok {
 		res.TargetBoundary = proj.EffectiveBoundary()
@@ -155,6 +158,24 @@ func (s *Server) handleSyncDocs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// projectEntryLinks drops ticket links the caller may not read from an audience view entry, so the
+// served entries and their content hash carry no withheld ticket reference.
+func (g *readGate) projectEntryLinks(e model.RoadmapEntry) model.RoadmapEntry {
+	if id := strings.TrimSpace(e.MaterializedTicket); id == "" || !g.ticketIDReadable(id) {
+		// A withheld binding also withholds its rebind state, so neither the flag nor the hash reveals it.
+		e.MaterializedTicket = ""
+		e.NeedsRebind = false
+	}
+	var kept []string
+	for _, id := range e.OriginatingTickets {
+		if id = strings.TrimSpace(id); id != "" && g.ticketIDReadable(id) {
+			kept = append(kept, id)
+		}
+	}
+	e.OriginatingTickets = kept
+	return e
+}
+
 func (s *Server) handleListRoadmap(w http.ResponseWriter, r *http.Request) {
 	slug := normalizeAPISlug(r.PathValue("slug"))
 	g, ok := s.visibleProject(w, r, slug)
@@ -171,6 +192,35 @@ func (s *Server) handleListRoadmap(w http.ResponseWriter, r *http.Request) {
 		if g.itemAllowed(policy.ActionRoadmapRead, slug, e.Visibility, e.AudienceTags) {
 			out = append(out, e)
 		}
+	}
+	view := g.roadmapViewFor(slug)
+	if view.kind == viewAudience {
+		var syncedAt time.Time
+		sourceCount := len(out)
+		if view.state == viewStateServed && view.version != nil {
+			syncedAt = view.version.Publication.PublishedAt
+			out = append(out, view.version.Snapshot.Entries...)
+		}
+		for i := range out {
+			out[i].SyncedAt = time.Time{}
+			if i >= sourceCount {
+				out[i].SyncedAt = syncedAt
+			}
+			out[i] = g.projectEntryLinks(out[i])
+		}
+		hash, err := s.hub.RoadmapEntriesHash(out)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "list_roadmap_failed", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"project":      slug,
+			"content_hash": hash,
+			"synced_at":    syncedAt,
+			"entries":      out,
+			"view":         view.wire(),
+		})
+		return
 	}
 	hash, syncedAt, err := s.hub.Index().GetSnapshotHash(slug, "roadmap")
 	if err != nil {
@@ -272,7 +322,16 @@ func (s *Server) handleMaterializeRoadmap(w http.ResponseWriter, r *http.Request
 	if created {
 		status = http.StatusCreated
 	}
-	t = s.newReadGateForRequest(r).redactRequest(t)
+	if g.roadmapViewFor(slug).kind == viewAudience {
+		// Reuse the request's initial read gate so authorization and projection always select the same view.
+		if !g.allowsTicket(t) {
+			writeNotFoundItem(w)
+			return
+		}
+		t = g.sanitizeTicket(t)
+	} else {
+		t = g.redactRequest(t)
+	}
 	writeJSON(w, status, map[string]any{"ticket": t, "created": created})
 }
 

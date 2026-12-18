@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -914,6 +915,10 @@ func (s *Server) checkTicketInScope(w http.ResponseWriter, r *http.Request, id s
 			return "", false
 		}
 		if !slices.Contains(bound, project) {
+			if s.audienceWithheldTarget(r, id, "") {
+				writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+				return "", false
+			}
 			writeError(w, http.StatusForbidden, "project_out_of_scope", "roadmap entry is outside token bound projects")
 			return "", false
 		}
@@ -924,6 +929,10 @@ func (s *Server) checkTicketInScope(w http.ResponseWriter, r *http.Request, id s
 		return "", false
 	}
 	if !slices.Contains(bound, t.Project) {
+		if s.audienceWithheldTarget(r, id, "") {
+			writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+			return "", false
+		}
 		writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("ticket %q belongs to project %q, which is outside token bound project(s): %s", t.ID, t.Project, strings.Join(bound, ", ")))
 		return "", false
 	}
@@ -1158,6 +1167,10 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if tok, withheld := s.withheldDependency(r, req.Project, req.DependsOn); withheld {
+		writeError(w, http.StatusBadRequest, "create_failed", fmt.Sprintf("dependency ticket %q not found", tok))
+		return
+	}
 	created, replayed, err := s.hub.CreateTicket(s.createTicketInput(r, req, actor))
 	if errors.Is(err, store.ErrProjectNotAdopted) {
 		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
@@ -1171,7 +1184,28 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 	if replayed {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, ticketResponse(created))
+	gate := s.newReadGateForRequest(r)
+	if replayed && gate.anyAudienceView() && !gate.allowsTicket(created) {
+		// A replayed key can name a ticket in a project this audience caller cannot read; it must
+		// look exactly like a missing ticket.
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
+	writeJSON(w, status, ticketResponse(gate.mutationTicket(created)))
+}
+
+// withheldDependency returns the first depends_on token (comma-separated entries are split) that
+// names a target the caller's audience view hides, so it can be refused like a missing dependency.
+func (s *Server) withheldDependency(r *http.Request, hint string, raw []string) (string, bool) {
+	hint = strings.TrimSpace(hint)
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			if tok := strings.TrimSpace(part); tok != "" && s.audienceWithheldTarget(r, tok, hint) {
+				return tok, true
+			}
+		}
+	}
+	return "", false
 }
 
 func (s *Server) createTicketInput(r *http.Request, req createTicketReq, actor string) hub.CreateTicketInput {
@@ -1444,6 +1478,18 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 	if !s.enforceUpdateTicketPolicy(w, r, r.PathValue("id"), keys) {
 		return
 	}
+	hint := ""
+	if cur, _, gerr := s.hub.GetTicket(r.PathValue("id"), ""); gerr == nil {
+		hint = cur.Project
+	} else if scope != "" {
+		hint = scope
+	} else if rp, perr := s.hub.RoadmapEntryProject(r.PathValue("id")); perr == nil {
+		hint = rp
+	}
+	if tok, withheld := s.withheldDependency(r, hint, req.AddDependsOn); withheld {
+		writeError(w, http.StatusBadRequest, "update_failed", fmt.Sprintf("dependency ticket %q not found", tok))
+		return
+	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
 		Status:                req.Status,
 		Priority:              req.Priority,
@@ -1481,7 +1527,7 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "update_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, ticketResponse(s.newReadGateForRequest(r).redactRequest(updated)))
+	writeJSON(w, http.StatusOK, ticketResponse(s.newReadGateForRequest(r).mutationTicket(s.newReadGateForRequest(r).redactRequest(updated))))
 }
 
 type watchersReq struct {
@@ -1538,7 +1584,7 @@ func (s *Server) handleAddWatchers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "update_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, ticketResponse(updated))
+	writeJSON(w, http.StatusOK, ticketResponse(s.newReadGateForRequest(r).mutationTicket(updated)))
 }
 
 func (s *Server) handleRemoveWatchers(w http.ResponseWriter, r *http.Request) {
@@ -1583,7 +1629,7 @@ func (s *Server) handleRemoveWatchers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "update_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, ticketResponse(updated))
+	writeJSON(w, http.StatusOK, ticketResponse(s.newReadGateForRequest(r).mutationTicket(updated)))
 }
 
 type moveTicketReq struct {
@@ -1610,6 +1656,10 @@ func (s *Server) handleMoveTicket(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.checkTicketInScope(w, r, r.PathValue("id")); !ok {
 		return
 	}
+	if s.audienceWithheldTarget(r, r.PathValue("id"), "") {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
 	if !s.enforceTicketMovePolicy(w, r, r.PathValue("id"), req.Project) {
 		return
 	}
@@ -1632,7 +1682,7 @@ func (s *Server) handleMoveTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"from_id": oldID,
-		"ticket":  ticketResponse(moved),
+		"ticket":  ticketResponse(s.newReadGateForRequest(r).mutationTicket(moved)),
 	})
 }
 
@@ -1923,7 +1973,37 @@ func (s *Server) handleAckTicket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ack_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, ticketResponse(updated))
+	writeJSON(w, http.StatusOK, ticketResponse(s.newReadGateForRequest(r).mutationTicket(updated)))
+}
+
+// searchForGate runs a ticket search for gate's caller. For an audience caller (anyAudienceView),
+// hits the caller may not read are dropped before ranking, every rank is 0, and hits sort by
+// updated_at then id, both descending. Callers apply their own limit afterwards. Other callers get
+// the unchanged SearchTickets result.
+func (s *Server) searchForGate(gate *readGate, q string, f index.ListFilter) ([]model.SearchResult, error) {
+	if !gate.anyAudienceView() {
+		return s.hub.SearchTickets(q, f)
+	}
+	f.Limit = 0
+	all, err := s.hub.SearchTickets(q, f)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.SearchResult, 0, len(all))
+	for _, res := range all {
+		if gate.allowsTicket(res.Ticket) {
+			res.Rank = 0
+			out = append(out, res)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i].Ticket, out[j].Ticket
+		if !a.UpdatedAt.Equal(b.UpdatedAt) {
+			return a.UpdatedAt.After(b.UpdatedAt)
+		}
+		return a.ID > b.ID
+	})
+	return out, nil
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -1941,7 +2021,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	gate := s.newReadGateForRequest(r)
 	limit := f.Limit
 	f.Limit = 0
-	all, err := s.hub.SearchTickets(q, f)
+	all, err := s.searchForGate(gate, q, f)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "search_failed", err.Error())
 		return
@@ -2226,7 +2306,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 			filter.Limit = 0
 		}
 		if search != "" {
-			res, err := s.hub.SearchTickets(search, filter)
+			res, err := s.searchForGate(gate, search, filter)
 			if err != nil {
 				return nil, http.StatusBadRequest, err
 			}
@@ -2765,7 +2845,7 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if search != "" {
-			res, err := s.hub.SearchTickets(search, f)
+			res, err := s.searchForGate(gate, search, f)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return

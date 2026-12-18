@@ -377,6 +377,10 @@ func (s *Server) enforceTicketMovePolicy(w http.ResponseWriter, r *http.Request,
 // enforceTicketPolicy resolves the ticket's project and enforces action on it. A missing ticket is not
 // a policy decision: it returns true so the handler's own 404 applies.
 func (s *Server) enforceTicketPolicy(w http.ResponseWriter, r *http.Request, action, ticketID string) bool {
+	if s.audienceWithheldTarget(r, ticketID, "") {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return false
+	}
 	t, _, err := s.hub.GetTicket(ticketID, "")
 	if err != nil {
 		return true
@@ -537,6 +541,182 @@ type readGate struct {
 	projects  map[string]model.Project
 	hubPolicy model.PolicyConfig
 	loadErr   bool
+	views     map[string]roadmapView // per-slug roadmap view cache for this request
+}
+
+// roadmapView is the roadmap one caller reads for one project. kind is "source" (today's roadmap,
+// unchanged) or "audience". Under an audience view, state is "served" (version is the servable
+// approved version), "unavailable", or "verification_failed" (the approved hash failed verification).
+type roadmapView struct {
+	kind         string
+	audience     string
+	version      *model.AudienceVersion
+	verification *model.RoadmapVerificationRecord
+	state        string
+}
+
+const (
+	viewSource                  = "source"
+	viewAudience                = "audience"
+	viewStateServed             = "served"
+	viewStateUnavailable        = "unavailable"
+	viewStateVerificationFailed = "verification_failed"
+)
+
+// roadmapViewFor returns the roadmap view for slug, computed once per gate and project. Owners get
+// the source view, as does any caller that matches no audience. A sharing.yaml error gives every
+// non-owner an unavailable audience view.
+func (g *readGate) roadmapViewFor(slug string) roadmapView {
+	slug = normalizeAPISlug(slug)
+	if v, ok := g.views[slug]; ok {
+		return v
+	}
+	v := g.computeRoadmapView(slug)
+	if g.views == nil {
+		g.views = map[string]roadmapView{}
+	}
+	g.views[slug] = v
+	return v
+}
+
+func (g *readGate) computeRoadmapView(slug string) roadmapView {
+	source := roadmapView{kind: viewSource}
+	if g.srv == nil || g.srv.hub == nil || policy.IsOwnerPrincipal(g.principal, slug) {
+		return source
+	}
+	sharing, err := g.srv.hub.ProjectSharing(slug)
+	if err != nil {
+		return roadmapView{kind: viewAudience, state: viewStateUnavailable}
+	}
+	if sharing == nil {
+		return source
+	}
+	for _, aud := range sharing.RoadmapAudiences {
+		if g.eng.PrincipalMatchesSelectors(g.principal, slug, aud.Principals) {
+			if audienceNameDuplicated(sharing.RoadmapAudiences, aud.Name) {
+				// Duplicate names would resolve to the same records; a matched duplicate is unavailable.
+				return roadmapView{kind: viewAudience, audience: aud.Name, state: viewStateUnavailable}
+			}
+			return g.audienceView(slug, aud)
+		}
+	}
+	return source
+}
+
+// audienceNameDuplicated reports whether name appears more than once among audiences.
+func audienceNameDuplicated(audiences []model.RoadmapAudience, name string) bool {
+	n := 0
+	for _, a := range audiences {
+		if a.Name == name {
+			n++
+		}
+	}
+	return n > 1
+}
+
+// anyProjectHasAudienceSharing reports whether any project in the catalog has a readable sharing
+// configuration with roadmap audiences, or a sharing.yaml error that must fail closed.
+func (g *readGate) anyProjectHasAudienceSharing() bool {
+	if g.srv == nil || g.srv.hub == nil {
+		return false
+	}
+	for slug := range g.projects {
+		sharing, err := g.srv.hub.ProjectSharing(slug)
+		if err != nil || (sharing != nil && len(sharing.RoadmapAudiences) > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// audienceView applies the servable-version rule: an approved version whose approval hash equals its
+// publication hash, and no failed verification bound to that hash. Anything else is unavailable.
+func (g *readGate) audienceView(slug string, aud model.RoadmapAudience) roadmapView {
+	v := roadmapView{kind: viewAudience, audience: aud.Name, state: viewStateUnavailable}
+	if !model.ValidAudienceName(aud.Name) {
+		return v
+	}
+	recs, err := g.srv.hub.Store().LoadServableAudienceRecords(slug, aud.Name)
+	if err != nil || recs.Approved == nil || recs.Approved.Approval == nil {
+		return v
+	}
+	hash := recs.Approved.Publication.ContentHash
+	if recs.Approved.Approval.ContentHash != hash {
+		return v
+	}
+	if ver := recs.Verification; ver != nil && ver.ContentHash == hash {
+		if ver.Status == model.VerificationFailed {
+			v.state = viewStateVerificationFailed
+			return v
+		}
+		v.verification = ver
+	}
+	v.state = viewStateServed
+	v.version = recs.Approved
+	return v
+}
+
+// anyAudienceView reports whether any project in the catalog gives this caller an audience view.
+func (g *readGate) anyAudienceView() bool {
+	for slug := range g.projects {
+		if g.roadmapViewFor(slug).kind == viewAudience {
+			return true
+		}
+	}
+	return false
+}
+
+// mutationTicket projects a ticket a write returns. Under an audience view on its project it is
+// sanitized like a read; other callers keep the response they have always had.
+func (g *readGate) mutationTicket(t model.Ticket) model.Ticket {
+	if g.roadmapViewFor(t.Project).kind == viewAudience {
+		return g.sanitizeTicket(t)
+	}
+	return t
+}
+
+// audienceWithheldTarget reports whether id names a roadmap key or kind: roadmap ticket that the
+// caller's audience view hides. Withheld targets must look exactly like missing ones to the caller.
+// hint is the project a roadmap key resolves in first, matching the write that will resolve it.
+func (s *Server) audienceWithheldTarget(r *http.Request, id, hint string) bool {
+	g := s.newReadGateForRequest(r)
+	if hint == "" {
+		// Writes resolve a bare roadmap key under the request's project scope (checkTicketInScope), so the
+		// audience check must resolve it the same way or a shared key can be materialized.
+		hint = s.scopeProject(r)
+	}
+	t, _, err := s.hub.GetTicket(id, "")
+	if err == nil {
+		return t.Kind == model.KindRoadmap && g.roadmapViewFor(t.Project).kind == viewAudience && !g.allowsTicket(t)
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return false
+	}
+	project, entry, lookupErr := s.hub.Index().FindRoadmapEntry(hint, id)
+	if lookupErr != nil || g.roadmapViewFor(project).kind != viewAudience {
+		return false
+	}
+	return model.NormalizeVisibility(entry.Visibility) != model.VisibilityPublic
+}
+
+// wire returns the allowlisted view object for a roadmap read. Publication, approval and
+// verification appear only for a served view.
+func (v roadmapView) wire() map[string]any {
+	out := map[string]any{"kind": v.kind, "state": v.state}
+	if v.audience != "" {
+		out["audience"] = v.audience
+	}
+	if v.state == viewStateServed && v.version != nil {
+		pub := v.version.Publication
+		out["publication"] = map[string]any{"content_hash": pub.ContentHash, "published_at": pub.PublishedAt}
+		if a := v.version.Approval; a != nil {
+			out["approval"] = map[string]any{"approved_at": a.ApprovedAt}
+		}
+		if vr := v.verification; vr != nil {
+			out["verification"] = map[string]any{"status": vr.Status, "verified_at": vr.VerifiedAt}
+		}
+	}
+	return out
 }
 
 func (s *Server) buildReadGate(p policy.Principal, bound []string) *readGate {
@@ -762,6 +942,12 @@ func (g *readGate) allowsTicket(t model.Ticket) bool {
 	if !g.allowsProjectDiscover(t.Project) {
 		return false
 	}
+	if t.Kind == model.KindRoadmap && g.roadmapViewFor(t.Project).kind == viewAudience {
+		vis, _ := g.srv.hub.ResolveTicketVisibility(t)
+		if model.NormalizeVisibility(vis) != model.VisibilityPublic {
+			return false
+		}
+	}
 	return g.eng.Evaluate(context.Background(), policy.Request{
 		Principal: g.principal,
 		Action:    policy.ActionTicketRead,
@@ -942,6 +1128,10 @@ var requestMaintainFields = map[string]bool{
 // request:maintain decision when the fallback ran, otherwise the ticket:update decision. A missing ticket
 // is not a policy decision and returns true so the handler's own 404 applies.
 func (s *Server) enforceUpdateTicketPolicy(w http.ResponseWriter, r *http.Request, ticketID string, bodyKeys map[string]json.RawMessage) bool {
+	if s.audienceWithheldTarget(r, ticketID, "") {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return false
+	}
 	t, _, err := s.hub.GetTicket(ticketID, "")
 	if err != nil {
 		return true
@@ -1061,8 +1251,37 @@ func (g *readGate) sanitizeTicket(t model.Ticket) model.Ticket {
 		if ref, ok := out.Context["survey"]; ok && !g.refReadable(refTicket, ref) {
 			delete(out.Context, "survey")
 		}
+		if g.roadmapViewFor(t.Project).kind == viewAudience {
+			g.projectRoadmapContext(t.Project, out.Context)
+		}
 	}
 	return g.redactRequest(out)
+}
+
+// projectRoadmapContext trims roadmap rebind context under an audience view: originating ticket IDs
+// the caller cannot read are dropped, and a suspected new key that is not a public entry removes both
+// the key and the rebind flag. ctx is the caller's private copy.
+func (g *readGate) projectRoadmapContext(project string, ctx map[string]string) {
+	if raw, ok := ctx["originating_tickets"]; ok {
+		var kept []string
+		for _, id := range strings.Split(raw, ",") {
+			if id = strings.TrimSpace(id); id != "" && g.ticketIDReadable(id) {
+				kept = append(kept, id)
+			}
+		}
+		if len(kept) == 0 {
+			delete(ctx, "originating_tickets")
+		} else {
+			ctx["originating_tickets"] = strings.Join(kept, ",")
+		}
+	}
+	if key, ok := ctx["suspected_new_key"]; ok {
+		entry, err := g.srv.hub.Index().GetRoadmapEntry(project, key)
+		if err != nil || model.NormalizeVisibility(entry.Visibility) != model.VisibilityPublic {
+			delete(ctx, "suspected_new_key")
+			delete(ctx, "needs_rebind")
+		}
+	}
 }
 
 // sanitizeComment returns a copy of c whose structured Author and To references the gate's principal
@@ -1125,6 +1344,9 @@ func eventPayloadRefKind(ev model.Event, key string) (refKind, bool) {
 // ticket's current state. Project-level events, and ticket events whose ticket no longer loads, require
 // discover and read on the event's project. Events with no project are delivered only to unnarrowed callers.
 func (s *Server) eventReadable(g *readGate, ev model.Event) bool {
+	if g.loadErr {
+		return false
+	}
 	// Fail closed before any early return: the triggering blocker must be present and readable.
 	if isDependencyFulfillmentEvent(ev.Type) {
 		blockerID, _ := ev.Payload["blocker_id"].(string)
@@ -1138,12 +1360,55 @@ func (s *Server) eventReadable(g *readGate, ev model.Event) bool {
 	if ev.Project == "" && ev.TicketID == "" {
 		return g.bound == nil
 	}
+	if ev.Project != "" && g.roadmapViewFor(ev.Project).kind == viewAudience && roadmapBearingEvent(ev) && !s.roadmapEventPublic(g, ev) {
+		return false
+	}
 	if ev.TicketID != "" {
 		if t, _, err := s.hub.GetTicket(ev.TicketID, ""); err == nil {
 			return g.allowsTicket(t)
 		}
 	}
 	return g.allowsProjectDiscover(ev.Project) && g.allowsProjectRead(ev.Project)
+}
+
+// roadmapBearingEvent reports whether ev carries roadmap data: a roadmap ticket, a roadmap.* type, or a source ref.
+func roadmapBearingEvent(ev model.Event) bool {
+	return ev.Kind == model.KindRoadmap || strings.HasPrefix(ev.Type, "roadmap.") || ev.SourceRef != ""
+}
+
+// roadmapEventPublic reports whether a roadmap-bearing event may reach an audience caller: its ticket
+// loads and is allowed, and every carried key resolves to a public roadmap entry.
+func (s *Server) roadmapEventPublic(g *readGate, ev model.Event) bool {
+	if ev.TicketID == "" {
+		return false
+	}
+	t, _, err := s.hub.GetTicket(ev.TicketID, "")
+	if err != nil || !g.allowsTicket(t) {
+		return false
+	}
+	var keys []string
+	if ev.SourceRef != "" {
+		keys = append(keys, ev.SourceRef)
+	}
+	for _, k := range []string{"source_ref", "old_key", "new_key", "suspected_new_key"} {
+		v, ok := ev.Payload[k]
+		if !ok {
+			continue
+		}
+		// A present key must carry a non-empty string that resolves to a public entry.
+		str, isStr := v.(string)
+		if !isStr || strings.TrimSpace(str) == "" {
+			return false
+		}
+		keys = append(keys, str)
+	}
+	for _, key := range keys {
+		entry, err := s.hub.Index().GetRoadmapEntry(ev.Project, key)
+		if err != nil || model.NormalizeVisibility(entry.Visibility) != model.VisibilityPublic {
+			return false
+		}
+	}
+	return true
 }
 
 // sanitizeEvent returns a copy of ev whose Targets, Watchers, and reference-bearing Payload values

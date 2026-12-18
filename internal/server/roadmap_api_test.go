@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -859,5 +861,649 @@ func TestIdenticalPendingPublishKeepsApprovalURL(t *testing.T) {
 		if m["pending"] != true || m["approval_url"] != "/projects/beta/roadmap#audience-partners" {
 			t.Fatalf("publish %d: pending=%v approval_url=%v, want pending with approval URL", i, m["pending"], m["approval_url"])
 		}
+	}
+}
+
+// TestAudienceViewListsPublicOnly: an audience member with no approved version gets the audience
+// view (state unavailable, no publication, approval or verification) and only public entries, while
+// the owner keeps the source response with no view object.
+func TestAudienceViewListsPublicOnly(t *testing.T) {
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read"},
+		Principals:   []string{partnerID},
+		Projects:     []string{"beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPublic
+		p.Boundary = "work"
+		return nil
+	}); err != nil {
+		t.Fatalf("set beta public: %v", err)
+	}
+	client := ts.Client()
+
+	code, body := doReq(t, client, "GET", ts.URL+"/v1/projects/beta/roadmap", provAdminTok, "human:admin", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("owner roadmap: status=%d body=%s", code, body)
+	}
+	if _, ok := decodeJSONMap(t, body)["view"]; ok {
+		t.Fatalf("owner response carries a view object: %s", body)
+	}
+
+	code, body = doReq(t, client, "GET", ts.URL+"/v1/projects/beta/roadmap", provPartnerTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("partner roadmap: status=%d body=%s", code, body)
+	}
+	m := decodeJSONMap(t, body)
+	view, ok := m["view"].(map[string]any)
+	if !ok {
+		t.Fatalf("partner response has no view object: %s", body)
+	}
+	if view["kind"] != "audience" || view["state"] != "unavailable" || view["audience"] != "partners" {
+		t.Fatalf("partner view = %v, want audience/unavailable/partners", view)
+	}
+	for _, k := range []string{"publication", "approval", "verification"} {
+		if _, has := view[k]; has {
+			t.Fatalf("unavailable view carries %q: %v", k, view)
+		}
+	}
+	entries, _ := m["entries"].([]any)
+	for _, raw := range entries {
+		e, _ := json.Marshal(raw)
+		var entry map[string]any
+		_ = json.Unmarshal(e, &entry)
+		if vis, _ := entry["visibility"].(string); vis != "" && vis != "public" {
+			t.Fatalf("audience member sees non-public entry: %s", e)
+		}
+	}
+}
+
+// TestAudienceApprovedViewPrivateOnlySyncStable: with an approved and verified version served, the
+// audience view exposes exactly the allowlisted view fields, and a private-only source sync leaves the
+// response byte-identical (content_hash and synced_at included).
+func TestAudienceApprovedViewPrivateOnlySyncStable(t *testing.T) {
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read"},
+		Principals:   []string{partnerID},
+		Projects:     []string{"beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPublic
+		return nil
+	}); err != nil {
+		t.Fatalf("set beta public: %v", err)
+	}
+	client := ts.Client()
+	base := ts.URL + "/v1/projects/beta/roadmap"
+	now := time.Now().UTC().Truncate(time.Second)
+	if code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/sync", provAdminTok, "human:admin", "", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-public", Title: "Public", Section: "Now", Visibility: "public", SyncedAt: now},
+	}}); code != http.StatusOK {
+		t.Fatalf("public sync: status=%d body=%s", code, body)
+	}
+	code, body := doReq(t, client, "POST", base+"/versions/partners", provAdminTok, "human:admin", "", map[string]any{
+		"entries": []any{map[string]any{"repo_key": "k", "title": "Approved"}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("publish: status=%d body=%s", code, body)
+	}
+	hash := decodeJSONMap(t, body)["content_hash"].(string)
+	if _, err := h.ApproveAudienceVersion("beta", "partners", hash, "human:admin"); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := doReq(t, client, "POST", base+"/verification", provAdminTok, "human:admin", "", map[string]any{
+		"audience": "partners", "content_hash": hash, "status": "verified",
+	}); code != http.StatusOK {
+		t.Fatalf("verify: status=%d body=%s", code, body)
+	}
+
+	_, before := doReq(t, client, "GET", base, provPartnerTok, "", "", nil)
+	view, ok := decodeJSONMap(t, before)["view"].(map[string]any)
+	if !ok || view["state"] != "served" {
+		t.Fatalf("partner view not served: %s", before)
+	}
+	allowed := map[string]bool{"kind": true, "audience": true, "state": true, "publication": true, "approval": true, "verification": true}
+	for k := range view {
+		if !allowed[k] {
+			t.Fatalf("view carries non-allowlisted field %q: %s", k, before)
+		}
+	}
+	for _, k := range []string{"publication", "approval", "verification"} {
+		if _, has := view[k]; !has {
+			t.Fatalf("served view missing %q: %s", k, before)
+		}
+	}
+
+	m := decodeJSONMap(t, before)
+	pub, _ := view["publication"].(map[string]any)
+	publishedAt, _ := pub["published_at"].(string)
+	if publishedAt == "" || publishedAt == "0001-01-01T00:00:00Z" {
+		t.Fatalf("served view has no publication.published_at: %s", before)
+	}
+	if m["synced_at"] != publishedAt {
+		t.Fatalf("top-level synced_at=%v, want publication.published_at %s", m["synced_at"], publishedAt)
+	}
+	sawApproved, sawPublic := false, false
+	for _, raw := range m["entries"].([]any) {
+		e := raw.(map[string]any)
+		switch e["title"] {
+		case "Approved":
+			sawApproved = true
+			if e["synced_at"] != publishedAt {
+				t.Fatalf("approved entry synced_at=%v, want %s", e["synced_at"], publishedAt)
+			}
+		case "Public":
+			sawPublic = true
+			if e["synced_at"] != "0001-01-01T00:00:00Z" {
+				t.Fatalf("public source entry synced_at=%v, want zero", e["synced_at"])
+			}
+		}
+	}
+	if !sawApproved || !sawPublic {
+		t.Fatalf("served entries missing approved or public source entry: %s", before)
+	}
+	if code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/sync", provAdminTok, "human:admin", "", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-public", Title: "Public", Section: "Now", Visibility: "public", SyncedAt: now.Add(time.Hour)},
+		{RepoKey: "beta-secret", Title: "Secret", Section: "Now", Visibility: "private", SyncedAt: now.Add(time.Hour)},
+	}}); code != http.StatusOK {
+		t.Fatalf("private sync: status=%d body=%s", code, body)
+	}
+	_, after := doReq(t, client, "GET", base, provPartnerTok, "", "", nil)
+	if string(before) != string(after) {
+		t.Fatalf("private-only sync changed the served audience response:\nbefore=%s\nafter=%s", before, after)
+	}
+}
+
+// TestAudienceDependencyPatchHonorsProjectHint: a key that exists in two projects, one of them hiding
+// it from the audience member, is refused as a dependency of a public unmaterialized target, and the
+// refused PATCH materializes neither the target nor the dependency.
+func TestAudienceDependencyPatchHonorsProjectHint(t *testing.T) {
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read", "ticket:update"},
+		Principals:   []string{partnerID},
+		Projects:     []string{"alpha", "beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-hidden", Title: "Other", Section: "Now", Visibility: "public", SyncedAt: now},
+	}}); err != nil {
+		t.Fatalf("alpha sync: %v", err)
+	}
+	if code, body := doReq(t, ts.Client(), "POST", ts.URL+"/v1/projects/beta/roadmap/sync", provAdminTok, "human:admin", "", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-public", Title: "Public", Section: "Now", Visibility: "public", SyncedAt: now},
+		{RepoKey: "beta-hidden", Title: "Hidden", Section: "Now", Visibility: "peers", SyncedAt: now},
+	}}); code != http.StatusOK {
+		t.Fatalf("beta sync: status=%d body=%s", code, body)
+	}
+	code, body := doReq(t, ts.Client(), "PATCH", ts.URL+"/v1/tickets/beta-public", provPartnerTok, "partner", "", map[string]any{
+		"add_depends_on": []string{"beta-hidden"},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("PATCH depending on withheld key: status=%d body=%s, want 400", code, body)
+	}
+	if _, _, err := h.GetTicket("beta-public", ""); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("refused PATCH materialized the target: err=%v", err)
+	}
+	if _, _, err := h.GetTicket("beta-hidden", ""); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("refused PATCH materialized the withheld dependency: err=%v", err)
+	}
+}
+
+// TestAudienceWithheldWriteLooksMissing: a partner that matches the audience cannot watch or
+// depend on a hidden roadmap key, and the refusal is byte-identical to a key that does not exist.
+func TestAudienceWithheldWriteLooksMissing(t *testing.T) {
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read", "ticket:comment", "ticket:update", "ticket:file"},
+		Principals:   []string{policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID},
+		Projects:     []string{"beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	ts, _ := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	client := ts.Client()
+	snap := model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-hidden", Title: "Hidden", Section: "Now", Visibility: "peers", SyncedAt: time.Now().UTC().Truncate(time.Second)},
+		{RepoKey: "beta-public", Title: "Public", Section: "Now", Visibility: "public", SyncedAt: time.Now().UTC().Truncate(time.Second)},
+	}}
+	if code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/sync", provAdminTok, "human:admin", "", snap); code != http.StatusOK {
+		t.Fatalf("sync: status=%d body=%s", code, body)
+	}
+	watch := func(key string) (int, []byte) {
+		return doReq(t, client, "POST", ts.URL+"/v1/tickets/"+key+"/watchers", provPartnerTok, "partner", "", map[string]any{"watchers": []string{"partner"}})
+	}
+	hCode, hBody := watch("beta-hidden")
+	mCode, mBody := watch("beta-missing")
+	if hCode != mCode || string(hBody) != string(mBody) {
+		t.Fatalf("withheld watch differs from missing: hidden=%d %s missing=%d %s", hCode, hBody, mCode, mBody)
+	}
+	if hCode != http.StatusNotFound {
+		t.Fatalf("withheld watch status=%d body=%s, want 404", hCode, hBody)
+	}
+	dCode, dBody := doReq(t, client, "POST", ts.URL+"/v1/tickets", provPartnerTok, "partner", "", map[string]any{
+		"project": "beta", "kind": "task", "title": "dep", "depends_on": []string{"beta-hidden"},
+	})
+	if dCode == http.StatusCreated || dCode == http.StatusOK {
+		t.Fatalf("create depending on withheld key succeeded: %s", dBody)
+	}
+}
+
+// TestAudienceSearchMixedProjectsFollowsD9: an audience principal searching across projects gets
+// every rank 0, hits in updated_at then id order (descending), and the limit applied after
+// ordering, so a limited page is a prefix of the unlimited page.
+func TestAudienceSearchMixedProjectsFollowsD9(t *testing.T) {
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read"},
+		Principals:   []string{partnerID},
+		Projects:     []string{"alpha", "beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	for _, p := range []string{"alpha", "beta"} {
+		if _, err := h.Store().UpdateProject(p, func(pr *model.Project) error {
+			pr.Visibility = model.VisibilityPublic
+			return nil
+		}); err != nil {
+			t.Fatalf("set %s public: %v", p, err)
+		}
+		for i := 0; i < 3; i++ {
+			if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: p, Title: "zebra " + p, Kind: "task", Actor: "human:admin"}); err != nil {
+				t.Fatalf("create ticket in %s: %v", p, err)
+			}
+		}
+	}
+	client := ts.Client()
+	ids := func(path string) ([]string, []map[string]any) {
+		t.Helper()
+		code, body := doReq(t, client, "GET", ts.URL+path, provPartnerTok, "", "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d body=%s", path, code, body)
+		}
+		raw, _ := decodeJSONMap(t, body)["results"].([]any)
+		var out []string
+		var maps []map[string]any
+		for _, r := range raw {
+			m, _ := r.(map[string]any)
+			maps = append(maps, m)
+			out = append(out, m["id"].(string))
+		}
+		return out, maps
+	}
+	all, maps := ids("/v1/search?q=zebra")
+	if len(all) < 4 {
+		t.Fatalf("unlimited search returned %d hits, want >= 4 across projects", len(all))
+	}
+	for _, m := range maps {
+		if rank, _ := m["rank"].(float64); rank != 0 {
+			t.Fatalf("audience search rank = %v, want 0: %v", rank, m)
+		}
+	}
+	limited, _ := ids("/v1/search?q=zebra&limit=2")
+	if len(limited) != 2 || limited[0] != all[0] || limited[1] != all[1] {
+		t.Fatalf("limit=2 page = %v, want prefix of %v", limited, all)
+	}
+}
+
+// TestAudiencePrivateOnlySyncKeepsViewStable: a sync that adds only non-public entries leaves an
+// audience member's roadmap response byte-identical, including content_hash and synced_at.
+func TestAudiencePrivateOnlySyncKeepsViewStable(t *testing.T) {
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read"},
+		Principals:   []string{policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID},
+		Projects:     []string{"beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPublic
+		return nil
+	}); err != nil {
+		t.Fatalf("set beta public: %v", err)
+	}
+	client := ts.Client()
+	now := time.Now().UTC().Truncate(time.Second)
+	publicOnly := model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-public", Title: "Public", Section: "Now", Visibility: "public", SyncedAt: now},
+	}}
+	if code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/sync", provAdminTok, "human:admin", "", publicOnly); code != http.StatusOK {
+		t.Fatalf("public sync: status=%d body=%s", code, body)
+	}
+	_, before := doReq(t, client, "GET", ts.URL+"/v1/projects/beta/roadmap", provPartnerTok, "", "", nil)
+
+	withPrivate := model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-public", Title: "Public", Section: "Now", Visibility: "public", SyncedAt: now.Add(time.Hour)},
+		{RepoKey: "beta-secret", Title: "Secret", Section: "Now", Visibility: "private", SyncedAt: now.Add(time.Hour)},
+		{RepoKey: "beta-peers", Title: "Peers", Section: "Next", Visibility: "peers", SyncedAt: now.Add(time.Hour)},
+	}}
+	if code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/sync", provAdminTok, "human:admin", "", withPrivate); code != http.StatusOK {
+		t.Fatalf("private sync: status=%d body=%s", code, body)
+	}
+	_, after := doReq(t, client, "GET", ts.URL+"/v1/projects/beta/roadmap", provPartnerTok, "", "", nil)
+	if string(before) != string(after) {
+		t.Fatalf("private-only sync changed the audience response:\nbefore=%s\nafter=%s", before, after)
+	}
+}
+
+// TestAudienceEventReadableWithholding: roadmap-bearing events reach an audience member only when the
+// ticket loads, is allowed, and every carried key is public; a gate with loadErr receives nothing.
+func TestAudienceEventReadableWithholding(t *testing.T) {
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read"},
+		Principals:   []string{policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID},
+		Projects:     []string{"beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPublic
+		return nil
+	}); err != nil {
+		t.Fatalf("set beta public: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	snap := model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-public", Title: "Public", Section: "Now", Visibility: "public", SyncedAt: now},
+		{RepoKey: "beta-hidden", Title: "Hidden", Section: "Now", Visibility: "peers", SyncedAt: now},
+	}}
+	if code, body := doReq(t, ts.Client(), "POST", ts.URL+"/v1/projects/beta/roadmap/sync", provAdminTok, "human:admin", "", snap); code != http.StatusOK {
+		t.Fatalf("sync: status=%d body=%s", code, body)
+	}
+	tk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "Public task", Kind: "task", Actor: "human:admin"})
+	if err != nil {
+		t.Fatalf("create ticket: %v", err)
+	}
+	srv, err := New(h, Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	g := srv.buildReadGate(policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, ""), nil)
+
+	base := func(payload map[string]any, sourceRef string) model.Event {
+		return model.Event{Project: "beta", TicketID: tk.ID, Type: "roadmap.key_vanished", SourceRef: sourceRef, Payload: payload}
+	}
+	cases := []struct {
+		name string
+		ev   model.Event
+		want bool
+	}{
+		{"public source ref", base(nil, "beta-public"), true},
+		{"withheld source ref", base(nil, "beta-hidden"), false},
+		{"withheld payload key", base(map[string]any{"old_key": "beta-hidden"}, ""), false},
+		{"explicitly empty payload key", base(map[string]any{"new_key": ""}, ""), false},
+		{"non-string payload key", base(map[string]any{"old_key": 7}, ""), false},
+		{"ticket no longer loads", model.Event{Project: "beta", TicketID: "beta-99999", Type: "roadmap.key_vanished", SourceRef: "beta-public"}, false},
+	}
+	for _, c := range cases {
+		if got := srv.eventReadable(g, c.ev); got != c.want {
+			t.Fatalf("%s: eventReadable=%v, want %v", c.name, got, c.want)
+		}
+	}
+
+	failed := srv.buildReadGate(policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, ""), nil)
+	failed.loadErr = true
+	if srv.eventReadable(failed, model.Event{Type: "ticket.created"}) {
+		t.Fatalf("loadErr gate received a projectless event")
+	}
+	if srv.eventReadable(failed, model.Event{Project: "beta", TicketID: tk.ID, Type: "ticket.updated"}) {
+		t.Fatalf("loadErr gate received a ticket event")
+	}
+
+	if !g.anyProjectHasAudienceSharing() || !g.anyAudienceView() {
+		t.Fatalf("audience partner gate reports no audience sharing")
+	}
+}
+
+// TestAnyProjectHasAudienceSharingFalseWithoutAudience: a project with no roadmap audiences gives no
+// audience principal, so the helper stays false for it.
+func TestAnyProjectHasAudienceSharingFalseWithoutAudience(t *testing.T) {
+	grant := model.PolicyRule{Effect: "allow", Actions: []string{"project:discover"}, Principals: []string{"*"}}
+	_, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, "repositories: [acme/beta]\nroadmap_source: acme/beta\n")
+	srv, err := New(h, Options{DisableWebUI: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	g := srv.buildReadGate(policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, ""), nil)
+	if g.anyProjectHasAudienceSharing() {
+		t.Fatalf("project without audiences reported audience sharing")
+	}
+}
+
+// TestAdminSearchKeepsBM25Order: a caller with no audience view gets BM25 ranks and the hub's own order.
+func TestAdminSearchKeepsBM25Order(t *testing.T) {
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{}, partnerSharing)
+	for i := 0; i < 3; i++ {
+		if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "zebra " + strings.Repeat("zebra ", i), Kind: "task", Actor: "human:admin"}); err != nil {
+			t.Fatalf("create ticket: %v", err)
+		}
+	}
+	code, body := doReq(t, ts.Client(), "GET", ts.URL+"/v1/search?q=zebra", provAdminTok, "human:admin", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("admin search: status=%d body=%s", code, body)
+	}
+	raw, _ := decodeJSONMap(t, body)["results"].([]any)
+	if len(raw) == 0 {
+		t.Fatalf("admin search returned no hits: %s", body)
+	}
+	var sawRank bool
+	for _, r := range raw {
+		if m, _ := r.(map[string]any); m != nil {
+			if rank, _ := m["rank"].(float64); rank != 0 {
+				sawRank = true
+			}
+		}
+	}
+	if !sawRank {
+		t.Fatalf("non-audience search carries no BM25 rank: %s", body)
+	}
+}
+
+// TestAudienceWithheldBindingClearsRebind: a public entry bound to a ticket the partner cannot read
+// shows no binding and no needs_rebind flag, and its content_hash matches an entry with no binding.
+func TestAudienceWithheldBindingClearsRebind(t *testing.T) {
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read"},
+		Principals:   []string{policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID},
+		Projects:     []string{"beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPublic
+		return nil
+	}); err != nil {
+		t.Fatalf("set beta public: %v", err)
+	}
+	client := ts.Client()
+	now := time.Now().UTC().Truncate(time.Second)
+	bound := model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-public", Title: "Public", Section: "Now", Visibility: "public", SyncedAt: now,
+			MaterializedTicket: "beta-hidden-7", NeedsRebind: true},
+	}}
+	if code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/sync", provAdminTok, "human:admin", "", bound); code != http.StatusOK {
+		t.Fatalf("bound sync: status=%d body=%s", code, body)
+	}
+	if err := h.Index().SetRoadmapNeedsRebind("beta", "beta-public", true); err != nil {
+		t.Fatalf("flag rebind: %v", err)
+	}
+	_, withBinding := doReq(t, client, "GET", ts.URL+"/v1/projects/beta/roadmap", provPartnerTok, "", "", nil)
+	if strings.Contains(string(withBinding), "beta-hidden-7") || strings.Contains(string(withBinding), `"needs_rebind":true`) {
+		t.Fatalf("partner response discloses withheld binding: %s", withBinding)
+	}
+
+	plain := model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-public", Title: "Public", Section: "Now", Visibility: "public", SyncedAt: now.Add(time.Hour)},
+	}}
+	if code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/sync", provAdminTok, "human:admin", "", plain); code != http.StatusOK {
+		t.Fatalf("plain sync: status=%d body=%s", code, body)
+	}
+	if err := h.Index().SetRoadmapNeedsRebind("beta", "beta-public", false); err != nil {
+		t.Fatalf("clear rebind: %v", err)
+	}
+	_, without := doReq(t, client, "GET", ts.URL+"/v1/projects/beta/roadmap", provPartnerTok, "", "", nil)
+	hb := decodeJSONMap(t, withBinding)["content_hash"]
+	hp := decodeJSONMap(t, without)["content_hash"]
+	if hb != hp {
+		t.Fatalf("withheld binding changes content_hash: with=%v without=%v", hb, hp)
+	}
+}
+
+// postKeyed sends a JSON POST carrying an Idempotency-Key header.
+func postKeyed(t *testing.T, client *http.Client, url, token, actor, key string, payload any) (int, []byte) {
+	t.Helper()
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Actor", actor)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", key)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(resp.Body); err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return resp.StatusCode, buf.Bytes()
+}
+
+// TestAudienceCreateReplayWithheld: an audience principal that replays an Idempotency-Key whose
+// stored ticket lives in a project it cannot read gets the same 404 as a missing ticket, and the
+// withheld ticket's title is never serialized.
+func TestAudienceCreateReplayWithheld(t *testing.T) {
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read", "ticket:file"},
+		Principals:   []string{policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID},
+		Projects:     []string{"beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	ts, _ := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	client := ts.Client()
+	const key = "tg5e-replay-withheld"
+	if code, body := postKeyed(t, client, ts.URL+"/v1/tickets", provAdminTok, "human:admin", key,
+		map[string]any{"project": "alpha", "kind": "task", "title": "secret alpha ticket"}); code != http.StatusCreated {
+		t.Fatalf("admin create: status=%d body=%s", code, body)
+	}
+	code, body := postKeyed(t, client, ts.URL+"/v1/tickets", provPartnerTok, "partner", key,
+		map[string]any{"project": "beta", "kind": "task", "title": "partner ticket"})
+	if code != http.StatusNotFound {
+		t.Fatalf("audience replay status=%d body=%s, want 404", code, body)
+	}
+	if strings.Contains(string(body), "secret alpha ticket") {
+		t.Fatalf("audience replay leaked withheld ticket: %s", body)
+	}
+}
+
+// TestAudienceWithheldWriteDuplicateKeyScoped: a bare roadmap key shared by two projects is ambiguous
+// without a project scope. A PATCH by an audience member on that key must look like a missing target
+// and must not materialize the withheld entry in either project.
+func TestAudienceWithheldWriteDuplicateKeyScoped(t *testing.T) {
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read", "ticket:update"},
+		Principals:   []string{policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID},
+		Projects:     []string{"beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	client := ts.Client()
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, p := range []struct {
+		slug, vis string
+	}{{"alpha", "public"}, {"beta", "peers"}} {
+		snap := model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+			{RepoKey: "shared", Title: "Shared", Section: "Now", Visibility: p.vis, SyncedAt: now},
+		}}
+		if code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/"+p.slug+"/roadmap/sync", provAdminTok, "human:admin", "", snap); code != http.StatusOK {
+			t.Fatalf("sync %s: status=%d body=%s", p.slug, code, body)
+		}
+	}
+	code, body := doReq(t, client, "PATCH", ts.URL+"/v1/tickets/shared", provPartnerTok, "partner", "",
+		map[string]any{"add_watchers": []string{"partner"}})
+	mCode, mBody := doReq(t, client, "PATCH", ts.URL+"/v1/tickets/beta-missing", provPartnerTok, "partner", "",
+		map[string]any{"add_watchers": []string{"partner"}})
+	if code != mCode || string(body) != string(mBody) {
+		t.Fatalf("duplicate-key PATCH differs from missing: shared=%d %s missing=%d %s", code, body, mCode, mBody)
+	}
+	if code != http.StatusNotFound {
+		t.Fatalf("duplicate-key PATCH status=%d body=%s, want 404", code, body)
+	}
+	for _, p := range []string{"alpha", "beta"} {
+		if _, _, err := h.GetTicket("shared", p); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("PATCH materialized withheld ticket in %s: err=%v", p, err)
+		}
+	}
+}
+
+// TestAudienceWithheldMoveLooksMissing: an audience caller with ticket:move permission cannot move
+// a withheld roadmap ticket; the response matches a missing ticket and no move occurs.
+func TestAudienceWithheldMoveLooksMissing(t *testing.T) {
+	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "ticket:read", "ticket:move"},
+		Principals:   []string{partnerID},
+		Projects:     []string{"alpha", "beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, partnerSharing)
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "beta-hidden", Title: "Hidden", Section: "Now", Visibility: "peers", SyncedAt: now},
+	}}); err != nil {
+		t.Fatalf("beta sync: %v", err)
+	}
+	tk, _, err := h.MaterializeRoadmapEntry(hub.MaterializeRoadmapInput{Project: "beta", RepoKey: "beta-hidden", Actor: "human:admin"})
+	if err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	client := ts.Client()
+	wCode, wBody := doReq(t, client, "POST", ts.URL+"/v1/tickets/"+tk.ID+"/move", provPartnerTok, "partner", "", map[string]any{"project": "alpha"})
+	mCode, mBody := doReq(t, client, "POST", ts.URL+"/v1/tickets/BETA-9999/move", provPartnerTok, "partner", "", map[string]any{"project": "alpha"})
+	if wCode != http.StatusNotFound || wCode != mCode || string(wBody) != string(mBody) {
+		t.Fatalf("withheld move differs from missing: withheld=%d %s missing=%d %s", wCode, wBody, mCode, mBody)
+	}
+	got, _, err := h.GetTicket(tk.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket after refused move: %v", err)
+	}
+	if got.Project != "beta" {
+		t.Fatalf("ticket moved despite withholding: project=%q, want beta", got.Project)
 	}
 }
