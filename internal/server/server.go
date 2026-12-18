@@ -2036,6 +2036,20 @@ func (s *Server) logWebPerf(route, query string, dbCounts, dbList, dbFlow, dbPro
 	)
 }
 
+// recordWebPerf logs one web.perf record for an HTML page handler. Under a /v1/ui request it
+// stores the arguments instead, and serveUIView logs them with the size of the JSON body.
+func (s *Server) recordWebPerf(r *http.Request, route, query string, dbCounts, dbList, dbFlow, dbProjects, render, total time.Duration, rows, respBytes int) {
+	if p, ok := r.Context().Value(uiPerfKey{}).(*pendingWebPerf); ok {
+		*p = pendingWebPerf{
+			set: true, route: route, query: query,
+			dbCounts: dbCounts, dbList: dbList, dbFlow: dbFlow, dbProjects: dbProjects,
+			render: render, total: total, rows: rows,
+		}
+		return
+	}
+	s.logWebPerf(route, query, dbCounts, dbList, dbFlow, dbProjects, render, total, rows, respBytes)
+}
+
 func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	totalStart := time.Now()
 	q := r.URL.Query()
@@ -2407,7 +2421,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 	dbDur := dbCountsDur + dbListDur + dbFlowDur + dbProjectsDur
 	totalDur := time.Since(totalStart)
 
-	s.logWebPerf("/", r.URL.RawQuery, dbCountsDur, dbListDur, dbFlowDur, dbProjectsDur, renderDur, totalDur, len(rows)+len(filedByRows), buf.Len())
+	s.recordWebPerf(r, "/", r.URL.RawQuery, dbCountsDur, dbListDur, dbFlowDur, dbProjectsDur, renderDur, totalDur, len(rows)+len(filedByRows), buf.Len())
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, totalDur))
@@ -2845,7 +2859,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	dbDur := dbCountsDur + dbListDur + dbFlowDur + dbProjectsDur
 	totalDur := time.Since(totalStart)
 
-	s.logWebPerf("/tickets/{id}", r.URL.RawQuery, dbCountsDur, dbListDur, dbFlowDur, dbProjectsDur, renderDur, totalDur, len(comments), buf.Len())
+	s.recordWebPerf(r, "/tickets/{id}", r.URL.RawQuery, dbCountsDur, dbListDur, dbFlowDur, dbProjectsDur, renderDur, totalDur, len(comments), buf.Len())
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, totalDur))

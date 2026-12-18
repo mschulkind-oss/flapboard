@@ -1056,10 +1056,6 @@ func (r *Renderer) RenderMarkdown(src string, ctx LinkContext) template.HTML {
 
 // RenderBoard renders the split-flap board page.
 func (r *Renderer) RenderBoard(w io.Writer, data BoardData) error {
-	tmpl, err := r.loadTemplate("board.html")
-	if err != nil {
-		return err
-	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
 	data.FilterURLs = buildBoardFilterURLs(&data)
@@ -1069,6 +1065,10 @@ func (r *Renderer) RenderBoard(w io.Writer, data BoardData) error {
 	if r.sink != nil {
 		r.sink(data)
 		return nil
+	}
+	tmpl, err := r.loadTemplate("board.html")
+	if err != nil {
+		return err
 	}
 	return tmpl.Execute(w, &data)
 }
@@ -1083,55 +1083,51 @@ func enrichBoardRowDisplay(rows []BoardRow) {
 
 // RenderExternal renders the walled-off External Feedback shelf (GET /external).
 func (r *Renderer) RenderExternal(w io.Writer, data ExternalData) error {
-	tmpl, err := r.loadTemplate("external.html")
-	if err != nil {
-		return err
-	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
 	if r.sink != nil {
 		r.sink(data)
 		return nil
+	}
+	tmpl, err := r.loadTemplate("external.html")
+	if err != nil {
+		return err
 	}
 	return tmpl.Execute(w, &data)
 }
 
 // RenderSurveys renders the Concourse /surveys directory page.
 func (r *Renderer) RenderSurveys(w io.Writer, data SurveysData) error {
-	tmpl, err := r.loadTemplate("surveys.html")
-	if err != nil {
-		return err
-	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
 	if r.sink != nil {
 		r.sink(data)
 		return nil
+	}
+	tmpl, err := r.loadTemplate("surveys.html")
+	if err != nil {
+		return err
 	}
 	return tmpl.Execute(w, &data)
 }
 
 // RenderRoadmap renders the Roadmap & Docs tab (GET /roadmap and GET /projects/{slug}/roadmap).
 func (r *Renderer) RenderRoadmap(w io.Writer, data RoadmapData) error {
-	tmpl, err := r.loadTemplate("roadmap.html")
-	if err != nil {
-		return err
-	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
 	if r.sink != nil {
 		r.sink(data)
 		return nil
 	}
+	tmpl, err := r.loadTemplate("roadmap.html")
+	if err != nil {
+		return err
+	}
 	return tmpl.Execute(w, &data)
 }
 
 // RenderOutbox renders the Pending External Outbox page (GET /outbox).
 func (r *Renderer) RenderOutbox(w io.Writer, data OutboxData) error {
-	tmpl, err := r.loadTemplate("outbox.html")
-	if err != nil {
-		return err
-	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
 	for i := range data.PRActions {
@@ -1141,20 +1137,24 @@ func (r *Renderer) RenderOutbox(w io.Writer, data OutboxData) error {
 		r.sink(data)
 		return nil
 	}
+	tmpl, err := r.loadTemplate("outbox.html")
+	if err != nil {
+		return err
+	}
 	return tmpl.Execute(w, &data)
 }
 
 // RenderFeedback renders the "Send Feedback to Flapboard" page (GET /feedback).
 func (r *Renderer) RenderFeedback(w io.Writer, data FeedbackData) error {
-	tmpl, err := r.loadTemplate("feedback.html")
-	if err != nil {
-		return err
-	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
 	if r.sink != nil {
 		r.sink(data)
 		return nil
+	}
+	tmpl, err := r.loadTemplate("feedback.html")
+	if err != nil {
+		return err
 	}
 	return tmpl.Execute(w, &data)
 }
@@ -1166,10 +1166,6 @@ func (r *Renderer) RenderTicket(w io.Writer, t model.Ticket, comments []model.Co
 
 // RenderTicketDetail renders a single ticket detail page with optional survey follow-up and back-link metadata.
 func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []model.Comment, summaries []model.ProjectSummary, outgoing map[string][2]int, opts TicketRenderOptions) error {
-	tmpl, err := r.loadTemplate("ticket.html")
-	if err != nil {
-		return err
-	}
 	sb, bySlug := r.BuildSidebar(summaries, outgoing, t.Project)
 	if opts.Sidebar != nil {
 		sb = *opts.Sidebar
@@ -1379,6 +1375,10 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 	if r.sink != nil {
 		r.sink(page)
 		return nil
+	}
+	tmpl, err := r.loadTemplate("ticket.html")
+	if err != nil {
+		return err
 	}
 	return tmpl.Execute(w, page)
 }

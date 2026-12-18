@@ -3,8 +3,10 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/web"
 )
@@ -21,6 +23,19 @@ func (s *Server) rendererFor(r *http.Request) *web.Renderer {
 		return s.web.WithViewSink(fn)
 	}
 	return s.web
+}
+
+// uiPerfKey carries the pending web.perf record of a /v1/ui request. The HTML handlers store the
+// arguments of their logWebPerf call there; serveUIView logs them once the JSON body is written,
+// so the logged bytes describe the response the client received.
+type uiPerfKey struct{}
+
+// pendingWebPerf holds the arguments of one logWebPerf call for a /v1/ui request.
+type pendingWebPerf struct {
+	set                                                 bool
+	route, query                                        string
+	dbCounts, dbList, dbFlow, dbProjects, render, total time.Duration
+	rows                                                int
 }
 
 // uiCapture is a minimal ResponseWriter that buffers what an HTML handler would have written,
@@ -50,7 +65,13 @@ func (s *Server) serveUIView(w http.ResponseWriter, r *http.Request, h http.Hand
 	var view any
 	rec := &uiCapture{header: http.Header{}}
 	sink := func(v any) { view = v }
-	h(rec, r.WithContext(context.WithValue(r.Context(), uiViewSinkKey{}, sink)))
+	perf := &pendingWebPerf{}
+	ctx := context.WithValue(r.Context(), uiViewSinkKey{}, sink)
+	ctx = context.WithValue(ctx, uiPerfKey{}, perf)
+	h(rec, r.WithContext(ctx))
+	if hdr := rec.header.Get("Server-Timing"); hdr != "" {
+		w.Header().Set("Server-Timing", hdr)
+	}
 	if rec.status >= 400 {
 		msg := strings.TrimSpace(rec.body.String())
 		if msg == "" || strings.HasPrefix(msg, "<") {
@@ -70,7 +91,19 @@ func (s *Server) serveUIView(w http.ResponseWriter, r *http.Request, h http.Hand
 		writeError(w, http.StatusInternalServerError, "ui_view_failed", "view model unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, view)
+	// Encode the body before logging so web.perf reports its length and is written before the
+	// response is sent.
+	var body bytes.Buffer
+	if err := json.NewEncoder(&body).Encode(view); err != nil {
+		writeError(w, http.StatusInternalServerError, "ui_view_failed", err.Error())
+		return
+	}
+	if perf.set {
+		s.logWebPerf(perf.route, perf.query, perf.dbCounts, perf.dbList, perf.dbFlow, perf.dbProjects, perf.render, perf.total, perf.rows, body.Len())
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body.Bytes())
 }
 
 // requireUIWebAuth guards GET /v1/ui/* with the same middleware as the HTML Web UI routes:

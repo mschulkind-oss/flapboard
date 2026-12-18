@@ -285,11 +285,11 @@ func TestScaleSpotCheck(t *testing.T) {
 			})
 		}
 		rows := []scaleRow{
-			httpProbe("GET /", "/"),
-			httpProbe("GET /?project=proj01", "/?project=proj01"),
-			httpProbe("GET /?q=latency", "/?q=latency"),
-			httpProbe("GET /tickets/<ID>", "/tickets/"+hot),
-			httpProbe("GET /surveys", "/surveys"),
+			httpProbe("GET /v1/ui/board", "/v1/ui/board"),
+			httpProbe("GET /v1/ui/board?project=proj01", "/v1/ui/board?project=proj01"),
+			httpProbe("GET /v1/ui/board?q=latency", "/v1/ui/board?q=latency"),
+			httpProbe("GET /v1/ui/tickets/<ID>", "/v1/ui/tickets/"+hot),
+			httpProbe("GET /v1/ui/surveys", "/v1/ui/surveys"),
 			idxProbe("Index.ListAttention", func() error { _, err := idx.ListAttention([]string{"proj01"}, false); return err }),
 			idxProbe("Index.FlowStats 6h", func() error { _, err := idx.FlowStats("", "6h"); return err }),
 			idxProbe("Index.FlowStats 24h", func() error { _, err := idx.FlowStats("", "24h"); return err }),
@@ -352,7 +352,7 @@ func TestScaleSpotCheck(t *testing.T) {
 				return "", len(cs)
 			}),
 			scaleMeasure("model.BuildCommentTree", 5, func() (string, int) { return "", len(model.BuildCommentTree(cs)) }),
-			scaleMeasure("GET /tickets/<ID>", 5, func() (string, int) { return scaleGet(handler, "/tickets/"+tk.ID) }),
+			scaleMeasure("GET /v1/ui/tickets/<ID>", 5, func() (string, int) { return scaleGet(handler, "/v1/ui/tickets/"+tk.ID) }),
 		}
 		if len(cs) != comments {
 			t.Fatalf("got %d comments, want %d", len(cs), comments)
@@ -393,7 +393,7 @@ func TestScaleSpotCheck(t *testing.T) {
 				}
 				return "", len(ps)
 			}),
-			scaleMeasure("GET /surveys", 5, func() (string, int) { return scaleGet(handler, "/surveys") }),
+			scaleMeasure("GET /v1/ui/surveys", 5, func() (string, int) { return scaleGet(handler, "/v1/ui/surveys") }),
 			scaleMeasure("model.ComputeSurveyStatus x5", 5, func() (string, int) {
 				for _, s := range surveys {
 					model.ComputeSurveyStatus(s, nil)

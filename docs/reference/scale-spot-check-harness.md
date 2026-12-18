@@ -91,15 +91,15 @@ The recipe runs `FLAPBOARD_SCALE={{tier}} go test -v -count=1 -timeout 30m ./int
 - **Corpus mix:** 5% active (`i % 20 == 0`, cycling `open`, `triaged`, `in_progress`, `needs_info`) and 95% terminal (`resolved`, `closed`), spaced evenly across the preceding 365 days with UTC [RFC 3339](https://datatracker.ietf.org/doc/html/rfc3339) timestamps, `["scale"]` labels, cross-project `project:<slug>/agent` reporters (`i % 7 == 0`), comments (`i % 5 == 0`), [FTS5](#vocabulary) rows in `tickets_fts`, `events` rows, and `ticket_dependencies` edges (`i > 0 && i % 10 == 0`).
 - **Measurement:** `scaleMeasure` executes one warm-up call followed by `5` timed runs, sorting durations to report `best` and `median`, parsing `db;dur` and `render;dur` from W3C [Server-Timing](#vocabulary) headers via `serverTimingRe`, and recording response payload bytes. Before the table, the subtest logs seed duration and combined `flapboard.db` + [WAL](#vocabulary) (`flapboard.db-wal`) size in MiB.
 - **Volume-tier probes (14 total):**
-  - HTTP Web UI routes: `GET /`, `GET /?project=proj01`, `GET /?q=latency`, `GET /tickets/<ID>`, `GET /surveys`.
+  - HTTP Web UI view routes (the `/v1/ui/*` JSON view models the React SPA reads): `GET /v1/ui/board`, `GET /v1/ui/board?project=proj01`, `GET /v1/ui/board?q=latency`, `GET /v1/ui/tickets/<ID>`, `GET /v1/ui/surveys`.
   - Direct `Index` queries: `Index.ListAttention` (`proj01`), `Index.FlowStats` (`6h`, `24h`, `7d`), `Index.ListProjectSummaries`, `Index.OutgoingCounts`, `Index.DependencySummaries`, `Index.DependentTickets`, and `Index.SearchTickets` (`"latency"`, `Limit: 50`).
 
 ### Non-volume scaling subtests
 
 Every `TestScaleSpotCheck` run executes four orthogonal subtests in addition to `volume`:
 
-1. **`deep_comments`:** Creates 1 adopted project (`deep`), 1 ticket, and 1,200 branching comments (`parent_id` chains on `i % 3 == 1` and sibling fan-out on `i % 3 == 2`) via `Hub.AddComment`, measuring `Index.GetTicket` (via `Hub.GetTicket`), `model.BuildCommentTree`, and `GET /tickets/<ID>` (`5` runs after warm-up).
-2. **`project_survey_fanout`:** Adopts 100 projects (`fan001`–`fan100`) and creates 5 active 50-target [surveys](#vocabulary), measuring `Index.ListProjectSummaries`, `GET /surveys`, and `model.ComputeSurveyStatus` across all 5 surveys (`5` runs after warm-up).
+1. **`deep_comments`:** Creates 1 adopted project (`deep`), 1 ticket, and 1,200 branching comments (`parent_id` chains on `i % 3 == 1` and sibling fan-out on `i % 3 == 2`) via `Hub.AddComment`, measuring `Index.GetTicket` (via `Hub.GetTicket`), `model.BuildCommentTree`, and `GET /v1/ui/tickets/<ID>` (`5` runs after warm-up).
+2. **`project_survey_fanout`:** Adopts 100 projects (`fan001`–`fan100`) and creates 5 active 50-target [surveys](#vocabulary), measuring `Index.ListProjectSummaries`, `GET /v1/ui/surveys`, and `model.ComputeSurveyStatus` across all 5 surveys (`5` runs after warm-up).
 3. **`event_filter_fanout`:** Runs 100 concurrent goroutines evaluating `index.EventFilter.Matches` (`Projects`, `Watchers`, `Topics`, and `ForProjects` filters) over 10,000 synthetic `model.Event` records (`3` runs after warm-up) and asserts exact match counts.
 4. **`markdown_reindex`:** Writes 2,000 canonical `ticket.md` files across 10 projects (`md00`–`md09`) using `writeTicketMD` (`internal/server/perf_test.go`), times `(*MarkdownStore).LoadAll()` (`internal/store/store.go`) and `(*Index).Rebuild(...)` (`internal/index/index.go`), and asserts all 2,000 tickets are reindexed.
 

@@ -591,3 +591,29 @@ func TestUIAPIPOSTMutationsReturnJSON(t *testing.T) {
 		t.Fatalf("cross-origin /v1/ui reject = %d %s, want 403 CSRF refusal", resp.StatusCode, body)
 	}
 }
+
+// TestUIAPIServerTimingMatchesHTMLPages checks that the four /v1/ui views whose HTML pages carry
+// Server-Timing carry it too, and the three whose HTML pages carry none still carry none.
+func TestUIAPIServerTimingMatchesHTMLPages(t *testing.T) {
+	rwTS, token, h := newTestServerWithWebAuth(t, config.WebAuthConfig{}, false)
+	ticketID := seedWebAuthTicket(t, rwTS, token)
+	ts, _ := newUIReadOnlyServer(t, h)
+
+	withTiming := []string{"/v1/ui/board", "/v1/ui/tickets/" + ticketID, "/v1/ui/surveys", "/v1/ui/outbox"}
+	for _, p := range withTiming {
+		code, body, hdr := uiGet(t, ts.Client(), ts.URL+p, token, "")
+		if code != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", p, code, body)
+		}
+		assertServerTimingHeader(t, hdr.Get("Server-Timing"))
+	}
+	for _, p := range []string{"/v1/ui/sidings", "/v1/ui/roadmap", "/v1/ui/feedback"} {
+		code, body, hdr := uiGet(t, ts.Client(), ts.URL+p, token, "")
+		if code != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", p, code, body)
+		}
+		if got := hdr.Get("Server-Timing"); got != "" {
+			t.Errorf("GET %s Server-Timing = %q, want none", p, got)
+		}
+	}
+}

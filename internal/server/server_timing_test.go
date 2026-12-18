@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -151,23 +152,23 @@ func TestWebServerTimingHeaders(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	resp, err := ts.Client().Get(ts.URL + "/")
+	resp, err := ts.Client().Get(ts.URL + "/v1/ui/board")
 	if err != nil {
-		t.Fatalf("GET /: %v", err)
+		t.Fatalf("GET /v1/ui/board: %v", err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+		t.Fatalf("GET /v1/ui/board status = %d, want 200", resp.StatusCode)
 	}
 	assertServerTimingHeader(t, resp.Header.Get("Server-Timing"))
 
-	resp, err = ts.Client().Get(ts.URL + "/tickets/" + tk.ID)
+	resp, err = ts.Client().Get(ts.URL + "/v1/ui/tickets/" + tk.ID)
 	if err != nil {
-		t.Fatalf("GET /tickets/%s: %v", tk.ID, err)
+		t.Fatalf("GET /v1/ui/tickets/%s: %v", tk.ID, err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /tickets/%s status = %d, want 200", tk.ID, resp.StatusCode)
+		t.Fatalf("GET /v1/ui/tickets/%s status = %d, want 200", tk.ID, resp.StatusCode)
 	}
 	assertServerTimingHeader(t, resp.Header.Get("Server-Timing"))
 }
@@ -189,13 +190,19 @@ func TestWebPerfLoggingVerboseAndSlow(t *testing.T) {
 	tsVerbose := httptest.NewServer(verboseSrv.Handler())
 	defer tsVerbose.Close()
 
-	for _, path := range []string{"/?project=tillr&status=open", "/tickets/" + tk.ID} {
+	var bodyLens []int
+	for _, path := range []string{"/v1/ui/board?project=tillr&status=open", "/v1/ui/tickets/" + tk.ID} {
 		resp, err := tsVerbose.Client().Get(tsVerbose.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
 		}
+		body, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
 		assertServerTimingHeader(t, resp.Header.Get("Server-Timing"))
+		bodyLens = append(bodyLens, len(body))
 	}
 
 	recs := decodeWebPerfRecords(t, verboseBuf.Bytes())
@@ -209,7 +216,13 @@ func TestWebPerfLoggingVerboseAndSlow(t *testing.T) {
 	if recs[0]["rows"] != float64(1) {
 		t.Fatalf("board rows = %v, want 1", recs[0]["rows"])
 	}
+	if recs[0]["bytes"] != float64(bodyLens[0]) {
+		t.Fatalf("board bytes = %v, want JSON body length %d", recs[0]["bytes"], bodyLens[0])
+	}
 	assertWebPerfFields(t, recs[1], "/tickets/{id}")
+	if recs[1]["bytes"] != float64(bodyLens[1]) {
+		t.Fatalf("ticket bytes = %v, want JSON body length %d", recs[1]["bytes"], bodyLens[1])
+	}
 	if recs[1]["rows"] != float64(1) {
 		t.Fatalf("ticket comment rows = %v, want 1", recs[1]["rows"])
 	}
@@ -230,7 +243,7 @@ func TestWebPerfLoggingVerboseAndSlow(t *testing.T) {
 	tsQuiet := httptest.NewServer(quietSrv.Handler())
 	defer tsQuiet.Close()
 
-	for _, path := range []string{"/", "/tickets/" + tk.ID} {
+	for _, path := range []string{"/v1/ui/board", "/v1/ui/tickets/" + tk.ID} {
 		resp, err := tsQuiet.Client().Get(tsQuiet.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -244,7 +257,7 @@ func TestWebPerfLoggingVerboseAndSlow(t *testing.T) {
 	// 3. Verbose: false DOES log web.perf when total > slowThreshold.
 	quietBuf.Reset()
 	quietSrv.slowThreshold = 0
-	for _, path := range []string{"/", "/tickets/" + tk.ID} {
+	for _, path := range []string{"/v1/ui/board", "/v1/ui/tickets/" + tk.ID} {
 		resp, err := tsQuiet.Client().Get(tsQuiet.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -266,11 +279,11 @@ func TestWebSurveysServerTimingHeader(t *testing.T) {
 		t.Fatalf("server.New: %v", err)
 	}
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/surveys", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/ui/surveys", nil)
 	req.Host = "127.0.0.1"
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /surveys status = %d, want 200", rec.Code)
+		t.Fatalf("GET /v1/ui/surveys status = %d, want 200", rec.Code)
 	}
 	assertServerTimingHeader(t, rec.Header().Get("Server-Timing"))
 }
