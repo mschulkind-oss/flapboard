@@ -10,7 +10,7 @@ depends-on:
 
 # Policy enforcement and ticket dependency graphs
 
-**Status:** 2026-12-17. Implementation authorized. Use the [graph design](ticket-dependency-graphs.md), [action defaults](policy-and-external-lifecycle.md#authorize-actions-not-awareness) and [sharing rules](scoped-docs-and-roadmaps.md#public-sources-and-approved-private-versions). Designer note (owner may overturn): `tg-1a` is split into five surface-focused tasks (`tg-1a`, `tg-1b`, `tg-1c`, `tg-1d`, `tg-1e`) so each fits a single `build` seat cleanly — Web UI enforcement is split across `tg-1c` (discovery/candidate split and aggregate helpers), `tg-1d` (board, ticket detail, and roadmap handlers), and `tg-1e` (surveys, outbox, sidings/external, feedback, `/ui/events`, and `webVisibleProjects` removal). Designer note (owner may overturn): `tg-9` is likewise split into five parts (`tg-9` records, `tg-9b` hub and index, `tg-9c` policy action, `tg-9d` HTTP server, `tg-9e` CLI and docs) after a build run reported the single task as larger than one seat; the [request contract](ticket-dependency-graphs.md#recording-requests-and-responses) is unchanged.
+**Status:** 2026-12-17. Implementation authorized. Use the [graph design](ticket-dependency-graphs.md), [action defaults](policy-and-external-lifecycle.md#authorize-actions-not-awareness) and [sharing rules](scoped-docs-and-roadmaps.md#public-sources-and-approved-private-versions). Designer note (owner may overturn): `tg-1a` is split into five surface-focused tasks (`tg-1a`, `tg-1b`, `tg-1c`, `tg-1d`, `tg-1e`) so each fits a single `build` seat cleanly — Web UI enforcement is split across `tg-1c` (discovery/candidate split and aggregate helpers), `tg-1d` (board, ticket detail, and roadmap handlers), and `tg-1e` (surveys, outbox, sidings/external, feedback, `/ui/events`, and `webVisibleProjects` removal). Designer note (owner may overturn): `tg-9` is likewise split into five parts (`tg-9` records, `tg-9b` hub and index, `tg-9c` policy action, `tg-9d` HTTP server, `tg-9e` CLI and docs) after a build run reported the single task as larger than one seat; the [request contract](ticket-dependency-graphs.md#recording-requests-and-responses) is unchanged. Designer note (owner may overturn), 2026-12-18: `tg-5` is split by layer into seven tasks (`tg-5`, `tg-5b` … `tg-5g`) after its build seat reported the single task exceeded it. The split divides the build, and `tg-6` now follows `tg-5g`. The same answer also amends the settled [mechanism](scoped-docs-and-roadmaps.md#charters-repositories-and-approved-audience-versions) in three designer decisions (owner may overturn), recorded in that subsection and [D8](scoped-docs-and-roadmaps.md#9-decision-ledger): the charter `content_hash` changes from SHA-256 of `title` + `body` to `"sha256:"` plus the hex SHA-256 of `title`, one NUL byte and `body`; a charter publish whose `title` contains NUL or whose `body` is empty is refused with `400 invalid_charter`; and a sync's `source_repo` counts as sent when its raw value is non-empty, so a whitespace-only value is checked and refused. Everything else in the mechanism is unchanged.
 
 **Needs your ruling:** None.
 
@@ -323,23 +323,352 @@ Fences list exact repository-relative files, including planned new files, not di
 - **After:** tg-2, item-scoped-docs-and-roadmaps-dr-4
 - **Seat:** build
 - **Waits on questions:** none
-- **Designer decisions (owner may overturn):** Build the mechanism in [Charters, repositories and approved audience versions](scoped-docs-and-roadmaps.md#charters-repositories-and-approved-audience-versions) ([D8](scoped-docs-and-roadmaps.md#9-decision-ledger)); it settles the six gaps the first build attempt reported:
-  1. **Schema:** keys `repositories`, `roadmap_source`, `charter` (`visibility`, `audience`) and ordered `roadmap_audiences` (`name`, `principals`, `maintainer_updates`) in a separate `<store>/<project>/sharing.yaml` that only the hub administrator edits and no binary writes, so `MarkdownStore.UpdateProject` (which re-marshals `project.yaml`) and older binaries after a rollback cannot erase them; a missing file means today's behavior and an unparseable one fails closed to public-only views for non-owners; additive `source_repo` / `source_revision` on `model.RoadmapSnapshot`, excluded from `content_hash`, with `409 roadmap_source_mismatch` only when a sync sends a non-empty `source_repo` that does not match an effective source; syncs without `source_repo` are accepted as today. `charter.audience` holds audience tags; `roadmap_audiences[].principals` holds policy principal selectors.
-  2. **Storage:** `<store>/<project>/snapshots/charter.json`, `snapshots/roadmap.verification.json`, and per audience `snapshots/audiences/<name>/{pending,approved,verification,review}.json`, each written atomically and never rewriting another; an audience `verification.json` carries the caller-supplied `content_hash` of the approved version it checked, is written only while that hash is still the approved one (`409 stale_version` otherwise), and is read as unrecorded once a different version is approved; no SQLite schema change.
-  3. **Audience and view selection:** audiences match with the existing policy principal selectors through one exported `internal/policy` helper; owner principals get the source view, the first matching audience gets public source entries plus its servable approved version, and everyone else keeps today's per-entry view.
-  4. **Approval:** host-admin human only, via `POST /ui/roadmap/{slug}/versions/{audience}/approve` (`requireHumanApproval` + CSRF, `409 stale_version` on a changed hash); `maintainer_updates: true` is the administrator's standing authorization.
-  5. **Disallowed fallback:** never `peers`/`private` source entries, another audience's version, pending content, or a version whose own verification failed; `readGate.allowsTicket` denies non-public `kind: roadmap` tickets to audience-matched principals so search, counts and links follow, and `Server.eventReadable` withholds whole roadmap-bearing events (roadmap kind, `roadmap.*` type or a `SourceRef`) from them unless the ticket loads, is allowed, and every carried source key resolves to a public entry — closing its project-level fallback for tickets that no longer load.
-  6. **Routes and CLI:** the tables in that subsection; the versions listing, publish and verification routes need the owner-principal check (`policy.IsOwnerPrincipal`, built on `isHubLevelPrincipal` and `principalOwnsProject` with `ScopeProject` taking precedence over `Projects`) in addition to `authorizeSync`, so a policy grant of `roadmap:sync` alone never exposes audience records; including `charter:read` (`policy.ActionCharterRead`) with no discovery prerequisite, and new top-level `charter` and `roadmap-version` verbs; `flapboard roadmap` dispatch is unchanged apart from optional `sync --repo/--revision` flags, so `help`, `-h` and `--help` still print usage, `sync` still syncs, and every other first argument, including `version` and `verify`, is still listed as a project slug.
-- **Change:** Implement that subsection. Audience views serve the allowlisted [audience-safe metadata](scoped-docs-and-roadmaps.md#audience-safe-metadata) without changing the response shape: top-level `content_hash` is `computeSnapshotHash` over the projected entries exactly as written (`""` when none), top-level `synced_at` is the approved version's `published_at` or the zero time, per-entry `synced_at` on public source entries is the zero time, and no `source_repo`, `source_revision`, `source_content_hash`, actor, `basis` or `reason` field is served. The owner listing reports `rollback_ready` and `rollback_uncovered` from the structural covering-`forbid`-rule check in the design's rollback bullet; a covering rule must forbid `project:discover`, `roadmap:read` and `ticket:read` (or `*`). Extend `model.Project` and `model.RoadmapSnapshot`, add the charter and audience-version store files, select the view once per request before search, counts, notifications and links, record publication, approval, revision and verification separately, add the routes, Web approval form and CLI verbs, and write `docs/reference/roadmap-sharing.md` documenting the CLI and API workflows. Do not add text generation, a scheduler, or a SQLite table.
-- **Tests first:** Exercise opposing directions (an owner and an audience member reading the same project), disallowed fallback (missing, pending, stale-hash and verification-failed versions; a malformed audience), changed disclosure (adding an audience hides `peers` source entries and their `kind: roadmap` tickets from its members in search, counts, links and events), a charter readable by a principal that cannot discover the project or read its roadmap while the project stays absent from listings, unlisted projects, a mismatched `source_repo`, verification leaving publication records byte-identical, a `verified` and a `failed` record for one approved hash neither vouching for nor withholding a newly approved hash, a result for version A submitted after version B is approved being refused with `409 stale_version`, a non-owner granted `roadmap:sync` by a policy rule getting `403` with no records from the versions listing, publish and verification routes, an old client syncing a project with no repository and a project with an invalid `roadmap_source` succeeding as today, `UpdateProject` leaving `sharing.yaml` byte-identical, an unparseable `sharing.yaml` failing closed, a principal with `ScopeProject` set to another project but this project in `Projects` not counting as an owner, a private-only source sync leaving an audience member's response (top-level `content_hash` and `synced_at`, per-entry fields and `view`) byte-identical, that response keeping every key today's response has, `rollback_ready` staying false for a rule that forbids only `roadmap:read` and `ticket:read`, and turning true only once every audience has a covering `forbid` rule that also forbids `project:discover`; with that rule and `sharing.yaml` removed (the design's definition of today's behavior, standing in for the legacy hub), an audience member then getting the shared 404 from `GET /v1/projects/{slug}/roadmap` (no `content_hash` or `synced_at`) and the roadmap entry route, the project absent from the Web roadmap page and project listings, and no roadmap entry, `kind: roadmap` ticket or roadmap-bearing event, even for entries whose visibility came from frontmatter, an audience member receiving no `roadmap.key_vanished` or `roadmap.rename_suspected` event (live or replayed) for a non-public key, including after the ticket stops loading, `flapboard roadmap version` and `flapboard roadmap verify` still listing projects of those names while `flapboard roadmap`, `flapboard roadmap help`, `-h` and `--help` still print the roadmap usage and `flapboard roadmap sync` still syncs, a no-op sync with a new revision, approval by a consumer or agent being refused, and reindex leaving every record and served view unchanged.
-- **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/store/snapshots.go`, `internal/store/snapshots_test.go`, `internal/store/sharing.go`, `internal/store/sharing_test.go`, `internal/hub/roadmap.go`, `internal/hub/roadmap_test.go`, `internal/server/server.go`, `internal/server/roadmap_api.go`, `internal/server/roadmap_api_test.go`, `internal/server/policy_api.go`, `internal/server/policy_api_test.go`, `internal/cli/cli.go`, `internal/cli/docs.go`, `internal/cli/roadmap.go`, `internal/cli/roadmap_test.go`, `internal/cli/charter.go`, `internal/cli/charter_test.go`, `internal/cli/roadmap_version.go`, `internal/cli/roadmap_version_test.go`, `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/templates/roadmap.html`, `docs/reference/roadmap-sharing.md`.
+- **Scope (Part 1 of 7 — types, `sharing.yaml` loading and canonical record files):** Build only the Change below. It adds the model types, the read-only `sharing.yaml` loader and the store files that later parts call; it changes no route, served response, policy decision, Web page or CLI verb. Parts `tg-5b` (policy helpers), `tg-5c` (charter), `tg-5d` (sync provenance and owner audience-version API), `tg-5e` (audience view on API, search and events), `tg-5f` (Web page and approval) and `tg-5g` (CLI verbs and guide) build the rest. The whole feature is specified in [Charters, repositories and approved audience versions](scoped-docs-and-roadmaps.md#charters-repositories-and-approved-audience-versions) ([D8](scoped-docs-and-roadmaps.md#9-decision-ledger)); every part builds that mechanism as amended there by this split's three designer decisions (the charter hash framing, the charter publish refusals and raw-value `source_repo` presence; see the status note).
+- **Designer decisions (owner may overturn):** That subsection settles the six gaps the first build attempt reported. Each part below names the gaps it builds:
+  1. **Schema:** keys `repositories`, `roadmap_source`, `charter` (`visibility`, `audience`) and ordered `roadmap_audiences` (`name`, `principals`, `maintainer_updates`) in a separate `<store>/<project>/sharing.yaml` that only the hub administrator edits and no binary writes, so `MarkdownStore.UpdateProject` (which re-marshals `project.yaml`) and older binaries after a rollback cannot erase them; a missing file means today's behavior and an unparseable one fails closed to public-only views for non-owners; additive `source_repo` / `source_revision` on `model.RoadmapSnapshot`, excluded from `content_hash`, with `409 roadmap_source_mismatch` only when a sync sends a non-empty `source_repo` that does not match an effective source; syncs without `source_repo` are accepted as today. `charter.audience` holds audience tags; `roadmap_audiences[].principals` holds policy principal selectors. *(Part 1 types and loader; `tg-5d` sync check.)*
+  2. **Storage:** `<store>/<project>/snapshots/charter.json`, `snapshots/roadmap.verification.json`, and per audience `snapshots/audiences/<name>/{pending,approved,verification,review}.json`, each written atomically and never rewriting another; an audience `verification.json` carries the caller-supplied `content_hash` of the approved version it checked, is written only while that hash is still the approved one (`409 stale_version` otherwise), and is read as unrecorded once a different version is approved; no SQLite schema change. *(Part 1.)*
+  3. **Audience and view selection:** audiences match with the existing policy principal selectors through one exported `internal/policy` helper; owner principals get the source view, the first matching audience gets public source entries plus its servable approved version, and everyone else keeps today's per-entry view. *(`tg-5b` helper; `tg-5e` selection.)*
+  4. **Approval:** host-admin human only, via `POST /ui/roadmap/{slug}/versions/{audience}/approve` (`requireHumanApproval` + CSRF, `409 stale_version` on a changed hash); `maintainer_updates: true` is the administrator's standing authorization. *(`tg-5f`.)*
+  5. **Disallowed fallback:** never `peers`/`private` source entries, another audience's version, pending content, or a version whose own verification failed; `readGate.allowsTicket` denies non-public `kind: roadmap` tickets to audience-matched principals so search, counts and links follow, and `Server.eventReadable` withholds whole roadmap-bearing events (roadmap kind, `roadmap.*` type or a `SourceRef`) from them unless the ticket loads, is allowed, and every carried source key resolves to a public entry — closing its project-level fallback for tickets that no longer load. *(`tg-5e`.)*
+  6. **Routes and CLI:** the tables in that subsection; the versions listing, publish and verification routes need the owner-principal check (`policy.IsOwnerPrincipal`, built on `isHubLevelPrincipal` and `principalOwnsProject` with `ScopeProject` taking precedence over `Projects`) in addition to `authorizeSync`, so a policy grant of `roadmap:sync` alone never exposes audience records; including `charter:read` (`policy.ActionCharterRead`) with no discovery prerequisite, and new top-level `charter` and `roadmap-version` verbs; `flapboard roadmap` dispatch is unchanged apart from optional `sync --repo/--revision` flags, so `help`, `-h` and `--help` still print usage, `sync` still syncs, and every other first argument, including `version` and `verify`, is still listed as a project slug. *(`tg-5b`, `tg-5c`, `tg-5d`, `tg-5g`.)*
+- **Part 1 designer decisions (owner may overturn):**
+  - **Location.** The types live in `internal/model` and the loader in `internal/store/sharing.go`. No `sharing.yaml` type, parser or resolver goes in `internal/config`, which holds hub `config.yaml` only.
+  - **Repository normalization.** `model.NormalizeRepoRef(raw)` returns `model.NormalizeGitHubRepo(raw)` when that is non-empty. Otherwise it returns the trimmed, lowercased value with any trailing `/` and `.git` removed, so a non-GitHub repository still takes part in matching ("normalized with `model.NormalizeGitHubRepo` where it applies"). An empty or all-space value returns `""`. Effective repositories, `roadmap_source` and a sync's `source_repo` all use this one function.
+  - **The roadmap source is resolved in four ordered steps.** These are the only steps, and the resolver must keep "omitted" and "invalid" apart. A resolver that only normalizes `roadmap_source` and falls through to `repo` when the result is empty is wrong: `roadmap_source: not-a-repo` with `repo: owner/repo` would then resolve to `owner/repo`.
+    1. Let `src = strings.TrimSpace(roadmap_source)`. If `src` is non-empty, the value is *set*. When `NormalizeRepoRef(src)` is one of the effective repositories, return it. Otherwise return no source with `invalid = true`, whatever `repo` or `repositories` hold. The step never falls through.
+    2. Otherwise, if `NormalizeRepoRef(repo)` is non-empty, return it.
+    3. Otherwise, if there is exactly one effective repository, return it.
+    4. Otherwise return no source with `invalid = false`.
+  - **Charter hash.** `content_hash` is `"sha256:" + hex(sha256(title + "\x00" + body))`: lowercase hex over the UTF-8 title, one NUL byte, then the UTF-8 body. This is the algorithm the governing design states in [Charters, repositories and approved audience versions](scoped-docs-and-roadmaps.md#charters-repositories-and-approved-audience-versions), subsection 2. The framing is unambiguous only because a title never contains NUL: the first NUL byte in the hashed input always ends the title, so no title/body boundary shift (title `ab` with body `c` against title `a` with body `bc`, or title `a` with body `b\x00c` against title `a\x00b` with body `c`) can collide into a false no-op. JSON lets a client send an escaped `\u0000`, so the guarantee is enforced, not assumed: add `(Charter).Validate() error`, which returns the new `model.ErrCharterTitleNUL` when `strings.ContainsRune(Title, 0)`. The body may contain NUL. `tg-5c` calls `Validate` before hashing or writing. Part 1 test 5 pins the pairs and the refusal.
+  - **`maintainer_updates` publish removes `pending.json`.** After writing `approved.json`, such a publish removes any `pending.json`, as approval does. A stale pending version can then never be approved over newer approved content.
+- **Change:**
+  - `internal/model/model.go`:
+    - Add `SourceRepo string` (`json:"source_repo,omitempty"`) and `SourceRevision string` (`json:"source_revision,omitempty"`) to `RoadmapSnapshot`.
+    - Add `NormalizeRepoRef(raw string) string` as decided above.
+    - Add `SharingConfig{Repositories []string; RoadmapSource string; Charter *SharingCharter; RoadmapAudiences []RoadmapAudience}`, `SharingCharter{Visibility string; Audience []string}` and `RoadmapAudience{Name string; Principals []string; MaintainerUpdates bool}`. Their `yaml` and `json` tags are `repositories`, `roadmap_source`, `charter`, `roadmap_audiences`, `visibility`, `audience`, `name`, `principals` and `maintainer_updates`, all `omitempty` except `name`.
+    - Add these methods. All are pure and safe on a `nil` receiver:
+      - `(*SharingConfig).EffectiveRepositories(repo string) []string`: `repo` first, then `repositories`, each passed through `NormalizeRepoRef`, dropping empty values and duplicates in order.
+      - `(*SharingConfig).EffectiveRoadmapSource(repo string) (source string, invalid bool)`: the four steps above.
+      - `(*SharingConfig).AudienceErrors() []string`: names that fail `ValidAudienceName`, duplicate names and entries with empty `principals`, one message each.
+    - Add `ValidAudienceName(name string) bool`, matching `^[a-z0-9][a-z0-9_-]*$`.
+    - Add the record types with the design's JSON field names:
+      - `Charter{Title, Body, ContentHash, PublishedAt, PublishedBy, SourceRepo, SourceRevision}`, with `(Charter).ComputeHash() string` and `(Charter).Validate() error` (returns `ErrCharterTitleNUL` for a title containing NUL), plus the sentinel `var ErrCharterTitleNUL = errors.New("charter title contains NUL")`.
+      - `AudiencePublication{ContentHash, PublishedAt, PublishedBy, SourceRepo, SourceRevision, SourceContentHash}`.
+      - `AudienceApproval{ContentHash, ApprovedAt, ApprovedBy, Basis}`, with constants `ApprovalBasisHuman = "human"` and `ApprovalBasisMaintainerUpdates = "maintainer_updates"`.
+      - `AudienceVersion{Snapshot RoadmapSnapshot; Publication AudiencePublication; Approval *AudienceApproval}`, the shape of both `pending.json` and `approved.json`.
+      - `RoadmapVerificationRecord{Status, VerifiedAt *time.Time, Reason, ContentHash}`, with constants `VerificationVerified = "verified"` and `VerificationFailed = "failed"`.
+      - `RoadmapReview{RequestedAt time.Time; Causes []string}`, with constants `ReviewCauseSourceChanged = "source_changed"` and `ReviewCauseRefreshRequested = "refresh_requested"`.
+    - Do not add a field to `model.Project`.
+  - `internal/store/sharing.go` (new): Add `SharingFileName = "sharing.yaml"` and `(*MarkdownStore).LoadSharing(project string) (*model.SharingConfig, error)`. It validates the slug and reads the file with `gopkg.in/yaml.v3`. A missing file returns `(nil, nil)`. A read error, YAML syntax error or type error returns an error wrapping the exported `ErrSharingInvalid`. An invalid `roadmap_source` is not a load error. The package has no function that writes `sharing.yaml`.
+  - `internal/store/snapshots.go`: Add the record files beside `SaveRoadmapSnapshot`. Every write takes `s.mu`, calls `ensureAdoptedLocked`, creates the directory and uses `writeFileAtomic`. Every function that takes an audience rejects a name failing `model.ValidAudienceName` before it builds a path. Export `ErrStaleVersion` and `ErrNoApprovedVersion`.
+    - Charter: `SaveCharter` and `LoadCharter`. A missing file returns `ErrNotFound`.
+    - Source verification: `SaveSourceVerification` and `LoadSourceVerification`, for `snapshots/roadmap.verification.json`. A missing file returns `(nil, nil)`.
+    - `LoadAudienceRecords(project, audience) (AudienceRecords, error)`. `AudienceRecords` holds `Pending`, `Approved`, `Verification` and `Review` pointers. Missing files are `nil` and a malformed file is an error.
+    - `SavePendingAudienceVersion`.
+    - `SaveApprovedAudienceVersion`, which writes `approved.json` and then removes `pending.json`.
+    - `ApproveAudienceVersion(project, audience, contentHash string, approval model.AudienceApproval) (model.AudienceVersion, error)`. It returns `ErrStaleVersion` when `pending.json` is missing or its `publication.content_hash` differs. Otherwise it writes `approved.json` and then removes `pending.json`.
+    - `RecordAudienceVerification(project, audience string, rec model.RoadmapVerificationRecord) error`. It returns `ErrNoApprovedVersion` without `approved.json`, and `ErrStaleVersion` when `rec.ContentHash` differs from `approval.content_hash`. It writes nothing in either case.
+    - `AddAudienceReviewCause(project, audience, cause string, now time.Time) (added bool, err error)`. It keeps the first `requested_at`, and a cause already present writes nothing.
+    - `ClearAudienceReview`.
+  - Not in this part: `internal/policy`, `internal/hub`, `internal/server`, `internal/cli`, `internal/web`, `internal/config`.
+- **Tests first:**
+  1. Effective repositories and source, as a table:
+     - `repo` only yields that repo.
+     - `repo` plus `repositories` with a duplicate in another spelling (`https://github.com/Acme/App.git`) is de-duplicated.
+     - A non-GitHub repository is kept.
+     - A valid `roadmap_source` wins over `repo`.
+     - **`roadmap_source: not-a-repo` with `repo: owner/repo` set returns `("", true)`.**
+     - `roadmap_source: github.com/acme/other`, not in the list, with `repo` set returns `("", true)`.
+     - An all-space `roadmap_source` is treated as omitted.
+     - No `repo` and one repository returns that repository.
+     - No `repo` and two repositories returns `("", false)`.
+     - A `nil` config returns `repo`.
+  2. `AudienceErrors` reports a bad name, a duplicate name and empty `principals`.
+  3. `LoadSharing` returns `(nil, nil)` for a missing file, and `ErrSharingInvalid` for a YAML syntax error and for a wrong type (`roadmap_audiences: "x"`). `UpdateProject` and `AdoptProject` leave an existing `sharing.yaml` byte-identical.
+  4. A roadmap snapshot round-trips `source_repo` and `source_revision`.
+  5. Charter round-trip and hash stability. `(Charter).ComputeHash()` equals `"sha256:"` plus the hex SHA-256 of `title`, a NUL byte and `body`, and the title `ab` with body `c` hashes differently from the title `a` with body `bc`. `Validate` returns `ErrCharterTitleNUL` for the title `a\x00b` and nil for the title `a` with body `b\x00c`.
+  6. Approval with a stale or missing pending hash returns `ErrStaleVersion` and leaves every file byte-identical. Approval writes `approved.json` and removes `pending.json`.
+  7. Verification:
+     - Returns `ErrNoApprovedVersion` and `ErrStaleVersion` without writing.
+     - A result for version A after version B is approved returns `ErrStaleVersion`.
+     - A successful write leaves `approved.json`, `pending.json` and `roadmap.json` byte-identical.
+  8. A repeated review cause writes nothing.
+  9. An audience name `../x` is refused before any disk access.
+- **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/store/sharing.go`, `internal/store/sharing_test.go`, `internal/store/snapshots.go`, `internal/store/snapshots_test.go`.
 - **Criteria:**
-  - **c1:** A charter can be shared without roadmap access. Approved private views never reveal a more detailed version, even indirectly.
-  - **c2:** Existing single-repo projects remain compatible and verification does not rewrite publication history.
+  - **c1:** Every audience, charter and verification record is written atomically to its own file, no write rewrites another, and a verification result is recorded only against the approved hash it checked.
+  - **c2:** A missing `sharing.yaml` changes nothing, an unparseable one is an error rather than an empty configuration, no code path writes it, and a set but invalid `roadmap_source` resolves to no roadmap source even when `repo` is set.
+
+### Task tg-5b: Policy helpers for charters, owners and audiences
+
+- **After:** tg-5
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope (Part 2 of 7 — `internal/policy` only):** Add the action and pure helpers that `tg-5c` through `tg-5f` call. No server or hub code changes.
+- **Change:** In `internal/policy/policy.go`:
+  - **New read action.** Add `ActionCharterRead = "charter:read"`, and map `"charter"`, `"charter_read"` and `"read_charter"` to it in `NormalizeAction`. Treat it exactly like `ActionDocRead` everywhere that action is listed today: the `viewer` list in `roleAllowsAction`, `isReadDiscoverAction`, and the default-evaluation case that sends `ActionDocRead` to `evalReadDiscover`. Nothing makes `charter:read` depend on `project:discover`, and nothing makes the other reads depend on `charter:read`.
+  - **`IsOwnerPrincipal(p Principal, slug string) bool`.** It returns true in three cases:
+    - `isHubLevelPrincipal(p)`;
+    - `principalOwnsProject(p, slug)`, keeping its `ScopeProject`-first precedence;
+    - `p.Bindings` (a `[]model.ProjectBinding`) contains `model.ProjectBinding{Project: slug, Role: model.RoleMaintainer}` while `p.ScopeProject` is empty or equals `slug`.
+  - **`(*Engine).PrincipalMatchesSelectors(p Principal, project string, selectors []string) bool`.** Empty `selectors` match nobody. Otherwise a selector matches in either of two cases. These are the two checks `evalPolicyRule` applies to `PolicyRule.Principals`:
+    - `principalSelectorMatchesWithBoundaries(sel, p, e.principalBoundaries(p))` returns `true` (it returns a `bool`);
+    - the second result of `bindingSelectorMatch(sel, p, project)` is `true`. That function returns `(string, bool)`: the `string` is the matched binding key, which this helper ignores, written as `_, ok := bindingSelectorMatch(sel, p, project)`.
+  - **`(*Engine).AudienceForbidCovered(project string, selectors []string) bool`.** This is the design's structural covering-rule check over the hub policy rules and the project's `Policy.Rules` (nil-safe). A rule covers the audience when all of the following hold:
+    - `NormalizeEffect(rule.Effect)` returns `(EffectDeny, true)`. It returns `(Effect, bool)`, and `forbid` and `deny` both map to `EffectDeny`.
+    - The normalized `actions` contain `*`, or all of `project:discover`, `roadmap:read` and `ticket:read`.
+    - `projects` is empty or matches the project.
+    - `principals` contains `*` or every selector, compared lowercased and trimmed.
+    - `boundaries`, `visibilities`, `audience_tags`, `kinds`, `provenances`, `trusts` and `authors` are all empty.
+
+    Empty `selectors` return true, because that audience matches nobody.
+- **Tests first:**
+  - `IsOwnerPrincipal`:
+    - True for an admin human, an unscoped hub token and a poller.
+    - True for `ScopeProject` equal to the project, and for a `maintainer` binding with an empty or matching scope.
+    - False for `ScopeProject` set to another project while `Projects` contains this one, and for a `reporter` binding.
+    - False for a consumer human and an anonymous principal.
+  - `PrincipalMatchesSelectors` agrees with `Evaluate` on a `PolicyRule` carrying the same selector for `*`, an exact ID, `<kind>:*`, `project:<slug>`, `boundary:<b>`, `binding:<project>:<role>` and `role:<role>`.
+  - `AudienceForbidCovered`:
+    - False for a rule forbidding only `roadmap:read` and `ticket:read`.
+    - True once `project:discover` is added, and true with `*`.
+    - False with any narrowing list set, and false when one selector is missing.
+    - Counts both a hub rule and a project rule.
+  - `charter:read`:
+    - Allowed by a `viewer` binding on its own project.
+    - Allowed or denied by visibility exactly like `doc:read` for an unbound principal.
+    - Denied by a `forbid` rule naming it.
+    - Evaluated without consulting `project:discover`.
+- **Fences:** `internal/policy/policy.go`, `internal/policy/policy_test.go`.
+- **Criteria:**
+  - **c1:** Ownership, audience matching and rollback coverage are each decided by one exported pure helper that reuses the existing selector and ownership functions.
+  - **c2:** `charter:read` is evaluated like `doc:read` and never requires or grants discovery.
+
+### Task tg-5c: Publish and read charters
+
+- **After:** tg-5b
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope (Part 3 of 7 — charter end to end):** Build gap 6's charter rows: hub, the two `/v1` routes, the `charter` CLI verb and its command-index entry.
+- **Designer decisions (owner may overturn):**
+  - A charter read honors explicit token narrowing. When the gate's `loadErr` is set, or `bound` is non-nil and lacks the project, the read returns the shared 404, because explicit token scopes never expand ([tg-1a](#task-tg-1a-apply-read-and-discovery-decisions-to-existing-surfaces)).
+  - `published_by` is the authoritative `principalFromRequest(r).ID`, never `X-Actor`.
+  - A publish with an empty body (`Body == ""`), or with a title containing NUL (including one sent as the JSON escape `\u0000`), returns `400 invalid_charter`. Nothing is hashed or written. The two refusals are distinct causes under one sentinel: only the NUL-title refusal wraps `model.ErrCharterTitleNUL`, which the model reserves for a title containing NUL.
+  - Publishing emits no event.
+- **Change:**
+  - `internal/hub/roadmap.go`: Add `(*Hub).ProjectSharing(project) (*model.SharingConfig, error)` (delegating to `store.LoadSharing`; later parts use it too), `(*Hub).GetCharter(project) (model.Charter, error)`, and `(*Hub).PublishCharter(project string, in PublishCharterInput) (model.Charter, bool, error)` with `PublishCharterInput{Title, Body, SourceRepo, SourceRevision, PublishedBy}`. Add the exported sentinel `var ErrInvalidCharter = errors.New("invalid charter")`. `PublishCharter` builds the `model.Charter` and, before computing the hash or touching the store, checks in this order:
+    1. When `Validate` returns an error (only `model.ErrCharterTitleNUL` today), return `fmt.Errorf("%w: %w", ErrInvalidCharter, err)`, so `errors.Is` matches both sentinels.
+    2. When `in.Body == ""`, return `fmt.Errorf("%w: empty body", ErrInvalidCharter)`. This error does not wrap `model.ErrCharterTitleNUL`, because the title is not at fault.
+
+    An identical `content_hash` returns the stored charter with `noOp = true` and does not rewrite it.
+  - `internal/server/roadmap_api.go`:
+    - Add `handleGetCharter`. It returns `writeNotFoundItem` in each of these cases: the project is missing, `LoadSharing` errors, there is no `charter` block, `charter.json` is missing, or the narrowing above applies. Otherwise it calls `g.eng.Evaluate(r.Context(), policy.Request{Principal: g.principal, Action: policy.ActionCharterRead, Resource: …})` and uses the returned `Decision.Allowed`. The resource is `Resource{Project, TargetBoundary: proj.EffectiveBoundary(), Visibility: model.NormalizeVisibility(charter.visibility), AudienceTags: charter.audience}`. It does not call `visibleProject` or `itemAllowed`, because both require discovery. A denial returns the shared 404, and success writes only the `model.Charter` record.
+    - Add `handlePublishCharter`. It calls `authorizeSync(w, r, slug, policy.ActionDocSync)`, decodes `{title, body, source_repo, source_revision}` through `decodeSnapshotBody`, and returns `{project, content_hash, published_at, no_op}`. It maps `hub.ErrInvalidCharter` to `400 invalid_charter`.
+  - `internal/server/server.go`: Register `GET` and `PUT /v1/projects/{slug}/charter` with `requireAuth`.
+  - `internal/cli/charter.go` (new): Add `cmdCharter`. No argument, `help`, `-h` and `--help` print usage. It has two subcommands:
+    - `show <project> [--json]`.
+    - `publish --project <slug> [--root .] [--file docs/charter.md] [--repo] [--revision]`. The title is the first `# ` heading, or else the file's base name, and the body is the whole file.
+
+    Both use the existing client (`newClientWithStderr`, `doJSON`).
+  - `internal/cli/cli.go`: Add `case "charter"`.
+  - `internal/cli/docs.go`: Add a command-index entry.
+- **Tests first:**
+  - A `public` charter is readable by a principal that cannot discover the private project, while the project stays absent from `GET /v1/projects`, search and Web sidebar counts.
+  - These cases return a byte-identical shared 404: denied, missing block, missing file, unparseable `sharing.yaml`, a narrowed token.
+  - The response carries only the charter record's keys.
+  - Publishing needs `doc:sync`: a consumer gets 403, and an undiscoverable project gets 404.
+  - An identical republish is a no-op that leaves `charter.json` byte-identical.
+  - A `PUT` whose JSON title is `"a\u0000b"` returns `400 invalid_charter` and leaves any existing `charter.json` byte-identical.
+  - A `PUT` with a NUL-free title and an empty body returns `400 invalid_charter` and leaves any existing `charter.json` byte-identical.
+  - At the hub, the NUL-title error satisfies both `errors.Is(err, hub.ErrInvalidCharter)` and `errors.Is(err, model.ErrCharterTitleNUL)`. The empty-body error satisfies `errors.Is(err, hub.ErrInvalidCharter)` and not `errors.Is(err, model.ErrCharterTitleNUL)`.
+  - Reindex leaves the served charter unchanged.
+  - The CLI `show` and `publish` commands work against an `httptest` hub.
+  - `flapboard charter` prints usage, and `flapboard docs --json` lists `charter`.
+- **Fences:** `internal/hub/roadmap.go`, `internal/hub/roadmap_test.go`, `internal/server/roadmap_api.go`, `internal/server/roadmap_api_test.go`, `internal/server/server.go`, `internal/cli/charter.go`, `internal/cli/charter_test.go`, `internal/cli/cli.go`, `internal/cli/docs.go`.
+- **Criteria:**
+  - **c1:** A charter can be shared without roadmap access or discovery, and reading it never lists or counts the project.
+  - **c2:** Disclosure comes only from `sharing.yaml`; publishing never widens it.
+
+### Task tg-5d: Record roadmap provenance and serve the owner audience-version API
+
+- **After:** tg-5c
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope (Part 4 of 7 — hub and owner `/v1` routes):** Build these pieces:
+  - the sync source check;
+  - the coalesced review duty;
+  - publish, verification, refresh and the owner listing;
+  - the hub helpers that `tg-5e` and `tg-5f` call.
+
+  View selection is not part of this task.
+- **Designer decisions (owner may overturn):**
+  - **Unparseable `sharing.yaml`.** A sync carrying a non-empty `source_repo` is refused with `409 roadmap_source_mismatch`, because no effective source can be established. A sync without `source_repo` is accepted as today.
+  - **Review causes are written before the snapshot.** On a sync that changes `content_hash`, `source_changed` is added before the snapshot write. A failed write therefore leaves at most a spurious review request, and the retry re-adds it idempotently.
+  - **Malformed audiences.** Publishing to an audience listed in `AudienceErrors` returns `409 audience_invalid`.
+  - **Refresh.** A refresh by a non-owner is allowed only when the named audience is the caller's first matching audience. Any other caller gets the shared 404.
+  - **Approval URL.** The `approval_url` in a pending publish result is `/projects/<slug>/roadmap#audience-<name>`.
+- **Change:**
+  - `internal/hub/roadmap.go`:
+    - `SyncRoadmap`: Before any write, when `snap.SourceRepo != ""`, run the source check. Presence is judged on the raw value, not the trimmed one: a whitespace-only `source_repo` is sent, normalizes to `""` through `model.NormalizeRepoRef`, matches no effective source and is refused in step 3. Only an empty or absent `source_repo` skips the check. Run it using `proj` from the function's existing `h.store.GetProject(project)` call:
+      1. Call `sharing, err := h.ProjectSharing(project)`. On an error, return the new `ErrRoadmapSourceMismatch`.
+      2. Call `source, invalid := sharing.EffectiveRoadmapSource(proj.Repo)`. This is the two-result resolver from [tg-5](#task-tg-5-serve-independent-charters-and-approved-roadmap-versions). Its receiver is nil-safe, so a missing `sharing.yaml` resolves from `repo` alone.
+      3. Return `ErrRoadmapSourceMismatch` when `invalid` is true, when `source == ""`, or when `model.NormalizeRepoRef(snap.SourceRepo) != source`. Compare against `source` only, never against `invalid`.
+
+      A refused sync changes nothing. The hash stays `computeSnapshotHash(entries)`, so a new revision with unchanged entries is still a no-op. For each valid audience that has an `approved.json`, add `source_changed` via `AddAudienceReviewCause`.
+    - Add `RoadmapEntriesHash(entries []model.RoadmapEntry) (string, error)`. It returns `""` for an empty slice and `computeSnapshotHash(entries)` otherwise.
+    - Add `PublishAudienceVersion(project, audience string, snap model.RoadmapSnapshot, publishedBy string) (PublishAudienceResult, error)`. `publishedBy` becomes the publication's `published_by`, and `snap.SourceRepo` and `snap.SourceRevision` become its `source_repo` and `source_revision`. It normalizes entries with `model.AssignRoadmapRepoKeys`, which returns `([]RoadmapEntry, []string)` (keep the entries and return the warnings in the result), and sets each entry's `synced_at` to `published_at`. `source_content_hash` is the first result of `Index().GetSnapshotHash(project, "roadmap")`, which returns `(hash, syncedAt, err)`; on an error it is `""`. It writes `pending.json`, or under `maintainer_updates` it calls `SaveApprovedAudienceVersion` with basis `maintainer_updates`. It then clears `review.json`. When the hash equals the record it would replace, it returns a no-op.
+    - Add `ApproveAudienceVersion`, wrapping the store call with basis `human`.
+    - Add `RecordRoadmapVerification(project, audience, contentHash, status, reason string) (model.RoadmapVerificationRecord, error)`. It accepts only `verified` or `failed` (`reason` only with `failed`), and the hub stamps `verified_at`. An empty audience writes the source record. It takes no actor: a verification record has only `status`, `verified_at`, `reason` and `content_hash`, and recording one never writes `published_by` or any other publication field.
+    - Add `RequestAudienceRefresh`.
+    - Add `AudienceVersionListing`, which returns:
+      - effective repositories and roadmap source;
+      - `roadmap_source_invalid`, `sharing_errors` and `audience_errors`;
+      - per audience: name, principals, `maintainer_updates`, and the pending, approved, verification and review records, with `superseded` set when the verification hash differs from the approved hash;
+      - the source verification record.
+  - `internal/server/roadmap_api.go`:
+    - Map `ErrRoadmapSourceMismatch` to `409 roadmap_source_mismatch`, `store.ErrStaleVersion` to `409 stale_version`, and `store.ErrNoApprovedVersion` to `409 no_approved_version`.
+    - Add `requireOwnerPrincipal(w, r, slug) bool`, which calls `policy.IsOwnerPrincipal(s.principalFromRequest(r), slug)` and writes `403 forbidden` with no records.
+    - Add the listing, publish and verification handlers. Each runs `authorizeSync(…, policy.ActionRoadmapSync)` and then `requireOwnerPrincipal`.
+    - The listing adds `rollback_ready` and `rollback_uncovered`, computed with `g.eng.AudienceForbidCovered` for every audience with non-empty `principals`. `rollback_ready` is false whenever `sharing.yaml` does not parse.
+    - Add the refresh handler, which uses `g.eng.PrincipalMatchesSelectors` for non-owners.
+    - The publish handler passes `s.principalFromRequest(r).ID` to `PublishAudienceVersion` as `publishedBy`. The verification handler passes only the slug and the request's `audience`, `content_hash`, `status` and `reason` to `RecordRoadmapVerification`. It sets no `published_by`, and it never writes a publication record.
+  - `internal/server/server.go`: Register `GET /v1/projects/{slug}/roadmap/versions`, `POST …/roadmap/versions/{audience}`, `POST …/roadmap/versions/{audience}/refresh` and `POST …/roadmap/verification` with `requireAuth`.
+- **Tests first:**
+  - A non-owner granted `roadmap:sync` by a policy rule gets 403 with no audience names or hashes from the listing, publish and verification routes. So does a principal whose `ScopeProject` is another project while `Projects` contains this one.
+  - A mismatched `source_repo` gets 409 and leaves `roadmap.json` byte-identical.
+  - A sync whose `source_repo` is `"   "` (three spaces) gets `409 roadmap_source_mismatch` and leaves `roadmap.json` byte-identical, on a project whose effective roadmap source is set and on one with none.
+  - Old clients without `source_repo` sync as today, both on a project with no repository and on one whose `roadmap_source` is invalid.
+  - A no-op sync with a new revision returns `no_op` and leaves `roadmap.json` byte-identical.
+  - Verification leaves the publication records byte-identical.
+  - For a version-A result after version B is approved (approved through `ApproveAudienceVersion` in the test), the route returns `409 stale_version`.
+  - A `verified` and a `failed` record for an old hash are both listed as `superseded`.
+  - Review coalescing: two source syncs produce one record with one cause; a refresh adds the second cause; a publish clears the record.
+  - A `maintainer_updates` publish writes `approved.json` with basis `maintainer_updates`.
+  - `rollback_ready`:
+    - False for a rule forbidding only `roadmap:read` and `ticket:read`.
+    - True once every audience has a covering rule that also forbids `project:discover`.
+    - False with an unparseable `sharing.yaml`.
+  - A non-matching refresh gets 404.
+- **Fences:** `internal/hub/roadmap.go`, `internal/hub/roadmap_test.go`, `internal/server/roadmap_api.go`, `internal/server/roadmap_api_test.go`, `internal/server/server.go`.
+- **Criteria:**
+  - **c1:** Only owner principals see or change audience records, and a roadmap source check applies only to syncs that send `source_repo`.
+  - **c2:** Verification never rewrites publication history, and a result applies only to the approved hash it checked.
+
+### Task tg-5e: Select the audience view on the API, search and events
+
+- **After:** tg-5d
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope (Part 5 of 7 — server read paths):** Build view selection and gap 5's disallowed fallback for `/v1` reads, search, counts, links and events. The Web page is not part of this task.
+- **Designer decisions (owner may overturn):**
+  - **One view per request.** The view is computed once per `(readGate, project)` and cached on the gate, so every caller in one request sees the same selection.
+  - **Source view responses stay unchanged.** For a source view, `handleListRoadmap` omits the `view` object, so owners and principals that match no audience keep today's response byte for byte.
+  - **Entry order.** In an audience view, public source entries come first, followed by the approved version's entries.
+- **Change:**
+  - `internal/server/policy_api.go`:
+    - **`roadmapView`.** Add a `roadmapView` type with these fields:
+      - `kind`: `source` or `audience`;
+      - `audience`;
+      - `version`: `*model.AudienceVersion`, set only when servable;
+      - `verification`: `*model.RoadmapVerificationRecord`, bound to the approved hash;
+      - `state`: `served`, `unavailable` or `verification_failed`.
+    - **`(*readGate).roadmapViewFor(slug)`.** It applies the design's rules in order:
+      1. An owner gets the source view.
+      2. A `LoadSharing` error gives an audience view with no version, for every non-owner.
+      3. A `nil` sharing configuration gives the source view.
+      4. The first audience matched through `g.eng.PrincipalMatchesSelectors` gives an audience view. A malformed audience is never servable. A version is servable exactly as the design defines it.
+      5. Anyone else gets the source view.
+    - **`itemAllowed`.** For `roadmap:read` under an audience view, it also requires `model.NormalizeVisibility(visibility) == public`.
+    - **`allowsTicket`.** Under an audience view on `t.Project`, it denies `t.Kind == model.KindRoadmap` unless the first result of `g.srv.hub.ResolveTicketVisibility(t)` is `public`. That function returns `(visibility string, audience []string)`.
+    - **`eventReadable`.** Apply the design's roadmap-bearing event rule before the existing logic: the ticket must load, `allowsTicket` must allow it, and every carried key (`ev.SourceRef` and the payload values `source_ref`, `old_key`, `new_key`, `suspected_new_key`) must resolve through `Index().GetRoadmapEntry(ev.Project, key)` to an entry whose `model.NormalizeVisibility(entry.Visibility)` is `public`. That function returns `(model.RoadmapEntry, error)`, and an error counts as not public. Otherwise it returns false.
+  - `internal/server/roadmap_api.go`: `handleListRoadmap` serves the selected view with the [audience-safe metadata](scoped-docs-and-roadmaps.md#audience-safe-metadata) projection:
+    - The top-level `content_hash` is `hub.RoadmapEntriesHash` over the exact projected slice.
+    - The top-level `synced_at` is the approved version's `published_at`, or the zero time.
+    - Public source entries carry the zero `synced_at`.
+    - The `view` object holds only the allowlisted fields.
+  - `internal/server/server.go`: Only as needed to route SSE and replay through the changed `eventReadable`.
+- **Tests first:**
+  - **Opposing directions.** An owner and an audience member read the same project.
+  - **Disallowed fallback.** The audience member gets no version in each of these cases:
+    - the version is missing, or only pending;
+    - the approval hash differs from the publication hash;
+    - verification failed for the approved hash;
+    - the audience is malformed;
+    - `sharing.yaml` is unparseable.
+  - **Changed disclosure.** Adding an audience hides `peers` source entries and their `kind: roadmap` tickets from its members in search, counts, links and events.
+  - **Roadmap events.** `roadmap.key_vanished` and `roadmap.rename_suspected` for a non-public key are withheld, both live and on replay, including after the ticket stops loading.
+  - **Unchanged response.**
+    - A private-only source sync leaves an audience member's response byte-identical.
+    - That response keeps every key today's response has.
+    - Owners and principals that match no audience get today's response unchanged.
+  - **Display-only version keys.** Materialize, watch and comment on audience-version keys return the shared 404.
+  - **Rollback.** Under a covering rule with `sharing.yaml` removed, an audience member gets the following:
+    - the shared 404 from `GET /v1/projects/{slug}/roadmap`, with no `content_hash` or `synced_at`;
+    - the shared 404 from the roadmap entry route;
+    - no listing of the project;
+    - no roadmap entry, `kind: roadmap` ticket or roadmap-bearing event, including for entries whose visibility came from frontmatter.
+  - **Reindex.** Reindex leaves every served view unchanged.
+- **Fences:** `internal/server/policy_api.go`, `internal/server/policy_api_test.go`, `internal/server/roadmap_api.go`, `internal/server/roadmap_api_test.go`, `internal/server/server.go`, `internal/server/server_test.go`.
+- **Criteria:**
+  - **c1:** Approved private views never reveal a more detailed version, even through search, counts, links, events or response metadata.
+  - **c2:** Projects without audiences, owners and non-audience principals see exactly today's responses.
+
+### Task tg-5f: Show the selected view and approve versions on the Web roadmap page
+
+- **After:** tg-5e
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope (Part 6 of 7 — Web):** Build the Web side of gaps 4 and 5:
+  - the selected view and its projected metadata on `/roadmap` and `/projects/{slug}/roadmap`;
+  - the sidebar `RoadmapCount`;
+  - the owner's pending-version cards;
+  - the approval route.
+- **Designer decision (owner may overturn):** `approved_by` is `human:browser`. That is the value `handleUpstreamTicket` assigns when only an admin human session is present.
+- **Change:**
+  - `internal/server/server.go`:
+    - **`handleWebRoadmap`.** It renders each project's `gate.roadmapViewFor` view. For audience views, `PublishedAt`, `ContentHash` and `Verification` come from the projection rather than `GetSnapshotHash`. Owners with `hasAdminHumanSession` get one card per audience with a pending version, showing its hash, `published_at` and an approve form that carries `content_hash`.
+    - **`roadmapReadableCountChecked`.** It counts the selected view: readable public source entries plus the served version's entries.
+    - **Approval route.** Register `humanGatedWebRoute("POST /ui/roadmap/{slug}/versions/{audience}/approve", s.handleWebRoadmapApprove)`. The handler calls `hub.ApproveAudienceVersion`, returns `409` with a stale-version message when the hash no longer matches, and otherwise redirects to `/projects/{slug}/roadmap`.
+  - `internal/web/embed.go`: Add the owner audience cards and the view label to the roadmap view model.
+  - `internal/web/templates/roadmap.html`: Render the cards with `id="audience-<name>"` and the view label.
+- **Tests first:**
+  - Approval is refused for a consumer human, an agent token and a cross-origin form post.
+  - A stale hash gets 409 and leaves `pending.json`.
+  - Approval writes `approved.json` and removes `pending.json`.
+  - An audience member's page shows only the selected view, its projected metadata and a matching count.
+  - An owner sees pending cards; a non-owner sees none.
+- **Fences:** `internal/server/server.go`, `internal/server/server_test.go`, `internal/web/embed.go`, `internal/web/embed_test.go`, `internal/web/templates/roadmap.html`.
+- **Criteria:**
+  - **c1:** Only the host administrator approves, and approval of a changed version is refused.
+  - **c2:** The Web page and its counts show exactly the selected view.
+
+### Task tg-5g: Add the `roadmap-version` CLI, sync provenance flags and the sharing guide
+
+- **After:** tg-5f
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope (Part 7 of 7 — CLI and guide):** Build gap 6's CLI rows and write [`docs/reference/roadmap-sharing.md`](../reference/roadmap-sharing.md).
+- **Change:**
+  - `internal/cli/roadmap.go`: Add `--repo` and `--revision` to `cmdRoadmapSync`. They set `SourceRepo` and `SourceRevision` only when given. A `409 roadmap_source_mismatch` prints the effective-source remedy. `cmdRoadmap` dispatch is unchanged.
+  - `internal/cli/roadmap_version.go` (new): Add `cmdRoadmapVersion` with `list`, `publish`, `request-refresh` and `verify`, exactly as in the design's command table. `publish` parses the file with `parseRoadmapMarkdown` and prints the approval URL when the result is pending.
+  - `internal/cli/cli.go`: Add `case "roadmap-version"`.
+  - `internal/cli/docs.go`: Add a command-index entry.
+  - `docs/reference/roadmap-sharing.md`: Cover the `sharing.yaml` keys, charter publish and read, roadmap source and provenance, publish, approval, verification and refresh workflows over the CLI and API, the owner listing, and the rollback procedure with its covering-rule example.
+- **Tests first:**
+  - `flapboard roadmap`, `help`, `-h` and `--help` print the roadmap usage.
+  - `flapboard roadmap sync` still syncs.
+  - `flapboard roadmap version` and `flapboard roadmap verify` list projects of those names.
+  - The sync flags send fields only when given.
+  - Each `roadmap-version` subcommand works against an `httptest` hub.
+  - `flapboard docs --json` lists `roadmap-version`.
+- **Fences:** `internal/cli/roadmap.go`, `internal/cli/roadmap_test.go`, `internal/cli/roadmap_version.go`, `internal/cli/roadmap_version_test.go`, `internal/cli/cli.go`, `internal/cli/docs.go`, `docs/reference/roadmap-sharing.md`.
+- **Criteria:**
+  - **c1:** No existing `flapboard roadmap` invocation changes meaning.
+  - **c2:** The guide documents every workflow, and the rollback procedure, that `tg-5` through `tg-5g` ship.
 
 ### Task tg-6: Retrieve opted-in public roadmaps without a checkout
 
-- **After:** tg-5
+- **After:** tg-5g
 - **Seat:** build
 - **Waits on questions:** none
 - **Change:** Connect public-only retrieval of the selected source to normal sync, without independent probing, private credentials, local checkout or new scheduler. Coalesce refresh requests. Keep overlays and linked private files separate. Document enablement and verification failures.
