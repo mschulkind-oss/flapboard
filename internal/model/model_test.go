@@ -831,3 +831,71 @@ func TestBridgeApplyResultJSONRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip mismatch: got %+v want %+v", got, want)
 	}
 }
+
+func TestValidateResponseOutcomeTable(t *testing.T) {
+	ok := map[[2]string]bool{
+		{RequestTypeDecision, OutcomeAnswered}:         true,
+		{RequestTypeApproval, OutcomeGranted}:          true,
+		{RequestTypeApproval, OutcomeRefused}:          true,
+		{RequestTypeApproval, OutcomeChangesRequested}: true,
+		{RequestTypeDecision, OutcomeGranted}:          false,
+		{RequestTypeDecision, OutcomeRefused}:          false,
+		{RequestTypeDecision, OutcomeChangesRequested}: false,
+		{RequestTypeApproval, OutcomeAnswered}:         false,
+		{RequestTypeApproval, "bogus"}:                 false,
+		{"question", OutcomeAnswered}:                  false,
+	}
+	for k, want := range ok {
+		err := ValidateResponseOutcome(k[0], k[1])
+		if (err == nil) != want {
+			t.Errorf("ValidateResponseOutcome(%q,%q) err=%v, want ok=%v", k[0], k[1], err, want)
+		}
+	}
+	if err := ValidateRequestType("decision"); err != nil {
+		t.Errorf("decision rejected: %v", err)
+	}
+	if err := ValidateRequestType("approval"); err != nil {
+		t.Errorf("approval rejected: %v", err)
+	}
+	if err := ValidateRequestType("personal"); err == nil {
+		t.Error("unknown type accepted")
+	}
+}
+
+func TestRequestFulfilled(t *testing.T) {
+	cases := []struct {
+		typ, outcome string
+		want         bool
+	}{
+		{RequestTypeDecision, OutcomeAnswered, true},
+		{RequestTypeApproval, OutcomeGranted, true},
+		{RequestTypeApproval, OutcomeRefused, false},
+		{RequestTypeApproval, OutcomeChangesRequested, false},
+		{RequestTypeApproval, "", false},
+		{RequestTypeDecision, "", false},
+	}
+	for _, c := range cases {
+		if got := RequestFulfilled(c.typ, c.outcome); got != c.want {
+			t.Errorf("RequestFulfilled(%s,%s)=%v want %v", c.typ, c.outcome, got, c.want)
+		}
+	}
+}
+
+func TestLatestRequestOutcomeOrdersBySequence(t *testing.T) {
+	same := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	comments := []Comment{
+		{ID: "c9", CreatedAt: same, Response: &RequestResponse{Outcome: OutcomeGranted}},
+		{ID: "c10", CreatedAt: same.Add(-time.Hour), Response: &RequestResponse{Outcome: OutcomeRefused}},
+		{ID: "c11", CreatedAt: same.Add(time.Hour)},
+	}
+	if got := LatestRequestOutcome(comments); got != OutcomeRefused {
+		t.Errorf("latest = %q, want refused (c10 after c9 despite earlier CreatedAt)", got)
+	}
+	if got := LatestRequestOutcome(nil); got != "" {
+		t.Errorf("empty latest = %q", got)
+	}
+	noResp := []Comment{{ID: "c1"}}
+	if got := LatestRequestOutcome(noResp); got != "" {
+		t.Errorf("no response latest = %q", got)
+	}
+}

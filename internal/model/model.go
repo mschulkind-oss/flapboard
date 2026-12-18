@@ -513,6 +513,8 @@ type Ticket struct {
 	LifecycleState   string               `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
 	CreatedAt        time.Time            `yaml:"created_at" json:"created_at"`
 	UpdatedAt        time.Time            `yaml:"updated_at" json:"updated_at"`
+	// Request is the human request record (request.yaml); never written into ticket.md.
+	Request *HumanRequest `json:"request,omitempty" yaml:"-"`
 }
 
 // DisplayID returns the human-readable "<ID>-<slug>" form (or ID if slug is empty).
@@ -550,6 +552,8 @@ type Comment struct {
 	LifecycleState string            `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
 	EditHistory    []CommentRevision `yaml:"edit_history,omitempty" json:"edit_history,omitempty"`
 	CloseIssue     bool              `yaml:"close_issue,omitempty" json:"close_issue,omitempty"`
+	// Response is the request response record (responses/<ULID>.yaml); never written into the comment file.
+	Response *RequestResponse `json:"response,omitempty" yaml:"-"`
 }
 
 // CommentRevision records a prior body revision when a comment is edited in place.
@@ -1740,4 +1744,96 @@ func AssignRoadmapRepoKeys(entries []RoadmapEntry) ([]RoadmapEntry, []string) {
 		out[i] = e
 	}
 	return out, warnings
+}
+
+// Request types: a decision asks the person to choose; an approval asks for permission or acceptance.
+const (
+	RequestTypeDecision = "decision"
+	RequestTypeApproval = "approval"
+)
+
+// Response outcomes recorded against a request.
+const (
+	OutcomeAnswered         = "answered"
+	OutcomeGranted          = "granted"
+	OutcomeRefused          = "refused"
+	OutcomeChangesRequested = "changes_requested"
+)
+
+// HumanRequest is the request record of a ticket, stored in request.yaml.
+// LatestOutcome is derived on every read and is never written.
+type HumanRequest struct {
+	Type          string    `yaml:"type" json:"type"`
+	Requester     string    `yaml:"requester" json:"requester"`
+	FiledAt       time.Time `yaml:"filed_at" json:"filed_at"`
+	LatestOutcome string    `yaml:"-" json:"latest_outcome"`
+}
+
+// RequestResponse is the response record of a comment, stored in responses/<ULID>.yaml.
+type RequestResponse struct {
+	Outcome    string `yaml:"outcome" json:"outcome"`
+	Respondent string `yaml:"respondent" json:"respondent"`
+	Recorder   string `yaml:"recorder" json:"recorder"`
+}
+
+// ValidateRequestType accepts exactly the decision and approval request types.
+func ValidateRequestType(t string) error {
+	switch t {
+	case RequestTypeDecision, RequestTypeApproval:
+		return nil
+	}
+	return fmt.Errorf("invalid request type %q: want %s or %s", t, RequestTypeDecision, RequestTypeApproval)
+}
+
+// ValidateResponseOutcome checks the outcome-per-type table: a decision takes answered;
+// an approval takes granted, refused or changes_requested.
+func ValidateResponseOutcome(requestType, outcome string) error {
+	switch requestType {
+	case RequestTypeDecision:
+		if outcome == OutcomeAnswered {
+			return nil
+		}
+	case RequestTypeApproval:
+		switch outcome {
+		case OutcomeGranted, OutcomeRefused, OutcomeChangesRequested:
+			return nil
+		}
+	default:
+		return ValidateRequestType(requestType)
+	}
+	return fmt.Errorf("outcome %q is not allowed for a %s request", outcome, requestType)
+}
+
+// RequestFulfilled reports whether latestOutcome fulfills a request of requestType:
+// answered fulfills a decision, granted fulfills an approval, nothing else fulfills.
+func RequestFulfilled(requestType, latestOutcome string) bool {
+	switch requestType {
+	case RequestTypeDecision:
+		return latestOutcome == OutcomeAnswered
+	case RequestTypeApproval:
+		return latestOutcome == OutcomeGranted
+	}
+	return false
+}
+
+// LatestRequestOutcome returns the response outcome of the comment with the highest
+// comment sequence number that carries a response, or "" when none does. It never
+// compares creation times.
+func LatestRequestOutcome(comments []Comment) string {
+	best := -1
+	outcome := ""
+	for _, c := range comments {
+		if c.Response == nil {
+			continue
+		}
+		n, ok := ParseCommentSeq(c.ID)
+		if !ok {
+			continue
+		}
+		if n > best {
+			best = n
+			outcome = c.Response.Outcome
+		}
+	}
+	return outcome
 }

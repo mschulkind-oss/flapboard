@@ -1,10 +1,12 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
@@ -299,5 +301,29 @@ func TestRoadmapRecoveryRetainsIntermediateImages(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRoadmapTicketCarriesRequestRecordOnRecoveryPaths(t *testing.T) {
+	st, tk := newRoadmapRecoveryStore(t)
+	ticketDir := filepath.Join(st.Root(), "alpha", tk.DisplayID())
+	if err := writeRequestRecordOnce(ticketDir, model.HumanRequest{Type: model.RequestTypeDecision, Requester: "participant:qa", FiledAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "m", Body: "yes", Response: &model.RequestResponse{Outcome: model.OutcomeAnswered, Respondent: "matt", Recorder: "participant:qa"}}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := st.UpdateRoadmapTicket("alpha", "target", tk.ID, func(t *model.Ticket) error {
+		if t.Request == nil || t.Request.LatestOutcome != model.OutcomeAnswered {
+			return fmt.Errorf("mutate saw request %+v", t.Request)
+		}
+		t.Body = "changed"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed.Request == nil || changed.Request.LatestOutcome != model.OutcomeAnswered {
+		t.Fatalf("UpdateRoadmapTicket request = %+v", changed.Request)
 	}
 }

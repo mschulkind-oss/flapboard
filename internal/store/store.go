@@ -330,11 +330,24 @@ func (s *MarkdownStore) CreateTicket(t model.Ticket) (model.Ticket, error) {
 		return model.Ticket{}, fmt.Errorf("create ticket dir: %w", err)
 	}
 
+	if t.Request != nil {
+		if err := writeRequestRecordOnce(ticketDir, *t.Request); err != nil {
+			return model.Ticket{}, err
+		}
+	}
+
 	data, err := marshalTicketMarkdown(t)
 	if err != nil {
 		return model.Ticket{}, err
 	}
+	if err := markdownWriteFault(filepath.Join(ticketDir, "ticket.md")); err != nil {
+		return model.Ticket{}, err
+	}
 	if err := writeFileAtomic(filepath.Join(ticketDir, "ticket.md"), data, 0o644); err != nil {
+		return model.Ticket{}, err
+	}
+	// Reload the canonical request so a caller-supplied LatestOutcome is never returned.
+	if err := attachRequestRecord(ticketDir, &t); err != nil {
 		return model.Ticket{}, err
 	}
 	return t, nil
@@ -469,6 +482,9 @@ func (s *MarkdownStore) updateTicketLocked(id string, mutate func(t *model.Ticke
 	if err != nil {
 		return model.Ticket{}, err
 	}
+	if err := attachRequestRecord(ticketDir, &t); err != nil {
+		return model.Ticket{}, err
+	}
 
 	oldSlug := t.Slug
 	if err := mutate(&t); err != nil {
@@ -491,13 +507,19 @@ func (s *MarkdownStore) updateTicketLocked(id string, mutate func(t *model.Ticke
 	if err := writeFileAtomic(ticketPath, data, 0o644); err != nil {
 		return model.Ticket{}, err
 	}
+	finalDir := ticketDir
 	if t.Slug != oldSlug {
 		newDir := filepath.Join(filepath.Dir(ticketDir), t.DisplayID())
 		if newDir != ticketDir {
 			if err := os.Rename(ticketDir, newDir); err != nil {
 				return model.Ticket{}, fmt.Errorf("rename ticket dir for slug update: %w", err)
 			}
+			finalDir = newDir
 		}
+	}
+	// Restore canonical request attachment: a mutate callback may have replaced or cleared it.
+	if err := attachRequestRecord(finalDir, &t); err != nil {
+		return model.Ticket{}, err
 	}
 	return t, nil
 }
@@ -544,6 +566,18 @@ func (s *MarkdownStore) AddCommentRecord(ticketID string, tmpl model.Comment, au
 		return model.Ticket{}, model.Comment{}, err
 	}
 
+	if tmpl.Response != nil {
+		if t.Request == nil {
+			return model.Ticket{}, model.Comment{}, fmt.Errorf("%s has no request record: a response needs a request", t.ID)
+		}
+		if err := model.ValidateResponseOutcome(t.Request.Type, tmpl.Response.Outcome); err != nil {
+			return model.Ticket{}, model.Comment{}, err
+		}
+		if strings.TrimSpace(tmpl.Response.Respondent) == "" {
+			return model.Ticket{}, model.Comment{}, errors.New("response respondent is required")
+		}
+	}
+
 	// Allocate next sequential per-ticket comment ID (c1, c2, ...).
 	maxSeq := 0
 	for _, ec := range existingComments {
@@ -581,16 +615,30 @@ func (s *MarkdownStore) AddCommentRecord(ticketID string, tmpl model.Comment, au
 		c.CreatedAt = tmpl.CreatedAt.UTC().Truncate(time.Second)
 	}
 
+	// One ULID names both the response record and the comment file, so the record
+	// attaches only to the comment file written for it.
+	commentULID := ulid.Make().String()
 	commentsDir := filepath.Join(ticketDir, "comments")
 	if err := os.MkdirAll(commentsDir, 0o755); err != nil {
 		return model.Ticket{}, model.Comment{}, fmt.Errorf("create comments dir: %w", err)
 	}
-	filename := fmt.Sprintf("%s-%s-%s.md", now.Format("20060102T150405Z"), c.ID, ulid.Make().String())
+	if c.Response != nil {
+		if err := writeResponseRecordOnce(ticketDir, commentULID, *c.Response); err != nil {
+			return model.Ticket{}, model.Comment{}, err
+		}
+	}
+	filename := fmt.Sprintf("%s-%s-%s.md", now.Format("20060102T150405Z"), c.ID, commentULID)
 	cdata, err := marshalCommentMarkdown(c)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
 	}
+	if err := markdownWriteFault(filepath.Join(commentsDir, filename)); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
 	if err := writeFileAtomic(filepath.Join(commentsDir, filename), cdata, 0o644); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if err := attachResponseRecord(filepath.Join(commentsDir, filename), &c); err != nil {
 		return model.Ticket{}, model.Comment{}, err
 	}
 
@@ -609,6 +657,10 @@ func (s *MarkdownStore) AddCommentRecord(ticketID string, tmpl model.Comment, au
 		return model.Ticket{}, model.Comment{}, err
 	}
 	if err := writeFileAtomic(ticketPath, tdata, 0o644); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	// Attach after the comment write, so LatestOutcome includes the new response.
+	if err := attachRequestRecord(ticketDir, &t); err != nil {
 		return model.Ticket{}, model.Comment{}, err
 	}
 
@@ -686,6 +738,9 @@ func (s *MarkdownStore) SetCommentResolved(ticketID, commentID, actor string, re
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
 	}
+	if err := attachRequestRecord(ticketDir, &t); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
 
 	commentsDir := filepath.Join(ticketDir, "comments")
 	entries, err := os.ReadDir(commentsDir)
@@ -708,6 +763,9 @@ func (s *MarkdownStore) SetCommentResolved(ticketID, commentID, actor string, re
 			return model.Ticket{}, model.Comment{}, err
 		}
 		if c.ID == wantID || model.NormalizeCommentID(c.ID) == wantID {
+			if err := attachResponseRecord(cPath, &c); err != nil {
+				return model.Ticket{}, model.Comment{}, err
+			}
 			targetPath = cPath
 			target = c
 			break
@@ -772,6 +830,9 @@ func (s *MarkdownStore) UpdateComment(ticketID, commentID string, mutate func(c 
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
 	}
+	if err := attachRequestRecord(ticketDir, &t); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
 
 	commentsDir := filepath.Join(ticketDir, "comments")
 	entries, err := os.ReadDir(commentsDir)
@@ -794,6 +855,9 @@ func (s *MarkdownStore) UpdateComment(ticketID, commentID string, mutate func(c 
 			return model.Ticket{}, model.Comment{}, err
 		}
 		if c.ID == wantID || model.NormalizeCommentID(c.ID) == wantID {
+			if err := attachResponseRecord(cPath, &c); err != nil {
+				return model.Ticket{}, model.Comment{}, err
+			}
 			targetPath = cPath
 			target = c
 			break
@@ -835,6 +899,13 @@ func (s *MarkdownStore) UpdateComment(ticketID, commentID string, mutate func(c 
 		return model.Ticket{}, model.Comment{}, err
 	}
 
+	// Restore canonical attachments: mutate may have replaced or cleared Request or Response.
+	if err := attachRequestRecord(ticketDir, &t); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if err := attachResponseRecord(targetPath, &target); err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
 	return t, target, nil
 }
 
@@ -1071,6 +1142,9 @@ func readTicketDir(ticketDir string) (model.Ticket, []model.Comment, error) {
 	if err != nil {
 		return model.Ticket{}, nil, err
 	}
+	if err := attachRequestRecord(ticketDir, &t); err != nil {
+		return model.Ticket{}, nil, err
+	}
 
 	commentsDir := filepath.Join(ticketDir, "comments")
 	entries, err := os.ReadDir(commentsDir)
@@ -1091,9 +1165,13 @@ func readTicketDir(ticketDir string) (model.Ticket, []model.Comment, error) {
 
 	comments := make([]model.Comment, 0, len(names))
 	for _, name := range names {
-		c, err := readCommentMarkdown(filepath.Join(commentsDir, name))
+		cPath := filepath.Join(commentsDir, name)
+		c, err := readCommentMarkdown(cPath)
 		if err != nil {
 			return model.Ticket{}, nil, fmt.Errorf("read comment %s: %w", name, err)
+		}
+		if err := attachResponseRecord(cPath, &c); err != nil {
+			return model.Ticket{}, nil, err
 		}
 		comments = append(comments, c)
 	}
@@ -1191,6 +1269,10 @@ func splitFrontmatter(raw []byte) ([]byte, string, error) {
 	return []byte(fm), body, nil
 }
 
+// markdownWriteFault runs before each canonical Markdown write (ticket.md or a comment file).
+// Tests replace it to simulate a failed Markdown write after the record files were written.
+var markdownWriteFault = func(string) error { return nil }
+
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
@@ -1224,5 +1306,143 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("rename temp file: %w", err)
 	}
 	cleanup = false
+	return nil
+}
+
+// Human request records: request.yaml beside ticket.md, and responses/<ULID>.yaml beside comments/.
+// Records are written once, before the Markdown they belong to, and are never rewritten or deleted.
+const (
+	requestRecordName = "request.yaml"
+	responsesDirName  = "responses"
+)
+
+// writeRequestRecordOnce writes ticketDir/request.yaml. It refuses to overwrite an existing record.
+func writeRequestRecordOnce(ticketDir string, req model.HumanRequest) error {
+	if err := model.ValidateRequestType(req.Type); err != nil {
+		return err
+	}
+	path := filepath.Join(ticketDir, requestRecordName)
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("request record already exists: %s", path)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	data, err := yaml.Marshal(req)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0o644)
+}
+
+// writeResponseRecordOnce writes ticketDir/responses/<ulid>.yaml. It refuses to overwrite.
+func writeResponseRecordOnce(ticketDir, ulidStr string, resp model.RequestResponse) error {
+	dir := filepath.Join(ticketDir, responsesDirName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create responses dir: %w", err)
+	}
+	path := filepath.Join(dir, ulidStr+".yaml")
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("response record already exists: %s", path)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	data, err := yaml.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0o644)
+}
+
+// readResponseRecord reads ticketDir/responses/<ulid>.yaml, or returns nil when absent.
+func readResponseRecord(ticketDir, ulidStr string) (*model.RequestResponse, error) {
+	path := filepath.Join(ticketDir, responsesDirName, ulidStr+".yaml")
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var resp model.RequestResponse
+	if err := yaml.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("%s: parse response record: %w", path, err)
+	}
+	return &resp, nil
+}
+
+// splitCommentFileName splits "<timestamp>-<comment ID>-<ULID>.md" into comment ID and ULID.
+func splitCommentFileName(name string) (commentID, ulidStr string, ok bool) {
+	parts := strings.SplitN(name, "-", 3)
+	if len(parts) != 3 {
+		return "", "", false
+	}
+	ulidStr = strings.TrimSuffix(parts[2], ".md")
+	if ulidStr == "" || ulidStr == parts[2] {
+		return "", "", false
+	}
+	return parts[1], ulidStr, true
+}
+
+// attachRequestRecord sets t.Request from ticketDir/request.yaml when present. LatestOutcome is
+// derived from comment file names alone: the response record of the comment with the highest
+// comment sequence number. Creation times are never compared.
+func attachRequestRecord(ticketDir string, t *model.Ticket) error {
+	t.Request = nil
+	raw, err := os.ReadFile(filepath.Join(ticketDir, requestRecordName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var req model.HumanRequest
+	if err := yaml.Unmarshal(raw, &req); err != nil {
+		return fmt.Errorf("%s: parse request record: %w", filepath.Join(ticketDir, requestRecordName), err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(ticketDir, "comments"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	bestSeq := -1
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		commentID, ulidStr, ok := splitCommentFileName(e.Name())
+		if !ok {
+			continue
+		}
+		// Parse the record before deciding whether it supplies latest_outcome, so a malformed
+		// response is a read error on every path, as GetTicket reports it.
+		resp, err := readResponseRecord(ticketDir, ulidStr)
+		if err != nil {
+			return err
+		}
+		seq, ok := model.ParseCommentSeq(commentID)
+		if resp == nil || !ok || seq <= bestSeq {
+			continue
+		}
+		bestSeq = seq
+		req.LatestOutcome = resp.Outcome
+	}
+	t.Request = &req
+	return nil
+}
+
+// attachResponseRecord sets c.Response from responses/<ULID>.yaml, where the ULID comes from the
+// file the comment was read from. A file name without a ULID gets no record.
+func attachResponseRecord(commentPath string, c *model.Comment) error {
+	c.Response = nil
+	_, ulidStr, ok := splitCommentFileName(filepath.Base(commentPath))
+	if !ok {
+		return nil
+	}
+	ticketDir := filepath.Dir(filepath.Dir(commentPath))
+	resp, err := readResponseRecord(ticketDir, ulidStr)
+	if err != nil {
+		return err
+	}
+	c.Response = resp
 	return nil
 }

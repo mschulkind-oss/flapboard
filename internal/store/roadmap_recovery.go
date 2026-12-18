@@ -160,6 +160,9 @@ func (s *MarkdownStore) RecoverRoadmapSync(project string) ([]model.Ticket, bool
 		if err != nil {
 			return nil, true, err
 		}
+		if err := attachRequestRecord(dir, &tk); err != nil {
+			return nil, true, err
+		}
 		if tk.Project != project || tk.Kind != model.KindRoadmap {
 			return nil, true, fmt.Errorf("invalid roadmap recovery ticket %s", change.TicketID)
 		}

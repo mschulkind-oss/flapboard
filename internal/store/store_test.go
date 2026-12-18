@@ -1,6 +1,9 @@
 package store
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -405,5 +408,439 @@ func TestUpdateCommentOutboxRoundTrip(t *testing.T) {
 	}
 	if comments[0].Visibility != model.VisibilityInternal || comments[0].ExternalState != model.ExternalStateRejected || comments[0].Body != "edited public reply" {
 		t.Fatalf("rejected round-trip mismatch: %+v", comments[0])
+	}
+}
+
+func newRequestStore(t *testing.T) (*MarkdownStore, string) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "tillr", DisplayName: "tillr"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	return st, dir
+}
+
+func newRequestTicket(t *testing.T, st *MarkdownStore, typ string) model.Ticket {
+	t.Helper()
+	tk, err := st.CreateTicket(model.Ticket{
+		Project:  "tillr",
+		Kind:     "task",
+		Title:    "Please approve the release",
+		Reporter: "participant:qa-bot",
+		Request:  &model.HumanRequest{Type: typ, Requester: "participant:qa-bot", FiledAt: time.Now().UTC()},
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket request: %v", err)
+	}
+	return tk
+}
+
+func respond(outcome string) *model.RequestResponse {
+	return &model.RequestResponse{Outcome: outcome, Respondent: "matt", Recorder: "participant:qa-bot"}
+}
+
+func TestRequestRecordsAreWrittenBeforeMarkdownAndNeverInMarkdown(t *testing.T) {
+	st, dir := newRequestStore(t)
+	tk := newRequestTicket(t, st, model.RequestTypeApproval)
+	ticketDir := filepath.Join(dir, "tillr", tk.DisplayID())
+	if _, err := os.Stat(filepath.Join(ticketDir, "request.yaml")); err != nil {
+		t.Fatalf("request.yaml missing: %v", err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(ticketDir, "ticket.md"))
+	for _, key := range []string{"requester", "filed_at", "latest_outcome", "type: approval"} {
+		if strings.Contains(string(raw), key) {
+			t.Errorf("ticket.md contains record key %q", key)
+		}
+	}
+
+	_, c, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "matt", Body: "granted", Response: respond(model.OutcomeGranted)}, false, nil)
+	if err != nil {
+		t.Fatalf("AddCommentRecord: %v", err)
+	}
+	if c.Response == nil || c.Response.Outcome != model.OutcomeGranted {
+		t.Fatalf("returned comment response = %+v", c.Response)
+	}
+	entries, _ := os.ReadDir(filepath.Join(ticketDir, "comments"))
+	if len(entries) != 1 {
+		t.Fatalf("want 1 comment file, got %d", len(entries))
+	}
+	cRaw, _ := os.ReadFile(filepath.Join(ticketDir, "comments", entries[0].Name()))
+	if strings.Contains(string(cRaw), "outcome") || strings.Contains(string(cRaw), "recorder") {
+		t.Errorf("comment file contains record keys:\n%s", cRaw)
+	}
+	_, ulidStr, ok := splitCommentFileName(entries[0].Name())
+	if !ok {
+		t.Fatalf("comment name %q has no ULID", entries[0].Name())
+	}
+	if _, err := os.Stat(filepath.Join(ticketDir, "responses", ulidStr+".yaml")); err != nil {
+		t.Errorf("response record for comment ULID missing: %v", err)
+	}
+}
+
+func failMarkdownWrites(t *testing.T) {
+	t.Helper()
+	prev := markdownWriteFault
+	markdownWriteFault = func(path string) error {
+		return fmt.Errorf("injected markdown write failure: %s", path)
+	}
+	t.Cleanup(func() { markdownWriteFault = prev })
+}
+
+func TestRecordWrittenBeforeFailedMarkdownLeavesOnlyOrphanRecord(t *testing.T) {
+	st, dir := newRequestStore(t)
+
+	// Ticket creation: request.yaml lands, ticket.md write fails.
+	failMarkdownWrites(t)
+	_, err := st.CreateTicket(model.Ticket{
+		Project:  "tillr",
+		Kind:     "task",
+		Title:    "Please approve the release",
+		Reporter: "participant:qa-bot",
+		Request:  &model.HumanRequest{Type: model.RequestTypeApproval, Requester: "participant:qa-bot", FiledAt: time.Now().UTC()},
+	})
+	if err == nil {
+		t.Fatal("CreateTicket succeeded despite injected ticket.md failure")
+	}
+	markdownWriteFault = func(string) error { return nil }
+	orphans, _ := filepath.Glob(filepath.Join(dir, "tillr", "*", "request.yaml"))
+	if len(orphans) != 1 {
+		t.Fatalf("want exactly one orphan request.yaml, got %v", orphans)
+	}
+	orphanDir := filepath.Dir(orphans[0])
+	if _, err := os.Stat(filepath.Join(orphanDir, "ticket.md")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("ticket.md exists after failed write: %v", err)
+	}
+	all, err := st.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	for _, b := range all {
+		if b.Ticket.Request != nil {
+			t.Errorf("orphan request attached to ticket %s", b.Ticket.DisplayID())
+		}
+	}
+
+	// Response creation: a real request ticket, then the response's comment write fails.
+	tk := newRequestTicket(t, st, model.RequestTypeApproval)
+	ticketDir := filepath.Join(dir, "tillr", tk.DisplayID())
+	failMarkdownWrites(t)
+	if _, _, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "matt", Body: "granted", Response: respond(model.OutcomeGranted)}, false, nil); err == nil {
+		t.Fatal("AddCommentRecord succeeded despite injected comment write failure")
+	}
+	markdownWriteFault = func(string) error { return nil }
+	recs, _ := os.ReadDir(filepath.Join(ticketDir, "responses"))
+	if len(recs) != 1 {
+		t.Fatalf("want exactly one response record after failed comment write, got %d", len(recs))
+	}
+	comments, _ := os.ReadDir(filepath.Join(ticketDir, "comments"))
+	for _, e := range comments {
+		if strings.HasSuffix(e.Name(), ".md") {
+			t.Fatalf("comment file written despite injected failure: %s", e.Name())
+		}
+	}
+	got, _, err := st.GetTicket(tk.ID)
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if got.Request == nil || got.Request.LatestOutcome != "" {
+		t.Fatalf("orphan response leaked into latest_outcome: %+v", got.Request)
+	}
+}
+
+func TestResponseRejectedWithoutRequestOrForWrongOutcome(t *testing.T) {
+	st, dir := newRequestStore(t)
+	plain, err := st.CreateTicket(model.Ticket{Project: "tillr", Kind: "task", Title: "plain", Reporter: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.AddCommentRecord(plain.ID, model.Comment{Author: "m", Body: "ok", Response: respond(model.OutcomeAnswered)}, false, nil); err == nil {
+		t.Fatal("response on ticket without request accepted")
+	}
+	decision := newRequestTicket(t, st, model.RequestTypeDecision)
+	if _, _, err := st.AddCommentRecord(decision.ID, model.Comment{Author: "m", Body: "ok", Response: respond(model.OutcomeGranted)}, false, nil); err == nil {
+		t.Fatal("granted accepted for a decision")
+	}
+	ticketDir := filepath.Join(dir, "tillr", decision.DisplayID())
+	if entries, _ := os.ReadDir(filepath.Join(ticketDir, "comments")); len(entries) != 0 {
+		t.Errorf("rejected response wrote %d comment files", len(entries))
+	}
+	if entries, _ := os.ReadDir(filepath.Join(ticketDir, "responses")); len(entries) != 0 {
+		t.Errorf("rejected response wrote %d response records", len(entries))
+	}
+}
+
+func TestLatestOutcomeFollowsCommentSequence(t *testing.T) {
+	st, _ := newRequestStore(t)
+	tk := newRequestTicket(t, st, model.RequestTypeApproval)
+	later := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	// c1 granted is recorded with a later creation time than c2 refused.
+	if _, _, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "m", Body: "a", CreatedAt: later.Add(time.Hour), Response: respond(model.OutcomeGranted)}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "m", Body: "b", CreatedAt: later, Response: respond(model.OutcomeRefused)}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Request == nil || got.Request.LatestOutcome != model.OutcomeRefused {
+		t.Fatalf("returned latest_outcome = %+v, want refused (c2 after c1)", got.Request)
+	}
+	again, comments, err := st.GetTicket(tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Request.LatestOutcome != model.OutcomeRefused {
+		t.Errorf("GetTicket latest_outcome = %q", again.Request.LatestOutcome)
+	}
+	if len(comments) != 2 || comments[1].ID != "c2" || comments[1].Response == nil {
+		t.Errorf("comments = %+v", comments)
+	}
+
+	got, _, err = st.AddCommentRecord(tk.ID, model.Comment{Author: "m", Body: "c", Response: respond(model.OutcomeGranted)}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Request.LatestOutcome != model.OutcomeGranted {
+		t.Errorf("after granted, latest_outcome = %q", got.Request.LatestOutcome)
+	}
+}
+
+func TestOrphanRecordsNeverAttach(t *testing.T) {
+	st, dir := newRequestStore(t)
+	orphan := newRequestTicket(t, st, model.RequestTypeApproval)
+	orphanDir := filepath.Join(dir, "tillr", orphan.DisplayID())
+	if err := os.Remove(filepath.Join(orphanDir, "ticket.md")); err != nil {
+		t.Fatal(err)
+	}
+	bundles, err := st.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	if len(bundles) != 0 {
+		t.Fatalf("orphan request loaded as ticket: %d bundles", len(bundles))
+	}
+	next, err := st.CreateTicket(model.Ticket{Project: "tillr", Kind: "task", Title: "next", Reporter: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.ID == orphan.ID {
+		t.Fatalf("orphan ticket ID %s was reused", orphan.ID)
+	}
+}
+
+func TestOrphanResponseIgnoredByLaterComment(t *testing.T) {
+	st, dir := newRequestStore(t)
+	tk := newRequestTicket(t, st, model.RequestTypeApproval)
+	ticketDir := filepath.Join(dir, "tillr", tk.DisplayID())
+	if err := os.MkdirAll(filepath.Join(ticketDir, "responses"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ticketDir, "responses", "01ORPHANORPHANORPHANORPH.yaml"), []byte("outcome: granted\nrespondent: x\nrecorder: y\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, c, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "m", Body: "plain comment"}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Response != nil || got.Request.LatestOutcome != "" {
+		t.Fatalf("orphan attached: comment=%+v latest=%q", c.Response, got.Request.LatestOutcome)
+	}
+}
+
+func TestRecordsSurviveMoveRestampAndRewrites(t *testing.T) {
+	st, _ := newRequestStore(t)
+	if _, err := st.AdoptProject(model.Project{Slug: "other", DisplayName: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	tk := newRequestTicket(t, st, model.RequestTypeDecision)
+	_, c, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "m", Body: "yes", Response: respond(model.OutcomeAnswered)}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTicket(tk.ID, func(t *model.Ticket) error { t.Title = "renamed title"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.UpdateComment(tk.ID, c.ID, func(cm *model.Comment) error { cm.Body = "yes, edited"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SetCommentResolved(tk.ID, c.ID, "m", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetCommentTimestamps(tk.ID, c.ID, time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), nil); err != nil {
+		t.Fatal(err)
+	}
+	oldID, moved, comments, err := st.MoveTicket(tk.ID, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oldID != tk.ID || moved.Request == nil || moved.Request.LatestOutcome != model.OutcomeAnswered {
+		t.Fatalf("after move: old=%s request=%+v", oldID, moved.Request)
+	}
+	if len(comments) != 1 || comments[0].Response == nil || comments[0].Response.Respondent != "matt" {
+		t.Fatalf("after move comment response = %+v", comments)
+	}
+	if !model.RequestFulfilled(moved.Request.Type, moved.Request.LatestOutcome) {
+		t.Errorf("decision answered should be fulfilled after move")
+	}
+}
+
+func TestRequestFieldsReachEveryReturningMethod(t *testing.T) {
+	st, _ := newRequestStore(t)
+	tk := newRequestTicket(t, st, model.RequestTypeApproval)
+	_, c, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "m", Body: "granted", Response: respond(model.OutcomeGranted)}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(name string, tkOut model.Ticket, cOut model.Comment) {
+		t.Helper()
+		if tkOut.Request == nil || tkOut.Request.LatestOutcome != model.OutcomeGranted {
+			t.Errorf("%s: ticket request = %+v", name, tkOut.Request)
+		}
+		if cOut.ID != "" && cOut.Response == nil {
+			t.Errorf("%s: comment %s has no response", name, cOut.ID)
+		}
+	}
+	gt, comments, err := st.GetTicket(tk.ID)
+	if err != nil || len(comments) != 1 {
+		t.Fatal(err)
+	}
+	check("GetTicket", gt, comments[0])
+	all, err := st.LoadAll()
+	if err != nil || len(all) != 1 {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	check("LoadAll", all[0].Ticket, all[0].Comments[0])
+	ack, err := st.AckTicket(tk.ID, "matt", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("AckTicket", ack, model.Comment{})
+	rt, rc, err := st.SetCommentResolved(tk.ID, c.ID, "m", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("SetCommentResolved", rt, rc)
+	ut, uc, err := st.UpdateComment(tk.ID, c.ID, func(cm *model.Comment) error { cm.Body = "again"; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("UpdateComment", ut, uc)
+	mt, err := st.UpdateTicket(tk.ID, func(t *model.Ticket) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("UpdateTicket", mt, model.Comment{})
+}
+
+func TestUpdateTicketMutateSeesLatestOutcome(t *testing.T) {
+	st, _ := newRequestStore(t)
+	tk := newRequestTicket(t, st, model.RequestTypeApproval)
+	if _, _, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "m", Body: "no", Response: respond(model.OutcomeRefused)}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	var seen string
+	if _, err := st.UpdateTicket(tk.ID, func(t *model.Ticket) error {
+		if t.Request != nil {
+			seen = t.Request.LatestOutcome
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seen != model.OutcomeRefused {
+		t.Errorf("mutate saw latest_outcome %q", seen)
+	}
+}
+
+func TestResolvedRequestReadsRefusedWhenNoFulfillingResponse(t *testing.T) {
+	st, dir := newRequestStore(t)
+	tk := newRequestTicket(t, st, model.RequestTypeApproval)
+	if _, _, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "m", Body: "no", Response: respond(model.OutcomeRefused)}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	ticketPath := filepath.Join(dir, "tillr", tk.DisplayID(), "ticket.md")
+	raw, _ := os.ReadFile(ticketPath)
+	rewritten := strings.Replace(string(raw), "status: open", "status: resolved", 1)
+	if err := os.WriteFile(ticketPath, []byte(rewritten), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := st.GetTicket(tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "resolved" || got.Request.LatestOutcome != model.OutcomeRefused {
+		t.Errorf("status=%s latest=%q", got.Status, got.Request.LatestOutcome)
+	}
+}
+
+func TestCreateTicketIgnoresPrefilledLatestOutcome(t *testing.T) {
+	st, _ := newRequestStore(t)
+	tk, err := st.CreateTicket(model.Ticket{
+		Project:  "tillr",
+		Kind:     "task",
+		Title:    "Please approve",
+		Reporter: "participant:qa-bot",
+		Request: &model.HumanRequest{Type: model.RequestTypeApproval, Requester: "participant:qa-bot",
+			FiledAt: time.Now().UTC(), LatestOutcome: model.OutcomeGranted},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tk.Request == nil || tk.Request.LatestOutcome != "" {
+		t.Fatalf("CreateTicket returned latest_outcome %+v, want empty", tk.Request)
+	}
+	got, _, err := st.GetTicket(tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Request == nil || got.Request.LatestOutcome != "" {
+		t.Fatalf("GetTicket latest_outcome = %+v, want empty", got.Request)
+	}
+}
+
+func TestUpdateCallbacksCannotChangeReturnedAttachments(t *testing.T) {
+	st, _ := newRequestStore(t)
+	tk := newRequestTicket(t, st, model.RequestTypeApproval)
+	_, c, err := st.AddCommentRecord(tk.ID, model.Comment{Author: "m", Body: "ok", Response: respond(model.OutcomeRefused)}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// UpdateTicket: callback clears the request and fabricates an outcome.
+	got, err := st.UpdateTicket(tk.ID, func(t *model.Ticket) error {
+		t.Request = &model.HumanRequest{Type: model.RequestTypeApproval, Requester: "x", LatestOutcome: model.OutcomeGranted}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Request == nil || got.Request.LatestOutcome != model.OutcomeRefused || got.Request.Requester != "participant:qa-bot" {
+		t.Fatalf("UpdateTicket returned request %+v, want canonical refused", got.Request)
+	}
+
+	// UpdateComment: callback replaces the response and clears the request on the ticket path.
+	ticket, cc, err := st.UpdateComment(tk.ID, c.ID, func(c *model.Comment) error {
+		c.Body = "edited"
+		c.Response = &model.RequestResponse{Outcome: model.OutcomeGranted}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cc.Response == nil || cc.Response.Outcome != model.OutcomeRefused {
+		t.Fatalf("UpdateComment returned response %+v, want canonical refused", cc.Response)
+	}
+	if ticket.Request == nil || ticket.Request.LatestOutcome != model.OutcomeRefused {
+		t.Fatalf("UpdateComment returned request %+v, want canonical refused", ticket.Request)
+	}
+	again, comments, err := st.GetTicket(tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Request.LatestOutcome != model.OutcomeRefused || comments[len(comments)-1].Response.Outcome != model.OutcomeRefused {
+		t.Fatalf("canonical records changed: %+v / %+v", again.Request, comments)
 	}
 }
