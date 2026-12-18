@@ -3932,6 +3932,11 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   margin-left: .25rem;
   vertical-align: middle;
 }
+.dispatch-flags .external-id-link .ext-state {
+  padding: 0 0.28rem;
+  font-size: 0.62rem;
+  line-height: 1.2;
+}
 .controls-bar {
   display: flex;
   flex-wrap: wrap;

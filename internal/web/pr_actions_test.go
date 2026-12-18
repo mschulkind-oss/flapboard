@@ -80,7 +80,7 @@ func TestTicketAndBoardRenderPRMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	board := buf.String()
-	for _, want := range []string{"review_requested", "ccccccc", "CI success", "source_ref", "o/r#9"} {
+	for _, want := range []string{"review_requested", "ccccccc", "CI success", "o/r#9"} {
 		if !strings.Contains(board, want) {
 			t.Errorf("board HTML missing %q", want)
 		}

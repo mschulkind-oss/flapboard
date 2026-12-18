@@ -114,3 +114,110 @@ func TestBoardRowRendersGitHubBadgeAndClickableFilters(t *testing.T) {
 		t.Errorf("actor-line text = %q, want %q", inner, "@alice")
 	}
 }
+
+func TestBoardRowKeepsIDColumnCompactForLinkedPR(t *testing.T) {
+	r := NewRenderer(false, "")
+	now := time.Now().UTC()
+	prNone := model.Ticket{
+		ID: "YOLO-JAIL-44", Project: "yolo-jail", Kind: "pr", Title: "chore(deps): weekly flake.lock bump",
+		Status: "resolved", Priority: "normal", Reporter: "github-sync",
+		SourceRef: "mschulkind-oss/yolo-jail#81",
+		Context:   map[string]string{"ci_status": "none", "author": "dependabot[bot]"},
+		ExternalRef: &model.ExternalRef{
+			Adapter:   "github",
+			Key:       "mschulkind-oss/yolo-jail#81",
+			Kind:      "pr",
+			State:     "open",
+			Direction: "incoming",
+			HeadSHA:   "f45c3e8000000000",
+			URL:       "https://github.com/mschulkind-oss/yolo-jail/pull/81",
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	prFail := model.Ticket{
+		ID: "YOLO-JAIL-48", Project: "yolo-jail", Kind: "pr", Title: "chore(deps): bump actions/cache",
+		Status: "resolved", Priority: "normal", Reporter: "github-sync",
+		SourceRef: "mschulkind-oss/yolo-jail#82",
+		Context:   map[string]string{"ci_status": "failure", "author": "dependabot[bot]"},
+		ExternalRef: &model.ExternalRef{
+			Adapter:   "github",
+			Key:       "mschulkind-oss/yolo-jail#82",
+			Kind:      "pr",
+			State:     "closed",
+			Direction: "incoming",
+			HeadSHA:   "06f552a000000000",
+			URL:       "https://github.com/mschulkind-oss/yolo-jail/pull/82",
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	rowNone := BoardRow{Ticket: prNone, DisplayID: "YOLO-JAIL-44", ExternalShortRef: "PR #81"}
+	rowFail := BoardRow{Ticket: prFail, DisplayID: "YOLO-JAIL-48", ExternalShortRef: "PR #82"}
+
+	var buf bytes.Buffer
+	err := r.RenderBoard(&buf, BoardData{
+		SelectedProj:    "yolo-jail",
+		SelectedDetail:  &ProjectNavItem{Slug: "yolo-jail", DisplayName: "yolo-jail"},
+		SelectedStatus:  "active",
+		Tickets:         []BoardRow{rowNone, rowFail},
+		RecentlyCleared: []BoardRow{rowNone},
+		FiledByTickets:  []BoardRow{rowNone},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := buf.String()
+
+	extractCells := func(marker string) []string {
+		var cells []string
+		rest := html
+		for {
+			idx := strings.Index(rest, marker)
+			if idx < 0 {
+				return cells
+			}
+			end := strings.Index(rest[idx:], "</td>")
+			if end < 0 {
+				t.Fatalf("unclosed cell after %s", marker)
+			}
+			cells = append(cells, rest[idx:idx+end])
+			rest = rest[idx+end+len("</td>"):]
+		}
+	}
+
+	idCells := extractCells(`<td class="code-col id-col"`)
+	if len(idCells) != 4 {
+		t.Fatalf("got %d id-col cells, want 4", len(idCells))
+	}
+	for i, cell := range idCells {
+		if !strings.Contains(cell, "YOLO-JAIL-") {
+			t.Errorf("id-col[%d] missing ticket ID: %s", i, cell)
+		}
+		for _, forbidden := range []string{"external-id-link", "board-source-ref", "pr-head-sha", "pr-direction"} {
+			if strings.Contains(cell, forbidden) {
+				t.Errorf("id-col[%d] must stay compact and not contain %q", i, forbidden)
+			}
+		}
+	}
+
+	dispatchCells := extractCells(`<td class="dispatch-cell"`)
+	if len(dispatchCells) != 4 {
+		t.Fatalf("got %d dispatch-cell cells, want 4", len(dispatchCells))
+	}
+	for i, cell := range dispatchCells {
+		if !strings.Contains(cell, `class="external-id-link"`) {
+			t.Errorf("dispatch-cell[%d] missing compact external-id-link", i)
+		}
+		if strings.Contains(cell, "board-source-ref") {
+			t.Errorf("dispatch-cell[%d] must not contain redundant board-source-ref", i)
+		}
+		if strings.Contains(cell, "CI none") {
+			t.Errorf("dispatch-cell[%d] must not render noisy CI none", i)
+		}
+	}
+	if !strings.Contains(dispatchCells[0], "PR #81") || !strings.Contains(dispatchCells[0], "ext-state-open") {
+		t.Errorf("dispatch-cell[0] missing PR #81 / ext-state-open: %s", dispatchCells[0])
+	}
+	if !strings.Contains(dispatchCells[1], "ci-badge") || !strings.Contains(dispatchCells[1], "CI failure") {
+		t.Errorf("dispatch-cell[1] missing CI failure badge: %s", dispatchCells[1])
+	}
+}

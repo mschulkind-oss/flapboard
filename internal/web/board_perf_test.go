@@ -37,8 +37,9 @@ func TestRenderBoardOutput(t *testing.T) {
 	// and again after adding the Roadmap & Docs sidebar link, and after the Concourse health table,
 	// context panel, and toolbar outbox pill replaced the telemetry cards and outbox banner,
 	// and again after the Concourse dispatch tables replaced the four-header board rows,
-	// compacted the sidebar, and folded state/replies into the title-oriented layout.
-	const want = "3d5e23430e45b995ab195c4a4e4801b63a166c0bfa26f1b1a4c862d782a2357b"
+	// compacted the sidebar, and folded state/replies into the title-oriented layout,
+	// and again after moving the compact GitHub PR/issue badge out of the board ID column into dispatch-flags.
+	const want = "fdf684492b01384a0ad81ce38be82d4c80fd35b7cb8564441fa0d8237bf84363"
 	if got != want {
 		t.Fatalf("board output hash = %s, want %s", got, want)
 	}
