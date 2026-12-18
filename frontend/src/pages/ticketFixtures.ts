@@ -1,5 +1,6 @@
 import type { ThreadNode } from '../components/CommentThread'
 import type { TicketView } from './TicketPage'
+import type { ProjectNavItemData, SidebarData } from '../components/TicketShell'
 import type { PRActionCard } from './uiTypes'
 
 const base = {
@@ -358,3 +359,84 @@ export const prActionsView: TicketView = {
 
 /** prActionsReadOnlyView shows the same pending actions with every control disabled. */
 export const prActionsReadOnlyView: TicketView = { ...prActionsView, ReadOnly: true }
+
+const topLines: ProjectNavItemData[] = [
+  { Slug: 'flapboard', DisplayName: 'Flapboard', OpenCount: 4, OutgoingOpenCount: 1 },
+  { Slug: 'beacon-cli', DisplayName: 'Beacon CLI', OpenCount: 0, OutgoingOpenCount: 2 },
+  { Slug: 'ops-tools', DisplayName: 'Ops Tools', OpenCount: 1, OutgoingOpenCount: 0 },
+]
+
+const quietLines: ProjectNavItemData[] = [
+  { Slug: 'archive-2025', DisplayName: 'Archive 2025', OpenCount: 0, OutgoingOpenCount: 0 },
+  { Slug: 'playground', DisplayName: 'Playground', OpenCount: 2, OutgoingOpenCount: 0 },
+]
+
+/** populatedSidebar: every count read successfully; the operator is certified human. */
+export const populatedSidebar: SidebarData = {
+  InboxItem: { Slug: 'inbox', DisplayName: 'Inbox', OpenCount: 3, OutgoingOpenCount: 0 },
+  AdoptedProjects: topLines,
+  TopProjects: topLines,
+  OtherProjects: [],
+  AllOpenCount: 7,
+  AllTotalCount: 19,
+  ActiveSurveyCount: 2,
+  OutboxCount: 1,
+  SurveysActive: false,
+  OutboxActive: false,
+  RoadmapActive: false,
+  VantageActive: false,
+  HumanAuthenticated: true,
+  HumanAuthOrigin: '',
+}
+
+/** collapsedSidebar: more lines than the top set, so the rest collapse under "All lines". */
+export const collapsedSidebar: SidebarData = {
+  ...populatedSidebar,
+  InboxItem: null,
+  AdoptedProjects: [...topLines, ...quietLines],
+  TopProjects: topLines,
+  OtherProjects: quietLines,
+}
+
+/** unverifiedSidebar: unverified operator with a known origin, so the unlock command includes --url. */
+export const unverifiedSidebar: SidebarData = {
+  ...populatedSidebar,
+  HumanAuthenticated: false,
+  HumanAuthOrigin: 'https://flapboard.example.test',
+  VantageActive: true,
+}
+
+/** unavailableSidebar: every backing read failed, so counts show "no data", never 0. */
+export const unavailableSidebar: SidebarData = {
+  ...populatedSidebar,
+  OpenUnavailable: true,
+  ActiveSurveyUnavailable: true,
+  OutboxUnavailable: true,
+  OutgoingUnavailable: true,
+}
+
+/** shellActiveView is the ready ticket inside the full shell: populated lines, DEV mode. */
+export const shellActiveView: TicketView = {
+  ...activeView,
+  DevMode: true,
+  Sidebar: populatedSidebar,
+}
+
+/** shellCollapsedView shows the collapsed "All lines" set for the ticket's own project. */
+export const shellCollapsedView: TicketView = {
+  ...activeView,
+  Sidebar: collapsedSidebar,
+}
+
+/** shellReadOnlyView is read-only and unverified, with Vantage docs active. */
+export const shellReadOnlyView: TicketView = {
+  ...activeView,
+  ReadOnly: true,
+  Sidebar: unverifiedSidebar,
+}
+
+/** shellUnavailableView exercises honest "no data" on every count. */
+export const shellUnavailableView: TicketView = {
+  ...activeView,
+  Sidebar: unavailableSidebar,
+}

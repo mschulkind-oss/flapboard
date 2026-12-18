@@ -17,6 +17,10 @@ import {
   sidingView,
   prActionsReadOnlyView,
   prActionsView,
+  shellActiveView,
+  shellCollapsedView,
+  shellReadOnlyView,
+  shellUnavailableView,
 } from './ticketFixtures'
 
 const meta = {
@@ -58,3 +62,45 @@ export const SidingFilingNotAuthenticated: Story = { args: { view: sidingNotAuth
 export const SidingFilingNotEnabled: Story = { args: { view: sidingNotEnabledView } }
 export const PRActions: Story = { args: { view: prActionsView } }
 export const PRActionsReadOnly: Story = { args: { view: prActionsReadOnlyView } }
+
+/** Full shell: topbar (brand, breadcrumb, badges, operator controls) and the Station Lines rail. */
+export const ShellPopulated: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState id="FLAP-14" load={{ state: 'ready', view: shellActiveView }} live="LIVE" />
+  ),
+}
+export const ShellCollapsedLines: StoryObj<typeof TicketState> = {
+  render: () => <TicketState id="FLAP-14" load={{ state: 'ready', view: shellCollapsedView }} />,
+}
+/** Unverified operator (unlock command with --url), read-only, Docs: Vantage. */
+export const ShellUnverifiedReadOnly: StoryObj<typeof TicketState> = {
+  render: () => <TicketState id="FLAP-14" load={{ state: 'ready', view: shellReadOnlyView }} />,
+}
+export const ShellNoData: StoryObj<typeof TicketState> = {
+  render: () => <TicketState id="FLAP-14" load={{ state: 'ready', view: shellUnavailableView }} />,
+}
+export const ShellDarkTheme: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState
+      id="FLAP-14"
+      load={{ state: 'ready', view: shellActiveView }}
+      initialTheme="dark"
+    />
+  ),
+}
+export const ShellLightTheme: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState
+      id="FLAP-14"
+      load={{ state: 'ready', view: shellActiveView }}
+      initialTheme="light"
+    />
+  ),
+}
+export const ShellMobile390: StoryObj<typeof TicketState> = {
+  render: () => <TicketState id="FLAP-14" load={{ state: 'ready', view: shellCollapsedView }} />,
+  parameters: { viewport: { defaultViewport: 'mobile390' } },
+}
+export const ShellLoadingFallback: StoryObj<typeof TicketState> = {
+  render: () => <TicketState id="FLAP-14" load={{ state: 'loading' }} />,
+}

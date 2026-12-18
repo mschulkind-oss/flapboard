@@ -2,9 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useParams } from 'react-router-dom'
 import { useEventStream, type LiveStatus } from '../api/sse'
 import { REFRESH_DEBOUNCE_MS } from '../api/useLiveView'
-import { Badge, Band, EmptyState, HonestValue, Notice, type Tone } from '../design-system'
+import {
+  Badge,
+  Band,
+  EmptyState,
+  HonestValue,
+  Notice,
+  type Tone,
+  type ThemeName,
+} from '../design-system'
 import { CommentThread, type ThreadNode } from '../components/CommentThread'
 import { RelativeTime } from '../components/RelativeTime'
+import { TicketShell, type SidebarData } from '../components/TicketShell'
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
 import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
 import {
@@ -122,6 +131,8 @@ export interface TicketView {
   FromSurveyUnavailable?: boolean
   FollowupsUnavailable?: boolean
   DependenciesUnavailable?: boolean
+  /** Station Lines and topbar data (web.SidebarData); absent renders the NAV_LINES fallback. */
+  Sidebar?: SidebarData | null
 }
 
 export interface DependencyRefData {
@@ -739,16 +750,7 @@ function Inspector({ view, onChanged }: { view: TicketView; onChanged?: () => vo
 }
 
 /** TicketDetail is the pure render of a ticket view model (two columns: main + sticky inspector). */
-export function TicketDetail({
-  view,
-  onChanged,
-  live,
-}: {
-  view: TicketView
-  onChanged?: () => void
-  /** Live /v1/events status; omitted in stories that do not stream. */
-  live?: LiveStatus
-}) {
+export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?: () => void }) {
   const t = view.Ticket
   const projects = useMemo(
     () => parseDirectory(view.ProjectDirectoryJSON),
@@ -787,11 +789,6 @@ export function TicketDetail({
           {t.provenance && <Badge tone="neutral">{`provenance ${t.provenance}`}</Badge>}
         </p>
         <h1 id="ticket-title">{t.title}</h1>
-        {live && (
-          <span className="ds-live" data-live={live} role="status" aria-label="Live connection">
-            {live}
-          </span>
-        )}
       </header>
       <div className="ticket-layout">
         <div className="ticket-main">
@@ -857,13 +854,18 @@ export function TicketDetail({
   )
 }
 
-/** TicketState renders the non-ready route states and the ready detail from a TicketLoad. */
+/**
+ * TicketState renders every route state inside the shell (topbar + Station Lines rail + the single
+ * `<main>`): the ready detail, or the loading, not-found, and error states. The shell's sidebar
+ * data comes from the ready view only; the other states fall back to NAV_LINES.
+ */
 export function TicketState({
   id,
   load,
   onChanged,
   live,
   refreshError,
+  initialTheme,
 }: {
   id?: string
   load: TicketLoad
@@ -871,35 +873,42 @@ export function TicketState({
   live?: LiveStatus
   /** Set when a background refresh failed; the last loaded view stays on screen. */
   refreshError?: string | null
+  /** Storybook / fixture override of the stored Dark/Light theme. */
+  initialTheme?: ThemeName
 }) {
+  if (load.state === 'ready') {
+    const view = load.view
+    return (
+      <TicketShell
+        ticket={{ id: view.Ticket.id, project: view.Ticket.project }}
+        devMode={view.DevMode}
+        readOnly={view.ReadOnly}
+        sidebar={view.Sidebar}
+        live={live}
+        initialTheme={initialTheme}
+      >
+        {refreshError && <StaleBanner error={refreshError} onRetry={() => onChanged?.()} />}
+        <TicketDetail view={view} onChanged={onChanged} />
+      </TicketShell>
+    )
+  }
+  let body: ReactNode
   if (load.state === 'loading') {
-    return (
-      <main className="ticket-page">
-        <p role="status">Loading ticket…</p>
-      </main>
+    body = <p role="status">Loading ticket…</p>
+  } else if (load.state === 'missing') {
+    body = (
+      <EmptyState title="Ticket not found">
+        No ticket matches <code>{id ?? ''}</code>, or it is not visible to you.
+      </EmptyState>
     )
+  } else {
+    body = <Notice tone="danger">Could not load this ticket ({load.message}).</Notice>
   }
-  if (load.state === 'missing') {
-    return (
-      <main className="ticket-page">
-        <EmptyState title="Ticket not found">
-          No ticket matches <code>{id ?? ''}</code>, or it is not visible to you.
-        </EmptyState>
-      </main>
-    )
-  }
-  if (load.state === 'error') {
-    return (
-      <main className="ticket-page">
-        <Notice tone="danger">Could not load this ticket ({load.message}).</Notice>
-      </main>
-    )
-  }
+  // The live indicator is omitted while loading: the loading text owns the only status role there.
   return (
-    <main className="ticket-page">
-      {refreshError && <StaleBanner error={refreshError} onRetry={() => onChanged?.()} />}
-      <TicketDetail view={load.view} onChanged={onChanged} live={live} />
-    </main>
+    <TicketShell live={load.state === 'loading' ? undefined : live} initialTheme={initialTheme}>
+      {body}
+    </TicketShell>
   )
 }
 
