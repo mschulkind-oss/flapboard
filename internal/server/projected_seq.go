@@ -74,6 +74,10 @@ func (s *Server) projectedBootID() string {
 	return s.projBootID
 }
 
+// projectedAttemptHook is a test seam: when set, projectedEventLog runs it once per attempt right after
+// reading the hub epoch, so a test can move the epoch and force the retry loop to exhaust. Nil in production.
+var projectedAttemptHook func()
+
 // projectedEventLog computes caller p's projected event log. It holds projectedSeqMu across the whole
 // call and retries (bounded) while the hub epoch changes underneath it, failing closed on exhaustion.
 // allowAnonSharing lets anonymous callers on hubs with audience sharing receive a projected view.
@@ -87,6 +91,9 @@ func (s *Server) projectedEventLog(p policy.Principal, bound []string, allowAnon
 	var lastGate *readGate
 	for attempt := 0; attempt < projectedMaxAttempts; attempt++ {
 		curEpoch := s.hub.Epoch()
+		if projectedAttemptHook != nil {
+			projectedAttemptHook()
+		}
 		snapGate := s.buildReadGate(p, bound)
 		lastGate = snapGate
 		if snapGate.loadErr {
