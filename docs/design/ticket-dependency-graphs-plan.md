@@ -273,7 +273,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 ### Task tg-5: Serve independent charters and approved roadmap versions
 
-- **After:** tg-4, item-scoped-docs-and-roadmaps-dr-4
+- **After:** tg-2, item-scoped-docs-and-roadmaps-dr-4
 - **Seat:** build
 - **Waits on questions:** none
 - **Change:** Extend project metadata and snapshot storage for a separately shareable charter, related repositories, one roadmap source and approved audience versions independent of Git. Select views before search, counts, notifications and links. Record publication, approval, revision and verification separately. Include documented CLI and API workflows.
@@ -297,7 +297,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 ### Task tg-7: Preserve an acyclic graph of attributable ticket dependencies
 
-- **After:** tg-6
+- **After:** tg-2
 - **Seat:** build
 - **Waits on questions:** none
 - **Change:** Extend existing depends_on writes in hub and store. Serialize final-set validation with canonical writes. Preserve aliases, declaration attribution, removal independence, shared prerequisites and old records. Reject cycles without leaking hidden paths. Do not block lifecycle changes.
@@ -321,7 +321,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 ### Task tg-9: Support human requests as ordinary tickets
 
-- **After:** tg-8
+- **After:** tg-2
 - **Seat:** build
 - **Waits on questions:** none
 - **Change:** Support recording human decisions through a requesting agent or another authorized participant on normal tickets in an adopted personal project. Preserve distinct requester, respondent and recorder identities. Reuse ticket threads, permission checks and project lists. No separate dashboard or new browser approval controls.
@@ -333,7 +333,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 ### Task tg-10: Display an interactive dependency diagram on tickets
 
-- **After:** tg-9
+- **After:** tg-8, tg-9
 - **Seat:** build
 - **Waits on questions:** none
 - **Change:** Extend the embedded ticket view using the same scoped graph data as the CLI. Group by project, expand and collapse contributions, navigate dependencies and dependents, show link attribution, highlight active work and declined paths. Retain a keyboard-accessible linked list and disk/embedded parity.
