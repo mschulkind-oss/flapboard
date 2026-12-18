@@ -1,12 +1,14 @@
 import { Route, Routes } from 'react-router-dom'
+import BoardPage from './pages/BoardPage'
+import SidingsPage from './pages/SidingsPage'
 import { FeedbackRoute } from './pages/FeedbackPage'
 import { OutboxRoute } from './pages/OutboxPage'
 import { RoadmapRoute } from './pages/RoadmapPage'
 import { SurveysRoute } from './pages/SurveysPage'
 import TicketPage from './pages/TicketPage'
 
-// Route surface mirrors the Go Web UI URLs. Pages land in later fe-* tasks;
-// routes without a page yet render the placeholder shell.
+// Route surface mirrors the Go Web UI URLs. Routes without a page yet render
+// the placeholder shell.
 export function Placeholder({ name }: { name: string }) {
   return (
     <main>
@@ -19,10 +21,10 @@ export function Placeholder({ name }: { name: string }) {
 export default function App() {
   return (
     <Routes>
-      <Route path="/" element={<Placeholder name="Concourse board" />} />
+      <Route path="/" element={<BoardPage />} />
       <Route path="/tickets/:id" element={<TicketPage />} />
-      <Route path="/sidings" element={<Placeholder name="Sidings" />} />
-      <Route path="/external" element={<Placeholder name="Sidings" />} />
+      <Route path="/sidings" element={<SidingsPage />} />
+      <Route path="/external" element={<SidingsPage />} />
       <Route path="/surveys" element={<SurveysRoute />} />
       <Route path="/outbox" element={<OutboxRoute />} />
       <Route path="/roadmap" element={<RoadmapRoute />} />
