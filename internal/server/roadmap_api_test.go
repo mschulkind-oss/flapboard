@@ -151,13 +151,13 @@ func TestCompartmentWebUIHidesDeniedProjects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTicket beta: %v", err)
 	}
-	_, missingBody := getReadSurface(t, ts, "tok-alpha", "/tickets/NOPE-999")
-	for _, path := range []string{"/", "/?q=zebra", "/tickets/" + beta.ID} {
+	_, missingBody := getReadSurface(t, ts, "tok-alpha", "/v1/ui/tickets/NOPE-999")
+	for _, path := range []string{"/v1/ui/board", "/v1/ui/board?q=zebra", "/v1/ui/tickets/" + beta.ID} {
 		code, body := getReadSurface(t, ts, "tok-alpha", path)
 		if strings.Contains(body, "zebra compartment secret") || strings.Contains(body, beta.ID) {
 			t.Fatalf("GET %s as alpha leaked beta ticket (status=%d)", path, code)
 		}
-		if path == "/tickets/"+beta.ID && (code != http.StatusNotFound || body != missingBody) {
+		if path == "/v1/ui/tickets/"+beta.ID && (code != http.StatusNotFound || body != missingBody) {
 			t.Fatalf("GET %s as alpha = %d %q, want uniform 404 matching missing ticket %q", path, code, body, missingBody)
 		}
 	}

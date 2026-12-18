@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -190,7 +191,7 @@ func TestWebScale1000Tickets(t *testing.T) {
 	latencyBudget := scaleLatencyBudget
 
 	// Warm up template compilation and SQLite page cache before measuring latency budgets.
-	for _, warmupPath := range []string{"/", "/?q=latency", "/tickets/" + sampleTicket.ID} {
+	for _, warmupPath := range []string{"/v1/ui/board", "/v1/ui/board?q=latency", "/v1/ui/tickets/" + sampleTicket.ID} {
 		req := httptest.NewRequest(http.MethodGet, warmupPath, nil)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -200,14 +201,79 @@ func TestWebScale1000Tickets(t *testing.T) {
 	}
 
 	cases := []struct {
-		name string
-		path string
-		want string
+		name  string
+		path  string
+		check func(t *testing.T, body []byte)
 	}{
-		{name: "board_all", path: "/", want: "Flapboard"},
-		{name: "board_project", path: "/?project=proj01", want: "proj01"},
-		{name: "board_search", path: "/?q=latency", want: "latency"},
-		{name: "ticket_detail", path: "/tickets/" + sampleTicket.ID, want: sampleTicket.ID},
+		{
+			name: "board_all",
+			path: "/v1/ui/board",
+			check: func(t *testing.T, body []byte) {
+				var v struct {
+					SelectedProj string `json:"SelectedProj"`
+					Tickets      []any  `json:"Tickets"`
+				}
+				if err := json.Unmarshal(body, &v); err != nil {
+					t.Fatalf("decode board_all JSON: %v", err)
+				}
+				if v.SelectedProj != "" || len(v.Tickets) == 0 {
+					t.Fatalf("board_all SelectedProj=%q len(Tickets)=%d, want empty project and non-empty tickets", v.SelectedProj, len(v.Tickets))
+				}
+			},
+		},
+		{
+			name: "board_project",
+			path: "/v1/ui/board?project=proj01",
+			check: func(t *testing.T, body []byte) {
+				var v struct {
+					SelectedProj string `json:"SelectedProj"`
+					Tickets      []struct {
+						Ticket struct {
+							Project string `json:"project"`
+						} `json:"Ticket"`
+					} `json:"Tickets"`
+				}
+				if err := json.Unmarshal(body, &v); err != nil {
+					t.Fatalf("decode board_project JSON: %v", err)
+				}
+				if v.SelectedProj != "proj01" || len(v.Tickets) == 0 || v.Tickets[0].Ticket.Project != "proj01" {
+					t.Fatalf("board_project SelectedProj=%q len(Tickets)=%d, want proj01 rows", v.SelectedProj, len(v.Tickets))
+				}
+			},
+		},
+		{
+			name: "board_search",
+			path: "/v1/ui/board?q=latency",
+			check: func(t *testing.T, body []byte) {
+				var v struct {
+					Query   string `json:"Query"`
+					Tickets []any  `json:"Tickets"`
+				}
+				if err := json.Unmarshal(body, &v); err != nil {
+					t.Fatalf("decode board_search JSON: %v", err)
+				}
+				if v.Query != "latency" || len(v.Tickets) == 0 {
+					t.Fatalf("board_search Query=%q len(Tickets)=%d, want latency matches", v.Query, len(v.Tickets))
+				}
+			},
+		},
+		{
+			name: "ticket_detail",
+			path: "/v1/ui/tickets/" + sampleTicket.ID,
+			check: func(t *testing.T, body []byte) {
+				var v struct {
+					Ticket struct {
+						ID string `json:"id"`
+					} `json:"Ticket"`
+				}
+				if err := json.Unmarshal(body, &v); err != nil {
+					t.Fatalf("decode ticket_detail JSON: %v", err)
+				}
+				if v.Ticket.ID != sampleTicket.ID {
+					t.Fatalf("ticket_detail Ticket.ID=%q, want %q", v.Ticket.ID, sampleTicket.ID)
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -240,9 +306,7 @@ func TestWebScale1000Tickets(t *testing.T) {
 					}
 				}
 
-				if !strings.Contains(rec.Body.String(), tc.want) {
-					t.Fatalf("GET %s response body missing %q", tc.path, tc.want)
-				}
+				tc.check(t, rec.Body.Bytes())
 
 				if attempt == 0 || elapsed < best {
 					best = elapsed
@@ -268,20 +332,20 @@ func BenchmarkWebBoard1000Tickets(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req := httptest.NewRequest(http.MethodGet, "/v1/ui/board", nil)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			b.Fatalf("GET / status = %d", rec.Code)
+			b.Fatalf("GET /v1/ui/board status = %d", rec.Code)
 		}
 	}
 }
 
-// BenchmarkWebTicketDetail benchmarks GET /tickets/<id> on a 1,000-ticket, 3,000-comment hub.
+// BenchmarkWebTicketDetail benchmarks GET /v1/ui/tickets/<id> on a 1,000-ticket, 3,000-comment hub.
 func BenchmarkWebTicketDetail(b *testing.B) {
 	srv, sampleTicket := seedLargeHub(b)
 	handler := srv.Handler()
-	path := "/tickets/" + sampleTicket.ID
+	path := "/v1/ui/tickets/" + sampleTicket.ID
 
 	b.ReportAllocs()
 	b.ResetTimer()

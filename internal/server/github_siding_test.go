@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
@@ -114,9 +113,12 @@ func TestGitHubPerSidingOptIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pageFor := func(id string) string {
+	// The ticket view model carries the per-siding opt-in facts; the Create via gh button and the
+	// enable hints are markup-only and owned by frontend/src/pages/TicketPage.test.tsx
+	// ("shows the upstream sync tip only when requested").
+	pageFor := func(id string) map[string]any {
 		t.Helper()
-		resp, err := http.Get(ts.URL + "/tickets/" + id)
+		resp, err := http.Get(ts.URL + "/v1/ui/tickets/" + id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -125,22 +127,20 @@ func TestGitHubPerSidingOptIn(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return string(b)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1/ui/tickets/%s status = %d: %s", id, resp.StatusCode, b)
+		}
+		return decodeJSONMap(t, b)
 	}
 	opted := pageFor(extTk.DisplayID())
-	if !strings.Contains(opted, ">Create via gh</button>") || strings.Contains(opted, "flapboard github enable --siding ext-lib") {
-		t.Fatalf("opted-in siding ticket should offer Create via gh")
-	}
-	if strings.Contains(opted, "Enable GitHub Upstream Feedback") || strings.Contains(opted, "/ui/github/enable") {
-		t.Fatalf("ticket page must not offer a Web UI github enable form")
+	if opted["CanReviewUpstream"] != true {
+		t.Fatalf("opted-in siding ticket view CanReviewUpstream = %v, want true", opted["CanReviewUpstream"])
 	}
 	notOpted := pageFor(otherTk.DisplayID())
-	if strings.Contains(notOpted, ">Create via gh</button>") {
-		t.Fatalf("non-opted siding ticket must not offer Create via gh")
+	if notOpted["CanReviewUpstream"] != false {
+		t.Fatalf("non-opted siding ticket view CanReviewUpstream = %v, want false", notOpted["CanReviewUpstream"])
 	}
-	for _, want := range []string{"flapboard github enable --siding other-lib", "Manual per-ticket filing only", `data-status-url="/v1/github/status?siding=other-lib"`, "Re-check"} {
-		if !strings.Contains(notOpted, want) {
-			t.Fatalf("non-opted siding ticket page missing %q", want)
-		}
+	if gh, _ := notOpted["GitHubStatus"].(map[string]any); gh["upstream_enabled"] == true || gh["ready"] == true {
+		t.Fatalf("non-opted siding ticket GitHub status = %v, want not ready", gh)
 	}
 }

@@ -225,7 +225,7 @@ func TestAPIAuthScopeSSEAndWebUI(t *testing.T) {
 	}
 
 	// Embedded read-only Web UI renders board, ticket page, and CSS.
-	for _, path := range []string{"/", "/tickets/" + tk1["display_id"].(string), "/static/style.css"} {
+	for _, path := range []string{"/v1/ui/board", "/v1/ui/tickets/" + tk1["display_id"].(string), "/static/style.css"} {
 		resp, err := client.Get(ts.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -235,8 +235,18 @@ func TestAPIAuthScopeSSEAndWebUI(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || len(b) == 0 {
 			t.Fatalf("GET %s status=%d len=%d", path, resp.StatusCode, len(b))
 		}
-		if path == "/" && !strings.Contains(string(b), "TILLR-1") {
-			t.Fatalf("board HTML missing TILLR-1")
+		if path == "/v1/ui/board" {
+			found := false
+			tickets, _ := decodeJSONMap(t, b)["Tickets"].([]any)
+			for _, tk := range tickets {
+				// DisplayID is the canonical ID plus the title slug, so match the ID as a whole prefix.
+				if tm, _ := tk.(map[string]any); strings.HasPrefix(fmt.Sprint(tm["DisplayID"]), "TILLR-1-") {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("board view model Tickets[].DisplayID missing TILLR-1")
+			}
 		}
 	}
 }
@@ -393,12 +403,13 @@ func TestProjectsInboxAdoptAndMove(t *testing.T) {
 	}
 
 	// Web board for polyclav uses per-project kinds from project.yaml (bug, feature only).
-	status, boardHTML := doReq(t, client, http.MethodGet, ts.URL+"/?project=polyclav", "", "", "", nil)
+	status, boardRaw := doReq(t, client, http.MethodGet, ts.URL+"/v1/ui/board?project=polyclav", "", "", "", nil)
 	if status != http.StatusOK {
-		t.Fatalf("GET /?project=polyclav status = %d", status)
+		t.Fatalf("GET /v1/ui/board?project=polyclav status = %d", status)
 	}
-	if !strings.Contains(string(boardHTML), `<option value="feature"`) || strings.Contains(string(boardHTML), `<option value="idea"`) {
-		t.Fatalf("expected polyclav custom kinds in web board filter, got:\n%s", boardHTML)
+	boardKinds, _ := decodeJSONMap(t, boardRaw)["Kinds"].([]any)
+	if !slices.Contains(boardKinds, any("feature")) || slices.Contains(boardKinds, any("idea")) {
+		t.Fatalf("expected polyclav custom kinds in board view model, got %v", boardKinds)
 	}
 
 	// Move to unadopted project returns 404 project_not_adopted.
@@ -448,12 +459,13 @@ func TestProjectsInboxAdoptAndMove(t *testing.T) {
 	}
 
 	// GET /tickets/<old_id> resolves via alias and renders Formerly: <old_id>.
-	status, webHTML := doReq(t, client, http.MethodGet, ts.URL+"/tickets/INBOX-2", "", "", "", nil)
-	if status != http.StatusOK {
-		t.Fatalf("GET /tickets/INBOX-2 status = %d", status)
+	webView := decodeJSONMap(t, getUIRaw(t, client, ts.URL+"/v1/ui/tickets/INBOX-2", ""))
+	if disp, _ := webView["DisplayID"].(string); !strings.HasPrefix(disp, "SWARF-1") {
+		t.Fatalf("ticket view DisplayID = %v, want SWARF-1", webView["DisplayID"])
 	}
-	if !strings.Contains(string(webHTML), "SWARF-1") || !strings.Contains(string(webHTML), "Formerly") || !strings.Contains(string(webHTML), "INBOX-2") {
-		t.Fatalf("expected SWARF-1 and Formerly/INBOX-2 in web ticket HTML, got:\n%s", webHTML)
+	aliasesView, _ := webView["Ticket"].(map[string]any)
+	if aliases, _ := aliasesView["aliases"].([]any); len(aliases) != 1 || aliases[0] != "INBOX-2" {
+		t.Fatalf("ticket view Ticket.aliases = %v, want [INBOX-2]", aliasesView["aliases"])
 	}
 }
 
@@ -548,15 +560,26 @@ func TestServerBranchingThreadsAndProjectMetadata(t *testing.T) {
 		t.Fatalf("expected resolved=true: %s", raw)
 	}
 
-	status, htmlBytes := doReq(t, client, http.MethodGet, ts.URL+"/tickets/"+tkID, "", "", "", nil)
-	if status != http.StatusOK {
-		t.Fatalf("GET /tickets/%s status=%d", tkID, status)
+	// Markup-only checks (comment-children, comment-resolved, the events script URL) are owned by the
+	// frontend/src/pages/TicketPage.test.tsx ("renders deep threads with a capped visible depth");
+	// the view model carries the comment text and its resolved state.
+	viewRaw := getUIRaw(t, client, ts.URL+"/v1/ui/tickets/"+tkID, "")
+	c2node := findCommentNode(t, decodeJSONMap(t, viewRaw)["CommentTree"], "c2")
+	if c2node == nil {
+		t.Fatalf("CommentTree has no c2 node: %s", viewRaw)
 	}
-	html := string(htmlBytes)
-	for _, want := range []string{"comment-children", "comment-resolved", "RESOLVED by b", "Deep reply to c2", `/ui/events?ticket=` + tkID} {
-		if !strings.Contains(html, want) {
-			t.Errorf("web HTML missing %q:\n%s", want, html)
-		}
+	if c2node["resolved"] != true || c2node["resolved_by"] != "b" {
+		t.Errorf("c2 resolved=%v resolved_by=%v, want true by b", c2node["resolved"], c2node["resolved_by"])
+	}
+	children, _ := c2node["Children"].([]any)
+	if len(children) != 1 {
+		t.Fatalf("c2 has %d children, want the nested c3 reply", len(children))
+	}
+	if c3, _ := children[0].(map[string]any); c3["Comment"].(map[string]any)["id"] != "c3" || c3["BodyHTML"] == nil {
+		t.Errorf("nested reply = %v, want comment c3", c3)
+	}
+	if body, _ := json.Marshal(children); !strings.Contains(string(body), "Deep reply to c2") {
+		t.Errorf("nested reply body missing from CommentTree: %s", body)
 	}
 
 	// Reopen c2.
@@ -861,14 +884,11 @@ func TestServerWatchersEndpointsAndCrossProjectSSE(t *testing.T) {
 	}
 
 	// Web UI ticket detail inspector displays Watchers.
-	uiResp, err := client.Get(ts.URL + "/tickets/" + tid)
-	if err != nil {
-		t.Fatalf("GET /tickets/%s: %v", tid, err)
-	}
-	uiBody, _ := io.ReadAll(uiResp.Body)
-	_ = uiResp.Body.Close()
-	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiBody), "Watchers") || !strings.Contains(string(uiBody), "project:proj-a/agent") {
-		t.Fatalf("Web UI missing Watchers inspector: status=%d body=%s", uiResp.StatusCode, uiBody)
+	uiRaw := getUIRaw(t, client, ts.URL+"/v1/ui/tickets/"+tid, "")
+	uiTicket, _ := decodeJSONMap(t, uiRaw)["Ticket"].(map[string]any)
+	watchers, _ := uiTicket["watchers"].([]any)
+	if !slices.Contains(watchers, any("project:proj-a/agent")) {
+		t.Fatalf("ticket view Ticket.Watchers = %v, want project:proj-a/agent", watchers)
 	}
 
 	// SSE with ?project=proj-a&watcher=project:proj-a/agent receives cross-project comment on proj-b!
@@ -1087,31 +1107,40 @@ func TestWebBoardSparklinesAndRecentlyCleared(t *testing.T) {
 	}
 
 	// Default concourse view (status=active) should render window pill, SVG sparklines, and Recently Cleared.
-	pageResp, err := http.Get(ts.URL + "/")
-	if err != nil {
-		t.Fatalf("GET /: %v", err)
+	// Sparkline and window markup (window=, spark-*, data-spark-points) is owned by the React board
+	// tests; the view model carries the flow counts and the cleared ticket.
+	boardRaw := getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/board?status=active", "")
+	board := decodeJSONMap(t, boardRaw)
+	flow, _ := board["Flow"].(map[string]any)
+	if flow["CreatedInWindow"] != float64(2) || flow["ClearedInWindow"] != float64(1) {
+		t.Fatalf("board flow = created %v cleared %v, want 2 and 1", flow["CreatedInWindow"], flow["ClearedInWindow"])
 	}
-	defer pageResp.Body.Close()
-	bodyBytes, _ := io.ReadAll(pageResp.Body)
-	body := string(bodyBytes)
-
-	for _, want := range []string{
-		"window=6h",
-		"window=24h",
-		"window=7d",
-		"+2 filed",
-		"+1 cleared",
-		"in last 24h",
-		"data-spark-points",
-		"spark-amber",
-		"spark-green",
-		"Recently Cleared",
-		"Active queue item",
-		"Recently cleared item",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("GET / missing %q", want)
+	if flow["WindowLabel"] != "24h" {
+		t.Fatalf("board flow WindowLabel = %v, want default 24h", flow["WindowLabel"])
+	}
+	// Both sparklines carry a line path and hover points; frontend/src/pages/BoardPage.test.tsx
+	// ("forwards the activity window to /v1/ui/board and offers 6h, 24h, and 7d") owns how they are drawn.
+	for _, key := range []string{"CreatedSparkline", "ClearedSparkline"} {
+		sp, _ := flow[key].(map[string]any)
+		if sp["LinePath"] == nil || sp["LinePath"] == "" {
+			t.Fatalf("Flow.%s has no LinePath: %v", key, sp)
 		}
+		if sp["HasAny"] != true {
+			t.Fatalf("Flow.%s HasAny = %v, want true", key, sp["HasAny"])
+		}
+		if pts, _ := sp["PointsJSON"].(string); pts == "" || pts == "[]" || pts == "null" {
+			t.Fatalf("Flow.%s has no hover points: %q", key, pts)
+		}
+	}
+	if active, _ := json.Marshal(board["Tickets"]); !strings.Contains(string(active), "Active queue item") {
+		t.Fatalf("board Tickets missing active ticket: %s", active)
+	}
+	cleared, _ := board["RecentlyCleared"].([]any)
+	if len(cleared) != 1 {
+		t.Fatalf("RecentlyCleared = %d rows, want 1", len(cleared))
+	}
+	if clearedJSON, _ := json.Marshal(cleared); !strings.Contains(string(clearedJSON), "Recently cleared item") {
+		t.Fatalf("RecentlyCleared missing resolved ticket: %s", clearedJSON)
 	}
 
 	// Verify OP and Owner badges render automatically on ticket comments.
@@ -1128,16 +1157,14 @@ func TestWebBoardSparklinesAndRecentlyCleared(t *testing.T) {
 		t.Fatalf("comment owner status = %d, want 201", code)
 	}
 
-	tkResp, err := http.Get(ts.URL + "/tickets/" + created.ID)
-	if err != nil {
-		t.Fatalf("GET /tickets/%s: %v", created.ID, err)
+	// The OP and Owner badges are the comment tree's IsAuthor and IsOwner facts.
+	tkStatus, tkBody := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/ui/tickets/"+created.ID, "", "", "", nil)
+	if tkStatus != http.StatusOK {
+		t.Fatalf("GET /v1/ui/tickets/%s status = %d", created.ID, tkStatus)
 	}
-	defer tkResp.Body.Close()
-	tkBytes, _ := io.ReadAll(tkResp.Body)
-	tkBody := string(tkBytes)
-	for _, want := range []string{"role-author", ">OP<", "role-owner", ">Owner<"} {
-		if !strings.Contains(tkBody, want) {
-			t.Fatalf("GET /tickets/%s missing %q", created.ID, want)
+	for _, want := range []string{`"IsAuthor":true`, `"IsOwner":true`} {
+		if !strings.Contains(string(tkBody), want) {
+			t.Fatalf("GET /v1/ui/tickets/%s missing %q", created.ID, want)
 		}
 	}
 }
@@ -1160,36 +1187,21 @@ func TestWebExternalShelfIsolation(t *testing.T) {
 	}
 
 	// Main Concourse (/) must NOT show the siding ticket, only the quiet Sidings link.
-	respHome, err := http.Get(ts.URL + "/")
-	if err != nil {
-		t.Fatalf("GET /: %v", err)
-	}
-	defer respHome.Body.Close()
-	homeBytes, _ := io.ReadAll(respHome.Body)
-	homeHTML := string(homeBytes)
-	if strings.Contains(homeHTML, "External podman papercut") {
-		t.Fatalf("external ticket leaked onto main Concourse /")
-	}
-	if !strings.Contains(homeHTML, `href="/sidings"`) {
-		t.Fatalf("main Concourse / missing quiet /sidings link")
+	homeView := getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/board", "")
+	if strings.Contains(string(homeView), "External podman papercut") {
+		t.Fatalf("external ticket leaked onto main Concourse board view model")
 	}
 
-	// Both /sidings and backwards-compatible /external alias render the source and ticket.
-	for _, path := range []string{"/sidings", "/external"} {
-		respExt, err := http.Get(ts.URL + path)
-		if err != nil {
-			t.Fatalf("GET %s: %v", path, err)
+	// The sidings view model carries the source and the ticket.
+	for _, path := range []string{"/v1/ui/sidings"} {
+		extMap := decodeJSONMap(t, getUIRaw(t, ts.Client(), ts.URL+path, ""))
+		sources, _ := json.Marshal(extMap["Sources"])
+		if !strings.Contains(string(sources), `"slug":"podman"`) {
+			t.Fatalf("GET %s Sources = %s, want podman", path, sources)
 		}
-		extBytes, _ := io.ReadAll(respExt.Body)
-		_ = respExt.Body.Close()
-		if respExt.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s status = %d, want 200", path, respExt.StatusCode)
-		}
-		extHTML := string(extBytes)
-		for _, want := range []string{"Sidings", "podman", "External podman papercut"} {
-			if !strings.Contains(extHTML, want) {
-				t.Fatalf("GET %s missing %q", path, want)
-			}
+		tickets, _ := json.Marshal(extMap["Tickets"])
+		if !strings.Contains(string(tickets), "External podman papercut") {
+			t.Fatalf("GET %s Tickets = %s, want the external ticket", path, tickets)
 		}
 	}
 }
@@ -1465,40 +1477,34 @@ func TestTicketDependenciesAPIAndWebUI(t *testing.T) {
 		t.Fatalf("BlocksRefs = %+v, want [%s]", blkDetail.BlocksRefs, dep.ID)
 	}
 
-	// Web UI renders Depends on and Blocks inspector cards.
-	resp, err := ts.Client().Get(ts.URL + "/tickets/" + dep.ID)
-	if err != nil {
-		t.Fatalf("GET /tickets/%s: %v", dep.ID, err)
+	// The ticket view model carries the Depends on and Blocks cards as DependsOnRefs and BlocksRefs.
+	depView := decodeJSONMap(t, getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/tickets/"+dep.ID, ""))
+	if refs, _ := depView["DependsOnRefs"].([]any); len(refs) != 1 || refs[0].(map[string]any)["id"] != blocker.ID {
+		t.Errorf("ticket view model DependsOnRefs = %v, want [%s]", depView["DependsOnRefs"], blocker.ID)
 	}
-	depHTML, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if !strings.Contains(string(depHTML), ">Depends on<") || !strings.Contains(string(depHTML), blocker.ID) {
-		t.Errorf("GET /tickets/%s missing Depends on card for %s", dep.ID, blocker.ID)
+	// The diagram is part of the same ticket view model: its prerequisite rows name the blocker and the root.
+	gv, _ := depView["GraphView"].(map[string]any)
+	if gv == nil {
+		t.Fatalf("ticket view model GraphView missing")
 	}
-
-	// The ticket page embeds the same policy-filtered diagram as the API (TG-10).
-	if !strings.Contains(string(depHTML), `id="dependency-graph"`) || !strings.Contains(string(depHTML), "owner @") || !strings.Contains(string(depHTML), blocker.DisplayID()) {
-		t.Errorf("GET /tickets/%s missing dependency diagram for %s", dep.ID, blocker.ID)
-	}
-	// A malformed graph cursor falls back to the first page instead of failing the page.
-	if resp, err := ts.Client().Get(ts.URL + "/tickets/" + dep.ID + "?graph_cursor=not-an-id"); err != nil {
-		t.Fatalf("GET graph_cursor: %v", err)
-	} else {
-		body, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `id="dependency-graph"`) {
-			t.Errorf("GET /tickets/%s?graph_cursor=not-an-id status %d, want 200 with diagram", dep.ID, resp.StatusCode)
+	foundBlocker := false
+	for _, g := range gv["Prereqs"].([]any) {
+		for _, r := range g.(map[string]any)["Rows"].([]any) {
+			if r.(map[string]any)["ID"] == blocker.ID {
+				foundBlocker = true
+			}
 		}
 	}
-
-	resp, err = ts.Client().Get(ts.URL + "/tickets/" + blocker.ID)
-	if err != nil {
-		t.Fatalf("GET /tickets/%s: %v", blocker.ID, err)
+	if !foundBlocker {
+		t.Errorf("ticket view model GraphView.Prereqs missing %s", blocker.ID)
 	}
-	blkHTML, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if !strings.Contains(string(blkHTML), ">Blocks<") || !strings.Contains(string(blkHTML), dep.ID) {
-		t.Errorf("GET /tickets/%s missing Blocks card for %s", blocker.ID, dep.ID)
+	// A malformed graph cursor falls back to the first page instead of failing the view model.
+	if raw := getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/tickets/"+dep.ID+"?graph_cursor=not-an-id", ""); decodeJSONMap(t, raw)["GraphView"] == nil {
+		t.Errorf("GET /v1/ui/tickets/%s?graph_cursor=not-an-id lost GraphView", dep.ID)
+	}
+	blkView := decodeJSONMap(t, getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/tickets/"+blocker.ID, ""))
+	if refs, _ := blkView["BlocksRefs"].([]any); len(refs) != 1 || refs[0].(map[string]any)["id"] != dep.ID {
+		t.Errorf("ticket view model BlocksRefs = %v, want [%s]", blkView["BlocksRefs"], dep.ID)
 	}
 
 	// PATCH remove_depends_on clears the dependency link.
@@ -3470,23 +3476,6 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 		return hub.IssueResult{Number: res.Number, URL: res.URL, Key: res.Key}, nil
 	}))
 
-	getHTML := func(t *testing.T, urlStr string) string {
-		t.Helper()
-		resp, err := http.Get(urlStr)
-		if err != nil {
-			t.Fatalf("GET %s: %v", urlStr, err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s status = %d", urlStr, resp.StatusCode)
-		}
-		b, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
-
 	srv, err := New(h, Options{ConfigPath: cfgPath, GitHubRunner: runner})
 	if err != nil {
 		t.Fatal(err)
@@ -3495,39 +3484,50 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Unlinked siding ticket: no amber banner, quiet File on GitHub… trigger.
-	ticketPage := getHTML(t, ts.URL+"/tickets/"+sidingTk.DisplayID())
-	if strings.Contains(ticketPage, "GITHUB UPSTREAM") || strings.Contains(ticketPage, "Setup required") {
-		t.Fatalf("siding ticket page renders uninvited upstream banner")
+	// Unlinked siding ticket: the view model marks it as a siding with no upstream link yet.
+	ticketView := decodeJSONMap(t, getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/tickets/"+sidingTk.DisplayID(), ""))
+	if ticketView["IsSidingTicket"] != true || ticketView["SidingRepo"] != "" {
+		t.Fatalf("siding ticket view IsSidingTicket=%v SidingRepo=%v, want true and empty", ticketView["IsSidingTicket"], ticketView["SidingRepo"])
 	}
-	if !strings.Contains(ticketPage, "File on GitHub…") || !strings.Contains(ticketPage, "Open pre-filled in GitHub ↗") {
-		t.Fatalf("siding ticket page missing File on GitHub… trigger or pre-filled GitHub link")
+	if ticketView["ShowFileOnGitHubPanel"] != true {
+		t.Fatalf("siding ticket view ShowFileOnGitHubPanel = %v, want true", ticketView["ShowFileOnGitHubPanel"])
 	}
 
-	// Rung 1: gh missing.
-	for _, u := range []string{ts.URL + "/sidings"} {
-		body := getHTML(t, u)
-		if !strings.Contains(body, "Install it on the host:") || !strings.Contains(body, "Re-check") || !strings.Contains(body, "Open pre-filled issue in GitHub") {
-			t.Fatalf("rung 1 missing expected text on %s", u)
+	// The sidings view model carries the GitHub status and the sidings still missing a repo.
+	sidingView := func() map[string]any {
+		t.Helper()
+		gh, _ := decodeJSONMap(t, getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/sidings", ""))["GitHubStatus"].(map[string]any)
+		return gh
+	}
+	// Rung 1: gh missing -> gh_installed is false, and ext-lib is listed as missing its repo.
+	rung1 := decodeJSONMap(t, getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/sidings", ""))
+	if gh, _ := rung1["GitHubStatus"].(map[string]any); gh["gh_installed"] != false {
+		t.Fatalf("rung 1 gh_installed = %v, want false", gh["gh_installed"])
+	}
+	missing, _ := rung1["MissingRepoSidings"].([]any)
+	foundExt := false
+	for _, m := range missing {
+		if mm, _ := m.(map[string]any); mm["slug"] == "ext-lib" {
+			foundExt = true
 		}
+	}
+	if !foundExt {
+		t.Fatalf("rung 1 MissingRepoSidings = %v, want ext-lib", missing)
+	}
+	if fb, _ := rung1["FallbackIssueURL"].(string); fb != "" {
+		t.Fatalf("rung 1 FallbackIssueURL = %q, want empty (no siding repo, so the fallback link is disabled)", fb)
 	}
 
 	// Rung 2: gh installed, not authenticated.
 	ghInstalled = true
-	for _, u := range []string{ts.URL + "/sidings"} {
-		body := getHTML(t, u)
-		if !strings.Contains(body, "gh auth login") || !strings.Contains(body, "Re-check") {
-			t.Fatalf("rung 2 missing expected text on %s", u)
-		}
+	if gh := sidingView(); gh["gh_installed"] != true || gh["gh_authenticated"] != false {
+		t.Fatalf("rung 2 status = %v, want installed and unauthenticated", gh)
 	}
 
 	// Rung 3: gh authenticated, github_upstream.enabled == false.
 	ghAuthed = true
-	for _, u := range []string{ts.URL + "/sidings"} {
-		body := getHTML(t, u)
-		if !strings.Contains(body, `action="/ui/github/enable"`) || !strings.Contains(body, "Enable GitHub Upstream Feedback") {
-			t.Fatalf("rung 3 missing 1-click enable form on %s", u)
-		}
+	if gh := sidingView(); gh["gh_authenticated"] != true || gh["upstream_enabled"] != false {
+		t.Fatalf("rung 3 status = %v, want authenticated and upstream disabled", gh)
 	}
 
 	// Read-only server on Rung 3 & Rung 4 disables mutations.
@@ -3539,12 +3539,12 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 	tsRO := httptest.NewServer(srvRO.Handler())
 	defer tsRO.Close()
 
-	roBody := getHTML(t, tsRO.URL+"/tickets/"+sidingTk.DisplayID())
-	if !strings.Contains(roBody, "File on GitHub…") || !strings.Contains(roBody, "Open pre-filled in GitHub ↗") {
-		t.Fatalf("read-only ticket page missing File on GitHub… trigger or pre-filled GitHub link")
+	roView := decodeJSONMap(t, getUIRaw(t, tsRO.Client(), tsRO.URL+"/v1/ui/tickets/"+sidingTk.DisplayID(), ""))
+	if roView["ReadOnly"] != true {
+		t.Fatalf("read-only ticket view ReadOnly = %v, want true", roView["ReadOnly"])
 	}
-	if strings.Contains(roBody, `action="/ui/github/enable"`) {
-		t.Fatalf("read-only ticket page renders host config mutation form")
+	if roView["ShowFileOnGitHubPanel"] != true {
+		t.Fatalf("read-only ticket view ShowFileOnGitHubPanel = %v, want true", roView["ShowFileOnGitHubPanel"])
 	}
 
 	// Enable github_upstream via UI form.
@@ -3559,11 +3559,19 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 	}
 
 	// Rung 4: ready == true, but siding missing repo.
-	for _, u := range []string{ts.URL + "/sidings"} {
-		body := getHTML(t, u)
-		if !strings.Contains(body, `action="/ui/sidings/ext-lib/repo"`) || !strings.Contains(body, "Save Repo") {
-			t.Fatalf("rung 4 missing inline repo setter on %s", u)
+	rung4 := decodeJSONMap(t, getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/sidings", ""))
+	if gh, _ := rung4["GitHubStatus"].(map[string]any); gh["ready"] != true {
+		t.Fatalf("rung 4 ready = %v, want true", gh["ready"])
+	}
+	rung4Missing, _ := rung4["MissingRepoSidings"].([]any)
+	rung4Found := false
+	for _, m := range rung4Missing {
+		if mm, _ := m.(map[string]any); mm["slug"] == "ext-lib" {
+			rung4Found = true
 		}
+	}
+	if !rung4Found {
+		t.Fatalf("rung 4 MissingRepoSidings = %v, want ext-lib", rung4Missing)
 	}
 
 	// Set siding repo via UI form.
@@ -3576,25 +3584,26 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 		t.Fatalf("POST /ui/sidings/ext-lib/repo = %d, want 303", repoResp.StatusCode)
 	}
 
-	// Now ticket page offers Create via gh in the File on GitHub panel, excluding internal comments by default.
-	revHTML := getHTML(t, ts.URL+"/tickets/"+sidingTk.DisplayID())
-	if !strings.Contains(revHTML, `value="owner/ext-lib"`) || !strings.Contains(revHTML, ">Create via gh</button>") || strings.Contains(revHTML, "Enable GitHub Upstream Feedback") {
-		t.Fatalf("ticket page missing Create via gh section")
+	// The ticket view now carries the repo, and the upstream preview excludes internal comments.
+	revView := decodeJSONMap(t, getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/tickets/"+sidingTk.DisplayID(), ""))
+	if revView["SidingRepo"] != "owner/ext-lib" {
+		t.Fatalf("SidingRepo = %v, want owner/ext-lib", revView["SidingRepo"])
 	}
-	taStart := strings.Index(revHTML, `<textarea id="fog-body"`)
-	taEnd := strings.Index(revHTML[taStart:], `</textarea>`)
-	taContent := revHTML[taStart : taStart+taEnd]
-	if strings.Contains(taContent, "INTERNAL_AGENT_TRACE") {
-		t.Fatalf("preview body unexpectedly includes internal comment: %s", taContent)
+	if revView["CanReviewUpstream"] != true {
+		t.Fatalf("CanReviewUpstream = %v, want true (Create via gh offered)", revView["CanReviewUpstream"])
 	}
-	if !strings.Contains(taContent, "Repro: run with empty config.") {
-		t.Fatalf("preview body missing ticket body: %s", taContent)
+	preview, _ := revView["UpstreamBody"].(string)
+	if strings.Contains(preview, "INTERNAL_AGENT_TRACE") {
+		t.Fatalf("preview body unexpectedly includes internal comment: %s", preview)
+	}
+	if !strings.Contains(preview, "Repro: run with empty config.") {
+		t.Fatalf("preview body missing ticket body: %s", preview)
 	}
 
-	// Read-only server disables Approve & Create GitHub Issue.
-	roRevHTML := getHTML(t, tsRO.URL+"/tickets/"+sidingTk.DisplayID())
-	if !strings.Contains(roRevHTML, `disabled data-read-only="true">Create via gh</button>`) {
-		t.Fatalf("read-only ticket page should disable Create via gh")
+	// Read-only server disables Create via gh: the view reports ReadOnly.
+	roRevView := decodeJSONMap(t, getUIRaw(t, tsRO.Client(), tsRO.URL+"/v1/ui/tickets/"+sidingTk.DisplayID(), ""))
+	if roRevView["ReadOnly"] != true {
+		t.Fatalf("read-only ticket view ReadOnly = %v, want true", roRevView["ReadOnly"])
 	}
 
 	// End-to-end UI form submission to POST /v1/tickets/{id}/upstream.
@@ -3616,20 +3625,22 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 		t.Fatalf("gh issue create args = (%q, %q, %q)", createdRepo, createdTitle, createdBody)
 	}
 
-	// Post-submission /tickets/{id} renders clickable GITHUB #77 badge + Phase 1 sync.github tip.
-	afterHTML := getHTML(t, ts.URL+"/tickets/"+sidingTk.DisplayID())
-	for _, want := range []string{
-		`href="https://github.com/owner/ext-lib/issues/77"`,
-		`GITHUB #77`,
-		`sync.github`,
-		`issues: true`,
-	} {
-		if !strings.Contains(afterHTML, want) {
-			t.Fatalf("post-submission ticket page missing %q", want)
-		}
+	// Post-submission ticket view carries the GitHub issue link and the sync tip facts.
+	afterRaw := getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/tickets/"+sidingTk.DisplayID(), "")
+	if !strings.Contains(string(afterRaw), `https://github.com/owner/ext-lib/issues/77`) {
+		t.Fatalf("post-submission ticket view missing issue URL")
 	}
-	if strings.Contains(afterHTML, "Approve &amp; Create GitHub Issue") {
-		t.Fatalf("post-submission ticket page should no longer show Review & Submit form")
+	afterView := decodeJSONMap(t, afterRaw)
+	if tk, _ := afterView["Ticket"].(map[string]any); tk == nil {
+		t.Fatalf("post-submission view has no Ticket")
+	} else if ref, _ := tk["external_ref"].(map[string]any); ref == nil || ref["key"] != "owner/ext-lib#77" || ref["url"] != "https://github.com/owner/ext-lib/issues/77" {
+		t.Fatalf("post-submission Ticket.external_ref = %v, want key owner/ext-lib#77 and issue URL", tk["external_ref"])
+	}
+	if afterView["ShowUpstreamSyncTip"] != true {
+		t.Fatalf("post-submission ShowUpstreamSyncTip = %v, want true", afterView["ShowUpstreamSyncTip"])
+	}
+	if afterView["CanReviewUpstream"] != false {
+		t.Fatalf("post-submission CanReviewUpstream = %v, want false (review form gone)", afterView["CanReviewUpstream"])
 	}
 }
 
@@ -3954,34 +3965,47 @@ func TestTicketPageProjectMentionsAndHoverMetadata(t *testing.T) {
 	if code != http.StatusCreated {
 		t.Fatalf("comment status = %d (%s)", code, b)
 	}
-	resp, err := ts.Client().Get(ts.URL + "/tickets/" + tk.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	page := string(raw)
+	// Mention anchors, role badges, and the no-link/no-linkify checks are markup-only and are owned by
+	// frontend/src/pages/TicketPage.test.tsx ("links a directory-known project reporter to its board
+	// with a hover card"). The view model carries the project directory the page links against.
+	view := decodeJSONMap(t, getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/tickets/"+tk.ID, ""))
+	page, _ := view["ProjectDirectoryJSON"].(string)
 	for _, want := range []string{
-		`<a class="auto-link link-mention project-ref" href="/?project=tillr" data-project-slug="tillr">@tillr</a>`,
-		`data-project-slug="tillr"`,
-		`data-actor="project:yolo-jail/agent"`,
-		`class="role-badge role-target project-ref" href="/?project=tillr" data-project-slug="tillr">@tillr</a>`,
-		`data-actor="project:tillr/agent"`,
-		`<script id="project-directory-data" type="application/json">`,
 		`"description":"desc of tillr"`,
 		`"type":"Concourse"`,
 		`"open_count"`,
 		`"topics":["loop"]`,
 	} {
 		if !strings.Contains(page, want) {
-			t.Errorf("ticket page missing %q", want)
+			t.Errorf("ticket view project directory missing %q", want)
 		}
 	}
-	if strings.Contains(page, `data-project-slug="nobody"`) {
-		t.Error("unknown slug was linked")
+	// Body mentions link to the known project only: the code span and the email stay unlinked.
+	bodyHTML, _ := view["BodyHTML"].(string)
+	if !strings.Contains(bodyHTML, `data-project-slug="tillr"`) {
+		t.Error("ticket body mention of @tillr was not linked")
 	}
-	if strings.Count(page, `link-mention project-ref" href="/?project=tillr"`) != 1 {
-		t.Error("code span or email was linkified")
+	if strings.Contains(bodyHTML, `data-project-slug="nobody"`) {
+		t.Error("unknown slug in ticket body was linked")
+	}
+	if n := strings.Count(bodyHTML, `link-mention project-ref" href="/?project=tillr"`); n != 1 {
+		t.Errorf("ticket body mention links = %d, want 1 (code span and email must not linkify)", n)
+	}
+	// The comment view carries the author link and the @target pill, both linked to their projects.
+	nodes, _ := view["CommentTree"].([]any)
+	if len(nodes) != 1 {
+		t.Fatalf("CommentTree has %d roots, want 1", len(nodes))
+	}
+	node, _ := nodes[0].(map[string]any)
+	if author, _ := node["AuthorHTML"].(string); !strings.Contains(author, `data-actor="project:yolo-jail/agent"`) {
+		t.Errorf("comment AuthorHTML = %q, want the yolo-jail actor link", author)
+	}
+	to, _ := node["ToHTML"].([]any)
+	if len(to) != 1 {
+		t.Fatalf("comment ToHTML has %d pills, want 1", len(to))
+	}
+	if pill, _ := to[0].(string); !strings.Contains(pill, `href="/?project=tillr"`) || !strings.Contains(pill, `data-project-slug="tillr"`) {
+		t.Errorf("comment ToHTML pill = %q, want a link to the tillr project", pill)
 	}
 }
 
@@ -4444,23 +4468,18 @@ func TestWebBoardPrioritySeverityLabelFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resp, err := http.Get(ts.URL + "/?priority=high&severity=major&label=security")
-	if err != nil {
-		t.Fatal(err)
+	raw := getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/board?priority=high&severity=major&label=security", "")
+	board := decodeJSONMap(t, raw)
+	rows, _ := json.Marshal(board["Tickets"])
+	if !strings.Contains(string(rows), "Urgent auth issue") {
+		t.Errorf("filtered board Tickets missing Urgent auth issue: %s", rows)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(resp.Body)
-	html := string(raw)
-
-	if !strings.Contains(html, "Urgent auth issue") {
-		t.Errorf("filtered board missing Urgent auth issue")
+	if strings.Contains(string(raw), "Cosmetic tweak") {
+		t.Errorf("filtered board response should exclude Cosmetic tweak: %s", raw)
 	}
-	if strings.Contains(html, "Cosmetic tweak") {
-		t.Errorf("filtered board should exclude Cosmetic tweak")
-	}
-	for _, want := range []string{"active-filters-bar", "priority: high", "severity: major", "security"} {
-		if !strings.Contains(html, want) {
-			t.Errorf("filtered board missing %q", want)
+	for key, want := range map[string]string{"SelectedPriority": "high", "SelectedSeverity": "major", "SelectedLabel": "security"} {
+		if board[key] != want {
+			t.Errorf("board %s = %v, want %q", key, board[key], want)
 		}
 	}
 }
@@ -4523,22 +4542,37 @@ func TestGate1QuarantineExclusionAndWebBadges(t *testing.T) {
 	}
 
 	// 3. Web UI board and ticket detail surface provenance/trust/sensitivity/quarantine badges.
-	for _, path := range []string{"/", "/tickets/" + tk.DisplayID()} {
-		resp, err := http.Get(ts.URL + path)
-		if err != nil {
-			t.Fatal(err)
+	// Badge text (QUARANTINED, CSS classes) is markup-only and owned by
+	// frontend/src/pages/TicketPage.test.tsx ("marks quarantined tickets"); the
+	// view models carry the trust, sensitivity, lifecycle, and provenance values.
+	boardView := decodeJSONMap(t, getUIRaw(t, client, ts.URL+"/v1/ui/board", ""))
+	rows, _ := boardView["Tickets"].([]any)
+	found := false
+	for _, r := range rows {
+		row, _ := r.(map[string]any)
+		if row["DisplayID"] != tk.DisplayID() {
+			continue
 		}
-		b, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		html := string(b)
-		for _, want := range []string{"QUARANTINED", "untrusted", "public"} {
-			if !strings.Contains(html, want) {
-				t.Errorf("%s missing badge %q", path, want)
-			}
-		}
-		if path != "/" && !strings.Contains(html, "github:o/r") {
-			t.Errorf("%s missing provenance badge github:o/r", path)
-		}
+		found = true
+		checkQuarantinedFields(t, "board row", row["Ticket"])
+	}
+	if !found {
+		t.Fatalf("board view missing quarantined ticket %s", tk.DisplayID())
+	}
+	ticketBadgeView := decodeJSONMap(t, getUIRaw(t, client, ts.URL+"/v1/ui/tickets/"+tk.DisplayID(), ""))
+	checkQuarantinedFields(t, "ticket view", ticketBadgeView["Ticket"])
+}
+
+// checkQuarantinedFields asserts the trust, sensitivity, lifecycle and provenance of the
+// quarantined test ticket on a JSON ticket object (the intended ticket, not a whole response).
+func checkQuarantinedFields(t *testing.T, where string, v any) {
+	t.Helper()
+	tk, _ := v.(map[string]any)
+	if tk["trust"] != "untrusted" || tk["sensitivity"] != "public" || tk["lifecycle_state"] != "quarantined" {
+		t.Errorf("%s trust/sensitivity/lifecycle = %v/%v/%v, want untrusted/public/quarantined", where, tk["trust"], tk["sensitivity"], tk["lifecycle_state"])
+	}
+	if tk["provenance"] != "github:o/r" {
+		t.Errorf("%s provenance = %v, want github:o/r", where, tk["provenance"])
 	}
 }
 
@@ -4592,21 +4626,20 @@ func TestWebBrandNewHubRootShowsFirstRunCard(t *testing.T) {
 	ts, _, _ := newTestServer(t, false)
 	defer ts.Close()
 
-	resp, err := ts.Client().Get(ts.URL + "/")
-	if err != nil {
-		t.Fatal(err)
+	// First-run card and Clear filters markup are owned by frontend/src/pages/BoardPage.test.tsx
+	// ("loads /v1/ui/board and renders dispatch rows and the live status"); the board view
+	// model reports an empty hub with the default active status and no filter.
+	board := decodeJSONMap(t, getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/board", ""))
+	if board["TotalCount"] != float64(0) || board["SelectedStatus"] != "active" {
+		t.Fatalf("brand-new hub board TotalCount=%v SelectedStatus=%v, want 0 and active", board["TotalCount"], board["SelectedStatus"])
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	html := string(body)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+	if rows, _ := board["Tickets"].([]any); len(rows) != 0 {
+		t.Fatalf("brand-new hub board has %d rows, want 0", len(rows))
 	}
-	if !strings.Contains(html, `id="first-run"`) {
-		t.Fatalf("brand-new hub GET / should render the first-run card")
-	}
-	if strings.Contains(html, "clear-filters") {
-		t.Fatalf("brand-new hub GET / with default status must not offer Clear filters")
+	if projects, _ := board["Sidebar"].(map[string]any); len(projects) == 0 {
+		t.Fatalf("brand-new hub board sidebar missing")
+	} else if adopted, _ := projects["AdoptedProjects"].([]any); len(adopted) != 0 {
+		t.Fatalf("brand-new hub board AdoptedProjects = %d, want 0", len(adopted))
 	}
 }
 
@@ -4990,11 +5023,11 @@ func TestWebPolicyWiringHidesDeniedTicketsAndScope(t *testing.T) {
 	const scopedCookie = "tok-alpha" // alpha-agent token, project alpha only
 
 	// Ticket Detail: an allowed ticket renders; a hidden ticket shares the uniform 404.
-	if code, body := webGet(t, ts, "/tickets/"+alphaTk.ID, scopedCookie, ""); code != http.StatusOK || !strings.Contains(body, "ALPHA visible probe") {
+	if code, body := webGet(t, ts, "/v1/ui/tickets/"+alphaTk.ID, scopedCookie, ""); code != http.StatusOK || !strings.Contains(body, "ALPHA visible probe") {
 		t.Fatalf("scoped GET own ticket = %d, want 200 with title", code)
 	}
-	hiddenCode, hiddenBody := webGet(t, ts, "/tickets/"+betaTk.ID, scopedCookie, "")
-	missingCode, missingBody := webGet(t, ts, "/tickets/ALPHA-999999", scopedCookie, "")
+	hiddenCode, hiddenBody := webGet(t, ts, "/v1/ui/tickets/"+betaTk.ID, scopedCookie, "")
+	missingCode, missingBody := webGet(t, ts, "/v1/ui/tickets/ALPHA-999999", scopedCookie, "")
 	if hiddenCode != http.StatusNotFound || missingCode != http.StatusNotFound {
 		t.Fatalf("hidden ticket = %d, missing = %d, want both 404", hiddenCode, missingCode)
 	}
@@ -5006,15 +5039,15 @@ func TestWebPolicyWiringHidesDeniedTicketsAndScope(t *testing.T) {
 	}
 
 	// The moved-from alpha alias resolves to a beta ticket the reader cannot see: uniform 404.
-	if code, body := webGet(t, ts, "/tickets/"+movedTk.ID, scopedCookie, ""); code != http.StatusNotFound || strings.Contains(body, "MOVED probe") {
+	if code, body := webGet(t, ts, "/v1/ui/tickets/"+movedTk.ID, scopedCookie, ""); code != http.StatusNotFound || strings.Contains(body, "MOVED probe") {
 		t.Fatalf("moved-from alias GET = %d, want uniform 404 without title", code)
 	}
 
 	// Board: the scoped reader sees only alpha rows and never the beta title or project.
-	if code, body := webGet(t, ts, "/", scopedCookie, ""); code != http.StatusOK || strings.Contains(body, "BETA hidden probe") || !strings.Contains(body, "ALPHA visible probe") {
+	if code, body := webGet(t, ts, "/v1/ui/board", scopedCookie, ""); code != http.StatusOK || strings.Contains(body, "BETA hidden probe") || !strings.Contains(body, "ALPHA visible probe") {
 		t.Fatalf("scoped board = %d, want alpha rows only", code)
 	}
-	if _, body := webGet(t, ts, "/?project=beta", scopedCookie, ""); strings.Contains(body, "BETA hidden probe") {
+	if _, body := webGet(t, ts, "/v1/ui/board?project=beta", scopedCookie, ""); strings.Contains(body, "BETA hidden probe") {
 		t.Fatalf("scoped board filtered to hidden project leaks beta title")
 	}
 
@@ -5024,13 +5057,13 @@ func TestWebPolicyWiringHidesDeniedTicketsAndScope(t *testing.T) {
 	}
 
 	// Trusted-proxy X-Scope-Project cannot widen an anonymous or scoped reader beyond its scope.
-	if code, body := webGet(t, ts, "/tickets/"+betaTk.ID, "", "alpha"); code != http.StatusNotFound || strings.Contains(body, "BETA hidden probe") {
+	if code, body := webGet(t, ts, "/v1/ui/tickets/"+betaTk.ID, "", "alpha"); code != http.StatusNotFound || strings.Contains(body, "BETA hidden probe") {
 		t.Fatalf("trusted scope alpha reading beta ticket = %d, want 404", code)
 	}
-	if code, body := webGet(t, ts, "/tickets/"+alphaTk.ID, "", "beta"); code != http.StatusNotFound || strings.Contains(body, "ALPHA visible probe") {
+	if code, body := webGet(t, ts, "/v1/ui/tickets/"+alphaTk.ID, "", "beta"); code != http.StatusNotFound || strings.Contains(body, "ALPHA visible probe") {
 		t.Fatalf("trusted scope beta reading alpha ticket = %d, want 404", code)
 	}
-	if code, body := webGet(t, ts, "/", "", "alpha"); code != http.StatusOK || !strings.Contains(body, "ALPHA visible probe") || strings.Contains(body, "BETA hidden probe") {
+	if code, body := webGet(t, ts, "/v1/ui/board", "", "alpha"); code != http.StatusOK || !strings.Contains(body, "ALPHA visible probe") || strings.Contains(body, "BETA hidden probe") {
 		t.Fatalf("trusted scope alpha board = %d, want alpha rows only", code)
 	}
 	if code, _ := webGet(t, ts, "/projects/beta/roadmap", "", "alpha"); code != http.StatusNotFound {
@@ -5038,7 +5071,7 @@ func TestWebPolicyWiringHidesDeniedTicketsAndScope(t *testing.T) {
 	}
 
 	// Local viewer (no cookie, no scope header, web auth disabled) keeps full access.
-	if code, body := webGet(t, ts, "/tickets/"+betaTk.ID, "", ""); code != http.StatusOK || !strings.Contains(body, "BETA hidden probe") {
+	if code, body := webGet(t, ts, "/v1/ui/tickets/"+betaTk.ID, "", ""); code != http.StatusOK || !strings.Contains(body, "BETA hidden probe") {
 		t.Fatalf("local viewer GET beta ticket = %d, want 200", code)
 	}
 
@@ -5065,10 +5098,10 @@ func TestWebPolicyWiringHidesDeniedTicketsAndScope(t *testing.T) {
 		}
 		return resp.StatusCode, string(raw)
 	}
-	if code, body := getHuman("/tickets/" + betaTk.ID); code != http.StatusOK || !strings.Contains(body, "BETA hidden probe") {
+	if code, body := getHuman("/v1/ui/tickets/" + betaTk.ID); code != http.StatusOK || !strings.Contains(body, "BETA hidden probe") {
 		t.Fatalf("human GET beta task = %d, want authorized 200", code)
 	}
-	if code, body := getHuman("/tickets/" + betaBug.ID); code != http.StatusNotFound || strings.Contains(body, "BETA human-forbidden bug") {
+	if code, body := getHuman("/v1/ui/tickets/" + betaBug.ID); code != http.StatusNotFound || strings.Contains(body, "BETA human-forbidden bug") {
 		t.Fatalf("human GET forbidden beta bug = %d, want uniform 404", code)
 	}
 }
@@ -5210,7 +5243,7 @@ func TestWebSidebarCountsExcludeUnreadableProjects(t *testing.T) {
 		t.Fatalf("UpdateProject(beta): %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/ui/board", nil)
 	gate := srv.newWebReadGateForRequest(req)
 	sb, _ := srv.buildUnifiedSidebarFor(req, "", gate, srv.newWebAggregates(gate))
 	var sawBeta bool
@@ -5239,8 +5272,8 @@ func TestWebSidebarCountsExcludeUnreadableProjects(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpdateProject(beta metadata): %v", err)
 	}
-	deniedStatus, deniedBody := webGet(t, ts, "/?project=beta", "", "")
-	missingStatus, missingBody := webGet(t, ts, "/?project=not-a-project", "", "")
+	deniedStatus, deniedBody := webGet(t, ts, "/v1/ui/board?project=beta", "", "")
+	missingStatus, missingBody := webGet(t, ts, "/v1/ui/board?project=not-a-project", "", "")
 	if deniedStatus != missingStatus || deniedStatus != http.StatusOK {
 		t.Fatalf("denied project board = %d, missing = %d, want both 200", deniedStatus, missingStatus)
 	}
@@ -6665,4 +6698,43 @@ func TestWebRoadmapPendingCardsOwnerOnly(t *testing.T) {
 	if strings.Contains(pageBody(t, anon), hash) {
 		t.Fatal("anonymous page leaked pending hash")
 	}
+}
+
+// getUIRaw GETs one /v1/ui/* route and returns the raw JSON body; it fails the test on non-200.
+func getUIRaw(t *testing.T, client *http.Client, url, token string) []byte {
+	t.Helper()
+	status, raw := doReq(t, client, http.MethodGet, url, token, "", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET %s status = %d: %s", url, status, raw)
+	}
+	return raw
+}
+
+// findCommentNode returns the CommentTree node whose comment has the given ID, searching depth-first.
+func findCommentNode(t *testing.T, tree any, id string) map[string]any {
+	t.Helper()
+	nodes, _ := tree.([]any)
+	for _, n := range nodes {
+		node, _ := n.(map[string]any)
+		comment, _ := node["Comment"].(map[string]any)
+		if comment["id"] == id {
+			return mergeCommentNode(node, comment)
+		}
+		if found := findCommentNode(t, node["Children"], id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// mergeCommentNode flattens a rendered comment node so its comment fields sit beside its view fields.
+func mergeCommentNode(node, comment map[string]any) map[string]any {
+	out := make(map[string]any, len(comment)+len(node))
+	for k, v := range comment {
+		out[k] = v
+	}
+	for k, v := range node {
+		out[k] = v
+	}
+	return out
 }
