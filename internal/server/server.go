@@ -85,6 +85,10 @@ type Server struct {
 	devWatchCancel     context.CancelFunc
 	devWatchDone       chan struct{}
 	closeOnce          sync.Once
+	// projectedSeqMu serializes per-caller D10 projected event sequence state (projected_seq.go).
+	projectedSeqMu sync.Mutex
+	projBootID     string
+	projectedSeq   map[string]*projectedSeqState
 }
 
 // New constructs a Server bound to h.
@@ -949,14 +953,37 @@ func (s *Server) requireActor(w http.ResponseWriter, r *http.Request) (string, b
 	return actor, true
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	headSeq, _ := s.hub.HeadSeq()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":     "ok",
-		"epoch":      s.hub.Epoch(),
-		"head_seq":   headSeq,
-		"store_mode": "local",
-	})
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	p, bound := s.apiReadContext(r)
+	log, err := s.projectedEventLog(p, bound, true)
+	switch {
+	case log.LoadErr:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":     "ok",
+			"epoch":      log.BaseEpoch,
+			"head_seq":   int64(0),
+			"store_mode": "local",
+		})
+	case !log.NotProjected:
+		epoch, headSeq := log.Epoch, log.VisibleHead
+		if err != nil {
+			epoch, headSeq = log.BaseEpoch, 0
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":     "ok",
+			"epoch":      epoch,
+			"head_seq":   headSeq,
+			"store_mode": "local",
+		})
+	default:
+		headSeq, _ := s.hub.HeadSeq()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":     "ok",
+			"epoch":      s.hub.Epoch(),
+			"head_seq":   headSeq,
+			"store_mode": "local",
+		})
+	}
 }
 
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
@@ -1911,8 +1938,18 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 		afterSeq, afterEpoch = n, epoch
 		hasAfterSeq = true
 	}
-	curEpoch := s.hub.Epoch()
-	gate := s.newReadGateForRequest(r)
+	p, bound := s.apiReadContext(r)
+	log, logErr := s.projectedEventLog(p, bound, false)
+	if log.LoadErr {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []model.AttentionItem{}, "epoch": log.BaseEpoch})
+		return
+	}
+	curEpoch := log.BaseEpoch
+	projected := !log.NotProjected
+	if projected && logErr == nil {
+		curEpoch = log.Epoch
+	}
+	gate := log.Gate
 	forProjs = slices.DeleteFunc(forProjs, func(p string) bool { return !gate.allowsProjectDiscover(p) })
 	var items []model.AttentionItem
 	if len(forProjs) > 0 {
@@ -1930,10 +1967,23 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	items = slices.DeleteFunc(items, func(it model.AttentionItem) bool {
 		return !gate.allowsProjectDiscover(it.Project) || !gate.allowsProjectDiscover(it.ForProject) || !gate.ticketIDReadable(it.TicketID)
 	})
+	if projected {
+		for i := range items {
+			items[i].LatestSeq = log.LatestProjectedSeq[items[i].TicketID]
+			if logErr != nil {
+				items[i].LatestSeq = 0
+			}
+		}
+	}
 	if afterSeq > 0 {
 		// An epoch mismatch, or a bare cursor beyond the current head, means the hub was
 		// rebuilt: the cursor belongs to a previous epoch, so keep every pending item.
-		if headSeq, herr := s.hub.HeadSeq(); herr != nil || (afterEpoch != "" && afterEpoch != curEpoch) || afterSeq > headSeq {
+		if projected {
+			if logErr != nil || (afterEpoch != "" && afterEpoch != curEpoch) || afterSeq > log.VisibleHead {
+				afterSeq = 0
+				hasAfterSeq = false
+			}
+		} else if headSeq, herr := s.hub.HeadSeq(); herr != nil || (afterEpoch != "" && afterEpoch != curEpoch) || afterSeq > headSeq {
 			afterSeq = 0
 			hasAfterSeq = false
 		}
