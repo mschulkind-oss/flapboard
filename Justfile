@@ -213,7 +213,9 @@ check: format lint test
 check-ci: lint-ci test frontend-check
 
 # Frontend gate: format, lint, typecheck, Vitest, and the production build.
+# Installs workspace dependencies first when a clean checkout has none.
 frontend-check:
+    @if [ ! -x node_modules/.bin/prettier ]; then npm ci; fi
     npm run check -w frontend
 
 check-fast: lint-ci
