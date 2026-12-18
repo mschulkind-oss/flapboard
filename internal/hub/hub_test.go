@@ -3419,3 +3419,466 @@ func TestResponseKeyDoesNotReplayOrdinaryComment(t *testing.T) {
 		t.Fatalf("response retry: replay=%v id=%s/%s err=%v", replay, c1.ID, c2.ID, err)
 	}
 }
+
+func newTG7cHub(t *testing.T) *Hub {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "dotfiles", Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	return h
+}
+
+func tg7cCreate(t *testing.T, h *Hub, title string, deps ...string) model.Ticket {
+	t.Helper()
+	tk, _, err := h.CreateTicket(CreateTicketInput{Project: "dotfiles", Kind: "task", Title: title, DependsOn: deps, Actor: "project:dotfiles/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket %s: %v", title, err)
+	}
+	return tk
+}
+
+func tg7cAddDep(h *Hub, id string, deps ...string) error {
+	_, err := h.UpdateTicket(id, UpdateTicketInput{AddDependsOn: deps, Actor: "project:dotfiles/agent"})
+	return err
+}
+
+func TestDependencyWritesRefuseCyclesSelfAndMissing(t *testing.T) {
+	h := newTG7cHub(t)
+	a := tg7cCreate(t, h, "a")
+	b := tg7cCreate(t, h, "b", a.ID)
+
+	if err := tg7cAddDep(h, a.ID, b.ID); err == nil {
+		t.Fatalf("expected cycle refusal adding %s -> %s", a.ID, b.ID)
+	}
+	if err := tg7cAddDep(h, a.ID, a.ID); err == nil {
+		t.Fatalf("expected self-link refusal")
+	}
+	if err := tg7cAddDep(h, a.ID, "DOTFILES-999"); err == nil {
+		t.Fatalf("expected missing-target refusal")
+	}
+	before, _, _ := h.GetTicket(a.ID, "")
+	if len(before.DependsOn) != 0 {
+		t.Fatalf("refused update mutated depends_on: %v", before.DependsOn)
+	}
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "dotfiles", Kind: "task", Title: "bad", DependsOn: []string{"DOTFILES-999"}, Actor: "project:dotfiles/agent"}); err == nil {
+		t.Fatalf("expected missing-target create refusal")
+	}
+	all, err := h.ListTickets(index.ListFilter{Projects: []string{"dotfiles"}})
+	if err != nil {
+		t.Fatalf("ListTickets: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("refused create left a ticket behind: %d tickets", len(all))
+	}
+}
+
+func TestDependencyBatchAddRemoveValidatesOnlyNetNew(t *testing.T) {
+	h := newTG7cHub(t)
+	a := tg7cCreate(t, h, "a")
+	b := tg7cCreate(t, h, "b", a.ID)
+	// Adding a->b (which would close a cycle) while removing b->a in the same batch nets to no new cycle
+	// only if the removal is applied; a->b is net-new against a post-removal graph, so it must still be refused
+	// when a->b would close a cycle against the remaining graph.
+	if _, err := h.UpdateTicket(a.ID, UpdateTicketInput{AddDependsOn: []string{b.ID}, RemoveDependsOn: []string{b.ID}, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("add+remove of same target should net to no change: %v", err)
+	}
+	// Removing the existing b->a link while adding a->b is valid: the final graph has no cycle.
+	if _, err := h.UpdateTicket(b.ID, UpdateTicketInput{RemoveDependsOn: []string{a.ID}, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("remove b->a: %v", err)
+	}
+	if _, err := h.UpdateTicket(a.ID, UpdateTicketInput{AddDependsOn: []string{b.ID}, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("add a->b after removing b->a should be valid: %v", err)
+	}
+}
+
+func TestDependencyDiamondIsNotACycle(t *testing.T) {
+	h := newTG7cHub(t)
+	d := tg7cCreate(t, h, "d")
+	b := tg7cCreate(t, h, "b", d.ID)
+	c := tg7cCreate(t, h, "c", d.ID)
+	a := tg7cCreate(t, h, "a", b.ID, c.ID)
+	if err := tg7cAddDep(h, a.ID, d.ID); err != nil {
+		t.Fatalf("diamond a->d must be allowed: %v", err)
+	}
+}
+
+func TestDependencyLegacyLoopDoesNotBlockUnrelatedWrites(t *testing.T) {
+	h := newTG7cHub(t)
+	x := tg7cCreate(t, h, "x")
+	y := tg7cCreate(t, h, "y", x.ID)
+	z := tg7cCreate(t, h, "z")
+	// Force a legacy two-node cycle directly on disk, bypassing the checked write path.
+	if _, err := h.store.UpdateTicket(x.ID, func(tk *model.Ticket) error { tk.DependsOn = []string{y.ID}; return nil }); err != nil {
+		t.Fatalf("seed legacy loop: %v", err)
+	}
+	if _, err := h.UpdateTicket(x.ID, UpdateTicketInput{Title: ptrTG7c("x renamed"), Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("non-dependency update must not consult the graph: %v", err)
+	}
+	if err := tg7cAddDep(h, x.ID, z.ID); err != nil {
+		t.Fatalf("net-new non-cyclic link on a legacy loop must be accepted: %v", err)
+	}
+	// Repairing the loop by removing one edge is allowed.
+	if _, err := h.UpdateTicket(x.ID, UpdateTicketInput{RemoveDependsOn: []string{y.ID}, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("removing a legacy loop edge: %v", err)
+	}
+	rx, _, _ := h.store.GetTicket(x.ID)
+	if slices.Contains(rx.DependsOn, y.ID) || !slices.Contains(rx.DependsOn, z.ID) {
+		t.Fatalf("after loop repair x deps = %v", rx.DependsOn)
+	}
+}
+
+func TestDependencyLegacySelfLoopIsRemovable(t *testing.T) {
+	h := newTG7cHub(t)
+	x := tg7cCreate(t, h, "x")
+	if _, err := h.store.UpdateTicket(x.ID, func(tk *model.Ticket) error { tk.DependsOn = []string{x.ID}; return nil }); err != nil {
+		t.Fatalf("seed legacy self-loop: %v", err)
+	}
+	if _, err := h.UpdateTicket(x.ID, UpdateTicketInput{Title: ptrTG7c("x renamed"), Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("unrelated update with legacy self-loop: %v", err)
+	}
+	if _, err := h.UpdateTicket(x.ID, UpdateTicketInput{RemoveDependsOn: []string{x.ID}, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("removing legacy self-loop: %v", err)
+	}
+	rx, _, _ := h.store.GetTicket(x.ID)
+	if len(rx.DependsOn) != 0 {
+		t.Fatalf("self-loop not repaired: deps=%v", rx.DependsOn)
+	}
+}
+
+func ptrTG7c(s string) *string { return &s }
+
+func TestDependencyDeclarationAttribution(t *testing.T) {
+	h := newTG7cHub(t)
+	a := tg7cCreate(t, h, "a")
+	b, _, err := h.CreateTicket(CreateTicketInput{Project: "dotfiles", Kind: "task", Title: "b", DependsOn: []string{a.ID}, Actor: "project:dotfiles/agent", Principal: "tok:alice"})
+	if err != nil {
+		t.Fatalf("create b: %v", err)
+	}
+	raw, _, err := h.store.GetTicket(b.ID)
+	if err != nil {
+		t.Fatalf("store.GetTicket: %v", err)
+	}
+	if len(raw.DependencyDeclarations) != 1 {
+		t.Fatalf("want 1 declaration, got %d", len(raw.DependencyDeclarations))
+	}
+	d := raw.DependencyDeclarations[0]
+	if d.Project != "dotfiles" || d.Principal != "tok:alice" || d.Actor != "project:dotfiles/agent" {
+		t.Fatalf("declaration = %+v", d)
+	}
+	// Ticket JSON never carries declarations.
+	if raw.DependencyDeclarations == nil {
+		t.Fatalf("expected declarations on canonical ticket")
+	}
+	// A no-op re-add keeps the original declaration.
+	if _, err := h.UpdateTicket(b.ID, UpdateTicketInput{AddDependsOn: []string{a.ID}, Actor: "project:dotfiles/other", Principal: "tok:bob"}); err != nil {
+		t.Fatalf("no-op re-add: %v", err)
+	}
+	raw, _, _ = h.store.GetTicket(b.ID)
+	if len(raw.DependencyDeclarations) != 1 || raw.DependencyDeclarations[0].Principal != "tok:alice" {
+		t.Fatalf("no-op re-add changed declaration: %+v", raw.DependencyDeclarations)
+	}
+	// Removing the link drops the declaration.
+	if _, err := h.UpdateTicket(b.ID, UpdateTicketInput{RemoveDependsOn: []string{a.ID}, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	raw, _, _ = h.store.GetTicket(b.ID)
+	if len(raw.DependencyDeclarations) != 0 {
+		t.Fatalf("removal left declarations: %+v", raw.DependencyDeclarations)
+	}
+}
+
+func TestDependencyDeclarationOmitsEmptyPrincipalAndSurvivesMove(t *testing.T) {
+	h := newTG7cHub(t)
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "sysadmin", Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	a := tg7cCreate(t, h, "a")
+	b := tg7cCreate(t, h, "b")
+	if _, err := h.UpdateTicket(b.ID, UpdateTicketInput{AddDependsOn: []string{a.ID}, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	raw, _, _ := h.store.GetTicket(b.ID)
+	if len(raw.DependencyDeclarations) != 0 || len(raw.DependsOn) != 1 || raw.DependsOn[0] != a.ID {
+		t.Fatalf("empty principal must omit declaration: deps=%v decls=%+v", raw.DependsOn, raw.DependencyDeclarations)
+	}
+	newID, _, err := h.MoveTicket(a.ID, MoveTicketInput{TargetProject: "sysadmin", Actor: "project:dotfiles/agent"})
+	if err != nil {
+		t.Fatalf("MoveTicket: %v", err)
+	}
+	raw, _, _ = h.store.GetTicket(b.ID)
+	if len(raw.DependencyDeclarations) != 0 || len(raw.DependsOn) != 1 || raw.DependsOn[0] != a.ID {
+		t.Fatalf("move must not rewrite links: deps=%v decls=%+v new=%s", raw.DependsOn, raw.DependencyDeclarations, newID)
+	}
+}
+
+func newTG7cHubDir(t *testing.T) (*Hub, string) {
+	t.Helper()
+	dir := t.TempDir()
+	storeDir := filepath.Join(dir, "store")
+	st, err := store.NewMarkdownStore(storeDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(&config.Config{StoreDir: storeDir, DBPath: filepath.Join(dir, "flapboard.db")}, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "dotfiles", Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	return h, storeDir
+}
+
+func TestDependencyAmbiguousAliasRefusedAsMissing(t *testing.T) {
+	h := newTG7cHub(t)
+	a := tg7cCreate(t, h, "a")
+	b := tg7cCreate(t, h, "b")
+	c := tg7cCreate(t, h, "c")
+	for _, id := range []string{a.ID, b.ID} {
+		if _, err := h.store.UpdateTicket(id, func(tk *model.Ticket) error {
+			tk.Aliases = append(tk.Aliases, "shared-old")
+			return nil
+		}); err != nil {
+			t.Fatalf("alias %s: %v", id, err)
+		}
+	}
+	// Dependent a itself holds the ambiguous alias: refused as missing, never as self-link.
+	err := tg7cAddDep(h, a.ID, "shared-old")
+	if err == nil || !strings.Contains(err.Error(), `dependency ticket "shared-old" not found`) || strings.Contains(err.Error(), "itself") {
+		t.Fatalf("self-holder ambiguous add: want missing refusal, got %v", err)
+	}
+	// Create with an ambiguous alias plus a sibling token: refused, nothing created.
+	before, _ := h.index.ListTickets(index.ListFilter{})
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "dotfiles", Kind: "task", Title: "d", DependsOn: []string{"shared-old", "tg-missing-sibling"}, Actor: "project:dotfiles/agent"}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("ambiguous create: want not-found refusal, got %v", err)
+	}
+	after, _ := h.index.ListTickets(index.ListFilter{})
+	if len(after) != len(before) {
+		t.Fatalf("refused create still wrote a ticket: before=%d after=%d", len(before), len(after))
+	}
+	// Legacy stored ambiguous reference is removable by its normalized key.
+	if _, err := h.store.UpdateTicket(c.ID, func(tk *model.Ticket) error {
+		tk.DependsOn = []string{"shared-old"}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed ambiguous stored ref: %v", err)
+	}
+	if _, err := h.UpdateTicket(c.ID, UpdateTicketInput{RemoveDependsOn: []string{"shared-old"}, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("remove ambiguous stored ref: %v", err)
+	}
+	rc, _, _ := h.store.GetTicket(c.ID)
+	if len(rc.DependsOn) != 0 {
+		t.Fatalf("ambiguous stored ref not removed by key: %v", rc.DependsOn)
+	}
+}
+
+func TestDependencyConcurrentOpposingUpdatesWriteNoCycle(t *testing.T) {
+	h := newTG7cHub(t)
+	a := tg7cCreate(t, h, "a")
+	b := tg7cCreate(t, h, "b")
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	start := make(chan struct{})
+	for i, pair := range [][2]string{{a.ID, b.ID}, {b.ID, a.ID}} {
+		wg.Add(1)
+		go func(i int, from, to string) {
+			defer wg.Done()
+			<-start
+			errs[i] = tg7cAddDep(h, from, to)
+		}(i, pair[0], pair[1])
+	}
+	close(start)
+	wg.Wait()
+	ok := 0
+	for _, err := range errs {
+		if err == nil {
+			ok++
+		}
+	}
+	if ok != 1 {
+		t.Fatalf("exactly one opposing write must succeed, got %d (%v)", ok, errs)
+	}
+	ra, _, _ := h.store.GetTicket(a.ID)
+	rb, _, _ := h.store.GetTicket(b.ID)
+	if slices.Contains(ra.DependsOn, b.ID) && slices.Contains(rb.DependsOn, a.ID) {
+		t.Fatalf("cycle written: a=%v b=%v", ra.DependsOn, rb.DependsOn)
+	}
+}
+
+func TestDependencyUnreadableUnrelatedTicketBlocksOnlyDependencyWrites(t *testing.T) {
+	h, storeDir := newTG7cHubDir(t)
+	a := tg7cCreate(t, h, "a")
+	b := tg7cCreate(t, h, "b")
+	c := tg7cCreate(t, h, "c")
+	matches, err := filepath.Glob(filepath.Join(storeDir, "*", c.ID+"-*", "ticket.md"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("locate ticket.md for %s: %v %v", c.ID, matches, err)
+	}
+	if err := os.WriteFile(matches[0], []byte("---\n: [bad\n---\n"), 0o644); err != nil {
+		t.Fatalf("corrupt: %v", err)
+	}
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "dotfiles", Kind: "task", Title: "d", Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("ordinary create blocked by unrelated corrupt ticket: %v", err)
+	}
+	if _, err := h.UpdateTicket(a.ID, UpdateTicketInput{Status: ptrTG7c("resolved"), Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("status-only update blocked: %v", err)
+	}
+	if _, _, err := h.MoveTicket(b.ID, MoveTicketInput{TargetProject: "dotfiles", Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("move blocked by unrelated corrupt ticket: %v", err)
+	}
+	if err := tg7cAddDep(h, a.ID, b.ID); err == nil {
+		t.Fatalf("checked dependency write must fail closed on unreadable ticket.md")
+	}
+}
+
+func TestDependencyAliasCycleRefusalDisclosesOnlyCallerTerms(t *testing.T) {
+	h := newTG7cHub(t)
+	a := tg7cCreate(t, h, "a")
+	b := tg7cCreate(t, h, "b", a.ID)
+	c := tg7cCreate(t, h, "c", b.ID)
+	if _, err := h.store.UpdateTicket(c.ID, func(tk *model.Ticket) error {
+		tk.Aliases = append(tk.Aliases, "c-old")
+		return nil
+	}); err != nil {
+		t.Fatalf("alias c: %v", err)
+	}
+	err := tg7cAddDep(h, a.ID, "c-old")
+	if err == nil {
+		t.Fatalf("expected cycle refusal for alias c-old via multi-hop chain")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, a.ID) || !strings.Contains(msg, "c-old") {
+		t.Fatalf("refusal must name dependent ID and caller-sent alias: %q", msg)
+	}
+	for _, hidden := range []string{b.ID, c.ID} {
+		if strings.Contains(msg, hidden) {
+			t.Fatalf("refusal leaked hidden ticket %s: %q", hidden, msg)
+		}
+	}
+}
+
+func TestDependencyOrphanDeclarationNotInheritedByNewLink(t *testing.T) {
+	h := newTG7cHub(t)
+	a := tg7cCreate(t, h, "a")
+	seedOrphan := func(id string) {
+		t.Helper()
+		if _, err := h.store.UpdateTicket(id, func(tk *model.Ticket) error {
+			tk.DependencyDeclarations = []model.DependencyDeclaration{{
+				Target: a.ID, Project: "dotfiles", Principal: "tok:stale", Actor: "project:dotfiles/old", DeclaredAt: time.Now().UTC().Add(-time.Hour),
+			}}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed orphan: %v", err)
+		}
+	}
+
+	withPrincipal := tg7cCreate(t, h, "with-principal")
+	seedOrphan(withPrincipal.ID)
+	if _, err := h.UpdateTicket(withPrincipal.ID, UpdateTicketInput{AddDependsOn: []string{a.ID}, Actor: "project:dotfiles/agent", Principal: "tok:new"}); err != nil {
+		t.Fatalf("add with principal: %v", err)
+	}
+	raw, _, _ := h.store.GetTicket(withPrincipal.ID)
+	if len(raw.DependencyDeclarations) != 1 {
+		t.Fatalf("want exactly one fresh declaration, got %+v", raw.DependencyDeclarations)
+	}
+	if d := raw.DependencyDeclarations[0]; d.Principal != "tok:new" || d.Actor != "project:dotfiles/agent" || d.Target != a.ID {
+		t.Fatalf("orphan declaration leaked into new link: %+v", d)
+	}
+
+	emptyPrincipal := tg7cCreate(t, h, "empty-principal")
+	seedOrphan(emptyPrincipal.ID)
+	if _, err := h.UpdateTicket(emptyPrincipal.ID, UpdateTicketInput{AddDependsOn: []string{a.ID}, Actor: "project:dotfiles/agent"}); err != nil {
+		t.Fatalf("add without principal: %v", err)
+	}
+	raw, _, _ = h.store.GetTicket(emptyPrincipal.ID)
+	if len(raw.DependsOn) != 1 || len(raw.DependencyDeclarations) != 0 {
+		t.Fatalf("empty principal must not inherit orphan or record declaration: deps=%v decls=%+v", raw.DependsOn, raw.DependencyDeclarations)
+	}
+}
+
+func TestDependencyDeclarationLifecycleAcrossMovesAndAliases(t *testing.T) {
+	h := newTG7cHub(t)
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "sysadmin", Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	a := tg7cCreate(t, h, "a")
+	b := tg7cCreate(t, h, "b")
+	if _, err := h.store.UpdateTicket(a.ID, func(tk *model.Ticket) error {
+		tk.Aliases = append(tk.Aliases, "a-alias")
+		return nil
+	}); err != nil {
+		t.Fatalf("alias a: %v", err)
+	}
+	if _, err := h.UpdateTicket(b.ID, UpdateTicketInput{AddDependsOn: []string{a.ID}, Actor: "project:dotfiles/agent", Principal: "tok:alice"}); err != nil {
+		t.Fatalf("attributed add: %v", err)
+	}
+
+	aNew, _, err := h.MoveTicket(a.ID, MoveTicketInput{TargetProject: "sysadmin", Actor: "project:dotfiles/agent"})
+	if err != nil {
+		t.Fatalf("move target: %v", err)
+	}
+	bNew, _, err := h.MoveTicket(b.ID, MoveTicketInput{TargetProject: "sysadmin", Actor: "project:dotfiles/agent"})
+	if err != nil {
+		t.Fatalf("move dependent: %v", err)
+	}
+	raw, _, err := h.store.GetTicket(bNew)
+	if err != nil {
+		t.Fatalf("GetTicket moved dependent: %v", err)
+	}
+	if len(raw.DependencyDeclarations) != 1 {
+		t.Fatalf("moves must keep the declaration, got %+v", raw.DependencyDeclarations)
+	}
+	if d := raw.DependencyDeclarations[0]; d.Principal != "tok:alice" || d.Project != "dotfiles" || d.Actor != "project:dotfiles/agent" {
+		t.Fatalf("declaration changed across moves: %+v", d)
+	}
+
+	// A no-op re-add through the alias by another principal keeps the original declaration.
+	if _, err := h.UpdateTicket(bNew, UpdateTicketInput{AddDependsOn: []string{"a-alias"}, Actor: "project:sysadmin/agent", Principal: "tok:bob"}); err != nil {
+		t.Fatalf("alias re-add: %v", err)
+	}
+	raw, _, _ = h.store.GetTicket(bNew)
+	if len(raw.DependencyDeclarations) != 1 || raw.DependencyDeclarations[0].Principal != "tok:alice" {
+		t.Fatalf("alias no-op re-add changed attribution: %+v", raw.DependencyDeclarations)
+	}
+
+	// Removing through the alias drops the link and its declaration.
+	if _, err := h.UpdateTicket(bNew, UpdateTicketInput{RemoveDependsOn: []string{"a-alias"}, Actor: "project:sysadmin/agent"}); err != nil {
+		t.Fatalf("alias remove: %v", err)
+	}
+	raw, _, _ = h.store.GetTicket(bNew)
+	if len(raw.DependsOn) != 0 || len(raw.DependencyDeclarations) != 0 {
+		t.Fatalf("removal left link or declaration: deps=%v decls=%+v", raw.DependsOn, raw.DependencyDeclarations)
+	}
+
+	// Re-adding after removal records the new principal, not the old one.
+	if _, err := h.UpdateTicket(bNew, UpdateTicketInput{AddDependsOn: []string{aNew}, Actor: "project:sysadmin/agent", Principal: "tok:carol"}); err != nil {
+		t.Fatalf("re-add by carol: %v", err)
+	}
+	raw, _, _ = h.store.GetTicket(bNew)
+	if len(raw.DependencyDeclarations) != 1 {
+		t.Fatalf("want one declaration after re-add, got %+v", raw.DependencyDeclarations)
+	}
+	if d := raw.DependencyDeclarations[0]; d.Principal != "tok:carol" || d.Actor != "project:sysadmin/agent" {
+		t.Fatalf("re-add kept stale attribution: %+v", d)
+	}
+}

@@ -54,6 +54,9 @@ func (h *Hub) FileRequest(in FileRequestInput) (model.Ticket, bool, error) {
 		return model.Ticket{}, false, fmt.Errorf("a request must be filed in an adopted project other than %q", model.InboxProject)
 	}
 	req := &model.HumanRequest{Type: in.Type, Requester: in.Principal, FiledAt: time.Now().UTC()}
+	if strings.TrimSpace(in.Ticket.Principal) == "" {
+		in.Ticket.Principal = in.Principal
+	}
 	return h.createTicket(in.Ticket, req)
 }
 
@@ -204,6 +207,7 @@ type CreateTicketInput struct {
 	IdempotencyKey  string
 	ScopeProject    string
 	ScopeProjects   []string // optional authorized projects for roadmap writes
+	Principal       string   // recording principal ID, never taken from Actor
 }
 
 // UpdateTicketInput holds partial update fields for a ticket.
@@ -222,6 +226,7 @@ type UpdateTicketInput struct {
 	RemoveWatchers        []string
 	AddDependsOn          []string
 	RemoveDependsOn       []string
+	Principal             string // recording principal ID, never taken from Actor
 	Draft                 *bool
 	AddExcludedTargets    []string
 	RemoveExcludedTargets []string
@@ -638,7 +643,7 @@ func (h *Hub) createTicket(in CreateTicketInput, req *model.HumanRequest) (model
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
-	resolvedDeps, err := h.resolveDependencyIDs("", in.Project, in.ScopeProject, in.ScopeProjects, in.Actor, in.DependsOn)
+	addItems, err := h.resolveDependencyIDs("", in.Project, in.ScopeProject, in.ScopeProjects, in.Actor, in.DependsOn)
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
@@ -648,7 +653,7 @@ func (h *Hub) createTicket(in CreateTicketInput, req *model.HumanRequest) (model
 	if len(resolvedTargets) > 0 {
 		status = "in_progress"
 	}
-	created, err := h.store.CreateTicket(model.Ticket{
+	tmpl := model.Ticket{
 		Project:          in.Project,
 		Kind:             in.Kind,
 		Title:            strings.TrimSpace(in.Title),
@@ -665,12 +670,12 @@ func (h *Hub) createTicket(in CreateTicketInput, req *model.HumanRequest) (model
 		ExcludedTargets:  excludedTargets,
 		FollowUpOf:       followUpOf,
 		Draft:            in.Draft,
-		DependsOn:        resolvedDeps,
 		Reporter:         in.Actor,
 		Watchers:         dedupeStrings(watchers),
 		Context:          in.Context,
 		Request:          req,
-	})
+	}
+	created, err := h.createWithDependencies(tmpl, strings.TrimSpace(in.Principal), in.Actor, addItems)
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
@@ -919,36 +924,21 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 			return model.Ticket{}, fmt.Errorf("invalid status %q for %s board (allowed: %s)", *in.Status, btype, strings.Join(bt.Statuses, ", "))
 		}
 	}
-	var addDeps, removeDeps []string
-	if len(in.AddDependsOn) > 0 {
+	var addItems []preparedDependency
+	addTokens := splitDependencyTokens(in.AddDependsOn)
+	removeTokens := splitDependencyTokens(in.RemoveDependsOn)
+	if len(addTokens) > 0 {
 		var derr error
-		addDeps, derr = h.resolveDependencyIDs(existing.ID, existing.Project, in.ScopeProject, nil, in.Actor, in.AddDependsOn)
+		addItems, derr = h.resolveDependencyIDs(existing.ID, existing.Project, in.ScopeProject, nil, in.Actor, in.AddDependsOn)
 		if derr != nil {
 			return model.Ticket{}, derr
-		}
-	}
-	if len(in.RemoveDependsOn) > 0 {
-		for _, raw := range in.RemoveDependsOn {
-			for _, part := range strings.Split(raw, ",") {
-				part = strings.TrimSpace(part)
-				if part == "" {
-					continue
-				}
-				if depTk, _, gerr := h.index.GetTicket(part); gerr == nil {
-					removeDeps = append(removeDeps, depTk.ID)
-				} else if canonical, _, _, perr := model.ParseTicketID(part); perr == nil {
-					removeDeps = append(removeDeps, canonical)
-				} else {
-					removeDeps = append(removeDeps, strings.ToUpper(part))
-				}
-			}
 		}
 	}
 
 	oldStatus := existing.Status
 	oldDraft := existing.Draft
 
-	updated, err := h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
+	mutate := func(t *model.Ticket) error {
 		if in.Status != nil {
 			if *in.Status == "resolved" && t.Request != nil && !model.RequestFulfilled(t.Request.Type, t.Request.LatestOutcome) {
 				if t.Request.LatestOutcome == "" {
@@ -1027,18 +1017,6 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 			}
 			t.Watchers = filtered
 		}
-		if len(addDeps) > 0 {
-			t.DependsOn = dedupeStrings(append(t.DependsOn, addDeps...))
-		}
-		if len(removeDeps) > 0 {
-			var filtered []string
-			for _, d := range t.DependsOn {
-				if !slices.Contains(removeDeps, d) {
-					filtered = append(filtered, d)
-				}
-			}
-			t.DependsOn = filtered
-		}
 		if in.Draft != nil {
 			t.Draft = *in.Draft
 		}
@@ -1073,7 +1051,25 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 			}
 		}
 		return nil
-	})
+	}
+	var updated model.Ticket
+	if len(addTokens) == 0 && len(removeTokens) == 0 {
+		updated, err = h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
+			if merr := mutate(t); merr != nil {
+				return merr
+			}
+			t.DependencyDeclarations = model.PruneDependencyDeclarations(t.DependsOn, t.DependencyDeclarations)
+			return nil
+		})
+	} else {
+		principal := strings.TrimSpace(in.Principal)
+		updated, err = h.store.UpdateTicketChecked(existing.ID, func(g *store.DependencyGraph, t *model.Ticket) error {
+			if merr := mutate(t); merr != nil {
+				return merr
+			}
+			return applyDependencyEdits(g, t, addItems, removeTokens, principal, in.Actor)
+		})
+	}
 	if err != nil {
 		return model.Ticket{}, err
 	}
@@ -1177,8 +1173,13 @@ func (h *Hub) DependencySummaries(ticketID string) ([]model.DependencyRef, []mod
 }
 
 type plannedDependency struct {
-	ticket       model.Ticket
+	raw          string
 	project, key string
+}
+
+// preparedDependency is a validated dependency token; lookup is what the locked graph resolves.
+type preparedDependency struct {
+	raw, lookup string
 }
 
 // planDependencies resolves and validates the entire list without creating tickets.
@@ -1191,63 +1192,191 @@ func (h *Hub) planDependencies(selfID, defaultProject, scopeProject string, scop
 			if part == "" {
 				continue
 			}
-			tk, _, err := h.index.GetTicket(part)
+			targetID, status, _, err := h.store.ResolveDependencyRef(part)
 			if err != nil {
-				if rmProj, rmEntry, rerr := h.index.FindRoadmapEntry(defaultProject, part); rerr == nil {
-					// Dependency lookup may read across projects, but must not create
-					// a ticket outside the primary ticket's authorized project.
-					if (scopeProject != "" && rmProj != scopeProject) || (scopeProjects != nil && !slices.Contains(scopeProjects, rmProj)) {
-						return nil, store.ErrNotFound
-					}
-					if selfID == rmProj+":"+rmEntry.RepoKey {
-						return nil, fmt.Errorf("ticket %s cannot depend on itself", selfID)
-					}
-					if existing, ok := h.findMaterializedRoadmapTicket(rmProj, rmEntry.RepoKey); ok {
-						if existing.ID == selfID {
-							return nil, fmt.Errorf("ticket %s cannot depend on itself", selfID)
-						}
-					} else if len(rmEntry.Body) > model.MaxBodyBytes {
-						return nil, fmt.Errorf("ticket body exceeds %d bytes", model.MaxBodyBytes)
-					}
-					pending = append(pending, plannedDependency{project: rmProj, key: rmEntry.RepoKey})
-					continue
-				} else if !errors.Is(rerr, store.ErrNotFound) {
-					return nil, rerr
-				} else {
-					return nil, fmt.Errorf("dependency ticket %q not found", part)
-				}
+				return nil, err
 			}
-			if selfID != "" && tk.ID == selfID {
+			switch status {
+			case model.ResolutionAmbiguous:
+				return nil, fmt.Errorf("dependency ticket %q not found", part)
+			case model.ResolutionResolved:
+				if selfID != "" && targetID == selfID {
+					return nil, fmt.Errorf("ticket %s cannot depend on itself", selfID)
+				}
+				pending = append(pending, plannedDependency{raw: part})
+				continue
+			}
+			rmProj, rmEntry, rerr := h.index.FindRoadmapEntry(defaultProject, part)
+			if errors.Is(rerr, store.ErrNotFound) {
+				return nil, fmt.Errorf("dependency ticket %q not found", part)
+			}
+			if rerr != nil {
+				return nil, rerr
+			}
+			// Dependency lookup may read across projects, but must not create
+			// a ticket outside the primary ticket's authorized project.
+			if (scopeProject != "" && rmProj != scopeProject) || (scopeProjects != nil && !slices.Contains(scopeProjects, rmProj)) {
+				return nil, store.ErrNotFound
+			}
+			if selfID == rmProj+":"+rmEntry.RepoKey {
 				return nil, fmt.Errorf("ticket %s cannot depend on itself", selfID)
 			}
-			pending = append(pending, plannedDependency{ticket: tk})
+			if existing, ok := h.findMaterializedRoadmapTicket(rmProj, rmEntry.RepoKey); ok {
+				if existing.ID == selfID {
+					return nil, fmt.Errorf("ticket %s cannot depend on itself", selfID)
+				}
+			} else if len(rmEntry.Body) > model.MaxBodyBytes {
+				return nil, fmt.Errorf("ticket body exceeds %d bytes", model.MaxBodyBytes)
+			}
+			pending = append(pending, plannedDependency{raw: part, project: rmProj, key: rmEntry.RepoKey})
 		}
 	}
 	return pending, nil
 }
 
-func (h *Hub) resolveDependencyIDs(selfID, defaultProject, scopeProject string, scopeProjects []string, actor string, raw []string) ([]string, error) {
+// resolveDependencyIDs validates raw tokens and materializes roadmap targets. The returned
+// lookups are re-resolved under the store lock by the checked write.
+func (h *Hub) resolveDependencyIDs(selfID, defaultProject, scopeProject string, scopeProjects []string, actor string, raw []string) ([]preparedDependency, error) {
 	pending, err := h.planDependencies(selfID, defaultProject, scopeProject, scopeProjects, raw)
 	if err != nil {
 		return nil, err
 	}
-	var out []string
-	seen := make(map[string]bool)
+	out := make([]preparedDependency, 0, len(pending))
 	for _, dep := range pending {
-		tk := dep.ticket
-		if dep.key != "" {
-			var err error
-			tk, _, err = h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: dep.project, RepoKey: dep.key, Actor: actor})
-			if err != nil {
-				return nil, err
-			}
+		if dep.key == "" {
+			out = append(out, preparedDependency{raw: dep.raw, lookup: dep.raw})
+			continue
 		}
-		if !seen[tk.ID] {
-			seen[tk.ID] = true
-			out = append(out, tk.ID)
+		tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: dep.project, RepoKey: dep.key, Actor: actor})
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, preparedDependency{raw: dep.raw, lookup: tk.ID})
 	}
 	return out, nil
+}
+
+// splitDependencyTokens splits comma-separated raw entries into trimmed, non-empty tokens.
+func splitDependencyTokens(raw []string) []string {
+	var out []string
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// createWithDependencies creates a ticket. Ordinary creates (no items) never build the graph;
+// otherwise the links are checked under the store lock before anything is written.
+func (h *Hub) createWithDependencies(tmpl model.Ticket, principal, actor string, items []preparedDependency) (model.Ticket, error) {
+	if len(items) == 0 {
+		return h.store.CreateTicket(tmpl)
+	}
+	return h.store.CreateTicketChecked(tmpl, func(g *store.DependencyGraph, t *model.Ticket) error {
+		for _, item := range items {
+			targetID, status, _ := g.Resolve(item.lookup)
+			if status != model.ResolutionResolved {
+				return fmt.Errorf("dependency ticket %q not found", item.raw)
+			}
+			if targetID == t.ID {
+				return fmt.Errorf("ticket %s cannot depend on itself", t.ID)
+			}
+			if slices.Contains(t.DependsOn, targetID) {
+				continue
+			}
+			t.DependsOn = append(t.DependsOn, targetID)
+			if principal != "" {
+				t.DependencyDeclarations = append(t.DependencyDeclarations, model.DependencyDeclaration{
+					Target: targetID, Project: t.Project, Principal: principal, Actor: actor, DeclaredAt: t.CreatedAt,
+				})
+			}
+			if g.HasPath(targetID, t.ID) {
+				return fmt.Errorf("adding dependency %q on %s would create a dependency cycle", item.raw, t.ID)
+			}
+		}
+		return nil
+	})
+}
+
+// dependsOnResolvesTo reports whether any existing entry resolves to targetID under g.
+func dependsOnResolvesTo(g *store.DependencyGraph, dependsOn []string, targetID string) bool {
+	for _, entry := range dependsOn {
+		if id, st, _ := g.Resolve(entry); st == model.ResolutionResolved && id == targetID {
+			return true
+		}
+	}
+	return false
+}
+
+// applyDependencyEdits applies adds, then removes, to t.DependsOn under the locked graph g and
+// refuses cycles only for net-new resolved targets present in the proposed final set.
+func applyDependencyEdits(g *store.DependencyGraph, t *model.Ticket, addItems []preparedDependency, removeTokens []string, principal, actor string) error {
+	preResolved := map[string]bool{}
+	for _, entry := range t.DependsOn {
+		if id, st, _ := g.Resolve(entry); st == model.ResolutionResolved {
+			preResolved[id] = true
+		}
+	}
+	// Prune orphans against the original list first so a stale declaration cannot make a new link look attributed.
+	t.DependencyDeclarations = model.PruneDependencyDeclarations(t.DependsOn, t.DependencyDeclarations)
+	type addedLink struct{ target, raw string }
+	var added []addedLink
+	now := time.Now().UTC()
+	for _, item := range addItems {
+		targetID, st, _ := g.Resolve(item.lookup)
+		if st != model.ResolutionResolved {
+			return fmt.Errorf("dependency ticket %q not found", item.raw)
+		}
+		if targetID == t.ID {
+			return fmt.Errorf("ticket %s cannot depend on itself", t.ID)
+		}
+		if dependsOnResolvesTo(g, t.DependsOn, targetID) {
+			continue
+		}
+		t.DependsOn = append(t.DependsOn, targetID)
+		if principal != "" {
+			t.DependencyDeclarations = append(t.DependencyDeclarations, model.DependencyDeclaration{
+				Target: targetID, Project: t.Project, Principal: principal, Actor: actor, DeclaredAt: now,
+			})
+		}
+		added = append(added, addedLink{target: targetID, raw: item.raw})
+	}
+	for _, raw := range removeTokens {
+		rmTarget, rmStatus, rmKey := g.Resolve(raw)
+		var kept []string
+		for _, entry := range t.DependsOn {
+			eTarget, eStatus, eKey := g.Resolve(entry)
+			var drop bool
+			if rmStatus == model.ResolutionResolved {
+				drop = eStatus == model.ResolutionResolved && eTarget == rmTarget
+			} else {
+				drop = eStatus != model.ResolutionResolved && rmKey != "" && eKey == rmKey
+			}
+			if !drop {
+				kept = append(kept, entry)
+			}
+		}
+		t.DependsOn = kept
+	}
+	t.DependencyDeclarations = model.PruneDependencyDeclarations(t.DependsOn, t.DependencyDeclarations)
+	finalResolved := map[string]bool{}
+	for _, entry := range t.DependsOn {
+		if id, st, _ := g.Resolve(entry); st == model.ResolutionResolved {
+			finalResolved[id] = true
+		}
+	}
+	for _, a := range added {
+		if !finalResolved[a.target] || preResolved[a.target] {
+			continue
+		}
+		if g.HasPath(a.target, t.ID) {
+			return fmt.Errorf("adding dependency %q on %s would create a dependency cycle", a.raw, t.ID)
+		}
+	}
+	return nil
 }
 
 func (h *Hub) notifyDependentsUnblocked(blocker model.Ticket, actor string) {

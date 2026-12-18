@@ -1090,6 +1090,7 @@ func (s *Server) createTicketInput(r *http.Request, req createTicketReq, actor s
 		DependsOn:       req.DependsOn,
 		Context:         req.Context,
 		Actor:           actor,
+		Principal:       s.principalFromRequest(r).ID,
 		IdempotencyKey:  strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		ScopeProject:    s.scopeProject(r),
 		ScopeProjects:   s.boundProjects(r),
@@ -1350,6 +1351,7 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		Reping:                req.Reping,
 		RepingTargets:         req.RepingTargets,
 		Actor:                 actor,
+		Principal:             s.principalFromRequest(r).ID,
 		ScopeProject:          scope,
 	})
 	if errors.Is(err, store.ErrNotFound) {

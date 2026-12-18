@@ -6051,3 +6051,211 @@ func TestGrantedResponseLeavesGateDecisionsUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestDependencyDeclarationPrincipalComesFromTokenNotActor(t *testing.T) {
+	ts, token, h := newTestServer(t, false)
+	code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "human:matt", "", map[string]any{"slug": "dotfiles"})
+	if code != http.StatusCreated {
+		t.Fatalf("adopt status = %d", code)
+	}
+	code, aBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:dotfiles/agent", "", map[string]any{
+		"project": "dotfiles", "kind": "task", "title": "a",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create a status = %d", code)
+	}
+	var a model.Ticket
+	_ = json.Unmarshal(aBody, &a)
+
+	code, bBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:dotfiles/agent", "", map[string]any{
+		"project": "dotfiles", "kind": "task", "title": "b", "depends_on": []string{a.ID},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create b status = %d (%s)", code, string(bBody))
+	}
+	var b model.Ticket
+	_ = json.Unmarshal(bBody, &b)
+
+	raw, _, err := h.Store().GetTicket(b.ID)
+	if err != nil {
+		t.Fatalf("store GetTicket: %v", err)
+	}
+	if len(raw.DependencyDeclarations) != 1 {
+		t.Fatalf("want 1 declaration, got %+v", raw.DependencyDeclarations)
+	}
+	d := raw.DependencyDeclarations[0]
+	if d.Actor != "project:dotfiles/agent" || d.Project != "dotfiles" {
+		t.Fatalf("declaration attribution = %+v", d)
+	}
+	if d.Principal != "hub:test" {
+		t.Fatalf("principal must be token-derived, not X-Actor: %+v", d)
+	}
+	if bytes.Contains(bBody, []byte("dependency_declarations")) || bytes.Contains(bBody, []byte("principal")) {
+		t.Fatalf("declarations leaked into ticket JSON: %s", bBody)
+	}
+}
+
+func TestDependencyPatchPrincipalComesFromTokenNotActor(t *testing.T) {
+	ts, token, h := newTestServer(t, false)
+	code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "human:matt", "", map[string]any{"slug": "dotfiles"})
+	if code != http.StatusCreated {
+		t.Fatalf("adopt status = %d", code)
+	}
+	code, aBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:dotfiles/agent", "", map[string]any{
+		"project": "dotfiles", "kind": "task", "title": "a",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create a status = %d", code)
+	}
+	var a model.Ticket
+	_ = json.Unmarshal(aBody, &a)
+	code, bBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", token, "project:dotfiles/agent", "", map[string]any{
+		"project": "dotfiles", "kind": "task", "title": "b",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create b status = %d", code)
+	}
+	var b model.Ticket
+	_ = json.Unmarshal(bBody, &b)
+
+	code, patchBody := doReq(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/tickets/"+b.ID, token, "project:dotfiles/reviewer", "", map[string]any{
+		"add_depends_on": []string{a.ID},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("patch status = %d (%s)", code, string(patchBody))
+	}
+	raw, _, err := h.Store().GetTicket(b.ID)
+	if err != nil {
+		t.Fatalf("store GetTicket: %v", err)
+	}
+	if len(raw.DependencyDeclarations) != 1 {
+		t.Fatalf("want 1 declaration, got %+v", raw.DependencyDeclarations)
+	}
+	d := raw.DependencyDeclarations[0]
+	if d.Actor != "project:dotfiles/reviewer" || d.Project != "dotfiles" || d.Principal != "hub:test" {
+		t.Fatalf("PATCH declaration attribution = %+v", d)
+	}
+	if bytes.Contains(patchBody, []byte("dependency_declarations")) || bytes.Contains(patchBody, []byte("principal")) {
+		t.Fatalf("declarations leaked into PATCH JSON: %s", patchBody)
+	}
+}
+
+func tg7cDeclFor(t *testing.T, h *hub.Hub, id, target string) model.DependencyDeclaration {
+	t.Helper()
+	raw, _, err := h.Store().GetTicket(id)
+	if err != nil {
+		t.Fatalf("store GetTicket %s: %v", id, err)
+	}
+	for _, d := range raw.DependencyDeclarations {
+		if d.Target == target {
+			return d
+		}
+	}
+	t.Fatalf("no declaration for %s on %s: %+v", target, id, raw.DependencyDeclarations)
+	return model.DependencyDeclaration{}
+}
+
+func TestDependencyHTTPExactPrincipalAndActorAcrossTokenKinds(t *testing.T) {
+	const (
+		adminTok = "fb_admin_unscoped"
+		boundTok = "fb_bound_participant"
+		alphaTok = "fb_alpha_scoped"
+	)
+	ts, h := newScopedTestServer(t, []config.TokenEntry{
+		{Name: "admin", Value: adminTok},
+		{Name: "bound", Value: boundTok, Bindings: []model.ProjectBinding{{Project: "dotfiles", Role: "maintainer"}}},
+		{Name: "alpha-jail", Value: alphaTok, Project: "alpha"},
+	})
+	client := ts.Client()
+	for _, slug := range []string{"dotfiles", "alpha"} {
+		code, body := doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", adminTok, "human:admin", "", map[string]any{"slug": slug})
+		if code != http.StatusCreated {
+			t.Fatalf("adopt %s: %d %s", slug, code, body)
+		}
+	}
+	code, aBody := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", adminTok, "project:dotfiles/agent", "", map[string]any{"project": "dotfiles", "kind": "task", "title": "a"})
+	if code != http.StatusCreated {
+		t.Fatalf("create a: %d %s", code, aBody)
+	}
+	var a model.Ticket
+	_ = json.Unmarshal(aBody, &a)
+	code, xBody := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", adminTok, "project:alpha/agent", "", map[string]any{"project": "alpha", "kind": "task", "title": "x"})
+	if code != http.StatusCreated {
+		t.Fatalf("create x: %d %s", code, xBody)
+	}
+	var x model.Ticket
+	_ = json.Unmarshal(xBody, &x)
+
+	// Unscoped token with a cross-project X-Actor: hub principal, sent actor.
+	code, body := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", adminTok, "project:alpha/agent", "", map[string]any{"project": "dotfiles", "kind": "task", "title": "admin dep", "depends_on": []string{a.ID}})
+	if code != http.StatusCreated {
+		t.Fatalf("admin create: %d %s", code, body)
+	}
+	var adminTk model.Ticket
+	_ = json.Unmarshal(body, &adminTk)
+	if d := tg7cDeclFor(t, h, adminTk.ID, a.ID); d.Principal != "hub:admin" || d.Actor != "project:alpha/agent" || d.Project != "dotfiles" {
+		t.Fatalf("unscoped create declaration = %+v", d)
+	}
+
+	// Binding token with a bound-project X-Actor: participant principal, sent actor.
+	code, boundBody := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", boundTok, "project:dotfiles/agent", "", map[string]any{"project": "dotfiles", "kind": "task", "title": "bound dep", "depends_on": []string{a.ID}})
+	if code != http.StatusCreated {
+		t.Fatalf("bound create: %d %s", code, boundBody)
+	}
+	var boundTk model.Ticket
+	_ = json.Unmarshal(boundBody, &boundTk)
+	if d := tg7cDeclFor(t, h, boundTk.ID, a.ID); d.Principal != "participant:bound" || d.Actor != "project:dotfiles/agent" {
+		t.Fatalf("bound create declaration = %+v (boundTk=%s adminTk=%s body=%s)", d, boundTk.ID, adminTk.ID, boundBody)
+	}
+
+	// Binding token write omitting X-Actor: the server fills the actor, the principal is the token's participant.
+	code, body = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", boundTok, "", "", map[string]any{"project": "dotfiles", "kind": "task", "title": "bound no-actor dep", "depends_on": []string{a.ID}})
+	if code != http.StatusCreated {
+		t.Fatalf("bound no-actor create: %d %s", code, body)
+	}
+	var boundNoActor model.Ticket
+	_ = json.Unmarshal(body, &boundNoActor)
+	if d := tg7cDeclFor(t, h, boundNoActor.ID, a.ID); d.Principal != "participant:bound" || d.Actor != "participant:bound" {
+		t.Fatalf("bound no-actor declaration = %+v", d)
+	}
+
+	// Binding token PATCH: principal from token, actor sent.
+	code, body = doReq(t, client, http.MethodPatch, ts.URL+"/v1/tickets/"+adminTk.ID, boundTok, "project:dotfiles/agent", "", map[string]any{"remove_depends_on": []string{a.ID}})
+	if code != http.StatusOK {
+		t.Fatalf("bound remove: %d %s", code, body)
+	}
+	code, body = doReq(t, client, http.MethodPatch, ts.URL+"/v1/tickets/"+adminTk.ID, boundTok, "project:dotfiles/agent", "", map[string]any{"add_depends_on": []string{a.ID}})
+	if code != http.StatusOK {
+		t.Fatalf("bound patch add: %d %s", code, body)
+	}
+	if d := tg7cDeclFor(t, h, adminTk.ID, a.ID); d.Principal != "participant:bound" || d.Actor != "project:dotfiles/agent" {
+		t.Fatalf("bound PATCH declaration = %+v", d)
+	}
+
+	// Single-project scoped token omitting X-Actor: server fills the actor, principal is the token's project.
+	code, body = doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", alphaTok, "", "", map[string]any{"project": "alpha", "kind": "task", "title": "alpha dep", "depends_on": []string{x.ID}})
+	if code != http.StatusCreated {
+		t.Fatalf("scoped create: %d %s", code, body)
+	}
+	var alphaTk model.Ticket
+	_ = json.Unmarshal(body, &alphaTk)
+	if d := tg7cDeclFor(t, h, alphaTk.ID, x.ID); d.Principal != "project:alpha" || d.Actor != "project:alpha/agent" {
+		t.Fatalf("scoped create declaration = %+v", d)
+	}
+
+	// POST /v1/requests: requester principal is the token's, the declaration follows the same rule.
+	code, body = doReq(t, client, http.MethodPost, ts.URL+"/v1/requests", adminTok, "project:dotfiles/agent", "", map[string]any{"project": "dotfiles", "kind": "question", "title": "req", "type": "decision", "depends_on": []string{a.ID}})
+	if code != http.StatusCreated {
+		t.Fatalf("request create: %d %s", code, body)
+	}
+	var reqTk model.Ticket
+	_ = json.Unmarshal(body, &reqTk)
+	if d := tg7cDeclFor(t, h, reqTk.ID, a.ID); d.Principal != "hub:admin" || d.Actor != "project:dotfiles/agent" {
+		t.Fatalf("request declaration = %+v", d)
+	}
+	for _, b := range [][]byte{body, boundBody} {
+		if bytes.Contains(b, []byte("dependency_declarations")) || bytes.Contains(b, []byte(`"principal"`)) {
+			t.Fatalf("declarations leaked into JSON: %s", b)
+		}
+	}
+}
