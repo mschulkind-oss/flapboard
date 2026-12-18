@@ -1,0 +1,117 @@
+/* Ticket detail: two columns; the inspector is genuinely sticky on wide viewports. */
+.ticket-page {
+  padding: 16px 20px;
+}
+
+.ticket-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 20px;
+  align-items: start;
+}
+
+.ticket-main {
+  min-width: 0;
+  display: grid;
+  gap: 16px;
+}
+
+.ticket-inspector {
+  position: sticky;
+  top: 12px;
+  align-self: start;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  display: grid;
+  gap: 12px;
+}
+
+.ticket-header h1 {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.ticket-kicker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 0;
+}
+
+.inspector-dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 10px;
+  margin: 0;
+}
+
+.inspector-dl dt {
+  color: var(--muted, #888);
+}
+
+.inspector-dl dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.inspector-rel-table .title-cell {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inspector-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.survey-bucket {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.bar-inline {
+  display: inline-flex;
+  width: 160px;
+  height: 10px;
+  background: var(--surface-2, #2a2a2a);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.sp-seg {
+  display: block;
+  height: 100%;
+}
+
+.sp-responded {
+  background: #3fb950;
+}
+.sp-acked {
+  background: #58a6ff;
+}
+.sp-pending {
+  background: #d29922;
+}
+
+.upstream-sync-tip {
+  border-left: 3px solid #58a6ff;
+  padding: 8px 12px;
+}
+
+@media (max-width: 900px) {
+  .ticket-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ticket-inspector {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+}

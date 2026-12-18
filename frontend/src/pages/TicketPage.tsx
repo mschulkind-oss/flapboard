@@ -1,0 +1,709 @@
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useParams } from 'react-router-dom'
+import { Badge, Band, EmptyState, HonestValue, Notice, type Tone } from '../design-system'
+import { CommentThread, type ThreadNode } from '../components/CommentThread'
+import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
+import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
+import { UIError, getUIView } from './uiFetch'
+import './TicketPage.css'
+
+/** TicketData mirrors model.Ticket JSON (snake_case keys). */
+export interface TicketData {
+  id: string
+  slug?: string
+  aliases?: string[] | null
+  project: string
+  kind: string
+  title: string
+  body?: string
+  status: string
+  priority?: string
+  proposed_priority?: string
+  severity?: string
+  proposed_severity?: string
+  labels?: string[] | null
+  topics?: string[] | null
+  watchers?: string[] | null
+  reporter?: string
+  trust?: string
+  provenance?: string
+  sensitivity?: string
+  source_ref?: string
+  targets?: string[] | null
+  lifecycle_state?: string
+  context?: Record<string, string> | null
+  external_ref?: ExternalRefData | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ExternalRefData {
+  adapter?: string
+  kind?: string
+  key?: string
+  url?: string
+  state?: string
+}
+
+/** SurveyStatus mirrors model.SurveyStatus JSON. */
+export interface SurveyStatusData {
+  responded: string[] | null
+  acked: string[] | null
+  pending: string[] | null
+  skipped?: string[] | null
+}
+
+/** SurveyProgress mirrors web.SurveyProgress (Go field names, no tags). */
+export interface SurveyProgressData {
+  RespondedCount: number
+  AckedCount: number
+  PendingCount: number
+  SkippedCount: number
+  TotalTargets: number
+  RespondedPct: number
+  AckedPct: number
+  PendingPct: number
+}
+
+/** ProjectNavItem subset used for the project links (Go field names, no tags). */
+export interface ProjectLinksData {
+  Slug: string
+  DisplayName: string
+  Repo: string
+  RepoURL: string
+  VantageURL: string
+}
+
+/** TicketView mirrors web.TicketPageData as served by GET /v1/ui/tickets/{id}. */
+export interface TicketView {
+  Ticket: TicketData
+  DisplayID: string
+  ProjectInfo: ProjectLinksData | null
+  ProjectDirectoryJSON: string
+  SurveyStatus: SurveyStatusData | null
+  SurveyProgress: SurveyProgressData
+  SurveyRespondedChips: { Project: string; CommentID: string }[] | null
+  SurveyFollowups: { Ticket: TicketData; DisplayID: string }[] | null
+  FromSurvey: { ID: string; DisplayID: string; Status: string; Title: string } | null
+  DependsOnRefs: DependencyRefData[] | null
+  BlocksRefs: DependencyRefData[] | null
+  CommentCount: number
+  CommentTree: ThreadNode[] | null
+  ShowUpstreamSyncTip: boolean
+  ReadOnly: boolean
+  SummariesUnavailable?: boolean
+  FromSurveyUnavailable?: boolean
+  FollowupsUnavailable?: boolean
+  DependenciesUnavailable?: boolean
+}
+
+export interface DependencyRefData {
+  id: string
+  display_id: string
+  project: string
+  status: string
+  title: string
+}
+
+/** TicketLoad is the route-level load state; `missing` covers hidden and absent tickets alike. */
+export type TicketLoad =
+  | { state: 'loading' }
+  | { state: 'missing' }
+  | { state: 'error'; message: string }
+  | { state: 'ready'; view: TicketView }
+
+/** useTicketView fetches the ticket view model. A 404 is reported as "missing" (hidden == absent). */
+export function useTicketView(id: string | undefined): TicketLoad {
+  const [load, setLoad] = useState<TicketLoad>({ state: 'loading' })
+  useEffect(() => {
+    if (!id) {
+      setLoad({ state: 'missing' })
+      return
+    }
+    const ctrl = new AbortController()
+    setLoad({ state: 'loading' })
+    getUIView<TicketView>(`/v1/ui/tickets/${encodeURIComponent(id)}`, ctrl.signal)
+      .then((view) => setLoad({ state: 'ready', view }))
+      .catch((err: unknown) => {
+        if (ctrl.signal.aborted) return
+        if (err instanceof UIError && err.status === 404) return setLoad({ state: 'missing' })
+        setLoad({ state: 'error', message: err instanceof Error ? err.message : 'request failed' })
+      })
+    return () => ctrl.abort()
+  }, [id])
+  return load
+}
+
+/** parseDirectory decodes the server's ProjectDirectoryJSON; malformed input yields no directory. */
+export function parseDirectory(raw: string | undefined): ProjectDirectory | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? (parsed as ProjectDirectory) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** externalBadge matches model.Ticket.ExternalBadge (adapter, PR marker, issue number). */
+export function externalBadge(ref: ExternalRefData): string {
+  if (!ref.adapter) return ''
+  let label = ref.adapter.toUpperCase()
+  if (ref.kind === 'pr') label += ' PR'
+  const hash = ref.key?.lastIndexOf('#') ?? -1
+  if (ref.key && hash >= 0) label += ` #${ref.key.slice(hash + 1)}`
+  return label
+}
+
+function statusTone(status: string): Tone {
+  switch (status) {
+    case 'done':
+    case 'closed':
+    case 'resolved':
+      return 'ok'
+    case 'blocked':
+    case 'open':
+      return 'warn'
+    case 'cancelled':
+    case 'wontfix':
+      return 'danger'
+    case '':
+      return 'neutral'
+    default:
+      return 'info'
+  }
+}
+
+const isHTTP = (v: string) => /^https?:\/\//.test(v)
+
+/** Accepted renders a priority or severity: proposed vs accepted when they differ. */
+function Accepted({
+  kind,
+  value,
+  proposed,
+  status,
+}: {
+  kind: 'priority' | 'severity'
+  value?: string
+  proposed?: string
+  status: string
+}) {
+  const chip = (v: string) => (
+    <span className={kind === 'priority' ? `priority-chip prio-${v}` : `sev-chip sev-${v}`}>
+      {v}
+    </span>
+  )
+  if (proposed && proposed !== value) {
+    return (
+      <>
+        <span className="muted">Proposed:</span> {chip(proposed)}
+        {value ? (
+          <>
+            {' '}
+            <span className="muted">→ Accepted:</span> {chip(value)}
+          </>
+        ) : (
+          <>
+            {' '}
+            <span className="muted">→ Accepted:</span> <HonestValue value={null} />
+          </>
+        )}
+      </>
+    )
+  }
+  if (value) {
+    return (
+      <>
+        {chip(value)}
+        {proposed && (
+          <>
+            {' '}
+            <span className="muted">
+              {status === 'open' ? '(proposed by filer)' : '(accepted)'}
+            </span>
+          </>
+        )}
+      </>
+    )
+  }
+  return <HonestValue value={null} />
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <>
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+    </>
+  )
+}
+
+function toGraphNodes(refs: DependencyRefData[] | null, relation: GraphNode['relation']) {
+  return (refs ?? []).map<GraphNode>((r) => ({ ...r, relation, restricted: r.id === '' }))
+}
+
+function RelRow({
+  rel,
+  ref_,
+}: {
+  rel: string
+  ref_: { id: string; display_id: string; status: string; title: string }
+}) {
+  return (
+    <tr>
+      <td className="rel-kind">{rel}</td>
+      <td className="code-col">
+        {ref_.display_id ? (
+          <a href={`/tickets/${encodeURIComponent(ref_.display_id)}`}>{ref_.id}</a>
+        ) : (
+          'hidden'
+        )}
+      </td>
+      <td>
+        <Badge tone={statusTone(ref_.status)}>{ref_.status || 'no status'}</Badge>
+      </td>
+      <td className="title-cell" title={ref_.title}>
+        {ref_.title}
+      </td>
+    </tr>
+  )
+}
+
+/** SurveyScorecard: metrics, a segmented progress bar (honest "no data" without targets), and chips. */
+function SurveyScorecard({ view }: { view: TicketView }) {
+  const ss = view.SurveyStatus
+  if (!ss) return null
+  const responded = ss.responded ?? []
+  const acked = ss.acked ?? []
+  const pending = ss.pending ?? []
+  const skipped = ss.skipped ?? []
+  const p = view.SurveyProgress
+  const total = p.TotalTargets
+  return (
+    <section className="card survey-scorecard" aria-label="Survey responses">
+      <h2>Survey Scorecard</h2>
+      <table className="dense-table survey-metrics" aria-label="Survey metrics">
+        <thead>
+          <tr>
+            <th>RESPONDED</th>
+            <th>ACKED</th>
+            <th>PENDING</th>
+            <th>SKIPPED</th>
+            <th>PROGRESS</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td className="num-col">{responded.length}</td>
+            <td className="num-col">{acked.length}</td>
+            <td className="num-col">{pending.length}</td>
+            <td className="num-col">{skipped.length}</td>
+            <td>
+              {total > 0 ? (
+                <span
+                  className="bar-inline"
+                  role="progressbar"
+                  aria-label="Survey progress"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={p.RespondedPct}
+                  title={`${responded.length} responded, ${acked.length} acked, ${pending.length} pending`}
+                >
+                  {p.RespondedPct > 0 && (
+                    <i className="sp-seg sp-responded" style={{ width: `${p.RespondedPct}%` }} />
+                  )}
+                  {p.AckedPct > 0 && (
+                    <i className="sp-seg sp-acked" style={{ width: `${p.AckedPct}%` }} />
+                  )}
+                  {p.PendingPct > 0 && (
+                    <i className="sp-seg sp-pending" style={{ width: `${p.PendingPct}%` }} />
+                  )}
+                </span>
+              ) : (
+                <span className="val-nodata">no data</span>
+              )}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <div className="survey-buckets">
+        {(view.SurveyRespondedChips ?? []).length > 0 && (
+          <div className="survey-bucket">
+            <span className="survey-bucket-label survey-responded">Responded</span>
+            <span className="survey-chips">
+              {(view.SurveyRespondedChips ?? []).map((c) => (
+                <a
+                  key={c.Project}
+                  href={
+                    c.CommentID ? `#${c.CommentID}` : `/?project=${encodeURIComponent(c.Project)}`
+                  }
+                  className="chip chip-responded"
+                  data-project-slug={c.Project}
+                >
+                  {c.Project}
+                </a>
+              ))}
+            </span>
+          </div>
+        )}
+        {acked.length > 0 && (
+          <div className="survey-bucket">
+            <span className="survey-bucket-label survey-acked">Acked (no feedback)</span>
+            <span className="survey-chips">
+              {acked.map((s) => (
+                <a
+                  key={s}
+                  href={`/?project=${encodeURIComponent(s)}`}
+                  className="chip chip-acked"
+                  data-project-slug={s}
+                >
+                  {s}
+                </a>
+              ))}
+            </span>
+          </div>
+        )}
+        {pending.length > 0 && (
+          <div className="survey-bucket">
+            <span className="survey-bucket-label survey-pending">Pending</span>
+            <span className="survey-chips">
+              {pending.map((s) => (
+                <a
+                  key={s}
+                  href={`/?project=${encodeURIComponent(s)}`}
+                  className="chip chip-pending"
+                  data-project-slug={s}
+                >
+                  {s}
+                </a>
+              ))}
+            </span>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function RelationshipsAndContext({ view }: { view: TicketView }) {
+  const t = view.Ticket
+  const deps = view.DependsOnRefs ?? []
+  const blocks = view.BlocksRefs ?? []
+  const followups = view.SurveyFollowups ?? []
+  const ctxKeys = Object.keys(t.context ?? {})
+    .filter((k) => !(k === 'survey' && view.FromSurvey))
+    .sort()
+  const hasRel = !!view.FromSurvey || deps.length > 0 || blocks.length > 0 || followups.length > 0
+  const project = view.ProjectInfo
+  if (!hasRel && ctxKeys.length === 0 && !project) return null
+  return (
+    <section className="inspector-section inspector-rel" aria-label="Relationships and context">
+      <h3 className="inspector-h">Relationships &amp; Context</h3>
+      {view.FromSurveyUnavailable && (
+        <Notice tone="warn">Survey link unavailable (partial data).</Notice>
+      )}
+      {view.DependenciesUnavailable && (
+        <Notice tone="warn">Dependency data unavailable (partial).</Notice>
+      )}
+      {view.FollowupsUnavailable && (
+        <Notice tone="warn">Follow-up data unavailable (partial).</Notice>
+      )}
+      {hasRel && (
+        <table className="dense-table inspector-rel-table" aria-label="Relationships">
+          <thead>
+            <tr>
+              <th>REL</th>
+              <th>ID</th>
+              <th>STATUS</th>
+              <th>TITLE</th>
+            </tr>
+          </thead>
+          <tbody>
+            {view.FromSurvey && (
+              <RelRow
+                rel="From Survey"
+                ref_={{
+                  id: view.FromSurvey.ID,
+                  display_id: view.FromSurvey.DisplayID,
+                  status: view.FromSurvey.Status,
+                  title: view.FromSurvey.Title,
+                }}
+              />
+            )}
+            {deps.map((d) => (
+              <RelRow key={`dep-${d.id}`} rel="Depends on" ref_={d} />
+            ))}
+            {blocks.map((b) => (
+              <RelRow key={`blk-${b.id}`} rel="Blocks" ref_={b} />
+            ))}
+            {followups.map((f) => (
+              <RelRow
+                key={`fu-${f.Ticket.id}`}
+                rel="Follow-up"
+                ref_={{
+                  id: f.Ticket.id,
+                  display_id: f.DisplayID,
+                  status: f.Ticket.status,
+                  title: f.Ticket.title,
+                }}
+              />
+            ))}
+          </tbody>
+        </table>
+      )}
+      {ctxKeys.length > 0 && (
+        <dl className="inspector-dl inspector-ctx">
+          {ctxKeys.map((k) => {
+            const v = t.context?.[k] ?? ''
+            return (
+              <Field key={k} label={k}>
+                <span className="context-val">
+                  {isHTTP(v) ? (
+                    <a href={v} target="_blank" rel="noopener noreferrer">
+                      {v}
+                    </a>
+                  ) : (
+                    v
+                  )}
+                </span>
+              </Field>
+            )
+          })}
+        </dl>
+      )}
+      {project && (
+        <div className="inspector-links">
+          {project.VantageURL && (
+            <a
+              className="ext-btn ext-vantage"
+              href={project.VantageURL}
+              target="_blank"
+              rel="noopener"
+            >
+              Open in Vantage ↗
+            </a>
+          )}
+          {project.RepoURL && (
+            <a className="ext-btn ext-github" href={project.RepoURL} target="_blank" rel="noopener">
+              {project.Repo} ↗
+            </a>
+          )}
+        </div>
+      )}
+    </section>
+  )
+}
+
+/**
+ * Inspector is the Ticket Info aside. It is `position: sticky` (see TicketPage.css), so it stays
+ * in view while the discussion scrolls.
+ */
+function Inspector({ view }: { view: TicketView }) {
+  const t = view.Ticket
+  const ext = t.external_ref ?? null
+  return (
+    <aside className="ticket-inspector" aria-label="Ticket info" data-sticky="true">
+      <h2>Ticket info</h2>
+      <dl className="inspector-dl">
+        <Field label="Project">
+          <a href={`/?project=${encodeURIComponent(t.project)}`}>@{t.project}</a>
+        </Field>
+        <Field label="Kind">{t.kind || <HonestValue value={null} />}</Field>
+        <Field label="Status">
+          <Badge tone={statusTone(t.status)}>{t.status || 'no status'}</Badge>
+        </Field>
+        <Field label="Priority">
+          <Accepted
+            kind="priority"
+            value={t.priority}
+            proposed={t.proposed_priority}
+            status={t.status}
+          />
+        </Field>
+        <Field label="Severity">
+          <Accepted
+            kind="severity"
+            value={t.severity}
+            proposed={t.proposed_severity}
+            status={t.status}
+          />
+        </Field>
+        <Field label="Reporter">{t.reporter || <HonestValue value={null} />}</Field>
+        <Field label="Trust">{t.trust || <HonestValue value={null} />}</Field>
+        <Field label="Provenance">{t.provenance || <HonestValue value={null} />}</Field>
+        <Field label="Sensitivity">{t.sensitivity || <HonestValue value={null} />}</Field>
+        <Field label="Created">
+          <time dateTime={t.created_at}>{t.created_at}</time>
+        </Field>
+        <Field label="Updated">
+          <time dateTime={t.updated_at}>{t.updated_at}</time>
+        </Field>
+        <Field label="Formerly">
+          {t.aliases && t.aliases.length > 0 ? (
+            t.aliases.map((a) => (
+              <span key={a} className="alias-tag">
+                {a}{' '}
+              </span>
+            ))
+          ) : (
+            <HonestValue value={null} inapplicable />
+          )}
+        </Field>
+        <Field label="Topics">
+          {t.topics && t.topics.length > 0 ? (
+            t.topics.map((tp) => <Badge key={tp}>#{tp}</Badge>)
+          ) : (
+            <HonestValue value={null} inapplicable />
+          )}
+        </Field>
+        <Field label="Labels">
+          {t.labels && t.labels.length > 0 ? (
+            t.labels.map((l) => <Badge key={l}>{l}</Badge>)
+          ) : (
+            <HonestValue value={null} inapplicable />
+          )}
+        </Field>
+        <Field label="Watchers">
+          {t.watchers && t.watchers.length > 0 ? (
+            t.watchers.join(', ')
+          ) : (
+            <HonestValue value={null} inapplicable />
+          )}
+        </Field>
+        <Field label="External">
+          {ext?.url ? (
+            <a href={ext.url} target="_blank" rel="noopener noreferrer">
+              {ext.key || 'GitHub'} ↗
+            </a>
+          ) : ext?.key ? (
+            <span>{ext.key}</span>
+          ) : (
+            <HonestValue value={null} inapplicable />
+          )}
+        </Field>
+      </dl>
+      <RelationshipsAndContext view={view} />
+    </aside>
+  )
+}
+
+/** TicketDetail is the pure render of a ticket view model (two columns: main + sticky inspector). */
+export function TicketDetail({ view }: { view: TicketView }) {
+  const t = view.Ticket
+  const projects = useMemo(
+    () => parseDirectory(view.ProjectDirectoryJSON),
+    [view.ProjectDirectoryJSON],
+  )
+  const isGitHub = t.external_ref?.adapter === 'github'
+  const badge = t.external_ref ? externalBadge(t.external_ref) : ''
+  const comments = view.CommentTree ?? []
+  return (
+    <article className="ticket-detail" data-testid="ticket-detail" aria-labelledby="ticket-title">
+      <header className="ticket-header">
+        <p className="ticket-kicker">
+          <code>{view.DisplayID}</code> <Badge tone="neutral">{t.kind}</Badge>{' '}
+          <Badge tone={statusTone(t.status)}>{t.status || 'no status'}</Badge>{' '}
+          {badge && t.external_ref?.url && (
+            <a
+              className="external-badge"
+              href={t.external_ref.url}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {badge}
+            </a>
+          )}{' '}
+          {t.external_ref?.state && <Badge tone="info">{`GitHub ${t.external_ref.state}`}</Badge>}{' '}
+          {view.SurveyStatus && <span className="survey-pill">SURVEY</span>}{' '}
+          {t.lifecycle_state === 'quarantined' && <Badge tone="danger">QUARANTINED</Badge>}{' '}
+          {t.trust && <Badge tone="neutral">{`trust ${t.trust}`}</Badge>}{' '}
+          {t.sensitivity && <Badge tone="warn">{`sensitivity ${t.sensitivity}`}</Badge>}{' '}
+          {t.provenance && <Badge tone="neutral">{`provenance ${t.provenance}`}</Badge>}
+        </p>
+        <h1 id="ticket-title">{t.title}</h1>
+      </header>
+      <div className="ticket-layout">
+        <div className="ticket-main">
+          <Band title="Body">
+            {t.body && t.body.trim() !== '' ? (
+              <MarkdownView source={t.body} projects={projects} />
+            ) : (
+              <p className="muted">
+                <em>No description provided.</em>
+              </p>
+            )}
+          </Band>
+          {view.ShowUpstreamSyncTip && (
+            <div className="upstream-sync-tip" role="note">
+              <strong>Tip:</strong> This issue is linked to GitHub. Enable Phase 1{' '}
+              <code>sync.github</code> (<code>issues: true</code>) in{' '}
+              <code>{t.project}/project.yaml</code> to sync replies back into Flapboard.
+            </div>
+          )}
+          <SurveyScorecard view={view} />
+          <Band title={`Discussion (${view.CommentCount ?? comments.length})`}>
+            <CommentThread
+              nodes={comments}
+              external={isGitHub}
+              projects={projects}
+              outbox={isGitHub ? { ticketId: t.id, readOnly: view.ReadOnly } : undefined}
+            />
+          </Band>
+          <Band title="Dependencies">
+            <DependencyGraph
+              center={{
+                display_id: view.DisplayID,
+                title: t.title,
+                project: t.project,
+                status: t.status,
+              }}
+              dependsOn={toGraphNodes(view.DependsOnRefs, 'depends_on')}
+              blocks={toGraphNodes(view.BlocksRefs, 'blocks')}
+              unavailable={view.DependenciesUnavailable}
+            />
+          </Band>
+        </div>
+        <Inspector view={view} />
+      </div>
+    </article>
+  )
+}
+
+/** TicketState renders the non-ready route states and the ready detail from a TicketLoad. */
+export function TicketState({ id, load }: { id?: string; load: TicketLoad }) {
+  if (load.state === 'loading') {
+    return (
+      <main className="ticket-page">
+        <p role="status">Loading ticket…</p>
+      </main>
+    )
+  }
+  if (load.state === 'missing') {
+    return (
+      <main className="ticket-page">
+        <EmptyState title="Ticket not found">
+          No ticket matches <code>{id ?? ''}</code>, or it is not visible to you.
+        </EmptyState>
+      </main>
+    )
+  }
+  if (load.state === 'error') {
+    return (
+      <main className="ticket-page">
+        <Notice tone="danger">Could not load this ticket ({load.message}).</Notice>
+      </main>
+    )
+  }
+  return (
+    <main className="ticket-page">
+      <TicketDetail view={load.view} />
+    </main>
+  )
+}
+
+/** TicketPage is the /tickets/:id route: loads the view model and renders it with honest states. */
+export default function TicketPage() {
+  const { id } = useParams()
+  const load = useTicketView(id)
+  return <TicketState id={id} load={load} />
+}
