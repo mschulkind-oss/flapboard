@@ -107,6 +107,44 @@ The [implementation plan](ticket-dependency-graphs-plan.md) covers these changes
   - `flapboard policy rules [--json]` lists effective rules visible to the caller's principal (omitting security-sensitive rules about other principals).
 - **Day 1 vs. Day 100 governance:** On Day 1, policy lives in declarative `config.yaml` / `project.yaml`, and agents may submit *policy change proposals* to `/outbox` for human cookie approval (never self-applying). On Day 100, `internal/policy` can swap or embed `cedar-go` behind the same `Evaluate` interface.
 
+### Approved `(project, role)` bindings
+
+These are designer decisions the owner may overturn (scheduled for implementation in [Task tg-2](ticket-dependency-graphs-plan.md#task-tg-2-preserve-independently-approved-project-and-role-pairs); not yet shipped on trunk).
+
+- **Role vocabulary (`internal/model`):** Three canonical roles, validated fail-closed (`model.NormalizeBindingRole` rejects empty or unknown values with no silent fallback):
+  - `viewer`: read-only observer on the bound project (`project:discover`, `ticket:read`, `doc:read`, `roadmap:read`).
+  - `reporter`: all `viewer` actions on the bound project, plus filing tickets (`ticket:file`), commenting on tickets (`ticket:comment`), and proposing policy changes (`policy:propose`).
+  - `maintainer`: all `reporter` actions on the bound project, plus mutating/moving tickets and project metadata (`ticket:update`, `ticket:move`), syncing roadmaps and docs (`roadmap:sync`, `doc:sync`), and running built-in maintenance/external gates (`gate:triage`, `gate:publish`, plus normal trust/kind/approval evaluation for `gate:admit`, `gate:build`, `gate:reply`, `gate:close_external`, and `gate:pr_*`).
+  - No role grants human-only authority (`policy:approve`, `github:enable`, `github:upstream`, or `require_human` gates); all token-backed principals keep `IsHuman: false`. No role grants `bridge:sync` (reserved for hub and `kind: bridge` principals).
+  - Adding canonical action `ticket:comment` (`ActionTicketComment`, normalizing `"comment"` and `"ticket:comment"`) lets `reporter` participate in ticket threads without receiving `ticket:update`; legacy non-binding authenticated principals continue to receive `EffectAllow` for `ticket:comment` by default.
+- **Config key, YAML shape, and approval/recording (`internal/config`):**
+  - Approved bindings live declaratively on `tokens:` entries in host-only `config.yaml` (`0600`) via an additive `bindings:` list of `{project, role}` pairs (`model.ProjectBinding`), e.g.:
+    ```yaml
+    tokens:
+      - name: worker-multi
+        file: /path/to/worker.token
+        # Post-bridge only: requires a tg-2+ daemon (see Two-phase rollout rule below).
+        bindings:
+          - project: alpha
+            role: maintainer
+          - project: beta
+            role: reporter
+    ```
+  - **Approval and recording:** On Day 1, bindings are approved either by direct host-operator edits to `config.yaml` or by an agent submitting a `PolicyProposal` to `/outbox` for host human cookie approval (never self-applying). No new launcher wire contract, approval database table, or implicit inference from Git, working directories, or `X-Actor` is introduced.
+  - **Validation, ordering, and legacy scope compatibility:** `Config.ValidateTokens()` requires a non-empty token `name` when `bindings:` is set, validates every binding's `project` against `Config.ValidateProject` and `role` against `model.NormalizeBindingRole`, deduplicates identical pairs, and sorts canonically by `(project ASC, role ASC)`. Legacy `project`/`projects` tokens without `bindings:` remain unchanged. If a `TokenEntry` sets both legacy `project`/`projects` and `bindings:`, the `tg-2` daemon treats the legacy list strictly as a narrowing project cap on `bindings:` (retaining only bindings whose `project` is in the legacy list, and failing `ValidateTokens()` if the intersection is empty) so adding `bindings:` to an existing scoped token never widens its project scope in a `tg-2`+ daemon.
+  - **Two-phase rollout and rollback safety:** Pre-`tg-2` daemons decode `config.yaml` via `yaml.Unmarshal` without rejecting unknown fields and silently ignore `tokens[].bindings`. Under a pre-`tg-2` daemon, a `bindings:`-only entry would decode as unscoped (`Scoped() == false`, widening project authority), and a combined `project`/`projects` + `bindings:` entry would ignore `viewer`/`reporter` role restrictions (widening action authority). Therefore:
+    1. **Bridge release:** Deploy the `tg-2`+ daemon first while keeping `config.yaml` free of `bindings:` entries (legacy `project`/`projects` only), so rollback to pre-`tg-2` preserves identical project and action authority.
+    2. **Post-bridge activation:** Add `bindings:` entries to `config.yaml` only after rollback to pre-`tg-2` is retired; if an emergency rollback to a pre-`tg-2` daemon is ever required, remove or revoke **every** token entry containing `bindings:` (both `bindings:`-only and combined entries) before starting the older daemon.
+- **Per-pair evaluation, combination, and disclosure (`internal/policy`):**
+  - When a principal carries `Bindings`, `Engine.Evaluate` canonicalizes the bindings, narrows them by `ScopeProject` if a trusted `X-Scope-Project` is set, and evaluates each `(project, role)` pair independently against `(Action, Resource)`:
+    1. **Explicit rules (`config.yaml` and target `project.yaml`):** Evaluate `PolicyRule`s and `FilingRule`s (for `ticket:file`) against the participant and each active pair. Extend principal selectors additively with `binding:<project>:<role>` (matches only when `b.Project == <project>`, `b.Role == <role>`, **and** `res.Project == b.Project`) and `role:<role>` (matches only when `b.Role == <role>` **and** `res.Project == b.Project`), ensuring neither selector can ever apply one project's role to a different target project.
+    2. **Built-in per-pair grants:** A pair `(b.Project, b.Role)` grants its role actions only when `res.Project == b.Project`. A pair whose project differs or whose role omits the action contributes **no grant and no veto** (missing permission on one pair never overrides a grant from another pair). For cross-project `project:discover | ticket:read | doc:read | roadmap:read` on an unbound target (`res.Project != b.Project`), a pair contributes a same-compartment read grant only when `e.projectBoundary(b.Project) == targetBound` and `res.Visibility` is `peers` or `public` (never `private`), evaluated independently in each direction.
+    3. **Precedence and fail-closed checks:** Apply strict precedence across the combined results: (a) explicit `deny`/`forbid` rules (and built-in gate denials such as `close_on_publish: never`) always win; (b) for read/discover actions on a `private` (or omitted-visibility) target that no active binding directly binds, fail closed (`default:visibility-private`) even if a compartment allow rule matched; (c) explicit or built-in `require_human` wins over `allow` (and stays `Allowed: false` for non-human tokens); (d) any explicit `allow` or per-pair grant yields `EffectAllow`; (e) otherwise return default-deny (`Origin: "default"`) clearly distinguishing a missing grant from an explicit policy prohibition.
+- **Participant identity, audit, and explanation (`internal/policy`, `internal/server`, `internal/cli`):**
+  - Tokens with `bindings:` derive a stable, order-independent participant identity from `TokenEntry.Name` (`PrincipalKind = "participant"`, `ID = "participant:<name>"`, unless `kind` is explicitly `jail`, `poller`, or `bridge`, which retain `jail:<jail>`, `poller:<name>`, `bridge:<name>`). First-project identity (`project:<bound[0]>`) is never used for bindings tokens.
+  - `Decision` records additive `Participant` (`principal.ID`) and `RelevantBinding` (`*model.ProjectBinding` when a binding granted or matched the winning rule); `RuleMatch` records additive `Binding` (`"<project>:<role>"`).
+  - HTTP write routes evaluate the corresponding policy action alongside existing token scope checks, record authoritative `participant` and `binding` in structured audit logs (separate from informational `X-Actor`), and never allow `X-Actor` to choose or widen a binding. `GET /v1/policy/explain`, `GET /v1/policy/rules`, and `flapboard policy explain|rules` expose the participant ID, canonical bindings, and relevant binding.
+
 ---
 
 ## 6. Repo-Wide Fuzzing (`testing.F`)
@@ -132,3 +170,4 @@ Every security-critical and parser-heavy package gets native Go fuzz targets (`F
 | D-PE4 | [Configurable action defaults](#authorize-actions-not-awareness) supersede the blanket inbound gate in D-PE3. Independently verified repairs and discretionary feature requests require different decisions. | 2026-12-14 |
 | D-PE5 | Pure default-deny `internal/policy` core (`forbid > require_human > allow`) with authoritative principals, $N \times N$ filing rules, `flapboard policy explain` / `rules` introspection, and `/outbox` policy proposals. | 2026-12-11 |
 | D-PE6 | Repo-wide Go `testing.F` fuzzing targets across `policy`, `model`, `store`, `index`, `server`, and `sync/github` + `just fuzz`. | 2026-12-11 |
+| D-PE7 | Designer decision, owner may overturn: represent approved `(project, role)` bindings as an additive `bindings:` list (`{project, role}`) on `config.yaml` `tokens:` entries (two-phase rollout: deploy `tg-2`+ daemon before enabling `bindings:`, and strip all `bindings:` entries before any rollback to pre-`tg-2`) with canonical roles `viewer`, `reporter`, `maintainer`, additive `ticket:comment` action, stable `participant:<name>` identity (never first-project or `X-Actor`), target-scoped `binding:<project>:<role>` and `role:<role>` selectors, independent per-pair evaluation (`deny > private-disclosure-fail-closed > require_human > allow > missing-grant`), and `Participant`/`RelevantBinding` in explain and audit outputs. | 2026-12-18 |
