@@ -568,6 +568,18 @@ type RoadmapSection struct {
 	Verification        RoadmapVerification
 	Entries             []RoadmapEntryView
 	Docs                []RoadmapDocView
+	// ViewLabel names the view the reader is shown (source or one audience).
+	ViewLabel string
+	// AudienceCards lists pending audience versions; set only for owners with an admin session.
+	AudienceCards []RoadmapAudienceCard
+}
+
+// RoadmapAudienceCard is one pending audience version an owner may approve.
+type RoadmapAudienceCard struct {
+	Slug        string
+	Audience    string
+	ContentHash string
+	PublishedAt time.Time
 }
 
 // RoadmapData is the template model for GET /roadmap and GET /projects/{slug}/roadmap.

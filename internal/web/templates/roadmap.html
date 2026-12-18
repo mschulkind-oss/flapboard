@@ -167,6 +167,22 @@
             </dl>
           </header>
 
+          {{if .ViewLabel}}<p class="roadmap-view-label">{{.ViewLabel}}</p>{{end}}
+          {{range .AudienceCards}}
+          <section class="roadmap-audience-card" id="audience-{{.Audience}}" aria-label="Pending version for {{.Audience}}">
+            <h3>Pending version: {{.Audience}}</h3>
+            <dl class="roadmap-publication">
+              <dt>PUBLISHED</dt>
+              <dd>{{if .PublishedAt.IsZero}}not recorded{{else}}<time datetime="{{isoTime .PublishedAt}}">{{fmtTime .PublishedAt}}</time>{{end}}</dd>
+              <dt>HASH</dt>
+              <dd><code>{{.ContentHash}}</code></dd>
+            </dl>
+            <form method="post" action="/ui/roadmap/{{.Slug}}/versions/{{.Audience}}/approve" class="roadmap-approve-form">
+              <input type="hidden" name="content_hash" value="{{.ContentHash}}">
+              <button type="submit" class="btn">Approve {{.Audience}}</button>
+            </form>
+          </section>
+          {{end}}
           <p class="table-legend"><span>— = not recorded for this entry or doc</span></p>
           <div class="band-pair-wide roadmap-pair">
             <div class="roadmap-entries">

@@ -6381,3 +6381,288 @@ func TestTicketPageGraphExpansionHidesInaccessibleNeighbours(t *testing.T) {
 		t.Fatalf("hidden ticket %s disclosed by graph_expand", hiddenBase.ID)
 	}
 }
+
+// newWebRoadmapApprovalFixture builds a Web-enabled server with consumers partner (an audience member)
+// and outsider (not in the audience). Project demo has a public and a private source entry and one
+// pending partners version. It returns the server, the test server, the hub and the pending hash.
+func newWebRoadmapApprovalFixture(t *testing.T) (*Server, *httptest.Server, *hub.Hub, string) {
+	t.Helper()
+	srv, ts := newConsumerTestServer(t, []config.ConsumerConfig{
+		// Unbound consumers: a consumer bound to demo's project list would count as its owner.
+		{Name: "partner"},
+		{Name: "outsider"},
+	})
+	h := srv.hub
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "demo", Actor: "test"}); err != nil {
+		t.Fatalf("AdoptProject(demo): %v", err)
+	}
+	writeCharterSharing(t, h, "demo", "repositories: [acme/demo]\nroadmap_source: acme/demo\nroadmap_audiences:\n  - name: partners\n    principals: [human:partner]\n")
+	if _, err := h.SyncRoadmap("demo", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "src-pub", Title: "Source public item", Section: "Now", Visibility: "public"},
+		{RepoKey: "src-priv", Title: "Source secret item", Section: "Now", Visibility: "private"},
+	}}); err != nil {
+		t.Fatalf("SyncRoadmap: %v", err)
+	}
+	res, err := h.PublishAudienceVersion("demo", "partners", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
+		{RepoKey: "ver", Title: "Pending plan", Section: "Next", Visibility: "public"},
+		{RepoKey: "ver2", Title: "Second plan", Section: "Next", Visibility: "public"},
+	}}, "test")
+	if err != nil {
+		t.Fatalf("PublishAudienceVersion: %v", err)
+	}
+	return srv, ts, h, res.ContentHash
+}
+
+// pendingAudienceHash returns the pending content hash for demo/partners, or "" when none is pending.
+func pendingAudienceHash(t *testing.T, h *hub.Hub) string {
+	t.Helper()
+	listing, err := h.AudienceVersionListing("demo")
+	if err != nil {
+		t.Fatalf("AudienceVersionListing: %v", err)
+	}
+	for _, aud := range listing.Audiences {
+		if aud.Name == "partners" && aud.Pending != nil {
+			return aud.Pending.Publication.ContentHash
+		}
+	}
+	return ""
+}
+
+// approvedAudienceHash returns the approved content hash for demo/partners, or "" when none is approved.
+func approvedAudienceHash(t *testing.T, h *hub.Hub) string {
+	t.Helper()
+	recs, err := h.Store().LoadServableAudienceRecords("demo", "partners")
+	if err != nil {
+		t.Fatalf("LoadServableAudienceRecords: %v", err)
+	}
+	if recs.Approved == nil {
+		return ""
+	}
+	return recs.Approved.Publication.ContentHash
+}
+
+// pageBody reads a response body and closes it.
+func pageBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer func() { _ = resp.Body.Close() }()
+	var b strings.Builder
+	if _, err := io.Copy(&b, resp.Body); err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return b.String()
+}
+
+// postApprove submits the approval form with the given client, headers and hash.
+func postApprove(t *testing.T, ts *httptest.Server, c *http.Client, hdr map[string]string, hash string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/roadmap/demo/versions/partners/approve", strings.NewReader(url.Values{"content_hash": {hash}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("POST approve: %v", err)
+	}
+	_ = resp.Body.Close()
+	return resp
+}
+
+// TestWebRoadmapApproveHostAdminOnly (c1): only a host-administrator session approves, a cross-origin
+// form is refused, and a stale hash gets 409 while the pending version stays. A successful approval
+// writes approved.json and removes the pending version.
+func TestWebRoadmapApproveHostAdminOnly(t *testing.T) {
+	t.Parallel()
+	srv, ts, h, hash := newWebRoadmapApprovalFixture(t)
+	refused := func(resp *http.Response) bool {
+		return resp.StatusCode >= 400 && resp.StatusCode < 500
+	}
+	if resp := postApprove(t, ts, ts.Client(), map[string]string{"Authorization": "Bearer agent-tok"}, hash); !refused(resp) {
+		t.Fatalf("agent token approve status=%d, want 4xx", resp.StatusCode)
+	}
+	if resp := postApprove(t, ts, ts.Client(), nil, hash); !refused(resp) {
+		t.Fatalf("anonymous approve status=%d, want 4xx", resp.StatusCode)
+	}
+	partner := mintConsumerClient(t, ts, srv, "partner")
+	if resp := postApprove(t, ts, partner, nil, hash); !refused(resp) {
+		t.Fatalf("consumer human session approve status=%d, want 4xx", resp.StatusCode)
+	}
+	admin := mintHumanSessionClient(t, ts, srv)
+	if resp := postApprove(t, ts, admin, map[string]string{"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}, hash); !refused(resp) {
+		t.Fatalf("cross-origin approve status=%d, want 4xx", resp.StatusCode)
+	}
+	if got := approvedAudienceHash(t, h); got != "" {
+		t.Fatalf("refused approvals wrote approved.json with hash %s", got)
+	}
+	if got := pendingAudienceHash(t, h); got != hash {
+		t.Fatalf("refused approvals changed pending hash: got %q want %q", got, hash)
+	}
+
+	if resp := postApprove(t, ts, admin, nil, "sha256:stale"); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale hash status=%d, want 409", resp.StatusCode)
+	}
+	if got := approvedAudienceHash(t, h); got != "" {
+		t.Fatalf("stale approval wrote approved.json")
+	}
+	if got := pendingAudienceHash(t, h); got != hash {
+		t.Fatalf("stale approval removed or changed pending version: got %q want %q", got, hash)
+	}
+
+	resp := postApprove(t, ts, admin, nil, hash)
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/projects/demo/roadmap" {
+		t.Fatalf("admin approval status=%d location=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	if got := approvedAudienceHash(t, h); got != hash {
+		t.Fatalf("admin approval approved hash %q, want %q", got, hash)
+	}
+	if got := pendingAudienceHash(t, h); got != "" {
+		t.Fatalf("admin approval left pending version %q", got)
+	}
+}
+
+// TestWebRoadmapSelectedViewAudienceMember (c2): an audience member's roadmap page and sidebar count
+// show exactly the approved audience view, its projected hash and publication metadata, and no
+// verification reason; a non-member sees only the public source view.
+func TestWebRoadmapSelectedViewAudienceMember(t *testing.T) {
+	t.Parallel()
+	srv, ts, h, hash := newWebRoadmapApprovalFixture(t)
+	admin := mintHumanSessionClient(t, ts, srv)
+	if resp := postApprove(t, ts, admin, nil, hash); resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("approve status=%d", resp.StatusCode)
+	}
+	if _, err := h.RecordRoadmapVerification("demo", "partners", hash, model.VerificationVerified, ""); err != nil {
+		t.Fatalf("RecordRoadmapVerification: %v", err)
+	}
+
+	partner := mintConsumerClient(t, ts, srv, "partner")
+	resp, err := partner.Get(ts.URL + "/projects/demo/roadmap")
+	if err != nil {
+		t.Fatalf("GET partner roadmap: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("partner roadmap status=%d", resp.StatusCode)
+	}
+	page := pageBody(t, resp)
+	for _, want := range []string{"Audience view: partners", "Source public item", "Pending plan", "Second plan", "verified"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("partner page lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "Source secret item") {
+		t.Fatal("partner page shows a private source entry")
+	}
+	if !strings.Contains(page, `title="3 roadmap entries you can read"`) {
+		t.Fatal("partner sidebar count is not the selected view count of 3")
+	}
+	if strings.Contains(page, `id="audience-partners"`) {
+		t.Fatal("audience member sees an approval card")
+	}
+
+	// The page hash is the projected hash of the rows shown: the public source entries from the index,
+	// then the served version's entries stamped with its publication time.
+	recs, err := h.Store().LoadServableAudienceRecords("demo", "partners")
+	if err != nil || recs.Approved == nil {
+		t.Fatalf("load approved version: %v", err)
+	}
+	indexed, err := h.Index().ListRoadmapEntries("demo")
+	if err != nil {
+		t.Fatalf("ListRoadmapEntries: %v", err)
+	}
+	var rows []model.RoadmapEntry
+	for _, e := range indexed {
+		if e.Visibility == "public" {
+			e.SyncedAt = time.Time{}
+			rows = append(rows, e)
+		}
+	}
+	for _, e := range recs.Approved.Snapshot.Entries {
+		e.SyncedAt = recs.Approved.Publication.PublishedAt
+		rows = append(rows, e)
+	}
+	projected, err := h.RoadmapEntriesHash(rows)
+	if err != nil {
+		t.Fatalf("RoadmapEntriesHash: %v", err)
+	}
+	if !strings.Contains(page, projected) {
+		t.Fatalf("partner page lacks projected hash %s", projected)
+	}
+	if !strings.Contains(page, `<code>`+projected+`</code>`) {
+		t.Fatal("partner page does not show the projected hash as publication metadata")
+	}
+	if !strings.Contains(page, recs.Approved.Publication.PublishedAt.UTC().Format("2006")) {
+		t.Fatal("partner page lacks the publication time")
+	}
+
+	// A failed verification keeps the view label honest and never shows the hub's reason.
+	failHash := approvedAudienceHash(t, h)
+	if _, err := h.RecordRoadmapVerification("demo", "partners", failHash, model.VerificationFailed, "secret-reason-xyz"); err != nil {
+		t.Fatalf("RecordRoadmapVerification failed: %v", err)
+	}
+	resp, err = partner.Get(ts.URL + "/projects/demo/roadmap")
+	if err != nil {
+		t.Fatalf("GET partner roadmap after failure: %v", err)
+	}
+	failPage := pageBody(t, resp)
+	if strings.Contains(failPage, "secret-reason-xyz") {
+		t.Fatal("audience page discloses the verification reason")
+	}
+	if !strings.Contains(failPage, "Audience view: partners (verification failed)") {
+		t.Fatal("audience page lacks the verification-failed view label")
+	}
+
+	outsider := mintConsumerClient(t, ts, srv, "outsider")
+	resp, err = outsider.Get(ts.URL + "/projects/demo/roadmap")
+	if err != nil {
+		t.Fatalf("GET outsider roadmap: %v", err)
+	}
+	outPage := pageBody(t, resp)
+	if strings.Contains(outPage, "Pending plan") || strings.Contains(outPage, "Audience view: partners") {
+		t.Fatal("non-member page shows the audience view or its served entries")
+	}
+	if !strings.Contains(outPage, `title="2 roadmap entries you can read"`) {
+		t.Fatal("non-member sidebar count does not match the source view of 2")
+	}
+}
+
+// TestWebRoadmapPendingCardsOwnerOnly: an owner's host-admin session sees the pending card; an
+// authenticated non-owner gets a rendered roadmap without the card or the pending hash.
+func TestWebRoadmapPendingCardsOwnerOnly(t *testing.T) {
+	t.Parallel()
+	srv, ts, _, hash := newWebRoadmapApprovalFixture(t)
+	admin := mintHumanSessionClient(t, ts, srv)
+	resp, err := admin.Get(ts.URL + "/projects/demo/roadmap")
+	if err != nil {
+		t.Fatalf("GET admin roadmap: %v", err)
+	}
+	page := pageBody(t, resp)
+	if !strings.Contains(page, `id="audience-partners"`) || !strings.Contains(page, hash) {
+		t.Fatal("admin roadmap page lacks pending card for partners")
+	}
+	if !strings.Contains(page, "/ui/roadmap/demo/versions/partners/approve") {
+		t.Fatal("admin roadmap page lacks approve form")
+	}
+
+	partner := mintConsumerClient(t, ts, srv, "partner")
+	resp, err = partner.Get(ts.URL + "/projects/demo/roadmap")
+	if err != nil {
+		t.Fatalf("GET partner roadmap: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("partner roadmap status=%d", resp.StatusCode)
+	}
+	pPage := pageBody(t, resp)
+	if !strings.Contains(pPage, "Source public item") {
+		t.Fatal("partner roadmap did not render")
+	}
+	if strings.Contains(pPage, `id="audience-partners"`) || strings.Contains(pPage, hash) || strings.Contains(pPage, "Approve partners") {
+		t.Fatal("non-owner page shows pending card or pending hash")
+	}
+
+	anon, err := ts.Client().Get(ts.URL + "/projects/demo/roadmap")
+	if err != nil {
+		t.Fatalf("GET anon roadmap: %v", err)
+	}
+	if strings.Contains(pageBody(t, anon), hash) {
+		t.Fatal("anonymous page leaked pending hash")
+	}
+}

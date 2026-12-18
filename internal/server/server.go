@@ -374,6 +374,7 @@ func (s *Server) registerRoutes() {
 		protectedWebRoute("GET /feedback", s.handleWebFeedback, false)
 		protectedWebRoute("POST /ui/feedback", s.handleWebFeedbackSubmit, false)
 		humanGatedWebRoute("POST /ui/github/enable", s.handleWebGitHubEnable)
+		humanGatedWebRoute("POST /ui/roadmap/{slug}/versions/{audience}/approve", s.handleWebRoadmapApprove)
 		protectedWebRoute("POST /ui/sidings/{slug}/repo", s.handleWebSidingRepo, false)
 		protectedWebRoute("GET /tickets/{id}", s.handleWebTicket, false)
 		webRoute("GET /static/style.css", s.handleWebCSS)
@@ -4631,6 +4632,10 @@ func (s *Server) roadmapReadableCountChecked(gate *readGate, visible []string) (
 				n++
 			}
 		}
+		// An audience view also counts the servable approved version's entries, matching the page.
+		if view := gate.roadmapViewFor(slug); view.kind == viewAudience && view.state == viewStateServed && view.version != nil {
+			n += len(view.version.Snapshot.Entries)
+		}
 	}
 	return n, nil
 }
@@ -4659,6 +4664,57 @@ func (s *Server) roadmapEntryView(gate *readGate, e model.RoadmapEntry) web.Road
 		}
 	}
 	return v
+}
+
+// derefTime returns the zero time for an unrecorded pointer.
+func derefTime(t *time.Time) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return *t
+}
+
+// roadmapViewLabel names the view a reader is shown for one project's roadmap section.
+func roadmapViewLabel(v roadmapView) string {
+	if v.kind != viewAudience {
+		return "Source view"
+	}
+	label := "Audience view"
+	if v.audience != "" {
+		label += ": " + v.audience
+	}
+	switch v.state {
+	case viewStateUnavailable:
+		label += " (unavailable)"
+	case viewStateVerificationFailed:
+		label += " (verification failed)"
+	}
+	return label
+}
+
+// handleWebRoadmapApprove serves POST /ui/roadmap/{slug}/versions/{audience}/approve. Only the host
+// administrator reaches it (requireHumanApproval). A changed pending hash is refused with 409 and
+// leaves pending.json in place.
+func (s *Server) handleWebRoadmapApprove(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
+		return
+	}
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	audience := r.PathValue("audience")
+	hash := strings.TrimSpace(r.PostFormValue("content_hash"))
+	if _, err := s.hub.ApproveAudienceVersion(slug, audience, hash, "human:browser"); err != nil {
+		switch {
+		case errors.Is(err, store.ErrStaleVersion):
+			writeUIMutationError(w, r, http.StatusConflict, "stale_version: the pending version changed; reload the roadmap and review it")
+		case errors.Is(err, store.ErrNotFound):
+			writeUIMutationError(w, r, http.StatusNotFound, "not found")
+		default:
+			writeUIMutationError(w, r, http.StatusInternalServerError, "approval failed")
+		}
+		return
+	}
+	writeUIMutationOK(w, r, "/projects/"+slug+"/roadmap")
 }
 
 // handleWebRoadmap serves GET /roadmap (all visible lines) and GET /projects/{slug}/roadmap.
@@ -4699,10 +4755,65 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 		if sec.DisplayName == "" {
 			sec.DisplayName = slug
 		}
+		view := gate.roadmapViewFor(slug)
+		sec.ViewLabel = roadmapViewLabel(view)
+		var rows []model.RoadmapEntry
 		for _, e := range entries {
 			if gate.itemAllowed(policy.ActionRoadmapRead, slug, e.Visibility, e.AudienceTags) {
-				sec.Entries = append(sec.Entries, s.roadmapEntryView(gate, e))
+				rows = append(rows, e)
 			}
+		}
+		if view.kind == viewAudience {
+			// Rows, hash and publication follow handleListRoadmap: public source rows, then the served version.
+			sourceCount := len(rows)
+			var syncedAt time.Time
+			if view.state == viewStateServed && view.version != nil {
+				syncedAt = view.version.Publication.PublishedAt
+				rows = append(rows, view.version.Snapshot.Entries...)
+			}
+			for i := range rows {
+				rows[i].SyncedAt = time.Time{}
+				if i >= sourceCount {
+					rows[i].SyncedAt = syncedAt
+				}
+				rows[i] = gate.projectEntryLinks(rows[i])
+			}
+			if len(rows) > 0 {
+				if hash, hashErr := s.hub.RoadmapEntriesHash(rows); hashErr != nil {
+					s.warnSidebar("roadmap hash", hashErr)
+					sec.SnapshotUnavailable = true
+					data.SnapshotsUnavailable = true
+				} else {
+					sec.ContentHash = hash
+				}
+			}
+			if view.state == viewStateServed {
+				sec.PublishedAt = syncedAt
+			}
+			if vr := view.verification; vr != nil && view.state == viewStateServed {
+				// Under an audience view only the status and time are shown, never the hub's reason.
+				sec.Verification = web.RoadmapVerification{Status: vr.Status, VerifiedAt: derefTime(vr.VerifiedAt)}
+			}
+		} else {
+			hash, syncedAt, snapshotErr := s.hub.Index().GetSnapshotHash(slug, "roadmap")
+			if snapshotErr != nil {
+				s.warnSidebar("roadmap snapshot", snapshotErr)
+				sec.SnapshotUnavailable = true
+				data.SnapshotsUnavailable = true
+			} else if len(rows) > 0 {
+				// Publication metadata is shown only when the reader can see at least one line of it.
+				sec.ContentHash = hash
+				sec.PublishedAt = syncedAt
+			}
+			// A source verification is recorded hub-side; publication age never implies a result.
+			if rec, verErr := s.hub.Store().LoadSourceVerification(slug); verErr != nil {
+				s.warnSidebar("roadmap verification", verErr)
+			} else if rec != nil {
+				sec.Verification = web.RoadmapVerification{Status: rec.Status, VerifiedAt: derefTime(rec.VerifiedAt), Reason: rec.Reason}
+			}
+		}
+		for _, e := range rows {
+			sec.Entries = append(sec.Entries, s.roadmapEntryView(gate, e))
 		}
 		docs, docsErr := s.hub.Index().ListProjectDocs(slug)
 		if docsErr != nil {
@@ -4716,21 +4827,27 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		hash, syncedAt, snapshotErr := s.hub.Index().GetSnapshotHash(slug, "roadmap")
-		if snapshotErr != nil {
-			s.warnSidebar("roadmap snapshot", snapshotErr)
-			sec.SnapshotUnavailable = true
-			data.SnapshotsUnavailable = true
-		} else if len(sec.Entries) > 0 {
-			// Publication metadata is shown only when the reader can see at least one line of it.
-			sec.ContentHash = hash
-			sec.PublishedAt = syncedAt
+		// Owners with an admin human session see each pending audience version, with its approval form.
+		if policy.IsOwnerPrincipal(gate.principal, slug) && s.hasAdminHumanSession(r) {
+			listing, listErr := s.hub.AudienceVersionListing(slug)
+			if listErr != nil {
+				s.warnSidebar("roadmap audience listing", listErr)
+			} else {
+				for _, aud := range listing.Audiences {
+					if aud.Pending == nil {
+						continue
+					}
+					sec.AudienceCards = append(sec.AudienceCards, web.RoadmapAudienceCard{
+						Slug:        slug,
+						Audience:    aud.Name,
+						ContentHash: aud.Pending.Publication.ContentHash,
+						PublishedAt: aud.Pending.Publication.PublishedAt,
+					})
+				}
+			}
 		}
-		// Verification is a separate hub-side record that is not yet persisted; until it exists every
-		// line is reported as unrecorded. Publication age never implies a verification result.
-		sec.Verification = web.RoadmapVerification{}
 		// The aggregate page omits lines with nothing readable to show; a named line is always shown.
-		if selected == "" && len(sec.Entries) == 0 && len(sec.Docs) == 0 && sec.ContentHash == "" {
+		if selected == "" && len(sec.Entries) == 0 && len(sec.Docs) == 0 && sec.ContentHash == "" && len(sec.AudienceCards) == 0 {
 			continue
 		}
 		data.Sections = append(data.Sections, sec)
