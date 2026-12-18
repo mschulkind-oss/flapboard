@@ -1340,3 +1340,51 @@ describe('UpstreamFilingPanel live refresh', () => {
     ).toContain('title=Renamed+over+SSE')
   })
 })
+
+/** In-memory BroadcastChannel bus so two ticket tabs in one test share a profile. */
+class LoopbackChannel {
+  static bus = new Map<string, Set<LoopbackChannel>>()
+  onmessage: ((ev: MessageEvent) => void) | null = null
+  constructor(public name: string) {
+    if (!LoopbackChannel.bus.has(name)) LoopbackChannel.bus.set(name, new Set())
+    LoopbackChannel.bus.get(name)!.add(this)
+  }
+  postMessage(data: unknown) {
+    for (const other of LoopbackChannel.bus.get(this.name) ?? []) {
+      if (other !== this) other.onmessage?.(new MessageEvent('message', { data }))
+    }
+  }
+  close() {
+    LoopbackChannel.bus.get(this.name)?.delete(this)
+  }
+}
+
+describe('TicketPage shared /v1/events connection', () => {
+  beforeEach(() => {
+    FakeEventSource.instances = []
+    LoopbackChannel.bus = new Map()
+    localStorage.clear()
+    vi.stubGlobal('EventSource', FakeEventSource)
+    vi.stubGlobal('BroadcastChannel', LoopbackChannel)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('opens one EventSource for two ticket routes and mirrors LIVE to both', async () => {
+    routeFetch(() => jsonResponse(activeView))
+    const first = renderTicket('/tickets/FLAP-14')
+    const second = renderTicket('/tickets/FLAP-14')
+    await within(first.container).findByRole('heading', { name: 'Build the ticket detail page' })
+    await within(second.container).findByRole('heading', { name: 'Build the ticket detail page' })
+    expect(FakeEventSource.instances).toHaveLength(1)
+    act(() => FakeEventSource.instances[0].open())
+    expect(
+      within(first.container).getByRole('status', { name: 'Live connection' }),
+    ).toHaveTextContent('LIVE')
+    expect(
+      within(second.container).getByRole('status', { name: 'Live connection' }),
+    ).toHaveTextContent('LIVE')
+  })
+})

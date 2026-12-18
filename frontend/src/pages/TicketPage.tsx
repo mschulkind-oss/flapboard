@@ -277,6 +277,8 @@ export function useTicketView(
     // Every open reconciles: edits made before subscribing or while disconnected are picked up.
     onReconnect: bump,
     eventSourceFactory: opts.eventSourceFactory,
+    // Ticket tabs share one /v1/events connection per browser profile, as the Go ticket view does.
+    shared: true,
   })
 
   const reload = useCallback(() => runLoad(), [runLoad])
