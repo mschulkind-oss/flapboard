@@ -1,0 +1,45 @@
+.fog-form {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.fog-field {
+  font-weight: 600;
+  font-size: 0.85rem;
+}
+
+.upstream-input {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  padding: 0.35rem 0.5rem;
+}
+
+.upstream-comment-list {
+  display: grid;
+  gap: 0.25rem;
+  border: 1px solid var(--ds-border, #ccc);
+  padding: 0.5rem;
+}
+
+.upstream-comment-opt {
+  display: flex;
+  gap: 0.4rem;
+  align-items: baseline;
+}
+
+.upstream-step {
+  margin: 0.25rem 0;
+}
+
+.fog-direct-row {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.fog-direct-recheck {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}

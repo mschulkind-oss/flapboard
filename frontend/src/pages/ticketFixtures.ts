@@ -1,5 +1,6 @@
 import type { ThreadNode } from '../components/CommentThread'
 import type { TicketView } from './TicketPage'
+import type { PRActionCard } from './uiTypes'
 
 const base = {
   id: 'FLAP-14',
@@ -45,6 +46,15 @@ export const baseView: TicketView = {
   CommentTree: null,
   ShowUpstreamSyncTip: false,
   ReadOnly: false,
+  SidingRepo: '',
+  ShowFileOnGitHubPanel: false,
+  CanReviewUpstream: false,
+  UpstreamTitle: '',
+  UpstreamBody: '',
+  UpstreamComments: null,
+  FallbackIssueURL: '',
+  GitHubStatus: null,
+  PRActions: null,
 }
 
 export const activeView: TicketView = {
@@ -215,3 +225,136 @@ export const longMetadataView: TicketView = {
   },
   CommentCount: 0,
 }
+
+/** sidingComments are two public comments and one internal note; only public ones start selected. */
+const sidingComments = [
+  { ID: 'c1', Author: 'alice', Visibility: 'public', Body: 'Repro on v2.', Selected: true },
+  { ID: 'c2', Author: 'bob', Visibility: 'public', Body: 'Also on macOS.', Selected: true },
+  {
+    ID: 'c3',
+    Author: 'carol',
+    Visibility: 'internal',
+    Body: 'Internal triage note.',
+    Selected: false,
+  },
+]
+
+const readyStatus = {
+  gh_installed: true,
+  gh_authenticated: true,
+  gh_user: 'octocat',
+  upstream_enabled: true,
+  ready: true,
+  read_only: false,
+  siding: 'flapboard',
+}
+
+/** sidingView is a Siding ticket whose direct filing is ready for a human reviewer. */
+export const sidingView: TicketView = {
+  ...baseView,
+  Ticket: {
+    ...base,
+    external_ref: { adapter: 'github', kind: 'issue', key: 'owner/repo#7', state: 'open' },
+  },
+  IsSidingTicket: true,
+  SidingRepo: 'owner/repo',
+  ShowFileOnGitHubPanel: true,
+  CanReviewUpstream: true,
+  UpstreamTitle: 'Build the ticket detail page',
+  UpstreamBody:
+    'Ticket body.\n\n---\n\nComment (c1 · alice):\nRepro on v2.\n\n---\n\nComment (c2 · bob):\nAlso on macOS.',
+  UpstreamComments: sidingComments,
+  FallbackIssueURL: '',
+  GitHubStatus: readyStatus,
+}
+
+/** sidingReadOnlyView shows the ready panel with direct filing disabled by --read-only. */
+export const sidingReadOnlyView: TicketView = {
+  ...sidingView,
+  ReadOnly: true,
+  GitHubStatus: { ...readyStatus, read_only: true },
+}
+
+/** sidingNotInstalledView: gh is missing on the host, so the panel shows the install hint. */
+export const sidingNotInstalledView: TicketView = {
+  ...sidingView,
+  CanReviewUpstream: false,
+  GitHubStatus: {
+    ...readyStatus,
+    gh_installed: false,
+    gh_authenticated: false,
+    ready: false,
+    install_hint: 'brew install gh',
+    gh_user: '',
+  },
+}
+
+/** sidingNotAuthenticatedView: gh is installed but not logged in. */
+export const sidingNotAuthenticatedView: TicketView = {
+  ...sidingView,
+  CanReviewUpstream: false,
+  GitHubStatus: { ...readyStatus, gh_authenticated: false, ready: false, gh_user: '' },
+}
+
+/** sidingNotEnabledView: gh is ready but direct filing is not enabled for this siding. */
+export const sidingNotEnabledView: TicketView = {
+  ...sidingView,
+  CanReviewUpstream: false,
+  GitHubStatus: { ...readyStatus, upstream_enabled: false, ready: false, gh_user: '' },
+}
+
+const prBase: PRActionCard = {
+  ID: 'pra-1',
+  Type: 'reply',
+  Status: 'pending',
+  Body: 'Thanks, reproduced on main.',
+  Actor: 'agent:reviewer',
+  Project: 'flapboard',
+  TicketID: 'FLAP-14',
+  DisplayID: 'FLAP-14',
+  TicketTitle: 'Build the ticket detail page',
+  ExternalKey: 'owner/repo#7',
+  ExternalURL: 'https://github.com/owner/repo/pull/7',
+  Direction: 'inbound',
+  HeadSHAShort: 'abc1234',
+  HeadSHA: 'abc1234def5678',
+  CIStatus: 'success',
+  SourceRef: 'github:owner/repo#7',
+  Pending: true,
+  Stale: false,
+  ReadOnly: false,
+}
+
+/** prActionsView has a pending reply (editable), a pending merge-less review, and a stale action. */
+export const prActionsView: TicketView = {
+  ...baseView,
+  Ticket: {
+    ...base,
+    external_ref: {
+      adapter: 'github',
+      kind: 'pr',
+      key: 'owner/repo#7',
+      state: 'open',
+      direction: 'inbound',
+      head_sha: 'abc1234def5678',
+    },
+    source_ref: 'github:owner/repo#7',
+  },
+  ShowFileOnGitHubPanel: false,
+  PRActions: [
+    prBase,
+    { ...prBase, ID: 'pra-2', Type: 'review', Body: 'Looks good.', ReviewEvent: 'APPROVE' },
+    {
+      ...prBase,
+      ID: 'pra-3',
+      Type: 'merge',
+      Body: '',
+      Stale: true,
+      HeadSHAShort: 'def9999',
+      HeadSHA: 'def9999aaaa',
+    },
+  ],
+}
+
+/** prActionsReadOnlyView shows the same pending actions with every control disabled. */
+export const prActionsReadOnlyView: TicketView = { ...prActionsView, ReadOnly: true }

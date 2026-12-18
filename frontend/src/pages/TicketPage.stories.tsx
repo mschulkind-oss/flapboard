@@ -10,6 +10,13 @@ import {
   quarantinedView,
   surveyView,
   syncTipView,
+  sidingNotAuthenticatedView,
+  sidingNotEnabledView,
+  sidingNotInstalledView,
+  sidingReadOnlyView,
+  sidingView,
+  prActionsReadOnlyView,
+  prActionsView,
 } from './ticketFixtures'
 
 const meta = {
@@ -44,3 +51,10 @@ export const NotFound: StoryObj<typeof TicketState> = {
 export const LoadError: StoryObj<typeof TicketState> = {
   render: () => <TicketState id="FLAP-14" load={{ state: 'error', message: 'HTTP 500' }} />,
 }
+export const SidingFilingReady: Story = { args: { view: sidingView } }
+export const SidingFilingReadOnly: Story = { args: { view: sidingReadOnlyView } }
+export const SidingFilingNotInstalled: Story = { args: { view: sidingNotInstalledView } }
+export const SidingFilingNotAuthenticated: Story = { args: { view: sidingNotAuthenticatedView } }
+export const SidingFilingNotEnabled: Story = { args: { view: sidingNotEnabledView } }
+export const PRActions: Story = { args: { view: prActionsView } }
+export const PRActionsReadOnly: Story = { args: { view: prActionsReadOnlyView } }

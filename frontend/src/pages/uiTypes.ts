@@ -89,6 +89,18 @@ export interface PRActionCard {
   Direction: string
   HeadSHAShort: string
   Stale?: boolean
+  Pending?: boolean
+  ReadOnly?: boolean
+  Redirect?: string
+  HeadSHA?: string
+  CIStatus?: string
+  SourceRef?: string
+  ReviewEvent?: string
+  MergeMethod?: string
+  Repo?: string
+  BaseBranch?: string
+  HeadBranch?: string
+  Title?: string
 }
 
 export interface OutboxView {

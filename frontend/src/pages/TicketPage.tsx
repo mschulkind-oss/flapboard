@@ -1,10 +1,18 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useParams } from 'react-router-dom'
 import { Badge, Band, EmptyState, HonestValue, Notice, type Tone } from '../design-system'
 import { CommentThread, type ThreadNode } from '../components/CommentThread'
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
 import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
+import {
+  PRActionsPanel,
+  PRMetaStrip,
+  UpstreamFilingPanel,
+  type GitHubStatusData,
+  type UpstreamCommentOption,
+} from '../components/UpstreamFiling'
 import { UIError, getUIView } from './uiFetch'
+import type { PRActionCard } from './uiTypes'
 import './TicketPage.css'
 
 /** TicketData mirrors model.Ticket JSON (snake_case keys). */
@@ -43,6 +51,9 @@ export interface ExternalRefData {
   key?: string
   url?: string
   state?: string
+  direction?: string
+  head_sha?: string
+  ci_sha?: string
 }
 
 /** SurveyStatus mirrors model.SurveyStatus JSON. */
@@ -91,6 +102,17 @@ export interface TicketView {
   CommentTree: ThreadNode[] | null
   ShowUpstreamSyncTip: boolean
   ReadOnly: boolean
+  IsSidingTicket?: boolean
+  SidingRepo: string
+  ShowFileOnGitHubPanel: boolean
+  CanReviewUpstream: boolean
+  UpstreamTitle: string
+  UpstreamBody: string
+  UpstreamComments: UpstreamCommentOption[] | null
+  FallbackIssueURL: string
+  GitHubStatus: GitHubStatusData | null
+  PRActions: PRActionCard[] | null
+  PRActionsUnavailable?: boolean
   SummariesUnavailable?: boolean
   FromSurveyUnavailable?: boolean
   FollowupsUnavailable?: boolean
@@ -113,8 +135,9 @@ export type TicketLoad =
   | { state: 'ready'; view: TicketView }
 
 /** useTicketView fetches the ticket view model. A 404 is reported as "missing" (hidden == absent). */
-export function useTicketView(id: string | undefined): TicketLoad {
+export function useTicketView(id: string | undefined): { load: TicketLoad; reload: () => void } {
   const [load, setLoad] = useState<TicketLoad>({ state: 'loading' })
+  const [tick, setTick] = useState(0)
   useEffect(() => {
     if (!id) {
       setLoad({ state: 'missing' })
@@ -130,8 +153,9 @@ export function useTicketView(id: string | undefined): TicketLoad {
         setLoad({ state: 'error', message: err instanceof Error ? err.message : 'request failed' })
       })
     return () => ctrl.abort()
-  }, [id])
-  return load
+  }, [id, tick])
+  const reload = useCallback(() => setTick((n) => n + 1), [])
+  return { load, reload }
 }
 
 /** parseDirectory decodes the server's ProjectDirectoryJSON; malformed input yields no directory. */
@@ -583,12 +607,13 @@ function Inspector({ view }: { view: TicketView }) {
         </Field>
       </dl>
       <RelationshipsAndContext view={view} />
+      {view.ShowFileOnGitHubPanel ? <UpstreamFilingPanel view={view} /> : null}
     </aside>
   )
 }
 
 /** TicketDetail is the pure render of a ticket view model (two columns: main + sticky inspector). */
-export function TicketDetail({ view }: { view: TicketView }) {
+export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?: () => void }) {
   const t = view.Ticket
   const projects = useMemo(
     () => parseDirectory(view.ProjectDirectoryJSON),
@@ -624,6 +649,18 @@ export function TicketDetail({ view }: { view: TicketView }) {
       </header>
       <div className="ticket-layout">
         <div className="ticket-main">
+          <PRMetaStrip
+            direction={t.external_ref?.direction}
+            headSHA={t.external_ref?.head_sha}
+            ciStatus={t.context?.ci_status}
+            sourceRef={t.source_ref}
+          />
+          <PRActionsPanel
+            actions={view.PRActions}
+            unavailable={view.PRActionsUnavailable}
+            readOnly={view.ReadOnly}
+            onChanged={onChanged ?? (() => undefined)}
+          />
           <Band title="Body">
             {t.body && t.body.trim() !== '' ? (
               <MarkdownView source={t.body} projects={projects} />
@@ -670,7 +707,15 @@ export function TicketDetail({ view }: { view: TicketView }) {
 }
 
 /** TicketState renders the non-ready route states and the ready detail from a TicketLoad. */
-export function TicketState({ id, load }: { id?: string; load: TicketLoad }) {
+export function TicketState({
+  id,
+  load,
+  onChanged,
+}: {
+  id?: string
+  load: TicketLoad
+  onChanged?: () => void
+}) {
   if (load.state === 'loading') {
     return (
       <main className="ticket-page">
@@ -696,7 +741,7 @@ export function TicketState({ id, load }: { id?: string; load: TicketLoad }) {
   }
   return (
     <main className="ticket-page">
-      <TicketDetail view={load.view} />
+      <TicketDetail view={load.view} onChanged={onChanged} />
     </main>
   )
 }
@@ -704,6 +749,6 @@ export function TicketState({ id, load }: { id?: string; load: TicketLoad }) {
 /** TicketPage is the /tickets/:id route: loads the view model and renders it with honest states. */
 export default function TicketPage() {
   const { id } = useParams()
-  const load = useTicketView(id)
-  return <TicketState id={id} load={load} />
+  const { load, reload } = useTicketView(id)
+  return <TicketState id={id} load={load} onChanged={reload} />
 }
