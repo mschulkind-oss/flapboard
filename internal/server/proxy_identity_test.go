@@ -411,3 +411,55 @@ func TestProxyForbidRuleCoversUpdateAndMove(t *testing.T) {
 		t.Errorf("gamma move = %d, want 200: %s", code, raw)
 	}
 }
+
+// TestProxyLeadingDotWorkspaceNormalized checks that a dotdir workspace basename such as
+// /home/matt/.dotfiles (expanded by yolo-jail's {workspace_name} to ".dotfiles" and
+// "project:.dotfiles/agent") normalizes cleanly to "dotfiles" / "project:dotfiles/agent",
+// while path traversal and multi-dot values remain rejected with 403 invalid_caller_project.
+func TestProxyLeadingDotWorkspaceNormalized(t *testing.T) {
+	t.Parallel()
+	ts, _ := newProxyTestServer(t, proxyTestOpts{
+		tokens: []config.TokenEntry{{Name: "proxy", Value: "fb_proxy", Kind: "proxy", Projects: []string{"dotfiles"}}},
+	})
+
+	// Leading single dot on both X-Caller-Project and X-Actor succeeds and canonicalizes actor.
+	headers := map[string]string{
+		"X-Caller-Project": ".dotfiles",
+		"X-Actor":          "project:.dotfiles/agent",
+	}
+	code, raw := proxyDo(t, ts, http.MethodPost, ts.URL+"/v1/tickets", "fb_proxy", "", "", headers, map[string]any{
+		"project": "alpha", "kind": "bug", "title": "dotdir workspace ticket",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("dotdir create = %d, want 201: %s", code, raw)
+	}
+	var created struct {
+		Reporter string `json:"reporter"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatalf("parse created ticket: %v (%s)", err, raw)
+	}
+	if created.Reporter != "project:dotfiles/agent" {
+		t.Errorf("created reporter = %q, want project:dotfiles/agent", created.Reporter)
+	}
+
+	// Omitted X-Actor with .dotfiles defaults to project:dotfiles/agent; canonical X-Actor also works.
+	if code, raw := proxyDo(t, ts, http.MethodGet, ts.URL+"/v1/tickets", "fb_proxy", "", "", map[string]string{"X-Caller-Project": ".dotfiles"}, nil); code != http.StatusOK {
+		t.Errorf("dotdir omitted actor = %d, want 200: %s", code, raw)
+	}
+	if code, raw := proxyDo(t, ts, http.MethodGet, ts.URL+"/v1/tickets", "fb_proxy", "", "", map[string]string{"X-Caller-Project": ".dotfiles", "X-Actor": "project:dotfiles/agent"}, nil); code != http.StatusOK {
+		t.Errorf("dotdir canonical actor = %d, want 200: %s", code, raw)
+	}
+
+	// Mismatched actor is still refused.
+	if code, raw := proxyDo(t, ts, http.MethodGet, ts.URL+"/v1/tickets", "fb_proxy", "", "", map[string]string{"X-Caller-Project": ".dotfiles", "X-Actor": "project:other/agent"}, nil); code != http.StatusForbidden {
+		t.Errorf("dotdir mismatched actor = %d, want 403: %s", code, raw)
+	}
+
+	// Path traversal and multi-dot slugs remain rejected.
+	for _, bad := range []string{".", "..", "..dotfiles", "../etc"} {
+		if code, raw := proxyDo(t, ts, http.MethodGet, ts.URL+"/v1/tickets", "fb_proxy", "", "", map[string]string{"X-Caller-Project": bad}, nil); code != http.StatusForbidden || !strings.Contains(string(raw), "invalid_caller_project") {
+			t.Errorf("bad caller %q = %d, want 403 invalid_caller_project: %s", bad, code, raw)
+		}
+	}
+}

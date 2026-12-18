@@ -588,23 +588,51 @@ func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, tok c
 	}, true
 }
 
+// normalizeProxyCallerSlug normalizes a workspace basename sent in X-Caller-Project.
+// Dotdir workspaces (e.g. /home/matt/.dotfiles -> ".dotfiles") strip one leading dot
+// so they map cleanly to their project slug ("dotfiles"), while ".", "..", multi-dot,
+// and path-traversal strings stay invalid for ValidateProjectSlug to reject.
+func normalizeProxyCallerSlug(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(s, ".") && !strings.HasPrefix(s, "..") && len(s) > 1 {
+		return s[1:]
+	}
+	return s
+}
+
+// normalizeProxyActor canonicalizes a dotdir workspace actor such as
+// "project:.dotfiles/agent" -> "project:dotfiles/agent" when the project segment has
+// a single leading dot. Other actor forms are returned trimmed unchanged.
+func normalizeProxyActor(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < len("project:.") || !strings.EqualFold(trimmed[:len("project:")], "project:") {
+		return trimmed
+	}
+	rest := trimmed[len("project:"):]
+	if strings.HasPrefix(rest, ".") && !strings.HasPrefix(rest, "..") && len(rest) > 1 && rest[1] != '/' {
+		return trimmed[:len("project:")] + rest[1:]
+	}
+	return trimmed
+}
+
 // proxyIdentity validates the workspace identity a kind: proxy token asserts in
 // X-Caller-Project, and the X-Actor sent with it. It returns the lowercase slug, or a
 // refusal code and message. Any valid slug is accepted, adopted or not; the token's
 // optional project/projects list caps which slugs may be asserted. A sent X-Actor must
 // canonicalize to project:<caller> (PX-D3).
 func proxyIdentity(r *http.Request, tok config.ResolvedToken) (caller, code, msg string) {
-	raw := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Caller-Project")))
-	if raw == "" {
+	rawHeader := strings.TrimSpace(r.Header.Get("X-Caller-Project"))
+	if rawHeader == "" {
 		return "", "caller_project_required", "X-Caller-Project header is required on proxy tokens"
 	}
+	raw := normalizeProxyCallerSlug(rawHeader)
 	if err := model.ValidateProjectSlug(raw); err != nil {
-		return "", "invalid_caller_project", fmt.Sprintf("X-Caller-Project %q is not a valid project slug", raw)
+		return "", "invalid_caller_project", fmt.Sprintf("X-Caller-Project %q is not a valid project slug", rawHeader)
 	}
 	if len(tok.Projects) > 0 && !slices.Contains(tok.Projects, raw) {
 		return "", "caller_project_out_of_scope", fmt.Sprintf("X-Caller-Project %q is outside the proxy token's allowed project(s): %s", raw, strings.Join(tok.Projects, ", "))
 	}
-	if len(r.Header.Values("X-Actor")) > 0 && model.CanonicalProject(r.Header.Get("X-Actor")) != raw {
+	if len(r.Header.Values("X-Actor")) > 0 && model.CanonicalProject(normalizeProxyActor(r.Header.Get("X-Actor"))) != raw {
 		return "", "project_out_of_scope", fmt.Sprintf("actor %q does not match X-Caller-Project %q", r.Header.Get("X-Actor"), raw)
 	}
 	return raw, "", ""
@@ -636,6 +664,8 @@ func (s *Server) enforceProxyScope(w http.ResponseWriter, r *http.Request, tok c
 	}
 	if len(r.Header.Values("X-Actor")) == 0 {
 		r.Header.Set("X-Actor", "project:"+caller+"/agent")
+	} else {
+		r.Header.Set("X-Actor", normalizeProxyActor(r.Header.Get("X-Actor")))
 	}
 	effectiveScope := ""
 	if s.opts.TrustActorHeader {
