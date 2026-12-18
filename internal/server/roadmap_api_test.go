@@ -512,3 +512,336 @@ func TestCharterPublishRefusalsAndNoOp(t *testing.T) {
 		}
 	}
 }
+
+const (
+	provAdminTok = "fb_prov_admin"
+	// provScopedTok scopes ScopeProject to alpha while its project list also covers beta: it owns
+	// alpha only and must not see beta's audience records.
+	provScopedTok = "fb_prov_scoped"
+	// provPartnerTok is a bridge token named partner with no project list: its principal is
+	// bridge:partner, a non-owner that matches the partners audience of partnerSharing.
+	provPartnerTok = "fb_prov_partner"
+)
+
+const provSharing = `repositories: [acme/beta]
+roadmap_source: acme/beta
+roadmap_audiences:
+  - name: partners
+    principals: [hub:partner]
+  - name: fast
+    principals: [hub:fast]
+    maintainer_updates: true
+`
+
+// newProvenanceServer trusts X-Scope-Project, so the scoped caller's ScopeProject is alpha while its
+// project list also covers beta.
+func newProvenanceServer(t *testing.T) (*httptest.Server, *hub.Hub) {
+	t.Helper()
+	return newProvenanceServerWith(t, model.PolicyConfig{}, provSharing)
+}
+
+// newProvenanceServerWith builds the provenance fixture with the given hub policy and beta sharing.
+func newProvenanceServerWith(t *testing.T, pol model.PolicyConfig, sharing string) (*httptest.Server, *hub.Hub) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Policy:   pol,
+		Tokens: []config.TokenEntry{
+			{Name: "admin", Value: provAdminTok},
+			{Name: "scoped", Value: provScopedTok, Projects: []string{"alpha", "beta"}},
+			{Name: "partner", Kind: "bridge", Value: provPartnerTok},
+		},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{DisableWebUI: true, HeartbeatInterval: 50 * time.Millisecond, TrustActorHeader: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	seedRoadmapFixture(t, ts, ts.URL, provAdminTok)
+	writeCharterSharing(t, h, "beta", sharing)
+	return ts, h
+}
+
+// TestRollbackReadyListing: rollback_ready needs a covering forbid rule for every audience and a
+// parseable sharing.yaml; a rule missing project:discover does not count.
+func TestRollbackReadyListing(t *testing.T) {
+	forbid := func(actions []string, principal string) model.PolicyRule {
+		return model.PolicyRule{Effect: "forbid", Actions: actions, Principals: []string{principal}}
+	}
+	full := []string{"project:discover", "roadmap:read", "ticket:read"}
+	partial := []string{"roadmap:read", "ticket:read"}
+	cases := []struct {
+		name    string
+		pol     model.PolicyConfig
+		sharing string
+		want    bool
+	}{
+		{"no rules", model.PolicyConfig{}, provSharing, false},
+		{"roadmap and ticket only", model.PolicyConfig{Rules: []model.PolicyRule{forbid(partial, "hub:partner"), forbid(partial, "hub:fast")}}, provSharing, false},
+		{"every audience covered", model.PolicyConfig{Rules: []model.PolicyRule{forbid(full, "hub:partner"), forbid(full, "hub:fast")}}, provSharing, true},
+		{"one audience uncovered", model.PolicyConfig{Rules: []model.PolicyRule{forbid(full, "hub:partner")}}, provSharing, false},
+		{"unparseable sharing", model.PolicyConfig{Rules: []model.PolicyRule{forbid(full, "hub:partner"), forbid(full, "hub:fast")}}, "roadmap_audiences: x\n", false},
+	}
+	for _, c := range cases {
+		ts, _ := newProvenanceServerWith(t, c.pol, c.sharing)
+		code, body := doReq(t, ts.Client(), "GET", ts.URL+"/v1/projects/beta/roadmap/versions", provAdminTok, "human:admin", "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("%s: listing status=%d body=%s", c.name, code, body)
+		}
+		got := decodeJSONMap(t, body)["rollback_ready"]
+		if got != c.want {
+			t.Errorf("%s: rollback_ready=%v, want %v (body=%s)", c.name, got, c.want, body)
+		}
+	}
+}
+
+// TestRefreshNonMatchingIsNotFound: a non-owner caller whose principal does not match the named
+// audience gets the shared 404 from refresh, and an owner may refresh.
+func TestRefreshNonMatchingIsNotFound(t *testing.T) {
+	ts, _ := newProvenanceServer(t)
+	client := ts.Client()
+	code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/versions/partners/refresh", provScopedTok, "", "alpha", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("non-matching refresh: status=%d body=%s, want 404", code, body)
+	}
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/versions/partners/refresh", provAdminTok, "human:admin", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("owner refresh: status=%d body=%s", code, body)
+	}
+}
+
+// TestAudienceRecordsOwnerOnly: non-owner callers get no audience names, hashes or records from the
+// listing, publish and verification routes. The built-in roadmap:sync default refuses every non-owner
+// before the owner check runs, so the route assertions accept the shared 403 or 404. The owner check
+// itself is pinned by TestRequireOwnerPrincipalForbids, which calls the gate that all three routes use.
+func TestAudienceRecordsOwnerOnly(t *testing.T) {
+	// Grant the two non-owner principals discovery, roadmap reads and roadmap:sync through policy,
+	// so authorizeSync passes and only the owner guard can refuse the audience routes.
+	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
+	scopedID := policy.PrincipalFromToken(config.ResolvedToken{Name: "scoped", Projects: []string{"alpha", "beta"}}, "alpha").ID
+	grant := model.PolicyRule{
+		Effect:       "allow",
+		Actions:      []string{"project:discover", "roadmap:read", "roadmap:sync", "ticket:read"},
+		Principals:   []string{partnerID, scopedID},
+		Projects:     []string{"beta"},
+		Visibilities: []string{"public", "peers", "private"},
+	}
+	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, provSharing)
+	// The adopt API ignores visibility and boundary, so set beta public in its work boundary here;
+	// otherwise the built-in fail-closed private rule denies discovery before the owner guard.
+	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
+		p.Visibility = model.VisibilityPublic
+		p.Boundary = "work"
+		return nil
+	}); err != nil {
+		t.Fatalf("set beta public: %v", err)
+	}
+	client := ts.Client()
+	base := ts.URL + "/v1/projects/beta/roadmap"
+
+	snap := model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{
+		RepoKey: "beta-feature", Title: "Beta feature", Section: "Now",
+		Visibility: "public", SyncedAt: time.Now().UTC().Truncate(time.Second),
+	}}}
+	code, body := doReq(t, client, "POST", base+"/sync", provAdminTok, "human:admin", "", snap)
+	if code != http.StatusOK {
+		t.Fatalf("owner sync: status=%d body=%s, want 200", code, body)
+	}
+	code, body = doReq(t, client, "POST", base+"/versions/partners", provAdminTok, "human:admin", "", map[string]any{"entries": []any{}})
+	if code != http.StatusOK {
+		t.Fatalf("owner publish: status=%d body=%s", code, body)
+	}
+	code, body = doReq(t, client, "GET", base+"/versions", provAdminTok, "human:admin", "", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"partners"`) {
+		t.Fatalf("owner listing: status=%d body=%s", code, body)
+	}
+
+	// The owner predicate itself must refuse the bridge and the alpha-scoped caller for beta.
+	bridge := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "")
+	if policy.IsOwnerPrincipal(bridge, "beta") {
+		t.Fatalf("bridge principal scoped to beta must not be an owner without a maintainer binding")
+	}
+	scoped := policy.PrincipalFromToken(config.ResolvedToken{Name: "scoped", Projects: []string{"alpha", "beta"}}, "alpha")
+	if policy.IsOwnerPrincipal(scoped, "beta") {
+		t.Fatalf("alpha-scoped principal must not own beta")
+	}
+
+	// The built-in sync-owner-only default denies roadmap:sync to a non-owner even with an allow
+	// grant, so the partner's sync must be refused and must not change the stored snapshot.
+	code, body = doReq(t, client, "POST", base+"/sync", provPartnerTok, "", "", snap)
+	if code != http.StatusForbidden {
+		t.Fatalf("granted partner sync: status=%d body=%s, want 403", code, body)
+	}
+
+	checks := []struct {
+		method, path string
+		payload      any
+	}{
+		{"GET", "/versions", nil},
+		{"POST", "/versions/partners", map[string]any{"entries": []any{}}},
+		{"POST", "/verification", map[string]any{"audience": "partners", "status": "failed", "reason": "x"}},
+	}
+	for _, c := range checks {
+		code, body = doReq(t, client, c.method, base+c.path, provPartnerTok, "", "", c.payload)
+		if code != http.StatusForbidden {
+			t.Fatalf("%s %s as granted non-owner bridge: status=%d body=%s, want 403", c.method, c.path, code, body)
+		}
+		if strings.Contains(string(body), "partners") || strings.Contains(string(body), "hash") {
+			t.Fatalf("%s %s leaked audience records: %s", c.method, c.path, body)
+		}
+		// Scope is checked separately: a scoped non-owner must still be refused with no records.
+		code, body = doReq(t, client, c.method, base+c.path, provScopedTok, "", "alpha", c.payload)
+		if code != http.StatusForbidden && code != http.StatusNotFound {
+			t.Fatalf("%s %s as scoped non-owner: status=%d body=%s, want 403 or 404", c.method, c.path, code, body)
+		}
+		if strings.Contains(string(body), "partners") || strings.Contains(string(body), "hash") {
+			t.Fatalf("%s %s leaked audience records: %s", c.method, c.path, body)
+		}
+	}
+}
+
+// TestRequireOwnerPrincipalForbids: the owner gate that the listing, publish and verification routes
+// call answers 403 with no records for a non-owner, and lets an owner through.
+func TestRequireOwnerPrincipalForbids(t *testing.T) {
+	_, h := newProvenanceServerWith(t, model.PolicyConfig{}, provSharing)
+	srv, err := New(h, Options{DisableWebUI: true, TrustActorHeader: true})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	for _, c := range []struct {
+		name string
+		req  func() *http.Request
+		want bool
+	}{
+		{"bridge partner", func() *http.Request {
+			r := httptest.NewRequest("GET", "/", nil)
+			r.Header.Set("Authorization", "Bearer "+provPartnerTok)
+			return r
+		}, false},
+		{"scoped alpha for beta", func() *http.Request {
+			r := httptest.NewRequest("GET", "/", nil)
+			r.Header.Set("Authorization", "Bearer "+provScopedTok)
+			r.Header.Set("X-Scope-Project", "alpha")
+			return r
+		}, false},
+		{"admin", func() *http.Request {
+			r := httptest.NewRequest("GET", "/", nil)
+			r.Header.Set("Authorization", "Bearer "+provAdminTok)
+			r.Header.Set("X-Actor", "human:admin")
+			return r
+		}, true},
+	} {
+		w := httptest.NewRecorder()
+		got := srv.requireOwnerPrincipal(w, c.req(), "beta")
+		if got != c.want {
+			t.Errorf("%s: requireOwnerPrincipal=%v, want %v", c.name, got, c.want)
+		}
+		if !got && (w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), "partners")) {
+			t.Errorf("%s: status=%d body=%s, want 403 with no records", c.name, w.Code, w.Body.String())
+		}
+	}
+}
+
+// TestAudienceVersionStaleAndUnknownAudience: verifying a superseded hash is 409 stale_version,
+// an audience without sharing is a 404, and a sync with a mismatched source_repo is 409.
+func TestAudienceVersionStaleAndUnknownAudience(t *testing.T) {
+	ts, h := newProvenanceServer(t)
+	client := ts.Client()
+	base := ts.URL + "/v1/projects/beta/roadmap"
+
+	publish := func(title string) string {
+		t.Helper()
+		code, body := doReq(t, client, "POST", base+"/versions/partners", provAdminTok, "human:admin", "", map[string]any{
+			"entries": []any{map[string]any{"repo_key": "k", "title": title}},
+		})
+		if code != http.StatusOK {
+			t.Fatalf("publish %s: status=%d body=%s", title, code, body)
+		}
+		return decodeJSONMap(t, body)["content_hash"].(string)
+	}
+	hashA := publish("A")
+	if _, err := h.ApproveAudienceVersion("beta", "partners", hashA, "human:admin"); err != nil {
+		t.Fatal(err)
+	}
+	hashB := publish("B")
+	if _, err := h.ApproveAudienceVersion("beta", "partners", hashB, "human:admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body := doReq(t, client, "POST", base+"/verification", provAdminTok, "human:admin", "", map[string]any{
+		"audience": "partners", "content_hash": hashA, "status": "verified",
+	})
+	if code != http.StatusConflict || !strings.Contains(string(body), "stale_version") {
+		t.Fatalf("verify superseded hash: status=%d body=%s, want 409 stale_version", code, body)
+	}
+	code, body = doReq(t, client, "POST", base+"/verification", provAdminTok, "human:admin", "", map[string]any{
+		"audience": "partners", "content_hash": hashB, "status": "verified",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("verify approved hash: status=%d body=%s", code, body)
+	}
+
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/projects/alpha/roadmap/versions/partners", provAdminTok, "human:admin", "", map[string]any{"entries": []any{}})
+	if code != http.StatusNotFound {
+		t.Fatalf("publish to project without sharing: status=%d body=%s, want 404", code, body)
+	}
+
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/sync", provAdminTok, "human:admin", "", map[string]any{
+		"entries": []any{}, "source_repo": "   ",
+	})
+	if code != http.StatusConflict || !strings.Contains(string(body), "roadmap_source_mismatch") {
+		t.Fatalf("whitespace source_repo sync: status=%d body=%s, want 409", code, body)
+	}
+}
+
+// TestRefreshMatchingCallerWithoutDiscovery: a non-owner whose first matching audience is the named
+// audience may refresh it even when project:discover is forbidden to it; other audiences stay 404.
+func TestRefreshMatchingCallerWithoutDiscovery(t *testing.T) {
+	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n  - name: fast\n    principals: [hub:fast]\n    maintainer_updates: true\n"
+	pol := model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "forbid", Actions: []string{"project:discover"}, Principals: []string{"bridge:partner"}}}}
+	ts, _ := newProvenanceServerWith(t, pol, partnerSharing)
+	client := ts.Client()
+	code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/versions/partners/refresh", provPartnerTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("matching refresh without discovery: status=%d body=%s, want 200", code, body)
+	}
+	code, body = doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/versions/fast/refresh", provPartnerTok, "", "", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("non-first audience refresh: status=%d body=%s, want 404", code, body)
+	}
+}
+
+// TestIdenticalPendingPublishKeepsApprovalURL: an identical pending publish still returns the
+// approval_url, so a retry after a lost response can recover the approval link.
+func TestIdenticalPendingPublishKeepsApprovalURL(t *testing.T) {
+	ts, _ := newProvenanceServer(t)
+	client := ts.Client()
+	payload := map[string]any{"entries": []any{map[string]any{"repo_key": "k", "title": "same"}}}
+	url := ts.URL + "/v1/projects/beta/roadmap/versions/partners"
+	for i := 0; i < 2; i++ {
+		code, body := doReq(t, client, "POST", url, provAdminTok, "human:admin", "", payload)
+		if code != http.StatusOK {
+			t.Fatalf("publish %d: status=%d body=%s", i, code, body)
+		}
+		m := decodeJSONMap(t, body)
+		if m["pending"] != true || m["approval_url"] != "/projects/beta/roadmap#audience-partners" {
+			t.Fatalf("publish %d: pending=%v approval_url=%v, want pending with approval URL", i, m["pending"], m["approval_url"])
+		}
+	}
+}

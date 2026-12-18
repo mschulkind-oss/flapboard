@@ -250,6 +250,17 @@ func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadm
 		return SyncRoadmapResult{}, err
 	}
 
+	// A sync that names a source repository must match the effective roadmap source. A sync
+	// without source_repo skips this check. A refused sync writes nothing.
+	var sharing *model.SharingConfig
+	if snap.SourceRepo != "" {
+		sharing, err = h.checkRoadmapSource(project, proj, snap.SourceRepo)
+		if err != nil {
+			return SyncRoadmapResult{}, err
+		}
+		snap.SourceRepo = model.NormalizeRepoRef(snap.SourceRepo)
+	}
+
 	now := snap.SyncedAt
 	if now.IsZero() {
 		now = time.Now().UTC().Truncate(time.Second)
@@ -293,6 +304,19 @@ func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadm
 			NoOp:        true,
 			SyncedAt:    prevSynced,
 		}, nil
+	}
+
+	// Review causes are written before the snapshot, so a failed write leaves at most a spurious
+	// review request that the retry re-adds idempotently.
+	// Legacy syncs without source_repo track review too. An unparseable sharing.yaml names no
+	// audiences, so it adds no causes and the sync is still accepted.
+	if sharing == nil {
+		if loaded, err := h.ProjectSharing(project); err == nil {
+			sharing = loaded
+		}
+	}
+	if err := h.addSourceChangedCauses(project, sharing, now); err != nil {
+		return SyncRoadmapResult{}, err
 	}
 
 	var prevEntries []model.RoadmapEntry
@@ -990,4 +1014,338 @@ func (h *Hub) PublishCharter(project string, in PublishCharterInput) (model.Char
 		return model.Charter{}, false, err
 	}
 	return c, false, nil
+}
+
+// ErrRoadmapSourceMismatch refuses a sync whose source_repo is not the effective roadmap source.
+var ErrRoadmapSourceMismatch = errors.New("roadmap_source_mismatch")
+
+// ErrAudienceInvalid refuses a publish to an audience whose configuration is malformed.
+var ErrAudienceInvalid = errors.New("audience_invalid")
+
+// ErrInvalidVerification refuses a verification with an unknown status or a misplaced reason.
+var ErrInvalidVerification = errors.New("invalid verification")
+
+// checkRoadmapSource resolves the effective roadmap source and requires sourceRepo to match it.
+// An unparseable sharing.yaml, an invalid roadmap_source, or no effective source all refuse.
+func (h *Hub) checkRoadmapSource(project string, proj model.Project, sourceRepo string) (*model.SharingConfig, error) {
+	sharing, err := h.ProjectSharing(project)
+	if err != nil {
+		return nil, ErrRoadmapSourceMismatch
+	}
+	source, invalid := sharing.EffectiveRoadmapSource(proj.Repo)
+	if invalid || source == "" || model.NormalizeRepoRef(sourceRepo) != source {
+		return nil, ErrRoadmapSourceMismatch
+	}
+	return sharing, nil
+}
+
+// validAudience reports whether the audience entry named name is servable: a valid, unique name
+// with at least one principal selector.
+func validAudience(sharing *model.SharingConfig, name string) (model.RoadmapAudience, bool) {
+	if sharing == nil || !model.ValidAudienceName(name) {
+		return model.RoadmapAudience{}, false
+	}
+	found := false
+	var out model.RoadmapAudience
+	for _, a := range sharing.RoadmapAudiences {
+		if a.Name != name {
+			continue
+		}
+		if found {
+			return model.RoadmapAudience{}, false
+		}
+		found, out = true, a
+	}
+	if !found || len(out.Principals) == 0 {
+		return model.RoadmapAudience{}, false
+	}
+	return out, true
+}
+
+// addSourceChangedCauses adds source_changed to review.json of every valid audience that has an
+// approved version.
+func (h *Hub) addSourceChangedCauses(project string, sharing *model.SharingConfig, now time.Time) error {
+	if sharing == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	for _, a := range sharing.RoadmapAudiences {
+		if seen[a.Name] {
+			continue
+		}
+		seen[a.Name] = true
+		if _, ok := validAudience(sharing, a.Name); !ok {
+			continue
+		}
+		recs, err := h.store.LoadAudienceRecords(project, a.Name)
+		if err != nil {
+			return err
+		}
+		if recs.Approved == nil {
+			continue
+		}
+		if _, err := h.store.AddAudienceReviewCause(project, a.Name, model.ReviewCauseSourceChanged, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RoadmapEntriesHash returns the content hash of entries. An empty publication hashes like any
+// other, so an empty version can still be approved.
+func (h *Hub) RoadmapEntriesHash(entries []model.RoadmapEntry) (string, error) {
+	if len(entries) == 0 {
+		return "", nil
+	}
+	return computeSnapshotHash(entries)
+}
+
+// entriesOrEmpty normalizes nil to an empty slice so an empty publication hashes like a list.
+func entriesOrEmpty(entries []model.RoadmapEntry) []model.RoadmapEntry {
+	if entries == nil {
+		return []model.RoadmapEntry{}
+	}
+	return entries
+}
+
+// PublishAudienceResult reports the outcome of PublishAudienceVersion.
+type PublishAudienceResult struct {
+	Project     string    `json:"project"`
+	Audience    string    `json:"audience"`
+	ContentHash string    `json:"content_hash"`
+	PublishedAt time.Time `json:"published_at"`
+	NoOp        bool      `json:"no_op"`
+	Pending     bool      `json:"pending"`
+	Approved    bool      `json:"approved"`
+	ApprovalURL string    `json:"approval_url,omitempty"`
+	Warnings    []string  `json:"warnings,omitempty"`
+}
+
+// PublishAudienceVersion writes a roadmap version for one audience. It is pending until approved,
+// unless the audience has maintainer_updates, in which case it is approved at once.
+func (h *Hub) PublishAudienceVersion(project, audience string, snap model.RoadmapSnapshot, publishedBy string) (PublishAudienceResult, error) {
+	if _, err := h.store.GetProject(project); err != nil {
+		return PublishAudienceResult{}, err
+	}
+	sharing, err := h.ProjectSharing(project)
+	if err != nil {
+		return PublishAudienceResult{}, err
+	}
+	aud, ok := validAudience(sharing, audience)
+	if !ok {
+		if sharing != nil {
+			for _, a := range sharing.RoadmapAudiences {
+				if a.Name == audience {
+					return PublishAudienceResult{}, ErrAudienceInvalid
+				}
+			}
+		}
+		return PublishAudienceResult{}, store.ErrNotFound
+	}
+	h.roadmapMu.Lock()
+	defer h.roadmapMu.Unlock()
+
+	entries, warnings := model.AssignRoadmapRepoKeys(snap.Entries)
+	// A publication always gets a non-empty content hash, even when empty, so it stays addressable
+	// for approval and verification. RoadmapEntriesHash keeps its "" contract for empty entries.
+	hash, err := computeSnapshotHash(entriesOrEmpty(entries))
+	if err != nil {
+		return PublishAudienceResult{}, fmt.Errorf("hash audience version: %w", err)
+	}
+	publishedAt := time.Now().UTC().Truncate(time.Second)
+	for i := range entries {
+		entries[i].SyncedAt = publishedAt
+	}
+	sourceHash, _, err := h.index.GetSnapshotHash(project, "roadmap")
+	if err != nil {
+		sourceHash = ""
+	}
+	sourceRepo := model.NormalizeRepoRef(snap.SourceRepo)
+	version := model.AudienceVersion{
+		Snapshot: model.RoadmapSnapshot{
+			Project:        project,
+			ContentHash:    hash,
+			SyncedAt:       publishedAt,
+			Entries:        entries,
+			Warnings:       warnings,
+			SourceRepo:     sourceRepo,
+			SourceRevision: strings.TrimSpace(snap.SourceRevision),
+		},
+		Publication: model.AudiencePublication{
+			ContentHash:       hash,
+			PublishedAt:       publishedAt,
+			PublishedBy:       publishedBy,
+			SourceRepo:        sourceRepo,
+			SourceRevision:    strings.TrimSpace(snap.SourceRevision),
+			SourceContentHash: sourceHash,
+		},
+	}
+	recs, err := h.store.LoadAudienceRecords(project, audience)
+	if err != nil {
+		return PublishAudienceResult{}, err
+	}
+	replaced := recs.Pending
+	if aud.MaintainerUpdates {
+		replaced = recs.Approved
+	}
+	if replaced != nil && replaced.Publication.ContentHash == hash {
+		// An identical publication keeps its record, but it still answers the queued review.
+		if err := h.store.ClearAudienceReview(project, audience); err != nil {
+			return PublishAudienceResult{}, err
+		}
+		res := PublishAudienceResult{Project: project, Audience: audience, ContentHash: hash, PublishedAt: replaced.Publication.PublishedAt, NoOp: true, Pending: !aud.MaintainerUpdates, Approved: aud.MaintainerUpdates, Warnings: warnings}
+		if !aud.MaintainerUpdates {
+			res.ApprovalURL = "/projects/" + project + "/roadmap#audience-" + audience
+		}
+		return res, nil
+	}
+
+	res := PublishAudienceResult{Project: project, Audience: audience, ContentHash: hash, PublishedAt: publishedAt, Warnings: warnings}
+	if aud.MaintainerUpdates {
+		version.Approval = &model.AudienceApproval{
+			ContentHash: hash,
+			ApprovedAt:  publishedAt,
+			ApprovedBy:  publishedBy,
+			Basis:       model.ApprovalBasisMaintainerUpdates,
+		}
+		if err := h.store.SaveApprovedAudienceVersion(project, audience, version); err != nil {
+			return PublishAudienceResult{}, err
+		}
+		res.Approved = true
+	} else {
+		if err := h.store.SavePendingAudienceVersion(project, audience, version); err != nil {
+			return PublishAudienceResult{}, err
+		}
+		res.Pending = true
+		res.ApprovalURL = "/projects/" + project + "/roadmap#audience-" + audience
+	}
+	if err := h.store.ClearAudienceReview(project, audience); err != nil {
+		return PublishAudienceResult{}, err
+	}
+	return res, nil
+}
+
+// ApproveAudienceVersion approves the pending version whose hash is contentHash, with basis human.
+func (h *Hub) ApproveAudienceVersion(project, audience, contentHash, approvedBy string) (model.AudienceVersion, error) {
+	return h.store.ApproveAudienceVersion(project, audience, contentHash, model.AudienceApproval{
+		ApprovedAt: time.Now().UTC().Truncate(time.Second),
+		ApprovedBy: approvedBy,
+		Basis:      model.ApprovalBasisHuman,
+	})
+}
+
+// RecordRoadmapVerification records a verification result. An empty audience writes the source
+// record. The hub stamps verified_at and never writes publication fields.
+func (h *Hub) RecordRoadmapVerification(project, audience, contentHash, status, reason string) (model.RoadmapVerificationRecord, error) {
+	switch status {
+	case model.VerificationVerified:
+		if reason != "" {
+			return model.RoadmapVerificationRecord{}, fmt.Errorf("%w: reason is only valid with failed", ErrInvalidVerification)
+		}
+	case model.VerificationFailed:
+	default:
+		return model.RoadmapVerificationRecord{}, fmt.Errorf("%w: status must be verified or failed", ErrInvalidVerification)
+	}
+	if audience != "" && !model.ValidAudienceName(audience) {
+		return model.RoadmapVerificationRecord{}, fmt.Errorf("%w: invalid audience name", ErrInvalidVerification)
+	}
+	if _, err := h.store.GetProject(project); err != nil {
+		return model.RoadmapVerificationRecord{}, err
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	rec := model.RoadmapVerificationRecord{Status: status, VerifiedAt: &now, ContentHash: contentHash}
+	if status == model.VerificationFailed {
+		rec.Reason = reason
+	}
+	if audience == "" {
+		if err := h.store.SaveSourceVerification(project, rec); err != nil {
+			return model.RoadmapVerificationRecord{}, err
+		}
+		return rec, nil
+	}
+	if err := h.store.RecordAudienceVerification(project, audience, rec); err != nil {
+		return model.RoadmapVerificationRecord{}, err
+	}
+	return rec, nil
+}
+
+// RequestAudienceRefresh adds refresh_requested to review.json for a configured audience.
+func (h *Hub) RequestAudienceRefresh(project, audience string) error {
+	sharing, err := h.ProjectSharing(project)
+	if err != nil {
+		return err
+	}
+	if _, ok := validAudience(sharing, audience); !ok {
+		return store.ErrNotFound
+	}
+	_, err = h.store.AddAudienceReviewCause(project, audience, model.ReviewCauseRefreshRequested, time.Now().UTC())
+	return err
+}
+
+// AudienceVersionStatus is one audience's records in the owner listing.
+type AudienceVersionStatus struct {
+	Name              string                           `json:"name"`
+	Principals        []string                         `json:"principals"`
+	MaintainerUpdates bool                             `json:"maintainer_updates"`
+	Pending           *model.AudienceVersion           `json:"pending,omitempty"`
+	Approved          *model.AudienceVersion           `json:"approved,omitempty"`
+	Verification      *model.RoadmapVerificationRecord `json:"verification,omitempty"`
+	Review            *model.RoadmapReview             `json:"review,omitempty"`
+	Superseded        bool                             `json:"superseded"`
+}
+
+// AudienceVersionListing is the owner's view of every audience's records and the source.
+type AudienceVersionListing struct {
+	Project              string                           `json:"project"`
+	Repositories         []string                         `json:"repositories"`
+	RoadmapSource        string                           `json:"roadmap_source,omitempty"`
+	RoadmapSourceInvalid bool                             `json:"roadmap_source_invalid"`
+	SharingErrors        []string                         `json:"sharing_errors,omitempty"`
+	AudienceErrors       []string                         `json:"audience_errors,omitempty"`
+	Audiences            []AudienceVersionStatus          `json:"audiences"`
+	SourceVerification   *model.RoadmapVerificationRecord `json:"source_verification,omitempty"`
+	SharingParsed        bool                             `json:"-"`
+	Sharing              *model.SharingConfig             `json:"-"`
+}
+
+// AudienceVersionListing returns the owner listing for project. An unparseable sharing.yaml is
+// reported in SharingErrors and leaves SharingParsed false.
+func (h *Hub) AudienceVersionListing(project string) (AudienceVersionListing, error) {
+	proj, err := h.store.GetProject(project)
+	if err != nil {
+		return AudienceVersionListing{}, err
+	}
+	out := AudienceVersionListing{Project: project, Audiences: []AudienceVersionStatus{}}
+	sharing, err := h.ProjectSharing(project)
+	if err != nil {
+		out.SharingErrors = []string{err.Error()}
+	} else {
+		out.SharingParsed = true
+		out.Sharing = sharing
+		out.AudienceErrors = sharing.AudienceErrors()
+	}
+	out.Repositories = sharing.EffectiveRepositories(proj.Repo)
+	source, invalid := sharing.EffectiveRoadmapSource(proj.Repo)
+	out.RoadmapSource, out.RoadmapSourceInvalid = source, invalid
+	if rec, err := h.store.LoadSourceVerification(project); err == nil {
+		out.SourceVerification = rec
+	}
+	if sharing == nil {
+		return out, nil
+	}
+	for _, a := range sharing.RoadmapAudiences {
+		st := AudienceVersionStatus{Name: a.Name, Principals: a.Principals, MaintainerUpdates: a.MaintainerUpdates}
+		if model.ValidAudienceName(a.Name) {
+			recs, err := h.store.LoadAudienceRecords(project, a.Name)
+			if err != nil {
+				return AudienceVersionListing{}, err
+			}
+			st.Pending, st.Approved, st.Verification, st.Review = recs.Pending, recs.Approved, recs.Verification, recs.Review
+			if st.Verification != nil && (st.Approved == nil || st.Approved.Approval == nil || st.Approved.Approval.ContentHash != st.Verification.ContentHash) {
+				st.Superseded = true
+			}
+		}
+		out.Audiences = append(out.Audiences, st)
+	}
+	return out, nil
 }

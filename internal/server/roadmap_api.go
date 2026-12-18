@@ -89,6 +89,16 @@ func writeSyncError(w http.ResponseWriter, err error) {
 		writeNotFoundItem(w)
 	case errors.Is(err, store.ErrSnapshotTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "snapshot payload exceeds 1 MiB limit")
+	case errors.Is(err, hub.ErrRoadmapSourceMismatch):
+		writeError(w, http.StatusConflict, "roadmap_source_mismatch", "source_repo does not match the effective roadmap source")
+	case errors.Is(err, hub.ErrAudienceInvalid):
+		writeError(w, http.StatusConflict, "audience_invalid", "audience configuration is invalid")
+	case errors.Is(err, store.ErrStaleVersion):
+		writeError(w, http.StatusConflict, "stale_version", "version is no longer current")
+	case errors.Is(err, store.ErrNoApprovedVersion):
+		writeError(w, http.StatusConflict, "no_approved_version", "audience has no approved version")
+	case errors.Is(err, hub.ErrInvalidVerification):
+		writeError(w, http.StatusBadRequest, "invalid_verification", err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, "sync_failed", err.Error())
 	}
@@ -346,4 +356,138 @@ func (s *Server) handlePublishCharter(w http.ResponseWriter, r *http.Request) {
 		"published_at": c.PublishedAt,
 		"no_op":        noOp,
 	})
+}
+
+// requireOwnerPrincipal allows only owner principals of slug. Anyone else gets 403 with no records.
+func (s *Server) requireOwnerPrincipal(w http.ResponseWriter, r *http.Request, slug string) bool {
+	if !policy.IsOwnerPrincipal(s.principalFromRequest(r), slug) {
+		writeError(w, http.StatusForbidden, "forbidden", "owner principal required")
+		return false
+	}
+	return true
+}
+
+// handleListAudienceVersions serves GET /v1/projects/{slug}/roadmap/versions for owners only.
+func (s *Server) handleListAudienceVersions(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	if !s.authorizeSync(w, r, slug, policy.ActionRoadmapSync) || !s.requireOwnerPrincipal(w, r, slug) {
+		return
+	}
+	listing, err := s.hub.AudienceVersionListing(slug)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	g := s.newReadGateForRequest(r)
+	uncovered := []string{}
+	rollbackReady := listing.SharingParsed
+	for _, a := range listing.Audiences {
+		if len(a.Principals) == 0 {
+			continue
+		}
+		if !g.eng.AudienceForbidCovered(slug, a.Principals) {
+			uncovered = append(uncovered, a.Name)
+			rollbackReady = false
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project":                slug,
+		"repositories":           listing.Repositories,
+		"roadmap_source":         listing.RoadmapSource,
+		"roadmap_source_invalid": listing.RoadmapSourceInvalid,
+		"sharing_errors":         listing.SharingErrors,
+		"audience_errors":        listing.AudienceErrors,
+		"audiences":              listing.Audiences,
+		"source_verification":    listing.SourceVerification,
+		"rollback_ready":         rollbackReady,
+		"rollback_uncovered":     uncovered,
+	})
+}
+
+// handlePublishAudienceVersion serves POST /v1/projects/{slug}/roadmap/versions/{audience}.
+func (s *Server) handlePublishAudienceVersion(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	if !s.authorizeSync(w, r, slug, policy.ActionRoadmapSync) || !s.requireOwnerPrincipal(w, r, slug) {
+		return
+	}
+	var snap model.RoadmapSnapshot
+	if !decodeSnapshotBody(w, r, &snap) {
+		return
+	}
+	res, err := s.hub.PublishAudienceVersion(slug, r.PathValue("audience"), snap, s.principalFromRequest(r).ID)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleRefreshAudienceVersion serves POST .../roadmap/versions/{audience}/refresh. Owners may
+// refresh any audience; any other caller only its first matching audience. Everything else gets 404.
+func (s *Server) handleRefreshAudienceVersion(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	audience := r.PathValue("audience")
+	g := s.newReadGateForRequest(r)
+	if g.loadErr {
+		writeNotFoundItem(w)
+		return
+	}
+	sharing, err := s.hub.ProjectSharing(slug)
+	if err != nil || sharing == nil {
+		writeNotFoundItem(w)
+		return
+	}
+	p := s.principalFromRequest(r)
+	if !policy.IsOwnerPrincipal(p, slug) {
+		if (p.ScopeProject != "" && p.ScopeProject != slug) || (len(p.Projects) > 0 && !slices.Contains(p.Projects, slug)) {
+			writeNotFoundItem(w)
+			return
+		}
+		first := ""
+		for _, a := range sharing.RoadmapAudiences {
+			if g.eng.PrincipalMatchesSelectors(p, slug, a.Principals) {
+				first = a.Name
+				break
+			}
+		}
+		if first == "" || first != audience {
+			writeNotFoundItem(w)
+			return
+		}
+	}
+	if err := s.hub.RequestAudienceRefresh(slug, audience); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeNotFoundItem(w)
+			return
+		}
+		writeSyncError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"project": slug, "audience": audience, "refresh_requested": true})
+}
+
+type recordVerificationReq struct {
+	Audience    string `json:"audience,omitempty"`
+	ContentHash string `json:"content_hash,omitempty"`
+	Status      string `json:"status"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// handleRecordRoadmapVerification serves POST /v1/projects/{slug}/roadmap/verification. It never
+// writes publication fields.
+func (s *Server) handleRecordRoadmapVerification(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	if !s.authorizeSync(w, r, slug, policy.ActionRoadmapSync) || !s.requireOwnerPrincipal(w, r, slug) {
+		return
+	}
+	var req recordVerificationReq
+	if !decodeSnapshotBody(w, r, &req) {
+		return
+	}
+	rec, err := s.hub.RecordRoadmapVerification(slug, req.Audience, req.ContentHash, req.Status, req.Reason)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
 }

@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -1760,5 +1761,305 @@ func TestPublishCharterRefusalSentinels(t *testing.T) {
 	again, noOp, err := h.PublishCharter("alpha", PublishCharterInput{Title: "a", Body: "b", SourceRevision: "r2"})
 	if err != nil || !noOp || again.PublishedAt != first.PublishedAt {
 		t.Fatalf("republish noOp=%v err=%v, want stored charter no-op", noOp, err)
+	}
+}
+
+// writeProjectSharing writes sharing.yaml for project directly, as the hub administrator would.
+func writeProjectSharing(t *testing.T, st *store.MarkdownStore, project, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(st.Root(), project, store.SharingFileName), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const provenanceSharing = `repositories: [acme/beta]
+roadmap_source: acme/beta
+roadmap_audiences:
+  - name: partners
+    principals: [hub:partner]
+  - name: fast
+    principals: [hub:fast]
+    maintainer_updates: true
+`
+
+// TestSyncSourceCheckAppliesOnlyWithSourceRepo: a sync that sends source_repo must match the
+// effective source and a refusal writes nothing; a legacy sync without source_repo is accepted.
+func TestSyncSourceCheckAppliesOnlyWithSourceRepo(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", provenanceSharing)
+	entry := []model.RoadmapEntry{{RepoKey: "k1", Title: "one"}}
+	snapPath := filepath.Join(st.Root(), "beta", "snapshots", "roadmap.json")
+
+	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: entry, SourceRepo: "acme/beta"}); err != nil {
+		t.Fatalf("matching source sync: %v", err)
+	}
+	before, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{"   ", "acme/other", "acme/beta/x"} {
+		next := []model.RoadmapEntry{{RepoKey: "k2", Title: "two " + src}}
+		_, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: next, SourceRepo: src})
+		if !errors.Is(err, ErrRoadmapSourceMismatch) {
+			t.Fatalf("source %q: err = %v, want ErrRoadmapSourceMismatch", src, err)
+		}
+		if after, _ := os.ReadFile(snapPath); !bytes.Equal(before, after) {
+			t.Fatalf("refused sync %q changed roadmap.json", src)
+		}
+	}
+	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k3", Title: "legacy"}}}); err != nil {
+		t.Fatalf("legacy sync without source_repo: %v", err)
+	}
+
+	// A project with no effective source refuses any source_repo, including whitespace.
+	for _, src := range []string{"acme/alpha", "   "} {
+		_, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: entry, SourceRepo: src})
+		if !errors.Is(err, ErrRoadmapSourceMismatch) {
+			t.Fatalf("alpha source %q: err = %v, want ErrRoadmapSourceMismatch", src, err)
+		}
+	}
+}
+
+// TestSyncRevisionOnlyChangeIsNoOp: identical entries with a new source_revision are a no-op and
+// leave roadmap.json byte-identical, because the revision is excluded from the content hash.
+func TestSyncRevisionOnlyChangeIsNoOp(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", provenanceSharing)
+	snapPath := filepath.Join(st.Root(), "beta", "snapshots", "roadmap.json")
+	entries := func() []model.RoadmapEntry {
+		return []model.RoadmapEntry{{RepoKey: "k1", Title: "one"}}
+	}
+	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: entries(), SourceRepo: "acme/beta", SourceRevision: "r1"}); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	before, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: entries(), SourceRepo: "acme/beta", SourceRevision: "r2"})
+	if err != nil {
+		t.Fatalf("revision-only sync: %v", err)
+	}
+	if !res.NoOp {
+		t.Fatalf("revision-only sync NoOp = false, want true: %+v", res)
+	}
+	after, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("revision-only sync changed roadmap.json")
+	}
+}
+
+// TestSyncLegacyWithInvalidRoadmapSourceAccepted: an invalid roadmap_source refuses source-bearing
+// syncs only; a legacy sync is accepted as today.
+func TestSyncLegacyWithInvalidRoadmapSourceAccepted(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "alpha", "roadmap_source: not-a-repo\n")
+	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "a", Title: "a"}}}); err != nil {
+		t.Fatalf("legacy sync on invalid roadmap_source: %v", err)
+	}
+}
+
+// TestPublishWithoutSharingIsNotFound: publishing with no sharing.yaml returns not-found, not a panic.
+func TestPublishWithoutSharingIsNotFound(t *testing.T) {
+	h, _, _ := newTestRoadmapHub(t)
+	_, err := h.PublishAudienceVersion("alpha", "partners", model.RoadmapSnapshot{}, "human:admin")
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("publish without sharing: err = %v, want store.ErrNotFound", err)
+	}
+}
+
+// TestEmptyAudienceVersionCanBeApproved: an empty publication hashes like any other and approves.
+func TestEmptyAudienceVersionCanBeApproved(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", provenanceSharing)
+
+	pending, err := h.PublishAudienceVersion("beta", "partners", model.RoadmapSnapshot{}, "human:admin")
+	if err != nil {
+		t.Fatalf("manual empty publish: %v", err)
+	}
+	if !pending.Pending || pending.ContentHash == "" {
+		t.Fatalf("empty manual publish = %+v, want pending with a hash", pending)
+	}
+	if _, err := h.ApproveAudienceVersion("beta", "partners", pending.ContentHash, "human:admin"); err != nil {
+		t.Fatalf("approve empty pending version: %v", err)
+	}
+
+	auto, err := h.PublishAudienceVersion("beta", "fast", model.RoadmapSnapshot{SourceRepo: "acme/beta"}, "human:admin")
+	if err != nil {
+		t.Fatalf("maintainer empty publish: %v", err)
+	}
+	if !auto.Approved || auto.ContentHash == "" {
+		t.Fatalf("maintainer empty publish = %+v, want approved with a hash", auto)
+	}
+}
+
+// TestVerificationKeepsPublicationHistory: verification never rewrites publication files, and a
+// result for an approved hash other than the current one is stale.
+func TestVerificationKeepsPublicationHistory(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", provenanceSharing)
+	entries := func(title string) model.RoadmapSnapshot {
+		return model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: title}}}
+	}
+	a, err := h.PublishAudienceVersion("beta", "partners", entries("A"), "human:admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ApproveAudienceVersion("beta", "partners", a.ContentHash, "human:admin"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := h.PublishAudienceVersion("beta", "partners", entries("B"), "human:other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ApproveAudienceVersion("beta", "partners", b.ContentHash, "human:admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := filepath.Join(st.Root(), "beta", "snapshots", "audiences", "partners")
+	files := []string{"pending.json", "approved.json"}
+	read := func() map[string][]byte {
+		out := map[string][]byte{}
+		for _, f := range files {
+			data, err := os.ReadFile(filepath.Join(dir, f))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			out[f] = data
+		}
+		return out
+	}
+	before := read()
+
+	if _, err := h.RecordRoadmapVerification("beta", "partners", a.ContentHash, model.VerificationVerified, ""); !errors.Is(err, store.ErrStaleVersion) {
+		t.Fatalf("verify superseded hash: err = %v, want store.ErrStaleVersion", err)
+	}
+	if _, err := h.RecordRoadmapVerification("beta", "partners", b.ContentHash, model.VerificationVerified, "reason"); !errors.Is(err, ErrInvalidVerification) {
+		t.Fatalf("verified with reason: err = %v, want ErrInvalidVerification", err)
+	}
+	rec, err := h.RecordRoadmapVerification("beta", "partners", b.ContentHash, model.VerificationFailed, "tests red")
+	if err != nil || rec.Status != model.VerificationFailed {
+		t.Fatalf("verify approved hash: rec=%+v err=%v", rec, err)
+	}
+	after := read()
+	for _, f := range files {
+		if !bytes.Equal(before[f], after[f]) {
+			t.Fatalf("verification rewrote %s", f)
+		}
+	}
+}
+
+// TestSourceSyncCoalescesReviewCauses: source-changed syncs add one cause to an approved audience,
+// and a publish clears the review record.
+func TestSourceSyncCoalescesReviewCauses(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", provenanceSharing)
+	pub, err := h.PublishAudienceVersion("beta", "partners", model.RoadmapSnapshot{}, "human:admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ApproveAudienceVersion("beta", "partners", pub.ContentHash, "human:admin"); err != nil {
+		t.Fatal(err)
+	}
+	for _, title := range []string{"one", "two"} {
+		if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: title}}, SourceRepo: "acme/beta"}); err != nil {
+			t.Fatalf("sync %s: %v", title, err)
+		}
+	}
+	recs, err := st.LoadAudienceRecords("beta", "partners")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recs.Review == nil || len(recs.Review.Causes) != 1 || recs.Review.Causes[0] != model.ReviewCauseSourceChanged {
+		t.Fatalf("review after two source syncs = %+v, want one source_changed cause", recs.Review)
+	}
+	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: "three"}}}); err != nil {
+		t.Fatal(err)
+	}
+	recs, _ = st.LoadAudienceRecords("beta", "partners")
+	if recs.Review == nil || len(recs.Review.Causes) != 1 {
+		t.Fatalf("legacy sync changed review = %+v, want the same single cause", recs.Review)
+	}
+	if _, err := h.PublishAudienceVersion("beta", "partners", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: "four"}}}, "human:admin"); err != nil {
+		t.Fatal(err)
+	}
+	recs, _ = st.LoadAudienceRecords("beta", "partners")
+	if recs.Review != nil {
+		t.Fatalf("publish left review %+v", recs.Review)
+	}
+}
+
+// TestRoadmapEntriesHashEmptyContract: empty entries hash to "" and non-empty entries to the
+// snapshot hash.
+func TestRoadmapEntriesHashEmptyContract(t *testing.T) {
+	h, _, _ := newTestRoadmapHub(t)
+	for _, entries := range [][]model.RoadmapEntry{nil, {}} {
+		got, err := h.RoadmapEntriesHash(entries)
+		if err != nil || got != "" {
+			t.Fatalf("RoadmapEntriesHash(%v) = %q, %v; want \"\"", entries, got, err)
+		}
+	}
+	entries := []model.RoadmapEntry{{RepoKey: "k", Title: "one"}}
+	got, err := h.RoadmapEntriesHash(entries)
+	want, _ := computeSnapshotHash(entries)
+	if err != nil || got == "" || got != want {
+		t.Fatalf("RoadmapEntriesHash(one) = %q, %v; want %q", got, err, want)
+	}
+}
+
+// TestIdenticalPublishClearsReviewAndKeepsPublishedAt: an unchanged publish is a no-op that still
+// clears review.json and reports the unchanged record's published_at.
+func TestIdenticalPublishClearsReviewAndKeepsPublishedAt(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", provenanceSharing)
+	first, err := h.PublishAudienceVersion("beta", "partners", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: "one"}}}, "human:admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ApproveAudienceVersion("beta", "partners", first.ContentHash, "human:admin"); err != nil {
+		t.Fatal(err)
+	}
+	// Re-publishing approved content leaves an identical pending version that the next identical
+	// publish is a no-op against.
+	repub, err := h.PublishAudienceVersion("beta", "partners", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: "one"}}}, "human:admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: "two"}}, SourceRepo: "acme/beta"}); err != nil {
+		t.Fatal(err)
+	}
+	if recs, _ := st.LoadAudienceRecords("beta", "partners"); recs.Review == nil {
+		t.Fatal("source sync queued no review")
+	}
+	time.Sleep(1100 * time.Millisecond)
+	again, err := h.PublishAudienceVersion("beta", "partners", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: "one"}}}, "human:admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.NoOp || again.ContentHash != first.ContentHash {
+		t.Fatalf("identical publish = %+v, want no-op with hash %s", again, first.ContentHash)
+	}
+	if !again.PublishedAt.Equal(repub.PublishedAt) {
+		t.Fatalf("no-op published_at = %v, want unchanged %v", again.PublishedAt, repub.PublishedAt)
+	}
+	if recs, _ := st.LoadAudienceRecords("beta", "partners"); recs.Review != nil {
+		t.Fatalf("identical publish left review %+v", recs.Review)
+	}
+}
+
+// TestPublishConfiguredMalformedAudienceIsInvalid: a configured audience with a malformed name is
+// audience_invalid, while an unconfigured name is not found.
+func TestPublishConfiguredMalformedAudienceIsInvalid(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", "roadmap_audiences:\n  - name: Bad Name\n    principals: [hub:x]\n")
+	snap := model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: "t"}}}
+	if _, err := h.PublishAudienceVersion("beta", "Bad Name", snap, "human:admin"); !errors.Is(err, ErrAudienceInvalid) {
+		t.Fatalf("configured malformed audience: err = %v, want ErrAudienceInvalid", err)
+	}
+	if _, err := h.PublishAudienceVersion("beta", "unknown", snap, "human:admin"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unconfigured audience: err = %v, want store.ErrNotFound", err)
 	}
 }
