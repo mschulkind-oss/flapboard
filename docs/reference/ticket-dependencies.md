@@ -104,10 +104,12 @@ Reindex keeps legacy loops as inspectable rows:
 
 ## Store scans
 
-- The store's resolver includes only ticket directories whose `ticket.md` passes `os.Stat`, matching `LoadAll`. Empty or orphan directories are never resolvable.
-- Sequence allocation still counts every directory name and reads reservations independently of the dependency graph.
-- Moves, creates with no outgoing links, and updates with no dependency changes never build the dependency graph. They skip unreadable `ticket.md` files during reservation scans.
-- Checked dependency writes (creates with outgoing links and updates with dependency adds or removes) build the graph under the store mutex. They fail closed on any `ticket.md` that cannot be decoded.
+- **Resolver membership.** The TG-D9 dependency graph (`loadDependencyGraphLocked`, used by `ResolveDependencyRef` and checked writes) matches `LoadAll`'s ticket membership. A ticket directory counts only when `os.Stat` on its `ticket.md` succeeds. Missing `ticket.md` files, and any other `os.Stat` error such as a dangling or broken symlink, are skipped. Empty and orphan directories are never resolvable.
+- **Keying.** Each statted `ticket.md` is decoded with `readTicketMarkdown` and keyed by its decoded ID, not by the directory name.
+- **Sidecars.** The dependency scan never reads `comments/` or `request.yaml`. A malformed comment or request sidecar, in any ticket, does not fail a dependency scan. Those files stay with bundle loading in `LoadAll`.
+- **Sequence allocation.** `nextSequenceLocked` counts every directory name in the target project directory that parses as a ticket ID, including empty and orphan directories. A project directory that does not exist yet contributes nothing. Reservations come from `aliases` and `depends_on` in readable `ticket.md` files across all projects. They are gathered independently of the dependency graph, and stat errors and unreadable `ticket.md` files are skipped.
+- **Unchecked paths.** Moves, creates with no outgoing links, and updates with no dependency changes never build the dependency graph. They skip unreadable `ticket.md` files during reservation scans.
+- **Checked writes and pre-lock resolution.** `CreateTicketChecked` (creates with outgoing links), `UpdateTicketChecked` (updates with dependency adds or removes), and `ResolveDependencyRef` (called by planning before the lock) build the graph under the store mutex. They fail closed only when a statted `ticket.md` cannot be read or decoded, or when the store root or a project directory cannot be read. Missing files, `os.Stat` errors such as broken symlinks, and malformed sidecars do not fail closed. A refused or failed checked write aborts before it creates any project or ticket directory or modifies any file.
 
 ## Rollback
 
