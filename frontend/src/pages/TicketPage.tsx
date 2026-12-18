@@ -8,6 +8,7 @@ import { RelativeTime } from '../components/RelativeTime'
 import { TicketShell, type SidebarData, type ThemePref } from '../components/TicketShell'
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
 import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
+import { ProjectCardLink } from '../components/ProjectCard'
 import {
   PRActionsPanel,
   PRMetaStrip,
@@ -417,7 +418,7 @@ function RelRow({
 }
 
 /** SurveyScorecard: metrics, a segmented progress bar (honest "no data" without targets), and chips. */
-function SurveyScorecard({ view }: { view: TicketView }) {
+function SurveyScorecard({ view, projects }: { view: TicketView; projects?: ProjectDirectory }) {
   const ss = view.SurveyStatus
   if (!ss) return null
   const responded = ss.responded ?? []
@@ -479,16 +480,20 @@ function SurveyScorecard({ view }: { view: TicketView }) {
             <span className="survey-bucket-label survey-responded">Responded</span>
             <span className="survey-chips">
               {(view.SurveyRespondedChips ?? []).map((c) => (
-                <a
+                <ProjectCardLink
                   key={c.Project}
+                  slug={c.Project}
+                  projects={projects}
                   href={
                     c.CommentID ? `#${c.CommentID}` : `/?project=${encodeURIComponent(c.Project)}`
                   }
                   className="chip chip-responded"
-                  data-project-slug={c.Project}
+                  title={
+                    c.CommentID ? `Jump to ${c.Project}'s response (#${c.CommentID})` : undefined
+                  }
                 >
                   {c.Project}
-                </a>
+                </ProjectCardLink>
               ))}
             </span>
           </div>
@@ -498,14 +503,15 @@ function SurveyScorecard({ view }: { view: TicketView }) {
             <span className="survey-bucket-label survey-acked">Acked (no feedback)</span>
             <span className="survey-chips">
               {acked.map((s) => (
-                <a
+                <ProjectCardLink
                   key={s}
+                  slug={s}
+                  projects={projects}
                   href={`/?project=${encodeURIComponent(s)}`}
                   className="chip chip-acked"
-                  data-project-slug={s}
                 >
                   {s}
-                </a>
+                </ProjectCardLink>
               ))}
             </span>
           </div>
@@ -515,14 +521,15 @@ function SurveyScorecard({ view }: { view: TicketView }) {
             <span className="survey-bucket-label survey-pending">Pending</span>
             <span className="survey-chips">
               {pending.map((s) => (
-                <a
+                <ProjectCardLink
                   key={s}
+                  slug={s}
+                  projects={projects}
                   href={`/?project=${encodeURIComponent(s)}`}
                   className="chip chip-pending"
-                  data-project-slug={s}
                 >
                   {s}
-                </a>
+                </ProjectCardLink>
               ))}
             </span>
           </div>
@@ -812,7 +819,7 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
               <code>{t.project}/project.yaml</code> to sync replies back into Flapboard.
             </div>
           )}
-          <SurveyScorecard view={view} />
+          <SurveyScorecard view={view} projects={projects} />
           <Band title={`Discussion (${view.CommentCount ?? comments.length})`}>
             {isGitHub && (
               <p className="comments-note muted">

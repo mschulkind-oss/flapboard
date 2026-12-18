@@ -179,6 +179,36 @@ export const surveyView: TicketView = {
     PendingPct: 33,
   },
   SurveyRespondedChips: [{ Project: 'alpha', CommentID: 'c2' }],
+  ProjectDirectoryJSON: JSON.stringify({
+    alpha: {
+      slug: 'alpha',
+      display_name: 'Alpha Platform',
+      type: 'Concourse',
+      description: 'Shared ingestion and scheduling services.',
+      repo: 'owner/alpha',
+      topics: ['ingest', 'scheduling'],
+      open_count: 4,
+      total_count: 12,
+      board_url: '/?project=alpha',
+    },
+    beta: {
+      slug: 'beta',
+      display_name: 'Beta Siding',
+      type: 'Siding',
+      description: 'External feedback intake for the beta lane.',
+      open_count: 2,
+      total_count: 5,
+      board_url: '/?project=beta',
+    },
+    gamma: {
+      slug: 'gamma',
+      display_name: 'gamma',
+      type: 'Concourse',
+      open_count: 0,
+      total_count: 1,
+      board_url: '/?project=gamma',
+    },
+  }),
 }
 
 export const emptySurveyView: TicketView = {

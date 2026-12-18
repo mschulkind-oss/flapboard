@@ -1,0 +1,68 @@
+/* Go-parity project detail card (internal/web/static/style.css .project-card), theme-aware. */
+.project-card-link {
+  position: relative;
+  display: inline-block;
+}
+
+.project-card {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 20;
+  box-sizing: border-box;
+  min-width: 220px;
+  max-width: calc(100vw - 16px);
+  padding: 8px 10px;
+  border: 1px solid var(--border, currentColor);
+  border-radius: 6px;
+  background: var(--panel, Canvas);
+  color: var(--text, CanvasText);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.25);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+  /* Never intercept pointer events: chips stay clickable beneath the card. */
+  pointer-events: none;
+}
+
+.project-card .pc-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.project-card .pc-slug,
+.project-card .pc-actor,
+.project-card .pc-counts,
+.project-card .pc-repo {
+  color: var(--muted, currentColor);
+  opacity: 0.85;
+}
+
+.project-card .pc-type {
+  padding: 0 5px;
+  border: 1px solid var(--border, currentColor);
+  border-radius: 3px;
+  font-size: 11px;
+}
+
+.project-card .pc-desc {
+  margin-top: 4px;
+}
+
+.project-card .pc-topics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.project-card .pc-topic {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--panel-alt, Canvas);
+  border: 1px solid var(--border, currentColor);
+  font-size: 11px;
+}

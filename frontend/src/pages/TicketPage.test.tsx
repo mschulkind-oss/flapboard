@@ -849,3 +849,159 @@ describe('TicketPage relative timestamps and topic links', () => {
     expect(link).toHaveClass('topic-chip')
   })
 })
+
+describe('SurveyScorecard project detail cards', () => {
+  const directory = JSON.stringify({
+    alpha: {
+      slug: 'alpha',
+      display_name: 'Alpha Platform',
+      type: 'Concourse',
+      description: 'Shared ingestion services.',
+      repo: 'owner/alpha',
+      topics: ['ingest', 'scheduling'],
+      open_count: 4,
+      total_count: 12,
+      board_url: '/?project=alpha',
+    },
+    beta: {
+      slug: 'beta',
+      display_name: 'Beta Siding',
+      type: 'Siding',
+      open_count: 2,
+      total_count: 5,
+      board_url: '/?project=beta',
+    },
+    gamma: {
+      slug: 'gamma',
+      display_name: 'gamma',
+      type: 'Concourse',
+      open_count: 0,
+      total_count: 1,
+      board_url: '/?project=gamma',
+    },
+  })
+
+  const withChips = (
+    chips: { Project: string; CommentID: string }[],
+    ProjectDirectoryJSON: string,
+    status = { responded: ['alpha'], acked: ['beta'], pending: ['gamma'], skipped: [] },
+  ) => ({
+    ...surveyView,
+    SurveyStatus: status,
+    SurveyRespondedChips: chips,
+    ProjectDirectoryJSON,
+  })
+
+  const chip = (slug: string) => {
+    const el = document.querySelector<HTMLAnchorElement>(`a[data-project-slug="${slug}"]`)
+    if (!el) throw new Error(`no chip for ${slug}`)
+    return el
+  }
+
+  it('opens a Go-parity card on hover for responded, acked, and pending chips', () => {
+    render(<TicketDetail view={surveyView} />)
+    for (const slug of ['alpha', 'beta', 'gamma']) {
+      const a = chip(slug)
+      expect(a).not.toHaveAttribute('aria-describedby')
+      fireEvent.mouseEnter(a)
+      const card = screen.getByRole('tooltip')
+      expect(card).toHaveClass('project-card')
+      expect(a).toHaveAttribute('aria-describedby', card.id)
+      fireEvent.mouseLeave(a)
+      expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+      expect(a).not.toHaveAttribute('aria-describedby')
+    }
+  })
+
+  it('opens the card on keyboard focus and closes on blur', () => {
+    render(<TicketDetail view={surveyView} />)
+    const a = chip('beta')
+    fireEvent.focus(a)
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Beta Siding')
+    expect(a).toHaveAttribute('aria-describedby')
+    fireEvent.blur(a)
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+  })
+
+  it('renders display name, @slug, type, description, counts, repo, and topics', () => {
+    render(<TicketDetail view={surveyView} />)
+    fireEvent.mouseEnter(chip('alpha'))
+    const card = screen.getByRole('tooltip')
+    expect(within(card).getByText('Alpha Platform')).toHaveClass('pc-name')
+    expect(within(card).getByText('@alpha')).toHaveClass('pc-slug')
+    expect(within(card).getByText('Concourse')).toHaveClass('pc-type')
+    expect(within(card).getByText('Shared ingestion and scheduling services.')).toHaveClass(
+      'pc-desc',
+    )
+    expect(within(card).getByText('4 open · 12 total')).toHaveClass('pc-counts')
+    expect(within(card).getByText('owner/alpha')).toHaveClass('pc-repo')
+    expect(within(card).getByText('ingest')).toHaveClass('pc-topic')
+    expect(within(card).getByText('scheduling')).toHaveClass('pc-topic')
+  })
+
+  it('omits optional fields and falls back to slug when display_name is empty', () => {
+    render(<TicketDetail view={surveyView} />)
+    fireEvent.mouseEnter(chip('gamma'))
+    const card = screen.getByRole('tooltip')
+    expect(within(card).getByText('gamma', { selector: '.pc-name' })).toBeInTheDocument()
+    expect(card.querySelector('.pc-desc')).toBeNull()
+    expect(card.querySelector('.pc-repo')).toBeNull()
+    expect(card.querySelector('.pc-topics')).toBeNull()
+    expect(within(card).getByText('0 open · 1 total')).toBeInTheDocument()
+  })
+
+  it('dismisses on Escape for hovered and focused cards', () => {
+    render(<TicketDetail view={surveyView} />)
+    fireEvent.mouseEnter(chip('alpha'))
+    expect(screen.getByRole('tooltip')).toBeInTheDocument()
+    fireEvent.keyDown(chip('alpha'), { key: 'Escape' })
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+
+    fireEvent.focus(chip('beta'))
+    expect(screen.getByRole('tooltip')).toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+  })
+
+  it('looks up slugs case-insensitively', () => {
+    const view = withChips([], directory, {
+      responded: [],
+      acked: ['BETA'],
+      pending: [],
+      skipped: [],
+    })
+    render(<TicketDetail view={view} />)
+    fireEvent.focus(chip('BETA'))
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Beta Siding')
+  })
+
+  it('renders no card for unknown slugs, prototype keys, or malformed directories', () => {
+    const cases: [string, string][] = [
+      ['unknown slug', directory],
+      ['prototype key', directory],
+      ['empty directory', ''],
+      ['malformed JSON', '{not json'],
+    ]
+    for (const [label, json] of cases) {
+      const slug =
+        label === 'prototype key' ? 'constructor' : label === 'unknown slug' ? 'zeta' : 'alpha'
+      const view = withChips([], json, { responded: [], acked: [slug], pending: [], skipped: [] })
+      const { unmount } = render(<TicketDetail view={view} />)
+      const a = chip(slug)
+      expect(a).toHaveAttribute('href', `/?project=${slug}`)
+      fireEvent.mouseEnter(a)
+      fireEvent.focus(a)
+      expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+      expect(a).not.toHaveAttribute('aria-describedby')
+      unmount()
+    }
+  })
+
+  it('sets a #CommentID jump link href and title on responded chips', () => {
+    render(<TicketDetail view={surveyView} />)
+    const a = chip('alpha')
+    expect(a).toHaveAttribute('href', '#c2')
+    expect(a).toHaveAttribute('title', "Jump to alpha's response (#c2)")
+    expect(chip('beta')).not.toHaveAttribute('title')
+  })
+})
