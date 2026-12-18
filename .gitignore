@@ -25,5 +25,6 @@ yolo-jail.local.jsonc
 # web/dist is the embed target: only its .gitkeep stays tracked.
 node_modules/
 frontend/dist/
+frontend/storybook-static/
 web/dist/*
 !web/dist/.gitkeep
