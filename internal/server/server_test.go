@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -5782,3 +5783,271 @@ func TestVisibleEnabledSidingsUsesConfiguredDiscovery(t *testing.T) {
 }
 
 func stringPtrForTest(v string) *string { return &v }
+
+// newRequestBoundaryServer builds alpha and beta with a legacy alpha token, an alpha reporter, an alpha
+// maintainer, an alpha viewer and a participant bound only to beta. rules are the hub policy rules.
+func newRequestBoundaryServer(t *testing.T, logOut io.Writer, rules []model.PolicyRule) (*httptest.Server, *Server, *hub.Hub) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	cfg := &config.Config{
+		AllowProjects: []string{"alpha", "beta"},
+		Policy:        model.PolicyConfig{Rules: rules},
+		Tokens: []config.TokenEntry{
+			{Name: "alpha-agent", Value: "tok-alpha", Project: "alpha"},
+			{Name: "rep", Value: "tok-rep", Bindings: []model.ProjectBinding{{Project: "alpha", Role: model.RoleReporter}}},
+			{Name: "maint", Value: "tok-maint", Bindings: []model.ProjectBinding{{Project: "alpha", Role: model.RoleMaintainer}}},
+			{Name: "view", Value: "tok-view", Bindings: []model.ProjectBinding{{Project: "alpha", Role: model.RoleViewer}}},
+			{Name: "beta-only", Value: "tok-beta-only", Bindings: []model.ProjectBinding{{Project: "beta", Role: model.RoleReporter}}},
+			{Name: "beta-view", Value: "tok-beta-view", Bindings: []model.ProjectBinding{{Project: "beta", Role: model.RoleViewer}}},
+		},
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	for _, slug := range []string{"alpha", "beta"} {
+		if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: slug, Actor: "test"}); err != nil {
+			t.Fatalf("AdoptProject(%s): %v", slug, err)
+		}
+	}
+	opts := Options{}
+	if logOut != nil {
+		opts.Logger = slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	srv, err := New(h, opts)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, srv, h
+}
+
+// fileBoundaryRequest files a request on alpha through token and returns its ID.
+func fileBoundaryRequest(t *testing.T, ts *httptest.Server, token, title string) string {
+	t.Helper()
+	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", token, "", map[string]any{
+		"project": "alpha", "kind": "question", "title": title, "type": "decision",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("file request as %s = %d %v, want 201", token, code, out)
+	}
+	id, _ := out["id"].(string)
+	return id
+}
+
+// expectDenied asserts that the request is refused with a 403 policy_denied response.
+func expectDenied(t *testing.T, label string, ts *httptest.Server, method, path, token string, body any) {
+	t.Helper()
+	code, out := doBindingReq(t, ts, method, path, token, "", body)
+	if code != http.StatusForbidden || out["code"] != "policy_denied" {
+		t.Errorf("%s = %d %v, want 403 policy_denied", label, code, out)
+	}
+}
+
+// TestRequestBoundaryRefusesOtherRequesterAndNonRequestWrites: a reporter bound to alpha, with no
+// ticket:update, is refused on another requester's request for every write route, and on its own
+// request for every PATCH key outside the request fields and every comment, watcher, ack and PR route.
+func TestRequestBoundaryRefusesOtherRequesterAndNonRequestWrites(t *testing.T) {
+	ts, _, _ := newRequestBoundaryServer(t, nil, nil)
+
+	// Another requester: the maintainer filed this request, so the reporter is not its requester.
+	other := fileBoundaryRequest(t, ts, "tok-maint", "maintainer request")
+	expectDenied(t, "reporter PATCH other request title", ts, http.MethodPatch, "/v1/tickets/"+other, "tok-rep", map[string]any{"title": "hijack"})
+	// Same-project move is refused by the policy before the store is touched (the reporter is not bound to beta).
+	expectDenied(t, "reporter move other request", ts, http.MethodPost, "/v1/tickets/"+other+"/move", "tok-rep", map[string]any{"project": "alpha"})
+
+	// Own request: the reporter is the requester, so request fields pass but nothing else does.
+	own := fileBoundaryRequest(t, ts, "tok-rep", "reporter request")
+	if code, out := doBindingReq(t, ts, http.MethodPatch, "/v1/tickets/"+own, "tok-rep", "", map[string]any{"title": "own rename"}); code != http.StatusOK {
+		t.Fatalf("own request title PATCH = %d %v, want 200", code, out)
+	}
+	for _, body := range []map[string]any{
+		{"remove_watchers": []string{"human:x"}},
+		{"add_excluded_targets": []string{"ALPHA-1"}},
+		{"remove_excluded_targets": []string{"ALPHA-1"}},
+		{"add_depends_on": []string{"ALPHA-1"}},
+		{"remove_depends_on": []string{"ALPHA-1"}},
+		{"add_watchers": nil},
+		{"follow_up_of": nil},
+		{"draft": false},
+		{"reping": false},
+		{"title": "mixed", "add_depends_on": []string{"ALPHA-1"}},
+	} {
+		expectDenied(t, fmt.Sprintf("own request PATCH %v", body), ts, http.MethodPatch, "/v1/tickets/"+own, "tok-rep", body)
+	}
+	expectDenied(t, "own request move", ts, http.MethodPost, "/v1/tickets/"+own+"/move", "tok-rep", map[string]any{"project": "alpha"})
+
+	code, cm := doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+own+"/comments", "tok-rep", "", map[string]any{"body": "my note"})
+	if code != http.StatusCreated {
+		t.Fatalf("reporter comment = %d %v, want 201", code, cm)
+	}
+	cid, _ := cm["id"].(string)
+	for _, body := range []map[string]any{{"body": "edited"}, {"resolved": true}, {"close_issue": true}} {
+		expectDenied(t, fmt.Sprintf("comment PATCH %v", body), ts, http.MethodPatch, "/v1/tickets/"+own+"/comments/"+cid, "tok-rep", body)
+	}
+	expectDenied(t, "watcher add", ts, http.MethodPost, "/v1/tickets/"+own+"/watchers", "tok-rep", map[string]any{"watchers": []string{"human:x"}})
+	expectDenied(t, "watcher remove", ts, http.MethodDelete, "/v1/tickets/"+own+"/watchers", "tok-rep", map[string]any{"watchers": []string{"human:x"}})
+	expectDenied(t, "acknowledgment", ts, http.MethodPost, "/v1/tickets/"+own+"/ack", "tok-rep", nil)
+	expectDenied(t, "PR action", ts, http.MethodPost, "/v1/tickets/"+own+"/pr-actions", "tok-rep", map[string]any{"type": "review"})
+}
+
+// TestRequestBoundaryMaintainFallbackNeedsBoundRequester: a matching requester with no reporter or
+// maintainer pair on the ticket's project is refused on request fields even with an allow rule for
+// request:maintain, and a non-binding requester is not evaluated against request:maintain at all.
+func TestRequestBoundaryMaintainFallbackNeedsBoundRequester(t *testing.T) {
+	rules := []model.PolicyRule{{ID: "beta-maintain", Principals: []string{"participant:beta-only"}, Actions: []string{"request:maintain"}, Effect: "allow"}}
+	ts, _, h := newRequestBoundaryServer(t, nil, rules)
+	// beta-view is a viewer on beta: bound to the ticket's project but not a reporter/maintainer pair.
+	tk, _, err := h.FileRequest(hub.FileRequestInput{
+		Ticket:    hub.CreateTicketInput{Project: "beta", Kind: "question", Title: "beta-view request", Actor: "test"},
+		Type:      "decision",
+		Principal: "participant:beta-view",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	expectDenied(t, "no-pair requester PATCH with request:maintain allow", ts, http.MethodPatch, "/v1/tickets/"+tk.ID, "tok-beta-view", map[string]any{"title": "renamed"})
+
+	// A non-binding requester (project-kind legacy token) takes the unchanged ticket:update path: no
+	// request:maintain decision is evaluated, so the request-field PATCH is not refused by the fallback.
+	legacy := fileBoundaryRequest(t, ts, "tok-alpha", "legacy request")
+	if code, out := doBindingReq(t, ts, http.MethodPatch, "/v1/tickets/"+legacy, "tok-alpha", "", map[string]any{"title": "legacy renamed"}); code != http.StatusOK {
+		t.Fatalf("non-binding requester PATCH = %d %v, want 200", code, out)
+	}
+}
+
+// TestRequestBoundaryTicketUpdateAllowKeepsAnyField: a participant with no pair on the ticket's project
+// still PATCHes every field, including non-request keys, when an explicit ticket:update allow names it.
+func TestRequestBoundaryTicketUpdateAllowKeepsAnyField(t *testing.T) {
+	rules := []model.PolicyRule{{ID: "beta-view-update", Principals: []string{"participant:beta-view"}, Actions: []string{"ticket:update"}, Effect: "allow"}}
+	ts, _, h := newRequestBoundaryServer(t, nil, rules)
+	_, dep := fileAlpha(t, ts, "tok-maint", "")
+	tk, _, err := h.FileRequest(hub.FileRequestInput{
+		Ticket:    hub.CreateTicketInput{Project: "beta", Kind: "question", Title: "allowed request", Actor: "test"},
+		Type:      "decision",
+		Principal: "participant:beta-view",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	for _, body := range []map[string]any{{"title": "renamed"}, {"add_depends_on": []string{dep}}} {
+		if code, out := doBindingReq(t, ts, http.MethodPatch, "/v1/tickets/"+tk.ID, "tok-beta-view", "", body); code != http.StatusOK {
+			t.Fatalf("allowed participant PATCH %v = %d %v, want 200", body, code, out)
+		}
+	}
+}
+
+// TestRequestMaintainRefusalRecordsOneDecision: each refused PATCH records exactly one audit decision
+// and writes one 403. The helper is called directly with its own audit slot.
+func TestRequestMaintainRefusalRecordsOneDecision(t *testing.T) {
+	denyRep := []model.PolicyRule{{ID: "rep-no-update", Principals: []string{"participant:rep"}, Actions: []string{"ticket:update"}, Effect: "deny"}}
+	allowMaint := []model.PolicyRule{{ID: "beta-maintain", Principals: []string{"participant:beta-view"}, Actions: []string{"request:maintain"}, Effect: "allow"}}
+	cases := []struct {
+		name      string
+		rules     []model.PolicyRule
+		project   string // project the request is filed on
+		requester string // ID the request is filed under
+		token     string
+	}{
+		{"other requester", nil, "alpha", "participant:maint", "tok-rep"},
+		{"deny carried to request:maintain", denyRep, "alpha", "participant:rep", "tok-rep"},
+		{"no pair with allow rule", allowMaint, "beta", "participant:beta-view", "tok-beta-view"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ts, srv, h := newRequestBoundaryServer(t, nil, c.rules)
+			_ = ts
+			tk, _, err := h.FileRequest(hub.FileRequestInput{
+				Ticket:    hub.CreateTicketInput{Project: c.project, Kind: "question", Title: "refused", Actor: "test"},
+				Type:      "decision",
+				Principal: c.requester,
+			})
+			if err != nil {
+				t.Fatalf("FileRequest: %v", err)
+			}
+			rec := httptest.NewRecorder()
+			slot := &auditSlot{}
+			r := httptest.NewRequest(http.MethodPatch, "/v1/tickets/"+tk.ID, nil)
+			r.Header.Set("Authorization", "Bearer "+c.token)
+			r = r.WithContext(context.WithValue(r.Context(), auditSlotKey{}, slot))
+			ok := srv.enforceUpdateTicketPolicy(rec, r, tk.ID, map[string]json.RawMessage{"title": json.RawMessage(`"x"`)})
+			if ok || rec.Code != http.StatusForbidden {
+				t.Fatalf("refused PATCH = ok %v status %d, want refused 403", ok, rec.Code)
+			}
+			if slot.decisions != 1 {
+				t.Fatalf("audit decisions = %d, want exactly 1", slot.decisions)
+			}
+		})
+	}
+}
+
+// TestGrantedResponseLeavesGateDecisionsUnchanged: recording a granted response changes no require_human,
+// outbox (reply/publish) or policy approval decision for any caller, and a public response is refused with 400.
+func TestGrantedResponseLeavesGateDecisionsUnchanged(t *testing.T) {
+	rules := []model.PolicyRule{{ID: "maint-reply-human", Principals: []string{"participant:maint"}, Actions: []string{"gate:reply"}, Effect: "require_human"}}
+	ts, srv, _ := newRequestBoundaryServer(t, nil, rules)
+	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", "tok-rep", "", map[string]any{
+		"project": "alpha", "kind": "question", "title": "approve it", "type": "approval",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("file approval request = %d %v", code, out)
+	}
+	id, _ := out["id"].(string)
+	res := policy.Resource{Project: "alpha", TicketID: id}
+	principalFor := func(token string) policy.Principal {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		return srv.principalFromRequest(r)
+	}
+	principals := []policy.Principal{policy.HumanPrincipal(), principalFor("tok-maint"), principalFor("tok-rep")}
+	actions := []string{policy.ActionGateReply, policy.ActionGatePublish, policy.ActionPolicyApprove, policy.ActionTicketUpdate, policy.ActionRequestMaintain}
+	snapshot := func() map[string]policy.Decision {
+		out := map[string]policy.Decision{}
+		for _, p := range principals {
+			for _, a := range actions {
+				out[p.ID+" "+a] = srv.policyEngine().Evaluate(context.Background(), policy.Request{Principal: p, Action: a, Resource: res})
+			}
+		}
+		return out
+	}
+	before := snapshot()
+	sawRequireHuman := false
+	for _, d := range before {
+		if d.Effect == policy.EffectRequireHuman {
+			sawRequireHuman = true
+		}
+	}
+	if !sawRequireHuman {
+		t.Fatalf("fixture has no require_human decision to protect")
+	}
+
+	if code, out := doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+id+"/responses", "tok-maint", "", map[string]any{
+		"body": "public", "outcome": "granted", "respondent": "human:owner", "visibility": "public",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("public response = %d %v, want 400", code, out)
+	}
+	if code, out := doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+id+"/responses", "tok-maint", "", map[string]any{
+		"body": "yes", "outcome": "granted", "respondent": "human:owner",
+	}); code != http.StatusCreated {
+		t.Fatalf("granted response = %d %v, want 201", code, out)
+	}
+	after := snapshot()
+	if !reflect.DeepEqual(before, after) {
+		for k := range before {
+			if !reflect.DeepEqual(before[k], after[k]) {
+				t.Errorf("decision %q changed by granted response: before %+v after %+v", k, before[k], after[k])
+			}
+		}
+	}
+}

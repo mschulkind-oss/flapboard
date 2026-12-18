@@ -429,6 +429,8 @@ type tokenScope struct {
 type auditSlot struct {
 	participant string
 	bindings    []model.ProjectBinding
+	// decisions counts the policy decisions recorded on this request, one per addAuditDecision call.
+	decisions int
 }
 
 type auditSlotKey struct{}
@@ -459,6 +461,7 @@ func addAuditDecision(r *http.Request, participant string, binding *model.Projec
 		return
 	}
 	slot.participant = participant
+	slot.decisions++
 	if binding != nil {
 		slot.bindings = append(slot.bindings, *binding)
 	}
