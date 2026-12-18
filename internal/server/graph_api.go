@@ -15,10 +15,13 @@ import (
 
 // Bounds for the visible-only upstream walk of a graph read (TG-D11).
 const (
-	graphMaxUpstreamNodes = 500
-	graphMaxDepth         = 32
-	graphMaxLimit         = 100
+	graphMaxDepth = 32
+	graphMaxLimit = 100
 )
+
+// graphMaxUpstreamNodes is the upstream node budget (500). Var so budget tests can shrink it and
+// seed a few dozen tickets instead of hundreds, keeping the -race suite within its time budget.
+var graphMaxUpstreamNodes = 500
 
 // graphMaxScannedEdges bounds total upstream dependency rows scanned across an entire walk so
 // high-fanout graphs cannot trigger unbounded SQLite or ticket loads. Var for deterministic tests.

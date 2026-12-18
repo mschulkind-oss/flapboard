@@ -2168,6 +2168,10 @@ func graphTestGet(t *testing.T, ts *httptest.Server, token, path string) (int, m
 // TestTicketGraphHiddenLinksLeaveCallerProjectionIdentical checks that hidden prerequisites added
 // beyond the node budget leave the caller's graph byte-identical and never set traversal_limit.
 func TestTicketGraphHiddenLinksLeaveCallerProjectionIdentical(t *testing.T) {
+	origBudget := graphMaxUpstreamNodes
+	graphMaxUpstreamNodes = 20
+	t.Cleanup(func() { graphMaxUpstreamNodes = origBudget })
+
 	ts, _, h := newPolicyTestServer(t, false)
 	wontfix := "wontfix"
 	leaf, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "declined leaf", Kind: "task", Actor: "test"})
@@ -2185,7 +2189,7 @@ func TestTicketGraphHiddenLinksLeaveCallerProjectionIdentical(t *testing.T) {
 		t.Fatalf("graph before status = %d (%s)", code, before)
 	}
 	var hidden []string
-	for i := 0; i < 600; i++ {
+	for i := 0; i < 30; i++ {
 		hp, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden", Kind: "task", Actor: "test"})
 		hidden = append(hidden, hp.ID)
 	}
@@ -2303,10 +2307,14 @@ func TestTicketGraphHiddenRootUniform404(t *testing.T) {
 // TestTicketGraphNodeBudgetBoundsDeclinedScan checks that the 500-node upstream budget bounds the
 // admitted nodes and the declined output, not just the recursion, and says so honestly.
 func TestTicketGraphNodeBudgetBoundsDeclinedScan(t *testing.T) {
+	origBudget := graphMaxUpstreamNodes
+	graphMaxUpstreamNodes = 20
+	t.Cleanup(func() { graphMaxUpstreamNodes = origBudget })
+
 	ts, _, h := newPolicyTestServer(t, false)
 	wontfix := "wontfix"
 	var pre []string
-	for i := 0; i < 600; i++ {
+	for i := 0; i < 30; i++ {
 		p, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "declined pre", Kind: "task", Actor: "test"})
 		if _, err := h.UpdateTicket(p.ID, hub.UpdateTicketInput{Status: &wontfix, Actor: "test"}); err != nil {
 			t.Fatalf("decline %d: %v", i, err)
@@ -2451,6 +2459,10 @@ func TestTicketGraphContinuationPageIsIncomplete(t *testing.T) {
 // TestTicketGraphHiddenOnlyPrerequisitesDoNotChangeVisibleProjection checks that a flood of hidden
 // prerequisites neither sets traversal_limit nor changes the visible declined projection or completeness.
 func TestTicketGraphHiddenOnlyPrerequisitesDoNotChangeVisibleProjection(t *testing.T) {
+	origBudget := graphMaxUpstreamNodes
+	graphMaxUpstreamNodes = 20
+	t.Cleanup(func() { graphMaxUpstreamNodes = origBudget })
+
 	ts, _, h := newPolicyTestServer(t, false)
 	wontfix := "wontfix"
 	vis, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "visible declined", Kind: "task", Actor: "test"})
@@ -2458,7 +2470,7 @@ func TestTicketGraphHiddenOnlyPrerequisitesDoNotChangeVisibleProjection(t *testi
 		t.Fatalf("decline visible: %v", err)
 	}
 	deps := []string{vis.ID}
-	for i := 0; i < 600; i++ {
+	for i := 0; i < 30; i++ {
 		hp, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden declined", Kind: "task", Actor: "test"})
 		if _, err := h.UpdateTicket(hp.ID, hub.UpdateTicketInput{Status: &wontfix, Actor: "test"}); err != nil {
 			t.Fatalf("decline hidden %d: %v", i, err)
