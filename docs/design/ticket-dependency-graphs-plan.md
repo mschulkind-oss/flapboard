@@ -10,7 +10,7 @@ depends-on:
 
 # Policy enforcement and ticket dependency graphs
 
-**Status:** 2026-12-17. Implementation authorized. Use the [graph design](ticket-dependency-graphs.md), [action defaults](policy-and-external-lifecycle.md#authorize-actions-not-awareness) and [sharing rules](scoped-docs-and-roadmaps.md#public-sources-and-approved-private-versions). Designer note (owner may overturn): `tg-1a` is split into five surface-focused tasks (`tg-1a`, `tg-1b`, `tg-1c`, `tg-1d`, `tg-1e`) so each fits a single `build` seat cleanly — Web UI enforcement is split across `tg-1c` (discovery/candidate split and aggregate helpers), `tg-1d` (board, ticket detail, and roadmap handlers), and `tg-1e` (surveys, outbox, sidings/external, feedback, `/ui/events`, and `webVisibleProjects` removal).
+**Status:** 2026-12-17. Implementation authorized. Use the [graph design](ticket-dependency-graphs.md), [action defaults](policy-and-external-lifecycle.md#authorize-actions-not-awareness) and [sharing rules](scoped-docs-and-roadmaps.md#public-sources-and-approved-private-versions). Designer note (owner may overturn): `tg-1a` is split into five surface-focused tasks (`tg-1a`, `tg-1b`, `tg-1c`, `tg-1d`, `tg-1e`) so each fits a single `build` seat cleanly — Web UI enforcement is split across `tg-1c` (discovery/candidate split and aggregate helpers), `tg-1d` (board, ticket detail, and roadmap handlers), and `tg-1e` (surveys, outbox, sidings/external, feedback, `/ui/events`, and `webVisibleProjects` removal). Designer note (owner may overturn): `tg-9` is likewise split into five parts (`tg-9` records, `tg-9b` hub and index, `tg-9c` policy action, `tg-9d` HTTP server, `tg-9e` CLI and docs) after a build run reported the single task as larger than one seat; the [request contract](ticket-dependency-graphs.md#recording-requests-and-responses) is unchanged.
 
 **Needs your ruling:** None.
 
@@ -385,68 +385,158 @@ Fences list exact repository-relative files, including planned new files, not di
 - **After:** tg-2
 - **Seat:** build
 - **Waits on questions:** none
-- **Designer decisions (owner may overturn; see [TG-D5 to TG-D8](ticket-dependency-graphs.md#recording-requests-and-responses)):** A request is an ordinary ticket with a write-once `request.yaml` record. A response is an ordinary comment with a write-once `responses/<comment ULID>.yaml` record. Both are written only through two dedicated routes. `latest_outcome` is derived from the response on the highest comment sequence number and guards `resolved`. `request:maintain` is a fallback after `ticket:update` refuses, only on ticket `PATCH`, only for a matching binding requester, and only when every body key is a request field. Only a qualifying pair grants it.
-- **Change:** Build the contract in [Recording requests and responses](ticket-dependency-graphs.md#recording-requests-and-responses). Support recording human decisions through a requesting agent or another authorized participant on normal tickets in an adopted personal project. Preserve distinct requester, respondent and recorder identities. Reuse ticket threads, permission checks and project lists. No separate dashboard or new browser approval controls.
-  - `internal/model/model.go`: add `HumanRequest` (`type`, `requester`, `filed_at`, derived `latest_outcome`) and `RequestResponse` (`outcome`, `respondent`, `recorder`). Add validators for the type values and the outcome-per-type table. Add optional fields `Ticket.Request *HumanRequest` and `Comment.Response *RequestResponse` with `json:"request,omitempty"`, `json:"response,omitempty"` and `yaml:"-"`, so they are never written into `ticket.md` or comment frontmatter.
-  - `internal/store/store.go`: write `<ticket dir>/request.yaml` and `<ticket dir>/responses/<comment ULID>.yaml` once each, by temp file and rename under the store mutex, before the `ticket.md` or comment file they belong to. Never rewrite them.
-  - `internal/store/store.go`: generate the comment's ULID before writing the response record. Use that same ULID in the `<timestamp>-<comment ID>-<ULID>.md` file name that `AddCommentRecord` writes today with `ulid.Make()`.
-  - `internal/store/store.go`: extend `readTicketDir` to attach the records. Attach a response record only to the comment whose file name carries its ULID, never by comment ID. Keep these unchanged:
-    - `LoadAll` skipping directories without `ticket.md`;
-    - `nextSequenceLocked` counting every ticket directory, so an orphan's ticket ID is never reused;
-    - `MoveTicketIf` renaming the whole ticket directory, so the records travel;
-    - `SetCommentTimestamps` keeping the `<comment ID>-<ULID>.md` suffix when it renames.
-  - `internal/hub/hub.go`: add request-filing and response-recording entry points that reuse `CreateTicket` and `AddComment` validation and events. Set `requester` and `recorder` from the server-supplied principal ID. Do not add the records or their identities to event payloads.
-  - `internal/hub/hub.go`: reject these:
-    - `inbox` targets;
-    - responses on tickets without a request record;
-    - `public` responses;
-    - outcomes that do not match the request type.
-  - `internal/hub/hub.go`: in `UpdateTicket`, enforce the `resolved` guard (`request_unfulfilled`) from the derived `latest_outcome`. That is the response on the comment with the highest `model.ParseCommentSeq` number, never a `CreatedAt` comparison.
-  - `internal/policy/policy.go`: add `ActionRequestMaintain = "request:maintain"` (alias `maintain_request` in `NormalizeAction`) and `Resource.Requester`.
+- **Scope (Part 1 of 5: model types and canonical record files):** Build the request and response data types, their validators, the derived `latest_outcome`, and the store's write-once record files. Later parts build on this: `tg-9b` (hub entry points, `resolved` guard and index), `tg-9c` (the `request:maintain` policy action), `tg-9d` (HTTP routes, `PATCH` fallback and redaction) and `tg-9e` (CLI and reference docs). This part adds no route, hub entry point, policy action or index column.
+- **Designer decisions (owner may overturn; see [TG-D5 to TG-D8](ticket-dependency-graphs.md#recording-requests-and-responses)):** A request is an ordinary ticket with a write-once `request.yaml` record. A response is an ordinary comment with a write-once `responses/<comment ULID>.yaml` record. Both are written only through two dedicated routes (`tg-9d`). `latest_outcome` is derived from the response on the highest comment sequence number and guards `resolved` (`tg-9b`). `request:maintain` is a fallback after `ticket:update` refuses, only on ticket `PATCH`, only for a matching binding requester, and only when every body key is a request field; only a qualifying pair grants it (`tg-9c`, `tg-9d`). Designer note (owner may overturn): the work is split into five parts so each fits one `build` seat, after a build run reported the single task as larger than one seat. The design contract is unchanged.
+- **Change:** Build the record half of [Recording requests and responses](ticket-dependency-graphs.md#recording-requests-and-responses).
+  - `internal/model/model.go`:
+    - Add `HumanRequest{Type, Requester string; FiledAt time.Time; LatestOutcome string}` with YAML keys `type`, `requester`, `filed_at` and JSON keys `type`, `requester`, `filed_at`, `latest_outcome`. `LatestOutcome` is `yaml:"-"`: it is derived, never written.
+    - Add `RequestResponse{Outcome, Respondent, Recorder string}` with YAML and JSON keys `outcome`, `respondent`, `recorder`.
+    - Add constants for the request types (`decision`, `approval`) and outcomes (`answered`, `granted`, `refused`, `changes_requested`). Add `ValidateRequestType(string) error` and `ValidateResponseOutcome(requestType, outcome string) error` implementing the outcome-per-type table. Add `RequestFulfilled(requestType, latestOutcome string) bool`: `answered` fulfills a decision, `granted` fulfills an approval, nothing else fulfills.
+    - Add `LatestRequestOutcome(comments []Comment) string`: the `Response.Outcome` of the comment with a non-nil `Response` and the highest `ParseCommentSeq` number, or `""` when none. Never compare `CreatedAt`.
+    - Add optional fields `Ticket.Request *HumanRequest` (`json:"request,omitempty" yaml:"-"`) and `Comment.Response *RequestResponse` (`json:"response,omitempty" yaml:"-"`), so they are never written into `ticket.md` or comment frontmatter.
+  - `internal/store/store.go`, writes:
+    - In `CreateTicket`, when `t.Request != nil`, write `<ticket dir>/request.yaml` by temp file and rename (`writeFileAtomic`) after creating the ticket directory and before writing `ticket.md`, under the same mutex hold. Do not overwrite an existing `request.yaml`.
+    - In `AddCommentRecord`, generate the comment's ULID once, before any write. When `tmpl.Response != nil`, first check the canonical record under the mutex: return an error before any write when the ticket directory has no `request.yaml`, or when `model.ValidateResponseOutcome` rejects the outcome for that record's type. Then write `<ticket dir>/responses/<ULID>.yaml` atomically before the comment file. Use the same ULID in the `<timestamp>-<comment ID>-<ULID>.md` file name, replacing today's inline `ulid.Make()` call. The hub (`tg-9b`) checks the same conditions first for a clear error, but this store check is the one that holds under concurrent writers.
+    - No store method rewrites or deletes either record file.
+  - `internal/store/store.go`, reads:
+    - Add two path-keyed helpers, so attachment never depends on which decoder a method used:
+      - `attachRequestRecord(ticketDir string, t *model.Ticket) error` reads `<ticketDir>/request.yaml` when present and sets `t.Request`. It sets `Request.LatestOutcome` from file names alone: it lists `comments/`, splits each name as `<timestamp>-<comment ID>-<ULID>.md` (the same three-part split `SetCommentTimestamps` uses), keeps the names whose ULID has a `responses/<ULID>.yaml`, and reads the outcome from the record of the name with the highest `model.ParseCommentSeq` comment ID. It never parses comment Markdown and never compares `CreatedAt`.
+      - `attachResponseRecord(commentPath string, c *model.Comment) error` takes the ULID from the comment's own file name and, when `<ticket dir>/responses/<ULID>.yaml` exists, sets `c.Response`. A file name without three parts has no ULID and gets no record. Attachment is by the file the comment was read from, never by comment ID.
+      - A record that fails to parse is a read error, as a malformed `ticket.md` is today. A response file whose ULID matches no comment file name is ignored. Keep `readTicketMarkdown` and `readCommentMarkdown` as pure decoders; the internal alias scan in `findTicketDirLocked` needs no records.
+    - Call the helpers on every ticket and comment an exported store method returns. These are every such method in the tree today, including the ones that decode Markdown directly instead of going through `readTicketDir`:
+      - `internal/store/store.go`: `readTicketDir` (which covers `GetTicket`, `LoadAll` and `AckTicket`), `CreateTicket`, `MoveTicketIf` (and `MoveTicket`, which delegates to it), `UpdateTicket` through `updateTicketLocked`, `AddCommentRecord` (and `AddComment`, `AddCommentWithWatch` and `AddCommentWithOptions`, which delegate to it), `SetCommentResolved` and `UpdateComment`;
+      - `internal/store/roadmap_recovery.go`: `UpdateRoadmapTicket` is covered through `updateTicketLocked`; `RecoverRoadmapSync` decodes with `readTicketMarkdown` and must call `attachRequestRecord` on each ticket it returns that did not come from `updateTicketLocked`.
+    - In `updateTicketLocked`, attach the request (with `LatestOutcome`) to the ticket *before* calling `mutate`, so `tg-9b`'s `resolved` guard reads canonical state under the store lock.
+    - In `AddCommentRecord`, attach the request to the returned ticket *after* the comment file is written, not from the `readTicketDir` call at the start. The hub indexes this returned ticket (`AddCommentAndEvent` in `internal/hub/hub.go`), so a `LatestOutcome` computed before the write would put the previous outcome into SQLite. Attach the new comment's response from its own file path.
+    - In `SetCommentResolved` and `UpdateComment`, attach the ticket's request and the target comment's response (from the target's file path) to the values returned. Because the fields are `yaml:"-"`, no Markdown write is affected.
+    - Keep these unchanged: `LoadAll` skipping directories without `ticket.md`; `nextSequenceLocked` counting every ticket directory, so an orphan's ticket ID is never reused; `MoveTicketIf` renaming the whole ticket directory, so the records travel; `SetCommentTimestamps` keeping the `<comment ID>-<ULID>.md` suffix when it renames.
+- **Tests first:**
+  - validators accept exactly the outcome-per-type table and reject unknown types and outcomes;
+  - `LatestRequestOutcome` orders by comment sequence, including two responses with the same `CreatedAt` second and a later `c10` after `c9`;
+  - `RequestFulfilled` is false for `refused` and `changes_requested` approvals and true for an `answered` decision;
+  - `ticket.md` and comment files written for a ticket with `Request` and a comment with `Response` contain none of the record keys, and the record files are written before the Markdown (simulate a failing Markdown write and find the orphan record but no `ticket.md` or comment file);
+  - an orphan `request.yaml` (no `ticket.md`) is skipped by `LoadAll`, and the next created ticket takes a new sequence number rather than that directory's ID;
+  - an orphan response record whose ULID matches no comment file is ignored, and a later ordinary comment that takes the same `cN` stays unattached;
+  - records survive `MoveTicketIf`, `SetCommentTimestamps`, a `ticket.md` rewrite through `UpdateTicket` and a comment rewrite through edit or resolve;
+  - one table test over every method listed above: on a request ticket with a response comment, each returned ticket carries `request` with `latest_outcome`, and each returned comment that has a record carries `response`. This includes `SetCommentResolved`, `UpdateComment`, `AckTicket`, `UpdateRoadmapTicket` and `RecoverRoadmapSync` (the roadmap cases on a `kind: roadmap` ticket given a request record directly on disk);
+  - `UpdateTicket`'s `mutate` callback sees `Request.LatestOutcome`;
+  - `AddCommentRecord` with a `granted` response after an earlier `refused` one returns a ticket whose `latest_outcome` is `granted`;
+  - `AddCommentRecord` with a response on a ticket without `request.yaml`, or with an outcome the request type does not allow, returns an error and writes neither a record nor a comment file;
+  - `latest_outcome` reads `refused` on a request whose `ticket.md` already says `resolved` (written without a fulfilling response, as an older daemon could).
+- **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/store/store.go`, `internal/store/store_test.go`, `internal/store/roadmap_recovery.go`, `internal/store/roadmap_recovery_test.go`.
+- **Criteria:**
+  - **c1:** Request and response records are written once, before the Markdown they belong to, and attach only by ticket directory and comment ULID. They survive moves, restamps and rewrites that do not know them, and orphans never attach to another ticket or comment.
+  - **c2:** `latest_outcome` is derived on every read from the response with the highest comment sequence number, never stored and never ordered by creation time.
+
+### Task tg-9b: File and answer human requests through the hub, with the fulfillment guard
+
+- **After:** tg-9
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope (Part 2 of 5: hub entry points, `resolved` guard and index):** Uses `tg-9`'s types and store records. Adds no HTTP route; `tg-9d` calls these entry points.
+- **Designer decisions (owner may overturn):** The hub takes the recording principal as an explicit input string, never from `Actor`. The guard is a hub sentinel error so the server can map it to `409 request_unfulfilled`.
+- **Change:**
+  - `internal/hub/hub.go`:
+    - Add `FileRequest(in FileRequestInput) (model.Ticket, bool, error)` with `FileRequestInput{Ticket CreateTicketInput; Type, Principal string}`. It rejects an empty `Principal`, an invalid `Type` and an `inbox` (or empty, which defaults to `inbox`) project, then goes through the same validation, idempotency, indexing and events as `CreateTicket`, with `Request{Type, Requester: Principal, FiledAt: now}` set on the ticket handed to the store. Share the body of `CreateTicket` through an unexported helper rather than duplicating it.
+    - Add `RecordResponse(id string, in RecordResponseInput) (model.Ticket, model.Comment, bool, error)` with `RecordResponseInput{Comment AddCommentInput; Outcome, Respondent, Principal string}`. It rejects an empty `Principal`, an empty `Respondent`, a ticket without a request record, an outcome that does not match the request type, and `public` visibility; an empty visibility becomes `internal`. It then goes through the same path as `AddComment`, with `Response{Outcome, Respondent, Recorder: Principal}` on the comment template. Share the body of `AddComment` through an unexported helper.
+    - In `UpdateTicket`, when the update sets status to `resolved` on a ticket whose canonical `Request` is non-nil and `model.RequestFulfilled(Request.Type, Request.LatestOutcome)` is false, return an error wrapping a new exported `ErrRequestUnfulfilled`. The message names the latest outcome, or says none exists, and says to record a fulfilling response first. Evaluate it inside the store mutation, from the ticket `tg-9`'s `updateTicketLocked` passes to `mutate`. Recording a response never changes status.
+    - Event payloads carry no `request` or `response` blocks and no `requester` or `recorder`: add none of them to `model.Event.Payload`.
+  - `internal/index/index.go`: add `request_json TEXT NOT NULL DEFAULT ''` to `tickets` and `response_json TEXT NOT NULL DEFAULT ''` to `comments`. Write them from the ticket's `Request` (including the derived `latest_outcome`) and each comment's `Response` whenever the hub indexes them, and from `LoadAll` bundles on reindex. Decode them on every ticket and comment read, so list, show and search return the blocks. Bump `targetSchemaVersion` by one from its current value.
+- **Tests first:**
+  - a feature ticket depending on two request tickets through ordinary `depends_on` (multiple gates);
+  - failed QA: an approval answered `changes_requested`, then repair tickets added as ordinary prerequisites, then a `granted` response that lets the request resolve;
+  - a `refused` approval cannot resolve (`ErrRequestUnfulfilled`), while an `answered` decision whose body says “no” can;
+  - `FileRequest` rejections: `inbox`, invalid type, empty principal; `RecordResponse` rejections: no request record, mismatched outcome, `public` visibility, empty respondent, empty principal;
+  - `requester` and `recorder` set from `Principal` even when `Actor` differs;
+  - event payloads for filing, responding and status changes carry no request or response data;
+  - `GetTicket` and `ListTickets` return `request` with `latest_outcome`, and comments return `response`, before and after `reindex`; orphan records stay absent after `reindex`.
+- **Fences:** `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/index/index.go`, `internal/index/index_test.go`.
+- **Criteria:**
+  - **c1:** Human requests and responses are ordinary tickets and comments created through the existing validation, indexing and events, with `requester` and `recorder` taken from the supplied principal and kept out of event payloads.
+  - **c2:** No request becomes `resolved` on a tg-9 daemon without a fulfilling latest outcome, and recording a response never changes status.
+
+### Task tg-9c: Add the `request:maintain` policy action
+
+- **After:** tg-2
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope (Part 3 of 5: policy engine only):** Independent of `tg-9` and `tg-9b`. Adds the action to the engine and documents it. No server code calls it until `tg-9d`.
+- **Change:**
+  - `internal/policy/policy.go`:
+    - Add `ActionRequestMaintain = "request:maintain"` (alias `maintain_request` in `NormalizeAction`) and `Resource.Requester string`.
     - Add the action to the `reporter` list in `roleAllowsAction`; `maintainer` inherits it.
     - In `Evaluate` step 4b (per-pair grants), skip a pair for this action unless `res.Requester` is non-empty and equals `req.Principal.ID`.
     - In `Evaluate` step 1, when the action is `request:maintain`, drop every configured rule match whose effect is `allow`, whatever actions it names (`request:maintain`, `ticket:update` or `*`). `evalBuiltin` returns no match for an unknown action, and binding principals get no built-in allow.
     - Add an eligibility gate in `Evaluate` for `request:maintain`, after step 4b and before step 6 conflict resolution. A request is **eligible** only when step 4b produced a pair grant for it, that is, the principal holds a `reporter` or `maintainer` pair on `res.Project` and `res.Requester` is non-empty and equals `req.Principal.ID`. An ineligible request returns `Effect: deny`, `Allowed: false`, origin `default`, with a rationale naming the missing pair or requester match, and keeps the collected `MatchedRules` for explain. This holds whatever else matched, including a `require_human` rule for a principal with `IsHuman` set, which step 6 would otherwise allow. An eligible request goes through step 6 unchanged: a winning `deny` refuses it, and a winning `require_human` refuses it when `IsHuman` is false and allows it when `IsHuman` is true, as for every other action.
     - In `evalPolicyRule` action matching, let a `deny` or `require_human` rule naming `ticket:update` also match `request:maintain`. `allow` rules and pair grants for `ticket:update` do not carry over.
     - A response never sets `IsHuman` and is never read by `Evaluate`.
-  - `internal/server/policy_api.go`: add a helper used only by `handleUpdateTicket` in `internal/server/server.go`.
-    - It first evaluates `ticket:update` on the ticket's resource, as `enforceTicketPolicy` does today. A non-binding caller and an allowed decision return exactly as today.
-    - When `ticket:update` is not allowed, it evaluates `request:maintain` (with `Resource.Requester` set) only when both hold: the caller is a binding principal (the `len(p.Bindings) > 0 || p.Kind == policy.PrincipalParticipant` test in `enforceActionPolicy`) whose `ID` equals the ticket's `requester`; and every top-level key of the JSON body is a request field: `title`, `slug`, `body`, `status`, `priority`, `severity`, `add_labels`, `remove_labels`, `add_topics` or `remove_topics`.
+  - `docs/reference/policy-bindings.md`: list the new action, its requester condition, the request-field condition and the fallback-after-refusal order (both enforced by `tg-9d`'s server helper), the `deny` and `require_human` carry-over from `ticket:update`, that no `allow` rule or built-in default grants it, and the eligibility gate that refuses it before rule effects are weighed.
+- **Tests first:** In direct `Engine.Evaluate`, `request:maintain` is allowed only for an eligible request: a `reporter` or `maintainer` pair on `res.Project` and a non-empty `Resource.Requester` equal to the principal ID. It is refused with an empty or different requester, with no pair, with only a `viewer` pair, or with a pair on another project, even when a configured `allow` rule names `request:maintain`, `ticket:update` or `*`, and even when a configured `require_human` rule matches a principal with `IsHuman` set. An eligible request is still refused by a matching `deny` rule (naming either action), and by a `require_human` rule (naming either action) when `IsHuman` is false, and allowed by that rule when `IsHuman` is true. `maintain_request` normalizes to the action. Existing `ticket:update` decisions are unchanged.
+- **Fences:** `internal/policy/policy.go`, `internal/policy/policy_test.go`, `docs/reference/policy-bindings.md`.
+- **Criteria:**
+  - **c1:** `request:maintain` is granted only by a qualifying pair on the ticket's project for the matching requester; no `allow` rule, built-in default or `require_human` match grants it otherwise.
+  - **c2:** `deny` and `require_human` rules naming `ticket:update` constrain `request:maintain`, and every existing decision is unchanged.
+
+### Task tg-9d: Serve request routes, the request-scope fallback and identity redaction
+
+- **After:** tg-9b, tg-9c
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope (Part 4 of 5: HTTP server):** Wires `tg-9b`'s hub entry points and `tg-9c`'s policy action into the server.
+- **Change:**
+  - `internal/server/server.go`:
+    - Register `POST /v1/requests` (policy `ticket:file`, body: the ordinary create body plus `type`) and `POST /v1/tickets/{id}/responses` (policy `ticket:comment`, body: the ordinary comment body plus `outcome` and `respondent`). Pass `s.principalFromRequest(r).ID` to `FileRequest` and `RecordResponse` as `Principal`. Reject a body carrying `requester` or `recorder` with `400`.
+    - Have `POST /v1/tickets` and `POST /v1/tickets/{id}/comments` reject a body containing `request`, `response`, `requester` or `recorder` with `400` naming the dedicated route. Detect the keys by top-level presence before decoding.
+    - Map `hub.ErrRequestUnfulfilled` to `409` with error code `request_unfulfilled` and the hub's message.
+    - In `handleUpdateTicket`, read the body once and collect its top-level keys (by presence, including `null` values) before decoding `updateTicketReq`, and call the new helper below in place of `enforceTicketPolicy`.
+  - `internal/server/policy_api.go`:
+    - Add a helper used only by `handleUpdateTicket`. It first evaluates `ticket:update` on the ticket's resource, as `enforceTicketPolicy` does today. A non-binding caller and an allowed decision return exactly as today.
+    - When `ticket:update` is not allowed, it evaluates `request:maintain` (with `Resource.Requester` set to the ticket's `requester`) only when both hold: the caller is a binding principal (the `len(p.Bindings) > 0 || p.Kind == policy.PrincipalParticipant` test in `enforceActionPolicy`) whose `ID` equals the ticket's `requester`; and every top-level body key is a request field: `title`, `slug`, `body`, `status`, `priority`, `severity`, `add_labels`, `remove_labels`, `add_topics` or `remove_topics`.
     - It records one audit decision and, on refusal, writes one `403` through `writeActionDenied`: the `request:maintain` decision when the fallback ran, otherwise the `ticket:update` decision. The first evaluation must not write a response.
     - Do not change `enforceTicketPolicy`. Its other `ticket:update` callers keep their check on request tickets: `handleUpdateComment`, `handleAddWatchers`, `handleRemoveWatchers` and `handleAckTicket` in `internal/server/server.go`, and `handleProposePRAction` in `internal/server/pr_actions.go`.
-  - `internal/server/policy_api.go`: in `sanitizeTicket` and `sanitizeComment`, blank `Request.Requester` and `Response.Recorder` when `refReadable(refActor, …)` is false. Leave `respondent` and the outcome fields as they are.
-  - `internal/server/server.go`: in `handleUpdateTicket`, read the body once and collect its top-level keys (by presence, including `null` values) before decoding `updateTicketReq`, and pass them to the helper.
-  - `internal/server/server.go`: register `POST /v1/requests` (`ticket:file`) and `POST /v1/tickets/{id}/responses` (`ticket:comment`). Pass `principalFromRequest(r).ID` to the hub. Have `POST /v1/tickets` and `POST /v1/tickets/{id}/comments` reject `request`, `response`, `requester` and `recorder` keys with `400` naming the dedicated route. Reject caller-supplied `requester` and `recorder` on the dedicated routes. Return `409 request_unfulfilled` for the guard.
-  - `internal/index/index.go`: persist `request` and `response` so list, show and `reindex` return them. Bump `targetSchemaVersion`.
-  - `internal/cli/cli.go`: add `file --request decision|approval` (calls `POST /v1/requests`) and `comment --response <outcome> --respondent <name>` (calls `POST /v1/tickets/{id}/responses`). Map a plain `404` with no error code from either route to a version-skew error with an upgrade hint, as `flapboard attention` does. Never retry on the ordinary routes. Show the request type in `list` and `show` text output and pass the blocks through `--json`.
-  - `docs/reference/policy-bindings.md`: list the new action, its requester condition, the request-field condition, the fallback-after-refusal order, the `deny` and `require_human` carry-over from `ticket:update`, that no `allow` rule grants it, and the eligibility gate that refuses it before rule effects are weighed.
-  - `docs/reference/human-requests.md` (new file): document the flow, routes, record files, guard, scope, redaction and rollback behavior.
-- **Tests first:** Demonstrate multiple gates (a feature depending on two request tickets), failed QA with `changes_requested` and added repair prerequisites, refusal vs completed decision (`refused` approval cannot resolve; `answered` “no” decision can), and attempts to substitute an agent record for human authorization (a `granted` response leaves `require_human`, outbox approval and policy approval unchanged). Also cover:
+    - Add two narrow `readGate` methods, `redactRequest(t model.Ticket) model.Ticket` and `redactResponse(c model.Comment) model.Comment`. Each copies the `Request` or `Response` block (never mutating the shared pointer) and blanks `Requester` or `Recorder` when `refReadable(refActor, …)` is false. They leave `respondent`, the outcome fields and every other ticket or comment field as they are. `(*readGate).sanitizeTicket` and `(*readGate).sanitizeComment` call them, so the read routes that already sanitize need no other change.
+  - Write responses (designer decision, owner may overturn): every handler that writes a `model.Ticket` or `model.Comment` struct as JSON passes it through the narrow methods, using `s.newReadGateForRequest(r)`, before `writeJSON`. Only the new blocks are redacted on these routes, so no existing write response changes for tickets without records. These are every such site in the tree today, besides the read routes that already call `sanitizeTicket` or `sanitizeComment`:
+    - `handleUpdateComment` in `internal/server/server.go`: the comment from both the edit (`EditComment`) and resolve (`SetCommentResolved`) branches, which tg-9's store returns with `Response` attached;
+    - `handleUpstreamTicket` in `internal/server/server.go`: the `ticket` and `comment` it returns, since an existing request ticket can be upstreamed;
+    - `handleTrackPR` in `internal/server/pr_actions.go` and `handleMaterializeRoadmap` in `internal/server/roadmap_api.go`: the returned `ticket`, which can be an existing ticket;
+    - `handleAddComment` and `handleWebFeedbackSubmit` in `internal/server/server.go`: they only return new comments and tickets without records, but pass them through as well so a later change cannot leak;
+    - the two new routes: `POST /v1/requests` returns `ticketResponse(created)` plus a `request` key holding the redacted block, and `POST /v1/tickets/{id}/responses` returns the redacted comment.
+  - `ticketResponse` in `internal/server/server.go` builds an explicit field map, so the routes that use it (ticket create, update, watchers, move and acknowledgement) never emit `request`. Leave it unchanged: list and show return the block through the sanitized read routes.
+- **Tests first:**
+  - filing and answering through the new routes; `400` for `request`, `response`, `requester` or `recorder` on the ordinary routes, and for caller-supplied `requester` or `recorder` on the dedicated routes; `400` for a `public` response; `409 request_unfulfilled` on `resolved` without a fulfilling response;
+  - a `granted` response leaves `require_human`, outbox approval and policy approval unchanged;
   - a reporter-bound requester editing title, body, labels and status of its own request, but receiving `403` on another requester's request and on `move`;
   - the same requester receiving `403` on a ticket `PATCH` whose body adds or removes watchers, excluded targets or dependencies, or sets `follow_up_of`, `draft` or `reping`, even when it also carries request fields or the extra key is `null`;
   - the same requester receiving `403` on comment `PATCH` (edit, resolve and `close_issue`), watcher, acknowledgement and PR-action routes;
   - a maintainer-bound requester whose `ticket:update` is refused by an explicit `deny` or `require_human` rule also refused on a request-field-only `PATCH`;
-  - a matching requester with no `reporter` or `maintainer` pair on the ticket's project refused on a request-field-only `PATCH` even when a configured `allow` rule names only `request:maintain` for it (a rule naming `ticket:update` or `*` allows the first `ticket:update` evaluation, which the next case covers);
-  - in direct `Engine.Evaluate`, `request:maintain` allowed only for an eligible request: a qualifying pair on `res.Project` and a non-empty `Resource.Requester` equal to the principal ID. It is refused with an empty or different requester, with no pair, with only a `viewer` pair, or with a pair on another project, even when a configured `allow` rule names `request:maintain`, `ticket:update` or `*`, and even when a configured `require_human` rule matches a principal with `IsHuman` set. An eligible request is still refused by a matching `deny` rule, and by a `require_human` rule when `IsHuman` is false;
+  - a matching requester with no `reporter` or `maintainer` pair on the ticket's project refused on a request-field-only `PATCH` even when a configured `allow` rule names only `request:maintain` for it;
   - a participant with no pair on the ticket's project but a configured `allow` rule that names its principal ID for `ticket:update` still able to `PATCH` any field of a request ticket, as today;
   - a non-binding caller whose ID matches `requester` still taking the unchanged `ticket:update` path;
-  - rejected `request` and `response` keys on the ordinary routes, and rejected caller-supplied `requester` and `recorder`;
-  - rejected `public` responses;
-  - `requester` and `recorder` naming `project:<hidden>` blanked for a viewer who cannot discover that project, and absent from event payloads;
-  - an orphan record file (no `ticket.md`, or a ULID matching no comment file) ignored on read and `reindex`;
-  - an orphan response record for `cN`, followed by an ordinary comment that takes `cN`, staying unattached;
-  - two responses created in the same second, ordered by comment sequence number;
-  - records surviving a ticket move, a comment timestamp restamp, and a `ticket.md` or comment rewrite that does not know the record fields, plus `reindex`;
-  - `latest_outcome` showing a non-fulfilling outcome on a request already `resolved`;
-  - CLI version-skew error on a plain `404` from a stub server, with no request to the ordinary routes.
-- **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/store/store.go`, `internal/store/store_test.go`, `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/server/server.go`, `internal/server/policy_api.go`, `internal/server/server_test.go`, `internal/index/index.go`, `internal/index/index_test.go`, `internal/cli/cli.go`, `internal/cli/cli_test.go`, `docs/reference/policy-bindings.md`, `docs/reference/human-requests.md` (new file).
+  - exactly one audit decision and one response per refused `PATCH`;
+  - `requester` and `recorder` naming `project:<hidden>` blanked for a viewer who cannot discover that project, and absent from `/v1/events` payloads. Cover `GET /v1/tickets`, `GET /v1/tickets/{id}`, both new routes, comment `PATCH` (edit and resolve), `handleUpstreamTicket`, `handleTrackPR` and `handleMaterializeRoadmap` on an existing request ticket. Check that the other fields of those write responses are unchanged.
+- **Fences:** `internal/server/server.go`, `internal/server/policy_api.go`, `internal/server/pr_actions.go`, `internal/server/roadmap_api.go`, `internal/server/server_test.go`.
 - **Criteria:**
-  - **c1:** Human requests are ordinary graph nodes, appear in the person's queue and can be managed only within the authorized request scope.
-  - **c2:** Recording a conversation does not grant permission to publish or perform human-only actions.
+  - **c1:** Human requests can be filed, answered and managed over HTTP only within the authorized request scope, and no caller loses or gains any other write right.
+  - **c2:** Recording a conversation does not grant permission to publish or perform human-only actions, and hidden principal IDs are withheld.
+
+### Task tg-9e: File and answer human requests from the CLI, and document the flow
+
+- **After:** tg-9d
+- **Seat:** build
+- **Waits on questions:** none
+- **Scope (Part 5 of 5: CLI and reference docs):** Uses `tg-9d`'s routes.
+- **Change:**
+  - `internal/cli/cli.go`: add `file --request decision|approval` (calls `POST /v1/requests`) and `comment --response <outcome> --respondent <name>` (calls `POST /v1/tickets/{id}/responses`). `--respondent` is required with `--response`. Map a plain `404` with no error code from either route to a version-skew error with an upgrade hint, as `flapboard attention` does. Never retry on the ordinary routes. Show the request type, and its `latest_outcome` when set, in `list` and `show` text output, and the response outcome and respondent on comments in `show`. Pass the blocks through `--json` unchanged. Show the `409 request_unfulfilled` message as returned.
+  - `docs/reference/human-requests.md` (new file): document the flow, routes, CLI flags, record files, the `resolved` guard, request scope, redaction and rollback behavior, linking the design section rather than restating its rationale.
+- **Tests first:** CLI version-skew error on a plain `404` from a stub server for both flags, with no request sent to the ordinary routes; `--response` without `--respondent` refused before any request; `list` and `show` text marking request tickets with their type; `--json` carrying `request` and `response` blocks.
+- **Fences:** `internal/cli/cli.go`, `internal/cli/cli_test.go`, `docs/reference/human-requests.md` (new file).
+- **Criteria:**
+  - **c1:** Human requests appear in the person's ordinary project queue marked with their type, and the CLI files and answers them only through the dedicated routes.
+  - **c2:** An older daemon is reported as version skew with an upgrade hint, and nothing is written through the ordinary routes.
 
 ### Task tg-10: Display an interactive dependency diagram on tickets
 
-- **After:** tg-8, tg-9
+- **After:** tg-8, tg-9e
 - **Seat:** build
 - **Waits on questions:** none
 - **Change:** Extend the embedded ticket view using the same scoped graph data as the CLI. Group by project, expand and collapse contributions, navigate dependencies and dependents, show link attribution, highlight active work and declined paths. Retain a keyboard-accessible linked list and disk/embedded parity.

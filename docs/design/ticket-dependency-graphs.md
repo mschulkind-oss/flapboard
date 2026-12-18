@@ -85,7 +85,7 @@ If testing finds defects, record the feedback, keep acceptance outstanding and a
 
 ### Recording requests and responses
 
-These are designer decisions the owner may overturn ([TG-D5 to TG-D8](#decision-ledger)). They give [task tg-9](ticket-dependency-graphs-plan.md#task-tg-9-support-human-requests-as-ordinary-tickets) a concrete on-disk and wire contract.
+These are designer decisions the owner may overturn ([TG-D5 to TG-D8](#decision-ledger)). They give [tasks tg-9 to tg-9e](ticket-dependency-graphs-plan.md#task-tg-9-support-human-requests-as-ordinary-tickets) a concrete on-disk and wire contract.
 
 - A **human request** is an ordinary ticket with a request record.
 - A **response** is an ordinary comment with a response record.
@@ -127,7 +127,7 @@ So the three identities live in three places: `requester` in the request record,
 
 The store allocates comment sequence numbers under its mutex, one more than the highest existing number, so two live comments on a ticket never share one. Moves keep them. Creation times are not used for ordering: the store truncates them to whole seconds, so a grant and a refusal recorded in the same second could tie.
 
-**Who can read the identities.** The `request` and `response` blocks pass through the existing read gate. `requester` and `recorder` are principal IDs, so the gate blanks each one the viewer may not read as an actor. This is the same check that blanks a comment author naming a hidden project. A record always has both fields, so an empty value in JSON means withheld. `respondent` is free text, like the comment body. Event payloads do not carry the blocks in this task.
+**Who can read the identities.** The `request` and `response` blocks pass through the existing read gate. `requester` and `recorder` are principal IDs, so the gate blanks each one the viewer may not read as an actor. This is the same check that blanks a comment author naming a hidden project. The redaction applies to every API response that carries a block, not only to list and show. That includes the write routes that return a ticket or comment struct, such as a comment edit or resolve. A record always has both fields, so an empty value in JSON means withheld. `respondent` is free text, like the comment body. Event payloads do not carry the blocks in this task.
 
 **Why record files, not frontmatter.** [Link declarations](#record-each-declaration-beside-its-link) live in frontmatter because each must change in the same write as its paired `depends_on` entry. A request or response record never changes after it is written, and it pairs with a whole ticket or comment, not with an entry in a list. A separate file therefore survives every older writer, which frontmatter would not: an older daemon that rewrote `ticket.md` would drop the request type and so lift the fulfillment guard.
 
