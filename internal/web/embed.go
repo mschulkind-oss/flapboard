@@ -872,8 +872,23 @@ type Renderer struct {
 	allowedImageHosts []string
 	md                goldmark.Markdown
 	funcs             template.FuncMap
-	tmplMu            sync.RWMutex
-	tmpls             map[string]*template.Template
+	cache             *templateCache
+	// sink, when set, receives each prepared view model in place of rendered HTML.
+	sink func(any)
+}
+
+// templateCache holds parsed embedded templates. It is shared by shallow copies of a Renderer.
+type templateCache struct {
+	mu    sync.RWMutex
+	tmpls map[string]*template.Template
+}
+
+// WithViewSink returns a shallow copy of r whose Render methods pass each prepared view model to fn
+// instead of writing HTML. The copy shares r's template cache; r itself is unchanged.
+func (r *Renderer) WithViewSink(fn func(any)) *Renderer {
+	c := *r
+	c.sink = fn
+	return &c
 }
 
 // NewRenderer creates a Renderer. When devMode is true, templates and CSS are read
@@ -883,6 +898,7 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 		devDir = filepath.Join("internal", "web")
 	}
 	r := &Renderer{
+		cache:   &templateCache{},
 		devMode: devMode,
 		devDir:  devDir,
 		md:      goldmark.New(goldmark.WithExtensions(extension.GFM)),
@@ -927,7 +943,7 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 		opt(r)
 	}
 	if !r.devMode {
-		r.tmpls = make(map[string]*template.Template, 7)
+		r.cache.tmpls = make(map[string]*template.Template, 7)
 		_, _ = r.loadTemplate("board.html")
 		_, _ = r.loadTemplate("ticket.html")
 		_, _ = r.loadTemplate("surveys.html")
@@ -1050,6 +1066,10 @@ func (r *Renderer) RenderBoard(w io.Writer, data BoardData) error {
 	enrichBoardRowDisplay(data.Tickets)
 	enrichBoardRowDisplay(data.RecentlyCleared)
 	enrichBoardRowDisplay(data.FiledByTickets)
+	if r.sink != nil {
+		r.sink(data)
+		return nil
+	}
 	return tmpl.Execute(w, &data)
 }
 
@@ -1069,6 +1089,10 @@ func (r *Renderer) RenderExternal(w io.Writer, data ExternalData) error {
 	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
+	if r.sink != nil {
+		r.sink(data)
+		return nil
+	}
 	return tmpl.Execute(w, &data)
 }
 
@@ -1080,6 +1104,10 @@ func (r *Renderer) RenderSurveys(w io.Writer, data SurveysData) error {
 	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
+	if r.sink != nil {
+		r.sink(data)
+		return nil
+	}
 	return tmpl.Execute(w, &data)
 }
 
@@ -1091,6 +1119,10 @@ func (r *Renderer) RenderRoadmap(w io.Writer, data RoadmapData) error {
 	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
+	if r.sink != nil {
+		r.sink(data)
+		return nil
+	}
 	return tmpl.Execute(w, &data)
 }
 
@@ -1105,6 +1137,10 @@ func (r *Renderer) RenderOutbox(w io.Writer, data OutboxData) error {
 	for i := range data.PRActions {
 		data.PRActions[i].ReadOnly = r.readOnly
 	}
+	if r.sink != nil {
+		r.sink(data)
+		return nil
+	}
 	return tmpl.Execute(w, &data)
 }
 
@@ -1116,6 +1152,10 @@ func (r *Renderer) RenderFeedback(w io.Writer, data FeedbackData) error {
 	}
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
+	if r.sink != nil {
+		r.sink(data)
+		return nil
+	}
 	return tmpl.Execute(w, &data)
 }
 
@@ -1297,7 +1337,7 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		prActions[i].ReadOnly = r.readOnly
 		prActions[i].Redirect = "/tickets/" + t.DisplayID()
 	}
-	return tmpl.Execute(w, TicketPageData{
+	page := TicketPageData{
 		Sidebar:                 sb,
 		SummariesUnavailable:    opts.SummariesUnavailable,
 		OutgoingUnavailable:     opts.OutgoingUnavailable,
@@ -1335,7 +1375,12 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		ProjectDirectoryJSON:    lctx.DirectoryJSON(),
 		DevMode:                 r.devMode,
 		ReadOnly:                r.readOnly,
-	})
+	}
+	if r.sink != nil {
+		r.sink(page)
+		return nil
+	}
+	return tmpl.Execute(w, page)
 }
 
 func shortActorName(a string) string {
@@ -1563,16 +1608,16 @@ func (r *Renderer) loadTemplate(name string) (*template.Template, error) {
 		return template.New(name).Funcs(r.funcs).Parse(string(b))
 	}
 
-	r.tmplMu.RLock()
-	if tmpl, ok := r.tmpls[name]; ok {
-		r.tmplMu.RUnlock()
+	r.cache.mu.RLock()
+	if tmpl, ok := r.cache.tmpls[name]; ok {
+		r.cache.mu.RUnlock()
 		return tmpl, nil
 	}
-	r.tmplMu.RUnlock()
+	r.cache.mu.RUnlock()
 
-	r.tmplMu.Lock()
-	defer r.tmplMu.Unlock()
-	if tmpl, ok := r.tmpls[name]; ok {
+	r.cache.mu.Lock()
+	defer r.cache.mu.Unlock()
+	if tmpl, ok := r.cache.tmpls[name]; ok {
 		return tmpl, nil
 	}
 	b, err := embeddedFS.ReadFile("templates/" + name)
@@ -1583,10 +1628,10 @@ func (r *Renderer) loadTemplate(name string) (*template.Template, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.tmpls == nil {
-		r.tmpls = make(map[string]*template.Template, 2)
+	if r.cache.tmpls == nil {
+		r.cache.tmpls = make(map[string]*template.Template, 2)
 	}
-	r.tmpls[name] = tmpl
+	r.cache.tmpls[name] = tmpl
 	return tmpl, nil
 }
 

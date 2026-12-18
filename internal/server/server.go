@@ -315,6 +315,9 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/projects/{slug}/docs", s.requireAuth(http.HandlerFunc(s.handleListDocs)))
 	s.mux.Handle("GET /v1/projects/{slug}/docs/{path...}", s.requireAuth(http.HandlerFunc(s.handleGetDoc)))
 
+	// Read-only JSON view models for the Vite/React UI (same handlers and scoping as /ui HTML).
+	s.registerUIAPIRoutes()
+
 	// Embedded read-only Web UI (enabled by default).
 	if !s.opts.DisableWebUI {
 		webRoute := func(pattern string, fn http.HandlerFunc) {
@@ -2132,7 +2135,7 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 
 	tRender := time.Now()
 	var buf bytes.Buffer
-	if err := s.web.RenderBoard(&buf, web.BoardData{
+	if err := s.rendererFor(r).RenderBoard(&buf, web.BoardData{
 		Sidebar:                    sidebar,
 		SelectedDetail:             bySlug[selectedProj],
 		Flow:                       flow,
@@ -2479,7 +2482,7 @@ func (s *Server) handleWebExternal(w http.ResponseWriter, r *http.Request) {
 	summaryUnavailable := extSidebar.ExternalUnavailable
 
 	var buf bytes.Buffer
-	if err := s.web.RenderExternal(&buf, web.ExternalData{
+	if err := s.rendererFor(r).RenderExternal(&buf, web.ExternalData{
 		Sidebar:                  extSidebar,
 		SourcesUnavailable:       summariesErr != nil,
 		Sources:                  sources,
@@ -2582,7 +2585,7 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 
 	tRender := time.Now()
 	var buf bytes.Buffer
-	if err := s.web.RenderTicketDetail(&buf, t, comments, summaries, outgoingCounts, web.TicketRenderOptions{
+	if err := s.rendererFor(r).RenderTicketDetail(&buf, t, comments, summaries, outgoingCounts, web.TicketRenderOptions{
 		PRActions:               prActions,
 		PRActionsUnavailable:    prActionsErr != nil,
 		Sidebar:                 &sideCounts,
@@ -2702,7 +2705,7 @@ func (s *Server) handleWebSurveys(w http.ResponseWriter, r *http.Request) {
 
 	tRender := time.Now()
 	var buf bytes.Buffer
-	if err := s.web.RenderSurveys(&buf, web.SurveysData{
+	if err := s.rendererFor(r).RenderSurveys(&buf, web.SurveysData{
 		Sidebar:             sidebar,
 		SelectedStatus:      status,
 		ActiveCount:         activeCount,
@@ -2945,7 +2948,7 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	dbDur := time.Since(tDB)
 	tRender := time.Now()
 	var buf bytes.Buffer
-	if err := s.web.RenderOutbox(&buf, web.OutboxData{
+	if err := s.rendererFor(r).RenderOutbox(&buf, web.OutboxData{
 		Sidebar:              sidebar,
 		CommentsUnavailable:  commentsErr != nil || sidebar.OutboxUnavailable,
 		TicketsUnavailable:   ticketsErr != nil || summariesErr != nil,
@@ -3366,7 +3369,7 @@ func (s *Server) handleWebFeedback(w http.ResponseWriter, r *http.Request) {
 	fallbackURL := githubsync.PrefilledIssueURL(hub.SelfFeedbackRepo, defaultTitle, defaultBody)
 
 	var buf bytes.Buffer
-	if err := s.web.RenderFeedback(&buf, web.FeedbackData{
+	if err := s.rendererFor(r).RenderFeedback(&buf, web.FeedbackData{
 		Sidebar:                    sidebar,
 		ExternalSummary:            extSummary,
 		SummaryUnavailable:         summaryUnavailable,
@@ -4254,7 +4257,7 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.web.RenderRoadmap(w, data); err != nil {
+	if err := s.rendererFor(r).RenderRoadmap(w, data); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }
