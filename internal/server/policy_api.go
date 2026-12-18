@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/policy"
 	"github.com/mschulkind-oss/flapboard/internal/store"
@@ -1065,4 +1067,78 @@ func (g *readGate) sanitizePayloadRef(kind refKind, v any) (any, bool) {
 	default:
 		return v, true
 	}
+}
+
+type defectVerificationReq struct {
+	ExpectedBehavior string `json:"expected_behavior"`
+	Reproduction     string `json:"reproduction"`
+}
+
+// handleRecordDefectVerification serves POST /v1/tickets/{id}/defect-verification.
+func (s *Server) handleRecordDefectVerification(w http.ResponseWriter, r *http.Request) {
+	var req defectVerificationReq
+	// Each decoded field is capped at model.MaxBodyBytes by the hub. A JSON string byte may be
+	// written as a six-byte \u00XX escape, so two maximal fields need up to 12*MaxBodyBytes raw
+	// bytes plus object overhead. The raw cap allows every valid encoding of in-limit fields.
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 12*model.MaxBodyBytes+4*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	id := r.PathValue("id")
+	if !s.defectVerificationTicketAllowed(w, r, id) {
+		return
+	}
+	rec, err := s.hub.RecordDefectVerification(id, s.principalFromRequest(r), req.ExpectedBehavior, req.Reproduction)
+	if !s.writeDefectVerificationErr(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"defect_verification": rec})
+}
+
+// handleClearDefectVerification serves DELETE /v1/tickets/{id}/defect-verification.
+func (s *Server) handleClearDefectVerification(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.defectVerificationTicketAllowed(w, r, id) {
+		return
+	}
+	if !s.writeDefectVerificationErr(w, s.hub.ClearDefectVerification(id, s.principalFromRequest(r))) {
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// writeDefectVerificationErr maps hub refusals to the documented codes and reports whether to continue.
+func (s *Server) writeDefectVerificationErr(w http.ResponseWriter, err error) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, hub.ErrVerificationNotIndependent):
+		writeError(w, http.StatusConflict, "verification_not_independent", err.Error())
+	case errors.Is(err, hub.ErrDefectVerifierForbidden):
+		writeErrorHint(w, http.StatusForbidden, "policy_denied", err.Error(), "use a token declared with defect_verifier: true in config.yaml")
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
+	default:
+		writeError(w, http.StatusBadRequest, "defect_verification_failed", err.Error())
+	}
+	return false
+}
+
+// defectVerificationTicketAllowed applies token and trusted-scope isolation, then gate:triage.
+// A ticket outside the caller's scope reads as not found.
+func (s *Server) defectVerificationTicketAllowed(w http.ResponseWriter, r *http.Request, id string) bool {
+	scope, ok := s.checkTicketInScope(w, r, id)
+	if !ok {
+		return false
+	}
+	t, _, err := s.hub.GetTicket(id, "")
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
+		return false
+	}
+	if scope != "" && t.Project != scope {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return false
+	}
+	return s.enforceTicketPolicy(w, r, policy.ActionGateTriage, id)
 }

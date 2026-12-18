@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -510,4 +511,101 @@ func nonNil(m map[string]string) map[string]string {
 		return map[string]string{}
 	}
 	return m
+}
+
+// ErrDefectVerifierForbidden reports a token without defect_verifier: true (403).
+var ErrDefectVerifierForbidden = errors.New("defect verification requires a token with defect_verifier: true")
+
+// ErrVerificationNotIndependent reports an attester that cannot be shown independent of the contribution author (409).
+var ErrVerificationNotIndependent = errors.New("verification_not_independent")
+
+// contributionAuthorKey returns the independence key for a ticket's external author,
+// or "" when none is recorded. Only GitHub tickets carry one; reporter is never used.
+func contributionAuthorKey(t model.Ticket) string {
+	if t.ExternalRef == nil || strings.ToLower(t.ExternalRef.Adapter) != "github" {
+		return ""
+	}
+	author := strings.ToLower(strings.TrimSpace(t.Context["author"]))
+	if author == "" {
+		return ""
+	}
+	return "github:" + author
+}
+
+// checkDefectVerifier applies the independence checks in order: refused principal kinds,
+// a token without defect_verifier, a missing author key, then an author key the token holder declared.
+func checkDefectVerifier(t model.Ticket, p policy.Principal) error {
+	switch p.Kind {
+	case policy.PrincipalPoller, policy.PrincipalBridge, policy.PrincipalAnonymous, policy.PrincipalConsumer:
+		return fmt.Errorf("%w: principal kind %q may not attest defects", ErrVerificationNotIndependent, p.Kind)
+	}
+	if !p.DefectVerifier {
+		return ErrDefectVerifierForbidden
+	}
+	key := contributionAuthorKey(t)
+	if key == "" {
+		return fmt.Errorf("%w: ticket has no recorded external author to verify independence against", ErrVerificationNotIndependent)
+	}
+	if slices.Contains(p.ExternalIdentities, key) {
+		return fmt.Errorf("%w: verifier holds the external identity %q of this ticket's author", ErrVerificationNotIndependent, key)
+	}
+	return nil
+}
+
+// RecordDefectVerification records that an external defect was reproduced, after the
+// independence checks, and emits ticket.defect_verified.
+func (h *Hub) RecordDefectVerification(id string, p policy.Principal, expected, repro string) (model.DefectVerification, error) {
+	if strings.TrimSpace(expected) == "" || strings.TrimSpace(repro) == "" {
+		return model.DefectVerification{}, fmt.Errorf("expected_behavior and reproduction are required")
+	}
+	if len(expected) > model.MaxBodyBytes || len(repro) > model.MaxBodyBytes {
+		return model.DefectVerification{}, fmt.Errorf("expected_behavior and reproduction must each be at most %d bytes", model.MaxBodyBytes)
+	}
+	t, _, err := h.GetTicket(id, "")
+	if err != nil {
+		return model.DefectVerification{}, err
+	}
+	if err := checkDefectVerifier(t, p); err != nil {
+		return model.DefectVerification{}, err
+	}
+	rec := model.DefectVerification{
+		ExpectedBehavior: strings.TrimSpace(expected),
+		Reproduction:     strings.TrimSpace(repro),
+		VerifiedBy:       p.ID,
+		VerifiedAt:       time.Now().UTC(),
+	}
+	if err := h.store.SetDefectVerification(t.ID, rec); err != nil {
+		return model.DefectVerification{}, err
+	}
+	h.emitDefectVerificationEvent("ticket.defect_verified", t, p.ID)
+	return rec, nil
+}
+
+// ClearDefectVerification removes a recorded defect verification and emits ticket.defect_verification_cleared.
+func (h *Hub) ClearDefectVerification(id string, p policy.Principal) error {
+	t, _, err := h.GetTicket(id, "")
+	if err != nil {
+		return err
+	}
+	if err := checkDefectVerifier(t, p); err != nil {
+		return err
+	}
+	if err := h.store.ClearDefectVerification(t.ID); err != nil {
+		return err
+	}
+	h.emitDefectVerificationEvent("ticket.defect_verification_cleared", t, p.ID)
+	return nil
+}
+
+func (h *Hub) emitDefectVerificationEvent(evType string, t model.Ticket, actor string) {
+	// Append the event only. The sidecar write touches no ticket state, so rewriting the ticket
+	// row from a snapshot could overwrite a concurrent update or re-index a moved ticket's old ID.
+	ev, err := h.index.AppendEvent(model.Event{
+		Type: evType, Project: t.Project, TicketID: t.ID, DisplayID: t.DisplayID(),
+		Status: t.Status, Kind: t.Kind, Actor: actor,
+		Payload: map[string]any{"verified_by": actor},
+	})
+	if err == nil {
+		h.bus.TryPub(ev, eventTopic)
+	}
 }

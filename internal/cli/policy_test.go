@@ -245,3 +245,96 @@ func TestCLIPolicyExplainShowsBindings(t *testing.T) {
 		t.Fatalf("rules output missing bindings:\n%s", out.String())
 	}
 }
+
+func TestCLIPolicyVerifyDefectAndExternalDefaults(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	cfg := &config.Config{
+		AllowProjects: []string{"alpha"},
+		Tokens: []config.TokenEntry{
+			{Name: "qa", Value: "tok-qa", Project: "alpha", DefectVerifier: true},
+			{Name: "bot", Value: "tok-bot", Project: "alpha"},
+		},
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "alpha", Actor: "test"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	tk, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "alpha", Actor: "github", Kind: "bug", Title: "Crash",
+		Context:    map[string]string{"author": "bob"},
+		Ref:        model.ExternalRef{Adapter: "github", Key: "o/a#9", Kind: "issue", State: "open"},
+		Provenance: "github:o/a", Trust: model.TrustUntrusted, Sensitivity: model.SensitivityPublic, SourceRef: "o/a#9",
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket: %v", err)
+	}
+	srv, err := server.New(h, server.Options{})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	var out, errBuf bytes.Buffer
+	// A token without defect_verifier is refused.
+	if code := Run([]string{"policy", "verify-defect", tk.ID, "--expected", "no crash", "--reproduction", "run twice",
+		"--url", ts.URL, "--token", "tok-bot"}, nil, &out, &errBuf); code == 0 {
+		t.Fatalf("verify-defect by non-verifier token must fail; stdout=%s", out.String())
+	}
+
+	// A verifier token records the attestation.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"policy", "verify-defect", tk.ID, "--expected", "no crash", "--reproduction", "run twice",
+		"--url", ts.URL, "--token", "tok-qa"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("verify-defect exit = %d, stderr=%s", code, errBuf.String())
+	}
+	if rec, err := h.GetDefectVerification(tk.ID); err != nil || rec == nil || rec.Reproduction != "run twice" {
+		t.Fatalf("record after verify-defect = %+v, %v", rec, err)
+	}
+
+	// Explain by ticket reports defect_verified from the canonical record.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"policy", "explain", "--url", ts.URL, "--token", "tok-qa",
+		"--action", "gate:build", "--ticket", tk.ID}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("policy explain exit = %d, stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "defect_verified=true") {
+		t.Fatalf("explain output must show defect_verified=true:\n%s", out.String())
+	}
+
+	// Rules text shows the effective external_defaults.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"policy", "rules", "--url", ts.URL, "--token", "tok-qa"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("policy rules exit = %d, stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "external_defaults: consider=") {
+		t.Fatalf("rules output must include external_defaults:\n%s", out.String())
+	}
+
+	// Clear removes the record.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"policy", "verify-defect", tk.ID, "--clear",
+		"--url", ts.URL, "--token", "tok-qa"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("verify-defect --clear exit = %d, stderr=%s", code, errBuf.String())
+	}
+	if rec, _ := h.GetDefectVerification(tk.ID); rec != nil {
+		t.Fatalf("record should be cleared, got %+v", rec)
+	}
+}

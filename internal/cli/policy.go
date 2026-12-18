@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -60,11 +61,13 @@ func cmdPolicy(args []string, stdout, stderr io.Writer) error {
 		return cmdPolicyExplain(rest, stdout, stderr)
 	case "rules":
 		return cmdPolicyRules(rest, stdout, stderr)
+	case "verify-defect":
+		return cmdPolicyVerifyDefect(rest, stdout, stderr)
 	case "help", "-h", "--help":
 		printPolicyUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("unknown policy subcommand %q (expected explain or rules)", sub)
+		return fmt.Errorf("unknown policy subcommand %q (expected explain, rules, or verify-defect)", sub)
 	}
 }
 
@@ -143,9 +146,9 @@ func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
 	writeBindings(stdout, resp.Principal.Bindings)
 	_, _ = fmt.Fprintf(stdout, "action:    %s\n", resp.Action)
 	if resp.Resource.Project != "" || resp.Resource.TicketID != "" {
-		_, _ = fmt.Fprintf(stdout, "resource:  project=%s ticket=%s kind=%s provenance=%s trust=%s",
+		_, _ = fmt.Fprintf(stdout, "resource:  project=%s ticket=%s kind=%s provenance=%s trust=%s defect_verified=%v",
 			emptyDash(resp.Resource.Project), emptyDash(resp.Resource.TicketID), emptyDash(resp.Resource.Kind),
-			emptyDash(resp.Resource.Provenance), emptyDash(resp.Resource.Trust))
+			emptyDash(resp.Resource.Provenance), emptyDash(resp.Resource.Trust), resp.Resource.DefectVerified)
 		if resp.Resource.Visibility != "" {
 			_, _ = fmt.Fprintf(stdout, " visibility=%s", resp.Resource.Visibility)
 		}
@@ -182,6 +185,76 @@ func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
 			_, _ = fmt.Fprintf(stdout, "  - %s [%s] (%s): %s%s\n", m.ID, m.Effect, m.Origin, m.Reason, binding)
 		}
 	}
+	return nil
+}
+
+// cmdPolicyVerifyDefect records (or with --clear, removes) the hub-side defect verification
+// that gate:build's default repair: verified needs. Requires a defect_verifier token.
+func cmdPolicyVerifyDefect(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("policy verify-defect", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ticket := fs.String("ticket", "", "external ticket ID to verify (alternative to the positional ID)")
+	expected := fs.String("expected", "", "expected behavior that the defect violates (required)")
+	reproduction := fs.String("reproduction", "", "steps that reproduced the defect (required)")
+	fs.StringVar(reproduction, "repro", "", "alias for --reproduction")
+	clear := fs.Bool("clear", false, "remove the recorded verification instead")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	baseURL := fs.String("url", "", "hub base URL (overrides FLAPBOARD_URL)")
+	token := fs.String("token", "", "bearer token (overrides FLAPBOARD_TOKEN)")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard policy verify-defect <ticket> --expected <text> --reproduction <text> [--clear] [--json]")
+		fs.PrintDefaults()
+	}
+	var positional []string
+	rest := args
+	for len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		positional = append(positional, rest[0])
+		rest = rest[1:]
+	}
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	positional = append(positional, fs.Args()...)
+	id := strings.TrimSpace(*ticket)
+	if len(positional) > 1 {
+		return errors.New("expected one ticket ID")
+	}
+	if len(positional) == 1 {
+		if id != "" && id != positional[0] {
+			return errors.New("ticket given both positionally and with --ticket")
+		}
+		id = positional[0]
+	}
+	if id == "" {
+		return errors.New("a ticket ID is required")
+	}
+	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
+	if err != nil {
+		return err
+	}
+	path := "/v1/tickets/" + url.PathEscape(id) + "/defect-verification"
+	if *clear {
+		if err := c.doJSON(http.MethodDelete, path, nil, "", nil); err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeIndentedJSON(stdout, map[string]any{"ticket": id, "cleared": true})
+		}
+		_, _ = fmt.Fprintf(stdout, "cleared defect verification for %s\n", id)
+		return nil
+	}
+	if strings.TrimSpace(*expected) == "" || strings.TrimSpace(*reproduction) == "" {
+		return errors.New("--expected and --reproduction are required")
+	}
+	var resp map[string]any
+	body := map[string]string{"expected_behavior": *expected, "reproduction": *reproduction}
+	if err := c.doJSON(http.MethodPost, path, body, "", &resp); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeIndentedJSON(stdout, resp)
+	}
+	_, _ = fmt.Fprintf(stdout, "recorded defect verification for %s\n", id)
 	return nil
 }
 
@@ -223,6 +296,8 @@ func cmdPolicyRules(args []string, stdout, stderr io.Writer) error {
 	writeBindings(stdout, resp.Principal.Bindings)
 	_, _ = fmt.Fprintf(stdout, "defaults:  auto_build_kinds=%v require_human_approval=%v close_on_publish=%s\n",
 		resp.Defaults.AutoBuildKinds, resp.Defaults.RequireHumanApproval, resp.Defaults.CloseOnPublish)
+	_, _ = fmt.Fprintf(stdout, "external_defaults: consider=%s repair=%s design=%s\n",
+		resp.Defaults.ExternalDefaults.Consider, resp.Defaults.ExternalDefaults.Repair, resp.Defaults.ExternalDefaults.Design)
 	if len(resp.Rules) == 0 {
 		_, _ = fmt.Fprintln(stdout, "rules:     (none)")
 		return nil
