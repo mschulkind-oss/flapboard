@@ -122,6 +122,10 @@ func (f EventFilter) Matches(ev model.Event) bool {
 		if !matched && len(ev.Targets) > 0 && slicesIntersects(f.ForProjects, ev.Targets) {
 			matched = true
 		}
+		// Lifecycle subscribers snapshotted onto a status change at event time (TG-D12).
+		if !matched && ev.Type == "ticket.status_changed" && slicesIntersects(f.ForProjects, payloadStringSlice(ev.Payload, "lifecycle_subscribers")) {
+			matched = true
+		}
 		if !matched {
 			return false
 		}
@@ -412,7 +416,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "21"
+	const targetSchemaVersion = "22"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -421,6 +425,7 @@ func (idx *Index) initSchema() error {
 			`DROP TABLE IF EXISTS tickets`,
 			`DROP TABLE IF EXISTS ticket_aliases`,
 			`DROP TABLE IF EXISTS ticket_dependencies`,
+			`DROP TABLE IF EXISTS ticket_lifecycle_subscriptions`,
 			`DROP TABLE IF EXISTS comments`,
 			`DROP TABLE IF EXISTS tickets_fts`,
 			`DROP TABLE IF EXISTS events`,
@@ -594,6 +599,17 @@ func (idx *Index) initSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_ticket_deps_target ON ticket_dependencies(depends_on_id, ticket_id);
 
+	CREATE TABLE IF NOT EXISTS ticket_lifecycle_subscriptions (
+		ticket_id TEXT NOT NULL,
+		project TEXT NOT NULL,
+		transitions_json TEXT NOT NULL,
+		subscriber TEXT,
+		created_at TEXT,
+		updated_at TEXT,
+		PRIMARY KEY (ticket_id, project)
+	);
+	CREATE INDEX IF NOT EXISTS idx_ticket_lifecycle_subs_project ON ticket_lifecycle_subscriptions(project, ticket_id);
+
 	CREATE TABLE IF NOT EXISTS pr_actions (
 		id TEXT PRIMARY KEY,
 		ticket_id TEXT NOT NULL,
@@ -697,6 +713,7 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		`DELETE FROM tickets`,
 		`DELETE FROM ticket_aliases`,
 		`DELETE FROM ticket_dependencies`,
+		`DELETE FROM ticket_lifecycle_subscriptions`,
 		`DELETE FROM comments`,
 		`DELETE FROM tickets_fts`,
 		`DELETE FROM events`,
@@ -733,6 +750,11 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		}
 		if err := rebuildFTSTx(tx, b.Ticket, b.Comments); err != nil {
 			return "", 0, err
+		}
+		for _, sub := range b.Subscriptions {
+			if err := insertLifecycleSubscriptionTx(tx, b.Ticket.ID, sub); err != nil {
+				return "", 0, err
+			}
 		}
 	}
 
@@ -797,6 +819,9 @@ func (idx *Index) MoveTicketAndEvent(oldID string, moved model.Ticket, comments 
 		return model.Event{}, err
 	}
 	if _, err := tx.Exec(`DELETE FROM ticket_dependencies WHERE ticket_id = ?`, oldID); err != nil {
+		return model.Event{}, err
+	}
+	if _, err := tx.Exec(`UPDATE ticket_lifecycle_subscriptions SET ticket_id = ? WHERE ticket_id = ?`, moved.ID, oldID); err != nil {
 		return model.Event{}, err
 	}
 	names := append([]string{oldID, moved.ID}, moved.Aliases...)
@@ -1740,7 +1765,7 @@ func rebuildFTSTx(tx *sql.Tx, t model.Ticket, comments []model.Comment) error {
 
 func appendEventTx(tx *sql.Tx, ev model.Event) (model.Event, error) {
 	if ev.Timestamp.IsZero() {
-		ev.Timestamp = time.Now().UTC().Truncate(time.Second)
+		ev.Timestamp = time.Now().UTC()
 	}
 	watchersJSON, _ := json.Marshal(nonNilSlice(ev.Watchers))
 	topicsJSON, _ := json.Marshal(nonNilSlice(ev.Topics))
@@ -1750,7 +1775,7 @@ func appendEventTx(tx *sql.Tx, ev model.Event) (model.Event, error) {
 		INSERT INTO events (epoch, type, project, ticket_id, display_id, status, kind, actor, watchers_json, topics_json, targets_json, timestamp, payload_json, provenance, trust, sensitivity, source_ref, lifecycle_state)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ev.Epoch, ev.Type, ev.Project, ev.TicketID, ev.DisplayID,
-		ev.Status, ev.Kind, ev.Actor, string(watchersJSON), string(topicsJSON), string(targetsJSON), ev.Timestamp.UTC().Format(time.RFC3339), string(payloadJSON),
+		ev.Status, ev.Kind, ev.Actor, string(watchersJSON), string(topicsJSON), string(targetsJSON), ev.Timestamp.UTC().Format(time.RFC3339Nano), string(payloadJSON),
 		ev.Provenance, ev.Trust, ev.Sensitivity, ev.SourceRef, ev.LifecycleState,
 	)
 	if err != nil {
@@ -4159,4 +4184,737 @@ func projectFilter(col string, allow map[string]bool, allowed []string) (string,
 		return "1", nil
 	}
 	return inClause(col, allowed)
+}
+
+// insertLifecycleSubscriptionTx writes one canonical subscription row. Live writes and Rebuild share it so both paths stay identical.
+func insertLifecycleSubscriptionTx(tx *sql.Tx, ticketID string, s model.LifecycleSubscription) error {
+	transitions := s.Transitions
+	if transitions == nil {
+		transitions = []string{}
+	}
+	tj, err := json.Marshal(transitions)
+	if err != nil {
+		return fmt.Errorf("encode lifecycle transitions: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO ticket_lifecycle_subscriptions (ticket_id, project, transitions_json, subscriber, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		ticketID, s.Project, string(tj), s.Subscriber, s.CreatedAt.UTC().Format(time.RFC3339Nano), s.UpdatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+		return fmt.Errorf("insert lifecycle subscription: %w", err)
+	}
+	return nil
+}
+
+// UpsertLifecycleSubscription writes a project's canonical subscription to a ticket's lifecycle transitions.
+func (idx *Index) UpsertLifecycleSubscription(ticketID string, s model.LifecycleSubscription) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin subscription tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := insertLifecycleSubscriptionTx(tx, ticketID, s); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteLifecycleSubscription removes a project's subscription to a ticket.
+func (idx *Index) DeleteLifecycleSubscription(ticketID, project string) error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if _, err := idx.db.Exec(`DELETE FROM ticket_lifecycle_subscriptions WHERE ticket_id = ? AND project = ?`, ticketID, project); err != nil {
+		return fmt.Errorf("delete lifecycle subscription: %w", err)
+	}
+	return nil
+}
+
+// ListLifecycleSubscriptions returns a ticket's subscriptions sorted by project.
+func (idx *Index) ListLifecycleSubscriptions(ticketID string) ([]model.LifecycleSubscription, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	rows, err := idx.db.Query(`SELECT project, transitions_json, subscriber, created_at, updated_at FROM ticket_lifecycle_subscriptions WHERE ticket_id = ? ORDER BY project`, ticketID)
+	if err != nil {
+		return nil, fmt.Errorf("list lifecycle subscriptions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []model.LifecycleSubscription
+	for rows.Next() {
+		var s model.LifecycleSubscription
+		var tj, sub, created, updated sql.NullString
+		if err := rows.Scan(&s.Project, &tj, &sub, &created, &updated); err != nil {
+			return nil, err
+		}
+		if tj.Valid && tj.String != "" {
+			if err := json.Unmarshal([]byte(tj.String), &s.Transitions); err != nil {
+				return nil, fmt.Errorf("decode lifecycle transitions: %w", err)
+			}
+		}
+		s.Subscriber = sub.String
+		s.CreatedAt, _ = time.Parse(time.RFC3339Nano, created.String)
+		s.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated.String)
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// LifecycleSubscribersForTransitions returns the sorted, unique projects whose stored subscription on ticketID
+// matches the fired transitions (TG-D12 event-time snapshot helper).
+func (idx *Index) LifecycleSubscribersForTransitions(ticketID string, fired []string, statusChanged bool) ([]string, error) {
+	subs, err := idx.ListLifecycleSubscriptions(ticketID)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, s := range subs {
+		if s.Project == "" || seen[s.Project] {
+			continue
+		}
+		if model.LifecycleSubscriptionMatches(s.Transitions, fired, statusChanged) {
+			seen[s.Project] = true
+			out = append(out, s.Project)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// IndexedDependencyEdge is one stored ticket_dependencies row with its declaration attribution (TG-D11).
+type IndexedDependencyEdge struct {
+	TicketID          string
+	DependsOnID       string
+	DeclaredProject   *string
+	DeclaredPrincipal *string
+	DeclaredActor     *string
+	DeclaredAt        *time.Time
+}
+
+func nullableDependencyString(ns sql.NullString) *string {
+	if !ns.Valid || ns.String == "" {
+		return nil
+	}
+	s := ns.String
+	return &s
+}
+
+// DependencyEdgesForTickets returns every edge where a given ticket is the dependent or the named blocker.
+func (idx *Index) DependencyEdgesForTickets(ids []string) ([]IndexedDependencyEdge, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	seen := make(map[string]bool)
+	var out []IndexedDependencyEdge
+	for _, chunk := range chunkStrings(ids, sqlInChunk) {
+		args := append(stringArgs(chunk), stringArgs(chunk)...)
+		rows, err := idx.db.Query(`
+			SELECT ticket_id, depends_on_id, declared_project, declared_principal, declared_actor, declared_at
+			FROM ticket_dependencies
+			WHERE ticket_id IN (`+placeholders(len(chunk))+`) OR depends_on_id IN (`+placeholders(len(chunk))+`)
+			ORDER BY ticket_id, depends_on_id`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("dependency edges: %w", err)
+		}
+		for rows.Next() {
+			var e IndexedDependencyEdge
+			var proj, prin, act, at sql.NullString
+			if err := rows.Scan(&e.TicketID, &e.DependsOnID, &proj, &prin, &act, &at); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			key := e.TicketID + "\x00" + e.DependsOnID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			e.DeclaredProject = nullableDependencyString(proj)
+			e.DeclaredPrincipal = nullableDependencyString(prin)
+			e.DeclaredActor = nullableDependencyString(act)
+			if s := nullableDependencyString(at); s != nil {
+				if ts, perr := time.Parse(time.RFC3339Nano, *s); perr == nil {
+					e.DeclaredAt = &ts
+				}
+			}
+			out = append(out, e)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+// TicketsByIDs loads canonical tickets by ID keyed by ID. Unknown IDs are omitted.
+func (idx *Index) TicketsByIDs(ids []string) (map[string]model.Ticket, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return ticketsByIDsLocked(idx.db, ids)
+}
+
+// ticketsByIDsLocked is TicketsByIDs without locking; callers must hold idx.mu.
+func ticketsByIDsLocked(db *sql.DB, ids []string) (map[string]model.Ticket, error) {
+	out := make(map[string]model.Ticket, len(ids))
+	for _, chunk := range chunkStrings(ids, sqlInChunk) {
+		rows, err := db.Query(`
+			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
+			       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
+			       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+			       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json,
+			       created_at, updated_at
+			FROM tickets WHERE id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
+		if err != nil {
+			return nil, fmt.Errorf("tickets by ids: %w", err)
+		}
+		for rows.Next() {
+			t, err := scanTicket(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[t.ID] = t
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+// attnBlockerRow is one visible dependency row with its live blocker state for fulfillment (TG-D12).
+type attnBlockerRow struct {
+	DependsOnID string
+	Exists      bool
+	Status      string
+	UpdatedAt   time.Time
+	Request     *model.HumanRequest
+}
+
+// attnEvent is a lifecycle-relevant event loaded for attention evaluation.
+type attnEvent struct {
+	Seq     int64
+	Type    string
+	At      time.Time
+	Actor   string
+	Payload map[string]any
+}
+
+// attentionWatermarkFor mirrors evaluateTicketAttention's watermark: max of P's filing, P's comments, and P's ack.
+func attentionWatermarkFor(t model.Ticket, comments []model.Comment, p string, events []attnEvent) time.Time {
+	var wm time.Time
+	if model.CanonicalProject(t.Reporter) == p {
+		wm = t.CreatedAt
+	}
+	// comment.created events carry the reply's event-precision time; the comment record is whole-second.
+	preciseAt := make(map[string]time.Time)
+	for _, ev := range events {
+		if ev.Type != "comment.created" {
+			continue
+		}
+		if id := model.NormalizeCommentID(payloadString(ev.Payload, "comment_id")); id != "" {
+			if prev, ok := preciseAt[id]; !ok || ev.At.After(prev) {
+				preciseAt[id] = ev.At
+			}
+		}
+	}
+	for _, c := range comments {
+		if model.CanonicalProject(c.Author) != p {
+			continue
+		}
+		at := c.CreatedAt
+		if pt, ok := preciseAt[model.NormalizeCommentID(c.ID)]; ok {
+			at = pt
+		}
+		if at.After(wm) {
+			wm = at
+		}
+	}
+	if raw, ok := t.AckedBy[p]; ok && raw != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil && parsed.After(wm) {
+			wm = parsed
+		}
+	}
+	return wm
+}
+
+// ListAttentionWithBlockerFilter is ListAttention with blocker visibility applied (TG-D11/TG-D12).
+// visibleBlocker reports whether a blocker ID may be shown to the viewer; a nil func permits all.
+// Fulfillment is evaluated strictly over visible blocker rows, and lifecycle_transition catch-up
+// requires exact event-time subscriber eligibility. ListAttention itself is unchanged.
+func (idx *Index) ListAttentionWithBlockerFilter(forProjects []string, includeResolved bool, visibleBlocker func(string) bool) ([]model.AttentionItem, error) {
+	seenProj := make(map[string]bool, len(forProjects))
+	projs := make([]string, 0, len(forProjects))
+	for _, p := range forProjects {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p != "" && !seenProj[p] {
+			seenProj[p] = true
+			projs = append(projs, p)
+		}
+	}
+	if len(projs) == 0 {
+		return nil, nil
+	}
+
+	// Rows are loaded under the index lock and the lock is released before evaluation,
+	// so visibleBlocker may safely read the index (e.g. Hub.GetTicket) without re-entering the lock.
+	in, err := idx.loadBlockerAttentionInputs(projs, includeResolved)
+	if err != nil {
+		return nil, err
+	}
+	return evaluateBlockerAttention(in, projs, includeResolved, visibleBlocker), nil
+}
+
+// blockerAttentionInputs is everything ListAttentionWithBlockerFilter needs, fully loaded into memory.
+type blockerAttentionInputs struct {
+	tickets           []model.Ticket
+	topicsByProject   map[string][]string
+	commentsByTicket  map[string][]model.Comment
+	latestSeqByTicket map[string]int64
+	blockersByTicket  map[string][]attnBlockerRow
+	subsByTicket      map[string]map[string]model.LifecycleSubscription
+	eventsByTicket    map[string][]attnEvent
+}
+
+// loadBlockerAttentionInputs reads all attention inputs under the index read lock and returns without holding it.
+func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved bool) (blockerAttentionInputs, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	var zero blockerAttentionInputs
+
+	topicsByProject := make(map[string][]string, len(projs))
+	if pRows, err := idx.db.Query(`SELECT slug, topics_json FROM projects`); err == nil {
+		for pRows.Next() {
+			var slug, tj string
+			if err := pRows.Scan(&slug, &tj); err == nil && tj != "" && tj != "[]" && tj != "null" {
+				var ts []string
+				if json.Unmarshal([]byte(tj), &ts) == nil && len(ts) > 0 {
+					topicsByProject[strings.ToLower(slug)] = ts
+				}
+			}
+		}
+		_ = pRows.Close()
+	}
+
+	q, qargs := attentionTicketsQuery(projs, topicsByProject, includeResolved)
+	rows, err := idx.db.Query(q, qargs...)
+	if err != nil {
+		return zero, fmt.Errorf("list attention tickets: %w", err)
+	}
+	var tickets []model.Ticket
+	seenTicket := make(map[string]bool)
+	for rows.Next() {
+		t, err := scanTicket(rows)
+		if err != nil {
+			_ = rows.Close()
+			return zero, err
+		}
+		tickets = append(tickets, t)
+		seenTicket[t.ID] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return zero, err
+	}
+	_ = rows.Close()
+
+	// Subscribed tickets are candidates even when no other attention path selects them.
+	subRows, err := idx.db.Query(`SELECT DISTINCT ticket_id FROM ticket_lifecycle_subscriptions WHERE project IN (`+placeholders(len(projs))+`)`, stringArgs(projs)...)
+	if err != nil {
+		return zero, fmt.Errorf("list subscribed attention tickets: %w", err)
+	}
+	var extraIDs []string
+	for subRows.Next() {
+		var id string
+		if err := subRows.Scan(&id); err != nil {
+			_ = subRows.Close()
+			return zero, err
+		}
+		if !seenTicket[id] {
+			extraIDs = append(extraIDs, id)
+		}
+	}
+	_ = subRows.Close()
+	if len(extraIDs) > 0 {
+		extra, err := ticketsByIDsLocked(idx.db, extraIDs)
+		if err != nil {
+			return zero, err
+		}
+		for _, id := range extraIDs {
+			if t, ok := extra[id]; ok {
+				tickets = append(tickets, t)
+			}
+		}
+	}
+
+	candidateIDs := make([]string, len(tickets))
+	for i, t := range tickets {
+		candidateIDs[i] = t.ID
+	}
+
+	commentsByTicket := make(map[string][]model.Comment)
+	latestSeqByTicket := make(map[string]int64)
+	blockersByTicket := make(map[string][]attnBlockerRow)
+	subsByTicket := make(map[string]map[string]model.LifecycleSubscription)
+	eventsByTicket := make(map[string][]attnEvent)
+	for _, chunk := range chunkStrings(candidateIDs, sqlInChunk) {
+		cRows, err := idx.db.Query(`
+			SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
+			       visibility, external_state, external_id, external_url, approved_by,
+			       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json
+			FROM comments WHERE ticket_id IN (`+placeholders(len(chunk))+`) ORDER BY created_at ASC, id ASC`, stringArgs(chunk)...)
+		if err != nil {
+			return zero, fmt.Errorf("list attention comments: %w", err)
+		}
+		cs, err := scanComments(cRows)
+		_ = cRows.Close()
+		if err != nil {
+			return zero, err
+		}
+		for _, c := range cs {
+			commentsByTicket[c.TicketID] = append(commentsByTicket[c.TicketID], c)
+		}
+
+		sRows, err := idx.db.Query(`SELECT ticket_id, MAX(seq) FROM events WHERE ticket_id IN (`+placeholders(len(chunk))+`) GROUP BY ticket_id`, stringArgs(chunk)...)
+		if err != nil {
+			return zero, fmt.Errorf("list attention seq: %w", err)
+		}
+		for sRows.Next() {
+			var tid string
+			var maxSeq int64
+			if err := sRows.Scan(&tid, &maxSeq); err == nil {
+				latestSeqByTicket[tid] = maxSeq
+			}
+		}
+		_ = sRows.Close()
+
+		// Dependency rows keep visibility filtering before any fulfillment decision.
+		bRows, err := idx.db.Query(`
+			SELECT d.ticket_id, d.depends_on_id, b.id IS NOT NULL, b.status, b.updated_at, b.request_json
+			FROM ticket_dependencies d
+			LEFT JOIN tickets b ON b.id = d.depends_on_id
+			WHERE d.ticket_id IN (`+placeholders(len(chunk))+`)
+			ORDER BY d.ticket_id, d.depends_on_id`, stringArgs(chunk)...)
+		if err != nil {
+			return zero, fmt.Errorf("list attention blockers: %w", err)
+		}
+		for bRows.Next() {
+			var tid, depID string
+			var exists bool
+			var status, updated, reqJSON sql.NullString
+			if err := bRows.Scan(&tid, &depID, &exists, &status, &updated, &reqJSON); err != nil {
+				_ = bRows.Close()
+				return zero, err
+			}
+			row := attnBlockerRow{DependsOnID: depID, Exists: exists, Status: status.String}
+			row.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated.String)
+			if reqJSON.Valid && reqJSON.String != "" && reqJSON.String != "null" {
+				var req model.HumanRequest
+				if json.Unmarshal([]byte(reqJSON.String), &req) == nil {
+					row.Request = &req
+				}
+			}
+			blockersByTicket[tid] = append(blockersByTicket[tid], row)
+		}
+		if err := bRows.Err(); err != nil {
+			_ = bRows.Close()
+			return zero, err
+		}
+		_ = bRows.Close()
+
+		sbRows, err := idx.db.Query(`
+			SELECT ticket_id, project, transitions_json, subscriber, created_at, updated_at
+			FROM ticket_lifecycle_subscriptions WHERE ticket_id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
+		if err != nil {
+			return zero, fmt.Errorf("list attention subscriptions: %w", err)
+		}
+		for sbRows.Next() {
+			var tid, proj string
+			var tj, sub, created, updated sql.NullString
+			if err := sbRows.Scan(&tid, &proj, &tj, &sub, &created, &updated); err != nil {
+				_ = sbRows.Close()
+				return zero, err
+			}
+			if !slices.Contains(projs, proj) {
+				continue
+			}
+			var s model.LifecycleSubscription
+			s.Project = proj
+			if tj.Valid && tj.String != "" {
+				_ = json.Unmarshal([]byte(tj.String), &s.Transitions)
+			}
+			s.Subscriber = sub.String
+			s.CreatedAt, _ = time.Parse(time.RFC3339Nano, created.String)
+			s.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated.String)
+			if subsByTicket[tid] == nil {
+				subsByTicket[tid] = make(map[string]model.LifecycleSubscription)
+			}
+			subsByTicket[tid][proj] = s
+		}
+		_ = sbRows.Close()
+
+		eRows, err := idx.db.Query(`
+			SELECT ticket_id, seq, type, timestamp, actor, payload_json
+			FROM events
+			WHERE type IN ('ticket.status_changed', 'ticket.dependency_unfulfilled', 'comment.created') AND ticket_id IN (`+placeholders(len(chunk))+`)
+			ORDER BY seq ASC`, stringArgs(chunk)...)
+		if err != nil {
+			return zero, fmt.Errorf("list attention events: %w", err)
+		}
+		for eRows.Next() {
+			var tid, typ, ts, actor string
+			var seq int64
+			var payloadJSON sql.NullString
+			if err := eRows.Scan(&tid, &seq, &typ, &ts, &actor, &payloadJSON); err != nil {
+				_ = eRows.Close()
+				return zero, err
+			}
+			ev := attnEvent{Seq: seq, Type: typ, Actor: actor}
+			ev.At, _ = time.Parse(time.RFC3339, ts)
+			if payloadJSON.Valid && payloadJSON.String != "" {
+				_ = json.Unmarshal([]byte(payloadJSON.String), &ev.Payload)
+			}
+			eventsByTicket[tid] = append(eventsByTicket[tid], ev)
+		}
+		_ = eRows.Close()
+	}
+
+	return blockerAttentionInputs{
+		tickets:           tickets,
+		topicsByProject:   topicsByProject,
+		commentsByTicket:  commentsByTicket,
+		latestSeqByTicket: latestSeqByTicket,
+		blockersByTicket:  blockersByTicket,
+		subsByTicket:      subsByTicket,
+		eventsByTicket:    eventsByTicket,
+	}, nil
+}
+
+// evaluateBlockerAttention runs the attention classifier over loaded inputs. It holds no index lock.
+func evaluateBlockerAttention(in blockerAttentionInputs, projs []string, includeResolved bool, visibleBlocker func(string) bool) []model.AttentionItem {
+	tickets := in.tickets
+	topicsByProject := in.topicsByProject
+	commentsByTicket := in.commentsByTicket
+	latestSeqByTicket := in.latestSeqByTicket
+	blockersByTicket := in.blockersByTicket
+	subsByTicket := in.subsByTicket
+	eventsByTicket := in.eventsByTicket
+
+	var out []model.AttentionItem
+	for _, t := range tickets {
+		if t.Draft || t.IsQuarantined() {
+			continue
+		}
+		comments := commentsByTicket[t.ID]
+		blockers := visibleBlockerRows(blockersByTicket[t.ID], visibleBlocker)
+		events := eventsByTicket[t.ID]
+		for _, p := range projs {
+			if item, ok := blockerAwareAttention(t, comments, p, topicsByProject[p], blockers, events, subsByTicket[t.ID][p], visibleBlocker, includeResolved, latestSeqByTicket[t.ID]); ok {
+				out = append(out, item)
+			}
+		}
+	}
+
+	reasonRank := func(r string) int {
+		switch r {
+		case "needs_info_waiting":
+			return 0
+		case "targeted_comment", "targeted_ticket", "all_dependencies_resolved", "dependency_resolved",
+			"dependency_declined", "dependency_unfulfilled", "lifecycle_transition":
+			return 1
+		case "incoming_open":
+			return 2
+		case "watched_new_ticket", "topic_ticket":
+			return 3
+		default:
+			return 4
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := reasonRank(out[i].Reason), reasonRank(out[j].Reason)
+		if ri != rj {
+			return ri < rj
+		}
+		if !out[i].WaitingSince.Equal(out[j].WaitingSince) {
+			return out[i].WaitingSince.Before(out[j].WaitingSince)
+		}
+		return out[i].TicketID < out[j].TicketID
+	})
+	return out
+}
+
+// visibleBlockerRows keeps only dependency rows whose blocker the viewer may read. A nil predicate permits all rows.
+func visibleBlockerRows(rows []attnBlockerRow, visibleBlocker func(string) bool) []attnBlockerRow {
+	if visibleBlocker == nil {
+		return rows
+	}
+	out := make([]attnBlockerRow, 0, len(rows))
+	for _, r := range rows {
+		if visibleBlocker(r.DependsOnID) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// blockerAwareAttention resolves one ticket for one project with blocker-aware steps layered on evaluateTicketAttention.
+// Ordering mirrors evaluateTicketAttention: step 1, lifecycle, pre-2c steps, dependency fulfillment (2c), then the rest.
+func blockerAwareAttention(t model.Ticket, comments []model.Comment, p string, topics []string, blockers []attnBlockerRow, events []attnEvent, sub model.LifecycleSubscription, visibleBlocker func(string) bool, includeResolved bool, latestSeq int64) (model.AttentionItem, bool) {
+	// Base evaluation with no blocker info so only non-dependency steps can fire.
+	base, baseOK := evaluateTicketAttention(t, comments, p, topics, map[string]blockerStatus{}, includeResolved)
+	finish := func(item model.AttentionItem) (model.AttentionItem, bool) {
+		item.LatestSeq = latestSeq
+		return item, true
+	}
+	if baseOK && base.Reason == "targeted_comment" {
+		return finish(base)
+	}
+
+	wm := attentionWatermarkFor(t, comments, p, events)
+	if item, ok := lifecycleAttention(t, p, sub, events, wm); ok {
+		return finish(item)
+	}
+
+	if baseOK {
+		switch base.Reason {
+		case "incoming_open", "survey_requested", "targeted_ticket", "watched_new_ticket", "topic_ticket":
+			return finish(base)
+		}
+	}
+
+	if item, ok := dependencyFulfillmentAttention(t, p, wm, blockers, events, visibleBlocker); ok {
+		return finish(item)
+	}
+
+	if baseOK {
+		return finish(base)
+	}
+	return model.AttentionItem{}, false
+}
+
+// attentionItemFor builds an AttentionItem with the same fields evaluateTicketAttention emits.
+func attentionItemFor(t model.Ticket, p, reason, latestCID, latestActor string, since time.Time) model.AttentionItem {
+	return model.AttentionItem{
+		ForProject:      p,
+		Reason:          reason,
+		TicketID:        t.ID,
+		DisplayID:       t.DisplayID(),
+		Project:         t.Project,
+		Status:          t.Status,
+		Kind:            t.Kind,
+		Priority:        t.Priority,
+		Severity:        t.Severity,
+		Title:           t.Title,
+		LatestCommentID: latestCID,
+		LatestActor:     latestActor,
+		WaitingSince:    since,
+		UpdatedAt:       t.UpdatedAt,
+		Provenance:      t.Provenance,
+		Trust:           t.EffectiveTrust(),
+		Sensitivity:     t.EffectiveSensitivity(),
+		SourceRef:       t.SourceRef,
+		LifecycleState:  t.LifecycleState,
+	}
+}
+
+// lifecycleAttention emits lifecycle_transition only for an exact event-time catch-up: a status change after
+// P's watermark, by another project, whose snapshot listed P as a subscriber, and whose fired transitions still
+// match P's current subscription. Non-status edits and snapshot-free events never qualify.
+func lifecycleAttention(t model.Ticket, p string, sub model.LifecycleSubscription, events []attnEvent, wm time.Time) (model.AttentionItem, bool) {
+	if sub.Project == "" {
+		return model.AttentionItem{}, false
+	}
+	var latest *attnEvent
+	for i := range events {
+		ev := &events[i]
+		if ev.Type != "ticket.status_changed" || !ev.At.After(wm) {
+			continue
+		}
+		if model.CanonicalProject(ev.Actor) == p {
+			continue
+		}
+		if !slices.Contains(payloadStringSlice(ev.Payload, "lifecycle_subscribers"), p) {
+			continue
+		}
+		fired := payloadStringSlice(ev.Payload, "transitions")
+		if !model.LifecycleSubscriptionMatches(sub.Transitions, fired, true) {
+			continue
+		}
+		latest = ev
+	}
+	if latest == nil {
+		return model.AttentionItem{}, false
+	}
+	return attentionItemFor(t, p, "lifecycle_transition", "", latest.Actor, latest.At), true
+}
+
+// dependencyFulfillmentAttention is step 2c over visible blocker rows only. Hidden rows never change allFulfilled.
+func dependencyFulfillmentAttention(t model.Ticket, p string, wm time.Time, blockers []attnBlockerRow, events []attnEvent, visibleBlocker func(string) bool) (model.AttentionItem, bool) {
+	if t.Project != p || len(blockers) == 0 || t.Status == "paused" || isTerminalAttentionStatus(t.Status) {
+		return model.AttentionItem{}, false
+	}
+	allFulfilled := true
+	var latestDeclined, latestFulfilled time.Time
+	anyDeclined, anyFulfilled := false, false
+	for _, b := range blockers {
+		if !b.Exists {
+			allFulfilled = false
+			continue
+		}
+		switch model.StatusFulfillment(b.Status, b.Request) {
+		case model.FulfillmentFulfilled:
+			if b.UpdatedAt.After(wm) {
+				anyFulfilled = true
+				if b.UpdatedAt.After(latestFulfilled) {
+					latestFulfilled = b.UpdatedAt
+				}
+			}
+		case model.FulfillmentDeclined:
+			allFulfilled = false
+			if b.UpdatedAt.After(wm) {
+				anyDeclined = true
+				if b.UpdatedAt.After(latestDeclined) {
+					latestDeclined = b.UpdatedAt
+				}
+			}
+		default:
+			allFulfilled = false
+		}
+	}
+	if anyDeclined {
+		return attentionItemFor(t, p, "dependency_declined", "", "", latestDeclined), true
+	}
+	if anyFulfilled {
+		reason := "dependency_resolved"
+		if allFulfilled {
+			reason = "all_dependencies_resolved"
+		}
+		return attentionItemFor(t, p, reason, "", "", latestFulfilled), true
+	}
+	if allFulfilled {
+		return model.AttentionItem{}, false
+	}
+	// Fail closed: an unfulfilled event needs a non-empty blocker_id that is still a visible dependency.
+	var latest *attnEvent
+	for i := range events {
+		ev := &events[i]
+		if ev.Type != "ticket.dependency_unfulfilled" || !ev.At.After(wm) {
+			continue
+		}
+		bid := payloadString(ev.Payload, "blocker_id")
+		if bid == "" {
+			continue
+		}
+		if visibleBlocker != nil && !visibleBlocker(bid) {
+			continue
+		}
+		latest = ev
+	}
+	if latest == nil {
+		return model.AttentionItem{}, false
+	}
+	return attentionItemFor(t, p, "dependency_unfulfilled", "", latest.Actor, latest.At), true
 }

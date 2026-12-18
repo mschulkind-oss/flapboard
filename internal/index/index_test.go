@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -599,8 +600,8 @@ func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "21" {
-		t.Fatalf("schema_version = %q err=%v, want 21", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "22" {
+		t.Fatalf("schema_version = %q err=%v, want 22", ver, err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	tk := model.Ticket{
@@ -2019,8 +2020,8 @@ func TestSchemaVersion18SnapshotsAndRoadmapQueueExclusion(t *testing.T) {
 	defer func() { _ = idx.Close() }()
 
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "21" {
-		t.Fatalf("schema_version = %q err=%v, want 21", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "22" {
+		t.Fatalf("schema_version = %q err=%v, want 22", ver, err)
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -2615,5 +2616,476 @@ func TestDependencyDeclarationsRoundTripThroughScanTicket(t *testing.T) {
 	}
 	if r, ok := tgRowFor(rows, "A-1", "B-1"); !ok || strings.Contains(r, "NULL") {
 		t.Fatalf("recorded row should carry attribution, rows=%v", rows)
+	}
+}
+
+// tgSubIdx opens a fresh index for the TG-8b subscription, graph, and attention tests.
+func tgSubIdx(t *testing.T) *Index {
+	t.Helper()
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	return idx
+}
+
+func tgUpsert(t *testing.T, idx *Index, tk model.Ticket, ev model.Event) {
+	t.Helper()
+	if ev.Type == "" {
+		ev = model.Event{Type: "ticket.updated", Project: tk.Project, TicketID: tk.ID, DisplayID: tk.DisplayID(), Status: tk.Status, Kind: tk.Kind, Actor: "r"}
+	}
+	if _, err := idx.UpsertTicketAndEvent(tk, ev, ""); err != nil {
+		t.Fatalf("upsert %s: %v", tk.ID, err)
+	}
+}
+
+func TestSchemaV22LifecycleSubscriptionsLiveMoveRebuildParity(t *testing.T) {
+	idx := tgSubIdx(t)
+	base := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	tk := tgDepTicket("A-1", nil, nil, nil)
+	tgUpsert(t, idx, tk, model.Event{})
+	sub := model.LifecycleSubscription{Project: "gamma", Transitions: []string{"closed"}, Subscriber: "s1", CreatedAt: base, UpdatedAt: base}
+	if err := idx.UpsertLifecycleSubscription("A-1", sub); err != nil {
+		t.Fatalf("UpsertLifecycleSubscription: %v", err)
+	}
+	live, err := idx.ListLifecycleSubscriptions("A-1")
+	if err != nil || len(live) != 1 || live[0].Project != "gamma" || !slices.Equal(live[0].Transitions, []string{"closed"}) {
+		t.Fatalf("live subscription = %+v err=%v", live, err)
+	}
+
+	moved := tgDepTicket("B-1", []string{"A-1"}, nil, nil)
+	if _, err := idx.MoveTicketAndEvent("A-1", moved, nil, model.Event{Type: "ticket.moved", Project: "tillr", TicketID: "B-1", DisplayID: moved.DisplayID(), Status: moved.Status, Kind: moved.Kind, Actor: "r"}); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	afterMove, err := idx.ListLifecycleSubscriptions("B-1")
+	if err != nil || len(afterMove) != 1 {
+		t.Fatalf("subscription must follow move to B-1: %+v err=%v", afterMove, err)
+	}
+	if old, _ := idx.ListLifecycleSubscriptions("A-1"); len(old) != 0 {
+		t.Fatalf("old ID must not keep subscriptions: %+v", old)
+	}
+
+	// Rebuild from canonical bundles must reproduce the same subscription rows.
+	if _, _, err := idx.Rebuild(nil, []store.TicketBundle{{Ticket: moved, Subscriptions: []model.LifecycleSubscription{sub}}}); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	rebuilt, err := idx.ListLifecycleSubscriptions("B-1")
+	if err != nil || len(rebuilt) != 1 || rebuilt[0].Project != "gamma" || !slices.Equal(rebuilt[0].Transitions, []string{"closed"}) {
+		t.Fatalf("rebuilt subscription = %+v err=%v", rebuilt, err)
+	}
+
+	if err := idx.DeleteLifecycleSubscription("B-1", "gamma"); err != nil {
+		t.Fatalf("DeleteLifecycleSubscription: %v", err)
+	}
+	if left, _ := idx.ListLifecycleSubscriptions("B-1"); len(left) != 0 {
+		t.Fatalf("delete left rows: %+v", left)
+	}
+}
+
+func TestEventFilterLifecycleSubscribersMatches(t *testing.T) {
+	ev := model.Event{Type: "ticket.status_changed", Project: "alpha", TicketID: "A-1", Actor: "project:alpha", Payload: map[string]any{"lifecycle_subscribers": []string{"beta"}}}
+	f := EventFilter{ForProjects: []string{"beta"}}
+	if !f.Matches(ev) {
+		t.Fatalf("subscribed project beta should receive status change")
+	}
+	if (EventFilter{ForProjects: []string{"gamma"}}).Matches(ev) {
+		t.Fatalf("unsubscribed project gamma must not receive status change")
+	}
+	self := ev
+	self.Actor = "project:beta"
+	if f.Matches(self) {
+		t.Fatalf("self-authored status change must be excluded like default watch --for")
+	}
+	paused := ev
+	paused.Payload = map[string]any{"lifecycle_subscribers": []any{"beta"}}
+	if !f.Matches(paused) {
+		t.Fatalf("[]any snapshot from JSON must match")
+	}
+}
+
+func TestGraphQueriesDependencyEdgesAndTicketsByIDs(t *testing.T) {
+	idx := tgSubIdx(t)
+	tgUpsert(t, idx, tgDepTicket("B-1", nil, nil, nil), model.Event{})
+	tgUpsert(t, idx, tgDepTicket("A-1", nil, []string{"B-1"}, []model.DependencyDeclaration{tgDecl("B-1", "p1", "a1", time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC))}), model.Event{})
+
+	for _, ids := range [][]string{{"A-1"}, {"B-1"}} {
+		edges, err := idx.DependencyEdgesForTickets(ids)
+		if err != nil || len(edges) != 1 || edges[0].TicketID != "A-1" || edges[0].DependsOnID != "B-1" {
+			t.Fatalf("DependencyEdgesForTickets(%v) = %+v err=%v", ids, edges, err)
+		}
+		if edges[0].DeclaredPrincipal == nil || *edges[0].DeclaredPrincipal != "p1" {
+			t.Fatalf("attribution lost: %+v", edges[0])
+		}
+	}
+	if edges, err := idx.DependencyEdgesForTickets(nil); err != nil || edges != nil {
+		t.Fatalf("empty ids should return nil, got %+v err=%v", edges, err)
+	}
+
+	got, err := idx.TicketsByIDs([]string{"A-1", "missing"})
+	if err != nil || len(got) != 1 || got["A-1"].ID != "A-1" {
+		t.Fatalf("TicketsByIDs = %+v err=%v", got, err)
+	}
+}
+
+// TestListAttentionBlockerFilterReentrantCallback: a visibleBlocker that reads the same index must not deadlock.
+func TestListAttentionBlockerFilterReentrantCallback(t *testing.T) {
+	idx := tgSubIdx(t)
+	tgUpsert(t, idx, tgDepTicket("X-1", nil, nil, nil), model.Event{})
+	tgUpsert(t, idx, tgDepTicket("D-1", nil, []string{"X-1"}, nil), model.Event{})
+	calls := 0
+	_, err := idx.ListAttentionWithBlockerFilter([]string{"tillr"}, false, func(id string) bool {
+		calls++
+		got, err := idx.TicketsByIDs([]string{id})
+		_ = got
+		return err == nil
+	})
+	if err != nil {
+		t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+	}
+	if calls == 0 {
+		t.Fatalf("visibleBlocker should be consulted for dependency rows")
+	}
+}
+
+// TestListAttentionBlockerFilterVisibleOnlyFulfillment: a hidden declined sibling must not produce dependency_declined
+// and must not block all_dependencies_resolved over the visible fulfilled rows.
+func TestListAttentionBlockerFilterVisibleOnlyFulfillment(t *testing.T) {
+	idx := tgSubIdx(t)
+	tgUpsert(t, idx, tgDepTicket("H-1", nil, nil, nil), model.Event{})
+	tgUpsert(t, idx, tgDepTicket("V-1", nil, nil, nil), model.Event{})
+	dismissed := tgDepTicket("H-1", nil, nil, nil)
+	dismissed.Status = "dismissed"
+	tgUpsert(t, idx, dismissed, model.Event{})
+	resolved := tgDepTicket("V-1", nil, nil, nil)
+	resolved.Status = "resolved"
+	tgUpsert(t, idx, resolved, model.Event{})
+	dependent := tgDepTicket("D-1", nil, []string{"H-1", "V-1"}, nil)
+	dependent.Status = "in_progress" // open tickets on their own board classify as incoming_open first
+	tgUpsert(t, idx, dependent, model.Event{})
+
+	hideH := func(id string) bool { return id != "H-1" }
+	items, err := idx.ListAttentionWithBlockerFilter([]string{"tillr"}, false, hideH)
+	if err != nil {
+		t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+	}
+	for _, it := range items {
+		if it.TicketID == "D-1" && it.Reason == "dependency_declined" {
+			t.Fatalf("hidden declined blocker leaked into attention: %+v", it)
+		}
+	}
+	// Unfiltered attention still sees the declined sibling, so the filter is what changed the outcome.
+	all, err := idx.ListAttentionWithBlockerFilter([]string{"tillr"}, false, nil)
+	if err != nil {
+		t.Fatalf("ListAttentionWithBlockerFilter(nil): %v", err)
+	}
+	sawDeclined := false
+	for _, it := range all {
+		if it.TicketID == "D-1" && it.Reason == "dependency_declined" {
+			sawDeclined = true
+		}
+	}
+	if !sawDeclined {
+		t.Fatalf("unfiltered attention should report dependency_declined for D-1, got %+v", all)
+	}
+}
+
+// TestListAttentionLifecycleTransitionExactEventTime covers the four lifecycle_transition eligibility cases.
+func TestListAttentionLifecycleTransitionExactEventTime(t *testing.T) {
+	statusEv := func(actor string, transitions []string, subscribers []string) model.Event {
+		p := map[string]any{"transitions": transitions}
+		if subscribers != nil {
+			p["lifecycle_subscribers"] = subscribers
+		}
+		return model.Event{Type: "ticket.status_changed", Project: "alpha", TicketID: "A-1", DisplayID: "A-1", Status: "closed", Kind: "task", Actor: actor, Payload: p}
+	}
+	hasLifecycle := func(items []model.AttentionItem) bool {
+		for _, it := range items {
+			if it.TicketID == "A-1" && it.Reason == "lifecycle_transition" {
+				return true
+			}
+		}
+		return false
+	}
+	run := func(t *testing.T, subTransitions []string, ev model.Event, status string) bool {
+		t.Helper()
+		idx := tgSubIdx(t)
+		tk := tgDepTicket("A-1", nil, nil, nil)
+		tk.Status = status
+		tgUpsert(t, idx, tk, model.Event{})
+		if err := idx.UpsertLifecycleSubscription("A-1", model.LifecycleSubscription{Project: "gamma", Transitions: subTransitions}); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		if ev.Type != "" {
+			tk.Status = "closed"
+			tgUpsert(t, idx, tk, ev)
+		}
+		items, err := idx.ListAttentionWithBlockerFilter([]string{"gamma"}, false, nil)
+		if err != nil {
+			t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+		}
+		return hasLifecycle(items)
+	}
+
+	// Positive control: another project fired a subscribed transition and gamma was in the snapshot.
+	if !run(t, []string{"closed"}, statusEv("project:alpha", []string{"closed"}, []string{"gamma"}), "open") {
+		t.Fatalf("exact event-time catch-up should emit lifecycle_transition")
+	}
+	// (a) non-status edit (title-only) never triggers lifecycle_transition.
+	titleEv := model.Event{Type: "ticket.updated", Project: "alpha", TicketID: "A-1", Actor: "project:alpha", Payload: map[string]any{"transitions": []string{"closed"}, "lifecycle_subscribers": []string{"gamma"}}}
+	if run(t, []string{"closed"}, titleEv, "open") {
+		t.Fatalf("title-only edit must not emit lifecycle_transition")
+	}
+	// (b) self-authored transition is suppressed like default watch --for.
+	if run(t, []string{"closed"}, statusEv("project:gamma", []string{"closed"}, []string{"gamma"}), "open") {
+		t.Fatalf("self-authored transition must not emit lifecycle_transition")
+	}
+	// (c) subscribed later to a transition that fired before gamma joined the snapshot.
+	if run(t, []string{"closed"}, statusEv("project:alpha", []string{"closed"}, nil), "open") {
+		t.Fatalf("event whose snapshot omits gamma must not emit lifecycle_transition")
+	}
+	// (d) subscription narrowed away from the fired transition drops the item.
+	if run(t, []string{"paused"}, statusEv("project:alpha", []string{"closed"}, []string{"gamma"}), "open") {
+		t.Fatalf("narrowed subscription must not emit lifecycle_transition for a non-matching transition")
+	}
+}
+
+// TestLifecycleSubscribersForTransitionsSnapshot: returns sorted unique projects whose stored transitions match.
+func TestLifecycleSubscribersForTransitionsSnapshot(t *testing.T) {
+	idx := tgSubIdx(t)
+	tgUpsert(t, idx, tgDepTicket("A-1", nil, nil, nil), model.Event{})
+	for _, s := range []model.LifecycleSubscription{
+		{Project: "zeta", Transitions: []string{"closed"}},
+		{Project: "gamma", Transitions: []string{"closed"}},
+		{Project: "delta", Transitions: []string{"paused"}},
+	} {
+		if err := idx.UpsertLifecycleSubscription("A-1", s); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+	}
+	got, err := idx.LifecycleSubscribersForTransitions("A-1", []string{"closed"}, true)
+	if err != nil || !slices.Equal(got, []string{"gamma", "zeta"}) {
+		t.Fatalf("LifecycleSubscribersForTransitions = %v err=%v", got, err)
+	}
+	none, err := idx.LifecycleSubscribersForTransitions("A-1", []string{"reopened"}, true)
+	if err != nil || len(none) != 0 {
+		t.Fatalf("expected no subscribers for reopened, got %v err=%v", none, err)
+	}
+}
+
+// TestGraphQueriesParityAfterMoveAndRebuild: live edges and tickets match a Rebuild from canonical bundles.
+func TestGraphQueriesParityAfterMoveAndRebuild(t *testing.T) {
+	idx := tgSubIdx(t)
+	at := time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC)
+	b := tgDepTicket("B-1", nil, nil, nil)
+	a := tgDepTicket("A-1", nil, []string{"B-1"}, []model.DependencyDeclaration{tgDecl("B-1", "p1", "a1", at)})
+	tgUpsert(t, idx, b, model.Event{})
+	tgUpsert(t, idx, a, model.Event{})
+	moved := tgDepTicket("B-2", []string{"B-1"}, nil, nil)
+	if _, err := idx.MoveTicketAndEvent("B-1", moved, nil, model.Event{Type: "ticket.moved", Project: "tillr", TicketID: "B-2", DisplayID: moved.DisplayID(), Status: moved.Status, Kind: moved.Kind, Actor: "r"}); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	dump := func() string {
+		edges, err := idx.DependencyEdgesForTickets([]string{"A-1", "B-1", "B-2"})
+		if err != nil {
+			t.Fatalf("edges: %v", err)
+		}
+		tks, err := idx.TicketsByIDs([]string{"A-1", "B-1", "B-2"})
+		if err != nil {
+			t.Fatalf("tickets: %v", err)
+		}
+		var lines []string
+		for _, e := range edges {
+			lines = append(lines, fmt.Sprintf("edge %s->%s p=%v", e.TicketID, e.DependsOnID, e.DeclaredPrincipal != nil))
+		}
+		var ids []string
+		for id := range tks {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		return strings.Join(lines, "|") + " tickets=" + strings.Join(ids, ",")
+	}
+	live := dump()
+	if _, _, err := idx.Rebuild(nil, []store.TicketBundle{{Ticket: a}, {Ticket: moved}}); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	if rebuilt := dump(); rebuilt != live {
+		t.Fatalf("graph parity mismatch:\nlive    %s\nrebuilt %s", live, rebuilt)
+	}
+}
+
+// TestListAttentionFractionalSecondCatchUp: a transition 400ms after the ack in the same second must still surface.
+func TestListAttentionFractionalSecondCatchUp(t *testing.T) {
+	idx := tgSubIdx(t)
+	tk := tgDepTicket("A-1", nil, nil, nil)
+	tk.AckedBy = map[string]string{"gamma": time.Date(2026, 12, 18, 12, 0, 0, 500_000_000, time.UTC).Format(time.RFC3339Nano)}
+	tgUpsert(t, idx, tk, model.Event{})
+	if err := idx.UpsertLifecycleSubscription("A-1", model.LifecycleSubscription{Project: "gamma", Transitions: []string{"closed"}}); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	tk.Status = "closed"
+	ev := model.Event{Type: "ticket.status_changed", Project: "alpha", TicketID: "A-1", DisplayID: "A-1", Status: "closed", Kind: "task", Actor: "project:alpha",
+		Timestamp: time.Date(2026, 12, 18, 12, 0, 0, 900_000_000, time.UTC),
+		Payload:   map[string]any{"transitions": []string{"closed"}, "lifecycle_subscribers": []string{"gamma"}}}
+	tgUpsert(t, idx, tk, ev)
+	items, err := idx.ListAttentionWithBlockerFilter([]string{"gamma"}, false, nil)
+	if err != nil {
+		t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+	}
+	found := false
+	for _, it := range items {
+		if it.TicketID == "A-1" && it.Reason == "lifecycle_transition" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("sub-second transition after ack was suppressed: %+v", items)
+	}
+}
+
+// TestListAttentionHiddenSiblingDoesNotBlockAllResolved: a hidden open-unfulfilled sibling must not mask all_dependencies_resolved.
+func TestListAttentionHiddenSiblingDoesNotBlockAllResolved(t *testing.T) {
+	idx := tgSubIdx(t)
+	h := tgDepTicket("H-1", nil, nil, nil)
+	h.Status = "open"
+	v := tgDepTicket("V-1", nil, nil, nil)
+	v.Status = "resolved"
+	tgUpsert(t, idx, h, model.Event{})
+	tgUpsert(t, idx, v, model.Event{})
+	d := tgDepTicket("D-1", nil, []string{"H-1", "V-1"}, nil)
+	d.Status = "in_progress"
+	tgUpsert(t, idx, d, model.Event{})
+	items, err := idx.ListAttentionWithBlockerFilter([]string{"tillr"}, false, func(id string) bool { return id != "H-1" })
+	if err != nil {
+		t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+	}
+	got := ""
+	for _, it := range items {
+		if it.TicketID == "D-1" {
+			got = it.Reason
+		}
+	}
+	if got != "all_dependencies_resolved" {
+		t.Fatalf("D-1 reason = %q, want all_dependencies_resolved", got)
+	}
+}
+
+// TestListAttentionUnconfirmedHumanRequestBlocksAllResolved: a resolved decision with no answer is not fulfilled.
+func TestListAttentionUnconfirmedHumanRequestBlocksAllResolved(t *testing.T) {
+	idx := tgSubIdx(t)
+	r := tgDepTicket("R-1", nil, nil, nil)
+	r.Status = "resolved"
+	r.Request = &model.HumanRequest{Type: model.RequestTypeDecision, Requester: "x", FiledAt: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)}
+	tgUpsert(t, idx, r, model.Event{})
+	d := tgDepTicket("D-1", nil, []string{"R-1"}, nil)
+	d.Status = "in_progress"
+	tgUpsert(t, idx, d, model.Event{})
+	items, err := idx.ListAttentionWithBlockerFilter([]string{"tillr"}, false, nil)
+	if err != nil {
+		t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+	}
+	for _, it := range items {
+		if it.TicketID == "D-1" && (it.Reason == "all_dependencies_resolved" || it.Reason == "dependency_resolved") {
+			t.Fatalf("unanswered human request must not count as fulfilled: %+v", it)
+		}
+	}
+}
+
+// TestListAttentionDependencyUnfulfilledFilteredByBlocker: an unfulfilled event naming a hidden blocker is suppressed.
+func TestListAttentionDependencyUnfulfilledFilteredByBlocker(t *testing.T) {
+	at := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	run := func(blockerID string, visible func(string) bool) string {
+		idx := tgSubIdx(t)
+		tgUpsert(t, idx, tgDepTicket("O-1", nil, nil, nil), model.Event{})
+		tgUpsert(t, idx, tgDepTicket("H-1", nil, nil, nil), model.Event{})
+		d := tgDepTicket("D-1", nil, []string{"O-1", "H-1"}, nil)
+		d.Status = "in_progress"
+		tgUpsert(t, idx, d, model.Event{Type: "ticket.dependency_unfulfilled", Project: "tillr", TicketID: "D-1", DisplayID: "D-1", Status: "in_progress", Kind: "task", Actor: "project:tillr", Timestamp: at, Payload: map[string]any{"blocker_id": blockerID}})
+		items, err := idx.ListAttentionWithBlockerFilter([]string{"tillr"}, false, visible)
+		if err != nil {
+			t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+		}
+		for _, it := range items {
+			if it.TicketID == "D-1" {
+				return it.Reason
+			}
+		}
+		return ""
+	}
+	if got := run("H-1", func(id string) bool { return id != "H-1" }); got == "dependency_unfulfilled" {
+		t.Fatalf("event naming hidden blocker must be filtered")
+	}
+	if got := run("", nil); got == "dependency_unfulfilled" {
+		t.Fatalf("empty blocker_id must fail closed")
+	}
+	if got := run("H-1", nil); got != "dependency_unfulfilled" {
+		t.Fatalf("visible blocker event should surface dependency_unfulfilled, got %q", got)
+	}
+}
+
+// TestLifecycleCatchUpAfterRebuild: Rebuild clears events but keeps canonical subscriptions; no fabricated catch-up.
+func TestLifecycleCatchUpAfterRebuild(t *testing.T) {
+	idx := tgSubIdx(t)
+	tk := tgDepTicket("A-1", nil, nil, nil)
+	sub := model.LifecycleSubscription{Project: "gamma", Transitions: []string{"closed"}}
+	tk.Status = "closed"
+	if _, _, err := idx.Rebuild(nil, []store.TicketBundle{{Ticket: tk, Subscriptions: []model.LifecycleSubscription{sub}}}); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	subs, err := idx.ListLifecycleSubscriptions("A-1")
+	if err != nil || len(subs) != 1 {
+		t.Fatalf("subscriptions must survive rebuild: %+v err=%v", subs, err)
+	}
+	items, err := idx.ListAttentionWithBlockerFilter([]string{"gamma"}, false, nil)
+	if err != nil {
+		t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+	}
+	for _, it := range items {
+		if it.Reason == "lifecycle_transition" {
+			t.Fatalf("rebuild must not fabricate lifecycle_transition: %+v", it)
+		}
+	}
+}
+
+// TestListAttentionLifecycleReplySubSecondOrdering: a reply and a transition in the same wall-clock second must be
+// ordered by their event-precision times. The comment record is whole-second; its comment.created event is not.
+func TestListAttentionLifecycleReplySubSecondOrdering(t *testing.T) {
+	sec := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	run := func(t *testing.T, replyAt, transitionAt time.Duration) bool {
+		t.Helper()
+		idx := tgSubIdx(t)
+		tk := tgDepTicket("A-1", nil, nil, nil)
+		tgUpsert(t, idx, tk, model.Event{})
+		if err := idx.UpsertLifecycleSubscription("A-1", model.LifecycleSubscription{Project: "gamma", Transitions: []string{"closed"}}); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		c := model.Comment{ID: "c1", TicketID: "A-1", Author: "project:gamma", Body: "ack", CreatedAt: sec}
+		replyEv := model.Event{Type: "comment.created", Project: "tillr", TicketID: "A-1", DisplayID: "A-1", Status: "open", Kind: "task",
+			Actor: "project:gamma", Timestamp: sec.Add(replyAt), Payload: map[string]any{"comment_id": "c1"}}
+		if _, err := idx.AddCommentAndEvent(tk, c, replyEv, ""); err != nil {
+			t.Fatalf("reply: %v", err)
+		}
+		tk.Status = "closed"
+		tgUpsert(t, idx, tk, model.Event{Type: "ticket.status_changed", Project: "alpha", TicketID: "A-1", DisplayID: "A-1", Status: "closed", Kind: "task",
+			Actor: "project:alpha", Timestamp: sec.Add(transitionAt),
+			Payload: map[string]any{"transitions": []string{"closed"}, "lifecycle_subscribers": []string{"gamma"}}})
+		items, err := idx.ListAttentionWithBlockerFilter([]string{"gamma"}, false, nil)
+		if err != nil {
+			t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+		}
+		for _, it := range items {
+			if it.TicketID == "A-1" && it.Reason == "lifecycle_transition" {
+				return true
+			}
+		}
+		return false
+	}
+	// Transition at .200 before the reply at .800 in the same second: already seen, must not resurface.
+	if run(t, 800*time.Millisecond, 200*time.Millisecond) {
+		t.Fatalf("transition before a same-second reply must not resurface as lifecycle_transition")
+	}
+	// Transition at .800 after the reply at .200 in the same second: must still surface.
+	if !run(t, 200*time.Millisecond, 800*time.Millisecond) {
+		t.Fatalf("transition after a same-second reply must surface as lifecycle_transition")
 	}
 }
