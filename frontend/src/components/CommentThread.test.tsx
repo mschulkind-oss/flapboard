@@ -232,3 +232,19 @@ describe('CommentThread anchors and resolution', () => {
     expect(li).toHaveTextContent('resolved by bob')
   })
 })
+
+describe('CommentThread relative timestamps', () => {
+  it('renders each comment time as rel-time with an exact UTC hover label', () => {
+    render(
+      <CommentThread
+        nodes={[node('c1', 0, [], { created_at: '2026-12-18T09:15:30Z' })]}
+        external={false}
+      />,
+    )
+    const time = screen.getByTitle('2026-12-18 09:15 UTC')
+    expect(time.tagName).toBe('TIME')
+    expect(time).toHaveClass('rel-time')
+    expect(time).toHaveAttribute('dateTime', '2026-12-18T09:15:30.000Z')
+    expect(time.textContent).not.toContain('2026-12-18T')
+  })
+})

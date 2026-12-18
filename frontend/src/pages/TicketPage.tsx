@@ -4,6 +4,7 @@ import { useEventStream, type LiveStatus } from '../api/sse'
 import { REFRESH_DEBOUNCE_MS } from '../api/useLiveView'
 import { Badge, Band, EmptyState, HonestValue, Notice, type Tone } from '../design-system'
 import { CommentThread, type ThreadNode } from '../components/CommentThread'
+import { RelativeTime } from '../components/RelativeTime'
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
 import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
 import {
@@ -91,6 +92,7 @@ export interface ProjectLinksData {
 /** TicketView mirrors web.TicketPageData as served by GET /v1/ui/tickets/{id}. */
 export interface TicketView {
   Ticket: TicketData
+  DevMode?: boolean
   DisplayID: string
   ProjectInfo: ProjectLinksData | null
   ProjectDirectoryJSON: string
@@ -675,10 +677,10 @@ function Inspector({ view, onChanged }: { view: TicketView; onChanged?: () => vo
         <Field label="Provenance">{t.provenance || <HonestValue value={null} />}</Field>
         <Field label="Sensitivity">{t.sensitivity || <HonestValue value={null} />}</Field>
         <Field label="Created">
-          <time dateTime={t.created_at}>{t.created_at}</time>
+          <RelativeTime value={t.created_at} />
         </Field>
         <Field label="Updated">
-          <time dateTime={t.updated_at}>{t.updated_at}</time>
+          <RelativeTime value={t.updated_at} />
         </Field>
         <Field label="Formerly">
           {t.aliases && t.aliases.length > 0 ? (
@@ -693,7 +695,11 @@ function Inspector({ view, onChanged }: { view: TicketView; onChanged?: () => vo
         </Field>
         <Field label="Topics">
           {t.topics && t.topics.length > 0 ? (
-            t.topics.map((tp) => <Badge key={tp}>#{tp}</Badge>)
+            t.topics.map((tp) => (
+              <a key={tp} href={`/?topic=${encodeURIComponent(tp)}`} className="topic-chip">
+                <Badge>#{tp}</Badge>
+              </a>
+            ))
           ) : (
             <HonestValue value={null} inapplicable />
           )}
@@ -904,8 +910,27 @@ export default function TicketPage() {
   return <TicketRoute key={id ?? ''} id={id} />
 }
 
+/** BASE_TITLE is the document title when no ticket is shown. */
+const BASE_TITLE = 'Flapboard'
+
+/**
+ * formatTicketTitle mirrors the Go ticket page's <title>: a [DEV] or [RO] prefix (DEV wins), then
+ * `<ID>: <Title> · Flapboard`.
+ */
+export function formatTicketTitle(view: TicketView): string {
+  const prefix = view.DevMode ? '[DEV] ' : view.ReadOnly ? '[RO] ' : ''
+  return `${prefix}${view.Ticket.id}: ${view.Ticket.title} · ${BASE_TITLE}`
+}
+
 function TicketRoute({ id }: { id: string | undefined }) {
   const { load, live, refreshError, reload } = useTicketView(id)
+  // Title follows the loaded ticket (including live title changes) and resets off the ready state.
+  useEffect(() => {
+    document.title = load.state === 'ready' ? formatTicketTitle(load.view) : BASE_TITLE
+    return () => {
+      document.title = BASE_TITLE
+    }
+  }, [load])
   return (
     <TicketState id={id} load={load} onChanged={reload} live={live} refreshError={refreshError} />
   )

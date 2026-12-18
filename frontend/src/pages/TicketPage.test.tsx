@@ -3,7 +3,13 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import TicketPage, { TicketDetail, TicketState, externalBadge, parseDirectory } from './TicketPage'
+import TicketPage, {
+  TicketDetail,
+  TicketState,
+  externalBadge,
+  formatTicketTitle,
+  parseDirectory,
+} from './TicketPage'
 import {
   activeView,
   deepThreadedView,
@@ -707,5 +713,150 @@ describe('TicketPage Go-view parity details', () => {
     await user.click(screen.getByText('File on GitHub…'))
     await user.click(screen.getByRole('button', { name: 'Create via gh' }))
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+  })
+})
+
+describe('TicketPage browser title', () => {
+  beforeEach(() => {
+    FakeEventSource.instances = []
+    vi.stubGlobal('EventSource', FakeEventSource)
+    document.title = 'Flapboard'
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    document.title = 'Flapboard'
+  })
+
+  it('formats the title with the DEV, RO, and plain prefixes and DEV precedence', () => {
+    const plain = { ...activeView, DevMode: false, ReadOnly: false }
+    expect(formatTicketTitle(plain)).toBe(`FLAP-14: ${activeView.Ticket.title} · Flapboard`)
+    expect(formatTicketTitle({ ...plain, ReadOnly: true })).toBe(
+      `[RO] FLAP-14: ${activeView.Ticket.title} · Flapboard`,
+    )
+    expect(formatTicketTitle({ ...plain, DevMode: true })).toBe(
+      `[DEV] FLAP-14: ${activeView.Ticket.title} · Flapboard`,
+    )
+    expect(formatTicketTitle({ ...plain, DevMode: true, ReadOnly: true })).toBe(
+      `[DEV] FLAP-14: ${activeView.Ticket.title} · Flapboard`,
+    )
+  })
+
+  it('sets document.title from the loaded ticket', async () => {
+    routeFetch(() => jsonResponse(activeView))
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    expect(document.title).toBe(`FLAP-14: ${activeView.Ticket.title} · Flapboard`)
+  })
+
+  it('uses the [RO] and [DEV] prefixes from the view', async () => {
+    routeFetch(() => jsonResponse({ ...activeView, ReadOnly: true }))
+    const first = renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    expect(document.title).toMatch(/^\[RO\] FLAP-14: /)
+    first.unmount()
+    routeFetch(() => jsonResponse({ ...activeView, ReadOnly: true, DevMode: true }))
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    expect(document.title).toMatch(/^\[DEV\] FLAP-14: /)
+  })
+
+  it('follows a live SSE title change', async () => {
+    const fetchMock = routeFetch(() => {
+      if (fetchMock.mock.calls.length === 1) return jsonResponse(activeView)
+      return jsonResponse(titled('Retitled live'))
+    })
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    act(() =>
+      FakeEventSource.instances[0].named('ticket.updated', {
+        type: 'ticket.updated',
+        ticket_id: 'FLAP-14',
+      }),
+    )
+    await waitFor(() => expect(document.title).toBe('FLAP-14: Retitled live · Flapboard'))
+  })
+
+  it('resets to Flapboard on not-found and on error', async () => {
+    routeFetch(() => jsonResponse({ error: 'not found' }, 404))
+    const missing = renderTicket('/tickets/FLAP-404')
+    await screen.findByText('Ticket not found')
+    expect(document.title).toBe('Flapboard')
+    missing.unmount()
+
+    routeFetch(() => jsonResponse({ error: 'boom' }, 500))
+    renderTicket()
+    await screen.findByRole('note')
+    expect(document.title).toBe('Flapboard')
+  })
+
+  it('resets to Flapboard when the route unmounts', async () => {
+    routeFetch(() => jsonResponse(activeView))
+    const view = renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    expect(document.title).not.toBe('Flapboard')
+    view.unmount()
+    expect(document.title).toBe('Flapboard')
+  })
+
+  it('updates the title on in-app navigation to another :id', async () => {
+    routeFetch((url) =>
+      url.endsWith('FLAP-15')
+        ? jsonResponse({ ...titled('Second ticket'), DisplayID: 'FLAP-15' })
+        : jsonResponse(activeView),
+    )
+    function Nav() {
+      const navigate = useNavigate()
+      return (
+        <button type="button" onClick={() => navigate('/tickets/FLAP-15')}>
+          Go to 15
+        </button>
+      )
+    }
+    render(
+      <MemoryRouter initialEntries={['/tickets/FLAP-14']}>
+        <Routes>
+          <Route
+            path="/tickets/:id"
+            element={
+              <>
+                <Nav />
+                <TicketPage />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    )
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    fireEvent.click(screen.getByRole('button', { name: 'Go to 15' }))
+    await waitFor(() => expect(document.title).toBe('FLAP-14: Second ticket · Flapboard'))
+  })
+
+  it('keeps TicketDetail pure and leaves the title alone', () => {
+    document.title = 'Unchanged'
+    render(<TicketDetail view={activeView} />)
+    expect(document.title).toBe('Unchanged')
+  })
+})
+
+describe('TicketPage relative timestamps and topic links', () => {
+  it('renders Created and Updated as rel-time with exact UTC hover labels', () => {
+    render(<TicketDetail view={activeView} />)
+    const updated = screen.getByTitle('2026-12-18 09:30 UTC')
+    expect(updated.tagName).toBe('TIME')
+    expect(updated).toHaveClass('rel-time')
+    expect(updated).toHaveAttribute('dateTime', '2026-12-18T09:30:00.000Z')
+    expect(updated.textContent).not.toMatch(/T09:30/)
+    const created = screen.getByTitle('2026-12-17 10:00 UTC')
+    expect(created).toHaveClass('rel-time')
+    expect(created).toHaveAttribute('dateTime', '2026-12-17T10:00:00.000Z')
+  })
+
+  it('links each topic chip to the board topic filter', () => {
+    render(<TicketDetail view={activeView} />)
+    const link = screen.getByRole('link', { name: '#board' })
+    expect(link).toHaveAttribute('href', '/?topic=board')
+    expect(link).toHaveClass('topic-chip')
   })
 })

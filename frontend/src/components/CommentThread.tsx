@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Badge, CmdCopy, ReplyPill } from '../design-system'
 import { MarkdownView, type ProjectDirectory } from './MarkdownView'
+import { RelativeTime } from './RelativeTime'
 import './CommentThread.css'
 
 /** CommentData mirrors model.Comment JSON (snake_case fields). */
@@ -214,7 +215,7 @@ function CommentNode({
           {c.to && c.to.length > 0 && (
             <span className="comment-to"> → {c.to.map((t) => `@${t}`).join(' ')}</span>
           )}{' '}
-          <time dateTime={c.created_at}>{c.created_at}</time>{' '}
+          <RelativeTime value={c.created_at} />{' '}
           {c.resolved ? <Badge tone="ok">resolved</Badge> : <Badge tone="warn">open</Badge>}{' '}
           {c.resolved && c.resolved_by ? (
             <span className="comment-resolved-by">{`resolved by ${c.resolved_by}`}</span>
