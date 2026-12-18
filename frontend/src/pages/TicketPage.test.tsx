@@ -1,9 +1,9 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router-dom'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import { TicketDetail, TicketState, externalBadge, parseDirectory } from './TicketPage'
+import TicketPage, { TicketDetail, TicketState, externalBadge, parseDirectory } from './TicketPage'
 import {
   activeView,
   deepThreadedView,
@@ -343,5 +343,274 @@ describe('PR metadata and actions', () => {
     expect(
       within(cardFor('pra-1')).getByRole('button', { name: 'Reject PR Action' }),
     ).toBeDisabled()
+  })
+})
+
+/** FakeEventSource records subscriptions so tests can drive named /v1/events frames. */
+class FakeEventSource {
+  static instances: FakeEventSource[] = []
+  onopen: ((ev: Event) => void) | null = null
+  onmessage: ((ev: MessageEvent) => void) | null = null
+  onerror: ((ev: Event) => void) | null = null
+  closed = false
+  private listeners = new Map<string, (ev: MessageEvent) => void>()
+  constructor(public url: string) {
+    FakeEventSource.instances.push(this)
+  }
+  addEventListener(type: string, fn: (ev: MessageEvent) => void) {
+    this.listeners.set(type, fn)
+  }
+  close() {
+    this.closed = true
+  }
+  open() {
+    this.onopen?.(new Event('open'))
+  }
+  fail() {
+    this.onerror?.(new Event('error'))
+  }
+  named(type: string, data: unknown) {
+    this.listeners.get(type)?.(new MessageEvent(type, { data: JSON.stringify(data) }))
+  }
+}
+
+/** routeFetch answers every /v1/ui/tickets request from a handler and records the calls. */
+function routeFetch(handler: (url: string) => Promise<Response> | Response) {
+  const fetchMock = vi.fn(async (url: string) => handler(url))
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+function titled(title: string) {
+  return { ...activeView, Ticket: { ...activeView.Ticket, title } }
+}
+
+function deferred<T>() {
+  let resolve!: (v: T) => void
+  let reject!: (e: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function sleep(ms: number) {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+function renderTicket(path = '/tickets/FLAP-14') {
+  return render(
+    <MemoryRouter initialEntries={[path]}>
+      <Routes>
+        <Route
+          path="/tickets/:id"
+          element={
+            <>
+              <button type="button">Nav</button>
+              <TicketPage />
+            </>
+          }
+        />
+      </Routes>
+    </MemoryRouter>,
+  )
+}
+
+describe('TicketPage live updates', () => {
+  beforeEach(() => {
+    FakeEventSource.instances = []
+    vi.stubGlobal('EventSource', FakeEventSource)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('shows CONNECTING, then LIVE on open, and RECONNECTING after a drop', async () => {
+    routeFetch(() => jsonResponse(activeView))
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    const status = screen.getByRole('status', { name: 'Live connection' })
+    expect(status).toHaveTextContent('CONNECTING')
+    act(() => FakeEventSource.instances[0].open())
+    expect(status).toHaveTextContent('LIVE')
+    act(() => FakeEventSource.instances[0].fail())
+    expect(status).toHaveTextContent('RECONNECTING')
+  })
+
+  it('refreshes for an external actor ticket update without flashing the loading state', async () => {
+    const pending = deferred<Response>()
+    const fetchMock = routeFetch(() => {
+      if (fetchMock.mock.calls.length === 1) return jsonResponse(activeView)
+      return pending.promise
+    })
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    act(() =>
+      FakeEventSource.instances[0].named('ticket.updated', {
+        type: 'ticket.updated',
+        ticket_id: 'FLAP-14',
+      }),
+    )
+    // While the refresh is in flight the loaded ticket stays on screen and no loading state shows.
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(
+      screen.getByRole('heading', { name: 'Build the ticket detail page' }),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('Loading ticket…')).not.toBeInTheDocument()
+    await act(async () => pending.resolve(jsonResponse(titled('Changed by another actor'))))
+    expect(
+      await screen.findByRole('heading', { name: 'Changed by another actor' }),
+    ).toBeInTheDocument()
+  })
+
+  it('refreshes for comment, dependency, and resync events and ignores unrelated tickets', async () => {
+    const fetchMock = routeFetch(() => jsonResponse(linkedView))
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    const es = FakeEventSource.instances[0]
+
+    act(() => es.named('ticket.updated', { type: 'ticket.updated', ticket_id: 'FLAP-99' }))
+    act(() => es.named('comment.created', { type: 'comment.created', ticket_id: 'FLAP-99' }))
+    await sleep(300)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    act(() => es.named('comment.created', { type: 'comment.created', ticket_id: 'FLAP-14' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+
+    // A dependency edge to the viewed ticket refreshes the graph's status.
+    act(() =>
+      es.named('ticket.dependency_resolved', {
+        type: 'ticket.dependency_resolved',
+        ticket_id: 'FLAP-3',
+      }),
+    )
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3))
+
+    act(() => es.named('resync_required', { epoch: 'e', head_seq: 3 }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4))
+
+    act(() => es.named('store.reindexed', { type: 'store.reindexed' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(5))
+  })
+
+  it('reconciles on reconnect so changes made while disconnected appear', async () => {
+    const fetchMock = routeFetch(() => jsonResponse(activeView))
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    act(() => FakeEventSource.instances[0].open())
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    act(() => FakeEventSource.instances[0].fail())
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(2), { timeout: 2000 })
+    act(() => FakeEventSource.instances[1].open())
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3))
+    expect(screen.getByRole('status', { name: 'Live connection' })).toHaveTextContent('LIVE')
+  })
+
+  it('keeps the view and offers a retryable stale banner when a background refresh fails', async () => {
+    const fetchMock = routeFetch(() => {
+      if (fetchMock.mock.calls.length === 1) return jsonResponse(activeView)
+      if (fetchMock.mock.calls.length === 2) return jsonResponse({ error: 'boom' }, 500)
+      return jsonResponse(titled('Recovered'))
+    })
+    const user = userEvent.setup()
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    act(() => FakeEventSource.instances[0].named('resync_required', { epoch: 'e', head_seq: 1 }))
+    const banner = await screen.findByRole('alert')
+    expect(banner).toHaveTextContent('refresh failed: boom')
+    expect(
+      screen.getByRole('heading', { name: 'Build the ticket detail page' }),
+    ).toBeInTheDocument()
+    await user.click(within(banner).getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByRole('heading', { name: 'Recovered' })).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('transitions to not found when a background refresh returns 404', async () => {
+    const fetchMock = routeFetch(() => {
+      if (fetchMock.mock.calls.length === 1) return jsonResponse(activeView)
+      return jsonResponse({ error: 'not found' }, 404)
+    })
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    act(() => FakeEventSource.instances[0].named('ticket.updated', { ticket_id: 'FLAP-14' }))
+    expect(await screen.findByText('Ticket not found')).toBeInTheDocument()
+    expect(
+      screen.queryByRole('heading', { name: 'Build the ticket detail page' }),
+    ).not.toBeInTheDocument()
+  })
+
+  it('coalesces a burst into one follow-up refresh that starts after the in-flight one settles', async () => {
+    const pending = deferred<Response>()
+    const fetchMock = routeFetch(() => {
+      if (fetchMock.mock.calls.length === 1) return jsonResponse(activeView)
+      return pending.promise
+    })
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    const es = FakeEventSource.instances[0]
+    act(() => {
+      for (let i = 0; i < 5; i++) es.named('ticket.updated', { ticket_id: 'FLAP-14' })
+    })
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    act(() => {
+      for (let i = 0; i < 5; i++) es.named('comment.created', { ticket_id: 'FLAP-14' })
+    })
+    await sleep(400)
+    // Single-flight: no second request while the first is pending.
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await act(async () => pending.resolve(jsonResponse(activeView)))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3))
+    await sleep(300)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('closes the stream and stops refreshing on unmount', async () => {
+    const fetchMock = routeFetch(() => jsonResponse(activeView))
+    const { unmount } = renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    const es = FakeEventSource.instances[0]
+    unmount()
+    expect(es.closed).toBe(true)
+    act(() => es.named('ticket.updated', { ticket_id: 'FLAP-14' }))
+    await sleep(300)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('closes the old stream and reloads cleanly when navigating to another :id', async () => {
+    const fetchMock = routeFetch((url) =>
+      url.endsWith('FLAP-20') ? jsonResponse(titled('Other ticket')) : jsonResponse(activeView),
+    )
+    function GoButton() {
+      const navigate = useNavigate()
+      return (
+        <button type="button" onClick={() => navigate('/tickets/FLAP-20')}>
+          Go to FLAP-20
+        </button>
+      )
+    }
+    render(
+      <MemoryRouter initialEntries={['/tickets/FLAP-14']}>
+        <Routes>
+          <Route
+            path="/tickets/:id"
+            element={
+              <>
+                <GoButton />
+                <TicketPage />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    )
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    fireEvent.click(screen.getByRole('button', { name: 'Go to FLAP-20' }))
+    expect(await screen.findByRole('heading', { name: 'Other ticket' })).toBeInTheDocument()
+    expect(FakeEventSource.instances[0].closed).toBe(true)
+    expect(FakeEventSource.instances).toHaveLength(2)
+    expect(fetchMock.mock.calls[1][0]).toBe('/v1/ui/tickets/FLAP-20')
   })
 })

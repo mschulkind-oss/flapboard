@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useParams } from 'react-router-dom'
+import { useEventStream, type LiveStatus } from '../api/sse'
+import { REFRESH_DEBOUNCE_MS } from '../api/useLiveView'
 import { Badge, Band, EmptyState, HonestValue, Notice, type Tone } from '../design-system'
 import { CommentThread, type ThreadNode } from '../components/CommentThread'
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
@@ -13,6 +15,7 @@ import {
 } from '../components/UpstreamFiling'
 import { UIError, getUIView } from './uiFetch'
 import type { PRActionCard } from './uiTypes'
+import { StaleBanner } from './viewUtil'
 import './TicketPage.css'
 
 /** TicketData mirrors model.Ticket JSON (snake_case keys). */
@@ -134,28 +137,143 @@ export type TicketLoad =
   | { state: 'error'; message: string }
   | { state: 'ready'; view: TicketView }
 
-/** useTicketView fetches the ticket view model. A 404 is reported as "missing" (hidden == absent). */
-export function useTicketView(id: string | undefined): { load: TicketLoad; reload: () => void } {
+/** One load generation: its abort controller plus the single-flight state for its requests. */
+interface TicketRun {
+  ctl: AbortController
+  path: string
+  busy: boolean
+  again: boolean
+}
+
+/**
+ * eventConcernsTicket reports whether a /v1/events payload may change the viewed ticket: a
+ * matching ticket or comment id, a dependency edge to it, a global resync, or a payload with no
+ * ticket at all. Unrelated ticket events return false so they never trigger a reload.
+ */
+function eventConcernsTicket(data: unknown, ids: ReadonlySet<string>): boolean {
+  if (!data || typeof data !== 'object') return true
+  const ev = data as { type?: unknown; ticket_id?: unknown; display_id?: unknown }
+  if (ev.type === 'resync_required' || ev.type === 'store.reindexed') return true
+  const tid = typeof ev.ticket_id === 'string' ? ev.ticket_id : ''
+  if (tid === '') return true
+  if (ids.has(tid.toUpperCase())) return true
+  return typeof ev.display_id === 'string' && ids.has(ev.display_id.toUpperCase())
+}
+
+/** ticketIDSet collects every identifier that names the viewed ticket or one of its edges. */
+function ticketIDSet(routeID: string | undefined, view: TicketView | null): Set<string> {
+  const ids = new Set<string>()
+  const add = (s: string | undefined | null) => {
+    if (s) ids.add(s.toUpperCase())
+  }
+  add(routeID)
+  if (view) {
+    add(view.Ticket.id)
+    add(view.DisplayID)
+    for (const a of view.Ticket.aliases ?? []) add(a)
+    for (const r of [...(view.DependsOnRefs ?? []), ...(view.BlocksRefs ?? [])]) {
+      add(r.id)
+      add(r.display_id)
+    }
+  }
+  return ids
+}
+
+/**
+ * useTicketView loads the ticket view model and keeps it live. Background refreshes triggered by
+ * /v1/events (matching events, resync, or a reconnect) are single-flight and burst-coalesced, keep
+ * the loaded view on screen, and report transient failures as refreshError. A 404 becomes missing.
+ */
+export function useTicketView(
+  id: string | undefined,
+  opts: { eventSourceFactory?: (url: string) => EventSource } = {},
+): { load: TicketLoad; live: LiveStatus; refreshError: string | null; reload: () => void } {
   const [load, setLoad] = useState<TicketLoad>({ state: 'loading' })
-  const [tick, setTick] = useState(0)
+  const [refreshError, setRefreshError] = useState<string | null>(null)
+  // readyRef mirrors the last good view synchronously, so async callbacks never read stale state.
+  const readyRef = useRef<TicketView | null>(null)
+  const runRef = useRef<TicketRun | null>(null)
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  // Start a request for the current generation, or queue one follow-up if one is running.
+  const runLoad = useCallback(() => {
+    const run = runRef.current
+    if (!run || run.ctl.signal.aborted) return
+    if (run.busy) {
+      run.again = true
+      return
+    }
+    run.busy = true
+    run.again = false
+    getUIView<TicketView>(run.path, run.ctl.signal)
+      .then((view) => {
+        if (run.ctl.signal.aborted) return
+        readyRef.current = view
+        setRefreshError(null)
+        setLoad({ state: 'ready', view })
+      })
+      .catch((err: unknown) => {
+        if (run.ctl.signal.aborted) return
+        if (err instanceof UIError && err.status === 404) {
+          readyRef.current = null
+          setRefreshError(null)
+          return setLoad({ state: 'missing' })
+        }
+        const message = err instanceof Error ? err.message : 'request failed'
+        if (readyRef.current) setRefreshError(message)
+        else setLoad({ state: 'error', message })
+      })
+      .finally(() => {
+        run.busy = false
+        if (run.ctl.signal.aborted) return
+        if (run.again) runLoad()
+      })
+  }, [])
+
+  // A new :id starts a fresh generation: abort the old one, drop its timers, show Loading once.
   useEffect(() => {
+    readyRef.current = null
+    setRefreshError(null)
     if (!id) {
       setLoad({ state: 'missing' })
       return
     }
-    const ctrl = new AbortController()
+    const ctl = new AbortController()
+    runRef.current = {
+      ctl,
+      path: `/v1/ui/tickets/${encodeURIComponent(id)}`,
+      busy: false,
+      again: false,
+    }
     setLoad({ state: 'loading' })
-    getUIView<TicketView>(`/v1/ui/tickets/${encodeURIComponent(id)}`, ctrl.signal)
-      .then((view) => setLoad({ state: 'ready', view }))
-      .catch((err: unknown) => {
-        if (ctrl.signal.aborted) return
-        if (err instanceof UIError && err.status === 404) return setLoad({ state: 'missing' })
-        setLoad({ state: 'error', message: err instanceof Error ? err.message : 'request failed' })
-      })
-    return () => ctrl.abort()
-  }, [id, tick])
-  const reload = useCallback(() => setTick((n) => n + 1), [])
-  return { load, reload }
+    runLoad()
+    return () => {
+      ctl.abort()
+      if (timer.current) clearTimeout(timer.current)
+      timer.current = undefined
+    }
+  }, [id, runLoad])
+
+  // Throttle, not debounce: the first event in a burst arms one timer and the rest join it.
+  const bump = useCallback(() => {
+    if (timer.current) return
+    timer.current = setTimeout(() => {
+      timer.current = undefined
+      runLoad()
+    }, REFRESH_DEBOUNCE_MS)
+  }, [runLoad])
+
+  const live = useEventStream({
+    onEvent: (data) => {
+      if (eventConcernsTicket(data, ticketIDSet(id, readyRef.current))) bump()
+    },
+    // Every open reconciles: edits made before subscribing or while disconnected are picked up.
+    onReconnect: bump,
+    eventSourceFactory: opts.eventSourceFactory,
+  })
+
+  const reload = useCallback(() => runLoad(), [runLoad])
+  return { load, live, refreshError, reload }
 }
 
 /** parseDirectory decodes the server's ProjectDirectoryJSON; malformed input yields no directory. */
@@ -613,7 +731,16 @@ function Inspector({ view }: { view: TicketView }) {
 }
 
 /** TicketDetail is the pure render of a ticket view model (two columns: main + sticky inspector). */
-export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?: () => void }) {
+export function TicketDetail({
+  view,
+  onChanged,
+  live,
+}: {
+  view: TicketView
+  onChanged?: () => void
+  /** Live /v1/events status; omitted in stories that do not stream. */
+  live?: LiveStatus
+}) {
   const t = view.Ticket
   const projects = useMemo(
     () => parseDirectory(view.ProjectDirectoryJSON),
@@ -646,6 +773,11 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
           {t.provenance && <Badge tone="neutral">{`provenance ${t.provenance}`}</Badge>}
         </p>
         <h1 id="ticket-title">{t.title}</h1>
+        {live && (
+          <span className="ds-live" data-live={live} role="status" aria-label="Live connection">
+            {live}
+          </span>
+        )}
       </header>
       <div className="ticket-layout">
         <div className="ticket-main">
@@ -683,7 +815,7 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
               nodes={comments}
               external={isGitHub}
               projects={projects}
-              outbox={isGitHub ? { ticketId: t.id, readOnly: view.ReadOnly } : undefined}
+              outbox={isGitHub ? { ticketId: t.id, readOnly: view.ReadOnly, onChanged } : undefined}
             />
           </Band>
           <Band title="Dependencies">
@@ -711,10 +843,15 @@ export function TicketState({
   id,
   load,
   onChanged,
+  live,
+  refreshError,
 }: {
   id?: string
   load: TicketLoad
   onChanged?: () => void
+  live?: LiveStatus
+  /** Set when a background refresh failed; the last loaded view stays on screen. */
+  refreshError?: string | null
 }) {
   if (load.state === 'loading') {
     return (
@@ -741,7 +878,8 @@ export function TicketState({
   }
   return (
     <main className="ticket-page">
-      <TicketDetail view={load.view} onChanged={onChanged} />
+      {refreshError && <StaleBanner error={refreshError} onRetry={() => onChanged?.()} />}
+      <TicketDetail view={load.view} onChanged={onChanged} live={live} />
     </main>
   )
 }
@@ -749,6 +887,13 @@ export function TicketState({
 /** TicketPage is the /tickets/:id route: loads the view model and renders it with honest states. */
 export default function TicketPage() {
   const { id } = useParams()
-  const { load, reload } = useTicketView(id)
-  return <TicketState id={id} load={load} onChanged={reload} />
+  // Keyed by :id so navigating to another ticket remounts: the old stream and timers close.
+  return <TicketRoute key={id ?? ''} id={id} />
+}
+
+function TicketRoute({ id }: { id: string | undefined }) {
+  const { load, live, refreshError, reload } = useTicketView(id)
+  return (
+    <TicketState id={id} load={load} onChanged={reload} live={live} refreshError={refreshError} />
+  )
 }

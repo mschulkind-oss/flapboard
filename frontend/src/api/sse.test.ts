@@ -123,3 +123,15 @@ describe('useEventStream', () => {
     expect(FakeEventSource.instances).toHaveLength(1)
   })
 })
+
+describe('useEventStream without EventSource', () => {
+  it('stays CONNECTING and does not throw when the browser has no EventSource', () => {
+    vi.stubGlobal('EventSource', undefined)
+    try {
+      const { result } = renderHook(() => useEventStream({ onEvent: vi.fn() }))
+      expect(result.current).toBe('CONNECTING')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})

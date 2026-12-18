@@ -90,6 +90,8 @@ export function useEventStream(opts: EventStreamOptions): LiveStatus {
 
     function connect() {
       if (closed) return
+      // No EventSource (old browsers, jsdom without a stub): stay CONNECTING and skip the stream.
+      if (!optsRef.current.eventSourceFactory && typeof EventSource === 'undefined') return
       source = make(API_BASE + (optsRef.current.path ?? '/v1/events'))
       source.onopen = () => {
         attempt = 0
