@@ -910,6 +910,86 @@ func filterMapKeys[V any](in map[string]V, keep func(string) bool) map[string]V 
 	return out
 }
 
+// requestMaintainFields are the top-level ticket PATCH keys the request:maintain fallback accepts.
+var requestMaintainFields = map[string]bool{
+	"title": true, "slug": true, "body": true, "status": true, "priority": true, "severity": true,
+	"add_labels": true, "remove_labels": true, "add_topics": true, "remove_topics": true,
+}
+
+// enforceUpdateTicketPolicy enforces ticket:update for a ticket PATCH. When ticket:update is refused and
+// the caller is a binding principal whose ID equals the ticket's requester, with a body made only of
+// request fields, request:maintain is evaluated instead. Exactly one audit decision is recorded: the
+// request:maintain decision when the fallback ran, otherwise the ticket:update decision. A missing ticket
+// is not a policy decision and returns true so the handler's own 404 applies.
+func (s *Server) enforceUpdateTicketPolicy(w http.ResponseWriter, r *http.Request, ticketID string, bodyKeys map[string]json.RawMessage) bool {
+	t, _, err := s.hub.GetTicket(ticketID, "")
+	if err != nil {
+		return true
+	}
+	p := s.principalFromRequest(r)
+	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant {
+		return true
+	}
+	eng := s.policyEngine()
+	res := policy.Resource{Project: t.Project, TicketID: t.ID}
+	updDec := eng.Evaluate(r.Context(), policy.Request{Principal: p, Action: policy.ActionTicketUpdate, Resource: res})
+	if updDec.Allowed {
+		addAuditDecision(r, p.ID, updDec.RelevantBinding)
+		return true
+	}
+	if t.Request != nil && t.Request.Requester != "" && p.ID == t.Request.Requester && len(bodyKeys) > 0 {
+		onlyRequestFields := true
+		for k := range bodyKeys {
+			if !requestMaintainFields[k] {
+				onlyRequestFields = false
+				break
+			}
+		}
+		if onlyRequestFields {
+			rres := res
+			rres.Requester = t.Request.Requester
+			mDec := eng.Evaluate(r.Context(), policy.Request{Principal: p, Action: policy.ActionRequestMaintain, Resource: rres})
+			addAuditDecision(r, p.ID, mDec.RelevantBinding)
+			if mDec.Allowed {
+				return true
+			}
+			writeActionDenied(w, p, policy.ActionRequestMaintain, rres, mDec)
+			return false
+		}
+	}
+	addAuditDecision(r, p.ID, updDec.RelevantBinding)
+	writeActionDenied(w, p, policy.ActionTicketUpdate, res, updDec)
+	return false
+}
+
+// redactRequest returns a copy of t whose request block withholds a requester the gate's principal
+// cannot discover. Only the request block is replaced; the input and its record are never mutated.
+func (g *readGate) redactRequest(t model.Ticket) model.Ticket {
+	if t.Request == nil {
+		return t
+	}
+	req := *t.Request
+	if !g.refReadable(refActor, req.Requester) {
+		req.Requester = ""
+	}
+	t.Request = &req
+	return t
+}
+
+// redactResponse returns a copy of c whose response block withholds a recorder the gate's principal
+// cannot discover. Only the response block is replaced; the input and its record are never mutated.
+func (g *readGate) redactResponse(c model.Comment) model.Comment {
+	if c.Response == nil {
+		return c
+	}
+	resp := *c.Response
+	if !g.refReadable(refActor, resp.Recorder) {
+		resp.Recorder = ""
+	}
+	c.Response = &resp
+	return c
+}
+
 // sanitizeTicket returns a copy of t with cross-project references the gate's principal cannot
 // read removed. The input and its slices and maps are never mutated.
 func (g *readGate) sanitizeTicket(t model.Ticket) model.Ticket {
@@ -933,7 +1013,7 @@ func (g *readGate) sanitizeTicket(t model.Ticket) model.Ticket {
 			delete(out.Context, "survey")
 		}
 	}
-	return out
+	return g.redactRequest(out)
 }
 
 // sanitizeComment returns a copy of c whose structured Author and To references the gate's principal
@@ -945,7 +1025,7 @@ func (g *readGate) sanitizeComment(c model.Comment) model.Comment {
 		out.Author = ""
 	}
 	out.To = filterRefs(c.To, func(s string) bool { return g.refReadable(refActor, s) })
-	return out
+	return g.redactResponse(out)
 }
 
 // eventPayloadRefs maps payload keys that carry references to the kind of reference they hold.

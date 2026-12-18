@@ -261,5 +261,6 @@ func (s *Server) handleMaterializeRoadmap(w http.ResponseWriter, r *http.Request
 	if created {
 		status = http.StatusCreated
 	}
+	t = s.newReadGateForRequest(r).redactRequest(t)
 	writeJSON(w, status, map[string]any{"ticket": t, "created": created})
 }

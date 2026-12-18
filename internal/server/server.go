@@ -293,6 +293,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets/{id}/ack", s.requireAuth(http.HandlerFunc(s.handleAckTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
+	s.mux.Handle("POST /v1/requests", s.requireAuth(http.HandlerFunc(s.handleCreateRequest)))
+	s.mux.Handle("POST /v1/tickets/{id}/responses", s.requireAuth(http.HandlerFunc(s.handleAddResponse)))
 	s.mux.Handle("POST /v1/tickets/{id}/defect-verification", s.requireAuth(http.HandlerFunc(s.handleRecordDefectVerification)))
 	s.mux.Handle("DELETE /v1/tickets/{id}/defect-verification", s.requireAuth(http.HandlerFunc(s.handleClearDefectVerification)))
 	s.mux.Handle("POST /v1/tickets/{id}/pr-actions", s.requireAuth(http.HandlerFunc(s.handleProposePRAction)))
@@ -1027,31 +1029,38 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req createTicketReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+32*1024)).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+	raw, keys, ok := readBodyKeys(w, r, model.MaxBodyBytes+32*1024)
+	if !ok {
 		return
 	}
-	if bound := s.boundProjects(r); len(bound) > 0 {
-		ts, _ := r.Context().Value(tokenScopeKey).(tokenScope)
-		if strings.TrimSpace(req.Project) == "" {
-			if len(bound) == 1 {
-				req.Project = bound[0]
-			} else if !ts.allowCrossProjectFile {
-				writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project is required for token bound to projects: %s", strings.Join(bound, ", ")))
-				return
-			}
-		} else if !ts.allowCrossProjectFile && !slices.Contains(bound, strings.ToLower(strings.TrimSpace(req.Project))) {
-			writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", req.Project, strings.Join(bound, ", ")))
-			return
-		}
+	if !rejectReservedKeys(w, keys, ordinaryReservedHint) {
+		return
 	}
-	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketFile, policy.Resource{Project: strings.ToLower(strings.TrimSpace(req.Project))}); !ok {
+	if !decodeBody(w, raw, &req) {
+		return
+	}
+	if !s.enforceCreateScope(w, r, &req) {
 		return
 	}
 
-	dependencyScope := s.scopeProject(r)
-	dependencyProjects := s.boundProjects(r)
-	created, replayed, err := s.hub.CreateTicket(hub.CreateTicketInput{
+	created, replayed, err := s.hub.CreateTicket(s.createTicketInput(r, req, actor))
+	if errors.Is(err, store.ErrProjectNotAdopted) {
+		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "create_failed", err.Error())
+		return
+	}
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, ticketResponse(created))
+}
+
+func (s *Server) createTicketInput(r *http.Request, req createTicketReq, actor string) hub.CreateTicketInput {
+	return hub.CreateTicketInput{
 		Project:         req.Project,
 		BoardType:       req.BoardType,
 		Repo:            req.Repo,
@@ -1073,8 +1082,108 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 		Context:         req.Context,
 		Actor:           actor,
 		IdempotencyKey:  strings.TrimSpace(r.Header.Get("Idempotency-Key")),
-		ScopeProject:    dependencyScope,
-		ScopeProjects:   dependencyProjects,
+		ScopeProject:    s.scopeProject(r),
+		ScopeProjects:   s.boundProjects(r),
+	}
+}
+
+// enforceCreateScope applies the bound-project filing rules and ticket:file to a create body, which
+// it may complete with the single bound project. It writes the refusal and returns false when denied.
+func (s *Server) enforceCreateScope(w http.ResponseWriter, r *http.Request, req *createTicketReq) bool {
+	if bound := s.boundProjects(r); len(bound) > 0 {
+		ts, _ := r.Context().Value(tokenScopeKey).(tokenScope)
+		if strings.TrimSpace(req.Project) == "" {
+			if len(bound) == 1 {
+				req.Project = bound[0]
+			} else if !ts.allowCrossProjectFile {
+				writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project is required for token bound to projects: %s", strings.Join(bound, ", ")))
+				return false
+			}
+		} else if !ts.allowCrossProjectFile && !slices.Contains(bound, strings.ToLower(strings.TrimSpace(req.Project))) {
+			writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", req.Project, strings.Join(bound, ", ")))
+			return false
+		}
+	}
+	_, ok := s.enforceActionPolicy(w, r, policy.ActionTicketFile, policy.Resource{Project: strings.ToLower(strings.TrimSpace(req.Project))})
+	return ok
+}
+
+// Reserved keys name records the server writes itself. Ordinary routes refuse them so request and
+// response records are only ever written through their dedicated routes.
+const (
+	ordinaryReservedHint  = "file requests through POST /v1/requests and record responses through POST /v1/tickets/{id}/responses"
+	dedicatedReservedHint = "requester and recorder are set from the authenticated principal, and request and response records are written only by their dedicated routes"
+)
+
+var reservedRecordKeys = []string{"request", "response", "requester", "recorder"}
+
+// readBodyKeys reads the body once, returning its bytes and its top-level keys by presence (a null
+// value still counts). It writes the 400 and returns false when the body cannot be read as an object.
+func readBodyKeys(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, map[string]json.RawMessage, bool) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return nil, nil, false
+	}
+	var keys map[string]json.RawMessage
+	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(&keys); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return nil, nil, false
+	}
+	return raw, keys, true
+}
+
+// rejectReservedKeys writes a 400 naming the first reserved key present and returns false.
+func rejectReservedKeys(w http.ResponseWriter, keys map[string]json.RawMessage, hint string) bool {
+	for _, k := range reservedRecordKeys {
+		if _, ok := keys[k]; ok {
+			writeErrorHint(w, http.StatusBadRequest, "reserved_key", fmt.Sprintf("%q is reserved and cannot be set on this route", k), hint)
+			return false
+		}
+	}
+	return true
+}
+
+// decodeBody decodes an already-read body into dst, writing the 400 on failure.
+func decodeBody(w http.ResponseWriter, raw []byte, dst any) bool {
+	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(dst); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return false
+	}
+	return true
+}
+
+// createRequestReq is the ordinary create body plus the request type.
+type createRequestReq struct {
+	createTicketReq
+	Type string `json:"type"`
+}
+
+// handleCreateRequest files a human request: an ordinary ticket with a request record whose requester
+// is the authenticated principal, never a caller-supplied value.
+func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	raw, keys, ok := readBodyKeys(w, r, model.MaxBodyBytes+32*1024)
+	if !ok {
+		return
+	}
+	if !rejectReservedKeys(w, keys, dedicatedReservedHint) {
+		return
+	}
+	var req createRequestReq
+	if !decodeBody(w, raw, &req) {
+		return
+	}
+	if !s.enforceCreateScope(w, r, &req.createTicketReq) {
+		return
+	}
+	created, replayed, err := s.hub.FileRequest(hub.FileRequestInput{
+		Ticket:    s.createTicketInput(r, req.createTicketReq, actor),
+		Type:      req.Type,
+		Principal: s.principalFromRequest(r).ID,
 	})
 	if errors.Is(err, store.ErrProjectNotAdopted) {
 		writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
@@ -1088,7 +1197,10 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 	if replayed {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, ticketResponse(created))
+	shown := s.newReadGateForRequest(r).redactRequest(created)
+	body := ticketResponse(shown)
+	body["request"] = shown.Request
+	writeJSON(w, status, body)
 }
 
 func (s *Server) handleListTickets(w http.ResponseWriter, r *http.Request) {
@@ -1193,15 +1305,18 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req updateTicketReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+32*1024)).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+	raw, keys, ok := readBodyKeys(w, r, model.MaxBodyBytes+32*1024)
+	if !ok {
+		return
+	}
+	if !decodeBody(w, raw, &req) {
 		return
 	}
 	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
 	if !ok {
 		return
 	}
-	if !s.enforceTicketPolicy(w, r, policy.ActionTicketUpdate, r.PathValue("id")) {
+	if !s.enforceUpdateTicketPolicy(w, r, r.PathValue("id"), keys) {
 		return
 	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
@@ -1233,10 +1348,14 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		if errors.Is(err, hub.ErrRequestUnfulfilled) {
+			writeError(w, http.StatusConflict, "request_unfulfilled", err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, "update_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, ticketResponse(updated))
+	writeJSON(w, http.StatusOK, ticketResponse(s.newReadGateForRequest(r).redactRequest(updated)))
 }
 
 type watchersReq struct {
@@ -1406,8 +1525,14 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req addCommentReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxBodyBytes+32*1024)).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+	raw, keys, ok := readBodyKeys(w, r, model.MaxBodyBytes+32*1024)
+	if !ok {
+		return
+	}
+	if !rejectReservedKeys(w, keys, ordinaryReservedHint) {
+		return
+	}
+	if !decodeBody(w, raw, &req) {
 		return
 	}
 	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
@@ -1440,7 +1565,69 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 	if replayed {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, comment)
+	writeJSON(w, status, s.newReadGateForRequest(r).redactResponse(comment))
+}
+
+// addResponseReq is the ordinary comment body plus the response outcome and respondent.
+type addResponseReq struct {
+	addCommentReq
+	Outcome    string `json:"outcome"`
+	Respondent string `json:"respondent"`
+}
+
+// handleAddResponse records an answer to a human request as an ordinary comment with a response record.
+func (s *Server) handleAddResponse(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	raw, keys, ok := readBodyKeys(w, r, model.MaxBodyBytes+32*1024)
+	if !ok {
+		return
+	}
+	if !rejectReservedKeys(w, keys, dedicatedReservedHint) {
+		return
+	}
+	var req addResponseReq
+	if !decodeBody(w, raw, &req) {
+		return
+	}
+	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketComment, r.PathValue("id")) {
+		return
+	}
+	_, comment, replayed, err := s.hub.RecordResponse(r.PathValue("id"), hub.RecordResponseInput{
+		Comment: hub.AddCommentInput{
+			Body:           req.Body,
+			ParentID:       req.ParentID,
+			To:             req.To,
+			NoWatch:        req.NoWatch,
+			Visibility:     req.Visibility,
+			CloseIssue:     req.CloseIssue,
+			Actor:          actor,
+			IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+			ScopeProject:   scope,
+		},
+		Outcome:    req.Outcome,
+		Respondent: req.Respondent,
+		Principal:  s.principalFromRequest(r).ID,
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "response_failed", err.Error())
+		return
+	}
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, s.newReadGateForRequest(r).redactResponse(comment))
 }
 
 type updateCommentReq struct {
@@ -1512,7 +1699,7 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 		}
 		comment = resolved
 	}
-	writeJSON(w, http.StatusOK, comment)
+	writeJSON(w, http.StatusOK, s.newReadGateForRequest(r).redactResponse(comment))
 }
 
 func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
@@ -3230,6 +3417,9 @@ func (s *Server) handleUpstreamTicket(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
 		return
 	}
+	gate := s.newReadGateForRequest(r)
+	ticket = gate.redactRequest(ticket)
+	comment = gate.redactResponse(comment)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ticket":  ticket,
 		"comment": comment,
