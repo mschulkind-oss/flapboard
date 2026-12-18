@@ -596,6 +596,54 @@ describe('TicketPage live updates', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(5))
   })
 
+  it('keeps one tabbable graph stop when a live refresh drops the focused dependency', async () => {
+    // Two flapboard dependencies and one docs blocker. Focus the later flapboard dependency; the
+    // refresh removes it, so the focused stop disappears and a sibling must take the tab stop.
+    const pair = [
+      {
+        id: 'FLAP-3',
+        display_id: 'FLAP-3-api',
+        project: 'flapboard',
+        status: 'done',
+        title: 'API',
+      },
+      { id: 'FLAP-5', display_id: 'FLAP-5-ui', project: 'flapboard', status: 'open', title: 'UI' },
+    ]
+    const initial = {
+      ...linkedView,
+      DependsOnRefs: pair,
+      BlocksRefs: [
+        { id: 'DOCS-2', display_id: 'DOCS-2-docs', project: 'docs', status: 'open', title: 'Docs' },
+      ],
+    }
+    const fetchMock = routeFetch(() => jsonResponse(initial))
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    const dependency = screen.getByRole('button', { name: /Depends on FLAP-5-ui/ })
+    dependency.focus()
+    expect(document.activeElement).toBe(dependency)
+
+    // The refreshed ticket no longer depends on FLAP-5.
+    fetchMock.mockImplementation(async () => jsonResponse({ ...initial, DependsOnRefs: [pair[0]] }))
+    act(() =>
+      FakeEventSource.instances[0].named('ticket.updated', {
+        type: 'ticket.updated',
+        ticket_id: 'FLAP-14',
+      }),
+    )
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /Depends on FLAP-5-ui/ })).toBeNull(),
+    )
+
+    const graph = screen.getByRole('group', { name: 'Dependencies by project' })
+    const stops = Array.from(graph.querySelectorAll<HTMLElement>('[data-graph-stop]'))
+    expect(stops.length).toBeGreaterThan(0)
+    const tabbable = stops.filter((el) => el.tabIndex === 0)
+    expect(tabbable).toHaveLength(1)
+    expect(document.activeElement).toBe(tabbable[0])
+  })
+
   it('reconciles on reconnect so changes made while disconnected appear', async () => {
     const fetchMock = routeFetch(() => jsonResponse(activeView))
     renderTicket()

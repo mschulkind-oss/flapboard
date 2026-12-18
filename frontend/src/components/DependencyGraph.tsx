@@ -1,4 +1,12 @@
-import { createContext, useContext, useId, useState, type KeyboardEvent } from 'react'
+import {
+  createContext,
+  useContext,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react'
 import { Badge, type Tone } from '../design-system'
 import './DependencyGraph.css'
 
@@ -46,12 +54,14 @@ const RELATION_LABEL: Record<Relation, string> = {
 }
 
 interface GraphState {
-  /** Stop key of the roving-focus target (null means the first stop). */
-  activeKey: string | null
+  /** Stop key that is tabbable: the active stop when still rendered, else the first rendered stop. */
+  tabKey: string | null
   setActiveKey: (key: string) => void
   /** Prefix that keeps DOM ids unique across graph instances. */
   idPrefix: string
   maxIndentDepth: number
+  /** Re-reads the rendered stops after a commit and repairs the roving target and lost focus. */
+  sync: () => void
 }
 
 const GraphContext = createContext<GraphState | null>(null)
@@ -109,33 +119,61 @@ function isToggleKey(e: KeyboardEvent<HTMLButtonElement>): boolean {
   return e.key === 'Enter' || e.key === ' '
 }
 
-/** Roving tabIndex: exactly one stop is tabbable, the active one (or the first when none). */
-function stopProps(key: string, firstKey: string, g: GraphState) {
-  const active = g.activeKey ?? firstKey
+/** Roving target: the active stop when it is rendered, otherwise the first rendered stop. */
+function pickTabKey(rendered: string[], active: string | null): string | null {
+  if (active !== null && rendered.includes(active)) return active
+  return rendered[0] ?? null
+}
+
+/** Roving tabIndex: exactly one stop is tabbable, the effective target from pickTabKey. */
+function stopProps(key: string, g: GraphState) {
   return {
     'data-graph-stop': key,
-    tabIndex: active === key ? 0 : -1,
+    tabIndex: g.tabKey === key ? 0 : -1,
     onFocus: () => g.setActiveKey(key),
   }
+}
+
+/**
+ * Stable segments for sibling nodes. Identified nodes use their canonical id (so a reorder keeps
+ * the same stop key); restricted or id-less nodes fall back to position. Duplicate ids get a suffix.
+ */
+function stopSegments(nodes: GraphNode[]): string[] {
+  const seen = new Map<string, number>()
+  return nodes.map((n, i) => {
+    if (n.restricted || !n.id) return `i:${i}`
+    const base = `id:${encodeURIComponent(n.id)}`
+    const count = seen.get(base) ?? 0
+    seen.set(base, count + 1)
+    return count === 0 ? base : `${base}#${count}`
+  })
+}
+
+/** Stop key of a project group, derived from the project name. */
+function groupStopKey(project: string): string {
+  return `g:${encodeURIComponent(project)}`
 }
 
 function GraphItem({
   node,
   depth,
-  path,
-  firstKey,
+  stopKey,
   parentDepthIndent,
 }: {
   node: GraphNode
   depth: number
-  path: string
-  firstKey: string
+  stopKey: string
   parentDepthIndent: number
 }) {
   const g = useGraph()
   const [open, setOpen] = useState(false)
+  const itemId = useId()
+  useLayoutEffect(() => {
+    g.sync()
+  })
   const kids = node.children ?? []
-  const panelId = `${g.idPrefix}-panel-${safeKey(path)}`
+  const kidSegments = stopSegments(kids)
+  const panelId = `${g.idPrefix}-panel-${safeKey(itemId)}`
   const indent = indentForDepth(depth, g.maxIndentDepth)
   // Each level adds only its step, so the cumulative margin of a nested item equals indentForDepth.
   const step = indent - parentDepthIndent
@@ -156,7 +194,7 @@ function GraphItem({
         className="dep-node"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        {...stopProps(`n:${path}`, firstKey, g)}
+        {...stopProps(stopKey, g)}
         onClick={toggle}
         onKeyDown={(e: KeyboardEvent<HTMLButtonElement>) => {
           if (!isToggleKey(e)) return
@@ -196,11 +234,10 @@ function GraphItem({
             <ul className="dep-children" aria-label={`Chain below ${label}`}>
               {kids.map((k, i) => (
                 <GraphItem
-                  key={`${path}.${i}`}
+                  key={kidSegments[i]}
                   node={{ ...k, relation: node.relation }}
                   depth={depth + 1}
-                  path={`${path}.${i}`}
-                  firstKey={firstKey}
+                  stopKey={`${stopKey}/${kidSegments[i]}`}
                   parentDepthIndent={indent}
                 />
               ))}
@@ -216,17 +253,19 @@ function ProjectGroup({
   project,
   nodes,
   groupIndex,
-  firstKey,
 }: {
   project: string
   nodes: GraphNode[]
   groupIndex: number
-  firstKey: string
 }) {
   const g = useGraph()
   const [open, setOpen] = useState(true)
+  useLayoutEffect(() => {
+    g.sync()
+  })
   const listId = `${g.idPrefix}-group-${groupIndex}`
-  const key = `g:${groupIndex}`
+  const key = groupStopKey(project)
+  const segments = stopSegments(nodes)
   return (
     <section className="dep-group" data-project={project}>
       <button
@@ -234,7 +273,7 @@ function ProjectGroup({
         className="dep-group-toggle"
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
-        {...stopProps(key, firstKey, g)}
+        {...stopProps(key, g)}
         onClick={() => setOpen((v) => !v)}
         onKeyDown={(e: KeyboardEvent<HTMLButtonElement>) => {
           if (!isToggleKey(e)) return
@@ -248,11 +287,10 @@ function ProjectGroup({
         <ul id={listId} className="dep-list" aria-label={`${project} dependencies`}>
           {nodes.map((n, i) => (
             <GraphItem
-              key={`${groupIndex}.${i}`}
+              key={segments[i]}
               node={n}
               depth={0}
-              path={`${groupIndex}.${i}`}
-              firstKey={firstKey}
+              stopKey={`${key}/${segments[i]}`}
               parentDepthIndent={0}
             />
           ))}
@@ -308,17 +346,60 @@ export function DependencyGraph({
   maxIndentDepth = 4,
 }: DependencyGraphProps) {
   const idPrefix = `dep-${safeKey(useId())}`
-  const [activeKey, setActiveKey] = useState<string | null>(null)
+  const sectionRef = useRef<HTMLElement>(null)
+  /** Stop key that held focus last; null once focus is known to have moved outside the graph. */
+  const lastFocusedRef = useRef<string | null>(null)
+  const renderedSigRef = useRef('')
+  const [activeKey, setActiveKeyState] = useState<string | null>(null)
+  const [renderedSig, setRenderedSig] = useState('')
+  const rendered = renderedSig === '' ? [] : renderedSig.split('\n')
   const all = [...dependsOn, ...blocks]
   const flat = flatten(all)
   const total = flat.length
   const groups = Array.from(groupByProject(all).entries())
-  const firstKey = groups.length > 0 ? 'g:0' : ''
-  const state: GraphState = { activeKey, setActiveKey, idPrefix, maxIndentDepth }
+  const tabKey = pickTabKey(rendered, activeKey)
+
+  const setActiveKey = (key: string) => {
+    lastFocusedRef.current = key
+    setActiveKeyState(key)
+  }
+
+  const sync = () => {
+    const root = sectionRef.current
+    if (!root) return
+    const stops = Array.from(root.querySelectorAll<HTMLElement>('[data-graph-stop]'))
+    const keys = stops.map((el) => el.getAttribute('data-graph-stop') ?? '')
+    const sig = keys.join('\n')
+    if (sig !== renderedSigRef.current) {
+      renderedSigRef.current = sig
+      setRenderedSig(sig)
+    }
+    // Focus was on a stop that a refresh or collapse removed: move it to the tabbable stop.
+    // Focus that is elsewhere (on any element other than the body) is never taken.
+    const lost = lastFocusedRef.current
+    if (lost === null || keys.includes(lost)) return
+    const active = document.activeElement
+    if (active !== null && active !== document.body) return
+    const target = pickTabKey(keys, activeKey)
+    const el = stops.find((s) => s.getAttribute('data-graph-stop') === target)
+    if (!el || target === null) {
+      lastFocusedRef.current = null
+      return
+    }
+    lastFocusedRef.current = target
+    el.focus()
+  }
+
+  useLayoutEffect(() => {
+    sync()
+  })
+
+  const state: GraphState = { tabKey, setActiveKey, idPrefix, maxIndentDepth, sync }
 
   return (
     <GraphContext.Provider value={state}>
       <section
+        ref={sectionRef}
         className="dependency-graph"
         aria-label="Dependency graph"
         data-testid="dependency-graph"
@@ -340,15 +421,15 @@ export function DependencyGraph({
             role="group"
             aria-label="Dependencies by project"
             onKeyDown={onGraphKey}
+            onBlur={(e) => {
+              const next = e.relatedTarget
+              if (next instanceof Node && !e.currentTarget.contains(next)) {
+                lastFocusedRef.current = null
+              }
+            }}
           >
             {groups.map(([project, nodes], gi) => (
-              <ProjectGroup
-                key={`${gi}`}
-                project={project}
-                nodes={nodes}
-                groupIndex={gi}
-                firstKey={firstKey}
-              />
+              <ProjectGroup key={project} project={project} nodes={nodes} groupIndex={gi} />
             ))}
           </div>
         )}

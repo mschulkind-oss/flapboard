@@ -260,6 +260,141 @@ describe('DependencyGraph', () => {
     })
   })
 
+  describe('live refresh roving focus', () => {
+    /** Rendered stops that Tab can reach (tabIndex 0). */
+    function tabbableStops(container: HTMLElement): HTMLElement[] {
+      return Array.from(container.querySelectorAll<HTMLElement>('[data-graph-stop]')).filter(
+        (el) => el.tabIndex === 0,
+      )
+    }
+
+    function stopFor(label: RegExp): HTMLElement {
+      return screen.getByRole('button', { name: label })
+    }
+
+    it('keeps exactly one tabbable stop when a refresh removes the focused node', () => {
+      const { container, rerender } = render(
+        <DependencyGraph
+          center={center}
+          dependsOn={[dep({ id: 'FLAP-9' }), dep({ id: 'FLAP-11' })]}
+          blocks={[]}
+        />,
+      )
+      stopFor(/Depends on FLAP-11-slug/).focus()
+      rerender(<DependencyGraph center={center} dependsOn={[dep({ id: 'FLAP-9' })]} blocks={[]} />)
+      const tabbable = tabbableStops(container)
+      expect(tabbable).toHaveLength(1)
+      expect(tabbable[0]).toHaveAttribute('data-graph-stop', 'g:flapboard')
+    })
+
+    it('keeps exactly one tabbable stop when a refresh removes a nested focused node', () => {
+      const parent = dep({ id: 'FLAP-9', children: [dep({ id: 'FLAP-10' })] })
+      const { container, rerender } = render(
+        <DependencyGraph center={center} dependsOn={[parent]} blocks={[]} />,
+      )
+      fireEvent.click(stopFor(/Depends on FLAP-9-slug/))
+      stopFor(/Depends on FLAP-10-slug/).focus()
+      rerender(<DependencyGraph center={center} dependsOn={[dep({ id: 'FLAP-9' })]} blocks={[]} />)
+      expect(tabbableStops(container)).toHaveLength(1)
+    })
+
+    it('recovers a single tab stop from non-empty to empty to non-empty', () => {
+      const { container, rerender } = render(
+        <DependencyGraph center={center} dependsOn={[dep({ id: 'FLAP-9' })]} blocks={[]} />,
+      )
+      stopFor(/Depends on FLAP-9-slug/).focus()
+      rerender(<DependencyGraph center={center} dependsOn={[]} blocks={[]} />)
+      expect(container.querySelectorAll('[data-graph-stop]')).toHaveLength(0)
+      rerender(
+        <DependencyGraph
+          center={center}
+          dependsOn={[dep({ id: 'OPS-3', project: 'ops' })]}
+          blocks={[]}
+        />,
+      )
+      const tabbable = tabbableStops(container)
+      expect(tabbable).toHaveLength(1)
+      expect(tabbable[0]).toHaveAttribute('data-graph-stop', 'g:ops')
+    })
+
+    it('moves the tab stop off a collapsed group that held the active node', () => {
+      const { container } = render(
+        <DependencyGraph
+          center={center}
+          dependsOn={[dep({ id: 'FLAP-9' }), dep({ id: 'OPS-3', project: 'ops' })]}
+          blocks={[]}
+        />,
+      )
+      stopFor(/Depends on OPS-3-slug/).focus()
+      fireEvent.click(stopFor(/^ops/))
+      expect(screen.queryByRole('button', { name: /Depends on OPS-3-slug/ })).toBeNull()
+      const tabbable = tabbableStops(container)
+      expect(tabbable).toHaveLength(1)
+      expect(tabbable[0]).toHaveAttribute('data-graph-stop', 'g:flapboard')
+    })
+
+    it('keeps the tab stop on the same dependency when refs are reordered', () => {
+      const { container, rerender } = render(
+        <DependencyGraph
+          center={center}
+          dependsOn={[dep({ id: 'FLAP-9' }), dep({ id: 'FLAP-11' })]}
+          blocks={[]}
+        />,
+      )
+      const later = stopFor(/Depends on FLAP-11-slug/)
+      later.focus()
+      rerender(
+        <DependencyGraph
+          center={center}
+          dependsOn={[dep({ id: 'FLAP-11' }), dep({ id: 'FLAP-9' })]}
+          blocks={[]}
+        />,
+      )
+      const tabbable = tabbableStops(container)
+      expect(tabbable).toHaveLength(1)
+      expect(tabbable[0]).toBe(later)
+      expect(tabbable[0]).toHaveTextContent('FLAP-11-slug')
+    })
+
+    it('moves focus to the fallback stop when the focused stop is removed while focused', () => {
+      const { container, rerender } = render(
+        <DependencyGraph
+          center={center}
+          dependsOn={[dep({ id: 'FLAP-9' }), dep({ id: 'FLAP-11' })]}
+          blocks={[]}
+        />,
+      )
+      stopFor(/Depends on FLAP-11-slug/).focus()
+      rerender(<DependencyGraph center={center} dependsOn={[dep({ id: 'FLAP-9' })]} blocks={[]} />)
+      expect(document.activeElement).not.toBe(document.body)
+      expect(document.activeElement).toBe(tabbableStops(container)[0])
+      expect(document.activeElement).toHaveAttribute('data-graph-stop', 'g:flapboard')
+    })
+
+    it('does not steal focus from an element outside the graph on refresh', () => {
+      const outside = document.createElement('button')
+      outside.textContent = 'Outside'
+      document.body.appendChild(outside)
+      try {
+        const { rerender } = render(
+          <DependencyGraph
+            center={center}
+            dependsOn={[dep({ id: 'FLAP-9' }), dep({ id: 'FLAP-11' })]}
+            blocks={[]}
+          />,
+        )
+        stopFor(/Depends on FLAP-11-slug/).focus()
+        outside.focus()
+        rerender(
+          <DependencyGraph center={center} dependsOn={[dep({ id: 'FLAP-9' })]} blocks={[]} />,
+        )
+        expect(document.activeElement).toBe(outside)
+      } finally {
+        outside.remove()
+      }
+    })
+  })
+
   it('gives each instance unique DOM ids', () => {
     const { container } = render(
       <>
