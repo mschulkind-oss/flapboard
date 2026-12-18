@@ -1,7 +1,8 @@
 import { Route, Routes } from 'react-router-dom'
+import { OutboxRoute } from './pages/OutboxPage'
 
 // Route surface mirrors the Go Web UI URLs. Pages land in later fe-* tasks;
-// until then every route renders the same placeholder shell.
+// routes without a page yet render the placeholder shell.
 export function Placeholder({ name }: { name: string }) {
   return (
     <main>
@@ -19,7 +20,7 @@ export default function App() {
       <Route path="/sidings" element={<Placeholder name="Sidings" />} />
       <Route path="/external" element={<Placeholder name="Sidings" />} />
       <Route path="/surveys" element={<Placeholder name="Surveys" />} />
-      <Route path="/outbox" element={<Placeholder name="Outbox" />} />
+      <Route path="/outbox" element={<OutboxRoute />} />
       <Route path="/roadmap" element={<Placeholder name="Roadmap" />} />
       <Route path="/feedback" element={<Placeholder name="Feedback" />} />
       <Route path="*" element={<Placeholder name="Not found" />} />
