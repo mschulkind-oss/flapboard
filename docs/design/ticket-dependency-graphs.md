@@ -8,7 +8,7 @@ summary: Any ticket can anchor a cross-project dependency diagram that includes 
 
 # Ticket dependencies describe outcomes, not a schedule
 
-**Status:** 2026-12-18. Flapboard already shows direct dependencies. The interactive graph, fulfillment rules and link declaration record below are decided, not yet shipped.
+**Status:** 2026-12-18. Flapboard already shows direct dependencies. The interactive graph, fulfillment rules, link declaration record and human-request records below are decided, not yet shipped.
 
 **Needs your ruling:** None. Implementation authorized; the diagram remains in scope.
 
@@ -83,6 +83,110 @@ The requesting agent can bring up the ticket in conversation and record the huma
 
 If testing finds defects, record the feedback, keep acceptance outstanding and add repair tickets before the next test. If the human declines approval, record the refusal rather than marking approval fulfilled. A ticket asking for a **decision** can be fulfilled by a “no”; one asking for **permission** cannot. An agent's report never substitutes for a separately required human authorization, such as approval to publish externally.
 
+### Recording requests and responses
+
+These are designer decisions the owner may overturn ([TG-D5 to TG-D8](#decision-ledger)). They give [task tg-9](ticket-dependency-graphs-plan.md#task-tg-9-support-human-requests-as-ordinary-tickets) a concrete on-disk and wire contract.
+
+- A **human request** is an ordinary ticket with a request record.
+- A **response** is an ordinary comment with a response record.
+- A **record file** is a small YAML file the hub writes once, beside the ticket's canonical Markdown, and never rewrites.
+- A **principal ID** is the authenticated identity the server derives from the caller's credentials, as in [Record each declaration beside its link](#record-each-declaration-beside-its-link): for example `participant:<name>` for a binding token. It never comes from a request body or the informational `X-Actor` header.
+- A **binding principal** is a caller authorized through approved `(project, role)` pairs: principal kind `participant`, or a principal that carries bindings. The server already uses this test before evaluating write policy. Every other caller (legacy project tokens, hub tokens, verified human sessions) is a **non-binding principal**. This section leaves their write checks unchanged.
+
+**Marking the ask.** No new kind is added, and no project-level "personal" marker is needed. Any ticket in an adopted project other than `inbox` may have a request record at `<ticket dir>/request.yaml`:
+
+```yaml
+type: approval            # decision | approval
+requester: participant:qa-bot
+filed_at: 2026-12-18T10:00:00Z
+```
+
+- `type: decision` asks the person to choose. Any recorded answer, including “no”, fulfills it.
+- `type: approval` covers permission, review, hands-on test and acceptance. Only a recorded grant fulfills it.
+- The hub sets `requester` to the filer's principal ID, whatever the principal kind. The type is fixed once filed, so nobody can switch an approval to a decision after hearing “no”.
+- Title, body and kind stay ordinary. The question, criteria, materials and requested outcome go in the body.
+
+**Recording a response.** Each response comment has a record at `<ticket dir>/responses/<comment ULID>.yaml`.
+
+The store already names every new comment file `<timestamp>-<comment ID>-<ULID>.md`. A **ULID** (Universally Unique Lexicographically Sortable Identifier) is a random identifier the store generates fresh for each comment file. The record takes the ULID from its comment's file name. A comment ID such as `c3` can be reused after a failed write, but a ULID never is, so a record can only attach to the one comment file written for it:
+
+```yaml
+outcome: granted          # decision: answered | approval: granted, refused, changes_requested
+respondent: matt          # the person who answered, as named by the recorder
+recorder: participant:qa-bot
+```
+
+- The comment `author` stays the display actor it is today. `recorder` is the hub-set principal ID of the caller.
+- `respondent` is required free text. It is the recorder's statement of who answered, not an authenticated identity.
+- `outcome` must match the request type:
+  - a decision takes `answered`;
+  - an approval takes `granted`, `refused` or `changes_requested`.
+- Use `changes_requested` for failed QA. Acceptance stays outstanding, and repair tickets join the plan as ordinary prerequisites.
+
+So the three identities live in three places: `requester` in the request record, and `respondent` and `recorder` in each response record. API and CLI JSON add these as `request` on the ticket and `response` on the comment. The ticket's `request` also carries a derived `latest_outcome`: the outcome of the response whose comment has the highest comment sequence number (`c7` is later than `c6`), or empty when none exists.
+
+The store allocates comment sequence numbers under its mutex, one more than the highest existing number, so two live comments on a ticket never share one. Moves keep them. Creation times are not used for ordering: the store truncates them to whole seconds, so a grant and a refusal recorded in the same second could tie.
+
+**Who can read the identities.** The `request` and `response` blocks pass through the existing read gate. `requester` and `recorder` are principal IDs, so the gate blanks each one the viewer may not read as an actor. This is the same check that blanks a comment author naming a hidden project. A record always has both fields, so an empty value in JSON means withheld. `respondent` is free text, like the comment body. Event payloads do not carry the blocks in this task.
+
+**Why record files, not frontmatter.** [Link declarations](#record-each-declaration-beside-its-link) live in frontmatter because each must change in the same write as its paired `depends_on` entry. A request or response record never changes after it is written, and it pairs with a whole ticket or comment, not with an entry in a list. A separate file therefore survives every older writer, which frontmatter would not: an older daemon that rewrote `ticket.md` would drop the request type and so lift the fulfillment guard.
+
+**Dedicated routes, so older daemons write nothing.** Requests and responses are written only through two new routes:
+
+- `POST /v1/requests`: the ordinary ticket-create body plus `type`.
+- `POST /v1/tickets/{id}/responses`: the ordinary comment body plus `outcome` and `respondent`.
+
+An older daemon has neither route and answers with a plain `404` (no error code) and writes nothing. The CLI reports that `404` as client/server version skew with an upgrade hint, following the existing `flapboard attention` precedent. It never falls back to the ordinary create or comment routes.
+
+On a tg-9 daemon, the ordinary routes reject a body containing `request`, `response`, `requester` or `recorder` with a `400` naming the dedicated route. The dedicated routes also reject a caller-supplied `requester` or `recorder`. The hub also rejects these:
+
+- a request in `inbox`;
+- a response on a ticket without a request record;
+- `public` visibility on a response.
+
+**Write ordering and older writers.** Under the store mutex, the hub writes each record file atomically (temp file and rename) *before* the `ticket.md` or comment file it belongs to.
+
+- A crash between the two leaves an orphan record and no ticket or comment. So a failed write never yields an ordinary ticket or comment that was meant to be a request or response.
+- Readers ignore a request record in a directory without `ticket.md`; full scans already skip such directories. Every daemon, old or new, counts every ticket directory when allocating the next ticket sequence, including one without `ticket.md`. So the orphan's ticket ID is never given to another ticket, and its record can never attach to an unrelated one.
+- Readers ignore a response record whose ULID matches no comment file name. A later comment, even one that takes the same `cN` under an older daemon, gets a fresh ULID and so never picks up the orphan.
+- Older daemons read only `ticket.md` and `comments/*.md`. They ignore the record files and never rewrite them.
+- Comment edits, resolution and moves rewrite comment files in place. Restamping a comment's creation time renames only the timestamp prefix and keeps the `<comment ID>-<ULID>.md` suffix. So each comment's ULID and sequence number stay fixed. A move renames the whole ticket directory, so the records travel with it.
+- Rolling back to an older daemon and forward again therefore loses no canonical request data.
+- `flapboard reindex` on a tg-9 daemon rebuilds both records from the files.
+- Bridge sync and export do not carry the record files in this task. A bridged copy is an ordinary ticket.
+
+**Fulfillment guard.** Recording a response never changes the ticket's status; the owner or requester still reports it. A tg-9 daemon refuses a change to `resolved` on a request ticket unless `latest_outcome` is `answered` for a decision or `granted` for an approval. The refusal is a `409` with error code `request_unfulfilled`. It names the latest outcome, or says that none exists, and says to record a response first. Every other status, including `wontfix` after a refusal, is unrestricted. A later `refused` or `changes_requested` does not reopen a resolved ticket automatically.
+
+An older daemon does not run this guard. Because `latest_outcome` is derived on read from the surviving records, a request resolved under an older daemon without a fulfilling response stays visible as such. It is never reported as granted.
+
+**Request scope.** A new policy action, `request:maintain`, lets a requester keep their own request current. It applies to binding principals only, on one route, for a fixed set of fields.
+
+- `PATCH /v1/tickets/{id}` first evaluates `ticket:update` exactly as today. If that allows the write, nothing changes. `request:maintain` is a fallback, never a replacement: it is evaluated only when `ticket:update` did not allow the write and both of these hold:
+  - the caller is a binding principal whose principal ID equals the ticket's `requester`;
+  - every top-level key in the request body is a **request field**: `title`, `slug`, `body`, `status`, `priority`, `severity`, `add_labels`, `remove_labels`, `add_topics` or `remove_topics`.
+- A body with any other key gets no fallback, so the `ticket:update` decision stands for the whole request, exactly as today. That covers `add_watchers`, `remove_watchers`, `add_excluded_targets`, `remove_excluded_targets`, `add_depends_on`, `remove_depends_on`, `follow_up_of`, `draft`, `reping`, `reping_targets`, and any key added later. The test is by key presence, so a key sent as `null` or empty still counts. A requester without `ticket:update` therefore cannot change watchers, survey targets or the request's prerequisites through this route. Prerequisites stay with the ticket's owner, as in [Each owner declares what their ticket needs](#each-owner-declares-what-their-ticket-needs).
+- Every other route keeps its current check on request tickets, with no substitution. That includes:
+  - comment edits and resolution (`PATCH /v1/tickets/{id}/comments/{cid}`, which can also close a linked GitHub issue);
+  - adding and removing watchers;
+  - acknowledgement;
+  - PR action proposals;
+  - moves.
+- Every other caller gets the `ticket:update` decision exactly as today. That includes a non-binding principal whose ID happens to equal the `requester`. Non-binding principals keep their current write checks, with no narrowing and no widening. Their `requester` value is attribution only.
+- Because the fallback runs only after a refusal, no caller who can update a ticket today loses that ability. That includes a participant whose update right comes from a configured `allow` rule rather than a pair.
+- Only a pair grants `request:maintain`. `reporter` and `maintainer` binding pairs grant it on their own project only, and only when the ticket's `requester` equals the caller's principal ID. In practice this matters for `reporter` pairs, since `maintainer` pairs already hold `ticket:update`. There is no built-in default for the action, and a configured `allow` rule never grants it, whether the rule names `request:maintain`, `ticket:update` or every action (`*`). The policy engine checks this eligibility before weighing rule effects. A request without a qualifying pair and a matching requester is refused whatever else matched, including a `require_human` rule for a verified human. A requester without a qualifying pair on the ticket's project is therefore refused.
+- Configured `deny` and `require_human` rules apply to the action like any other. A `deny` or `require_human` rule whose actions name `ticket:update` also matches `request:maintain`. For an eligible caller, a `deny` refuses and a `require_human` refuses unless the caller is a verified human, as for every other action. A `require_human` rule refuses the update only when the caller is not a verified human, so the fallback is refused for the same reason. So when an explicit rule refused the update, a requester never gets around it.
+- Scope is therefore one requester, one ticket, one project and the request fields. It does not cover moves, project routes, other requesters' tickets, or the record files, which no route edits.
+- Filing through `POST /v1/requests` evaluates `ticket:file`. Recording through `POST /v1/tickets/{id}/responses` evaluates `ticket:comment`, so another authorized participant can work from the same queue.
+
+**Recording never grants human authority.** A response is evidence in the graph, not an authorization.
+
+- It never sets a principal's human flag or satisfies a `require_human` decision.
+- It never approves an outbox item or policy proposal, and never sets `approved_by`.
+- No policy decision reads it.
+- Response comments are always internal, so a recorded conversation never enters a publish queue.
+
+**Queue.** The person's queue is their project's ordinary list. Text output marks request tickets with their type. There is no separate dashboard and no new browser control.
+
 ## Show what is known without inventing a status
 
 The owner reports the ticket's lifecycle status. The graph reports relationships and observable facts. If alignment is the work, file “Agree on snapshot format” and show its real status. Do not infer “blocked on alignment” from prose or inactivity.
@@ -147,3 +251,7 @@ Repeat with a shared prerequisite, a moved ticket, concurrent opposite links, a 
 | TG-D2 | Designer decision, owner may overturn: enforce bearer and valid cookie scopes; stale cookies do not displace verified human sessions. Trusted Tailscale and auth-disabled web readers use non-human hub identities. | 2026-12-15 | [Web reads](#existing-resources-and-web-readers) | — |
 | TG-D3 | Designer decision, owner may overturn: separate `project:discover` surfaces (including `RoadmapCount` evaluated per entry under `roadmap:read`) from `ticket:read` aggregates; use allowlist-scoped SQL `*ForProjects` aggregates when no candidate project has conditional per-ticket rules, and recompute ticket aggregates in Go over `allowsTicket`-permitted rows in `internal/server` when conditional rules apply. | 2026-12-17 | [Web aggregates](#existing-resources-and-web-readers) | — |
 | TG-D4 | Designer decision, owner may overturn: store each link's declaration (`target`, declaring `project` copied at write time, authenticated `principal` ID from the request's bearer token, informational effective `X-Actor` (client-sent or server-filled) as `actor`, `declared_at`) in an additive `dependency_declarations` frontmatter list. Write it atomically with `depends_on`. Re-adding after removal is a new declaration; adding an existing link keeps the original. Links without a declaration are `unknown`, and an attribution the viewer may not read is `withheld`. Declarations stay out of ticket JSON until policy-filtered graph reads expose them. A pre-tg-7 daemon rewrite can degrade attribution to `unknown` but never drops links. A sidecar file was rejected, and so was treating `X-Actor` as authenticated. | 2026-12-18 | [Record each declaration beside its link](#record-each-declaration-beside-its-link) | — |
+| TG-D5 | Designer decision, owner may overturn: mark a human request with a write-once request record at `<ticket dir>/request.yaml` (`type: decision \| approval`, hub-set `requester` principal ID, `filed_at`) instead of a new kind, project marker or ticket frontmatter field. Record answers as ordinary comments, each with a write-once response record at `<ticket dir>/responses/<comment ULID>.yaml`, keyed by the never-reused ULID in the comment's file name (`outcome`, free-text `respondent`, hub-set `recorder`). Older daemons ignore and never rewrite these files, so rollback loses no request data. JSON exposes the records as `request` and `response` blocks, with `requester` and `recorder` blanked by the read gate's actor check. | 2026-12-18 | [Recording requests and responses](#recording-requests-and-responses) | — |
+| TG-D6 | Designer decision, owner may overturn: recording never changes status. A tg-9 daemon refuses `resolved` on a request unless the derived `latest_outcome` (the response on the highest comment sequence number, never a creation-time comparison) is `answered` (decision) or `granted` (approval), returning `409 request_unfulfilled`. `latest_outcome` is derived on read, so a request resolved under an older daemon without a fulfilling response is never shown as granted. | 2026-12-18 | [Fulfillment guard](#recording-requests-and-responses) | — |
+| TG-D7 | Designer decision, owner may overturn: new action `request:maintain`, granted by `reporter` and `maintainer` pairs on their own project only when the ticket's `requester` equals the caller's principal ID. Only `PATCH /v1/tickets/{id}` evaluates it, as a fallback after `ticket:update` refuses, only for a binding principal whose ID matches, and only when every body key is a request field (`title`, `slug`, `body`, `status`, `priority`, `severity`, label and topic changes). Any other key, including watcher, survey-target and dependency changes, leaves the `ticket:update` decision standing for the whole request. Comment `PATCH`, watcher, acknowledgement, PR-action and move routes are unchanged. Configured `allow` rules and built-in defaults never grant `request:maintain`. The engine refuses it without a qualifying pair and matching requester before weighing rule effects, so no `require_human` match can allow it either. `deny` and `require_human` rules naming `ticket:update` also match it. Every other caller, including a matching non-binding principal, keeps today's `ticket:update` check. | 2026-12-18 | [Request scope](#recording-requests-and-responses) | — |
+| TG-D8 | Designer decision, owner may overturn: requests and responses are written only through new routes `POST /v1/requests` and `POST /v1/tickets/{id}/responses`. Older daemons answer a plain `404` and write nothing, and the CLI reports version skew without fallback. Ordinary create and comment routes reject request and response fields with `400`. Record files are written before the Markdown they belong to. Responses never satisfy `require_human`, approve outbox or policy items, or feed any policy decision, and they are always internal. | 2026-12-18 | [Recording requests and responses](#recording-requests-and-responses) | — |
