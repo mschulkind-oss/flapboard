@@ -1784,3 +1784,23 @@ func TestStyleCSS_BarInlineColumnsDoNotEllipsize(t *testing.T) {
 		}
 	}
 }
+
+func TestStyleCSS_OperatePass2LayoutInvariants(t *testing.T) {
+	cssBytes, err := os.ReadFile("static/style.css")
+	if err != nil {
+		t.Fatalf("read static/style.css: %v", err)
+	}
+	css := string(cssBytes)
+	for _, want := range []string{
+		".gate-summary-table .num-col { width: 76px; white-space: nowrap; }",
+		".gate-summary-table .jump-col { width: 68px; white-space: nowrap; }",
+		".safety-table td:nth-child(3) { white-space: normal; overflow: visible; }",
+		".feedback-status-table td:last-child { white-space: normal; overflow-wrap: anywhere; }",
+		".dispatch-table .dispatch-cell .title-text {",
+		".controls-bar .search-form {",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("style.css missing %q", want)
+		}
+	}
+}

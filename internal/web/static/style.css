@@ -640,7 +640,7 @@ body {
   padding: 12px 18px 24px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
 }
 
 .main-content {
@@ -657,7 +657,7 @@ body {
 .band {
   display: flex;
   flex-direction: column;
-  gap: var(--s-4);
+  gap: 8px;
 }
 
 .band-head {
@@ -665,7 +665,7 @@ body {
   justify-content: space-between;
   align-items: baseline;
   gap: var(--s-3);
-  padding-bottom: var(--s-2);
+  padding-bottom: 4px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -3763,13 +3763,18 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   grid-template-columns: minmax(0, 1fr) minmax(0, 180px);
   gap: 0 .75rem;
 }
-.feedback-status-table td:first-child { width: 42%; }
+.feedback-status-table td:first-child { width: 32%; }
+.feedback-status-table td:last-child { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 640px) {
   .feedback-meta-row { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Concourse health table and context panel (dense-operator-web-ui §4.1) */
-.health-table .now-col { width: 72px; }
+.health-table th:nth-child(1),
+.health-table td:nth-child(1) { width: 104px; }
+.health-table .now-col { width: 52px; }
+.health-table th:nth-child(4),
+.health-table td:nth-child(4) { width: 158px; }
 .health-table .trend-col { width: 96px; text-overflow: clip; }
 .health-table td a { color: inherit; text-decoration: none; }
 .health-table td a:hover { color: var(--amber); }
@@ -3778,8 +3783,8 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
 .concourse-context-body {
   display: flex;
   flex-direction: column;
-  gap: var(--s-3);
-  padding: var(--s-3) var(--s-4);
+  gap: 8px;
+  padding: 8px 12px;
 }
 .concourse-context .concourse-panel-head { padding: var(--s-2) var(--s-4); }
 .outbox-toolbar-pill {
@@ -3883,8 +3888,22 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
 }
 
 /* Dispatch tables: shrink-to-fit metadata and one full title track. */
+.dispatch-table td,
+.sidings-table td {
+  padding: 0.28rem 0.5rem;
+}
 .dispatch-table .dispatch-cell .title-line {
+  display: inline;
   overflow-wrap: anywhere;
+}
+.dispatch-table .dispatch-cell .title-text {
+  display: inline;
+  margin-right: 0.35rem;
+}
+.dispatch-table .dispatch-cell .inline-labels {
+  display: inline-flex;
+  vertical-align: middle;
+  margin-right: 0.2rem;
 }
 .state-cluster {
   display: inline-flex;
@@ -3896,7 +3915,7 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  margin-left: .35rem;
+  margin-left: .3rem;
   color: var(--muted);
   font-family: var(--mono);
   font-size: .68rem;
@@ -3910,8 +3929,30 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
   display: inline-flex;
   flex-wrap: wrap;
   gap: .25rem;
-  margin-left: .35rem;
+  margin-left: .25rem;
   vertical-align: middle;
+}
+.controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+.controls-bar .search-form {
+  flex: 1 1 240px;
+  min-width: 200px;
+  display: flex;
+  gap: 6px;
+}
+.controls-bar .search-input {
+  flex: 1;
+  min-width: 0;
+}
+.empty .cmd-copy {
+  justify-content: center;
+  flex-wrap: nowrap;
 }
 .dispatch-table .reporter-cell {
   overflow: hidden;
@@ -4049,10 +4090,14 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
 /* Outbox dense console (dense-operator-web-ui §4.5): gate summary, safety band, per-gate tables */
 .outbox-band .band-summary { min-width: 0; }
 .gate-summary-table .gate-col { width: auto; }
-.gate-summary-table .num-col,
-.gate-summary-table .jump-col { width: 1%; white-space: nowrap; }
-.safety-table td:first-child,
-.safety-table th:first-child { width: 28%; }
+.gate-summary-table .num-col { width: 76px; white-space: nowrap; }
+.gate-summary-table .jump-col { width: 68px; white-space: nowrap; }
+.safety-table th:nth-child(1),
+.safety-table td:nth-child(1) { width: 100px; }
+.safety-table th:nth-child(2),
+.safety-table td:nth-child(2) { width: 70px; }
+.safety-table td:nth-child(3) { white-space: normal; overflow: visible; }
+.safety-table .cmd-copy { flex-wrap: wrap; row-gap: .25rem; }
 .cmd-copy { display: inline-flex; align-items: center; gap: .4rem; }
 .outbox-table-wrap { overflow-x: auto; }
 .outbox-table .id-col,
