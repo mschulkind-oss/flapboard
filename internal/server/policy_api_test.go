@@ -204,8 +204,9 @@ func TestPolicyExplainAndAuthoritativePrincipals(t *testing.T) {
 		t.Fatalf("out-of-scope ticket status = %d, want 404", respOutScope.StatusCode)
 	}
 
-	// Hub token can inspect BETA-1. The query's untrusted github provenance still applies, so the
-	// unverified external task is denied by the repair default rather than admitted by kind alone.
+	// Hub token can inspect BETA-1, an internal task. The ticket-backed Explain evaluates only the
+	// canonical attributes, so the query's untrusted github provenance is ignored and the internal
+	// ticket is allowed by its canonical default.
 	reqHubTkt, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/policy/explain?action=gate:build&provenance=github:issue&trust=untrusted&ticket="+created.ID, nil)
 	reqHubTkt.Header.Set("Authorization", "Bearer tok-hub")
 	respHubTkt, err := ts.Client().Do(reqHubTkt)
@@ -217,9 +218,93 @@ func TestPolicyExplainAndAuthoritativePrincipals(t *testing.T) {
 	if err := json.NewDecoder(respHubTkt.Body).Decode(&hubOut); err != nil {
 		t.Fatalf("decode hub ticket explain: %v", err)
 	}
-	if hubOut.Resource.TicketID != created.ID || hubOut.Resource.Kind != "task" || hubOut.Decision.Allowed ||
-		hubOut.Decision.MatchedRules[0].ID != "default:gate3-unverified" {
-		t.Fatalf("expected unverified external task to be denied by default:gate3-unverified, got %+v", hubOut)
+	if hubOut.Resource.TicketID != created.ID || hubOut.Resource.Kind != "task" || hubOut.Resource.Provenance != "" ||
+		hubOut.Resource.Trust == "untrusted" || !hubOut.Decision.Allowed ||
+		hubOut.Decision.MatchedRules[0].ID != "default:gate3-internal" {
+		t.Fatalf("expected canonical internal evaluation (default:gate3-internal) ignoring query overrides, got %+v", hubOut)
+	}
+
+	// Hypothetical request without a ticket still applies the query: the untrusted github task is
+	// denied by the repair default rather than admitted by kind alone.
+	hypoExt := explainDecision(t, ts, "action=gate:build&project=beta&kind=task&provenance=github:issue&trust=untrusted")
+	if hypoExt.Resource.TicketID != "" || hypoExt.Resource.Provenance != "github:issue" || hypoExt.Decision.Allowed ||
+		hypoExt.Decision.MatchedRules[0].ID != "default:gate3-unverified" {
+		t.Fatalf("hypothetical external task should be denied by default:gate3-unverified, got %+v", hypoExt)
+	}
+}
+
+// TestPolicyExplainTicketIgnoresResourceQueryOverrides proves that a ticket-backed Explain judges
+// only the ticket's canonical attributes: every conflicting resource query parameter leaves the
+// Resource and Decision identical to the query-free ticket explain, which is what intake uses.
+func TestPolicyExplainTicketIgnoresResourceQueryOverrides(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	cfg := h.Config()
+	// A kind-scoped gate:admit deny rule, so kind overrides would change the outcome if honored.
+	cfg.Policy.Rules = append(cfg.Policy.Rules, model.PolicyRule{
+		ID: "no-bug-admit", Actions: []string{policy.ActionGateAdmit}, Kinds: []string{"bug"}, Effect: "deny", Reason: "bugs need review",
+	})
+	// Under consider: hold, only a trusted author could release the contribution via a trusted-author allow.
+	cfg.Policy.ExternalDefaults = &model.ExternalActionDefaults{Consider: model.ConsiderHold}
+
+	ticket, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project:    "beta",
+		Actor:      "poller",
+		Ref:        model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#77"},
+		Kind:       "bug",
+		Title:      "crash on load",
+		Context:    map[string]string{"author": "someone"},
+		Provenance: "github:issue",
+		Trust:      model.TrustUntrusted,
+		CreatedAt:  time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket: %v", err)
+	}
+	id := ticket.ID
+
+	conflicts := []string{
+		"project=alpha",
+		"kind=task",
+		"kind=bug&project=beta",
+		"trust=trusted",
+		"provenance=internal",
+		"sensitivity=public",
+		"author=trusted-alice",
+		"github_author=trusted-alice",
+		"visibility=public",
+		"boundary=public",
+		"target_boundary=public",
+		"audience=ops,team",
+		"audience_tags=ops",
+		"defect_verified=true",
+	}
+	for _, action := range []string{policy.ActionGateBuild, policy.ActionGateAdmit} {
+		base := explainDecision(t, ts, "action="+action+"&ticket="+id)
+		for _, q := range conflicts {
+			got := explainDecision(t, ts, "action="+action+"&ticket="+id+"&"+q)
+			if !reflect.DeepEqual(got.Resource, base.Resource) || got.Decision.Allowed != base.Decision.Allowed ||
+				got.Decision.Effect != base.Decision.Effect || got.Decision.MatchedRules[0].ID != base.Decision.MatchedRules[0].ID {
+				t.Fatalf("%s with %q diverged from canonical explain:\nbase=%+v\ngot=%+v", action, q, base, got)
+			}
+		}
+	}
+
+	// Canonical values drive the decisions: the bug is denied by the kind rule for admit and held
+	// by consider: hold for build, and the trusted-author query cannot forge an allow.
+	admit := explainDecision(t, ts, "action=gate:admit&ticket="+id+"&author=trusted-alice")
+	if admit.Resource.GitHubAuthor != "someone" || admit.Decision.Allowed || admit.Decision.MatchedRules[0].ID != "no-bug-admit" {
+		t.Fatalf("admit must use canonical kind and author, got %+v", admit)
+	}
+	build := explainDecision(t, ts, "action=gate:build&ticket="+id+"&github_author=trusted-alice&kind=task")
+	if build.Resource.Kind != "bug" || build.Decision.Allowed || build.Resource.GitHubAuthor != "someone" {
+		t.Fatalf("build must use canonical kind and author and not allow, got %+v", build)
+	}
+
+	// Hypothetical query without a ticket still applies the trusted author, showing the override
+	// is real for hypothetical requests.
+	hypo := explainDecision(t, ts, "action=gate:admit&project=beta&kind=task&author=trusted-alice")
+	if !hypo.Decision.Allowed || hypo.Resource.GitHubAuthor != "trusted-alice" {
+		t.Fatalf("hypothetical trusted author should allow admit, got %+v", hypo)
 	}
 }
 

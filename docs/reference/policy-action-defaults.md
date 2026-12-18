@@ -58,8 +58,9 @@ Both text fields are required and each is capped at `model.MaxBodyBytes` (256 Ki
 
 ## Explain and hypothetical queries
 
-- `flapboard policy explain --ticket <ID>` and `GET /v1/policy/explain?ticket=<ID>` read `defect_verified` only from the canonical record. Query values for project, kind, visibility, boundary, audience, and `defect_verified` are ignored when a ticket is given.
-- Without a ticket, `?defect_verified=true|false` answers a hypothetical question. A malformed value returns `400`.
+- `flapboard policy explain --ticket <ID>` and `GET /v1/policy/explain?ticket=<ID>` evaluate only the ticket's canonical attributes: project, kind, provenance, trust, sensitivity, source reference, visibility, target boundary, audience tags, the contribution author, and `defect_verified` from the canonical `defect-verification.md` record. This matches intake.
+- When a ticket is given, every resource query parameter is ignored: `project`, `kind`, `provenance`, `trust`, `sensitivity`, `author`, `github_author`, `defect_verified`, `visibility`, `boundary`, `target_boundary`, `audience`, and `audience_tags`. A query cannot change the defaults or forge a trusted-author allow.
+- Without a ticket, the resource query parameters above answer a hypothetical question. `?defect_verified=true|false` is accepted only there, and a malformed value returns `400`.
 
 ## Legacy holds
 

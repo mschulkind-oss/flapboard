@@ -120,19 +120,7 @@ func (s *Server) handlePolicyExplain(w http.ResponseWriter, r *http.Request) {
 	}
 
 	gate := s.newReadGateForRequest(r)
-	res := policy.Resource{
-		Project:      strings.TrimSpace(q.Get("project")),
-		Kind:         strings.TrimSpace(q.Get("kind")),
-		Provenance:   strings.TrimSpace(q.Get("provenance")),
-		Trust:        strings.TrimSpace(q.Get("trust")),
-		Sensitivity:  strings.TrimSpace(q.Get("sensitivity")),
-		GitHubAuthor: strings.TrimSpace(q.Get("author")),
-	}
-	if res.GitHubAuthor == "" {
-		res.GitHubAuthor = strings.TrimSpace(q.Get("github_author"))
-	}
-
-	ticketBacked := false
+	var res policy.Resource
 	if ticketID := strings.TrimSpace(q.Get("ticket")); ticketID != "" {
 		t, _, err := s.hub.GetTicket(ticketID, "")
 		hidden := errors.Is(err, store.ErrNotFound)
@@ -150,33 +138,32 @@ func (s *Server) handlePolicyExplain(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "get_failed", err.Error())
 			return
 		}
-		tr := gate.ticketResource(t)
-		res.TicketID = tr.TicketID
-		res.Project = firstNonEmpty(res.Project, tr.Project)
-		res.Kind = firstNonEmpty(res.Kind, tr.Kind)
-		res.Provenance = firstNonEmpty(res.Provenance, tr.Provenance)
-		res.Trust = firstNonEmpty(res.Trust, tr.Trust)
-		res.Sensitivity = firstNonEmpty(res.Sensitivity, tr.Sensitivity)
-		res.SourceRef = firstNonEmpty(res.SourceRef, tr.SourceRef)
-		res.TargetBoundary = tr.TargetBoundary
-		res.Visibility = tr.Visibility
-		res.AudienceTags = tr.AudienceTags
+		// A ticket-backed explain judges only the ticket's canonical attributes, exactly as intake
+		// does. Every resource query parameter is ignored, so a caller cannot forge a different
+		// project, kind, trust, provenance, author, or defect attestation.
+		res = gate.ticketResource(t)
 		// Intake judges gate:admit on the contribution author, so Explain must too.
-		res.GitHubAuthor = firstNonEmpty(res.GitHubAuthor, strings.TrimSpace(t.Context["author"]))
-		// defect_verified comes only from the canonical sidecar, never from the query, so a
-		// caller cannot forge a defect attestation by overriding it on a ticket-backed explain.
+		res.GitHubAuthor = strings.TrimSpace(t.Context["author"])
+		// defect_verified comes only from the canonical sidecar.
 		dv, derr := s.hub.GetDefectVerification(t.ID)
 		if derr != nil {
 			writeError(w, http.StatusInternalServerError, "get_failed", derr.Error())
 			return
 		}
 		res.DefectVerified = dv != nil
-		ticketBacked = true
-	}
-
-	// Explicit query overrides take precedence over ticket-derived values. defect_verified is
-	// accepted only for hypothetical requests without a ticket.
-	if !ticketBacked {
+	} else {
+		// Hypothetical request without a ticket: the query supplies every resource attribute.
+		res = policy.Resource{
+			Project:      strings.TrimSpace(q.Get("project")),
+			Kind:         strings.TrimSpace(q.Get("kind")),
+			Provenance:   strings.TrimSpace(q.Get("provenance")),
+			Trust:        strings.TrimSpace(q.Get("trust")),
+			Sensitivity:  strings.TrimSpace(q.Get("sensitivity")),
+			GitHubAuthor: strings.TrimSpace(q.Get("author")),
+		}
+		if res.GitHubAuthor == "" {
+			res.GitHubAuthor = strings.TrimSpace(q.Get("github_author"))
+		}
 		if v := strings.TrimSpace(q.Get("defect_verified")); v != "" {
 			b, perr := strconv.ParseBool(v)
 			if perr != nil {
@@ -185,15 +172,15 @@ func (s *Server) handlePolicyExplain(w http.ResponseWriter, r *http.Request) {
 			}
 			res.DefectVerified = b
 		}
-	}
-	if v := strings.TrimSpace(q.Get("visibility")); v != "" {
-		res.Visibility = v
-	}
-	if v := firstNonEmpty(strings.TrimSpace(q.Get("boundary")), strings.TrimSpace(q.Get("target_boundary"))); v != "" {
-		res.TargetBoundary = v
-	}
-	if raw := firstNonEmpty(strings.TrimSpace(q.Get("audience_tags")), strings.TrimSpace(q.Get("audience"))); raw != "" {
-		res.AudienceTags = parseAudienceTags(raw)
+		if v := strings.TrimSpace(q.Get("visibility")); v != "" {
+			res.Visibility = v
+		}
+		if v := firstNonEmpty(strings.TrimSpace(q.Get("boundary")), strings.TrimSpace(q.Get("target_boundary"))); v != "" {
+			res.TargetBoundary = v
+		}
+		if raw := firstNonEmpty(strings.TrimSpace(q.Get("audience_tags")), strings.TrimSpace(q.Get("audience"))); raw != "" {
+			res.AudienceTags = parseAudienceTags(raw)
+		}
 	}
 
 	dec := gate.eng.Evaluate(r.Context(), policy.Request{
