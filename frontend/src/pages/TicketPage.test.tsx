@@ -888,19 +888,21 @@ describe('TicketPage browser title', () => {
     routeFetch(() => jsonResponse(activeView))
     renderTicket()
     await screen.findByRole('heading', { name: 'Build the ticket detail page' })
-    expect(document.title).toBe(`FLAP-14: ${activeView.Ticket.title} · Flapboard`)
+    await waitFor(() =>
+      expect(document.title).toBe(`FLAP-14: ${activeView.Ticket.title} · Flapboard`),
+    )
   })
 
   it('uses the [RO] and [DEV] prefixes from the view', async () => {
     routeFetch(() => jsonResponse({ ...activeView, ReadOnly: true }))
     const first = renderTicket()
     await screen.findByRole('heading', { name: 'Build the ticket detail page' })
-    expect(document.title).toMatch(/^\[RO\] FLAP-14: /)
+    await waitFor(() => expect(document.title).toMatch(/^\[RO\] FLAP-14: /))
     first.unmount()
     routeFetch(() => jsonResponse({ ...activeView, ReadOnly: true, DevMode: true }))
     renderTicket()
     await screen.findByRole('heading', { name: 'Build the ticket detail page' })
-    expect(document.title).toMatch(/^\[DEV\] FLAP-14: /)
+    await waitFor(() => expect(document.title).toMatch(/^\[DEV\] FLAP-14: /))
   })
 
   it('follows a live SSE title change', async () => {
