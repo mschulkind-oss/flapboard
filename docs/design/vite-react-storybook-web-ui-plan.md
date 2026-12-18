@@ -3,7 +3,7 @@ title: "Implementation Plan — Vite + React + Storybook Web UI & Design System"
 status: accepted
 stage: DECIDED
 planning-actions: none
-next: Build fe-1 scaffold first, then fe-2 (Design System + Storybook) and fe-3 (/v1/ui/* API) in parallel.
+next: Build fe-1 scaffold first, then fe-2 (Design System + Storybook), fe-3 (/v1/ui/* API), and fe-8 (release tags carry the bundle) in parallel.
 depends-on:
   - ./vite-react-storybook-web-ui.md
 tags: [plan, web-ui, frontend, design-system, storybook]
@@ -21,7 +21,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **After:** none
 - **Seat:** build
 - **Waits on questions:** none
-- **Change:** Set up a root npm workspace (`package.json`, `package-lock.json`) containing `frontend/` (Vite + React 19 + TypeScript + React Router + Vitest + Testing Library + ESLint + Prettier). Add `web/embed.go` (`//go:embed all:dist` exporting `Dist()` and `IndexHTML()`) and `web/dist/.gitkeep` while gitignoring `web/dist/*` (except `.gitkeep`) and `frontend/dist/`. Mirror `mschulkind-oss/vantage`'s `Justfile` recipes (`setup`, `web-sync`, `build`, `build-bin`, `install`, `deploy`, `dev` via `overmind` + `Procfile`, `storybook`, `storybook-build`, `check-ci`, `release`) and update `.github/workflows/ci.yml` to run `npm ci`, `just build`, and `just check-ci` without breaking Go-only `pack.toml` builds.
+- **Change:** Set up a root npm workspace (`package.json`, `package-lock.json`) containing `frontend/` (Vite + React 19 + TypeScript + React Router + Vitest + Testing Library + ESLint + Prettier). Add `web/embed.go` (`//go:embed all:dist` exporting `Dist()` and `IndexHTML()`) and `web/dist/.gitkeep` while gitignoring `web/dist/*` (except `.gitkeep`) and `frontend/dist/`. Mirror `mschulkind-oss/vantage`'s `Justfile` recipes (`setup`, `web-sync`, `build`, `build-bin`, `install`, `deploy`, `dev` via `overmind` + `Procfile`, `storybook`, `storybook-build`, `check-ci`). Leave `release` untouched: fe-8 owns release changes. `just dev` keeps its `[port | host:port | host port]` arguments and `.dev-store/` seeding (design D-FE6), and update `.github/workflows/ci.yml` to run `npm ci`, `just build`, and `just check-ci` without breaking Go-only `pack.toml` builds.
 - **Tests first:** Add `web/embed_test.go` verifying `web.Dist()` and graceful handling when `index.html` is absent, plus a baseline Vitest smoke test in `frontend/src/App.test.tsx`.
 - **Fences:** `package.json`, `package-lock.json`, `.gitignore`, `Procfile`, `Justfile`, `.github/workflows/ci.yml`, `web/embed.go`, `web/embed_test.go`, `web/dist/.gitkeep`, `frontend/package.json`, `frontend/tsconfig.json`, `frontend/tsconfig.app.json`, `frontend/tsconfig.node.json`, `frontend/vite.config.ts`, `frontend/eslint.config.js`, `frontend/index.html`, `frontend/src/main.tsx`, `frontend/src/App.tsx`, `frontend/src/App.test.tsx`, `frontend/src/test/setup.ts`.
 - **Criteria:**
@@ -99,3 +99,16 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Criteria:**
   - **c1:** All 7 browser routes serve the embedded Vite + React SPA cleanly, `just check-ci` and `just storybook-build` pass, and legacy Go templates are removed.
   - **c2:** `scripts/web-ui-density-metrics.mjs` reports `0px` overflow across all 56 route×viewport×theme combinations and meets or beats the dense operator layout invariants.
+
+### Task fe-8: Release tags carry the bundle through a CI-minted tag-only commit
+
+- **After:** fe-1
+- **Seat:** tricky
+- **Waits on questions:** none
+- **Change:** Implement design [§2.5](vite-react-storybook-web-ui.md#25-release-tags-carry-the-bundle) and [D-FE5](vite-react-storybook-web-ui.md#4-decision-ledger). In `release-request.yml`, the read-only `prepare-target` job sets up Node, runs `npm ci` and `just web-sync` at the frozen SHA `S`, refuses when `web/dist/index.html` is absent, and uploads `web/dist/` as an artifact. `tag-and-release` downloads it and builds a scratch index from `S`'s tree (`GIT_INDEX_FILE` set to a temp path, `git read-tree S`, then `git add -f web/dist`). It creates `T` with `git commit-tree "$(git write-tree)" -p S`, creates the annotated `vX.Y.Z` tag at `T`, and pushes only the tag. Add `scripts/release-tag-matches.sh <tag-or-ref> <sha>`, which implements the shape predicate: exactly one parent, equal to `S`, with a non-empty diff confined to `web/dist/`, or `T == S` for resuming a pre-change tag. Replace the exact-SHA tag checks in `release-request.yml` (tag-state and resume), `release.yml`, and `publish.yml` with that script. In `Justfile`'s `release` recipe, keep the no-argument interface and `sha` input semantics unchanged, and update the existing-tag preflight (`Justfile:241–254`) to fetch `refs/tags/v$v` read-only with `--no-tags` into `FETCH_HEAD` and validate it via `scripts/release-tag-matches.sh FETCH_HEAD "$sha"` instead of `[ "$tagged" = "$sha" ]`, so retrying `just release` after tag creation reaches the existing tag-only resume path while non-matching tags still refuse with the existing `[Unreleased]` guidance. Update `docs/reference/release-process.md` to describe the tag-only commit and resume preflight.
+- **Tests first:** Add `scripts/release-tag-matches_test.sh` (or a Go test under `tools/release-gate/` if it calls the script) that builds throwaway repos. It must pass a tag-only commit adding only `web/dist/`, and pass a pre-change tag at `S` itself. It must refuse a tag whose parent isn't `S`, a merge commit, a commit that also changes a path outside `web/dist/`, and a commit with an empty diff over `S`. Also add a regression test exercising `just release` (with a stubbed `gh` on `PATH` and a bare local `origin` remote) when `vX.Y.Z` already exists on `origin` as a `web/dist/`-only bundle tag commit `T` on `HEAD`, proving `just release` accepts the retry and dispatches `release-request.yml` with `sha=HEAD`, while refusing a tag pointing at a non-matching commit.
+- **Fences:** `.github/workflows/release-request.yml`, `.github/workflows/release.yml`, `.github/workflows/publish.yml`, `scripts/release-tag-matches.sh`, `scripts/release-tag-matches_test.sh`, `docs/reference/release-process.md`, `Justfile`.
+- **Criteria:**
+  - **c1:** The predicate script's tests cover every pass and refuse case listed above, and they run in `just check-ci`.
+  - **c2:** The release workflows build the bundle only in a `contents: read` job, push no branch ref, and accept a tag-only commit everywhere they previously required the tag to equal `S`.
+  - **c3:** `just release` keeps its no-argument interface, and its regression test proves that retrying `just release` after a `web/dist/`-only bundle tag exists on `origin` passes local preflight and dispatches `release-request.yml` to the existing tag-only resume path (while refusing non-matching tags).
