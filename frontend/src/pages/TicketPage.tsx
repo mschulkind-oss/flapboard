@@ -2,18 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useParams } from 'react-router-dom'
 import { useEventStream, type LiveStatus } from '../api/sse'
 import { REFRESH_DEBOUNCE_MS } from '../api/useLiveView'
-import {
-  Badge,
-  Band,
-  EmptyState,
-  HonestValue,
-  Notice,
-  type Tone,
-  type ThemeName,
-} from '../design-system'
+import { Badge, Band, EmptyState, HonestValue, Notice, type Tone } from '../design-system'
 import { CommentThread, type ThreadNode } from '../components/CommentThread'
 import { RelativeTime } from '../components/RelativeTime'
-import { TicketShell, type SidebarData } from '../components/TicketShell'
+import { TicketShell, type SidebarData, type ThemePref } from '../components/TicketShell'
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
 import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
 import {
@@ -874,7 +866,7 @@ export function TicketState({
   /** Set when a background refresh failed; the last loaded view stays on screen. */
   refreshError?: string | null
   /** Storybook / fixture override of the stored Dark/Light theme. */
-  initialTheme?: ThemeName
+  initialTheme?: ThemePref
 }) {
   if (load.state === 'ready') {
     const view = load.view

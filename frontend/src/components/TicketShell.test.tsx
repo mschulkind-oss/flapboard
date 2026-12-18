@@ -1,6 +1,6 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { THEME_STORAGE_KEY } from '../design-system'
 import { TicketState, type TicketLoad } from '../pages/TicketPage'
 import {
@@ -112,31 +112,135 @@ describe('TicketShell: human auth', () => {
 })
 
 describe('TicketShell: theme toggle', () => {
-  it('toggles Dark/Light on the shell, persists the choice, and leaves the document root alone', () => {
+  type ChangeListener = (event: { matches: boolean }) => void
+
+  /** Stubs window.matchMedia for the light-scheme query; returns the listener set for live changes. */
+  function stubMatchMedia(matches: boolean) {
+    const listeners = new Set<ChangeListener>()
+    const mql = {
+      matches,
+      media: '(prefers-color-scheme: light)',
+      addEventListener: vi.fn((_: string, l: ChangeListener) => listeners.add(l)),
+      removeEventListener: vi.fn((_: string, l: ChangeListener) => listeners.delete(l)),
+    }
+    window.matchMedia = vi.fn(() => mql) as unknown as typeof window.matchMedia
+    return {
+      mql,
+      listeners,
+      emit: (next: boolean) => {
+        mql.matches = next
+        listeners.forEach((l) => l({ matches: next }))
+      },
+    }
+  }
+
+  function shellOf(container: HTMLElement) {
+    return container.querySelector('.ds-shell') as HTMLElement
+  }
+
+  afterEach(() => {
+    delete (window as { matchMedia?: unknown }).matchMedia
+  })
+
+  it('defaults to auto and resolves dark when the OS prefers dark', () => {
+    stubMatchMedia(false)
     const { container } = renderState(ready(shellActiveView))
-    const shell = container.querySelector('.ds-shell') as HTMLElement
-    expect(shell).toHaveAttribute('data-theme', 'dark')
-    const toggle = screen.getByRole('button', { name: 'Light theme' })
-    expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'dark')
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'auto')
+    expect(screen.getByTitle('Switch theme (Auto / Light / Dark)')).toHaveTextContent('AUTO')
+  })
+
+  it('resolves light in auto when the OS prefers light', () => {
+    stubMatchMedia(true)
+    const { container } = renderState(ready(shellActiveView))
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'light')
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'auto')
+  })
+
+  it('falls back to dark when matchMedia is absent', () => {
+    const { container } = renderState(ready(shellActiveView))
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'dark')
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'auto')
+  })
+
+  it('live-updates auto on OS change events and unsubscribes on unmount', () => {
+    const media = stubMatchMedia(false)
+    const { container, unmount } = renderState(ready(shellActiveView))
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'dark')
+    expect(media.listeners.size).toBe(1)
+
+    act(() => media.emit(true))
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'light')
+    act(() => media.emit(false))
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'dark')
+
+    unmount()
+    expect(media.mql.removeEventListener).toHaveBeenCalledTimes(1)
+    expect(media.listeners.size).toBe(0)
+  })
+
+  it('ignores OS change events when the preference is explicit', () => {
+    const media = stubMatchMedia(false)
+    window.localStorage.setItem(THEME_STORAGE_KEY, 'dark')
+    const { container } = renderState(ready(shellActiveView))
+    act(() => media.emit(true))
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'dark')
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'dark')
+  })
+
+  it('cycles auto -> light -> dark -> auto, persists both keys, and leaves the document root alone', () => {
+    stubMatchMedia(false)
+    const { container } = renderState(ready(shellActiveView))
+    const toggle = screen.getByTitle('Switch theme (Auto / Light / Dark)')
 
     fireEvent.click(toggle)
-    expect(shell).toHaveAttribute('data-theme', 'light')
+    expect(toggle).toHaveTextContent('LIGHT')
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'light')
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'light')
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light')
-    expect(screen.getByRole('button', { name: 'Dark theme' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    )
+    expect(window.localStorage.getItem('flapboard.theme')).toBe('light')
+
+    fireEvent.click(toggle)
+    expect(toggle).toHaveTextContent('DARK')
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'dark')
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'dark')
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark')
+    expect(window.localStorage.getItem('flapboard.theme')).toBe('dark')
+
+    fireEvent.click(toggle)
+    expect(toggle).toHaveTextContent('AUTO')
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'dark')
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'auto')
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('auto')
+    expect(window.localStorage.getItem('flapboard.theme')).toBe('auto')
+
     expect(document.documentElement).not.toHaveAttribute('data-theme')
+    expect(document.documentElement).not.toHaveAttribute('data-theme-pref')
   })
 
-  it('restores the persisted theme on the next mount', () => {
+  it('restores the persisted preference on the next mount', () => {
     window.localStorage.setItem(THEME_STORAGE_KEY, 'light')
     const { container } = renderState(ready(shellActiveView))
-    expect(container.querySelector('.ds-shell')).toHaveAttribute('data-theme', 'light')
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'light')
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'light')
   })
 
-  it('applies an explicit initialTheme over the stored one', () => {
+  it('falls back to the legacy flapboard.theme key when the current key is absent or invalid', () => {
+    window.localStorage.setItem('flapboard.theme', 'light')
+    const { container, unmount } = renderState(ready(shellActiveView))
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'light')
+    expect(screen.getByTitle('Switch theme (Auto / Light / Dark)')).toHaveTextContent('LIGHT')
+    unmount()
+
+    window.localStorage.setItem(THEME_STORAGE_KEY, 'bogus')
+    window.localStorage.setItem('flapboard.theme', 'dark')
+    const second = renderState(ready(shellActiveView))
+    expect(shellOf(second.container)).toHaveAttribute('data-theme-pref', 'dark')
+  })
+
+  it('applies an explicit initialTheme over the stored one without clobbering storage', () => {
     window.localStorage.setItem(THEME_STORAGE_KEY, 'light')
+    window.localStorage.setItem('flapboard.theme', 'light')
     const { container } = render(
       <MemoryRouter>
         <TicketShell initialTheme="dark">
@@ -144,7 +248,17 @@ describe('TicketShell: theme toggle', () => {
         </TicketShell>
       </MemoryRouter>,
     )
-    expect(container.querySelector('.ds-shell')).toHaveAttribute('data-theme', 'dark')
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'dark')
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'dark')
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light')
+    expect(window.localStorage.getItem('flapboard.theme')).toBe('light')
+  })
+
+  it('accepts auto as an initialTheme through TicketState', () => {
+    stubMatchMedia(true)
+    const { container } = renderState(ready(shellActiveView), { initialTheme: 'auto' })
+    expect(shellOf(container)).toHaveAttribute('data-theme', 'light')
+    expect(shellOf(container)).toHaveAttribute('data-theme-pref', 'auto')
   })
 })
 
@@ -263,7 +377,7 @@ describe('TicketShell: route states', () => {
     expect(container.querySelectorAll('main')).toHaveLength(1)
     expect(container.querySelector('main')).toHaveClass('ticket-page')
     expect(screen.getByRole('navigation', { name: 'Station Lines' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /theme/ })).toBeInTheDocument()
+    expect(screen.getByTitle('Switch theme (Auto / Light / Dark)')).toBeInTheDocument()
     // The live indicator is present once the ticket is known, never while loading.
     expect(screen.queryAllByRole('status', { name: 'Live connection' })).toHaveLength(
       load.state === 'loading' ? 0 : 1,

@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import type { LiveStatus } from '../api/sse'
-import { HonestValue, THEME_STORAGE_KEY, type ThemeName } from '../design-system'
+import { HonestValue, THEME_STORAGE_KEY } from '../design-system'
 import { CmdCopy } from '../design-system/Primitives'
 import { NAV_LINES } from '../pages/nav'
 import './TicketShell.css'
@@ -55,16 +55,38 @@ export interface TicketShellProps {
   /** Live /v1/events status; the indicator renders once, here, when provided. */
   live?: LiveStatus
   /** Storybook / fixture override of the stored theme. */
-  initialTheme?: ThemeName
+  initialTheme?: ThemePref
   children: ReactNode
 }
 
-function readStoredTheme(): ThemeName {
+/** ThemePref is the Go view's 3-state preference: `auto` follows `prefers-color-scheme`. */
+export type ThemePref = 'auto' | 'light' | 'dark'
+
+/** The Go ticket view's legacy storage key, read as a fallback and written alongside the current key. */
+const LEGACY_THEME_KEY = 'flapboard.theme'
+const LIGHT_QUERY = '(prefers-color-scheme: light)'
+const THEME_LABEL: Record<ThemePref, string> = { auto: 'AUTO', light: 'LIGHT', dark: 'DARK' }
+
+function isThemePref(value: unknown): value is ThemePref {
+  return value === 'auto' || value === 'light' || value === 'dark'
+}
+
+function readStoredPref(): ThemePref {
   try {
-    return window.localStorage.getItem(THEME_STORAGE_KEY) === 'light' ? 'light' : 'dark'
+    const current = window.localStorage.getItem(THEME_STORAGE_KEY)
+    if (isThemePref(current)) return current
+    const legacy = window.localStorage.getItem(LEGACY_THEME_KEY)
+    if (isThemePref(legacy)) return legacy
   } catch {
-    return 'dark'
+    /* storage unavailable: fall through to the default */
   }
+  return 'auto'
+}
+
+/** The light-scheme query, or null when matchMedia is absent (e.g. unstubbed jsdom). */
+function lightQuery(): MediaQueryList | null {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return null
+  return window.matchMedia(LIGHT_QUERY)
 }
 
 /** Keep a line when the query is empty or matches its display name or slug (case-insensitive). */
@@ -334,24 +356,42 @@ export function TicketShell({
   initialTheme,
   children,
 }: TicketShellProps) {
-  const [theme, setTheme] = useState<ThemeName>(initialTheme ?? readStoredTheme)
+  const [pref, setPref] = useState<ThemePref>(initialTheme ?? readStoredPref)
+  const [systemLight, setSystemLight] = useState<boolean>(() => lightQuery()?.matches ?? false)
 
   useEffect(() => {
-    if (initialTheme) setTheme(initialTheme)
+    if (initialTheme) setPref(initialTheme)
   }, [initialTheme])
 
+  // Track the OS color scheme live; only `auto` reads it, so explicit light/dark ignore it.
   useEffect(() => {
+    const mql = lightQuery()
+    if (!mql) return
+    setSystemLight(mql.matches)
+    if (typeof mql.addEventListener !== 'function') return
+    const onChange = (event: MediaQueryListEvent) => setSystemLight(event.matches)
+    mql.addEventListener('change', onChange)
+    return () => mql.removeEventListener('change', onChange)
+  }, [])
+
+  const theme: 'light' | 'dark' = pref === 'auto' ? (systemLight ? 'light' : 'dark') : pref
+
+  // Persist only user toggles, never the initialTheme override, so mounts do not clobber storage.
+  const cycleTheme = () => {
+    const next: ThemePref = pref === 'auto' ? 'light' : pref === 'light' ? 'dark' : 'auto'
+    setPref(next)
     try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme)
+      window.localStorage.setItem(THEME_STORAGE_KEY, next)
+      window.localStorage.setItem(LEGACY_THEME_KEY, next)
     } catch {
       /* storage unavailable: the theme still applies for this session */
     }
-  }, [theme])
+  }
 
   const project = ticket?.project
 
   return (
-    <div className="ds-shell ticket-shell" data-theme={theme}>
+    <div className="ds-shell ticket-shell" data-theme={theme} data-theme-pref={pref}>
       <header className="ds-topbar ticket-topbar">
         <div className="ticket-topbar-group">
           <a href="/" className="ticket-brand">
@@ -375,10 +415,10 @@ export function TicketShell({
           <button
             type="button"
             className="ds-btn"
-            aria-pressed={theme === 'light'}
-            onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+            title="Switch theme (Auto / Light / Dark)"
+            onClick={cycleTheme}
           >
-            {theme === 'dark' ? 'Light' : 'Dark'} theme
+            {THEME_LABEL[pref]}
           </button>
           <span className="link-mode-badge" title="Document link target">
             {sidebar?.VantageActive ? 'Docs: Vantage' : 'Docs: GitHub'}

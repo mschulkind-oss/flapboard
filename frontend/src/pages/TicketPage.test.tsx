@@ -1,5 +1,4 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
@@ -194,9 +193,8 @@ describe('helpers', () => {
 
 describe('UpstreamFilingPanel', () => {
   it('prefills the browser issue link and recomposes the body on comment selection', async () => {
-    const user = userEvent.setup()
     render(<TicketDetail view={sidingView} />)
-    await user.click(screen.getByText('File on GitHub…'))
+    fireEvent.click(screen.getByText('File on GitHub…'))
     const open = screen.getByRole('link', { name: /Open pre-filled in GitHub/ })
     expect(open.getAttribute('href')).toContain('https://github.com/owner/repo/issues/new?')
     expect(open.getAttribute('href')).toContain('title=Build+the+ticket+detail+page')
@@ -205,24 +203,23 @@ describe('UpstreamFilingPanel', () => {
     expect(internal.checked).toBe(false)
     const body = document.getElementById('fog-body') as HTMLTextAreaElement
     expect(body.value).toContain('Comment (c1 · alice)')
-    await user.click(screen.getByRole('checkbox', { name: /c1/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /c1/ }))
     expect(body.value).not.toContain('Comment (c1 · alice)')
-    await user.click(internal)
+    fireEvent.click(internal)
     expect(body.value).toContain('Internal triage note.')
   })
 
   it('normalizes the repo, disables the link when invalid, and guides on a bad repo', async () => {
-    const user = userEvent.setup()
     render(<TicketDetail view={sidingView} />)
-    await user.click(screen.getByText('File on GitHub…'))
+    fireEvent.click(screen.getByText('File on GitHub…'))
     const repo = screen.getByLabelText('Target repo')
-    await user.clear(repo)
-    await user.type(repo, 'https://github.com/acme/widgets.git/')
+    fireEvent.change(repo, { target: { value: '' } })
+    fireEvent.change(repo, { target: { value: 'https://github.com/acme/widgets.git/' } })
     expect(screen.getByRole('link', { name: /Open pre-filled/ }).getAttribute('href')).toContain(
       'github.com/acme/widgets/issues/new',
     )
-    await user.clear(repo)
-    await user.type(repo, 'not a repo')
+    fireEvent.change(repo, { target: { value: '' } })
+    fireEvent.change(repo, { target: { value: 'not a repo' } })
     const open = screen.getByText('Open pre-filled in GitHub ↗')
     expect(open).not.toHaveAttribute('href')
     expect(open).toHaveAttribute('aria-disabled', 'true')
@@ -239,12 +236,11 @@ describe('UpstreamFilingPanel', () => {
   })
 
   it('offers direct gh filing when ready and posts the filing', async () => {
-    const user = userEvent.setup()
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({}))
     render(<TicketDetail view={sidingView} />)
-    await user.click(screen.getByText('File on GitHub…'))
+    fireEvent.click(screen.getByText('File on GitHub…'))
     expect(screen.getByText('octocat')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Create via gh' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Create via gh' }))
     await waitFor(() => expect(screen.getByText('Filed on GitHub.')).toBeInTheDocument())
     const call = fetchMock.mock.calls[0]
     expect(call[0]).toBe('/v1/tickets/FLAP-14/upstream')
@@ -255,7 +251,6 @@ describe('UpstreamFilingPanel', () => {
   })
 
   it('shows install guidance when gh is missing and re-checks readiness', async () => {
-    const user = userEvent.setup()
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       jsonResponse({
         ...sidingNotInstalledView.GitHubStatus,
@@ -265,20 +260,19 @@ describe('UpstreamFilingPanel', () => {
       }),
     )
     render(<TicketDetail view={sidingNotInstalledView} />)
-    await user.click(screen.getByText('File on GitHub…'))
+    fireEvent.click(screen.getByText('File on GitHub…'))
     expect(screen.getByText('brew install gh')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Re-check' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Re-check' }))
     await waitFor(() => expect(screen.getByText('Ready for direct filing.')).toBeInTheDocument())
   })
 
   it('shows gh auth and enable guidance for the other host states', async () => {
-    const user = userEvent.setup()
     const { unmount } = render(<TicketDetail view={sidingNotAuthenticatedView} />)
-    await user.click(screen.getByText('File on GitHub…'))
+    fireEvent.click(screen.getByText('File on GitHub…'))
     expect(screen.getByText('gh auth login')).toBeInTheDocument()
     unmount()
     render(<TicketDetail view={sidingNotEnabledView} />)
-    await user.click(screen.getByText('File on GitHub…'))
+    fireEvent.click(screen.getByText('File on GitHub…'))
     expect(screen.getByText('flapboard github enable --siding flapboard')).toBeInTheDocument()
   })
 })
@@ -305,26 +299,24 @@ describe('PR metadata and actions', () => {
   })
 
   it('approves a PR action and notifies the parent', async () => {
-    const user = userEvent.setup()
     const onChanged = vi.fn()
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({}))
     render(<TicketDetail view={prActionsView} onChanged={onChanged} />)
     const card = cardFor('pra-1')
-    await user.click(within(card).getByRole('button', { name: 'Approve PR Action' }))
+    fireEvent.click(within(card).getByRole('button', { name: 'Approve PR Action' }))
     await waitFor(() => expect(onChanged).toHaveBeenCalled())
     expect(fetchMock.mock.calls[0][0]).toBe('/v1/ui/outbox/pr-actions/pra-1/approve')
   })
 
   it('approves an edited body through the edit form', async () => {
-    const user = userEvent.setup()
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({}))
     render(<TicketDetail view={prActionsView} />)
     const card = cardFor('pra-1')
-    await user.click(within(card).getByText('Edit & Approve'))
+    fireEvent.click(within(card).getByText('Edit & Approve'))
     const edited = within(card).getByLabelText('Edited body')
-    await user.clear(edited)
-    await user.type(edited, 'Reworded reply.')
-    await user.click(within(card).getByRole('button', { name: 'Approve edited body' }))
+    fireEvent.change(edited, { target: { value: '' } })
+    fireEvent.change(edited, { target: { value: 'Reworded reply.' } })
+    fireEvent.click(within(card).getByRole('button', { name: 'Approve edited body' }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalled())
     const [path, init] = fetchMock.mock.calls[0]
     expect(path).toBe('/v1/ui/outbox/pr-actions/pra-1/approve')
@@ -332,11 +324,10 @@ describe('PR metadata and actions', () => {
   })
 
   it('rejects a pending action', async () => {
-    const user = userEvent.setup()
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({}))
     render(<TicketDetail view={prActionsView} />)
     const card = cardFor('pra-1')
-    await user.click(within(card).getByRole('button', { name: 'Reject PR Action' }))
+    fireEvent.click(within(card).getByRole('button', { name: 'Reject PR Action' }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalled())
     expect(fetchMock.mock.calls[0][0]).toBe('/v1/ui/outbox/pr-actions/pra-1/reject')
   })
@@ -520,7 +511,6 @@ describe('TicketPage live updates', () => {
       if (fetchMock.mock.calls.length === 2) return jsonResponse({ error: 'boom' }, 500)
       return jsonResponse(titled('Recovered'))
     })
-    const user = userEvent.setup()
     renderTicket()
     await screen.findByRole('heading', { name: 'Build the ticket detail page' })
     act(() => FakeEventSource.instances[0].named('resync_required', { epoch: 'e', head_seq: 1 }))
@@ -529,7 +519,7 @@ describe('TicketPage live updates', () => {
     expect(
       screen.getByRole('heading', { name: 'Build the ticket detail page' }),
     ).toBeInTheDocument()
-    await user.click(within(banner).getByRole('button', { name: 'Retry' }))
+    fireEvent.click(within(banner).getByRole('button', { name: 'Retry' }))
     expect(await screen.findByRole('heading', { name: 'Recovered' })).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
@@ -706,12 +696,11 @@ describe('TicketPage Go-view parity details', () => {
   })
 
   it('notifies the parent after direct gh filing', async () => {
-    const user = userEvent.setup()
     const onChanged = vi.fn()
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({}))
     render(<TicketDetail view={sidingView} onChanged={onChanged} />)
-    await user.click(screen.getByText('File on GitHub…'))
-    await user.click(screen.getByRole('button', { name: 'Create via gh' }))
+    fireEvent.click(screen.getByText('File on GitHub…'))
+    fireEvent.click(screen.getByRole('button', { name: 'Create via gh' }))
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
   })
 })
