@@ -3,7 +3,7 @@ import { AppShell, Band, Badge, EmptyState, Notice } from '../design-system'
 import { NAV_LINES } from './nav'
 import { useUIView } from './uiFetch'
 import type { RoadmapDoc, RoadmapSectionView, RoadmapView } from './uiTypes'
-import { useSearchParams } from 'react-router-dom'
+import { useParams, useSearchParams } from 'react-router-dom'
 
 export interface RoadmapPageProps {
   view: RoadmapView
@@ -113,12 +113,17 @@ export function RoadmapPage({ view }: RoadmapPageProps) {
 /** Route container: reads ?project= and loads /v1/ui/roadmap for it. */
 export function RoadmapRoute() {
   const [params] = useSearchParams()
-  const project = params.get('project') ?? ''
+  const { slug } = useParams()
+  const project = params.get('project') ?? slug ?? ''
   const path = project ? `/v1/ui/roadmap?project=${encodeURIComponent(project)}` : '/v1/ui/roadmap'
   const { data, error, loading } = useUIView<RoadmapView>(path)
   return (
     <AppShell lines={NAV_LINES}>
-      {loading && !data ? <p role="status">Loading roadmap…</p> : null}
+      {loading && !data ? (
+        <p role="status" aria-busy="true">
+          Loading roadmap…
+        </p>
+      ) : null}
       {error ? <Notice tone="danger">Roadmap unavailable: {error}</Notice> : null}
       {data ? <RoadmapPage view={data} /> : null}
     </AppShell>

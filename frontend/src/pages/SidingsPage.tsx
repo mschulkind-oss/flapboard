@@ -1,4 +1,4 @@
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { fetchSidings } from '../api/client'
 import type { BoardRow, ProjectSummary, SidingsView } from '../api/types'
 import type { LiveStatus } from '../api/sse'
@@ -15,6 +15,8 @@ import {
   type Tone,
 } from '../design-system/Primitives'
 import { nextParams, paramOr, StaleBanner, type FilterParams } from './viewUtil'
+import { AppShell } from '../design-system/AppShell'
+import { NAV_LINES } from './nav'
 
 export interface SidingsFilters {
   q: string
@@ -27,6 +29,11 @@ const TONE: Record<string, Tone> = { open: 'warn', triaged: 'info', resolved: 'o
 /** Starter command the operator copies to file a siding ticket; host-only, never executed here. */
 export function starterCommand(slug: string): string {
   return `flapboard file --siding ${slug} --kind idea --title "<what you need>"`
+}
+
+/** Link to a ticket from a board or sidings row, by its display ID (or canonical ID). */
+function ticketLink(row: BoardRow) {
+  return <Link to={`/tickets/${row.DisplayID || row.Ticket.id}`}>{row.Ticket.title}</Link>
 }
 
 const SOURCE_COLUMNS: DenseColumn<ProjectSummary>[] = [
@@ -50,7 +57,7 @@ const SOURCE_COLUMNS: DenseColumn<ProjectSummary>[] = [
 
 const TICKET_COLUMNS: DenseColumn<BoardRow>[] = [
   { key: 'id', header: 'ID', width: 120, render: (r) => r.DisplayID || r.Ticket.id },
-  { key: 'title', header: 'Title', width: 360, render: (r) => r.Ticket.title },
+  { key: 'title', header: 'Title', width: 360, render: ticketLink },
   { key: 'project', header: 'Siding', width: 140, render: (r) => r.Ticket.project },
   {
     key: 'status',
@@ -76,7 +83,7 @@ export function SidingsContent({ view, live, filters, onFiltersChange }: Sidings
   const missing = view.MissingRepoSidings ?? []
 
   return (
-    <main className="ds-page" aria-label="Sidings">
+    <div className="ds-page" aria-label="Sidings">
       <header className="ds-page-head">
         <h1>Sidings</h1>
         <span className="ds-live" data-live={live} role="status">
@@ -198,7 +205,7 @@ export function SidingsContent({ view, live, filters, onFiltersChange }: Sidings
           />
         )}
       </Band>
-    </main>
+    </div>
   )
 }
 
@@ -221,8 +228,9 @@ export default function SidingsPage() {
     setParams((cur) => nextParams(cur, change as FilterParams), { replace: true })
   }
 
+  let body
   if (live.data) {
-    return (
+    body = (
       <>
         {live.error && <StaleBanner error={live.error} onRetry={live.reload} />}
         <SidingsContent
@@ -233,17 +241,18 @@ export default function SidingsPage() {
         />
       </>
     )
-  }
-  if (live.error) {
-    return (
-      <main className="ds-page">
+  } else if (live.error) {
+    body = (
+      <div className="ds-page">
         <EmptyState title="Sidings unavailable">{live.error}</EmptyState>
-      </main>
+      </div>
+    )
+  } else {
+    body = (
+      <div className="ds-page" aria-busy="true">
+        Loading sidings…
+      </div>
     )
   }
-  return (
-    <main className="ds-page" aria-busy="true">
-      Loading sidings…
-    </main>
-  )
+  return <AppShell lines={NAV_LINES}>{body}</AppShell>
 }

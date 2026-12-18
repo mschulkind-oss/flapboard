@@ -1,4 +1,4 @@
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { fetchBoard } from '../api/client'
 import type { BoardRow, BoardView } from '../api/types'
 import type { LiveStatus } from '../api/sse'
@@ -8,6 +8,8 @@ import { SplitFlapTicker } from '../design-system/SplitFlapTicker'
 import { Band } from '../design-system/Band'
 import { Badge, EmptyState, HonestValue, type Tone } from '../design-system/Primitives'
 import { nextParams, paramOr, Spark, StaleBanner, type FilterParams } from './viewUtil'
+import { AppShell } from '../design-system/AppShell'
+import { NAV_LINES } from './nav'
 
 export interface BoardFilters {
   q: string
@@ -35,9 +37,14 @@ function statusBadge(status: string) {
   return <Badge tone={STATUS_TONE[status] ?? 'neutral'}>{status || 'no data'}</Badge>
 }
 
+/** Link to a ticket from a board or sidings row, by its display ID (or canonical ID). */
+function ticketLink(row: BoardRow) {
+  return <Link to={`/tickets/${row.DisplayID || row.Ticket.id}`}>{row.Ticket.title}</Link>
+}
+
 const DISPATCH_COLUMNS: DenseColumn<BoardRow>[] = [
   { key: 'id', header: 'ID', width: 120, render: (r) => r.DisplayID || r.Ticket.id },
-  { key: 'title', header: 'Title', width: 340, render: (r) => r.Ticket.title },
+  { key: 'title', header: 'Title', width: 340, render: ticketLink },
   { key: 'project', header: 'Project', width: 120, render: (r) => r.Ticket.project },
   { key: 'kind', header: 'Kind', width: 90, render: (r) => r.Ticket.kind },
   { key: 'status', header: 'Status', width: 120, render: (r) => statusBadge(r.Ticket.status) },
@@ -46,7 +53,7 @@ const DISPATCH_COLUMNS: DenseColumn<BoardRow>[] = [
 
 const CLEARED_COLUMNS: DenseColumn<BoardRow>[] = [
   { key: 'id', header: 'ID', width: 120, render: (r) => r.DisplayID || r.Ticket.id },
-  { key: 'title', header: 'Title', width: 340, render: (r) => r.Ticket.title },
+  { key: 'title', header: 'Title', width: 340, render: ticketLink },
   { key: 'project', header: 'Project', width: 120, render: (r) => r.Ticket.project },
   { key: 'status', header: 'Status', width: 120, render: (r) => statusBadge(r.Ticket.status) },
 ]
@@ -68,7 +75,7 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
   const ticker = `${view.TotalCount} tickets · ${flow.ActiveCount} active`
 
   return (
-    <main className="ds-page" aria-label="Concourse board">
+    <div className="ds-page" aria-label="Concourse board">
       <header className="ds-page-head">
         <SplitFlapTicker text={ticker} cells={32} />
         <span className="ds-live" data-live={live} role="status">
@@ -234,7 +241,7 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
           />
         )}
       </Band>
-    </main>
+    </div>
   )
 }
 
@@ -268,8 +275,9 @@ export default function BoardPage() {
     setParams((cur) => nextParams(cur, change as FilterParams), { replace: true })
   }
 
+  let body
   if (live.data) {
-    return (
+    body = (
       <>
         {live.error && <StaleBanner error={live.error} onRetry={live.reload} />}
         <BoardContent
@@ -280,17 +288,18 @@ export default function BoardPage() {
         />
       </>
     )
-  }
-  if (live.error) {
-    return (
-      <main className="ds-page">
+  } else if (live.error) {
+    body = (
+      <div className="ds-page">
         <EmptyState title="Board unavailable">{live.error}</EmptyState>
-      </main>
+      </div>
+    )
+  } else {
+    body = (
+      <div className="ds-page" aria-busy="true">
+        Loading board…
+      </div>
     )
   }
-  return (
-    <main className="ds-page" aria-busy="true">
-      Loading board…
-    </main>
-  )
+  return <AppShell lines={NAV_LINES}>{body}</AppShell>
 }

@@ -948,7 +948,11 @@ export function TicketState({
   }
   let body: ReactNode
   if (load.state === 'loading') {
-    body = <p role="status">Loading ticket…</p>
+    body = (
+      <p role="status" aria-busy="true">
+        Loading ticket…
+      </p>
+    )
   } else if (load.state === 'missing') {
     body = (
       <EmptyState title="Ticket not found">

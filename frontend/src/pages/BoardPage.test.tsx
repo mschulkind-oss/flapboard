@@ -69,7 +69,9 @@ describe('BoardPage', () => {
     })
     renderAt('/')
     await screen.findByText('Board refresh stalls after reconnect')
-    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'csv' } })
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search' }), {
+      target: { value: 'csv' },
+    })
     expect(await screen.findByText('Export CSV of dispatch table')).toBeInTheDocument()
     await waitFor(() =>
       expect(screen.queryByText('Board refresh stalls after reconnect')).not.toBeInTheDocument(),
@@ -162,5 +164,13 @@ describe('BoardPage', () => {
     )
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+  })
+
+  it('renders inside the themed AppShell and links each title to its ticket', async () => {
+    const { container } = renderAt('/')
+    await screen.findByText('Board refresh stalls after reconnect')
+    expect(container.querySelector('.ds-shell[data-theme]')).not.toBeNull()
+    const link = screen.getByRole('link', { name: 'Board refresh stalls after reconnect' })
+    expect(link).toHaveAttribute('href', `/tickets/${BOARD_VIEW.Tickets?.[0].DisplayID}`)
   })
 })

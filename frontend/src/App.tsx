@@ -28,6 +28,7 @@ export default function App() {
       <Route path="/surveys" element={<SurveysRoute />} />
       <Route path="/outbox" element={<OutboxRoute />} />
       <Route path="/roadmap" element={<RoadmapRoute />} />
+      <Route path="/projects/:slug/roadmap" element={<RoadmapRoute />} />
       <Route path="/feedback" element={<FeedbackRoute />} />
       <Route path="*" element={<Placeholder name="Not found" />} />
     </Routes>

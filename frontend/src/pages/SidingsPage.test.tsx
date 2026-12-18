@@ -76,7 +76,9 @@ describe('SidingsPage', () => {
     renderAt('/sidings?source=partner-api')
     await screen.findByText('Webhook retry window too short')
     expect(fetchMock.mock.calls[0][0]).toBe('/v1/ui/sidings?source=partner-api')
-    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'node' } })
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search' }), {
+      target: { value: 'node' },
+    })
     await waitFor(() =>
       expect(screen.queryByText('Webhook retry window too short')).not.toBeInTheDocument(),
     )
@@ -119,5 +121,13 @@ describe('SidingsPage', () => {
 
   it('builds a copyable starter command for a siding', () => {
     expect(starterCommand('vendor-kit')).toContain('flapboard file --siding vendor-kit')
+  })
+
+  it('renders inside the themed AppShell and links each ticket title to its ticket', async () => {
+    const { container } = renderAt('/sidings')
+    await screen.findByText('Upstream fails on Node 24')
+    expect(container.querySelector('.ds-shell[data-theme]')).not.toBeNull()
+    const link = screen.getByRole('link', { name: 'Upstream fails on Node 24' })
+    expect(link).toHaveAttribute('href', `/tickets/${SIDINGS_VIEW.Tickets?.[0].DisplayID}`)
   })
 })

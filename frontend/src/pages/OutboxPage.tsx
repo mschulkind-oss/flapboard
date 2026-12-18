@@ -392,7 +392,11 @@ export function OutboxRoute() {
   const { data, error, loading, reload } = useUIView<OutboxView>('/v1/ui/outbox')
   return (
     <AppShell lines={NAV_LINES}>
-      {loading && !data ? <p role="status">Loading outbox…</p> : null}
+      {loading && !data ? (
+        <p role="status" aria-busy="true">
+          Loading outbox…
+        </p>
+      ) : null}
       {error ? <Notice tone="danger">Outbox unavailable: {error}</Notice> : null}
       {data ? (
         <OutboxPage

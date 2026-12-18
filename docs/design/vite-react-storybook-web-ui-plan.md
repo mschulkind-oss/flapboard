@@ -231,7 +231,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 - **Fences:** `frontend/src/main.tsx`, `frontend/src/App.tsx`, `frontend/src/App.test.tsx`, `frontend/src/pages/BoardPage.tsx`, `frontend/src/pages/BoardPage.test.tsx`, `frontend/src/pages/BoardPage.stories.tsx`, `frontend/src/pages/SidingsPage.tsx`, `frontend/src/pages/SidingsPage.test.tsx`, `frontend/src/pages/SidingsPage.stories.tsx`, `frontend/src/pages/RoadmapPage.tsx`, `frontend/src/pages/RoadmapPage.test.tsx`, `frontend/src/pages/SurveysPage.tsx`, `frontend/src/pages/SurveysPage.test.tsx`, `frontend/src/pages/OutboxPage.tsx`, `frontend/src/pages/OutboxPage.test.tsx`, `frontend/src/pages/FeedbackPage.tsx`, `frontend/src/pages/FeedbackPage.test.tsx`, `frontend/src/pages/TicketPage.tsx`, `frontend/src/pages/TicketPage.test.tsx`.
 - **Criteria:**
   - **c1:** The built bundle's CSS contains the `.dense-table` and `.ds-shell` rules. Every one of the seven pages renders inside a themed `AppShell` (or `TicketShell` for the ticket page), and board and sidings rows link to their tickets. Every page's loading state, and only that state, carries `aria-busy="true"`.
-  - **c2:** `just check-ci` and `just storybook-build` pass.
+  - **c2:** `just frontend-check` and `just storybook-build` pass (this part changes only `frontend/src/` and touches no Go files, so it runs the frontend half of `just check-ci` rather than the Go test suite).
 
 ### Task fe-7f: Serve the embedded SPA shell at the browser routes
 

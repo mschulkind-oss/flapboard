@@ -144,7 +144,11 @@ export function SurveysRoute() {
   const { data, error, loading } = useUIView<SurveysView>(path)
   return (
     <AppShell lines={NAV_LINES}>
-      {loading && !data ? <p role="status">Loading surveys…</p> : null}
+      {loading && !data ? (
+        <p role="status" aria-busy="true">
+          Loading surveys…
+        </p>
+      ) : null}
       {error ? <Notice tone="danger">Surveys unavailable: {error}</Notice> : null}
       {data ? <SurveysPage view={data} /> : null}
     </AppShell>

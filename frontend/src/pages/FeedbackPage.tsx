@@ -209,7 +209,11 @@ export function FeedbackRoute() {
   const { data, error, loading } = useUIView<FeedbackView>(path)
   return (
     <AppShell lines={NAV_LINES}>
-      {loading && !data ? <p role="status">Loading feedback…</p> : null}
+      {loading && !data ? (
+        <p role="status" aria-busy="true">
+          Loading feedback…
+        </p>
+      ) : null}
       {error ? <Notice tone="danger">Feedback unavailable: {error}</Notice> : null}
       {data ? (
         <FeedbackPage
