@@ -113,6 +113,12 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdUnwatch(rest, stdout, stderr)
 	case "watch":
 		err = cmdWatch(rest, stdout, stderr)
+	case "graph":
+		err = cmdGraph(rest, stdout, stderr)
+	case "subscribe":
+		err = cmdSubscribe(rest, false, stdout, stderr)
+	case "unsubscribe":
+		err = cmdSubscribe(rest, true, stdout, stderr)
 	case "policy":
 		err = cmdPolicy(rest, stdout, stderr)
 	case "version", "--version", "-v":
@@ -256,6 +262,9 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   ack        Acknowledge one or more tickets' latest activity without posting a comment (--as)
   unwatch    Remove your project from a ticket's watchers and ack (alias: mute)
   watch      Catch up on pending attention (--for) and stream live SSE events
+  graph      Show a ticket's policy-filtered dependency graph (--direction, --limit, --cursor, --json)
+  subscribe  Subscribe your project to a ticket's lifecycle transitions (--on, --list, --remove)
+  unsubscribe Remove your project's lifecycle subscription to a ticket
   policy     Explain effective policy decisions and visible rules ('policy explain|rules')
   version    Print version
   docs       List every command grouped by task (--output json for agents; 'docs sync' pushes checkout docs)
@@ -1610,7 +1619,7 @@ func requestSummary(t model.Ticket) string {
 func dedicatedRouteSkewError(err error, route string) error {
 	var se *httpStatusError
 	if errors.As(err, &se) && se.statusCode == http.StatusNotFound && se.code == "" {
-		return fmt.Errorf("%s returned 404 (client/server version skew): upgrade the flapboard hub server to a release that supports human requests; nothing was written", route)
+		return fmt.Errorf("%s returned 404 (client/server version skew): upgrade the flapboard hub server to a release that supports this route; nothing was written", route)
 	}
 	return err
 }
@@ -3455,6 +3464,286 @@ func cmdAck(args []string, stdout, stderr io.Writer) error {
 		return writeIndentedJSON(stdout, results)
 	}
 	return nil
+}
+
+// cmdGraph reads the policy-filtered dependency graph of one ticket (TG-D11).
+func cmdGraph(args []string, stdout, stderr io.Writer) error {
+	usage := "usage: flapboard graph <id> [--direction both|upstream|downstream] [--limit 1..100] [--cursor <id>] [--json]"
+	id, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New(usage)
+	}
+	fs := flag.NewFlagSet("graph", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	direction := fs.String("direction", "both", "neighbors to expand: both|upstream|downstream")
+	limit := fs.Int("limit", 100, "direct neighbors per page (1..100)")
+	cursor := fs.String("cursor", "", "continue after this neighbor canonical ID (from a pagination hint)")
+	asJSON := fs.Bool("json", false, "output the raw graph JSON")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
+	if err != nil {
+		return err
+	}
+	if *direction != "both" && *direction != "upstream" && *direction != "downstream" {
+		return errors.New("--direction must be both, upstream, or downstream")
+	}
+	if *limit < 1 || *limit > 100 {
+		return errors.New("--limit must be between 1 and 100")
+	}
+
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("direction", *direction)
+	q.Set("limit", strconv.Itoa(*limit))
+	if *cursor != "" {
+		q.Set("cursor", *cursor)
+	}
+	route := "/v1/tickets/" + url.PathEscape(id) + "/graph"
+	var raw json.RawMessage
+	if err := c.doJSON(http.MethodGet, route+"?"+q.Encode(), nil, "", &raw); err != nil {
+		return dedicatedRouteSkewError(err, "GET "+route)
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, raw)
+	}
+	var g model.TicketGraph
+	if err := json.Unmarshal(raw, &g); err != nil {
+		return fmt.Errorf("decode graph: %w", err)
+	}
+	return renderTicketGraph(stdout, g, *direction, *limit, *baseURL)
+}
+
+// graphNodeLabel renders a node as "display_id (status, fulfillment)" for text output.
+func graphNodeLabel(nodes map[string]model.GraphNode, id string) string {
+	n, ok := nodes[id]
+	if !ok {
+		return id
+	}
+	name := n.DisplayID
+	if name == "" {
+		name = n.ID
+	}
+	return fmt.Sprintf("%s (%s, %s)", name, n.Status, n.Fulfillment)
+}
+
+// renderTicketGraph writes the human-readable graph summary. Attribution labels are the same
+// recorded / unknown / withheld states the JSON carries.
+func renderTicketGraph(w io.Writer, g model.TicketGraph, direction string, limit int, hubURL string) error {
+	nodes := map[string]model.GraphNode{}
+	for _, n := range g.Nodes {
+		nodes[n.ID] = n
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "graph: %s\n", g.RootID)
+	fmt.Fprintf(&b, "Scope: %s\n", g.Scope)
+	if g.Complete {
+		b.WriteString("Complete: yes\n")
+	} else {
+		reasons := "none reported"
+		if len(g.IncompleteReasons) > 0 {
+			reasons = strings.Join(g.IncompleteReasons, ", ")
+		}
+		fmt.Fprintf(&b, "Complete: no (%s)\n", reasons)
+	}
+	if !g.UpstreamScanComplete {
+		b.WriteString("Upstream scan: limited (traversal stopped early)\n")
+	}
+	b.WriteString("\nNodes:\n")
+	for _, n := range g.Nodes {
+		role := "neighbor"
+		if n.IsRoot {
+			role = "root"
+		}
+		fmt.Fprintf(&b, "  %s [%s] %s upstream=%d downstream=%d title=%q\n",
+			graphNodeLabel(nodes, n.ID), role, n.Kind, n.UpstreamCount, n.DownstreamCount, n.Title)
+	}
+	b.WriteString("\nEdges (from prerequisite -> to dependent):\n")
+	if len(g.Edges) == 0 {
+		b.WriteString("  none\n")
+	}
+	for _, e := range g.Edges {
+		fmt.Fprintf(&b, "  %s -> %s attribution=%s", e.From, e.To, e.Attribution.State)
+		if e.Attribution.State == model.AttributionRecorded {
+			fmt.Fprintf(&b, " (project=%s principal=%s actor=%s)", e.Attribution.Project, e.Attribution.Principal, e.Attribution.Actor)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\nDeclined prerequisites:\n")
+	if len(g.DeclinedPrerequisites) == 0 {
+		b.WriteString("  none\n")
+	}
+	for _, d := range g.DeclinedPrerequisites {
+		fmt.Fprintf(&b, "  %s depth=%d\n", graphNodeLabel(nodes, d.ID), d.Depth)
+	}
+	b.WriteString("\nIssues:\n")
+	if len(g.Issues) == 0 {
+		b.WriteString("  none\n")
+	}
+	for _, is := range g.Issues {
+		fmt.Fprintf(&b, "  %s %s -> %s\n", is.Kind, is.From, is.To)
+	}
+	if g.Pagination.HasMore {
+		// Keep an explicit --url so the continuation queries the same hub. The bearer token is never printed.
+		urlFlag := ""
+		if hubURL != "" {
+			urlFlag = " --url '" + strings.ReplaceAll(hubURL, "'", `'\''`) + "'"
+		}
+		fmt.Fprintf(&b, "\nMore neighbors: flapboard graph %s%s --direction %s --limit %d --cursor %s\n",
+			g.RootID, urlFlag, direction, limit, g.Pagination.NextCursor)
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+// cmdSubscribe manages a project's lifecycle subscription to one ticket (TG-D12). forceRemove is
+// set by the unsubscribe alias, which only removes.
+func cmdSubscribe(args []string, forceRemove bool, stdout, stderr io.Writer) error {
+	name := "subscribe"
+	usage := "usage: flapboard subscribe <id> [--project <slug>] --on <t1,t2|all> [--list] [--remove] [--json]"
+	if forceRemove {
+		name = "unsubscribe"
+		usage = "usage: flapboard unsubscribe <id> [--project <slug>] [--json]"
+	}
+	id, flagArgs, err := extractLeadingPositional(args)
+	if err != nil {
+		return errors.New(usage)
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("url", "", "hub URL")
+	token := fs.String("token", "", "bearer token")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	project := fs.String("project", "", "subscribing project (default FLAPBOARD_PROJECT, then your actor's project)")
+	var on *string
+	var list, remove *bool
+	if !forceRemove {
+		on = fs.String("on", "", "transitions to receive: comma-separated of started,paused,declined,fulfilled,reopened,closed or all")
+		list = fs.Bool("list", false, "list lifecycle subscriptions on the ticket")
+		remove = fs.Bool("remove", false, "remove the project's subscription")
+	}
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
+	if err != nil {
+		return err
+	}
+	mode := "subscribe"
+	var transitions []string
+	if forceRemove {
+		mode = "remove"
+	} else {
+		if *list && *remove {
+			return errors.New("--list and --remove cannot be combined")
+		}
+		switch {
+		case *list:
+			mode = "list"
+		case *remove:
+			mode = "remove"
+		default:
+			for _, t := range strings.Split(*on, ",") {
+				if t = strings.ToLower(strings.TrimSpace(t)); t != "" {
+					transitions = append(transitions, t)
+				}
+			}
+			if len(transitions) == 0 {
+				return errors.New("--on is required: comma-separated transitions (started,paused,declined,fulfilled,reopened,closed) or all")
+			}
+		}
+	}
+
+	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
+	if err != nil {
+		return err
+	}
+	proj := strings.ToLower(strings.TrimSpace(*project))
+	if proj == "" {
+		proj = strings.TrimSpace(os.Getenv("FLAPBOARD_PROJECT"))
+	}
+	if proj == "" {
+		proj = model.CanonicalProject(c.actor)
+	}
+	route := "/v1/tickets/" + url.PathEscape(id) + "/subscriptions"
+	var out map[string]any
+	switch mode {
+	case "list":
+		if err := c.doJSON(http.MethodGet, route, nil, "", &out); err != nil {
+			return dedicatedRouteSkewError(err, "GET "+route)
+		}
+	case "remove":
+		path := route
+		if proj != "" {
+			path += "?project=" + url.QueryEscape(proj)
+		}
+		if err := c.doJSON(http.MethodDelete, path, nil, "", &out); err != nil {
+			return dedicatedRouteSkewError(err, "DELETE "+route)
+		}
+	default:
+		body := map[string]any{"project": proj, "transitions": transitions}
+		if err := c.doJSON(http.MethodPut, route, body, "", &out); err != nil {
+			return dedicatedRouteSkewError(err, "PUT "+route)
+		}
+	}
+	if *asJSON {
+		return writeIndentedJSON(stdout, out)
+	}
+	return renderSubscriptionResult(stdout, mode, id, proj, out)
+}
+
+// renderSubscriptionResult writes the text form of a subscription response. The server resolves an
+// omitted project from the request scope, so the confirmation names the project it returned, not the
+// one the CLI selected locally.
+func renderSubscriptionResult(w io.Writer, mode, id, proj string, out map[string]any) error {
+	switch mode {
+	case "remove":
+		if p, _ := out["project"].(string); p != "" {
+			proj = p
+		}
+	case "subscribe":
+		if sub, ok := out["subscription"].(map[string]any); ok {
+			if p, _ := sub["project"].(string); p != "" {
+				proj = p
+			}
+		}
+	}
+	switch mode {
+	case "list":
+		subs, _ := out["subscriptions"].([]any)
+		if len(subs) == 0 {
+			_, err := fmt.Fprintf(w, "no lifecycle subscriptions on %s\n", id)
+			return err
+		}
+		fmt.Fprintf(w, "lifecycle subscriptions on %s:\n", id)
+		for _, raw := range subs {
+			sub, _ := raw.(map[string]any)
+			ts, _ := sub["transitions"].([]any)
+			names := make([]string, 0, len(ts))
+			for _, t := range ts {
+				names = append(names, fmt.Sprint(t))
+			}
+			fmt.Fprintf(w, "  %v: %s\n", sub["project"], strings.Join(names, ","))
+		}
+		return nil
+	case "remove":
+		if removed, _ := out["removed"].(bool); !removed {
+			_, err := fmt.Fprintf(w, "no subscription for %s on %s\n", proj, id)
+			return err
+		}
+		_, err := fmt.Fprintf(w, "unsubscribed %s from %s\n", proj, id)
+		return err
+	}
+	_, err := fmt.Fprintf(w, "subscribed %s to %s\n", proj, id)
+	return err
 }
 
 func cmdUnwatch(args []string, stdout, stderr io.Writer) error {

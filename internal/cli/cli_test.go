@@ -5763,3 +5763,244 @@ func TestRequestFileAnswerRoundTripAgainstCurrentDaemon(t *testing.T) {
 		t.Fatalf("read-back should carry the recorded response, got %+v", got.Comments)
 	}
 }
+
+// graphSubStub records every request line ("METHOD path?query") and serves canned graph and
+// subscription responses. A nil status means the route answers a plain 404 (version skew).
+type graphSubStub struct {
+	mu       sync.Mutex
+	requests []string
+	bodies   []string
+	skew     bool
+}
+
+func (s *graphSubStub) handler(t *testing.T) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.requests = append(s.requests, r.Method+" "+r.URL.RequestURI())
+		if s.skew {
+			http.NotFound(w, r)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tickets/TILLR-1/graph":
+			_, _ = w.Write([]byte(`{"root_id":"TILLR-1","scope":"visible_only","complete":false,
+"incomplete_reasons":["paginated"],"upstream_scan_complete":true,
+"nodes":[{"id":"TILLR-1","display_id":"TILLR-1","project":"tillr","title":"Root","kind":"task","status":"open","fulfillment":"outstanding","upstream_count":2,"downstream_count":0,"upstream_expanded":true,"downstream_expanded":true,"is_root":true}],
+"edges":[{"from":"TILLR-2","to":"TILLR-1","attribution":{"state":"recorded","project":"tillr","principal":"p","actor":"a"}},{"from":"TILLR-3","to":"TILLR-1","attribution":{"state":"withheld"}},{"from":"TILLR-4","to":"TILLR-1","attribution":{"state":"unknown"}}],
+"declined_prerequisites":[{"id":"TILLR-5","depth":1}],
+"issues":[{"kind":"cycle","from":"TILLR-6","to":"TILLR-6"}],
+"pagination":{"direction":"both","limit":100,"has_more":true,"next_cursor":"TILLR-9"}}`))
+		case r.URL.Path == "/v1/tickets/TILLR-1/subscriptions" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"ticket_id":"TILLR-1","subscriptions":[{"project":"alpha","transitions":["started"],"created_at":"2026-12-18T00:00:00Z","updated_at":"2026-12-18T00:00:00Z"}]}`))
+		case r.URL.Path == "/v1/tickets/TILLR-1/subscriptions" && r.Method == http.MethodPut:
+			buf := new(strings.Builder)
+			_, _ = io.Copy(buf, r.Body)
+			s.bodies = append(s.bodies, buf.String())
+			_, _ = w.Write([]byte(`{"ticket_id":"TILLR-1","subscription":{"project":"alpha","transitions":["started","fulfilled"]}}`))
+		case r.URL.Path == "/v1/tickets/TILLR-1/subscriptions" && r.Method == http.MethodDelete:
+			_, _ = w.Write([]byte(`{"ticket_id":"TILLR-1","project":"alpha","removed":true}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.RequestURI())
+			http.NotFound(w, r)
+		}
+	})
+}
+
+func TestGraphCommandTextAndJSON(t *testing.T) {
+	stub := &graphSubStub{}
+	ts := httptest.NewServer(stub.handler(t))
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	if rc := Run([]string{"graph", "TILLR-1", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("graph rc=%d stderr=%q", rc, stderr.String())
+	}
+	text := stdout.String()
+	for _, want := range []string{"Scope: visible_only", "paginated", "recorded", "withheld", "unknown", "Declined prerequisites", "TILLR-5", "cycle", "--cursor TILLR-9"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("graph text missing %q:\n%s", want, text)
+		}
+	}
+	if got := stub.requests[0]; got != "GET /v1/tickets/TILLR-1/graph?direction=both&limit=100" {
+		t.Fatalf("graph request = %q", got)
+	}
+
+	stdout.Reset()
+	if rc := Run([]string{"graph", "TILLR-1", "--json", "--direction", "upstream", "--limit", "5", "--cursor", "TILLR-2", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("graph --json rc=%d stderr=%q", rc, stderr.String())
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatalf("graph --json not JSON: %v\n%s", err, stdout.String())
+	}
+	if doc["scope"] != "visible_only" {
+		t.Fatalf("graph --json scope = %v", doc["scope"])
+	}
+	if got := stub.requests[len(stub.requests)-1]; got != "GET /v1/tickets/TILLR-1/graph?cursor=TILLR-2&direction=upstream&limit=5" {
+		t.Fatalf("graph --json request = %q", got)
+	}
+}
+
+func TestGraphContinuationHintKeepsExplicitHubWithoutToken(t *testing.T) {
+	stub := &graphSubStub{}
+	ts := httptest.NewServer(stub.handler(t))
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	if rc := Run([]string{"graph", "TILLR-1", "--url", ts.URL, "--token", "secret-tok"}, strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("graph rc=%d stderr=%q", rc, stderr.String())
+	}
+	hint := ""
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		if strings.HasPrefix(line, "More neighbors: ") {
+			hint = line
+		}
+	}
+	if hint == "" {
+		t.Fatalf("no continuation hint:\n%s", stdout.String())
+	}
+	if !strings.Contains(hint, "--url '"+ts.URL+"'") {
+		t.Fatalf("continuation hint dropped explicit hub: %q", hint)
+	}
+	if strings.Contains(hint, "secret-tok") || strings.Contains(hint, "--token") {
+		t.Fatalf("continuation hint leaks token: %q", hint)
+	}
+}
+
+func TestGraphRejectsBadFlagsBeforeRequest(t *testing.T) {
+	stub := &graphSubStub{}
+	ts := httptest.NewServer(stub.handler(t))
+	defer ts.Close()
+	var stdout, stderr bytes.Buffer
+	if rc := Run([]string{"graph", "TILLR-1", "--limit", "101", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr); rc == 0 {
+		t.Fatalf("expected --limit 101 to be refused")
+	}
+	if rc := Run([]string{"graph", "TILLR-1", "--direction", "sideways", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr); rc == 0 {
+		t.Fatalf("expected bad --direction to be refused")
+	}
+	if len(stub.requests) != 0 {
+		t.Fatalf("bad flags made requests: %v", stub.requests)
+	}
+}
+
+func TestSubscribeListPutRemoveAndUnsubscribe(t *testing.T) {
+	stub := &graphSubStub{}
+	ts := httptest.NewServer(stub.handler(t))
+	defer ts.Close()
+	var stdout, stderr bytes.Buffer
+	base := []string{"--url", ts.URL, "--token", "tok"}
+
+	if rc := Run(append([]string{"subscribe", "TILLR-1", "--project", "alpha", "--on", "started, fulfilled"}, base...), strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("subscribe rc=%d stderr=%q", rc, stderr.String())
+	}
+	if len(stub.bodies) != 1 || !strings.Contains(stub.bodies[0], `"project":"alpha"`) || !strings.Contains(stub.bodies[0], `"started","fulfilled"`) {
+		t.Fatalf("subscribe body = %v", stub.bodies)
+	}
+	stdout.Reset()
+	if rc := Run(append([]string{"subscribe", "TILLR-1", "--list"}, base...), strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("list rc=%d stderr=%q", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "alpha") || !strings.Contains(stdout.String(), "started") {
+		t.Fatalf("list output = %q", stdout.String())
+	}
+	stdout.Reset()
+	if rc := Run(append([]string{"unsubscribe", "TILLR-1", "--project", "alpha", "--json"}, base...), strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("unsubscribe rc=%d stderr=%q", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"removed": true`) {
+		t.Fatalf("unsubscribe --json = %q", stdout.String())
+	}
+	if got := stub.requests[len(stub.requests)-1]; got != "DELETE /v1/tickets/TILLR-1/subscriptions?project=alpha" {
+		t.Fatalf("unsubscribe request = %q", got)
+	}
+}
+
+func TestSubscribeRefusesMissingOnBeforeRequest(t *testing.T) {
+	stub := &graphSubStub{}
+	ts := httptest.NewServer(stub.handler(t))
+	defer ts.Close()
+	var stdout, stderr bytes.Buffer
+	if rc := Run([]string{"subscribe", "TILLR-1", "--project", "alpha", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr); rc == 0 {
+		t.Fatalf("expected missing --on to be refused")
+	}
+	if len(stub.requests) != 0 {
+		t.Fatalf("missing --on made requests: %v", stub.requests)
+	}
+}
+
+func TestSubscribeVersionSkewNeverFallsBack(t *testing.T) {
+	stub := &graphSubStub{skew: true}
+	ts := httptest.NewServer(stub.handler(t))
+	defer ts.Close()
+	base := []string{"--url", ts.URL, "--token", "tok"}
+	cases := [][]string{
+		append([]string{"graph", "TILLR-1"}, base...),
+		append([]string{"subscribe", "TILLR-1", "--project", "alpha", "--on", "all"}, base...),
+		append([]string{"subscribe", "TILLR-1", "--list"}, base...),
+		append([]string{"unsubscribe", "TILLR-1", "--project", "alpha"}, base...),
+	}
+	for _, args := range cases {
+		var stdout, stderr bytes.Buffer
+		if rc := Run(args, strings.NewReader(""), &stdout, &stderr); rc == 0 {
+			t.Fatalf("%v: expected version-skew failure", args[0])
+		}
+		if !strings.Contains(stderr.String(), "version skew") {
+			t.Fatalf("%v: stderr = %q", args[0], stderr.String())
+		}
+	}
+	for _, req := range stub.requests {
+		if !strings.Contains(req, "/graph") && !strings.Contains(req, "/subscriptions") {
+			t.Fatalf("skew fell back to %q", req)
+		}
+	}
+	if len(stub.requests) != len(cases) {
+		t.Fatalf("requests = %v, want one per case", stub.requests)
+	}
+}
+
+func TestGraphAndSubscribeRegistryAndUsage(t *testing.T) {
+	for _, name := range []string{"graph", "subscribe", "unsubscribe"} {
+		found := false
+		for _, c := range commandRegistry {
+			if c.Name == name {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%q missing from commandRegistry", name)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	if rc := Run([]string{"help"}, strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("help rc=%d", rc)
+	}
+	for _, name := range []string{"graph", "subscribe", "unsubscribe"} {
+		if !strings.Contains(stdout.String(), "  "+name+" ") {
+			t.Fatalf("%q missing from usage", name)
+		}
+	}
+}
+
+// TestSubscriptionTextUsesServerResolvedProject covers a request whose project the server defaulted
+// from scope: the text confirmation must name the project the response returned.
+func TestSubscriptionTextUsesServerResolvedProject(t *testing.T) {
+	var put strings.Builder
+	if err := renderSubscriptionResult(&put, "subscribe", "TILLR-1", "", map[string]any{
+		"subscription": map[string]any{"project": "scoped"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := put.String(); got != "subscribed scoped to TILLR-1\n" {
+		t.Fatalf("subscribe text = %q, want the server-resolved project", got)
+	}
+	var del strings.Builder
+	if err := renderSubscriptionResult(&del, "remove", "TILLR-1", "alpha", map[string]any{
+		"project": "scoped", "removed": true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := del.String(); got != "unsubscribed scoped from TILLR-1\n" {
+		t.Fatalf("remove text = %q, want the server-resolved project", got)
+	}
+}
