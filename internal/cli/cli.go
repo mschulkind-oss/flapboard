@@ -1467,6 +1467,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	severity := fs.String("severity", "", "optional impact severity (papercut|minor|major|blocker)")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	force := fs.Bool("force", false, "skip automatic pre-file duplicate/project check")
+	requestType := fs.String("request", "", "file a human request of type decision|approval (POST /v1/requests; managed project only)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	var labels, topics, dependsOn, ctxPairs stringSlice
 	fs.Var(&labels, "label", "label (repeatable)")
@@ -1496,6 +1497,24 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*project) != "" && sidingSource != "" {
 		return errors.New("cannot pass both --project and --siding/--external")
 	}
+	requestSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "request" {
+			requestSet = true
+		}
+	})
+	reqType := strings.TrimSpace(*requestType)
+	if requestSet && reqType == "" {
+		return errors.New("--request requires a type: decision|approval")
+	}
+	if reqType != "" {
+		if err := model.ValidateRequestType(reqType); err != nil {
+			return err
+		}
+		if sidingSource != "" {
+			return errors.New("--request cannot be combined with --siding/--external: requests belong to a managed project")
+		}
+	}
 
 	var bodyText string
 	var err error
@@ -1518,7 +1537,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	targetProject := strings.TrimSpace(*project)
 	extSource := sidingSource
-	if !*force && strings.TrimSpace(*idemKey) == "" && strings.TrimSpace(*title) != "" {
+	if reqType == "" && !*force && strings.TrimSpace(*idemKey) == "" && strings.TrimSpace(*title) != "" {
 		if err := preflightFileCheck(c, targetProject, extSource, *title, stderr); err != nil {
 			return err
 		}
@@ -1545,8 +1564,16 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			payload["repo"] = r
 		}
 	}
+	route := "/v1/tickets"
+	if reqType != "" {
+		payload["type"] = reqType
+		route = "/v1/requests"
+	}
 	var out map[string]any
-	if err := c.doJSON(http.MethodPost, "/v1/tickets", payload, *idemKey, &out); err != nil {
+	if err := c.doJSON(http.MethodPost, route, payload, *idemKey, &out); err != nil {
+		if reqType != "" {
+			return dedicatedRouteSkewError(err, "POST "+route)
+		}
 		return err
 	}
 	if !*asJSON && strings.TrimSpace(*slug) != "" {
@@ -1562,6 +1589,27 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	_, _ = fmt.Fprintln(stdout, out["display_id"])
 	return nil
+}
+
+// requestSummary renders a request's type and derived latest outcome, e.g. "approval, latest: granted".
+func requestSummary(t model.Ticket) string {
+	if t.Request == nil {
+		return ""
+	}
+	if t.Request.LatestOutcome == "" {
+		return t.Request.Type + ", no response yet"
+	}
+	return t.Request.Type + ", latest: " + t.Request.LatestOutcome
+}
+
+// dedicatedRouteSkewError maps a plain 404 (no error code) from a dedicated request route to a
+// version-skew error. The ordinary routes are never tried as a fallback.
+func dedicatedRouteSkewError(err error, route string) error {
+	var se *httpStatusError
+	if errors.As(err, &se) && se.statusCode == http.StatusNotFound && se.code == "" {
+		return fmt.Errorf("%s returned 404 (client/server version skew): upgrade the flapboard hub server to a release that supports human requests; nothing was written", route)
+	}
+	return err
 }
 
 func cmdFeedback(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -1854,12 +1902,41 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	noWatch := fs.Bool("no-watch", false, "do not auto-add actor to ticket watchers")
 	public := fs.Bool("public", false, "queue a public reply on a GitHub-sourced ticket (requires Web UI approval)")
 	closeIssue := fs.Bool("close-issue", false, "propose closing the linked GitHub issue when this public draft is approved")
+	responseOutcome := fs.String("response", "", "record a response to a human request: answered|granted|refused|changes_requested (POST /v1/tickets/{id}/responses; needs --respondent)")
+	respondent := fs.String("respondent", "", "who answered, as free text (required with --response)")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
 	closeIssueSet := false
+	responseSet, respondentSet := false, false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "response":
+			responseSet = true
+		case "respondent":
+			respondentSet = true
+		}
+	})
+	respOutcome := strings.TrimSpace(*responseOutcome)
+	respondentName := strings.TrimSpace(*respondent)
+	if responseSet && respOutcome == "" {
+		return errors.New("--response requires an outcome: answered|granted|refused|changes_requested")
+	}
+	if respondentSet && respondentName == "" {
+		return errors.New("--respondent must not be empty")
+	}
+	if respOutcome != "" {
+		if respondentName == "" {
+			return errors.New("--response requires --respondent")
+		}
+		if *editCID != "" || *public || *closeIssue {
+			return errors.New("--response cannot be combined with --edit, --public or --close-issue")
+		}
+	} else if respondentName != "" {
+		return errors.New("--respondent requires --response")
+	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "close-issue" {
 			closeIssueSet = true
@@ -1920,6 +1997,27 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	}
 	if *closeIssue {
 		payload["close_issue"] = true
+	}
+	if respOutcome != "" {
+		payload["outcome"] = respOutcome
+		payload["respondent"] = respondentName
+	}
+	if respOutcome != "" {
+		route := "/v1/tickets/" + url.PathEscape(id) + "/responses"
+		var out model.Comment
+		if err := c.doJSON(http.MethodPost, route, payload, *idemKey, &out); err != nil {
+			return dedicatedRouteSkewError(err, "POST "+route)
+		}
+		if *asJSON {
+			return writeIndentedJSON(stdout, out)
+		}
+		// Confirm from the response the hub returned: an idempotent replay keeps the original answer.
+		gotOutcome, gotRespondent := respOutcome, respondentName
+		if out.Response != nil {
+			gotOutcome, gotRespondent = out.Response.Outcome, out.Response.Respondent
+		}
+		_, _ = fmt.Fprintf(stdout, "response %s recorded on %s (%s by %s)\n", out.ID, out.TicketID, gotOutcome, gotRespondent)
+		return nil
 	}
 	var out model.Comment
 	if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/comments", payload, *idemKey, &out); err != nil {
@@ -2381,6 +2479,9 @@ func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComment
 		_, _ = fmt.Fprintln(stdout, line)
 	}
 	_, _ = fmt.Fprintf(stdout, "Title:    %s\n", detail.Title)
+	if detail.Request != nil {
+		_, _ = fmt.Fprintf(stdout, "Request:  %s\n", requestSummary(detail.Ticket))
+	}
 	_, _ = fmt.Fprintf(stdout, "Project:  %s\n", detail.Project)
 	_, _ = fmt.Fprintf(stdout, "Reporter: %s\n", detail.Reporter)
 	if len(detail.Watchers) > 0 {
@@ -2452,6 +2553,9 @@ func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComment
 				}
 				if cm.SourceRef != "" {
 					badge += " (ref: " + cm.SourceRef + ")"
+				}
+				if cm.Response != nil {
+					badge += fmt.Sprintf(" [response: %s by %s]", cm.Response.Outcome, cm.Response.Respondent)
 				}
 				_, _ = fmt.Fprintf(stdout, "\n%s[%s] %s (%s)%s:\n", prefix, cm.ID, cm.Author, cm.CreatedAt.UTC().Format(time.RFC3339), badge)
 				bodyIndent := indent + "  "
@@ -2639,6 +2743,9 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 		title := tk.Title
 		if badge := compactProvenanceBadge(tk.Ticket); badge != "" {
 			title += " " + badge
+		}
+		if tk.Request != nil {
+			title += " [request: " + requestSummary(tk.Ticket) + "]"
 		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", tk.DisplayID, tk.Status, tk.Kind, title)
 	}

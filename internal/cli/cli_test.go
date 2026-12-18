@@ -5461,3 +5461,305 @@ func TestDoctorHealth401HintMentionsProxyAuth(t *testing.T) {
 		t.Fatalf("health 401 hint must mention proxy/caller-token auth and FLAPBOARD_TOKEN: %q", hint)
 	}
 }
+
+// requestSkewStub answers like an older daemon: every dedicated request route is a plain 404.
+// It records every ordinary-route write (create or comment) so tests can prove none was sent.
+func requestSkewStub(t *testing.T, ordinaryWrites *[]string, mu *sync.Mutex) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ordinary := r.URL.Path == "/v1/tickets" || (strings.HasPrefix(r.URL.Path, "/v1/tickets/") && strings.HasSuffix(r.URL.Path, "/comments"))
+		if r.Method != http.MethodGet && ordinary {
+			mu.Lock()
+			*ordinaryWrites = append(*ordinaryWrites, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+		}
+		http.NotFound(w, r)
+	}))
+}
+
+func TestFileRequestVersionSkewOnOlderDaemon(t *testing.T) {
+	var mu sync.Mutex
+	var writes []string
+	ts := requestSkewStub(t, &writes, &mu)
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	rc := Run([]string{"file", "--project", "tillr", "--title", "Approve release", "--request", "approval", "--url", ts.URL, "--token", "tok", "--as", "project:tillr/agent", "--force"}, strings.NewReader(""), &stdout, &stderr)
+	if rc == 0 {
+		t.Fatalf("expected failure against older daemon, stdout=%q", stdout.String())
+	}
+	msg := stderr.String()
+	if !strings.Contains(msg, "version skew") || !strings.Contains(msg, "upgrade") {
+		t.Fatalf("expected version-skew upgrade hint, got %q", msg)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(writes) != 0 {
+		t.Fatalf("expected no ordinary-route writes, got %v", writes)
+	}
+}
+
+func TestCommentResponseVersionSkewOnOlderDaemon(t *testing.T) {
+	var mu sync.Mutex
+	var writes []string
+	ts := requestSkewStub(t, &writes, &mu)
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	rc := Run([]string{"comment", "TILLR-1", "--body", "granted", "--response", "granted", "--respondent", "matt", "--url", ts.URL, "--token", "tok", "--as", "project:tillr/agent"}, strings.NewReader(""), &stdout, &stderr)
+	if rc == 0 {
+		t.Fatalf("expected failure against older daemon, stdout=%q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "version skew") || !strings.Contains(stderr.String(), "upgrade") {
+		t.Fatalf("expected version-skew upgrade hint, got %q", stderr.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(writes) != 0 {
+		t.Fatalf("expected no ordinary-route writes, got %v", writes)
+	}
+}
+
+func TestCommentResponseRequiresRespondentBeforeAnyRequest(t *testing.T) {
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	rc := Run([]string{"comment", "TILLR-1", "--body", "ok", "--response", "granted", "--url", ts.URL, "--token", "tok", "--as", "project:tillr/agent"}, strings.NewReader(""), &stdout, &stderr)
+	if rc == 0 || !strings.Contains(stderr.String(), "--respondent") {
+		t.Fatalf("expected --respondent refusal, rc=%d stderr=%q", rc, stderr.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected no request before refusal, got %d", hits.Load())
+	}
+}
+
+func TestRequestMarkedInListShowAndJSON(t *testing.T) {
+	const ticket = `{"id":"TILLR-1","display_id":"TILLR-1-approve","project":"tillr","title":"Approve release","status":"open","kind":"task","priority":"normal","reporter":"project:tillr/agent","created_at":"2026-12-18T10:00:00Z","updated_at":"2026-12-18T10:00:00Z",` +
+		`"request":{"type":"approval","requester":"participant:qa-bot","filed_at":"2026-12-18T10:00:00Z","latest_outcome":"granted"},` +
+		`"comments":[{"id":"c1","ticket_id":"TILLR-1","author":"matt","body":"ok","created_at":"2026-12-18T11:00:00Z","response":{"outcome":"granted","respondent":"matt","recorder":"participant:qa-bot"}}]}`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/tickets":
+			_, _ = fmt.Fprintf(w, `{"tickets":[%s]}`, ticket)
+		case r.URL.Path == "/v1/tickets/TILLR-1":
+			_, _ = w.Write([]byte(ticket))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	var stdout, stderr bytes.Buffer
+	if rc := Run([]string{"list", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("list failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "[request: approval, latest: granted]") {
+		t.Fatalf("list should mark the request type, got: %q stderr=%s", stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if rc := Run([]string{"show", "TILLR-1", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("show failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Request:  approval, latest: granted") {
+		t.Fatalf("show should print the request type and latest outcome, got:\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "[response: granted by matt]") {
+		t.Fatalf("show should print the response outcome and respondent, got:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if rc := Run([]string{"show", "TILLR-1", "--json", "--url", ts.URL, "--token", "tok"}, strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("show --json failed: %s", stderr.String())
+	}
+	var got struct {
+		Request  *model.HumanRequest `json:"request"`
+		Comments []model.Comment     `json:"comments"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("show --json not JSON: %v\n%s", err, stdout.String())
+	}
+	if got.Request == nil || got.Request.LatestOutcome != "granted" {
+		t.Fatalf("--json should carry the request block, got %+v", got.Request)
+	}
+	if len(got.Comments) != 1 || got.Comments[0].Response == nil || got.Comments[0].Response.Respondent != "matt" {
+		t.Fatalf("--json should carry the response block, got %+v", got.Comments)
+	}
+}
+
+func TestExplicitEmptyRequestAndResponseFlagsRefusedBeforeAnyRequest(t *testing.T) {
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"file empty request", []string{"file", "--project", "tillr", "--title", "x", "--request=", "--force"}, "--request"},
+		{"file whitespace request", []string{"file", "--project", "tillr", "--title", "x", "--request", "  ", "--force"}, "--request"},
+		{"comment empty response", []string{"comment", "TILLR-1", "--body", "ok", "--response=", "--respondent", "matt"}, "--response"},
+		{"comment whitespace response", []string{"comment", "TILLR-1", "--body", "ok", "--response", " ", "--respondent", "matt"}, "--response"},
+		{"comment empty respondent", []string{"comment", "TILLR-1", "--body", "ok", "--response", "granted", "--respondent="}, "--respondent"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append(append([]string{}, tc.args...), "--url", ts.URL, "--token", "tok", "--as", "project:tillr/agent")
+			var stdout, stderr bytes.Buffer
+			rc := Run(args, strings.NewReader(""), &stdout, &stderr)
+			if rc == 0 || !strings.Contains(stderr.String(), tc.want) {
+				t.Fatalf("rc=%d stderr=%q, want refusal mentioning %q", rc, stderr.String(), tc.want)
+			}
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected no HTTP request, got %d", hits.Load())
+	}
+}
+
+// requestDaemonStub is a small stateful stand-in for a current daemon's dedicated request routes.
+// It keeps filed requests and recorded responses so a CLI round trip can be checked end to end.
+type requestDaemonStub struct {
+	mu        sync.Mutex
+	tickets   []map[string]any
+	comments  map[string][]map[string]any
+	idemReply map[string]map[string]any
+}
+
+func (d *requestDaemonStub) handler(t *testing.T) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		var body map[string]any
+		if r.Body != nil && r.Method == http.MethodPost {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/requests":
+			id := fmt.Sprintf("TILLR-%d", len(d.tickets)+1)
+			tk := map[string]any{"id": id, "display_id": id + "-approve", "project": body["project"], "title": body["title"],
+				"status": "open", "kind": "task", "priority": "normal", "reporter": "project:tillr/agent",
+				"created_at": "2026-12-18T10:00:00Z", "updated_at": "2026-12-18T10:00:00Z",
+				"request": map[string]any{"type": body["type"], "requester": "participant:qa-bot", "filed_at": "2026-12-18T10:00:00Z"}}
+			d.tickets = append(d.tickets, tk)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(tk)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tickets":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tickets": d.tickets})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/tickets/") && strings.HasSuffix(r.URL.Path, "/responses"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/tickets/"), "/responses")
+			key := r.Header.Get("Idempotency-Key")
+			if key != "" {
+				if prev, ok := d.idemReply[key]; ok {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(prev)
+					return
+				}
+			}
+			outcome, _ := body["outcome"].(string)
+			c := map[string]any{"id": fmt.Sprintf("c%d", len(d.comments[id])+1), "ticket_id": id, "author": "matt",
+				"body": body["body"], "created_at": "2026-12-18T11:00:00Z",
+				"response": map[string]any{"outcome": outcome, "respondent": body["respondent"], "recorder": "participant:qa-bot"}}
+			d.comments[id] = append(d.comments[id], c)
+			for _, tk := range d.tickets {
+				if tk["id"] == id {
+					tk["request"].(map[string]any)["latest_outcome"] = outcome
+				}
+			}
+			if key != "" {
+				d.idemReply[key] = c
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(c)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/tickets/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/tickets/")
+			for _, tk := range d.tickets {
+				if tk["id"] == id {
+					comments := d.comments[id]
+					if comments == nil {
+						comments = []map[string]any{}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "display_id": tk["display_id"], "project": tk["project"],
+						"title": tk["title"], "status": "open", "kind": "task", "priority": "normal", "reporter": "project:tillr/agent",
+						"created_at": tk["created_at"], "updated_at": tk["updated_at"], "request": tk["request"], "comments": comments})
+					return
+				}
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+func TestRequestFileAnswerRoundTripAgainstCurrentDaemon(t *testing.T) {
+	d := &requestDaemonStub{comments: map[string][]map[string]any{}, idemReply: map[string]map[string]any{}}
+	ts := httptest.NewServer(d.handler(t))
+	defer ts.Close()
+	common := []string{"--url", ts.URL, "--token", "tok"}
+
+	var stdout, stderr bytes.Buffer
+	if rc := Run(append([]string{"file", "--project", "tillr", "--title", "Approve release", "--request", "approval", "--force", "--as", "project:tillr/agent"}, common...), strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("file --request failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := Run(append([]string{"list", "--project", "tillr"}, common...), strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("list failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Approve release") || !strings.Contains(stdout.String(), "[request: approval, no response yet]") {
+		t.Fatalf("request should appear in the project queue marked with its type, got:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if rc := Run(append([]string{"comment", "TILLR-1", "--body", "ship it", "--response", "granted", "--respondent", "matt", "--idempotency-key", "k1", "--as", "project:tillr/agent"}, common...), strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("comment --response failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "granted by matt") {
+		t.Fatalf("expected confirmation of the recorded answer, got %q", stdout.String())
+	}
+
+	// Replaying the same idempotency key with a different outcome returns the original answer; the
+	// confirmation must report what the hub recorded, not what this caller submitted.
+	stdout.Reset()
+	stderr.Reset()
+	if rc := Run(append([]string{"comment", "TILLR-1", "--body", "no", "--response", "refused", "--respondent", "other", "--idempotency-key", "k1", "--as", "project:tillr/agent"}, common...), strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("replayed comment --response failed: %s", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "refused") || !strings.Contains(stdout.String(), "granted by matt") {
+		t.Fatalf("replay must report the original recorded answer, got %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if rc := Run(append([]string{"show", "TILLR-1", "--json"}, common...), strings.NewReader(""), &stdout, &stderr); rc != 0 {
+		t.Fatalf("show --json failed: %s", stderr.String())
+	}
+	var got struct {
+		Request  *model.HumanRequest `json:"request"`
+		Comments []model.Comment     `json:"comments"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("show --json not JSON: %v\n%s", err, stdout.String())
+	}
+	if got.Request == nil || got.Request.LatestOutcome != "granted" {
+		t.Fatalf("read-back should carry latest_outcome granted, got %+v", got.Request)
+	}
+	if len(got.Comments) != 1 || got.Comments[0].Response == nil || got.Comments[0].Response.Outcome != "granted" {
+		t.Fatalf("read-back should carry the recorded response, got %+v", got.Comments)
+	}
+}
