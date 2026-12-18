@@ -2850,6 +2850,34 @@ func TestListAttentionLifecycleTransitionExactEventTime(t *testing.T) {
 	}
 }
 
+// TestListAttentionQuarantinedTransitionNotCaughtUpAfterAdmission: a status change recorded while the ticket was
+// quarantined is rejected by live delivery (EventFilter.Matches), so admitting the ticket later must not surface it.
+func TestListAttentionQuarantinedTransitionNotCaughtUpAfterAdmission(t *testing.T) {
+	idx := tgSubIdx(t)
+	tk := tgDepTicket("A-1", nil, nil, nil)
+	tk.LifecycleState = model.LifecycleQuarantined
+	tgUpsert(t, idx, tk, model.Event{})
+	if err := idx.UpsertLifecycleSubscription("A-1", model.LifecycleSubscription{Project: "gamma", Transitions: []string{"closed"}}); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	tk.Status = "closed"
+	ev := model.Event{Type: "ticket.status_changed", Project: "alpha", TicketID: "A-1", DisplayID: "A-1", Status: "closed", Kind: "task", Actor: "project:alpha",
+		Payload: map[string]any{"transitions": []string{"closed"}, "lifecycle_subscribers": []string{"gamma"}}}
+	tgUpsert(t, idx, tk, ev)
+	// Admit the ticket after the quarantined transition.
+	tk.LifecycleState = model.LifecycleAdmitted
+	tgUpsert(t, idx, tk, model.Event{})
+	items, err := idx.ListAttentionWithBlockerFilter([]string{"gamma"}, false, nil)
+	if err != nil {
+		t.Fatalf("ListAttentionWithBlockerFilter: %v", err)
+	}
+	for _, it := range items {
+		if it.TicketID == "A-1" && it.Reason == "lifecycle_transition" {
+			t.Fatalf("quarantined transition must not surface as lifecycle_transition after admission: %+v", items)
+		}
+	}
+}
+
 // TestLifecycleSubscribersForTransitionsSnapshot: returns sorted unique projects whose stored transitions match.
 func TestLifecycleSubscribersForTransitionsSnapshot(t *testing.T) {
 	idx := tgSubIdx(t)

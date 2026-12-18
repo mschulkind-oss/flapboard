@@ -4396,11 +4396,12 @@ type attnBlockerRow struct {
 
 // attnEvent is a lifecycle-relevant event loaded for attention evaluation.
 type attnEvent struct {
-	Seq     int64
-	Type    string
-	At      time.Time
-	Actor   string
-	Payload map[string]any
+	Seq            int64
+	Type           string
+	At             time.Time
+	Actor          string
+	LifecycleState string
+	Payload        map[string]any
 }
 
 // attentionWatermarkFor mirrors evaluateTicketAttention's watermark: max of P's filing, P's comments, and P's ack.
@@ -4657,7 +4658,7 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 		_ = sbRows.Close()
 
 		eRows, err := idx.db.Query(`
-			SELECT ticket_id, seq, type, timestamp, actor, payload_json
+			SELECT ticket_id, seq, type, timestamp, actor, payload_json, lifecycle_state
 			FROM events
 			WHERE type IN ('ticket.status_changed', 'ticket.dependency_unfulfilled', 'comment.created') AND ticket_id IN (`+placeholders(len(chunk))+`)
 			ORDER BY seq ASC`, stringArgs(chunk)...)
@@ -4665,14 +4666,14 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 			return zero, fmt.Errorf("list attention events: %w", err)
 		}
 		for eRows.Next() {
-			var tid, typ, ts, actor string
+			var tid, typ, ts, actor, lifecycleState string
 			var seq int64
 			var payloadJSON sql.NullString
-			if err := eRows.Scan(&tid, &seq, &typ, &ts, &actor, &payloadJSON); err != nil {
+			if err := eRows.Scan(&tid, &seq, &typ, &ts, &actor, &payloadJSON, &lifecycleState); err != nil {
 				_ = eRows.Close()
 				return zero, err
 			}
-			ev := attnEvent{Seq: seq, Type: typ, Actor: actor}
+			ev := attnEvent{Seq: seq, Type: typ, Actor: actor, LifecycleState: lifecycleState}
 			ev.At, _ = time.Parse(time.RFC3339, ts)
 			if payloadJSON.Valid && payloadJSON.String != "" {
 				_ = json.Unmarshal([]byte(payloadJSON.String), &ev.Payload)
@@ -4831,6 +4832,10 @@ func lifecycleAttention(t model.Ticket, p string, sub model.LifecycleSubscriptio
 	for i := range events {
 		ev := &events[i]
 		if ev.Type != "ticket.status_changed" || !ev.At.After(wm) {
+			continue
+		}
+		// Live delivery rejects quarantined events (EventFilter.Matches); catch-up must agree.
+		if ev.LifecycleState == model.LifecycleQuarantined {
 			continue
 		}
 		if model.CanonicalProject(ev.Actor) == p {
