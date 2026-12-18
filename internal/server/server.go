@@ -489,7 +489,13 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeErrorHint(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token", "set FLAPBOARD_TOKEN_FILE to a valid token (check with: flapboard doctor --client), or ask the hub owner for a token")
 			return
 		}
-		if len(tok.Projects) > 0 || len(tok.Bindings) > 0 {
+		if config.IsProxyKind(tok.Kind) {
+			ts, ok := s.enforceProxyScope(w, r, tok)
+			if !ok {
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), tokenScopeKey, ts))
+		} else if len(tok.Projects) > 0 || len(tok.Bindings) > 0 {
 			ts, ok := s.enforceTokenScope(w, r, tok)
 			if !ok {
 				return
@@ -576,6 +582,62 @@ func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, tok c
 	}, true
 }
 
+// proxyIdentity validates the workspace identity a kind: proxy token asserts in
+// X-Caller-Project, and the X-Actor sent with it. It returns the lowercase slug, or a
+// refusal code and message. Any valid slug is accepted, adopted or not; the token's
+// optional project/projects list caps which slugs may be asserted. A sent X-Actor must
+// canonicalize to project:<caller> (PX-D3).
+func proxyIdentity(r *http.Request, tok config.ResolvedToken) (caller, code, msg string) {
+	raw := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Caller-Project")))
+	if raw == "" {
+		return "", "caller_project_required", "X-Caller-Project header is required on proxy tokens"
+	}
+	if err := model.ValidateProjectSlug(raw); err != nil {
+		return "", "invalid_caller_project", fmt.Sprintf("X-Caller-Project %q is not a valid project slug", raw)
+	}
+	if len(tok.Projects) > 0 && !slices.Contains(tok.Projects, raw) {
+		return "", "caller_project_out_of_scope", fmt.Sprintf("X-Caller-Project %q is outside the proxy token's allowed project(s): %s", raw, strings.Join(tok.Projects, ", "))
+	}
+	if len(r.Header.Values("X-Actor")) > 0 && model.CanonicalProject(r.Header.Get("X-Actor")) != raw {
+		return "", "project_out_of_scope", fmt.Sprintf("actor %q does not match X-Caller-Project %q", r.Header.Get("X-Actor"), raw)
+	}
+	return raw, "", ""
+}
+
+// proxyCaller returns the validated X-Caller-Project of a kind: proxy token, or "" for
+// any other token or a refused identity.
+func proxyCaller(r *http.Request, tok config.ResolvedToken) string {
+	if !config.IsProxyKind(tok.Kind) {
+		return ""
+	}
+	caller, code, _ := proxyIdentity(r, tok)
+	if code != "" {
+		return ""
+	}
+	return caller
+}
+
+// enforceProxyScope refuses a kind: proxy request without a valid X-Caller-Project and
+// sets its identity. An omitted X-Actor becomes project:<caller>/agent; a sent X-Actor
+// must canonicalize to project:<caller>. Unlike enforceTokenScope it does not bound the
+// request's reach: the proxy token has hub-level reach, and only a trusted
+// X-Scope-Project (under --trust-actor-header) confines it, as for every token.
+func (s *Server) enforceProxyScope(w http.ResponseWriter, r *http.Request, tok config.ResolvedToken) (tokenScope, bool) {
+	caller, code, msg := proxyIdentity(r, tok)
+	if code != "" {
+		writeErrorHint(w, http.StatusForbidden, code, msg, "send X-Caller-Project with the workspace slug this request acts for, or ask the hub owner to widen the proxy token's projects")
+		return tokenScope{}, false
+	}
+	if len(r.Header.Values("X-Actor")) == 0 {
+		r.Header.Set("X-Actor", "project:"+caller+"/agent")
+	}
+	effectiveScope := ""
+	if s.opts.TrustActorHeader {
+		effectiveScope = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Scope-Project")))
+	}
+	return tokenScope{scopeProject: effectiveScope}, true
+}
+
 func (s *Server) webAuthEnabled() bool {
 	if s.hub == nil {
 		return false
@@ -600,14 +662,21 @@ func (s *Server) isWebAuthenticated(r *http.Request) bool {
 	if s.hasValidHumanSession(r) {
 		return true
 	}
+	// A kind: proxy token authenticates a web request only with a valid X-Caller-Project
+	// and matching X-Actor (the same rule as the API). A proxy token in a login cookie
+	// never authenticates: a cookie cannot carry the workspace identity.
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-		if config.MatchToken(tok, s.tokenValues) {
-			return true
+		if tok, ok := config.MatchTokenScope(strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")), s.tokens); ok {
+			if !config.IsProxyKind(tok.Kind) {
+				return true
+			}
+			if _, code, _ := proxyIdentity(r, tok); code == "" {
+				return true
+			}
 		}
 	}
 	if c, err := r.Cookie(s.webAuthCookieName()); err == nil {
-		if config.MatchToken(strings.TrimSpace(c.Value), s.tokenValues) {
+		if tok, ok := config.MatchTokenScope(strings.TrimSpace(c.Value), s.tokens); ok && !config.IsProxyKind(tok.Kind) {
 			return true
 		}
 	}
@@ -640,8 +709,31 @@ func sanitizeNextPath(next string) string {
 	return next
 }
 
+// refuseProxyWebRequest answers 403 when a web request's bearer is a kind: proxy token whose
+// X-Caller-Project or X-Actor is refused. It returns true when it wrote the response. Other
+// bearers, and proxy bearers with a valid identity, return false.
+func (s *Server) refuseProxyWebRequest(w http.ResponseWriter, r *http.Request) bool {
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return false
+	}
+	tok, ok := config.MatchTokenScope(strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")), s.tokens)
+	if !ok || !config.IsProxyKind(tok.Kind) {
+		return false
+	}
+	_, code, msg := proxyIdentity(r, tok)
+	if code == "" {
+		return false
+	}
+	writeErrorHint(w, http.StatusForbidden, code, msg, "send X-Caller-Project with the workspace slug this request acts for, and a matching X-Actor or none")
+	return true
+}
+
 func (s *Server) requireWebAuth(next http.Handler, isSSE bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.refuseProxyWebRequest(w, r) {
+			return
+		}
 		if s.isWebAuthenticated(r) {
 			next.ServeHTTP(w, r)
 			return
@@ -694,6 +786,16 @@ func (s *Server) handleWebLoginPost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.renderWebLogin(w, http.StatusUnauthorized, nextPath, "Invalid token.")
+		return
+	}
+
+	if tok, ok := config.MatchTokenScope(token, s.tokens); ok && config.IsProxyKind(tok.Kind) {
+		// A login cookie cannot carry X-Caller-Project, so a kind: proxy token never starts a web session.
+		if prefersJSON(r) || strings.Contains(ct, "application/json") {
+			writeErrorHint(w, http.StatusForbidden, "proxy_token_login_refused", "kind: proxy tokens cannot start a web session", "send the token as a bearer with X-Caller-Project on each request, or log in with a human token")
+			return
+		}
+		s.renderWebLogin(w, http.StatusForbidden, nextPath, "Proxy tokens cannot start a web session.")
 		return
 	}
 
@@ -1118,8 +1220,17 @@ func (s *Server) enforceCreateScope(w http.ResponseWriter, r *http.Request, req 
 			return false
 		}
 	}
-	_, ok := s.enforceActionPolicy(w, r, policy.ActionTicketFile, policy.Resource{Project: strings.ToLower(strings.TrimSpace(req.Project))})
+	_, ok := s.enforceActionPolicy(w, r, policy.ActionTicketFile, policy.Resource{Project: filingDestination(req.Project)})
 	return ok
+}
+
+// filingDestination names the project a create body files into: the hub files an omitted project
+// into the inbox holding queue, so policy must judge that project rather than an empty one.
+func filingDestination(project string) string {
+	if p := strings.ToLower(strings.TrimSpace(project)); p != "" {
+		return p
+	}
+	return model.InboxProject
 }
 
 // Reserved keys name records the server writes itself. Ordinary routes refuse them so request and

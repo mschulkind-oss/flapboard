@@ -536,6 +536,15 @@ type TokenEntry struct {
 	ExternalIdentities []string `yaml:"external_identities,omitempty"`
 }
 
+// TokenKindProxy marks the host proxy token (yolo-jail). Its requests must carry the
+// workspace identity in X-Caller-Project; see docs/design/per-token-proxy-scope.md.
+const TokenKindProxy = "proxy"
+
+// IsProxyKind reports whether a token kind is TokenKindProxy.
+func IsProxyKind(kind string) bool {
+	return strings.EqualFold(strings.TrimSpace(kind), TokenKindProxy)
+}
+
 // Scoped reports whether the token entry sets project, projects, or bindings.
 func (e TokenEntry) Scoped() bool {
 	return strings.TrimSpace(e.Project) != "" || len(e.Projects) > 0 || len(e.Bindings) > 0
@@ -635,6 +644,12 @@ func (c *Config) ValidateTokens() error {
 		}
 	}
 	for _, e := range c.Tokens {
+		if IsProxyKind(e.Kind) {
+			if err := validateProxyToken(e); err != nil {
+				return err
+			}
+			continue
+		}
 		if len(e.Bindings) > 0 {
 			if strings.TrimSpace(e.Name) == "" {
 				return fmt.Errorf("token with bindings must have a non-empty name")
@@ -661,6 +676,22 @@ func (c *Config) ValidateTokens() error {
 			if err := c.ValidateProject(p); err != nil {
 				return fmt.Errorf("token %q: %w", e.Name, err)
 			}
+		}
+	}
+	return nil
+}
+
+// validateProxyToken checks a kind: proxy entry. Its optional project/projects list
+// caps which workspace identities the proxy may assert; it is slug-checked only, so
+// any valid slug is allowed without allow_projects. jail, bindings, and
+// allow_cross_project_file select a different principal or scope and are refused.
+func validateProxyToken(e TokenEntry) error {
+	if strings.TrimSpace(e.Jail) != "" || len(e.Bindings) > 0 || e.AllowCrossProjectFile {
+		return fmt.Errorf("token %q: kind %q cannot be combined with jail, bindings, or allow_cross_project_file", e.Name, TokenKindProxy)
+	}
+	for _, p := range e.legacyProjects() {
+		if err := model.ValidateProjectSlug(p); err != nil {
+			return fmt.Errorf("token %q: %w", e.Name, err)
 		}
 	}
 	return nil

@@ -137,7 +137,11 @@ func TestFlapboardLoopholeTOML(t *testing.T) {
 		t.Fatalf("[http_proxy] must not define headers (cross-workspace ticketing must stay unrestricted)")
 	}
 	if _, hasInject := hp["inject_headers"]; hasInject {
-		t.Fatalf("[http_proxy] must not define inject_headers (cross-workspace ticketing must stay unrestricted)")
+		t.Fatalf("[http_proxy] must not define inject_headers; use the [http_proxy.inject_headers] subtable")
+	}
+	wantInject := map[string]any{"X-Caller-Project": "{workspace_name}", "X-Actor": "project:{workspace_name}/agent"}
+	if got := doc.tables["http_proxy.inject_headers"]; !reflect.DeepEqual(got, wantInject) {
+		t.Errorf("[http_proxy.inject_headers] = %v, want %v (identity only; cross-workspace ticketing must stay unrestricted)", got, wantInject)
 	}
 }
 

@@ -77,6 +77,9 @@ type Principal struct {
 	Jail         string        `json:"jail,omitempty"`
 	TokenName    string        `json:"token_name,omitempty"`
 	IsHuman      bool          `json:"is_human"`
+	// Proxy is true for a kind: proxy token's caller identity (X-Caller-Project). It
+	// has hub-level reach, and policy rules still narrow it.
+	Proxy bool `json:"proxy,omitempty"`
 	// Bindings are approved (project, role) pairs; each pair is evaluated independently.
 	Bindings []model.ProjectBinding `json:"bindings,omitempty"`
 	// DefectVerifier and ExternalIdentities come from the token entry and gate defect verification.
@@ -120,6 +123,26 @@ func PrincipalFromToken(tok config.ResolvedToken, trustedScopeProject string) Pr
 	p := principalFromToken(tok, trustedScopeProject)
 	p.DefectVerifier = tok.DefectVerifier
 	p.ExternalIdentities = slices.Clone(tok.ExternalIdentities)
+	return p
+}
+
+// PrincipalFromProxy derives the non-human principal for a kind: proxy token. caller is
+// the validated workspace slug from X-Caller-Project; the principal is project:<caller>
+// with hub-level reach. A trusted X-Scope-Project (trustedScopeProject) still confines it.
+func PrincipalFromProxy(tok config.ResolvedToken, caller, trustedScopeProject string) Principal {
+	p := Principal{
+		ID:                 "project:" + strings.ToLower(strings.TrimSpace(caller)),
+		Kind:               PrincipalProject,
+		TokenName:          strings.TrimSpace(tok.Name),
+		IsHuman:            false,
+		Proxy:              true,
+		DefectVerifier:     tok.DefectVerifier,
+		ExternalIdentities: slices.Clone(tok.ExternalIdentities),
+	}
+	if scope := strings.ToLower(strings.TrimSpace(trustedScopeProject)); scope != "" {
+		p.ScopeProject = scope
+		p.Projects = []string{scope}
+	}
 	return p
 }
 
@@ -1182,7 +1205,7 @@ func (e *Engine) principalBoundaries(p Principal) []string {
 }
 
 func isHubLevelPrincipal(p Principal) bool {
-	return (p.Kind == PrincipalHuman || p.Kind == PrincipalHub || p.Kind == PrincipalPoller) &&
+	return (p.Kind == PrincipalHuman || p.Kind == PrincipalHub || p.Kind == PrincipalPoller || (p.Kind == PrincipalProject && p.Proxy)) &&
 		p.ScopeProject == "" && len(p.Projects) == 0
 }
 

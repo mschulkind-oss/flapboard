@@ -57,6 +57,13 @@ func (s *Server) principalFromRequest(r *http.Request) policy.Principal {
 			if s.opts.TrustActorHeader {
 				trustedScope = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Scope-Project")))
 			}
+			if config.IsProxyKind(tok.Kind) {
+				caller := proxyCaller(r, tok)
+				if caller == "" {
+					return policy.AnonymousPrincipal()
+				}
+				return policy.PrincipalFromProxy(tok, caller, trustedScope)
+			}
 			return policy.PrincipalFromToken(tok, trustedScope)
 		}
 	}
@@ -263,7 +270,20 @@ func sanitizeRuleProjects(rules []policy.RuleSummary, gate *readGate) []policy.R
 // tokenReadContext derives the principal and explicit bound projects for a verified
 // bearer token (or login cookie token). A trusted X-Scope-Project may only narrow the
 // token's own projects; an out-of-token scope yields a deny-all context (empty non-nil bound).
-func tokenReadContext(tok config.ResolvedToken, trustedScope string) (policy.Principal, []string) {
+func tokenReadContext(tok config.ResolvedToken, trustedScope, caller string) (policy.Principal, []string) {
+	if config.IsProxyKind(tok.Kind) {
+		// A proxy token acts as the workspace named by X-Caller-Project with hub-level
+		// reach; a missing or invalid identity is anonymous. A trusted X-Scope-Project
+		// still confines reads, as it does for every token.
+		if caller == "" {
+			return policy.AnonymousPrincipal(), []string{}
+		}
+		p := policy.PrincipalFromProxy(tok, caller, trustedScope)
+		if trustedScope != "" {
+			return p, []string{trustedScope}
+		}
+		return p, nil
+	}
 	var tokBound []string
 	for _, p := range tok.Projects {
 		p = strings.ToLower(strings.TrimSpace(p))
@@ -291,7 +311,7 @@ func tokenReadContext(tok config.ResolvedToken, trustedScope string) (policy.Pri
 // are not evaluated here. On success or denial the audit slot records the participant and deciding binding.
 func (s *Server) enforceActionPolicy(w http.ResponseWriter, r *http.Request, action string, res policy.Resource) (policy.Decision, bool) {
 	p := s.principalFromRequest(r)
-	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant {
+	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant && !p.Proxy {
 		return policy.Decision{Allowed: true}, true
 	}
 	dec := s.policyEngine().Evaluate(r.Context(), policy.Request{Principal: p, Action: action, Resource: res})
@@ -320,7 +340,7 @@ func writeActionDenied(w http.ResponseWriter, p policy.Principal, action string,
 // writes the 403 for the first denial in source-then-destination order.
 func (s *Server) enforceTicketMovePolicy(w http.ResponseWriter, r *http.Request, ticketID, dest string) bool {
 	p := s.principalFromRequest(r)
-	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant {
+	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant && !p.Proxy {
 		return true
 	}
 	type sideCheck struct {
@@ -379,7 +399,7 @@ func (s *Server) apiReadContext(r *http.Request) (policy.Principal, []string) {
 		if strings.HasPrefix(auth, "Bearer ") {
 			token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 			if tok, ok := config.MatchTokenScope(token, s.tokens); ok {
-				return tokenReadContext(tok, trustedScope)
+				return tokenReadContext(tok, trustedScope, proxyCaller(r, tok))
 			}
 		}
 		return policy.AnonymousPrincipal(), nil
@@ -424,7 +444,7 @@ func (s *Server) webReadContext(r *http.Request) (policy.Principal, []string) {
 		if strings.HasPrefix(auth, "Bearer ") {
 			token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 			if tok, ok := config.MatchTokenScope(token, s.tokens); ok {
-				return tokenReadContext(tok, trustedScope)
+				return tokenReadContext(tok, trustedScope, proxyCaller(r, tok))
 			}
 		}
 		return policy.AnonymousPrincipal(), nil
@@ -433,7 +453,7 @@ func (s *Server) webReadContext(r *http.Request) (policy.Principal, []string) {
 	// 2. Valid login cookie carrying a configured token. A stale cookie falls through.
 	if c, err := r.Cookie(s.webAuthCookieName()); err == nil {
 		if tok, ok := config.MatchTokenScope(strings.TrimSpace(c.Value), s.tokens); ok {
-			return tokenReadContext(tok, trustedScope)
+			return tokenReadContext(tok, trustedScope, proxyCaller(r, tok))
 		}
 	}
 
@@ -927,7 +947,7 @@ func (s *Server) enforceUpdateTicketPolicy(w http.ResponseWriter, r *http.Reques
 		return true
 	}
 	p := s.principalFromRequest(r)
-	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant {
+	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant && !p.Proxy {
 		return true
 	}
 	eng := s.policyEngine()

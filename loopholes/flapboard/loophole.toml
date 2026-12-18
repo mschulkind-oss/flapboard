@@ -34,3 +34,9 @@ caller_token = true
 [http_proxy.client_env]
 url = "FLAPBOARD_URL"
 token = "FLAPBOARD_TOKEN"
+
+# Caller identity for a kind: proxy hub token. X-Caller-Project names the workspace;
+# X-Actor matches it. The scope-confining header is never injected here.
+[http_proxy.inject_headers]
+X-Caller-Project = "{workspace_name}"
+X-Actor = "project:{workspace_name}/agent"

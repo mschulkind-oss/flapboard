@@ -222,6 +222,54 @@ env -u FLAPBOARD_TOKEN -u FLAPBOARD_AUTH FLAPBOARD_TOKEN_FILE=~/.config/flapboar
 
 `flapboard policy rules --project <slug>` filters the rules list. It does not change the principal.
 
+### Per-workspace identity through a proxy token
+
+A `kind: proxy` entry in `config.yaml` is the one token for the `yolo-jail` proxy. The
+proxy requires an `X-Caller-Project` header and acts as `project:<caller>` with hub-level
+reach. The pack injects `X-Caller-Project` and `X-Actor` from `{workspace_name}` through
+`[http_proxy.inject_headers]`. A proxy token refuses a request without a valid caller
+with `403`. An optional `project`/`projects` cap limits which slugs it may assert. `jail`,
+`bindings`, and `allow_cross_project_file` cannot be combined with `kind: proxy`.
+
+Rollout (each step keeps old and new pieces working together):
+
+1. Deploy the daemon that understands `kind: proxy`.
+2. Add the `kind: proxy` entry to `config.yaml`. Keep the token each grant uses today.
+3. Before any grant switches its `token_file` to the proxy token, verify the injecting pack
+   revision on the host launcher from a test workspace:
+   - Confirm the launcher expands `{workspace_name}` to the workspace slug.
+   - Confirm whether the launcher replaces or preserves a client-sent `X-Actor`. If it
+     replaces it, the hub gets the canonical workspace actor. If it preserves it, the hub
+     refuses any actor outside `project:<caller>` with `403`.
+4. Roll out the pack revision that injects the headers while each grant still uses its
+   current token. This is safe when the current token is unscoped (the hub ignores
+   `X-Caller-Project` and records `X-Actor` as the writer) or bound to the workspace's own
+   project. A grant whose bound token does not cover every workspace using it refuses the
+   injected `X-Actor` with `403`. For such a grant, switch the pack revision and the
+   grant's `token_file` in the same change, after step 3.
+5. When every workspace on a grant runs the injecting revision, point that grant's
+   `token_file` at the proxy token. Keep the old token in `config.yaml` until nothing uses
+   it and through the rollback window.
+
+A proxy token refuses a request without `X-Caller-Project`, so no workspace may use it
+before its pack revision injects that header.
+
+Rollback mirrors the rollout for each grant:
+
+- A grant whose old token is unscoped, or bound to each of its workspaces' own projects,
+  points `token_file` back at the old token first, then downgrades the pack.
+- A grant that switched pack and token in the same change (step 4) reverts both together.
+  Its old token would refuse the injected `X-Actor` while the injecting pack is active.
+- To roll back the daemon, first revert every grant this way, then remove the proxy entry
+  from `config.yaml`, then downgrade the daemon.
+- Never drop the cap from a proxy entry that is still in use. A daemon that understands
+  `kind: proxy` would then let the proxy assert workspace slugs the operator excluded.
+
+Retire the proxy entry before a downgrade because an older daemon misreads it. That daemon
+ignores `kind: proxy` and `X-Caller-Project`. A proxy entry without a cap would act as an
+unscoped `hub:<name>` token. A proxy entry with a cap would be read as a project-bound
+token, and requests outside the cap would get `403`.
+
 ## 5. Rotating a live per-project token
 
 Use this procedure for a project token that is already live. It is separate from Step 7 (retiring `default`).
