@@ -1,6 +1,6 @@
 # Flapboard roadmap
 
-Last reconciled December 17, 2026. Read top to bottom for priority, not delivery dates. Fix missing approvals first, then protect project information before sharing it. A change verified locally is not necessarily available on a running hub.
+Last reconciled December 18, 2026. Read top to bottom for priority, not delivery dates. Fix missing approvals first, then protect project information before sharing it. A change verified locally is not necessarily available on a running hub.
 
 ## Approvals and project visibility
 
@@ -30,15 +30,8 @@ Last reconciled December 17, 2026. Read top to bottom for priority, not delivery
 
 These are follow-ups, not instructions to deploy, approve a change or merge a pull request.
 
-16. [Verify the fetched proxy pack](../README.md#2-wire-into-yolo-jail-workspaces-pack) (`FLAPBOARD-31-pack-proxy-docs-mismatch`). A migration depends on this. Use a verified launcher and pinned fetched pack in a disposable workspace without an installed client, source checkout or old connection settings. Confirm shell and agent requests both reach the test hub through the proxy.
-17. **Confirm inbox adoption on a compatible hub** (`FLAPBOARD-29-adopt-from-inbox-substring-match`). Incorrect moves renumber tickets. Verify that explicit addresses still work and unrelated repository imports stay in the inbox before recommending automatic adoption again.
-18. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (`FLAPBOARD-30-host-proxy-trusted-jail-metadata`). Follow through on the authority work above with an agreed integration contract and independent revocation checks. The original proposal for jail-specific headers is superseded.
-19. **Notify watchers of branch changes** (`FLAPBOARD-27-event-driven-git-push-watch-stream`). A consumer has an alternative source. Send repository, branch and old/new revisions as events without creating tickets. Evaluate separate opt-in notification of untrusted issue activity without changing default filtering.
-20. [Review artifact upload v4 to v7](https://github.com/mschulkind-oss/flapboard/pull/7) (`FLAPBOARD-24-chore-deps-bump-actions-upload`). Check that the package publishing workflow still produces the expected wheel bundle before changing the reader.
-21. [Review artifact download v4 to v8](https://github.com/mschulkind-oss/flapboard/pull/6) (`FLAPBOARD-25-chore-deps-bump-actions-download`). Test with the upload change and verify extracted paths and contents before any publication.
-22. [Review setup-uv v5 to v7](https://github.com/mschulkind-oss/flapboard/pull/10) (`FLAPBOARD-26-chore-deps-bump-astral-sh`). Verify tool selection and a dry run of package preparation against those downloaded files.
-23. [Review GoReleaser action v6 to v7](https://github.com/mschulkind-oss/flapboard/pull/9) (`FLAPBOARD-22-chore-deps-bump-goreleaser`). Check release inputs and compare a nonpublishing build's artifacts independently of the Python workflow.
-24. [Review setup-python v5 to v7](https://github.com/mschulkind-oss/flapboard/pull/8) (`FLAPBOARD-23-chore-deps-bump-actions-setup`). Verify screenshot generation last because it does not block package publishing.
+16. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (`FLAPBOARD-30-host-proxy-trusted-jail-metadata`; proxy identity settled in [per-token-proxy-scope.md](design/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract and independent revocation checks. The original proposal for jail-specific headers is superseded.
+17. **Notify watchers of branch changes** (`FLAPBOARD-27-event-driven-git-push-watch-stream`). A consumer has an alternative source. Send repository, branch and old/new revisions as events without creating tickets. Evaluate separate opt-in notification of untrusted issue activity without changing default filtering.
 
 ## Recently shipped
 
