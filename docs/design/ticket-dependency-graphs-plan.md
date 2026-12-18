@@ -733,7 +733,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 ### Task tg-5f: Show the selected view and approve versions on the Web roadmap page
 
-- **After:** tg-5i
+- **After:** tg-5e
 - **Seat:** build
 - **Waits on questions:** none
 - **Scope (Part 6 of 7 — Web):** Build the Web side of gaps 4 and 5:
@@ -762,7 +762,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 ### Task tg-5g: Add the `roadmap-version` CLI, sync provenance flags and the sharing guide
 
-- **After:** tg-5f
+- **After:** tg-5d
 - **Seat:** build
 - **Waits on questions:** none
 - **Scope (Part 7 of 7 — CLI and guide):** Build gap 6's CLI rows and write [`docs/reference/roadmap-sharing.md`](../reference/roadmap-sharing.md).

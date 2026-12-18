@@ -117,7 +117,7 @@ Parent design: [`docs/design/vite-react-storybook-web-ui.md`](vite-react-storybo
 
 ### Task fe-7b: Move board, ticket and sidings server tests from legacy HTML to `/v1/ui/*` JSON
 
-- **After:** fe-7
+- **After:** none
 - **Seat:** build
 - **Waits on questions:** none
 - **Scope (Part 2 of 8):** Test-only. The HTML routes still exist, so every rewritten test must pass on the current tree. No production file changes.
