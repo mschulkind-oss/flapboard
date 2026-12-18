@@ -1038,3 +1038,314 @@ func TestDefectVerificationSidecarSurvivesTicketWrites(t *testing.T) {
 		t.Fatalf("second ClearDefectVerification: %v", err)
 	}
 }
+
+// writeRawTicket writes ticket.md for t into <root>/<project>/<dirName>, bypassing store validation.
+func writeRawTicket(t *testing.T, root, project, dirName string, tk model.Ticket) {
+	t.Helper()
+	dir := filepath.Join(root, project, dirName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	data, err := marshalTicketMarkdown(tk)
+	if err != nil {
+		t.Fatalf("marshal %s: %v", dirName, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ticket.md"), data, 0o644); err != nil {
+		t.Fatalf("write %s: %v", dirName, err)
+	}
+}
+
+// probeGraph captures the locked dependency graph from a checked create that always refuses,
+// so the probe leaves no disk artifacts.
+func probeGraph(t *testing.T, st *MarkdownStore) *DependencyGraph {
+	t.Helper()
+	var g *DependencyGraph
+	errProbe := errors.New("probe")
+	_, err := st.CreateTicketChecked(model.Ticket{Project: "tillr", Title: "probe"}, func(gg *DependencyGraph, _ *model.Ticket) error {
+		g = gg
+		return errProbe
+	})
+	if !errors.Is(err, errProbe) {
+		t.Fatalf("probe: want refusal, got %v", err)
+	}
+	if g == nil {
+		t.Fatal("probe: graph not captured")
+	}
+	return g
+}
+
+func TestNextSequenceReservesMovedFromAlias(t *testing.T) {
+	st, _ := newRequestStore(t)
+	for i := 0; i < 2; i++ {
+		if _, err := st.CreateTicket(model.Ticket{Project: "tillr", Title: fmt.Sprintf("t%d", i)}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+	}
+	// Move TILLR-2 out; its moved-from alias must keep the number reserved in tillr.
+	if _, _, _, err := st.MoveTicket("TILLR-2", model.InboxProject); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	tk, err := st.CreateTicket(model.Ticket{Project: "tillr", Title: "after"})
+	if err != nil {
+		t.Fatalf("create after move: %v", err)
+	}
+	if tk.ID != "TILLR-3" {
+		t.Fatalf("want TILLR-3 (TILLR-2 reserved as alias), got %s", tk.ID)
+	}
+}
+
+func TestNextSequenceReservesDependsOnWithoutProjectDir(t *testing.T) {
+	st, root := newRequestStore(t)
+	// Inbox directory does not exist yet; a readable depends_on names INBOX-1.
+	writeRawTicket(t, root, "tillr", "TILLR-1-a", model.Ticket{ID: "TILLR-1", Project: "tillr", Slug: "a", Title: "a", DependsOn: []string{"INBOX-1"}})
+	if _, err := os.Stat(filepath.Join(root, model.InboxProject)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("inbox dir should not exist yet, stat err=%v", err)
+	}
+	tk, err := st.CreateTicket(model.Ticket{Title: "inbox first"})
+	if err != nil {
+		t.Fatalf("create inbox: %v", err)
+	}
+	if tk.ID != "INBOX-2" {
+		t.Fatalf("want INBOX-2 (INBOX-1 named by depends_on), got %s", tk.ID)
+	}
+}
+
+func TestNextSequenceReservesDependsOnAlongsideOrphanDir(t *testing.T) {
+	st, root := newRequestStore(t)
+	writeRawTicket(t, root, "tillr", "TILLR-1-a", model.Ticket{ID: "TILLR-1", Project: "tillr", Slug: "a", Title: "a", DependsOn: []string{"TILLR-3"}})
+	if err := os.MkdirAll(filepath.Join(root, "tillr", "TILLR-2-orphan"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTicket(model.Ticket{Project: "tillr", Title: "next"})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if tk.ID != "TILLR-4" {
+		t.Fatalf("want TILLR-4 (orphan dir 2, depends_on 3 reserved), got %s", tk.ID)
+	}
+}
+
+func TestOrdinaryWritesIgnoreUnreadableTicket(t *testing.T) {
+	st, root := newRequestStore(t)
+	if _, err := st.AdoptProject(model.Project{Slug: "other", DisplayName: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTicket(model.Ticket{Project: "tillr", Title: "good"}); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(root, "other", "OTHER-1-bad")
+	if err := os.MkdirAll(bad, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bad, "ticket.md"), []byte("---\n: : not yaml [\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTicket(model.Ticket{Project: "tillr", Title: "second"}); err != nil {
+		t.Fatalf("ordinary create blocked by unrelated unreadable ticket: %v", err)
+	}
+	if _, _, _, err := st.MoveTicket("TILLR-1", "inbox"); err != nil {
+		t.Fatalf("move blocked by unrelated unreadable ticket: %v", err)
+	}
+}
+
+func TestDependencyGraphResolveAndHasPath(t *testing.T) {
+	st, root := newRequestStore(t)
+	writeRawTicket(t, root, "tillr", "TILLR-1-a", model.Ticket{ID: "TILLR-1", Project: "tillr", Slug: "a", Title: "a", Aliases: []string{"OLD-9"}, DependsOn: []string{"TILLR-2"}})
+	writeRawTicket(t, root, "tillr", "TILLR-2-b", model.Ticket{ID: "TILLR-2", Project: "tillr", Slug: "b", Title: "b", DependsOn: []string{"TILLR-3"}})
+	writeRawTicket(t, root, "tillr", "TILLR-3-c", model.Ticket{ID: "TILLR-3", Project: "tillr", Slug: "c", Title: "c", DependsOn: []string{"TILLR-1"}})
+	writeRawTicket(t, root, "tillr", "TILLR-4-d", model.Ticket{ID: "TILLR-4", Project: "tillr", Slug: "d", Title: "d", Aliases: []string{"DUP-1"}})
+	writeRawTicket(t, root, "tillr", "TILLR-5-e", model.Ticket{ID: "TILLR-5", Project: "tillr", Slug: "e", Title: "e", Aliases: []string{"DUP-1"}})
+	writeRawTicket(t, root, "tillr", "TILLR-6-f", model.Ticket{ID: "TILLR-6", Project: "tillr", Slug: "f", Title: "f", DependsOn: []string{"TILLR-4"}})
+	writeRawTicket(t, root, "tillr", "TILLR-7-g", model.Ticket{ID: "TILLR-7", Project: "tillr", Slug: "g", Title: "g", DependsOn: []string{"TILLR-6", "TILLR-4"}})
+	// Empty orphan directory holding a number: never resolvable as a ticket.
+	if err := os.MkdirAll(filepath.Join(root, "tillr", "TILLR-8-empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g := probeGraph(t, st)
+
+	cases := []struct {
+		raw    string
+		want   string
+		status model.DependencyResolution
+	}{
+		{"TILLR-2", "TILLR-2", model.ResolutionResolved},
+		{" tillr-2 ", "TILLR-2", model.ResolutionResolved},
+		{"OLD-9", "TILLR-1", model.ResolutionResolved},
+		{"DUP-1", "", model.ResolutionAmbiguous},
+		{"TILLR-8", "", model.ResolutionDangling},
+		{"NOPE-1", "", model.ResolutionDangling},
+	}
+	for _, c := range cases {
+		got, status, _ := g.Resolve(c.raw)
+		if got != c.want || status != c.status {
+			t.Errorf("Resolve(%q) = (%q,%s), want (%q,%s)", c.raw, got, status, c.want, c.status)
+		}
+	}
+	if !g.HasPath("TILLR-7", "TILLR-4") {
+		t.Error("diamond: TILLR-7 -> TILLR-4 (direct and via TILLR-6) must be reachable")
+	}
+	if g.HasPath("TILLR-7", "TILLR-2") {
+		t.Error("TILLR-2 is not reachable from TILLR-7")
+	}
+	if !g.HasPath("TILLR-1", "TILLR-1") {
+		t.Error("HasPath(x, x) must be true")
+	}
+	if !g.HasPath("TILLR-1", "TILLR-3") {
+		t.Error("direct+multi-hop path TILLR-1 -> TILLR-2 -> TILLR-3 missing")
+	}
+	// Legacy cycle 1 -> 2 -> 3 -> 1 must terminate; TILLR-6 is not reachable from TILLR-4.
+	if g.HasPath("TILLR-4", "TILLR-6") {
+		t.Error("TILLR-4 has no outgoing links; TILLR-6 must be unreachable")
+	}
+	if g.HasPath("TILLR-6", "TILLR-5") {
+		t.Error("unrelated TILLR-5 must be unreachable")
+	}
+}
+
+func TestDependencyGraphMembershipMatchesLoadAll(t *testing.T) {
+	st, root := newRequestStore(t)
+	writeRawTicket(t, root, "tillr", "TILLR-1-a", model.Ticket{ID: "TILLR-1", Project: "tillr", Slug: "a", Title: "a", Aliases: []string{"OLD-1"}})
+	// Holder of OLD-1 is an alias; a dangling symlink ticket.md is skipped by LoadAll and the graph.
+	bad := filepath.Join(root, "tillr", "TILLR-2-link")
+	if err := os.MkdirAll(bad, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(bad, "missing-target.md"), filepath.Join(bad, "ticket.md")); err != nil {
+		t.Fatal(err)
+	}
+	// Malformed sidecars in an unrelated ticket must not fail the dependency scan.
+	writeRawTicket(t, root, "tillr", "TILLR-3-c", model.Ticket{ID: "TILLR-3", Project: "tillr", Slug: "c", Title: "c"})
+	cdir := filepath.Join(root, "tillr", "TILLR-3-c", "comments")
+	if err := os.MkdirAll(cdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cdir, "bad.md"), []byte("not frontmatter"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "tillr", "TILLR-3-c", "request.yaml"), []byte(": [bad"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := probeGraph(t, st)
+	if got, status, _ := g.Resolve("OLD-1"); got != "TILLR-1" || status != model.ResolutionResolved {
+		t.Fatalf("OLD-1 should resolve to holder TILLR-1, got (%q,%s)", got, status)
+	}
+	if got, status, _ := g.Resolve("TILLR-2"); got != "" || status != model.ResolutionDangling {
+		t.Fatalf("broken-symlink ticket must not be resolvable, got (%q,%s)", got, status)
+	}
+}
+
+func TestCheckedWritesFailClosedOnMalformedTicket(t *testing.T) {
+	st, root := newRequestStore(t)
+	good, err := st.CreateTicket(model.Ticket{Project: "tillr", Title: "good"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(root, "tillr", "TILLR-9-bad")
+	if err := os.MkdirAll(bad, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bad, "ticket.md"), []byte("---\n: : not yaml [\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(root, "tillr", good.DisplayID(), "ticket.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Checked create into a fresh project directory must refuse without creating it, even with no check.
+	if _, err := st.CreateTicketChecked(model.Ticket{Title: "inbox"}, nil); err == nil {
+		t.Fatal("checked create with nil check must fail closed on malformed ticket.md")
+	}
+	if _, err := os.Stat(filepath.Join(root, model.InboxProject)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("refused checked create left inbox dir, stat err=%v", err)
+	}
+	if _, err := st.CreateTicketChecked(model.Ticket{Project: "tillr", Title: "x"}, func(*DependencyGraph, *model.Ticket) error { return nil }); err == nil {
+		t.Fatal("checked create must fail closed on malformed ticket.md")
+	}
+	if _, err := st.UpdateTicketChecked(good.ID, func(_ *DependencyGraph, tk *model.Ticket) error {
+		tk.Title = "changed"
+		return nil
+	}); err == nil {
+		t.Fatal("checked update must fail closed on malformed ticket.md")
+	}
+	if _, _, _, err := st.ResolveDependencyRef("TILLR-1"); err == nil {
+		t.Fatal("ResolveDependencyRef must fail closed on malformed ticket.md")
+	}
+	after, err := os.ReadFile(filepath.Join(root, "tillr", good.DisplayID(), "ticket.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("refused checked update changed ticket.md")
+	}
+}
+
+func TestCheckedRefusalLeavesNoArtifacts(t *testing.T) {
+	st, root := newRequestStore(t)
+	refuse := errors.New("refused")
+	_, err := st.CreateTicketChecked(model.Ticket{Title: "inbox refused"}, func(*DependencyGraph, *model.Ticket) error { return refuse })
+	if !errors.Is(err, refuse) {
+		t.Fatalf("want refusal, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, model.InboxProject)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("refused create left inbox dir, stat err=%v", err)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 1 {
+		t.Fatalf("refused create left store artifacts: %v", entries)
+	}
+
+	tk, err := st.CreateTicket(model.Ticket{Project: "tillr", Title: "keep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTicketChecked(tk.ID, func(_ *DependencyGraph, t *model.Ticket) error {
+		t.Title = "mutated"
+		return refuse
+	}); !errors.Is(err, refuse) {
+		t.Fatalf("want update refusal, got %v", err)
+	}
+	got, _, err := st.GetTicket(tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "keep" {
+		t.Fatalf("refused update persisted title %q", got.Title)
+	}
+}
+
+func TestMovePreservesDeclarationsAndDependents(t *testing.T) {
+	st, root := newRequestStore(t)
+	decl := model.DependencyDeclaration{Target: "TILLR-2", Project: "tillr", Principal: "p", Actor: "a", DeclaredAt: time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC)}
+	writeRawTicket(t, root, "tillr", "TILLR-1-a", model.Ticket{ID: "TILLR-1", Project: "tillr", Slug: "a", Title: "a", DependsOn: []string{"TILLR-2"}, DependencyDeclarations: []model.DependencyDeclaration{decl}})
+	writeRawTicket(t, root, "tillr", "TILLR-2-b", model.Ticket{ID: "TILLR-2", Project: "tillr", Slug: "b", Title: "b"})
+	dependentPath := filepath.Join(root, "tillr", "TILLR-1-a", "ticket.md")
+	before, err := os.ReadFile(dependentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := st.MoveTicket("TILLR-2", model.InboxProject); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	after, err := os.ReadFile(dependentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("move rewrote dependent ticket.md")
+	}
+	moved, _, err := st.GetTicket("INBOX-1")
+	if err != nil {
+		t.Fatalf("GetTicket moved: %v", err)
+	}
+	if len(moved.DependencyDeclarations) != 0 {
+		// Declarations on the dependent are unchanged; the moved ticket carries none of its own.
+		t.Fatalf("moved ticket gained declarations: %+v", moved.DependencyDeclarations)
+	}
+	dep, _, err := st.GetTicket("TILLR-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dep.DependencyDeclarations) != 1 || dep.DependencyDeclarations[0].Target != "TILLR-2" {
+		t.Fatalf("dependent declarations changed: %+v", dep.DependencyDeclarations)
+	}
+}

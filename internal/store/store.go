@@ -371,6 +371,29 @@ func (s *MarkdownStore) ClearDefectVerification(id string) error {
 // When t.Project is empty, it defaults to the built-in "inbox" holding queue.
 // Filing to an unadopted project returns ErrProjectNotAdopted.
 func (s *MarkdownStore) CreateTicket(t model.Ticket) (model.Ticket, error) {
+	t, err := normalizeCreateTicket(t)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.createTicketLocked(t, false, nil)
+}
+
+// CreateTicketChecked is CreateTicket with a TG-D9 dependency check. It always loads the locked
+// dependency graph under s.mu (failing closed on unreadable ticket.md files) and runs check, when
+// non-nil, before any project or ticket directory is created, so a refusal leaves no disk artifacts.
+func (s *MarkdownStore) CreateTicketChecked(t model.Ticket, check func(g *DependencyGraph, t *model.Ticket) error) (model.Ticket, error) {
+	t, err := normalizeCreateTicket(t)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.createTicketLocked(t, true, check)
+}
+
+func normalizeCreateTicket(t model.Ticket) (model.Ticket, error) {
 	if strings.TrimSpace(t.Project) == "" {
 		t.Project = model.InboxProject
 	}
@@ -380,21 +403,25 @@ func (s *MarkdownStore) CreateTicket(t model.Ticket) (model.Ticket, error) {
 	if len(t.Body) > model.MaxBodyBytes {
 		return model.Ticket{}, fmt.Errorf("ticket body exceeds %d bytes", model.MaxBodyBytes)
 	}
+	return t, nil
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+// createTicketLocked requires s.mu. Only a checked create builds the dependency graph.
+func (s *MarkdownStore) createTicketLocked(t model.Ticket, checked bool, check func(g *DependencyGraph, t *model.Ticket) error) (model.Ticket, error) {
 	proj, err := s.getProjectLocked(t.Project)
 	if err != nil {
 		return model.Ticket{}, err
 	}
 
 	projDir := filepath.Join(s.root, t.Project)
-	if err := os.MkdirAll(projDir, 0o755); err != nil {
-		return model.Ticket{}, fmt.Errorf("create project dir: %w", err)
-	}
-
 	prefix := proj.EffectivePrefix()
+	var g *DependencyGraph
+	if checked {
+		g, err = s.loadDependencyGraphLocked()
+		if err != nil {
+			return model.Ticket{}, err
+		}
+	}
 	nextSeq, err := s.nextSequenceLocked(projDir, prefix)
 	if err != nil {
 		return model.Ticket{}, err
@@ -418,6 +445,15 @@ func (s *MarkdownStore) CreateTicket(t model.Ticket) (model.Ticket, error) {
 	}
 	t.UpdatedAt = t.CreatedAt
 
+	if check != nil {
+		if err := check(g, &t); err != nil {
+			return model.Ticket{}, err
+		}
+	}
+
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		return model.Ticket{}, fmt.Errorf("create project dir: %w", err)
+	}
 	ticketDir := filepath.Join(projDir, t.DisplayID())
 	if err := os.MkdirAll(ticketDir, 0o755); err != nil {
 		return model.Ticket{}, fmt.Errorf("create ticket dir: %w", err)
@@ -1164,28 +1200,38 @@ func (s *MarkdownStore) LoadAll() ([]TicketBundle, error) {
 	return bundles, nil
 }
 
+// nextSequenceLocked requires s.mu. It returns the lowest sequence above every directory name in
+// projDir that is not held as a moved-from alias or named in any readable ticket's depends_on.
 func (s *MarkdownStore) nextSequenceLocked(projDir, wantPrefix string) (int, error) {
+	maxSeq := 0
 	entries, err := os.ReadDir(projDir)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return 1, nil
+		if !errors.Is(err, fs.ErrNotExist) {
+			return 0, fmt.Errorf("scan project dir: %w", err)
 		}
-		return 0, fmt.Errorf("scan project dir: %w", err)
+	} else {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			_, prefix, num, err := model.ParseTicketID(e.Name())
+			if err != nil {
+				continue
+			}
+			if prefix == wantPrefix && num > maxSeq {
+				maxSeq = num
+			}
+		}
 	}
-	maxSeq := 0
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		_, prefix, num, err := model.ParseTicketID(e.Name())
-		if err != nil {
-			continue
-		}
-		if prefix == wantPrefix && num > maxSeq {
-			maxSeq = num
-		}
+	reserved, err := s.reservedSeqsLocked(wantPrefix)
+	if err != nil {
+		return 0, err
 	}
-	return maxSeq + 1, nil
+	candidate := maxSeq + 1
+	for reserved[candidate] {
+		candidate++
+	}
+	return candidate, nil
 }
 
 func (s *MarkdownStore) findTicketDirLocked(canonical string) (string, error) {
