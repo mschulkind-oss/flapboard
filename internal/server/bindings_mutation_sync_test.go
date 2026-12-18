@@ -25,6 +25,8 @@ const (
 	tokMixAB  = "tok-mix-ab"
 	tokMixBA  = "tok-mix-ba"
 	tokLegacy = "tok-legacy"
+	tokBothAB = "tok-both-ab"
+	tokBothBA = "tok-both-ba"
 )
 
 // newMutationPolicyServer builds a hub with alpha and beta adopted, binding tokens for each
@@ -54,6 +56,10 @@ func newMutationPolicyServer(t *testing.T, logOut io.Writer, rules []model.Polic
 				{Project: "alpha", Role: model.RoleMaintainer}, {Project: "beta", Role: model.RoleReporter}}},
 			{Name: "mix-ba", Value: tokMixBA, Bindings: []model.ProjectBinding{
 				{Project: "beta", Role: model.RoleReporter}, {Project: "alpha", Role: model.RoleMaintainer}}},
+			{Name: "both-ab", Value: tokBothAB, Bindings: []model.ProjectBinding{
+				{Project: "alpha", Role: model.RoleMaintainer}, {Project: "beta", Role: model.RoleMaintainer}}},
+			{Name: "both-ba", Value: tokBothBA, Bindings: []model.ProjectBinding{
+				{Project: "beta", Role: model.RoleMaintainer}, {Project: "alpha", Role: model.RoleMaintainer}}},
 		},
 		Bridges: []config.BridgeConfig{{
 			Name:         "link",

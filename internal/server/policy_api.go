@@ -282,10 +282,16 @@ func (s *Server) enforceActionPolicy(w http.ResponseWriter, r *http.Request, act
 		return policy.Decision{Allowed: true}, true
 	}
 	dec := s.policyEngine().Evaluate(r.Context(), policy.Request{Principal: p, Action: action, Resource: res})
-	recordAudit(r, p.ID, dec.RelevantBinding)
+	addAuditDecision(r, p.ID, dec.RelevantBinding)
 	if dec.Allowed {
 		return dec, true
 	}
+	writeActionDenied(w, p, action, res, dec)
+	return dec, false
+}
+
+// writeActionDenied writes the 403 for a denied policy decision.
+func writeActionDenied(w http.ResponseWriter, p policy.Principal, action string, res policy.Resource, dec policy.Decision) {
 	code := "policy_denied"
 	if dec.Effect == policy.EffectRequireHuman {
 		code = "human_approval_required"
@@ -293,7 +299,46 @@ func (s *Server) enforceActionPolicy(w http.ResponseWriter, r *http.Request, act
 	writeErrorHint(w, http.StatusForbidden, code,
 		fmt.Sprintf("action %q on project %q denied for %s: %s", action, res.Project, p.ID, dec.Rationale),
 		dec.Remedy)
-	return dec, false
+}
+
+// enforceTicketMovePolicy enforces ticket:move on both the ticket's current project and the destination
+// project. Legacy tokens keep their existing scope checks. When every side is allowed, the audit slot
+// records the binding of each side; when any side is denied, it records only the denying side(s) and
+// writes the 403 for the first denial in source-then-destination order.
+func (s *Server) enforceTicketMovePolicy(w http.ResponseWriter, r *http.Request, ticketID, dest string) bool {
+	p := s.principalFromRequest(r)
+	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant {
+		return true
+	}
+	type sideCheck struct {
+		res policy.Resource
+		dec policy.Decision
+	}
+	var sides []sideCheck
+	if t, _, err := s.hub.GetTicket(ticketID, ""); err == nil {
+		sides = append(sides, sideCheck{res: policy.Resource{Project: t.Project, TicketID: t.ID}})
+	}
+	sides = append(sides, sideCheck{res: policy.Resource{Project: strings.ToLower(strings.TrimSpace(dest))}})
+	var firstDenied *sideCheck
+	for i := range sides {
+		sides[i].dec = s.policyEngine().Evaluate(r.Context(), policy.Request{Principal: p, Action: policy.ActionTicketMove, Resource: sides[i].res})
+		if !sides[i].dec.Allowed && firstDenied == nil {
+			firstDenied = &sides[i]
+		}
+	}
+	if firstDenied == nil {
+		for _, sc := range sides {
+			addAuditDecision(r, p.ID, sc.dec.RelevantBinding)
+		}
+		return true
+	}
+	for _, sc := range sides {
+		if !sc.dec.Allowed {
+			addAuditDecision(r, p.ID, sc.dec.RelevantBinding)
+		}
+	}
+	writeActionDenied(w, p, policy.ActionTicketMove, firstDenied.res, firstDenied.dec)
+	return false
 }
 
 // enforceTicketPolicy resolves the ticket's project and enforces action on it. A missing ticket is not
@@ -544,7 +589,7 @@ func recordBindingAudit(r *http.Request, p policy.Principal, dec policy.Decision
 	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant {
 		return
 	}
-	recordAudit(r, p.ID, dec.RelevantBinding)
+	addAuditDecision(r, p.ID, dec.RelevantBinding)
 }
 
 // allowsProjectDiscover reports whether the project may be discovered (listed/named).

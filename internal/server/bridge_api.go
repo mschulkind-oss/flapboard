@@ -98,31 +98,29 @@ func (s *Server) handleBridgeSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g := s.newReadGateForRequest(r)
-	// Evaluate in sorted slug order so the audited decision does not depend on payload order: the
-	// first denying decision wins, otherwise the first project's allowing decision is recorded.
+	// Evaluate in sorted slug order so the audit does not depend on payload order.
 	slices.Sort(locals)
-	var first, denied *policy.Decision
+	var decisions, denied []policy.Decision
 	for _, local := range locals {
 		if !g.allowsProjectDiscover(local) {
 			writeNotFoundItem(w)
 			return
 		}
 		dec := g.projectDecision(policy.ActionBridgeSync, local)
-		if first == nil {
-			first = &dec
-		}
-		if !dec.Allowed && denied == nil {
-			denied = &dec
+		decisions = append(decisions, dec)
+		if !dec.Allowed {
+			denied = append(denied, dec)
 		}
 	}
-	chosen := first
-	if denied != nil {
-		chosen = denied
+	// Record every deciding binding: each denying one on deny, otherwise every allowing one.
+	recorded := decisions
+	if len(denied) > 0 {
+		recorded = denied
 	}
-	if chosen != nil {
-		recordBindingAudit(r, g.principal, *chosen)
+	for _, dec := range recorded {
+		recordBindingAudit(r, g.principal, dec)
 	}
-	if denied != nil {
+	if len(denied) > 0 {
 		writeError(w, http.StatusForbidden, "forbidden", "caller may not bridge-sync this project")
 		return
 	}

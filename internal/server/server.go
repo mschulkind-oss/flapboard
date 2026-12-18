@@ -244,8 +244,12 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		if slot.participant != "" {
 			attrs = append(attrs, "participant", slot.participant)
 		}
-		if slot.binding != "" {
-			attrs = append(attrs, "binding", slot.binding)
+		// A single deciding binding keeps the existing "binding" attribute. Several bindings are listed
+		// in sorted order under "bindings" and never collapsed to one first or last project's binding.
+		if keys := slot.bindingKeys(); len(keys) == 1 {
+			attrs = append(attrs, "binding", keys[0])
+		} else if len(keys) > 1 {
+			attrs = append(attrs, "bindings", strings.Join(keys, ","))
 		}
 		if s.opts.Verbose || status >= 400 {
 			if r.URL.RawQuery != "" {
@@ -412,26 +416,44 @@ type tokenScope struct {
 	allowCrossProjectFile bool
 }
 
-// auditSlot is a request-scoped record of the authoritative participant and the binding that
+// auditSlot is a request-scoped record of the authoritative participant and every binding that
 // decided the request. It is kept separate from the informational X-Actor and logged by
 // loggingMiddleware.
 type auditSlot struct {
 	participant string
-	binding     string
+	bindings    []model.ProjectBinding
 }
 
 type auditSlotKey struct{}
 
-// recordAudit stores the authoritative participant and deciding binding on the request's audit slot.
-func recordAudit(r *http.Request, participant string, binding *model.ProjectBinding) {
+// bindingKeys returns the deduplicated "<project>:<role>" keys of the deciding bindings, sorted by
+// (project ASC, role ASC).
+func (a *auditSlot) bindingKeys() []string {
+	bs := slices.Clone(a.bindings)
+	slices.SortFunc(bs, func(x, y model.ProjectBinding) int {
+		if c := strings.Compare(x.Project, y.Project); c != 0 {
+			return c
+		}
+		return strings.Compare(x.Role, y.Role)
+	})
+	bs = slices.Compact(bs)
+	keys := make([]string, 0, len(bs))
+	for _, b := range bs {
+		keys = append(keys, b.Key())
+	}
+	return keys
+}
+
+// addAuditDecision appends the authoritative participant and, when a binding decided the policy
+// check, that binding to the request's audit slot. Repeated bindings are deduplicated at log time.
+func addAuditDecision(r *http.Request, participant string, binding *model.ProjectBinding) {
 	slot, ok := r.Context().Value(auditSlotKey{}).(*auditSlot)
 	if !ok || slot == nil {
 		return
 	}
 	slot.participant = participant
-	slot.binding = ""
 	if binding != nil {
-		slot.binding = binding.Key()
+		slot.bindings = append(slot.bindings, *binding)
 	}
 }
 
@@ -1338,10 +1360,7 @@ func (s *Server) handleMoveTicket(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.checkTicketInScope(w, r, r.PathValue("id")); !ok {
 		return
 	}
-	if !s.enforceTicketPolicy(w, r, policy.ActionTicketMove, r.PathValue("id")) {
-		return
-	}
-	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketMove, policy.Resource{Project: strings.ToLower(strings.TrimSpace(req.Project))}); !ok {
+	if !s.enforceTicketMovePolicy(w, r, r.PathValue("id"), req.Project) {
 		return
 	}
 	oldID, moved, err := s.hub.MoveTicket(r.PathValue("id"), hub.MoveTicketInput{
