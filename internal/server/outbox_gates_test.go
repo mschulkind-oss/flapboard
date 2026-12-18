@@ -91,6 +91,7 @@ func createGateTicket(t *testing.T, h *hub.Hub, key, kind, title, body, actor, l
 }
 
 func TestOutboxGatesHumanAuthEnforcement(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 
 	tk := createGateTicket(t, h, "o/r#1", "bug", "External issue", "Details", "github:ext", string(lifecycle.StateQuarantined))
@@ -154,6 +155,7 @@ func TestOutboxGatesHumanAuthEnforcement(t *testing.T) {
 }
 
 func TestOutboxGatesLifecycleEditableDraftsAndProposals(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 
 	var closedIssues []string
@@ -358,6 +360,7 @@ func TestOutboxGatesLifecycleEditableDraftsAndProposals(t *testing.T) {
 }
 
 func TestOutboxDraftProposedCloseIssueAndOverride(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 
 	var closedIssues []string
@@ -490,6 +493,7 @@ func TestOutboxDraftProposedCloseIssueAndOverride(t *testing.T) {
 }
 
 func TestOutboxGate1ExcludesTerminalTickets(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 
 	openTk := createGateTicket(t, h, "o/r#200", "bug", "Active quarantined ticket", "Still open", "github:stranger", string(lifecycle.StateQuarantined))

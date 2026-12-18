@@ -20,6 +20,7 @@ import (
 )
 
 func TestGitHubPerSidingOptIn(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	const tok = "test-siding-tok"

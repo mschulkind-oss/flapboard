@@ -26,6 +26,7 @@ func seedWebAggregateFixture(t *testing.T, h *hub.Hub) {
 }
 
 func TestWebAggregatesFastPathMatchesIndex(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	seedWebAggregateFixture(t, h)
@@ -70,6 +71,7 @@ func TestWebAggregatesFastPathMatchesIndex(t *testing.T) {
 }
 
 func TestWebAggregatesConditionalForbidDropsBugsAndFailsClosed(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	seedWebAggregateFixture(t, h)
@@ -118,6 +120,7 @@ func mustSummaries(t *testing.T, h *hub.Hub) []model.ProjectSummary {
 }
 
 func TestWebAggregatesRoadmapCountIgnoresTicketRead(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
@@ -154,6 +157,7 @@ func TestWebAggregatesRoadmapCountIgnoresTicketRead(t *testing.T) {
 }
 
 func TestWebAggregatesRemainingHelpersMatchIndex(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	seedWebAggregateFixture(t, h)
@@ -185,6 +189,7 @@ func TestWebAggregatesRemainingHelpersMatchIndex(t *testing.T) {
 }
 
 func TestWebAggregatesRoadmapPerEntryRoadmapRead(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
@@ -213,6 +218,7 @@ func TestWebAggregatesRoadmapPerEntryRoadmapRead(t *testing.T) {
 }
 
 func TestWebAggregatesRoadmapExcludesUndiscoverableProject(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "al", "tok-al", "alpha")
 	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
@@ -228,6 +234,7 @@ func TestWebAggregatesRoadmapExcludesUndiscoverableProject(t *testing.T) {
 }
 
 func TestTicketIDReadableRejectsMovedAliasFromUndiscoverableProject(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "al", "tok-al", "alpha")
 	seedWebAggregateFixture(t, h)
@@ -259,6 +266,7 @@ func TestTicketIDReadableRejectsMovedAliasFromUndiscoverableProject(t *testing.T
 }
 
 func TestWebAggregatesConditionalPathMatchesFastPath(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	seedWebAggregateFixture(t, h)
@@ -314,6 +322,7 @@ func TestWebAggregatesConditionalPathMatchesFastPath(t *testing.T) {
 }
 
 func TestWebAggregatesConditionalAllowCountsPrivateProjectBugs(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "private" })
@@ -380,6 +389,7 @@ func seedRichWebAggregateFixture(t *testing.T, h *hub.Hub) {
 // TestWebAggregatesConditionalMatchesFastFieldForField forces the Go path with an inert rule and
 // requires every field of every helper to equal the index-backed fast path on rich data.
 func TestWebAggregatesConditionalMatchesFastFieldForField(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	seedRichWebAggregateFixture(t, h)
@@ -431,6 +441,7 @@ func TestWebAggregatesConditionalMatchesFastFieldForField(t *testing.T) {
 // TestWebAggregatesRoadmapConditionalTicketReadAllow proves a conditional ticket:read allow leaves
 // roadmapCount on ActionProjectDiscover + ActionRoadmapRead and does not hide roadmap entries.
 func TestWebAggregatesRoadmapConditionalTicketReadAllow(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })

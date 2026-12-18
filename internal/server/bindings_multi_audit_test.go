@@ -23,6 +23,7 @@ func bindingsAttr(line, key string) string {
 // bindings, identically for both payload orders and both token binding orders, and never
 // records the asserted X-Actor as participant or binding.
 func TestMultiProjectBridgeSyncAuditsEveryBinding(t *testing.T) {
+	t.Parallel()
 	allowBoth := []model.PolicyRule{{ID: "bridge-maint", Principals: []string{"binding:alpha:maintainer", "binding:beta:maintainer"}, Actions: []string{"bridge:sync"}, Effect: "allow"}}
 	const spoof = "project:alpha/agent"
 	var seen []string
@@ -63,6 +64,7 @@ func TestMultiProjectBridgeSyncAuditsEveryBinding(t *testing.T) {
 // TestMultiProjectBridgeSyncDenialRecordsDenyingBinding: allowed on alpha, denied on beta. The
 // request is 403 and the audit records only the denying binding.
 func TestMultiProjectBridgeSyncDenialRecordsDenyingBinding(t *testing.T) {
+	t.Parallel()
 	// Explicit deny on beta:reporter so the denial is attributed to that binding (a default deny has none).
 	allowAlphaOnly := []model.PolicyRule{
 		{ID: "bridge-alpha", Principals: []string{"binding:alpha:maintainer"}, Actions: []string{"bridge:sync"}, Effect: "allow"},
@@ -87,6 +89,7 @@ func TestMultiProjectBridgeSyncDenialRecordsDenyingBinding(t *testing.T) {
 // TestCrossProjectMoveAuditsBothBindings: a maintainer on both projects moves a ticket alpha -> beta;
 // the audit records both bindings and the X-Actor is never the participant.
 func TestCrossProjectMoveAuditsBothBindings(t *testing.T) {
+	t.Parallel()
 	var logs bytes.Buffer
 	ts, _, _ := newMutationPolicyServer(t, &logs, nil)
 	id := fileMutationTicket(t, ts, tokBothAB, "alpha")
@@ -106,6 +109,7 @@ func TestCrossProjectMoveAuditsBothBindings(t *testing.T) {
 // TestMoveDeniedRecordsDenyingSide: a reporter on the source project is denied the move, and the
 // audit records only that single denying binding.
 func TestMoveDeniedRecordsDenyingSide(t *testing.T) {
+	t.Parallel()
 	var logs bytes.Buffer
 	ts, _, _ := newMutationPolicyServer(t, &logs, nil)
 	id := fileMutationTicket(t, ts, tokBothAB, "alpha")

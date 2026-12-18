@@ -72,6 +72,7 @@ func getOutboxHTML(t *testing.T, client *http.Client, ts *httptest.Server) strin
 }
 
 func TestConsumerOutboxIsScopedToBoundProjects(t *testing.T) {
+	t.Parallel()
 	srv, ts := newScopedConsumerOutboxFixture(t)
 
 	admin := mintHumanSessionClient(t, ts, srv)
@@ -90,6 +91,7 @@ func TestConsumerOutboxIsScopedToBoundProjects(t *testing.T) {
 }
 
 func TestConsumerCannotPassHumanApprovalGate(t *testing.T) {
+	t.Parallel()
 	srv, ts := newScopedConsumerOutboxFixture(t)
 	consumer := mintConsumerClient(t, ts, srv, "hayley")
 
@@ -105,6 +107,7 @@ func TestConsumerCannotPassHumanApprovalGate(t *testing.T) {
 }
 
 func TestHostAdminRedemptionOverConsumerCookieIssuesV1(t *testing.T) {
+	t.Parallel()
 	srv, ts := newScopedConsumerOutboxFixture(t)
 	consumer := mintConsumerClient(t, ts, srv, "hayley")
 

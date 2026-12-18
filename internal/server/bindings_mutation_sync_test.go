@@ -137,6 +137,7 @@ var ticketMutationRoutes = []mutationCall{
 }
 
 func TestTicketMutationRoutesEnforceUpdatePerRole(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := newMutationPolicyServer(t, nil, nil)
 	id := fileMutationTicket(t, ts, "tok-rep", "alpha")
 	for _, rt := range ticketMutationRoutes {
@@ -156,6 +157,7 @@ func TestTicketMutationRoutesEnforceUpdatePerRole(t *testing.T) {
 }
 
 func TestTicketMutationRoutesExplicitRestrictions(t *testing.T) {
+	t.Parallel()
 	forbid := []model.PolicyRule{{ID: "no-maint-update", Principals: []string{"binding:alpha:maintainer"}, Actions: []string{"ticket:update"}, Effect: "forbid"}}
 	ts, _, _ := newMutationPolicyServer(t, nil, forbid)
 	id := fileMutationTicket(t, ts, "tok-rep", "alpha")
@@ -178,6 +180,7 @@ func TestTicketMutationRoutesExplicitRestrictions(t *testing.T) {
 }
 
 func TestTicketMutationRoutesMissingTicketReturns404(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := newMutationPolicyServer(t, nil, nil)
 	for _, rt := range ticketMutationRoutes {
 		for _, tok := range []string{"tok-view", "tok-maint"} {
@@ -190,6 +193,7 @@ func TestTicketMutationRoutesMissingTicketReturns404(t *testing.T) {
 }
 
 func TestTicketMutationRoutesLegacyTokenUnchanged(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := newMutationPolicyServer(t, nil, nil)
 	id := fileMutationTicket(t, ts, tokLegacy, "alpha")
 	for _, rt := range ticketMutationRoutes {
@@ -203,6 +207,7 @@ func TestTicketMutationRoutesLegacyTokenUnchanged(t *testing.T) {
 }
 
 func TestTicketMutationRoutesCrossProjectRoleNeverAuthorizes(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := newMutationPolicyServer(t, nil, nil)
 	alphaID := fileMutationTicket(t, ts, "tok-rep", "alpha")
 	betaID := fileMutationTicket(t, ts, tokAdmin, "beta")
@@ -235,6 +240,7 @@ func TestTicketMutationRoutesCrossProjectRoleNeverAuthorizes(t *testing.T) {
 }
 
 func TestTrackPRAndMaterializeEnforcePolicy(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := newMutationPolicyServer(t, nil, nil)
 	trackBody := map[string]any{"url": "https://github.com/o/r/pull/7", "project": "alpha", "direction": "incoming"}
 	if code, out := doBindingReq(t, ts, http.MethodPost, "/v1/prs/track", "tok-view", "", trackBody); code != http.StatusForbidden || out["code"] != "policy_denied" {
@@ -281,6 +287,7 @@ func findRequestLine(t *testing.T, logs string, path string) string {
 }
 
 func TestSyncAuditRecordsParticipantAndBinding(t *testing.T) {
+	t.Parallel()
 	bridgeAllow := []model.PolicyRule{{ID: "bridge-maint", Principals: []string{"binding:alpha:maintainer"}, Actions: []string{"bridge:sync"}, Effect: "allow"}}
 	var logs bytes.Buffer
 	ts, _, _ := newMutationPolicyServer(t, &logs, bridgeAllow)
@@ -340,6 +347,7 @@ func TestSyncAuditRecordsParticipantAndBinding(t *testing.T) {
 }
 
 func TestLegacySyncTokenUnchangedByAudit(t *testing.T) {
+	t.Parallel()
 	var logs bytes.Buffer
 	ts, _, _ := newMutationPolicyServer(t, &logs, nil)
 	snap := model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: "t", Visibility: "public", SyncedAt: time.Now().UTC().Truncate(time.Second)}}}

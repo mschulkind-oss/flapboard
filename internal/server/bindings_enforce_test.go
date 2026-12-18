@@ -96,6 +96,7 @@ func fileAlpha(t *testing.T, ts *httptest.Server, token, actor string) (int, str
 }
 
 func TestBindingRolesEnforcedOnWriteRoutes(t *testing.T) {
+	t.Parallel()
 	ts, _ := newBindingTestServer(t, nil)
 
 	// Viewer cannot file.
@@ -121,6 +122,7 @@ func TestBindingRolesEnforcedOnWriteRoutes(t *testing.T) {
 }
 
 func TestBindingMissingTicketReturns404BeforePolicy(t *testing.T) {
+	t.Parallel()
 	ts, _ := newBindingTestServer(t, nil)
 	// Viewer has no ticket:update, but a missing ticket must still be a 404, not a policy denial.
 	code, _ := doBindingReq(t, ts, http.MethodPatch, "/v1/tickets/ALPHA-999", "tok-view", "", map[string]any{"priority": "high"})
@@ -130,6 +132,7 @@ func TestBindingMissingTicketReturns404BeforePolicy(t *testing.T) {
 }
 
 func TestBindingXActorNeverWidensAuthority(t *testing.T) {
+	t.Parallel()
 	ts, _ := newBindingTestServer(t, nil)
 	// A reporter claiming to be the maintainer participant or a foreign project is rejected.
 	for _, actor := range []string{"participant:maint", "project:beta/agent", "jail:other"} {
@@ -151,6 +154,7 @@ func TestBindingXActorNeverWidensAuthority(t *testing.T) {
 }
 
 func TestBindingAuditLogRecordsParticipantAndBinding(t *testing.T) {
+	t.Parallel()
 	var logs bytes.Buffer
 	ts, _ := newBindingTestServer(t, &logs)
 	// X-Actor is spoofed as a different project; authority and audit must follow the participant.
@@ -170,6 +174,7 @@ func TestBindingAuditLogRecordsParticipantAndBinding(t *testing.T) {
 }
 
 func TestLegacyTokenBehaviorPreserved(t *testing.T) {
+	t.Parallel()
 	ts, _ := newBindingTestServer(t, nil)
 	// Legacy project token synthesizes its actor and still files in its own project without policy gating.
 	if code, _ := fileAlpha(t, ts, "tok-alpha", ""); code != http.StatusCreated {

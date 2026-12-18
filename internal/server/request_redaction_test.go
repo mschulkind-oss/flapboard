@@ -51,6 +51,7 @@ func assertNoHiddenIdentity(t *testing.T, label string, out any) {
 }
 
 func TestHiddenRequesterRedactedOnPostRequest(t *testing.T) {
+	t.Parallel()
 	ts, h := newBindingTestServer(t, nil)
 	hideSelfRule(h, "project:alpha")
 	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", "tok-alpha", "", map[string]any{
@@ -69,6 +70,7 @@ func TestHiddenRequesterRedactedOnPostRequest(t *testing.T) {
 }
 
 func TestHiddenRecorderRedactedOnPostResponse(t *testing.T) {
+	t.Parallel()
 	ts, h := newBindingTestServer(t, nil)
 	tk := fileHiddenRequest(t, h, "respond target")
 	hideSelfRule(h, "project:alpha")
@@ -94,6 +96,7 @@ func TestHiddenRecorderRedactedOnPostResponse(t *testing.T) {
 }
 
 func TestHiddenRecorderRedactedOnCommentPatch(t *testing.T) {
+	t.Parallel()
 	ts, h := newBindingTestServer(t, nil)
 	tk := fileHiddenRequest(t, h, "patch target")
 	_, c, _, err := h.RecordResponse(tk.ID, hub.RecordResponseInput{
@@ -135,6 +138,7 @@ func TestHiddenRecorderRedactedOnCommentPatch(t *testing.T) {
 }
 
 func TestHiddenRequesterStaysOutOfEventStream(t *testing.T) {
+	t.Parallel()
 	ts, h := newBindingTestServer(t, nil)
 	fileHiddenRequest(t, h, "stream target")
 
@@ -158,6 +162,7 @@ func TestHiddenRequesterStaysOutOfEventStream(t *testing.T) {
 }
 
 func TestHiddenRequesterRedactedOnUpstream(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "alpha", Actor: "test"}); err != nil {
 		t.Fatalf("AdoptProject(alpha): %v", err)
@@ -212,6 +217,7 @@ func TestHiddenRequesterRedactedOnUpstream(t *testing.T) {
 }
 
 func TestHiddenRequesterRedactedOnTrackPRAndMaterialize(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "ext-lib", Type: model.BoardTypeExternal, Repo: "owner/ext-lib", DisplayName: "ext-lib", Actor: "test"}); err != nil {
 		t.Fatalf("AdoptProject(ext-lib): %v", err)
@@ -285,6 +291,7 @@ func TestHiddenRequesterRedactedOnTrackPRAndMaterialize(t *testing.T) {
 }
 
 func TestHiddenRequesterRedactedOnMaterializeExisting(t *testing.T) {
+	t.Parallel()
 	const adminTok = "fb_admin_unscoped"
 	ts, h := newScopedTestServer(t, []config.TokenEntry{{Name: "admin", Value: adminTok}})
 	seedRoadmapFixture(t, ts, ts.URL, adminTok)

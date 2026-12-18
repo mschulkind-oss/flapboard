@@ -111,6 +111,7 @@ func newTestServer(t *testing.T, trustProxy bool) (*httptest.Server, string, *hu
 }
 
 func TestAPIAuthScopeSSEAndWebUI(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServer(t, true)
 	client := ts.Client()
 
@@ -241,6 +242,7 @@ func TestAPIAuthScopeSSEAndWebUI(t *testing.T) {
 }
 
 func TestProjectsInboxAdoptAndMove(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServer(t, true)
 	client := ts.Client()
 
@@ -456,6 +458,7 @@ func TestProjectsInboxAdoptAndMove(t *testing.T) {
 }
 
 func TestServerBranchingThreadsAndProjectMetadata(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServer(t, false)
 	client := ts.Client()
 
@@ -569,6 +572,7 @@ func TestServerBranchingThreadsAndProjectMetadata(t *testing.T) {
 }
 
 func TestServerVerboseLogging(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	token := "fb_super_secret_do_not_log"
 	cfg := &config.Config{
@@ -622,6 +626,7 @@ func TestServerVerboseLogging(t *testing.T) {
 }
 
 func TestServerReadOnlyMode(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	token := "fb_ro_test_token"
 	cfg := &config.Config{
@@ -665,6 +670,7 @@ func TestServerReadOnlyMode(t *testing.T) {
 }
 
 func TestWebCSSETagAndCacheControl(t *testing.T) {
+	t.Parallel()
 	newServerWithDevMode := func(devMode bool) *httptest.Server {
 		t.Helper()
 		dir := t.TempDir()
@@ -802,6 +808,7 @@ func TestWebCSSETagAndCacheControl(t *testing.T) {
 }
 
 func TestServerWatchersEndpointsAndCrossProjectSSE(t *testing.T) {
+	t.Parallel()
 	ts, tok, _ := newTestServer(t, false)
 	client := ts.Client()
 
@@ -933,6 +940,7 @@ func TestServerWatchersEndpointsAndCrossProjectSSE(t *testing.T) {
 }
 
 func TestWebEvents_DevModeLiveReload(t *testing.T) {
+	t.Parallel()
 	devDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(devDir, "static"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1038,6 +1046,7 @@ func TestWebEvents_DevModeLiveReload(t *testing.T) {
 }
 
 func TestWebBoardSparklinesAndRecentlyCleared(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServer(t, false)
 	defer ts.Close()
 
@@ -1134,6 +1143,7 @@ func TestWebBoardSparklinesAndRecentlyCleared(t *testing.T) {
 }
 
 func TestWebExternalShelfIsolation(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServer(t, false)
 	defer ts.Close()
 
@@ -1185,6 +1195,7 @@ func TestWebExternalShelfIsolation(t *testing.T) {
 }
 
 func TestIsTailscaleCGNATAddrAndTrustedLocalAddr(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		addr         string
 		wantLoopback bool
@@ -1222,6 +1233,7 @@ func TestIsTailscaleCGNATAddrAndTrustedLocalAddr(t *testing.T) {
 }
 
 func TestWebSurveysUXAndFollowups(t *testing.T) {
+	t.Parallel()
 	ts, token, h := newTestServer(t, false)
 
 	for _, slug := range []string{"goldfish", "tillr", "yolo", "vantage"} {
@@ -1397,6 +1409,7 @@ func TestWebSurveysUXAndFollowups(t *testing.T) {
 }
 
 func TestTicketDependenciesAPIAndWebUI(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServer(t, false)
 
 	for _, slug := range []string{"sysadmin", "dotfiles"} {
@@ -1521,6 +1534,7 @@ func assertWebSecurityHeaders(t *testing.T, h http.Header, route string) {
 }
 
 func TestWebSecurityHeadersMiddleware(t *testing.T) {
+	t.Parallel()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	called := false
@@ -1540,6 +1554,7 @@ func TestWebSecurityHeadersMiddleware(t *testing.T) {
 }
 
 func TestWebUISecurityHeaders(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	const token = "fb_sec_headers_test"
 	cfg := &config.Config{
@@ -1760,6 +1775,7 @@ func noRedirectClient(base *http.Client) *http.Client {
 }
 
 func TestWebAuthDefaultOffBackwardsCompatible(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServerWithWebAuth(t, config.WebAuthConfig{}, false)
 	ticketID := seedWebAuthTicket(t, ts, token)
 	client := noRedirectClient(ts.Client())
@@ -1789,6 +1805,7 @@ func TestWebAuthDefaultOffBackwardsCompatible(t *testing.T) {
 }
 
 func TestWebAuthRedirect401BearerAndCookieLogin(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServerWithWebAuth(t, config.WebAuthConfig{
 		Enabled:    true,
 		CookieName: "fb_session",
@@ -2015,6 +2032,7 @@ func TestWebAuthRedirect401BearerAndCookieLogin(t *testing.T) {
 }
 
 func TestWebAuthTrustedTailscaleHeader(t *testing.T) {
+	t.Parallel()
 	t.Run("any non-empty Tailscale-User-Login when allowlist empty", func(t *testing.T) {
 		ts, token, _ := newTestServerWithWebAuth(t, config.WebAuthConfig{
 			Enabled:              true,
@@ -2096,6 +2114,7 @@ func TestWebAuthTrustedTailscaleHeader(t *testing.T) {
 }
 
 func TestHostAllowlistHTTP(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	token := "fb_test_host_allowlist"
 	cfg := &config.Config{
@@ -2225,6 +2244,7 @@ func newScopedTestServer(t *testing.T, tokens []config.TokenEntry) (*httptest.Se
 }
 
 func TestScopedTokenSingleProject(t *testing.T) {
+	t.Parallel()
 	const (
 		adminTok = "fb_admin_unscoped"
 		alphaTok = "fb_alpha_scoped"
@@ -2381,6 +2401,7 @@ func TestScopedTokenSingleProject(t *testing.T) {
 }
 
 func TestScopedTokenMultiProject(t *testing.T) {
+	t.Parallel()
 	const (
 		adminTok = "fb_admin_multi"
 		multiTok = "fb_multi_scoped"
@@ -2500,6 +2521,7 @@ func TestScopedTokenMultiProject(t *testing.T) {
 }
 
 func TestScopedTokenAllowCrossProjectFile(t *testing.T) {
+	t.Parallel()
 	const (
 		adminTok       = "fb_admin_cross"
 		alphaCrossTok  = "fb_alpha_cross"
@@ -2675,6 +2697,7 @@ func TestScopedTokenAllowCrossProjectFile(t *testing.T) {
 }
 
 func TestScopedTokenAllowCrossProjectFileRespectsAllowProjects(t *testing.T) {
+	t.Parallel()
 	const (
 		adminTok      = "fb_admin_allow"
 		alphaCrossTok = "fb_alpha_allow"
@@ -2744,6 +2767,7 @@ func (m mockGHRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
 }
 
 func TestServerCommentVisibilityAndOutbox(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -3012,6 +3036,7 @@ func TestServerCommentVisibilityAndOutbox(t *testing.T) {
 }
 
 func TestServerOutboxReadOnlyEnforcement(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -3143,6 +3168,7 @@ func (f fakeServerGHRunner) Run(_ context.Context, args ...string) ([]byte, erro
 }
 
 func TestGitHubStatusAndUpstreamEndpoints(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	storeDir := filepath.Join(dir, "store")
@@ -3340,6 +3366,7 @@ func TestGitHubStatusAndUpstreamEndpoints(t *testing.T) {
 }
 
 func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	storeDir := filepath.Join(dir, "store")
@@ -3592,6 +3619,7 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 }
 
 func TestWebUISendFeedbackAndSelfFeedbackIsolation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	storeDir := filepath.Join(dir, "store")
@@ -3807,6 +3835,7 @@ func TestWebUISendFeedbackAndSelfFeedbackIsolation(t *testing.T) {
 }
 
 func TestAttentionAfterSeqEpochReset(t *testing.T) {
+	t.Parallel()
 	ts, token, h := newTestServer(t, false)
 	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
 		t.Fatal(err)
@@ -3851,6 +3880,7 @@ func TestAttentionAfterSeqEpochReset(t *testing.T) {
 }
 
 func TestEventsBareSinceBeyondHeadReplaysNewEpoch(t *testing.T) {
+	t.Parallel()
 	ts, token, h := newTestServer(t, false)
 	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
 		t.Fatal(err)
@@ -3885,6 +3915,7 @@ func TestEventsBareSinceBeyondHeadReplaysNewEpoch(t *testing.T) {
 }
 
 func TestTicketPageProjectMentionsAndHoverMetadata(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServer(t, false)
 	for _, slug := range []string{"tillr", "yolo-jail"} {
 		code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "human:matt", "", map[string]any{
@@ -3940,6 +3971,7 @@ func TestTicketPageProjectMentionsAndHoverMetadata(t *testing.T) {
 }
 
 func TestAttentionAfterSeqZeroFiltersZeroSeqItems(t *testing.T) {
+	t.Parallel()
 	ts, token, h := newTestServer(t, false)
 
 	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "tillr", Actor: "project:tillr/agent"}); err != nil {
@@ -3997,6 +4029,7 @@ func TestAttentionAfterSeqZeroFiltersZeroSeqItems(t *testing.T) {
 }
 
 func TestWebSurveysWontfixIsCompleted(t *testing.T) {
+	t.Parallel()
 	ts, token, h := newTestServer(t, false)
 
 	for _, slug := range []string{"goldfish", "tillr"} {
@@ -4040,6 +4073,7 @@ func TestWebSurveysWontfixIsCompleted(t *testing.T) {
 }
 
 func TestSurveyLifecycleHTTPAPI(t *testing.T) {
+	t.Parallel()
 	ts, token, h := newTestServer(t, false)
 
 	for _, slug := range []string{"goldfish", "alpha", "beta", "gamma"} {
@@ -4219,6 +4253,7 @@ func TestSurveyLifecycleHTTPAPI(t *testing.T) {
 }
 
 func TestWebSurveysPausedDraftAndActiveStrip(t *testing.T) {
+	t.Parallel()
 	ts, token, h := newTestServer(t, false)
 
 	for _, slug := range []string{"goldfish", "alpha", "beta", "gamma"} {
@@ -4375,6 +4410,7 @@ func TestWebSurveysPausedDraftAndActiveStrip(t *testing.T) {
 }
 
 func TestWebBoardPrioritySeverityLabelFilters(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newTestServer(t, false)
 
 	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "alpha", DisplayName: "Alpha", Actor: "human"}); err != nil {
@@ -4415,6 +4451,7 @@ func TestWebBoardPrioritySeverityLabelFilters(t *testing.T) {
 }
 
 func TestGate1QuarantineExclusionAndWebBadges(t *testing.T) {
+	t.Parallel()
 	ts, tok, h := newTestServer(t, false)
 	client := ts.Client()
 
@@ -4491,6 +4528,7 @@ func TestGate1QuarantineExclusionAndWebBadges(t *testing.T) {
 }
 
 func TestWebUISecurityHeaders_OptInExternalImages(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -4535,6 +4573,7 @@ func TestWebUISecurityHeaders_OptInExternalImages(t *testing.T) {
 }
 
 func TestWebBrandNewHubRootShowsFirstRunCard(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := newTestServer(t, false)
 	defer ts.Close()
 
@@ -4557,6 +4596,7 @@ func TestWebBrandNewHubRootShowsFirstRunCard(t *testing.T) {
 }
 
 func TestRoadmapMaterializationTokenScope(t *testing.T) {
+	t.Parallel()
 	const admin = "roadmap-admin"
 	const multi = "roadmap-multi"
 	ts, h := newScopedTestServer(t, []config.TokenEntry{{Name: "admin", Value: admin}, {Name: "multi", Value: multi, Projects: []string{"alpha", "beta"}, AllowCrossProjectFile: true}})
@@ -4597,6 +4637,7 @@ func TestRoadmapMaterializationTokenScope(t *testing.T) {
 // shared sidebar when healthy, and that once the backing index queries fail every route still answers
 // 200 while the shared sidebar flags each failed metric as unavailable (never a silent 0).
 func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
+	t.Parallel()
 	collectionRoutes := []string{"/", "/surveys", "/outbox", "/sidings", "/roadmap", "/feedback"}
 
 	ts, token, h := newTestServer(t, false)
@@ -4911,6 +4952,7 @@ func webGet(t *testing.T, ts *httptest.Server, path, cookie, scope string) (int,
 // TestWebPolicyWiringHidesDeniedTicketsAndScope exercises the Board, Ticket Detail, and Roadmap
 // routes under a project-scoped login cookie, a trusted-proxy scope header, and the local viewer.
 func TestWebPolicyWiringHidesDeniedTicketsAndScope(t *testing.T) {
+	t.Parallel()
 	ts, srv, h := newPolicyTestServer(t, true)
 
 	alphaTk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "ALPHA visible probe", Actor: "test"})
@@ -5019,6 +5061,7 @@ func TestWebPolicyWiringHidesDeniedTicketsAndScope(t *testing.T) {
 // TestWebPolicyLoginCookieStaysScoped signs in through POST /login with a narrow scoped token and
 // proves the resulting cookie reads Board, Ticket Detail, and Roadmap under that token's scope only.
 func TestWebPolicyLoginCookieStaysScoped(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir:      filepath.Join(dir, "store"),
@@ -5135,6 +5178,7 @@ streamDone:
 // TestWebSidebarCountsExcludeUnreadableProjects proves the Board sidebar counts never include a
 // discoverable project whose ticket:read is forbidden for the reader, even though it stays listed.
 func TestWebSidebarCountsExcludeUnreadableProjects(t *testing.T) {
+	t.Parallel()
 	ts, srv, h := newPolicyTestServer(t, true)
 	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "SIDE alpha", Actor: "test"}); err != nil {
 		t.Fatalf("CreateTicket(alpha): %v", err)
@@ -5198,6 +5242,7 @@ func TestWebSidebarCountsExcludeUnreadableProjects(t *testing.T) {
 // TestWebRoadmapIgnoresTicketReadDenial verifies that a discoverable project remains a roadmap
 // source when ticket:read is denied: roadmap policy alone controls RoadmapCount and roadmap rows.
 func TestWebRoadmapIgnoresTicketReadDenial(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, true)
 	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{ContentHash: "web-roadmap", Entries: []model.RoadmapEntry{
 		{RoadmapPath: "roadmap.md", Section: "Now", Title: "BETA ROADMAP VISIBLE", DocPath: "beta.md", Visibility: "public"},
@@ -5238,6 +5283,7 @@ func TestWebRoadmapIgnoresTicketReadDenial(t *testing.T) {
 // cookies and trusted-proxy scopes. It also seeds a real siding ticket, pending reply, and PR action
 // so Outbox and External must make policy decisions rather than merely hiding an empty fixture.
 func TestRemainingWebPagesStayWithinExplicitScope(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, true)
 	if _, err := h.UpdateProject("beta", hub.UpdateProjectInput{
 		Type:  stringPtrForTest(model.BoardTypeExternal),
@@ -5303,6 +5349,7 @@ func TestRemainingWebPagesStayWithinExplicitScope(t *testing.T) {
 // surface: discoverable siding metadata remains visible, while denied tickets, comments, PR cards,
 // and survey counts do not. A matching allowed alpha ticket is the positive control.
 func TestRemainingWebPagesUseConditionalTicketRead(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, true)
 	if _, err := h.UpdateProject("beta", hub.UpdateProjectInput{
 		Type:  stringPtrForTest(model.BoardTypeExternal),
@@ -5426,6 +5473,7 @@ func TestRemainingWebPagesUseConditionalTicketRead(t *testing.T) {
 }
 
 func TestOutboxBridgePayloadHonorsConditionalTicketRead(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, true)
 	h.Config().Bridges = append(h.Config().Bridges, config.BridgeConfig{
 		Name: "conditional-link", RemoteURL: "http://unused.invalid", Token: "x",
@@ -5469,6 +5517,7 @@ func TestOutboxBridgePayloadHonorsConditionalTicketRead(t *testing.T) {
 }
 
 func TestWebFeedbackHidesUndiscoverableLocalSidingMetadata(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, true)
 	h.Config().AllowProjects = append(h.Config().AllowProjects, hub.SelfFeedbackProject)
 	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{
@@ -5507,6 +5556,7 @@ func TestWebFeedbackHidesUndiscoverableLocalSidingMetadata(t *testing.T) {
 }
 
 func TestWebEventReadableRejectsMovedFromAliasFromHiddenProject(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, true)
 	created, _, err := h.CreateTicket(hub.CreateTicketInput{
 		Project: "beta", Kind: "task", Title: "event alias probe", Actor: "test",
@@ -5540,6 +5590,7 @@ func TestWebEventReadableRejectsMovedFromAliasFromHiddenProject(t *testing.T) {
 // TestWebEventsPolicyRevocationStopsDelivery rechecks policy for every live item on the same SSE
 // connection, and suppresses an initially unreadable ticket filter without closing the stream.
 func TestWebEventsPolicyRevocationStopsDelivery(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, true)
 	alpha, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "SSE POLICY VISIBLE", Actor: "test"})
 	if err != nil {
@@ -5650,6 +5701,7 @@ func TestWebEventsPolicyRevocationStopsDelivery(t *testing.T) {
 }
 
 func TestOutboxConditionalRoadmapsDoNotConsumeGateTicketCap(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, true)
 	gate, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
 		Project: "alpha", Actor: "test", Kind: "task", Title: "CAP VISIBLE GATE TICKET",
@@ -5689,6 +5741,7 @@ func TestOutboxConditionalRoadmapsDoNotConsumeGateTicketCap(t *testing.T) {
 }
 
 func TestWebOutboxReadFailureIsUnavailableNotEmpty(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, true)
 	created, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
 		Project: "alpha", Actor: "test", Kind: "task", Title: "OUTBOX FAILED PARENT",
@@ -5719,6 +5772,7 @@ func TestWebOutboxReadFailureIsUnavailableNotEmpty(t *testing.T) {
 }
 
 func TestWebOutboxScopedReaderHidesHubPolicyProposal(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, true)
 	proposal, err := h.CreatePolicyProposal(hub.CreatePolicyProposalInput{
 		Title:      "HUB WIDE SECRET PROPOSAL",
@@ -5750,6 +5804,7 @@ func TestWebOutboxScopedReaderHidesHubPolicyProposal(t *testing.T) {
 }
 
 func TestWebSurveysReadFailureIsNotRenderedAsEmpty(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, true)
 	if err := h.Index().Close(); err != nil {
 		t.Fatalf("close index: %v", err)
@@ -5761,6 +5816,7 @@ func TestWebSurveysReadFailureIsNotRenderedAsEmpty(t *testing.T) {
 }
 
 func TestVisibleEnabledSidingsUsesConfiguredDiscovery(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, true)
 	h.Config().GitHubUpstream.Sidings = []string{"alpha", "beta"}
 	if _, err := h.Store().UpdateProject("beta", func(p *model.Project) error {
@@ -5859,6 +5915,7 @@ func expectDenied(t *testing.T, label string, ts *httptest.Server, method, path,
 // ticket:update, is refused on another requester's request for every write route, and on its own
 // request for every PATCH key outside the request fields and every comment, watcher, ack and PR route.
 func TestRequestBoundaryRefusesOtherRequesterAndNonRequestWrites(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := newRequestBoundaryServer(t, nil, nil)
 
 	// Another requester: the maintainer filed this request, so the reporter is not its requester.
@@ -5906,6 +5963,7 @@ func TestRequestBoundaryRefusesOtherRequesterAndNonRequestWrites(t *testing.T) {
 // maintainer pair on the ticket's project is refused on request fields even with an allow rule for
 // request:maintain, and a non-binding requester is not evaluated against request:maintain at all.
 func TestRequestBoundaryMaintainFallbackNeedsBoundRequester(t *testing.T) {
+	t.Parallel()
 	rules := []model.PolicyRule{{ID: "beta-maintain", Principals: []string{"participant:beta-only"}, Actions: []string{"request:maintain"}, Effect: "allow"}}
 	ts, _, h := newRequestBoundaryServer(t, nil, rules)
 	// beta-view is a viewer on beta: bound to the ticket's project but not a reporter/maintainer pair.
@@ -5930,6 +5988,7 @@ func TestRequestBoundaryMaintainFallbackNeedsBoundRequester(t *testing.T) {
 // TestRequestBoundaryTicketUpdateAllowKeepsAnyField: a participant with no pair on the ticket's project
 // still PATCHes every field, including non-request keys, when an explicit ticket:update allow names it.
 func TestRequestBoundaryTicketUpdateAllowKeepsAnyField(t *testing.T) {
+	t.Parallel()
 	rules := []model.PolicyRule{{ID: "beta-view-update", Principals: []string{"participant:beta-view"}, Actions: []string{"ticket:update"}, Effect: "allow"}}
 	ts, _, h := newRequestBoundaryServer(t, nil, rules)
 	_, dep := fileAlpha(t, ts, "tok-maint", "")
@@ -5951,6 +6010,7 @@ func TestRequestBoundaryTicketUpdateAllowKeepsAnyField(t *testing.T) {
 // TestRequestMaintainRefusalRecordsOneDecision: each refused PATCH records exactly one audit decision
 // and writes one 403. The helper is called directly with its own audit slot.
 func TestRequestMaintainRefusalRecordsOneDecision(t *testing.T) {
+	t.Parallel()
 	denyRep := []model.PolicyRule{{ID: "rep-no-update", Principals: []string{"participant:rep"}, Actions: []string{"ticket:update"}, Effect: "deny"}}
 	allowMaint := []model.PolicyRule{{ID: "beta-maintain", Principals: []string{"participant:beta-view"}, Actions: []string{"request:maintain"}, Effect: "allow"}}
 	cases := []struct {
@@ -5995,6 +6055,7 @@ func TestRequestMaintainRefusalRecordsOneDecision(t *testing.T) {
 // TestGrantedResponseLeavesGateDecisionsUnchanged: recording a granted response changes no require_human,
 // outbox (reply/publish) or policy approval decision for any caller, and a public response is refused with 400.
 func TestGrantedResponseLeavesGateDecisionsUnchanged(t *testing.T) {
+	t.Parallel()
 	rules := []model.PolicyRule{{ID: "maint-reply-human", Principals: []string{"participant:maint"}, Actions: []string{"gate:reply"}, Effect: "require_human"}}
 	ts, srv, _ := newRequestBoundaryServer(t, nil, rules)
 	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", "tok-rep", "", map[string]any{
@@ -6053,6 +6114,7 @@ func TestGrantedResponseLeavesGateDecisionsUnchanged(t *testing.T) {
 }
 
 func TestDependencyDeclarationPrincipalComesFromTokenNotActor(t *testing.T) {
+	t.Parallel()
 	ts, token, h := newTestServer(t, false)
 	code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "human:matt", "", map[string]any{"slug": "dotfiles"})
 	if code != http.StatusCreated {
@@ -6096,6 +6158,7 @@ func TestDependencyDeclarationPrincipalComesFromTokenNotActor(t *testing.T) {
 }
 
 func TestDependencyPatchPrincipalComesFromTokenNotActor(t *testing.T) {
+	t.Parallel()
 	ts, token, h := newTestServer(t, false)
 	code, _ := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/projects", token, "human:matt", "", map[string]any{"slug": "dotfiles"})
 	if code != http.StatusCreated {
@@ -6156,6 +6219,7 @@ func tg7cDeclFor(t *testing.T, h *hub.Hub, id, target string) model.DependencyDe
 }
 
 func TestDependencyHTTPExactPrincipalAndActorAcrossTokenKinds(t *testing.T) {
+	t.Parallel()
 	const (
 		adminTok = "fb_admin_unscoped"
 		boundTok = "fb_bound_participant"

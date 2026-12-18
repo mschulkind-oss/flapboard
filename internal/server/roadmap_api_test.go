@@ -36,6 +36,7 @@ func seedRoadmapFixture(t *testing.T, ts interface{ Client() *http.Client }, url
 }
 
 func TestCompartmentHTTP(t *testing.T) {
+	t.Parallel()
 	const (
 		adminTok = "fb_admin_unscoped"
 		alphaTok = "fb_alpha_scoped"
@@ -84,6 +85,7 @@ func TestCompartmentHTTP(t *testing.T) {
 }
 
 func TestRoadmapSyncAPI(t *testing.T) {
+	t.Parallel()
 	const adminTok = "fb_admin_unscoped"
 	ts, _ := newScopedTestServer(t, []config.TokenEntry{{Name: "admin", Value: adminTok}})
 	client := ts.Client()
@@ -141,6 +143,7 @@ func TestRoadmapSyncAPI(t *testing.T) {
 // isolation as the API: a token bound to alpha must not see beta tickets on the board, in
 // search, or on the ticket detail page (which must return the uniform 404).
 func TestCompartmentWebUIHidesDeniedProjects(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	beta, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "zebra compartment secret", Kind: "task", Actor: "test"})
 	if err != nil {
@@ -162,6 +165,7 @@ func TestCompartmentWebUIHidesDeniedProjects(t *testing.T) {
 // principal without access to beta gets the same 404 as for a missing project, and beta's
 // entries, titles, and slug never appear in the aggregate page or sidebar.
 func TestWebRoadmapRoutesIsolation(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
 		{RepoKey: "beta-public", Title: "Beta public roadmap", Section: "Now", Visibility: "public"},
@@ -219,6 +223,7 @@ func TestWebRoadmapRoutesIsolation(t *testing.T) {
 // TestWebRoadmapMaterializedLinkAndBoardSeparation checks that materialized roadmap tickets are
 // linked from the Roadmap tab but stay out of the default board.
 func TestWebRoadmapMaterializedLinkAndBoardSeparation(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	if _, err := h.SyncRoadmap("alpha", model.RoadmapSnapshot{Entries: []model.RoadmapEntry{
 		{RepoKey: "alpha-feature", Title: "Quokka roadmap feature", Section: "Now", Visibility: "public"},
@@ -249,6 +254,7 @@ func TestWebRoadmapMaterializedLinkAndBoardSeparation(t *testing.T) {
 // TestWebRoadmapOriginatingTicketsFiltered checks that originating ticket refs the reader cannot
 // read are omitted from the Roadmap tab, leaving no link or ID behind.
 func TestWebRoadmapOriginatingTicketsFiltered(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	hidden, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden origin", Kind: "task", Actor: "test"})
 	if err != nil {
@@ -340,6 +346,7 @@ func writeCharterSharing(t *testing.T, h *hub.Hub, project, content string) {
 // TestCharterReadWithoutDiscovery: one undiscoverable caller reads the public charter while the
 // roadmap is 404 and beta stays absent from project listing, search and the Web sidebar.
 func TestCharterReadWithoutDiscovery(t *testing.T) {
+	t.Parallel()
 	ts, h := newCharterServer(t, true)
 	client := ts.Client()
 	seedRoadmapFixture(t, ts, ts.URL, charterAdminTok)
@@ -394,6 +401,7 @@ func TestCharterReadWithoutDiscovery(t *testing.T) {
 // narrowed-token 404, publishing never edits sharing.yaml or widens disclosure, and publishing
 // needs doc:sync.
 func TestCharterDisclosureFromSharingOnly(t *testing.T) {
+	t.Parallel()
 	ts, h := newCharterServer(t, false)
 	client := ts.Client()
 	seedRoadmapFixture(t, ts, ts.URL, charterAdminTok)
@@ -476,6 +484,7 @@ func TestCharterDisclosureFromSharingOnly(t *testing.T) {
 // TestCharterPublishRefusalsAndNoOp pins the publish rules: invalid-charter refusals that leave
 // charter.json byte-identical, and an identical republish as a no-op.
 func TestCharterPublishRefusalsAndNoOp(t *testing.T) {
+	t.Parallel()
 	ts, h := newCharterServer(t, false)
 	client := ts.Client()
 	seedRoadmapFixture(t, ts, ts.URL, charterAdminTok)
@@ -581,6 +590,7 @@ func newProvenanceServerWith(t *testing.T, pol model.PolicyConfig, sharing strin
 // TestRollbackReadyListing: rollback_ready needs a covering forbid rule for every audience and a
 // parseable sharing.yaml; a rule missing project:discover does not count.
 func TestRollbackReadyListing(t *testing.T) {
+	t.Parallel()
 	forbid := func(actions []string, principal string) model.PolicyRule {
 		return model.PolicyRule{Effect: "forbid", Actions: actions, Principals: []string{principal}}
 	}
@@ -614,6 +624,7 @@ func TestRollbackReadyListing(t *testing.T) {
 // TestRefreshNonMatchingIsNotFound: a non-owner caller whose principal does not match the named
 // audience gets the shared 404 from refresh, and an owner may refresh.
 func TestRefreshNonMatchingIsNotFound(t *testing.T) {
+	t.Parallel()
 	ts, _ := newProvenanceServer(t)
 	client := ts.Client()
 	code, body := doReq(t, client, "POST", ts.URL+"/v1/projects/beta/roadmap/versions/partners/refresh", provScopedTok, "", "alpha", nil)
@@ -631,6 +642,7 @@ func TestRefreshNonMatchingIsNotFound(t *testing.T) {
 // before the owner check runs, so the route assertions accept the shared 403 or 404. The owner check
 // itself is pinned by TestRequireOwnerPrincipalForbids, which calls the gate that all three routes use.
 func TestAudienceRecordsOwnerOnly(t *testing.T) {
+	t.Parallel()
 	// Grant the two non-owner principals discovery, roadmap reads and roadmap:sync through policy,
 	// so authorizeSync passes and only the owner guard can refuse the audience routes.
 	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
@@ -719,6 +731,7 @@ func TestAudienceRecordsOwnerOnly(t *testing.T) {
 // TestRequireOwnerPrincipalForbids: the owner gate that the listing, publish and verification routes
 // call answers 403 with no records for a non-owner, and lets an owner through.
 func TestRequireOwnerPrincipalForbids(t *testing.T) {
+	t.Parallel()
 	_, h := newProvenanceServerWith(t, model.PolicyConfig{}, provSharing)
 	srv, err := New(h, Options{DisableWebUI: true, TrustActorHeader: true})
 	if err != nil {
@@ -761,6 +774,7 @@ func TestRequireOwnerPrincipalForbids(t *testing.T) {
 // TestAudienceVersionStaleAndUnknownAudience: verifying a superseded hash is 409 stale_version,
 // an audience without sharing is a 404, and a sync with a mismatched source_repo is 409.
 func TestAudienceVersionStaleAndUnknownAudience(t *testing.T) {
+	t.Parallel()
 	ts, h := newProvenanceServer(t)
 	client := ts.Client()
 	base := ts.URL + "/v1/projects/beta/roadmap"
@@ -813,6 +827,7 @@ func TestAudienceVersionStaleAndUnknownAudience(t *testing.T) {
 // TestRefreshMatchingCallerWithoutDiscovery: a non-owner whose first matching audience is the named
 // audience may refresh it even when project:discover is forbidden to it; other audiences stay 404.
 func TestRefreshMatchingCallerWithoutDiscovery(t *testing.T) {
+	t.Parallel()
 	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n  - name: fast\n    principals: [hub:fast]\n    maintainer_updates: true\n"
 	pol := model.PolicyConfig{Rules: []model.PolicyRule{{Effect: "forbid", Actions: []string{"project:discover"}, Principals: []string{"bridge:partner"}}}}
 	ts, _ := newProvenanceServerWith(t, pol, partnerSharing)
@@ -830,6 +845,7 @@ func TestRefreshMatchingCallerWithoutDiscovery(t *testing.T) {
 // TestIdenticalPendingPublishKeepsApprovalURL: an identical pending publish still returns the
 // approval_url, so a retry after a lost response can recover the approval link.
 func TestIdenticalPendingPublishKeepsApprovalURL(t *testing.T) {
+	t.Parallel()
 	ts, _ := newProvenanceServer(t)
 	client := ts.Client()
 	payload := map[string]any{"entries": []any{map[string]any{"repo_key": "k", "title": "same"}}}

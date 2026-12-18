@@ -68,6 +68,7 @@ func mintHumanSessionClient(t *testing.T, ts *httptest.Server, srv *Server) *htt
 }
 
 func TestHumanAuthTokenFileCreation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	storeDir := filepath.Join(dir, "store")
@@ -116,6 +117,7 @@ func TestHumanAuthTokenFileCreation(t *testing.T) {
 }
 
 func TestHumanAuthCodeExchangeRollingCookieAndCSRF(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
@@ -276,6 +278,7 @@ func TestHumanAuthCodeExchangeRollingCookieAndCSRF(t *testing.T) {
 }
 
 func TestHumanGatesRejectAgentTokensAndTailscaleHeader(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
@@ -407,6 +410,7 @@ func TestHumanGatesRejectAgentTokensAndTailscaleHeader(t *testing.T) {
 }
 
 func TestHumanAuthPrefetchSignedInRedirectAndHTMLRecovery(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
@@ -570,6 +574,7 @@ func FuzzHumanSessionCookie(f *testing.F) {
 }
 
 func TestCheckSameOriginCSRF(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		host   string
@@ -641,6 +646,7 @@ func TestCheckSameOriginCSRF(t *testing.T) {
 }
 
 func TestWebUIHumanAuthStatusBadge(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
@@ -771,6 +777,7 @@ func TestWebUIHumanAuthStatusBadge(t *testing.T) {
 }
 
 func TestHumanApprovalRequiredHTMLForBrowserAndJSONForAPI(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte("bind_addr: 127.0.0.1:0\n"), 0o600); err != nil {
@@ -923,6 +930,7 @@ func TestHumanApprovalRequiredHTMLForBrowserAndJSONForAPI(t *testing.T) {
 }
 
 func TestLoopbackIPRedirectsBrowsersToLocalhost(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, method, host, path, accept, xfh string
 		want                                  string
@@ -958,6 +966,7 @@ func TestLoopbackIPRedirectsBrowsersToLocalhost(t *testing.T) {
 }
 
 func TestCanonicalLocalhostOptionGatesRedirect(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		ts, _, h := newTestServer(t, false)
 		ts.Close()
@@ -980,6 +989,7 @@ func TestCanonicalLocalhostOptionGatesRedirect(t *testing.T) {
 }
 
 func TestGitHubStatusProbeIsCachedSoPageLoadsDoNotSpendAPIQuota(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	authCalls := 0
 	runner := fakeServerGHRunner{fn: func(args ...string) ([]byte, error) {

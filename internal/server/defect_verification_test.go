@@ -49,6 +49,7 @@ func explainEffect(t *testing.T, ts *httptest.Server, query string) (string, boo
 }
 
 func TestDefectVerificationRoutesAndExplainAgreement(t *testing.T) {
+	t.Parallel()
 	ts, srv, h := newPolicyTestServer(t, false)
 	srv.tokens = append(srv.tokens,
 		config.ResolvedToken{Name: "qa", Value: "tok-qa", Kind: "project", Projects: []string{"alpha"}, DefectVerifier: true},
@@ -108,6 +109,7 @@ func TestDefectVerificationRoutesAndExplainAgreement(t *testing.T) {
 }
 
 func TestHypotheticalExplainReadsDefectVerifiedQuery(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := newPolicyTestServer(t, false)
 	base := "action=gate:build&project=alpha&kind=bug&provenance=github:o/a&trust=untrusted"
 	if eff, _ := explainEffect(t, ts, base); eff != "deny" {
@@ -123,6 +125,7 @@ func TestHypotheticalExplainReadsDefectVerifiedQuery(t *testing.T) {
 }
 
 func TestTicketExplainAdmitMatchesIntakeAuthor(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	h.Config().Policy.ExternalDefaults = &model.ExternalActionDefaults{Consider: model.ConsiderHold}
 	for _, author := range []string{"trusted-alice", "bob"} {
@@ -151,6 +154,7 @@ func TestTicketExplainAdmitMatchesIntakeAuthor(t *testing.T) {
 // model.MaxBodyBytes but are written as six-byte \u00XX escapes, so the raw body is far larger than
 // the decoded size. Valid encodings of in-limit fields must be accepted, and one byte more must not.
 func TestDefectVerificationEscapedFieldsAtLimitThroughHTTP(t *testing.T) {
+	t.Parallel()
 	ts, srv, h := newPolicyTestServer(t, false)
 	srv.tokens = append(srv.tokens,
 		config.ResolvedToken{Name: "qa", Value: "tok-qa", Kind: "project", Projects: []string{"alpha"}, DefectVerifier: true},

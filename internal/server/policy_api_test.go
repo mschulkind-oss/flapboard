@@ -93,6 +93,7 @@ func newPolicyTestServerIndexed(t *testing.T, trustProxy bool) (*httptest.Server
 }
 
 func TestPolicyExplainAndAuthoritativePrincipals(t *testing.T) {
+	t.Parallel()
 	ts, srv, h := newPolicyTestServer(t, true)
 
 	// Unauthenticated request is rejected.
@@ -247,6 +248,7 @@ func TestPolicyExplainAndAuthoritativePrincipals(t *testing.T) {
 // only the ticket's canonical attributes: every conflicting resource query parameter leaves the
 // Resource and Decision identical to the query-free ticket explain, which is what intake uses.
 func TestPolicyExplainTicketIgnoresResourceQueryOverrides(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	cfg := h.Config()
 	// A kind-scoped gate:admit deny rule, so kind overrides would change the outcome if honored.
@@ -339,6 +341,7 @@ func explainDecision(t *testing.T, ts *httptest.Server, rawQuery string) policyE
 }
 
 func TestPolicyExplainDefectVerifiedOnlyFromCanonicalRecord(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	ticket, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
 		Project:    "beta",
@@ -391,6 +394,7 @@ func TestPolicyExplainDefectVerifiedOnlyFromCanonicalRecord(t *testing.T) {
 }
 
 func TestPolicyRulesEndpointVisibility(t *testing.T) {
+	t.Parallel()
 	ts, srv, _ := newPolicyTestServer(t, false)
 
 	// Alpha-scoped token does not see secret-other-jail and cannot filter to beta.
@@ -491,6 +495,7 @@ func sameStrings(a, b []string) bool {
 }
 
 func TestWebReadContextAuthModes(t *testing.T) {
+	t.Parallel()
 	ts, srv, _ := newPolicyTestServer(t, true)
 	humanClient := mintHumanSessionClient(t, ts, srv)
 	base, _ := url.Parse(ts.URL)
@@ -568,6 +573,7 @@ func TestWebReadContextAuthModes(t *testing.T) {
 }
 
 func TestReadGateProjectDiscoverDenyOverAllow(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		setup func(t *testing.T, h *hub.Hub, srv *Server)
@@ -626,6 +632,7 @@ func TestReadGateProjectDiscoverDenyOverAllow(t *testing.T) {
 }
 
 func TestReadGateTicketRulesCandidatesAndPrefix(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
@@ -662,6 +669,7 @@ func TestReadGateTicketRulesCandidatesAndPrefix(t *testing.T) {
 }
 
 func TestReadGateHasConditionalRules(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	gate := srv.buildReadGate(policy.HumanPrincipal(), nil)
 	for _, tc := range []struct {
@@ -686,6 +694,7 @@ func TestReadGateHasConditionalRules(t *testing.T) {
 }
 
 func TestPolicyExplainOverridesUniform404AndAgreement(t *testing.T) {
+	t.Parallel()
 	ts, srv, h := newPolicyTestServer(t, false)
 	beta, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta hidden", Kind: "task", Actor: "test"})
 	if err != nil {
@@ -812,6 +821,7 @@ func newSanitizeFixture(t *testing.T) (*Server, *hub.Hub, string, string, string
 }
 
 func TestSanitizeTicketScopedGateStripsUnreadableRefs(t *testing.T) {
+	t.Parallel()
 	srv, _, own, beta, gm := newSanitizeFixture(t)
 	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
 
@@ -859,6 +869,7 @@ func TestSanitizeTicketScopedGateStripsUnreadableRefs(t *testing.T) {
 }
 
 func TestSanitizeTicketHumanGateKeepsLegacyAndCustomPrefixRefs(t *testing.T) {
+	t.Parallel()
 	srv, _, own, beta, gm := newSanitizeFixture(t)
 	gate := srv.buildReadGate(policy.HumanPrincipal(), nil)
 	in := sanitizeFixtureTicket(own, beta, gm)
@@ -878,6 +889,7 @@ func TestSanitizeTicketHumanGateKeepsLegacyAndCustomPrefixRefs(t *testing.T) {
 }
 
 func TestSanitizeTicketCustomPrefixAndDanglingRefs(t *testing.T) {
+	t.Parallel()
 	srv, _, _, _, _ := newSanitizeFixture(t)
 	scoped := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
 	ag := srv.newWebReadGateForRequest(bearerReq("tok-ag"))
@@ -892,6 +904,7 @@ func TestSanitizeTicketCustomPrefixAndDanglingRefs(t *testing.T) {
 }
 
 func TestSanitizeTicketLegacyAndMovedAliases(t *testing.T) {
+	t.Parallel()
 	srv, h, _, _, _ := newSanitizeFixture(t)
 	moving, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "moving", Kind: "task", Actor: "test"})
 	if err != nil {
@@ -917,6 +930,7 @@ func TestSanitizeTicketLegacyAndMovedAliases(t *testing.T) {
 }
 
 func TestSanitizeTicketCompartmentAllowForbid(t *testing.T) {
+	t.Parallel()
 	srv, h, _, _, _ := newSanitizeFixture(t)
 	setPolicyProject(t, h, "delta", func(p *model.Project) { p.Visibility = "public" })
 	in := model.Ticket{Project: "alpha", Targets: []string{"delta"}, Watchers: []string{"project:delta"}}
@@ -975,6 +989,7 @@ func sanitizeEventPayload(t *testing.T, own, beta string) map[string]any {
 }
 
 func TestSanitizeEventScopedReplayAndClone(t *testing.T) {
+	t.Parallel()
 	srv, _, own, beta, _ := newSanitizeFixture(t)
 	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
 
@@ -1027,6 +1042,7 @@ func TestSanitizeEventScopedReplayAndClone(t *testing.T) {
 }
 
 func TestSanitizeEventStringAndStringSliceForms(t *testing.T) {
+	t.Parallel()
 	srv, _, own, beta, _ := newSanitizeFixture(t)
 	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
 	in := model.Event{Project: "alpha", Payload: map[string]any{
@@ -1066,6 +1082,7 @@ func TestSanitizeEventStringAndStringSliceForms(t *testing.T) {
 }
 
 func TestIDReadableHidesMovedFromAliasesFromHiddenProjects(t *testing.T) {
+	t.Parallel()
 	srv, h, _, beta, gm := newSanitizeFixture(t)
 	// beta is private and hidden from tok-ag; moving its ticket into readable gamma must not
 	// reveal the hidden moved-from alias or the ticket.moved from_id payload.
@@ -1107,6 +1124,7 @@ func TestIDReadableHidesMovedFromAliasesFromHiddenProjects(t *testing.T) {
 }
 
 func TestPolicyExplainNarrowedByTrustedScopeReturns404ForSiblingProjects(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, true)
 	// Both sibling projects are public, so the only reason to hide a ticket is the scope narrowing.
 	for _, slug := range []string{"alpha", "beta"} {
@@ -1157,6 +1175,7 @@ func TestPolicyExplainNarrowedByTrustedScopeReturns404ForSiblingProjects(t *test
 }
 
 func TestCandidateProjectsRequiresDiscoverBeforeConditional(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
 	// alpha is private and carries a project-level attribute rule (conditional). An anonymous
@@ -1184,6 +1203,7 @@ func TestCandidateProjectsRequiresDiscoverBeforeConditional(t *testing.T) {
 }
 
 func TestBuildReadGateCandidatesIncludeInboxForHubOnly(t *testing.T) {
+	t.Parallel()
 	_, srv, _ := newPolicyTestServer(t, true)
 	addPolicyToken(srv, "alpha-only", "tok-alpha-only", "alpha")
 	hubPrincipal := policy.Principal{ID: "web:local", Kind: policy.PrincipalHub}
@@ -1209,6 +1229,7 @@ func TestBuildReadGateCandidatesIncludeInboxForHubOnly(t *testing.T) {
 }
 
 func TestCandidateProjectsZeroPermittedIsNonNilAndFailsClosedDownstream(t *testing.T) {
+	t.Parallel()
 	srv, h, own, _, _ := newSanitizeFixture(t)
 	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
 	// An explicit empty narrowing permits zero projects.
@@ -1242,6 +1263,7 @@ func TestCandidateProjectsZeroPermittedIsNonNilAndFailsClosedDownstream(t *testi
 }
 
 func TestReadGateLoadErrFailsClosed(t *testing.T) {
+	t.Parallel()
 	srv, _, own, beta, gm := newSanitizeFixture(t)
 	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
 	gate.loadErr = true
@@ -1274,6 +1296,7 @@ func TestReadGateLoadErrFailsClosed(t *testing.T) {
 }
 
 func TestSanitizeEventCommentAndMoveReferences(t *testing.T) {
+	t.Parallel()
 	srv, _, own, beta, _ := newSanitizeFixture(t)
 	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
 
@@ -1359,6 +1382,7 @@ func getReadSurface(t *testing.T, ts *httptest.Server, token, path string) (int,
 // about beta tickets through ticket, list, or search responses, and that hidden lookups share the
 // uniform not-found response.
 func TestReadSurfacesHideRestrictedTicketsAndLinks(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	beta, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta secret", Kind: "task", Actor: "test"})
 	if err != nil {
@@ -1391,6 +1415,7 @@ func TestReadSurfacesHideRestrictedTicketsAndLinks(t *testing.T) {
 // TestReadSurfacesPaginateOnlyPermittedTickets checks that a conditional ticket rule does not let
 // hidden tickets consume the requested page size on list and search.
 func TestReadSurfacesPaginateOnlyPermittedTickets(t *testing.T) {
+	t.Parallel()
 	ts, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
@@ -1444,6 +1469,7 @@ func TestReadSurfacesPaginateOnlyPermittedTickets(t *testing.T) {
 // TestReadSurfacesDenyUnboundJailToken checks that a jail principal denied every action sees no
 // projects, tickets, attention items, or rules through the existing read routes.
 func TestReadSurfacesDenyUnboundJailToken(t *testing.T) {
+	t.Parallel()
 	ts, srv, h := newPolicyTestServer(t, false)
 	srv.tokens = append(srv.tokens, config.ResolvedToken{Name: "other", Value: "tok-other", Jail: "other"})
 	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "alpha item", Kind: "task", Actor: "test"}); err != nil {
@@ -1469,6 +1495,7 @@ func TestReadSurfacesDenyUnboundJailToken(t *testing.T) {
 // TestReadSurfacesHideDeniedSidingAndAttention checks that github status and attention responses
 // never name a project the token cannot discover.
 func TestReadSurfacesHideDeniedSidingAndAttention(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta incoming", Kind: "task", Actor: "test"}); err != nil {
 		t.Fatalf("CreateTicket beta: %v", err)
@@ -1574,6 +1601,7 @@ func anyContains(msgs []sseMsg, s string) bool {
 // sanitizeEvent to replayed and live events, that a policy change takes effect on an open stream
 // without reconnecting, and that an unbound hub caller keeps full access.
 func TestEventsSSEReplayLiveAndMidStreamRevocation(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	beta, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta secret", Kind: "task", Actor: "test"})
 	if err != nil {
@@ -1634,6 +1662,7 @@ func TestEventsSSEReplayLiveAndMidStreamRevocation(t *testing.T) {
 // TestGetTicketSanitizesCommentReferences checks that a readable ticket does not disclose hidden
 // project names through comment Author or To references, while visible recipients are kept.
 func TestGetTicketSanitizesCommentReferences(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	alpha, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "alpha public", Kind: "task", Actor: "test"})
 	if err != nil {
@@ -1671,6 +1700,7 @@ func TestGetTicketSanitizesCommentReferences(t *testing.T) {
 // TestAttentionFiltersConditionallyForbiddenTickets checks that attention hides a ticket a principal
 // may not read even when its project is discoverable.
 func TestAttentionFiltersConditionallyForbiddenTickets(t *testing.T) {
+	t.Parallel()
 	ts, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
@@ -1696,6 +1726,7 @@ func TestAttentionFiltersConditionallyForbiddenTickets(t *testing.T) {
 // TestPolicyRulesHideHiddenProjectNames checks that rule summaries list only projects the caller may
 // discover, and that a rule naming only hidden projects is omitted.
 func TestPolicyRulesHideHiddenProjectNames(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	h.Config().Policy.Rules = append(h.Config().Policy.Rules,
 		model.PolicyRule{ID: "alpha-beta-mixed", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Projects: []string{"alpha", "beta"}, Effect: "allow"},
@@ -1733,6 +1764,7 @@ func TestPolicyRulesHideHiddenProjectNames(t *testing.T) {
 // TestEventsSSEAcceptsHumanSession checks that an authorized host human session can open /v1/events
 // and receives unrestricted replay and live events, as the hub bearer token does.
 func TestEventsSSEAcceptsHumanSession(t *testing.T) {
+	t.Parallel()
 	ts, srv, h := newPolicyTestServer(t, false)
 	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "beta human secret", Kind: "task", Actor: "test"}); err != nil {
 		t.Fatalf("CreateTicket beta: %v", err)
@@ -1757,6 +1789,7 @@ func TestEventsSSEAcceptsHumanSession(t *testing.T) {
 }
 
 func TestReadGateDiscoverableProjectsAndTicketIDReadable(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	addPolicyToken(srv, "ag", "tok-ag", "alpha", "gamma")
 	setPolicyProject(t, h, "gamma", func(p *model.Project) { p.Visibility = "public" })
@@ -1789,6 +1822,7 @@ func TestReadGateDiscoverableProjectsAndTicketIDReadable(t *testing.T) {
 }
 
 func TestDependencyEventsFailClosedOnHiddenOrMissingBlocker(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	dep, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "dependent", Kind: "task", Actor: "test"})
 	if err != nil {
@@ -1818,6 +1852,7 @@ func TestDependencyEventsFailClosedOnHiddenOrMissingBlocker(t *testing.T) {
 }
 
 func TestDependencyEventProjectionHidesSiblings(t *testing.T) {
+	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, false)
 	dep, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "dependent", Kind: "task", Actor: "test"})
 	blocker, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "visible blocker", Kind: "task", Actor: "test"})
@@ -1866,6 +1901,7 @@ func TestDependencyEventProjectionHidesSiblings(t *testing.T) {
 // TestDependencyFulfillmentWireRedaction checks the bytes a restricted viewer receives on
 // /v1/events (live and ?type=-filtered replay) and /v1/attention when a hidden sibling is still open.
 func TestDependencyFulfillmentWireRedaction(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	blocker, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "wire visible blocker", Kind: "task", Actor: "test"})
 	if err != nil {
@@ -1905,6 +1941,7 @@ func TestDependencyFulfillmentWireRedaction(t *testing.T) {
 // a hidden blocker's fulfillment is suppressed, a visible blocker with a hidden open sibling is
 // projected to all_dependencies_resolved, and neither the snapshot nor hidden IDs reach the wire.
 func TestDependencyFulfillmentLiveWire(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	blocker, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "live visible blocker", Kind: "task", Actor: "test"})
 	hiddenSib, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "live hidden sibling", Kind: "task", Actor: "test"})
@@ -1950,6 +1987,7 @@ func TestDependencyFulfillmentLiveWire(t *testing.T) {
 // all_dependencies_resolved is never promoted on a ?type= replay and that its normalized form omits
 // the hidden sibling and the all_resolved flag.
 func TestDependencyLegacyReplayUnderTypeFilter(t *testing.T) {
+	t.Parallel()
 	ts, _, h, idx := newPolicyTestServerIndexed(t, false)
 	blocker, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "legacy blocker", Kind: "task", Actor: "test"})
 	openSib, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "legacy open sibling", Kind: "task", Actor: "test"})
@@ -1987,6 +2025,7 @@ func TestDependencyLegacyReplayUnderTypeFilter(t *testing.T) {
 // TestDependencyEventsRedactUndiscoverableSubscribers checks that a status change's
 // lifecycle_subscribers list never names a project the restricted viewer cannot discover.
 func TestDependencyEventsRedactUndiscoverableSubscribers(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	blocker, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "subscribed blocker", Kind: "task", Actor: "test"})
 	if _, _, err := h.SetLifecycleSubscription(blocker.ID, "beta", []string{"started"}, "project:beta/agent"); err != nil {
@@ -2006,6 +2045,7 @@ func TestDependencyEventsRedactUndiscoverableSubscribers(t *testing.T) {
 // readable blocker_id but a missing blocker_display_id or blocker_status is withheld from /v1/events
 // and cannot advance or create a /v1/attention item for the same viewer.
 func TestDependencyMalformedEventsAgreeAcrossEventsAndAttention(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	blocker, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "malformed visible blocker", Kind: "task", Actor: "test"})
 	if err != nil {
@@ -2046,6 +2086,7 @@ func TestDependencyMalformedEventsAgreeAcrossEventsAndAttention(t *testing.T) {
 // TestTicketSubscriptionsGetPutDeleteNoDependency checks subscription lifecycle and that no
 // dependency edge is created as a side effect.
 func TestTicketSubscriptionsGetPutDeleteNoDependency(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	tk, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "subscribed", Kind: "task", Actor: "test"})
 	put := func(token, body string) (int, []byte) {
@@ -2100,6 +2141,7 @@ func TestTicketSubscriptionsGetPutDeleteNoDependency(t *testing.T) {
 // transitions does not retroactively surface an earlier event, and that a matching subscription
 // still does.
 func TestSubscriptionReplacementDoesNotSurfaceOldTransition(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	resolved, inProgress := "resolved", "in_progress"
 	tk, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "subscribed", Kind: "task", Actor: "test"})

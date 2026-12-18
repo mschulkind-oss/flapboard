@@ -83,6 +83,7 @@ func mintConsumerClient(t *testing.T, ts *httptest.Server, srv *Server, principa
 }
 
 func TestConsumerHumanMintAndCookieIdentity(t *testing.T) {
+	t.Parallel()
 	srv, ts := newConsumerTestServer(t, []config.ConsumerConfig{{Name: "hayley", Projects: []string{"demo"}}})
 
 	for principal, want := range map[string]int{"human:nobody": http.StatusNotFound, "Bad.Name": http.StatusBadRequest} {
@@ -132,6 +133,7 @@ func TestConsumerHumanMintAndCookieIdentity(t *testing.T) {
 }
 
 func TestConsumerRevokedWhenRemovedFromConfig(t *testing.T) {
+	t.Parallel()
 	srv, ts := newConsumerTestServer(t, []config.ConsumerConfig{{Name: "hayley"}})
 	client := mintConsumerClient(t, ts, srv, "hayley")
 	u, _ := http.NewRequest(http.MethodGet, ts.URL, nil)
@@ -157,6 +159,7 @@ func TestConsumerRevokedWhenRemovedFromConfig(t *testing.T) {
 }
 
 func TestConsumerBoundProjectsFailClosed(t *testing.T) {
+	t.Parallel()
 	srv, _ := newConsumerTestServer(t, []config.ConsumerConfig{{Name: "scoped", Boundaries: []string{"work"}}})
 	p, bound := srv.consumerReadPrincipal("scoped")
 	if p.Kind == policy.PrincipalConsumer || bound == nil || len(bound) != 0 {

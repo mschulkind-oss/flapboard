@@ -92,6 +92,7 @@ func newUIReadOnlyServer(t *testing.T, h *hub.Hub) (*httptest.Server, *Server) {
 }
 
 func TestUIAPIEndpointsReadOnlyViewModels(t *testing.T) {
+	t.Parallel()
 	rwTS, token, h := newTestServerWithWebAuth(t, config.WebAuthConfig{}, false)
 	ticketID := seedWebAuthTicket(t, rwTS, token)
 	ts, _ := newUIReadOnlyServer(t, h)
@@ -147,6 +148,7 @@ func TestUIAPIEndpointsReadOnlyViewModels(t *testing.T) {
 }
 
 func TestUIAPITrustedScopeIsolation(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServer(t, true)
 	seedUIProject(t, ts, token, "alpha")
 	seedUIProject(t, ts, token, "beta")
@@ -190,6 +192,7 @@ func TestUIAPITrustedScopeIsolation(t *testing.T) {
 }
 
 func TestUIAPIBrowserSessionAuthFlags(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	token := "fb_test_secret_token"
 	cfg := &config.Config{
@@ -298,6 +301,7 @@ func postUIMutation(t *testing.T, client *http.Client, ts *httptest.Server, path
 }
 
 func TestUIMutationAcceptJSONResponses(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 	human := mintHumanSessionClient(t, ts, srv)
 
@@ -443,6 +447,7 @@ func assertUIPairParity(t *testing.T, client *http.Client, ts *httptest.Server, 
 }
 
 func TestUIAPIWebAuthOffCredentialFreeParity(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServer(t, true)
 	seedUIProject(t, ts, token, "alpha")
 	seedUIProject(t, ts, token, "beta")
@@ -484,6 +489,7 @@ func TestUIAPIWebAuthOffCredentialFreeParity(t *testing.T) {
 }
 
 func TestUIAPIWebAuthOnParity(t *testing.T) {
+	t.Parallel()
 	ts, token, _ := newTestServerWithWebAuth(t, config.WebAuthConfig{Enabled: true, CookieName: "fb_session"}, false)
 	ticketID := seedWebAuthTicket(t, ts, token)
 	client := ts.Client()
@@ -527,6 +533,7 @@ func TestUIAPIWebAuthOnParity(t *testing.T) {
 }
 
 func TestUIAPIPOSTMutationsReturnJSON(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 	human := mintHumanSessionClient(t, ts, srv)
 	prop, err := h.CreatePolicyProposal(hub.CreatePolicyProposalInput{
@@ -595,6 +602,7 @@ func TestUIAPIPOSTMutationsReturnJSON(t *testing.T) {
 // TestUIAPIServerTimingMatchesHTMLPages checks that the four /v1/ui views whose HTML pages carry
 // Server-Timing carry it too, and the three whose HTML pages carry none still carry none.
 func TestUIAPIServerTimingMatchesHTMLPages(t *testing.T) {
+	t.Parallel()
 	rwTS, token, h := newTestServerWithWebAuth(t, config.WebAuthConfig{}, false)
 	ticketID := seedWebAuthTicket(t, rwTS, token)
 	ts, _ := newUIReadOnlyServer(t, h)

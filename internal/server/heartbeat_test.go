@@ -15,6 +15,7 @@ import (
 // sends ": keepalive" SSE comment frames on the configured heartbeat interval and never
 // emits a synthetic data/event frame.
 func TestEventsStreamEmitsKeepaliveCommentsWhenIdle(t *testing.T) {
+	t.Parallel()
 	const token = "fb_admin_heartbeat"
 	// newScopedTestServer wires HeartbeatInterval to 50ms.
 	ts, _ := newScopedTestServer(t, []config.TokenEntry{{Name: "admin", Value: token}})

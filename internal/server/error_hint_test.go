@@ -14,6 +14,7 @@ import (
 )
 
 func TestWriteErrorHintAdditive(t *testing.T) {
+	t.Parallel()
 	rec := httptest.NewRecorder()
 	writeErrorHint(rec, http.StatusUnauthorized, "unauthorized", "bad token", "flapboard doctor --client")
 	var body map[string]string
@@ -33,6 +34,7 @@ func TestWriteErrorHintAdditive(t *testing.T) {
 }
 
 func TestHintFieldOnLiveErrorResponses(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	token := "fb_hint_test_token"
 	cfg := &config.Config{

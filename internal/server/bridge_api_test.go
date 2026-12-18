@@ -86,6 +86,7 @@ func publicTicket(t *testing.T, h *hub.Hub, project, title string) {
 }
 
 func TestBridgeAPIAuthAndAllowlists(t *testing.T) {
+	t.Parallel()
 	const (
 		adminTok  = "fb_admin_unscoped"
 		peerTok   = "fb_bridge_demo"
@@ -181,6 +182,7 @@ func TestBridgeAPIAuthAndAllowlists(t *testing.T) {
 // TestBridgeAPITwoHubRoundTrip pushes a public ticket from hub A to hub B over real HTTP and
 // checks that B applies the payload under its own trust mode, not the sender's.
 func TestBridgeAPITwoHubRoundTrip(t *testing.T) {
+	t.Parallel()
 	const peerTok = "fb_bridge_from_a"
 	bridge := func(remote, trust string) []config.BridgeConfig {
 		return []config.BridgeConfig{{
@@ -234,6 +236,7 @@ func TestBridgeAPITwoHubRoundTrip(t *testing.T) {
 
 // TestBridgeAPIExportRoundTrip exports from hub A over HTTP and reads the payload back.
 func TestBridgeAPIExportRoundTrip(t *testing.T) {
+	t.Parallel()
 	const peerTok = "fb_bridge_export"
 	_, tsA, hA := newBridgeTestServer(t, []config.TokenEntry{
 		{Name: "b", Value: peerTok, Kind: "bridge", Project: "demo"},
@@ -295,6 +298,7 @@ func pendingBridgeItemFor(t *testing.T, h *hub.Hub, name string) model.BridgeOut
 }
 
 func TestBridgeOutboxApprovalIsHostAdminOnly(t *testing.T) {
+	t.Parallel()
 	srv, ts := newScopedConsumerOutboxFixture(t)
 	holdCrossTrustItem(t, srv.hub, "demolink", "demo", "Held for admin")
 	item := pendingBridgeItemFor(t, srv.hub, "demolink")
@@ -348,6 +352,7 @@ func TestBridgeOutboxApprovalIsHostAdminOnly(t *testing.T) {
 }
 
 func TestOutboxRendersBridgeCardsHostAdminOnly(t *testing.T) {
+	t.Parallel()
 	srv, ts := newScopedConsumerOutboxFixture(t)
 	holdCrossTrustItem(t, srv.hub, "demolink", "demo", "Demo bridge card")
 	holdCrossTrustItem(t, srv.hub, "otherlink", "other", "Other bridge card")
@@ -430,6 +435,7 @@ func pushInternalCommentAcrossHubs(t *testing.T, receiverTrust string) []model.C
 }
 
 func TestBridgeAPICrossTrustReceiverSkipsInternalComment(t *testing.T) {
+	t.Parallel()
 	comments := pushInternalCommentAcrossHubs(t, model.BridgeTrustCross)
 	for _, c := range comments {
 		if strings.Contains(c.Body, "internal note") {
@@ -439,6 +445,7 @@ func TestBridgeAPICrossTrustReceiverSkipsInternalComment(t *testing.T) {
 }
 
 func TestBridgeAPISameTrustReceiverKeepsInternalComment(t *testing.T) {
+	t.Parallel()
 	comments := pushInternalCommentAcrossHubs(t, model.BridgeTrustSame)
 	for _, c := range comments {
 		if strings.Contains(c.Body, "internal note") {
@@ -452,6 +459,7 @@ func TestBridgeAPISameTrustReceiverKeepsInternalComment(t *testing.T) {
 }
 
 func TestBridgeOutboxApprovalRevalidatesAfterAllowlistTightened(t *testing.T) {
+	t.Parallel()
 	srv, ts := newScopedConsumerOutboxFixture(t)
 	holdCrossTrustItem(t, srv.hub, "demolink", "demo", "Staged before tightening")
 	item := pendingBridgeItemFor(t, srv.hub, "demolink")

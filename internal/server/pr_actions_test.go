@@ -66,6 +66,7 @@ func createPendingReply(t *testing.T, ts *httptest.Server, ticketID, sha, body s
 }
 
 func TestPRActionHumanApproveRejectCookieAndStale409(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 	mut := &recordingPRMutator{}
 	h.SetPRMutator(mut)
@@ -125,6 +126,7 @@ func TestPRActionHumanApproveRejectCookieAndStale409(t *testing.T) {
 }
 
 func TestTrackPRAPIEndpointCreatedAndUpdated(t *testing.T) {
+	t.Parallel()
 	_, srv, ts := newOutboxGateTestServer(t)
 	srv.SetPRFetcher(hub.PRFetchFunc(func(_ context.Context, repo string, number int) (hub.ExternalTicketInput, error) {
 		return hub.ExternalTicketInput{
@@ -170,6 +172,7 @@ func createPRGateTicket(t *testing.T, h *hub.Hub, key, headSHA string) model.Tic
 }
 
 func TestPRActionAPICreateApproveStale409(t *testing.T) {
+	t.Parallel()
 	h, _, ts := newOutboxGateTestServer(t)
 	tk := createPRGateTicket(t, h, "o/r#7", strings.Repeat("a", 40))
 
@@ -200,6 +203,7 @@ func TestPRActionAPICreateApproveStale409(t *testing.T) {
 }
 
 func TestPRActionOutboxRequiresHumanCookie403(t *testing.T) {
+	t.Parallel()
 	h, _, ts := newOutboxGateTestServer(t)
 	tk := createPRGateTicket(t, h, "o/r#8", strings.Repeat("c", 40))
 	created := doJSON(t, ts, http.MethodPost, "/v1/tickets/"+tk.ID+"/pr-actions", "agent-tok", "agent",
@@ -220,6 +224,7 @@ func TestPRActionOutboxRequiresHumanCookie403(t *testing.T) {
 }
 
 func TestTrackPRAPIEndpoint(t *testing.T) {
+	t.Parallel()
 	_, _, ts := newOutboxGateTestServer(t)
 	// No PR fetcher configured on this hub: tracking is unavailable, not silently accepted.
 	resp := doJSON(t, ts, http.MethodPost, "/v1/prs/track", "agent-tok", "agent",
@@ -276,6 +281,7 @@ func decodeJSONBody(t *testing.T, resp *http.Response, v any) {
 }
 
 func TestPRActionStaledBySHAChangeStaysVisibleOnOutbox(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 	tk := createPRGateTicket(t, h, "o/r#9", strings.Repeat("d", 40))
 	created := doJSON(t, ts, http.MethodPost, "/v1/tickets/"+tk.ID+"/pr-actions", "agent-tok", "agent",
@@ -302,6 +308,7 @@ func TestPRActionStaledBySHAChangeStaysVisibleOnOutbox(t *testing.T) {
 }
 
 func TestPRActionRejectedStaysDismissedAfterHeadMoves(t *testing.T) {
+	t.Parallel()
 	h, srv, ts := newOutboxGateTestServer(t)
 	tk := createPRGateTicket(t, h, "o/r#10", strings.Repeat("d", 40))
 	created := doJSON(t, ts, http.MethodPost, "/v1/tickets/"+tk.ID+"/pr-actions", "agent-tok", "agent",

@@ -11,6 +11,7 @@ import (
 )
 
 func TestRequestRoutesEnforceFileAndCommentPolicy(t *testing.T) {
+	t.Parallel()
 	ts, _ := newBindingTestServer(t, nil)
 
 	// Viewer lacks ticket:file, so filing a request is denied.
@@ -53,6 +54,7 @@ func TestRequestRoutesEnforceFileAndCommentPolicy(t *testing.T) {
 }
 
 func TestOrdinaryRoutesRejectReservedRecordKeys(t *testing.T) {
+	t.Parallel()
 	ts, _ := newBindingTestServer(t, nil)
 	for _, key := range []string{"request", "response", "requester", "recorder"} {
 		code, out := doBindingReq(t, ts, http.MethodPost, "/v1/tickets", "tok-maint", "", map[string]any{
@@ -72,6 +74,7 @@ func TestOrdinaryRoutesRejectReservedRecordKeys(t *testing.T) {
 }
 
 func TestRequestUnfulfilledMapsTo409(t *testing.T) {
+	t.Parallel()
 	ts, _ := newBindingTestServer(t, nil)
 	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", "tok-rep", "", map[string]any{
 		"project": "alpha", "kind": "question", "title": "unanswered", "type": "approval",
@@ -87,6 +90,7 @@ func TestRequestUnfulfilledMapsTo409(t *testing.T) {
 }
 
 func TestRequestMaintainFallbackOnlyForRequester(t *testing.T) {
+	t.Parallel()
 	ts, _ := newBindingTestServer(t, nil)
 	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", "tok-rep", "", map[string]any{
 		"project": "alpha", "kind": "question", "title": "fallback", "type": "decision",
@@ -111,6 +115,7 @@ func TestRequestMaintainFallbackOnlyForRequester(t *testing.T) {
 }
 
 func TestRequestResolvesOnlyAfterFulfillingResponse(t *testing.T) {
+	t.Parallel()
 	ts, _ := newBindingTestServer(t, nil)
 	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", "tok-rep", "", map[string]any{
 		"project": "alpha", "kind": "question", "title": "approve", "type": "approval",
@@ -139,6 +144,7 @@ func TestRequestResolvesOnlyAfterFulfillingResponse(t *testing.T) {
 }
 
 func TestResponsesRejectPublicVisibility(t *testing.T) {
+	t.Parallel()
 	ts, _ := newBindingTestServer(t, nil)
 	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", "tok-rep", "", map[string]any{
 		"project": "alpha", "kind": "question", "title": "public", "type": "decision",
@@ -156,6 +162,7 @@ func TestResponsesRejectPublicVisibility(t *testing.T) {
 }
 
 func TestHiddenRecorderAndRequesterRedactedOnDetail(t *testing.T) {
+	t.Parallel()
 	ts, h := newBindingTestServer(t, nil)
 	// A principal in beta filed and answered a request on alpha. The alpha-scoped viewer cannot read beta.
 	tk, _, err := h.FileRequest(hub.FileRequestInput{
@@ -204,6 +211,7 @@ func TestHiddenRecorderAndRequesterRedactedOnDetail(t *testing.T) {
 }
 
 func TestRequestMaintainFallbackCarriesExplicitRules(t *testing.T) {
+	t.Parallel()
 	ts, h := newBindingTestServer(t, nil)
 	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", "tok-rep", "", map[string]any{
 		"project": "alpha", "kind": "question", "title": "ruled", "type": "decision",
