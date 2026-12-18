@@ -20,11 +20,10 @@ const meta = {
 } satisfies Meta<typeof Badge>
 
 export default meta
-type Story = StoryObj<typeof meta>
 
 /* Fixed comparison examples (static, for side-by-side reference). */
 
-export const Badges: Story = {
+export const Badges: StoryObj<typeof Badge> = {
   render: () => (
     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
       <Badge>neutral</Badge>
@@ -39,13 +38,13 @@ export const Badges: Story = {
 
 /* Args-backed playgrounds: changing Storybook controls changes the rendered primitive. */
 
-export const BadgePlayground: Story = {
+export const BadgePlayground: StoryObj<typeof Badge> = {
   args: { tone: 'ok', children: 'ok' },
   argTypes: { tone: { control: 'select', options: TONES } },
   render: (args) => <Badge {...args} />,
 }
 
-export const RepliesExamples: Story = {
+export const RepliesExamples: StoryObj<typeof ReplyPill> = {
   render: () => (
     <div style={{ display: 'flex', gap: 8 }}>
       <ReplyPill count={0} />
@@ -56,13 +55,13 @@ export const RepliesExamples: Story = {
   ),
 }
 
-export const ReplyPillPlayground: Story = {
+export const ReplyPillPlayground: StoryObj<typeof ReplyPill> = {
   args: { count: 3 },
   argTypes: { count: { control: { type: 'number' } } },
   render: (args) => <ReplyPill {...args} />,
 }
 
-export const Bars: Story = {
+export const Bars: StoryObj<typeof BarInline> = {
   render: () => (
     <div style={{ display: 'grid', gap: 8 }}>
       <BarInline value={7} max={10} label="half-full" />
@@ -73,7 +72,7 @@ export const Bars: Story = {
   ),
 }
 
-export const BarInlinePlayground: Story = {
+export const BarInlinePlayground: StoryObj<typeof BarInline> = {
   args: { value: 6, max: 10, label: 'playground' },
   argTypes: {
     value: { control: { type: 'number' } },
@@ -83,7 +82,7 @@ export const BarInlinePlayground: Story = {
 }
 
 /** Narrow examples: constrained to a 390px-wide column without locking the viewport toolbar. */
-export const NarrowBars: Story = {
+export const NarrowBars: StoryObj<typeof BarInline> = {
   render: () => (
     <div style={{ width: 390, display: 'grid', gap: 8 }}>
       <BarInline value={7} max={10} label="half-full" />
@@ -92,7 +91,7 @@ export const NarrowBars: Story = {
   ),
 }
 
-export const HonestValues: Story = {
+export const HonestValues: StoryObj<typeof HonestValue> = {
   render: () => (
     <table className="dense-table" style={{ tableLayout: 'fixed' }}>
       <colgroup>
@@ -123,7 +122,7 @@ export const HonestValues: Story = {
   ),
 }
 
-export const HonestValuePlayground: Story = {
+export const HonestValuePlayground: StoryObj<typeof HonestValue> = {
   args: { value: 0, inapplicable: false },
   argTypes: {
     value: { control: { type: 'text' } },
@@ -132,7 +131,7 @@ export const HonestValuePlayground: Story = {
   render: (args) => <HonestValue {...args} />,
 }
 
-export const Commands: Story = {
+export const Commands: StoryObj<typeof CmdCopy> = {
   render: () => (
     <div style={{ display: 'grid', gap: 8, maxWidth: 520 }}>
       <CmdCopy command="flapboard auth browser" />
@@ -141,7 +140,7 @@ export const Commands: Story = {
   ),
 }
 
-export const CmdCopyPlayground: Story = {
+export const CmdCopyPlayground: StoryObj<typeof CmdCopy> = {
   args: { command: 'flapboard auth browser' },
   argTypes: { command: { control: 'text' } },
   render: (args) => (
@@ -151,7 +150,7 @@ export const CmdCopyPlayground: Story = {
   ),
 }
 
-export const Notices: Story = {
+export const Notices: StoryObj<typeof Notice> = {
   render: () => (
     <div>
       <Notice>Read-only session: approvals are locked.</Notice>
@@ -161,13 +160,13 @@ export const Notices: Story = {
   ),
 }
 
-export const NoticePlayground: Story = {
+export const NoticePlayground: StoryObj<typeof Notice> = {
   args: { tone: 'warn', children: 'Connection is reconnecting.' },
   argTypes: { tone: { control: 'select', options: TONES } },
   render: (args) => <Notice {...args} />,
 }
 
-export const Empty: Story = {
+export const Empty: StoryObj<typeof EmptyState> = {
   render: () => (
     <EmptyState title="Nothing waiting on other lines">
       Filed dispatches that depend on another siding appear here.
@@ -175,13 +174,13 @@ export const Empty: Story = {
   ),
 }
 
-export const EmptyStatePlayground: Story = {
+export const EmptyStatePlayground: StoryObj<typeof EmptyState> = {
   args: { title: 'Nothing here yet', children: 'Rows appear once work is filed.' },
   argTypes: { title: { control: 'text' }, children: { control: 'text' } },
   render: (args) => <EmptyState {...args} />,
 }
 
-export const Disclosures: Story = {
+export const Disclosures: StoryObj<typeof Disclosure> = {
   render: () => (
     <div>
       <Disclosure summary="GitHub upstream">Filing requires an admin human session.</Disclosure>
@@ -192,7 +191,7 @@ export const Disclosures: Story = {
   ),
 }
 
-export const DisclosurePlayground: Story = {
+export const DisclosurePlayground: StoryObj<typeof Disclosure> = {
   args: { summary: 'GitHub upstream', defaultOpen: false, children: 'Details body.' },
   argTypes: { summary: { control: 'text' }, defaultOpen: { control: 'boolean' } },
   render: (args) => <Disclosure {...args} />,
