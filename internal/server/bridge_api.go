@@ -195,7 +195,7 @@ func (s *Server) bridgeOutboxVisible(gate *readGate, item model.BridgeOutboxItem
 // handleWebOutboxBridgeApprove sends one held bridge payload to its peer. Host admin only.
 func (s *Server) handleWebOutboxBridgeApprove(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	id := r.PathValue("id")
@@ -203,23 +203,23 @@ func (s *Server) handleWebOutboxBridgeApprove(w http.ResponseWriter, r *http.Req
 	updated, err := s.hub.ApproveBridgeOutboxItem(r.Context(), id, s.outboxHumanActor(r))
 	// A failed send is recorded on the item (status failed, last_error) and shown on /outbox.
 	if err != nil && updated.Status != model.BridgeOutboxFailed {
-		s.writeOutboxGateError(w, err)
+		s.writeOutboxGateError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 // handleWebOutboxBridgeReject discards one held bridge payload without sending. Host admin only.
 func (s *Server) handleWebOutboxBridgeReject(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	id := r.PathValue("id")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
 	if _, err := s.hub.RejectBridgeOutboxItem(id, s.outboxHumanActor(r)); err != nil {
-		s.writeOutboxGateError(w, err)
+		s.writeOutboxGateError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }

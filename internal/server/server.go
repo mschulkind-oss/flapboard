@@ -2978,7 +2978,7 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWebOutboxApprove(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	ticketID := r.PathValue("ticket")
@@ -3013,22 +3013,22 @@ func (s *Server) handleWebOutboxApprove(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			http.Error(w, err.Error(), http.StatusNotFound)
+			writeUIMutationError(w, r, http.StatusNotFound, err.Error())
 		case errors.Is(err, hub.ErrOutboxConflict):
-			http.Error(w, err.Error(), http.StatusConflict)
+			writeUIMutationError(w, r, http.StatusConflict, err.Error())
 		case strings.Contains(err.Error(), "publish comment:"), strings.Contains(err.Error(), "close issue:"):
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			writeUIMutationError(w, r, http.StatusBadGateway, err.Error())
 		default:
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeUIMutationError(w, r, http.StatusBadRequest, err.Error())
 		}
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 func (s *Server) handleWebOutboxReject(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	ticketID := r.PathValue("ticket")
@@ -3048,15 +3048,15 @@ func (s *Server) handleWebOutboxReject(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			http.Error(w, err.Error(), http.StatusNotFound)
+			writeUIMutationError(w, r, http.StatusNotFound, err.Error())
 		case errors.Is(err, hub.ErrOutboxConflict):
-			http.Error(w, err.Error(), http.StatusConflict)
+			writeUIMutationError(w, r, http.StatusConflict, err.Error())
 		default:
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeUIMutationError(w, r, http.StatusBadRequest, err.Error())
 		}
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 var githubRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
@@ -3238,7 +3238,7 @@ func (s *Server) handleUpstreamTicket(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWebGitHubEnable(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(s.opts.ConfigPath) == "" {
-		http.Error(w, "config path is not configured", http.StatusInternalServerError)
+		writeUIMutationError(w, r, http.StatusInternalServerError, "config path is not configured")
 		return
 	}
 	_ = r.ParseForm()
@@ -3246,7 +3246,7 @@ func (s *Server) handleWebGitHubEnable(w http.ResponseWriter, r *http.Request) {
 
 	updatedCfg, err := config.EnableGitHubUpstream(s.opts.ConfigPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeUIMutationError(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.hub.SetConfig(updatedCfg)
@@ -3257,7 +3257,7 @@ func (s *Server) handleWebGitHubEnable(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
@@ -3277,7 +3277,7 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 		redirectRaw = req.Redirect
 	} else {
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 			return
 		}
 		repo = strings.TrimSpace(r.PostFormValue("repo"))
@@ -3288,7 +3288,7 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_repo", "repo must be in owner/repo format")
 			return
 		}
-		http.Error(w, "repo must be in owner/repo format", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "repo must be in owner/repo format")
 		return
 	}
 
@@ -3299,10 +3299,10 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusNotFound, "not_found", err.Error())
 				return
 			}
-			http.Error(w, err.Error(), http.StatusNotFound)
+			writeUIMutationError(w, r, http.StatusNotFound, err.Error())
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeUIMutationError(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if proj.EffectiveType() != model.BoardTypeExternal {
@@ -3310,7 +3310,7 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "not_siding", "project is not a siding")
 			return
 		}
-		http.Error(w, "project is not a siding", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "project is not a siding")
 		return
 	}
 
@@ -3329,7 +3329,7 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 	if prefersJSON(r) {
@@ -3337,7 +3337,7 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	redirectTarget := sanitizeRedirectPath(redirectRaw, "/sidings")
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 func (s *Server) handleWebFeedback(w http.ResponseWriter, r *http.Request) {
@@ -3400,7 +3400,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusForbidden, "self_feedback_disabled", "self-feedback upstreaming is disabled")
 			return
 		}
-		http.Error(w, "self-feedback upstreaming is disabled", http.StatusForbidden)
+		writeUIMutationError(w, r, http.StatusForbidden, "self-feedback upstreaming is disabled")
 		return
 	}
 	if cfg == nil || !cfg.GitHubUpstream.Enabled {
@@ -3408,7 +3408,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusForbidden, "upstream_disabled", "github_upstream is not enabled")
 			return
 		}
-		http.Error(w, "github_upstream is not enabled", http.StatusForbidden)
+		writeUIMutationError(w, r, http.StatusForbidden, "github_upstream is not enabled")
 		return
 	}
 
@@ -3431,7 +3431,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 		approvedBy = req.ApprovedBy
 	} else {
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 			return
 		}
 		title = r.PostFormValue("title")
@@ -3446,7 +3446,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, "missing_title", "title is required")
 			return
 		}
-		http.Error(w, "title is required", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "title is required")
 		return
 	}
 	kind = strings.TrimSpace(kind)
@@ -3465,7 +3465,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusForbidden, "human_required", "upstream issue creation requires a human actor")
 			return
 		}
-		http.Error(w, "upstream issue creation requires a human actor", http.StatusForbidden)
+		writeUIMutationError(w, r, http.StatusForbidden, "upstream issue creation requires a human actor")
 		return
 	}
 
@@ -3483,7 +3483,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -3511,7 +3511,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 			writeError(w, status, code, err.Error())
 			return
 		}
-		http.Error(w, err.Error(), status)
+		writeUIMutationError(w, r, status, err.Error())
 		return
 	}
 
@@ -3522,7 +3522,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
-	http.Redirect(w, r, "/tickets/"+updated.DisplayID(), http.StatusSeeOther)
+	writeUIMutationOK(w, r, "/tickets/"+updated.DisplayID())
 }
 
 func (s *Server) handleWebCSS(w http.ResponseWriter, r *http.Request) {

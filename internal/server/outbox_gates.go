@@ -20,88 +20,88 @@ func (s *Server) outboxHumanActor(r *http.Request) string {
 	return actor
 }
 
-func (s *Server) writeOutboxGateError(w http.ResponseWriter, err error) {
+func (s *Server) writeOutboxGateError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeUIMutationError(w, r, http.StatusNotFound, err.Error())
 	case errors.Is(err, hub.ErrOutboxConflict):
-		http.Error(w, err.Error(), http.StatusConflict)
+		writeUIMutationError(w, r, http.StatusConflict, err.Error())
 	default:
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, err.Error())
 	}
 }
 
 func (s *Server) handleWebOutboxAdmit(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	ticketID := r.PathValue("id")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
 	if _, err := s.hub.AdmitTicket(r.Context(), ticketID, s.outboxHumanActor(r), ""); err != nil {
-		s.writeOutboxGateError(w, err)
+		s.writeOutboxGateError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 func (s *Server) handleWebOutboxDecline(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	ticketID := r.PathValue("id")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
 	reason := strings.TrimSpace(r.PostFormValue("reason"))
 	if _, err := s.hub.DeclineQuarantinedTicket(r.Context(), ticketID, s.outboxHumanActor(r), reason, ""); err != nil {
-		s.writeOutboxGateError(w, err)
+		s.writeOutboxGateError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 func (s *Server) handleWebOutboxApproveBuild(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	ticketID := r.PathValue("id")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
 	if _, err := s.hub.ApproveBuildTicket(r.Context(), ticketID, s.outboxHumanActor(r), ""); err != nil {
-		s.writeOutboxGateError(w, err)
+		s.writeOutboxGateError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 func (s *Server) handleWebOutboxDeclineBuild(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	ticketID := r.PathValue("id")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
 	reason := strings.TrimSpace(r.PostFormValue("reason"))
 	if _, err := s.hub.DeclineBuildTicket(r.Context(), ticketID, s.outboxHumanActor(r), reason, ""); err != nil {
-		s.writeOutboxGateError(w, err)
+		s.writeOutboxGateError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 func (s *Server) handleWebOutboxSkip(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	ticketID := r.PathValue("id")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
 	reason := strings.TrimSpace(r.PostFormValue("reason"))
 	if _, err := s.hub.SkipOutboxTicket(r.Context(), ticketID, s.outboxHumanActor(r), reason, ""); err != nil {
-		s.writeOutboxGateError(w, err)
+		s.writeOutboxGateError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 type createPolicyProposalReq struct {
@@ -149,28 +149,28 @@ func (s *Server) handleCreatePolicyProposal(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleWebOutboxProposalApprove(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	pid := r.PathValue("pid")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
 	if _, err := s.hub.ApprovePolicyProposal(pid, s.outboxHumanActor(r)); err != nil {
-		s.writeOutboxGateError(w, err)
+		s.writeOutboxGateError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 func (s *Server) handleWebOutboxProposalReject(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	pid := r.PathValue("pid")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
 	if _, err := s.hub.RejectPolicyProposal(pid, s.outboxHumanActor(r)); err != nil {
-		s.writeOutboxGateError(w, err)
+		s.writeOutboxGateError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }

@@ -172,7 +172,7 @@ func (s *Server) handleTrackPR(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWebPRActionApprove(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
@@ -186,15 +186,15 @@ func (s *Server) handleWebPRActionApprove(w http.ResponseWriter, r *http.Request
 		Body:  body,
 	})
 	if err != nil {
-		writePRActionWebError(w, err)
+		writePRActionWebError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
 func (s *Server) handleWebPRActionReject(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form submission", http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
 		return
 	}
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
@@ -203,22 +203,22 @@ func (s *Server) handleWebPRActionReject(w http.ResponseWriter, r *http.Request)
 		Reason: strings.TrimSpace(r.PostFormValue("reason")),
 	})
 	if err != nil {
-		writePRActionWebError(w, err)
+		writePRActionWebError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+	writeUIMutationOK(w, r, redirectTarget)
 }
 
-func writePRActionWebError(w http.ResponseWriter, err error) {
+func writePRActionWebError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, hub.ErrStaleHeadSHA):
-		http.Error(w, "head_sha_changed: "+err.Error(), http.StatusConflict)
+		writeUIMutationError(w, r, http.StatusConflict, "head_sha_changed: "+err.Error())
 	case errors.Is(err, store.ErrNotFound):
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeUIMutationError(w, r, http.StatusNotFound, err.Error())
 	case errors.Is(err, hub.ErrOutboxConflict):
-		http.Error(w, err.Error(), http.StatusConflict)
+		writeUIMutationError(w, r, http.StatusConflict, err.Error())
 	default:
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeUIMutationError(w, r, http.StatusBadRequest, err.Error())
 	}
 }
 

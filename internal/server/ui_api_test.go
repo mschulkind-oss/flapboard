@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -269,5 +270,121 @@ func TestUIAPIBrowserSessionAuthFlags(t *testing.T) {
 	stale := &http.Cookie{Name: "fb_session", Value: "stale-token"}
 	if code, _, _ := uiGet(t, client, ts.URL+"/v1/ui/outbox", "", "", stale); code != http.StatusUnauthorized {
 		t.Errorf("stale-cookie /v1/ui/outbox = %d, want 401", code)
+	}
+}
+
+// postUIMutation posts a form to a /ui/* mutation route as the browser session, optionally
+// asking for a JSON answer with Accept: application/json.
+func postUIMutation(t *testing.T, client *http.Client, ts *httptest.Server, path string, form url.Values, acceptJSON bool) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if acceptJSON {
+		req.Header.Set("Accept", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	return resp
+}
+
+func TestUIMutationAcceptJSONResponses(t *testing.T) {
+	h, srv, ts := newOutboxGateTestServer(t)
+	human := mintHumanSessionClient(t, ts, srv)
+
+	newProposal := func(title string) string {
+		t.Helper()
+		prop, err := h.CreatePolicyProposal(hub.CreatePolicyProposalInput{
+			Project:    "proj",
+			Title:      title,
+			ProposedBy: "project:proj/agent",
+		})
+		if err != nil {
+			t.Fatalf("CreatePolicyProposal: %v", err)
+		}
+		return prop.ID
+	}
+	approveID := newProposal("Trust alice")
+	rejectID := newProposal("Trust bob")
+	rejectJSONID := newProposal("Trust carol")
+
+	// Accept: application/json success returns a structured JSON body and no redirect.
+	resp := postUIMutation(t, human, ts, "/ui/outbox/proposals/"+approveID+"/approve", url.Values{"redirect": {"/outbox"}}, true)
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("JSON approve status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("JSON approve Content-Type = %q, want application/json", ct)
+	}
+	var okBody struct {
+		OK       bool   `json:"ok"`
+		Redirect string `json:"redirect"`
+	}
+	if err := json.Unmarshal([]byte(body), &okBody); err != nil || !okBody.OK || okBody.Redirect != "/outbox" {
+		t.Fatalf("JSON approve body = %s, want ok=true redirect=/outbox", body)
+	}
+
+	// Accept: application/json error returns the standard JSON error shape.
+	resp = postUIMutation(t, human, ts, "/ui/outbox/proposals/"+approveID+"/approve", url.Values{"redirect": {"/outbox"}}, true)
+	body = readBody(t, resp)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("JSON repeat approve status = %d, want 409; body=%s", resp.StatusCode, body)
+	}
+	var errBody struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &errBody); err != nil || errBody.Code != "conflict" || errBody.Error == "" {
+		t.Fatalf("JSON repeat approve body = %s, want code=conflict with error text", body)
+	}
+
+	resp = postUIMutation(t, human, ts, "/ui/outbox/proposals/PP-missing/approve", url.Values{}, true)
+	body = readBody(t, resp)
+	if resp.StatusCode != http.StatusNotFound || !strings.Contains(body, `"code":"not_found"`) {
+		t.Fatalf("JSON missing proposal = %d %s, want 404 not_found JSON", resp.StatusCode, body)
+	}
+
+	// Accept: application/json reject success is JSON too.
+	resp = postUIMutation(t, human, ts, "/ui/outbox/proposals/"+rejectJSONID+"/reject", url.Values{"redirect": {"/outbox"}}, true)
+	body = readBody(t, resp)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("JSON reject = %d %s, want 200 ok JSON", resp.StatusCode, body)
+	}
+
+	// Without Accept: application/json, form submissions keep their 303 See Other redirect.
+	resp = postUIMutation(t, human, ts, "/ui/outbox/proposals/"+rejectID+"/reject", url.Values{"redirect": {"/outbox"}}, false)
+	_ = readBody(t, resp)
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/outbox" {
+		t.Fatalf("form reject = %d Location=%q, want 303 to /outbox", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	// Without Accept: application/json, errors keep the plain-text http.Error shape.
+	resp = postUIMutation(t, human, ts, "/ui/outbox/proposals/"+approveID+"/approve", url.Values{"redirect": {"/outbox"}}, false)
+	body = readBody(t, resp)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("form repeat approve status = %d, want 409; body=%s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("form repeat approve Content-Type = %q, want non-JSON plain text", ct)
+	}
+
+	// PR-action routes follow the same contract: JSON on Accept, 303 for forms.
+	prTicket := createPRGateTicket(t, h, "o/r#32", strings.Repeat("a", 40))
+	jsonAction := createPendingReply(t, ts, prTicket.ID, strings.Repeat("a", 40), "json draft")
+	resp = postUIMutation(t, human, ts, "/ui/outbox/pr-actions/"+jsonAction.ID+"/reject", url.Values{"redirect": {"/outbox"}}, true)
+	body = readBody(t, resp)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("JSON PR-action reject = %d %s, want 200 ok JSON", resp.StatusCode, body)
+	}
+	formAction := createPendingReply(t, ts, prTicket.ID, strings.Repeat("a", 40), "form draft")
+	resp = postUIMutation(t, human, ts, "/ui/outbox/pr-actions/"+formAction.ID+"/reject", url.Values{"redirect": {"/outbox"}}, false)
+	_ = readBody(t, resp)
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/outbox" {
+		t.Fatalf("form PR-action reject = %d Location=%q, want 303 to /outbox", resp.StatusCode, resp.Header.Get("Location"))
 	}
 }
