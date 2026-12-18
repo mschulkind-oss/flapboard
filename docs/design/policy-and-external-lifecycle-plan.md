@@ -13,7 +13,7 @@ depends-on:
 
 **Status:** 2026-12-11 — Ready to build against `main`.
 
-> **Precedence.** [`policy-and-external-lifecycle.md`](./policy-and-external-lifecycle.md) and [`external-lifecycle.sm`](./external-lifecycle.sm) own all behavioral decisions (D-PE1 through D-PE6). Stop and report if a named file is dirty with unrelated work, a predicted red test fails to fail, or an unrelated gate fails.
+> **Precedence.** [`policy-and-external-lifecycle.md`](./policy-and-external-lifecycle.md) and [`external-lifecycle.sm`](./external-lifecycle.sm) own all behavioral decisions (D-PE1 through D-PE6). Later decisions D-PE7 and D-PE8 build in [tg-2](./ticket-dependency-graphs-plan.md#task-tg-2-preserve-independently-approved-project-and-role-pairs) and [tg-3](./ticket-dependency-graphs-plan.md#task-tg-3-apply-configurable-action-defaults-to-external-contributions) of the ticket dependency graphs plan, not in this plan. Stop and report if a named file is dirty with unrelated work, a predicted red test fails to fail, or an unrelated gate fails.
 
 ---
 

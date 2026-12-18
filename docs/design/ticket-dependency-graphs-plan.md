@@ -252,9 +252,56 @@ Fences list exact repository-relative files, including planned new files, not di
 - **After:** tg-2
 - **Seat:** build
 - **Waits on questions:** none
-- **Change:** Implement the revised action defaults in the policy design. Align evaluation, explain, external intake, attention and decision requests. Keep existing explicit quarantine overrides, author rules and human-only routes. Update the lifecycle specification and regenerate if transitions change. Do not execute repository work. Document configuration and migration.
-- **Tests first:** Compare a bug label alone, an independently verified regression, ambiguous behavior, feature assessment, proposed design, roadmap edit, publication and project overrides against identical untrusted input.
-- **Fences:** `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/config/config.go`, `internal/config/config_test.go`, `internal/hub/external.go`, `internal/hub/external_test.go`, `internal/hub/outbox_gates.go`, `internal/server/policy_api.go`, `internal/server/policy_api_test.go`, `internal/server/outbox_gates.go`, `internal/server/outbox_gates_test.go`, `internal/cli/policy.go`, `internal/cli/policy_test.go`, `internal/lifecycle/lifecycle.go`, `internal/lifecycle/lifecycle_test.go`, `docs/design/external-lifecycle.sm`, `docs/reference/policy-action-defaults.md`.
+- **Designer decisions (owner may overturn; see [D-PE8](policy-and-external-lifecycle.md#action-default-settings-and-defect-verification)):** That section is the spec. It settles the three gaps the first build attempt reported:
+  - **Consideration needs no new lifecycle state.** The existing `inbound_received → triaging` path is taken when `gate:admit` allows, and `→ quarantined` stays for configured holds. The `.sm` change is rationale text only.
+  - **Defect evidence lives in a hub-recorded record.** It is a `defect-verification.md` sidecar in the ticket directory, read from the canonical store. Older binaries never read or rewrite it, so it survives rollback. Only tokens the operator marks `defect_verifier: true` may write it. A write is refused when the contribution author is unknown or is listed in that token's `external_identities`.
+  - **The configuration keys are named.** They are `consider`, `repair` and `design`. The hub sets them under `policy.external_defaults` in `config.yaml`. A project sets them in its `<store>/<slug>/external-defaults.yaml` sidecar, never in `project.yaml`, which older binaries re-marshal.
+- **Change:**
+  - `internal/model/model.go`: Add `ExternalActionDefaults{Consider, Repair, Design}` (`yaml`/`json` `consider`, `repair`, `design`, all `omitempty`) and `PolicyConfig.ExternalDefaults *ExternalActionDefaults` (`external_defaults,omitempty`). Add value constants with their defaults: `allow`/`hold`, `verified`/`label`/`ask`, `ask`/`allow`. Add `Project.ExternalDefaults *ExternalActionDefaults` and `Project.ExternalDefaultsErr string`, both tagged `yaml:"-" json:"-"`. Add `DefectVerification{ExpectedBehavior, Reproduction, VerifiedBy, VerifiedAt}` (`yaml`/`json` `expected_behavior`, `reproduction`, `verified_by`, `verified_at`). Do not add a field to `model.Ticket`.
+  - `internal/store/store.go`: Add `GetDefectVerification`, `SetDefectVerification` and `ClearDefectVerification` for `<ticket-dir>/defect-verification.md`. Writes take the store mutex and use `writeFileAtomic`, and clearing removes the file. An absent file returns `nil`, and a malformed file returns an error. `readTicketDir` and `marshalTicketMarkdown` stay unchanged. `readProjectYAML` also reads `<store>/<slug>/external-defaults.yaml` into `Project.ExternalDefaults`. A malformed sidecar sets `ExternalDefaultsErr` and never fails the project read. `UpdateProject` never writes the sidecar.
+  - `internal/config/config.go`:
+    - Reject unknown `policy.external_defaults` values when loading `config.yaml`.
+    - Add `TokenEntry.DefectVerifier bool` (`yaml:"defect_verifier,omitempty"`) and `TokenEntry.ExternalIdentities []string` (`yaml:"external_identities,omitempty"`), and carry both onto `ResolvedToken`.
+    - Validate that each identity is lowercased `<adapter>:<login>`.
+  - `internal/policy/policy.go`:
+    - Add `ActionGateDesign = "gate:design"` (with `"design"` in `NormalizeAction`) and `Resource.DefectVerified`.
+    - Resolve each setting in the order project sidecar (`Origin` `external-defaults.yaml:<slug>`), hub, default.
+    - An invalid sidecar value yields `invalid-setting:external_defaults.<key>`, and a set `ExternalDefaultsErr` yields `invalid-setting:external-defaults.yaml`.
+    - A non-nil `proj.Policy.ExternalDefaults` (the keys misplaced in `project.yaml`) yields `invalid-setting:project.yaml:external_defaults`.
+    - All three cases return `require_human`.
+    - Implement the `gate:admit`, `gate:build` and `gate:design` built-ins with the rule IDs and effects in the spec table.
+    - Add `gate:design` to the `maintainer` grants in `roleAllowsAction`.
+    - Extend `EffectiveDefaults` and the `RulesForPrincipal` setting rows.
+    - Leave the publication and `gate:pr_*` built-ins unchanged.
+  - `internal/hub/external.go`:
+    - Intake admits on an `allow` decision (`admitted`, keeping `trust: untrusted`) and quarantines otherwise.
+    - The quarantine refresh path and `PromoteQuarantinedTrustedTickets` promote only on a `trusted-author:` winning rule.
+    - Add `RecordDefectVerification`, `ClearDefectVerification` and `DefectVerification`. They write and read the sidecar through the store before emitting `ticket.defect_verified` and `ticket.defect_verification_cleared`. They apply the spec's independence checks in order: refused principal kinds, then a token without `defect_verifier`, then a missing contribution author key (only GitHub tickets have one, `github:<context.author>`; `reporter` is never used), then an author key listed in `external_identities`. Sync refresh, comment import and bridge apply never touch the sidecar.
+  - `internal/server/policy_api.go`:
+    - Add the `POST` and `DELETE /v1/tickets/{id}/defect-verification` handler. It uses bearer auth and checks token scope plus `enforceActionPolicy(gate:triage)`, sets `verified_by` from `principalFromRequest`, and passes the matched `config.ResolvedToken` to the hub. Refusals return `409 verification_not_independent`, except a missing `defect_verifier`, which returns `403 policy_denied`.
+    - Explain fills `defect_verified` from the canonical record when `ticket` is given, and from the query only otherwise.
+  - `internal/server/server.go`: Register the two routes and nothing else.
+  - `internal/cli/policy.go`: Add `flapboard policy verify-defect <ticket> --expected <text> --reproduction <text> [--clear] [--json]`. Show `defect_verified` in `policy explain` output and `external_defaults` in `policy rules` output.
+  - `docs/design/external-lifecycle.sm`: Rewrite the rationale text only, for the machine, `quarantined`, `ingest`, `admit` and `inbound`. Then run `statemap check docs/design/external-lifecycle.sm` and `statemap gen --go --check --out internal/lifecycle/lifecycle.go docs/design/external-lifecycle.sm`. Regenerate `internal/lifecycle/lifecycle.go` only if the check reports drift. Do not add or change states, events, transitions, guards or `IngestInput` fields.
+  - `docs/reference/policy-action-defaults.md`: Document the settings table, rule IDs, the verification command and route, and the upgrade and rollback notes from the spec.
+  - Not in this task: wiring `triage_complete` into the hub, a separate design-approval card, and Web UI display of the record. The hub executes no repository work.
+- **Tests first:** Compare a bug label alone, an independently verified regression, ambiguous behavior, feature assessment, proposed design, roadmap edit, publication and project overrides against identical untrusted input. Concretely:
+  1. On identical untrusted GitHub input, `gate:admit` allows by default and an intake test shows the result is `admitted` with no `/outbox` card and visible to `watch --for`. Under `consider: hold`, an explicit admit `PolicyRule`, or an explicit `lifecycle_state`, the item is `quarantined`.
+  2. An existing `quarantined` ticket stays held after refresh under `consider: allow`, and is promoted once its author is added to `trusted_authors`.
+  3. A `bug` with no record gets `gate:build` `deny` (`default:gate3-unverified`, with a remedy), as does ambiguous behavior with no record. After `verify-defect` by a `defect_verifier` token, it gets `allow` (`verified-defect:bug`).
+     - A `poller` or `bridge` token gets `409`, and a token without `defect_verifier` gets `403`.
+     - A verifier token whose `external_identities` contains `github:<context.author>` gets `409`, even though its principal differs from the ticket `reporter` (the sync actor).
+     - An untrusted ticket with no author key gets `409`. Cover a GitHub ticket with an empty `context.author`, and a cross-trust bridge ticket admitted by a human whose `reporter` is `bridge:<name>` and whose payload carried a `Reporter`.
+     - Neither sync nor import ever creates the record.
+     - `repair: label` restores kind-only `allow`, and `repair: ask` yields `require_human`.
+  4. A `feature` gets `gate:triage` `allow` (read-only assessment), and `gate:build` and `gate:design` `require_human` (the design case covers both a proposed design and a roadmap edit). A verified record does not change `gate:design`.
+  5. The decisions for `gate:publish`, `gate:reply` and `gate:close_external` are identical with and without admission and verification.
+  6. A project value overrides a hub value, which overrides the default, each reporting the right `Origin`. An unknown `config.yaml` value fails to load. An unknown or malformed sidecar value, or a `policy.external_defaults` map placed in `project.yaml`, yields `invalid-setting:…` `require_human`, and the malformed case still lists the project.
+
+     An `UpdateProject` metadata write leaves `external-defaults.yaml` byte-identical and writes no `external_defaults` into `project.yaml`. A `config.yaml` `github_upstream` edit (`editGitHubUpstream`) keeps `policy.external_defaults`, `defect_verifier` and `external_identities`.
+  7. `flapboard policy explain --ticket` and `GET /v1/policy/explain` agree with intake and with the recorded verification. The query `defect_verified` is ignored when `ticket` is given.
+  8. The record survives ticket update, comment, lifecycle transition, external refresh, move, slug rename and `reindex`. A `ticket.md` rewritten through the pre-tg-3 `model.Ticket` shape (simulated by writing the ticket with `marshalTicketMarkdown` alone) leaves `defect-verification.md` byte-identical.
+- **Fences:** `internal/model/model.go`, `internal/model/model_test.go`, `internal/policy/policy.go`, `internal/policy/policy_test.go`, `internal/config/config.go`, `internal/config/config_test.go`, `internal/store/store.go`, `internal/store/store_test.go`, `internal/hub/external.go`, `internal/hub/external_test.go`, `internal/hub/outbox_gates.go`, `internal/server/server.go`, `internal/server/policy_api.go`, `internal/server/policy_api_test.go`, `internal/server/outbox_gates.go`, `internal/server/outbox_gates_test.go`, `internal/cli/policy.go`, `internal/cli/policy_test.go`, `internal/lifecycle/lifecycle.go`, `internal/lifecycle/lifecycle_test.go`, `docs/design/external-lifecycle.sm`, `docs/reference/policy-action-defaults.md`.
 - **Criteria:**
   - **c1:** Consideration is allowed without routine admission; only verified defects default to scoped repair and tests. Features require human judgment before design or writes. Each publication action remains independent.
   - **c2:** Hub and project overrides can change defaults without code changes. Explain and actual outcomes agree. Legacy holds and existing human-only safeguards work.
