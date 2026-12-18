@@ -1,9 +1,11 @@
 ---
 title: "Implementation Plan — Vite + React + Storybook Web UI & Design System"
 status: accepted
+stage: DECIDED
 planning-actions: none
+next: Build fe-1 scaffold first, then fe-2 (Design System + Storybook) and fe-3 (/v1/ui/* API) in parallel.
 depends-on:
-  - vite-react-storybook-web-ui.md
+  - ./vite-react-storybook-web-ui.md
 tags: [plan, web-ui, frontend, design-system, storybook]
 summary: "Build plan for migrating Flapboard's Web UI to a Vantage-style Vite + React + TypeScript SPA with a formal DESIGN.md design system and Storybook audit workbench."
 ---

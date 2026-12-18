@@ -1,6 +1,8 @@
 ---
 title: "Vite + React + Storybook Web UI & Design System"
 status: accepted
+stage: DECIDED
+next: Scaffold Vite + React workspace, build DESIGN.md + Storybook, and migrate Web UI pages.
 tags: [design, web-ui, frontend, design-system, storybook]
 summary: "Replace embedded Go html/template pages with a Vantage-style Vite + React + TypeScript SPA embedded via web/dist, backed by a formal DESIGN.md design system and Storybook audit workbench."
 ---
