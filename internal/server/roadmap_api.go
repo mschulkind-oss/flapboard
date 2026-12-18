@@ -101,7 +101,9 @@ func (s *Server) authorizeSync(w http.ResponseWriter, r *http.Request, slug, act
 		writeNotFoundItem(w)
 		return false
 	}
-	if !g.allowsProject(action, slug) {
+	dec := g.projectDecision(action, slug)
+	recordBindingAudit(r, g.principal, dec)
+	if !dec.Allowed {
 		writeError(w, http.StatusForbidden, "forbidden", "caller may not sync this project")
 		return false
 	}
@@ -245,6 +247,9 @@ func (s *Server) handleMaterializeRoadmap(w http.ResponseWriter, r *http.Request
 	}
 	if !g.itemAllowed(policy.ActionRoadmapRead, slug, entry.Visibility, entry.AudienceTags) {
 		writeNotFoundItem(w)
+		return
+	}
+	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketFile, policy.Resource{Project: slug}); !ok {
 		return
 	}
 	t, created, err := s.hub.MaterializeRoadmapEntry(hub.MaterializeRoadmapInput{Project: slug, RepoKey: repoKey, Actor: actor})

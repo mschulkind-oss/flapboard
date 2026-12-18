@@ -1250,6 +1250,9 @@ func (s *Server) handleAddWatchers(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketUpdate, r.PathValue("id")) {
+		return
+	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
 		AddWatchers:  watchers,
 		Actor:        actor,
@@ -1290,6 +1293,9 @@ func (s *Server) handleRemoveWatchers(w http.ResponseWriter, r *http.Request) {
 	}
 	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
 	if !ok {
+		return
+	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketUpdate, r.PathValue("id")) {
 		return
 	}
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
@@ -1566,6 +1572,9 @@ func (s *Server) handleAckTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
 	if !ok {
+		return
+	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketUpdate, r.PathValue("id")) {
 		return
 	}
 	updated, err := s.hub.AckTicket(r.PathValue("id"), actor, scope)

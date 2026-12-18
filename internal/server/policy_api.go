@@ -509,16 +509,22 @@ func (s *Server) newWebReadGateForRequest(r *http.Request) *readGate {
 }
 
 func (g *readGate) allowsProject(action, slug string) bool {
+	return g.projectDecision(action, slug).Allowed
+}
+
+// projectDecision evaluates action on the project and returns the full decision, including the
+// deciding binding for binding principals. Catalog, scope, and empty-slug failures are bare denials.
+func (g *readGate) projectDecision(action, slug string) policy.Decision {
 	if g.loadErr {
 		// The project catalog could not be loaded: fail closed rather than evaluating against an empty catalog.
-		return false
+		return policy.Decision{Allowed: false, Rationale: "project catalog unavailable"}
 	}
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	if slug == "" {
-		return false
+		return policy.Decision{Allowed: false, Rationale: "no project named"}
 	}
 	if g.bound != nil && !slices.Contains(g.bound, slug) {
-		return false
+		return policy.Decision{Allowed: false, Rationale: "project outside the token's bound projects"}
 	}
 	res := policy.Resource{Project: slug, Visibility: model.VisibilityPrivate}
 	if proj, ok := g.projects[slug]; ok {
@@ -529,7 +535,16 @@ func (g *readGate) allowsProject(action, slug string) bool {
 		Principal: g.principal,
 		Action:    action,
 		Resource:  res,
-	}).Allowed
+	})
+}
+
+// recordBindingAudit records the authoritative participant and deciding binding in the request audit
+// slot for binding principals only. Legacy principals keep their existing audit fields.
+func recordBindingAudit(r *http.Request, p policy.Principal, dec policy.Decision) {
+	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant {
+		return
+	}
+	recordAudit(r, p.ID, dec.RelevantBinding)
 }
 
 // allowsProjectDiscover reports whether the project may be discovered (listed/named).

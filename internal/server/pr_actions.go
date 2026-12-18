@@ -9,6 +9,7 @@ import (
 
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 	"github.com/mschulkind-oss/flapboard/internal/web"
 )
@@ -55,6 +56,9 @@ func (s *Server) handleProposePRAction(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	scope, ok := s.checkTicketInScope(w, r, id)
 	if !ok {
+		return
+	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketUpdate, id) {
 		return
 	}
 	var req proposePRActionReq
@@ -138,6 +142,13 @@ func (s *Server) handleTrackPR(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "not_found", "project not in scope")
 			return
 		}
+	}
+	targetProject := project
+	if targetProject == "" {
+		targetProject = model.InboxProject
+	}
+	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketUpdate, policy.Resource{Project: targetProject}); !ok {
+		return
 	}
 	if s.prFetcher == nil {
 		writeError(w, http.StatusServiceUnavailable, "pr_fetcher_unavailable", "GitHub PR tracking is not configured on this hub")

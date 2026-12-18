@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -97,15 +98,33 @@ func (s *Server) handleBridgeSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g := s.newReadGateForRequest(r)
+	// Evaluate in sorted slug order so the audited decision does not depend on payload order: the
+	// first denying decision wins, otherwise the first project's allowing decision is recorded.
+	slices.Sort(locals)
+	var first, denied *policy.Decision
 	for _, local := range locals {
 		if !g.allowsProjectDiscover(local) {
 			writeNotFoundItem(w)
 			return
 		}
-		if !g.allowsProject(policy.ActionBridgeSync, local) {
-			writeError(w, http.StatusForbidden, "forbidden", "caller may not bridge-sync this project")
-			return
+		dec := g.projectDecision(policy.ActionBridgeSync, local)
+		if first == nil {
+			first = &dec
 		}
+		if !dec.Allowed && denied == nil {
+			denied = &dec
+		}
+	}
+	chosen := first
+	if denied != nil {
+		chosen = denied
+	}
+	if chosen != nil {
+		recordBindingAudit(r, g.principal, *chosen)
+	}
+	if denied != nil {
+		writeError(w, http.StatusForbidden, "forbidden", "caller may not bridge-sync this project")
+		return
 	}
 	res, err := s.hub.ApplyBridgePayload(name, payload)
 	if err != nil {
