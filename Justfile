@@ -3,13 +3,62 @@ default:
 
 setup:
     go mod download
+    npm ci
 
-build:
+# Build frontend/dist with Vite, then mirror it into web/dist (the embed target).
+# Keeps the tracked web/dist/.gitkeep. Without npm it warns and keeps any existing bundle.
+web-sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v npm >/dev/null 2>&1; then
+        echo "⚠ npm not found — skipped web bundle build; keeping existing web/dist (run 'just setup' and 'just web-sync' on a host with npm)." >&2
+        exit 0
+    fi
+    npm run build -w frontend
+    mkdir -p web/dist
+    for f in web/dist/* web/dist/.[!.]*; do
+        [ -e "$f" ] || continue
+        [ "${f##*/}" = .gitkeep ] || rm -rf "$f"
+    done
+    cp -R frontend/dist/. web/dist/
+
+# Build the web bundle only when web/dist/index.html is missing (never rebuilds an existing bundle).
+web-ensure:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f web/dist/index.html ]; then
+        {{just_executable()}} web-sync
+    fi
+
+# Refresh the web bundle, then build ./flapboard.
+build: web-sync build-bin
+
+# Build ./flapboard after ensuring the web bundle exists (reuses an existing bundle).
+build-bin: web-ensure
     go build -trimpath -o flapboard ./cmd/flapboard
+
+# Storybook workbench (frontend/.storybook lands in fe-2).
+storybook:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! node -e 'process.exit(require("./frontend/package.json").scripts?.storybook ? 0 : 1)'; then
+        echo "✗ no 'storybook' script in frontend/package.json yet — Storybook is added by fe-2." >&2
+        exit 1
+    fi
+    npm run storybook -w frontend
+
+storybook-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! node -e 'process.exit(require("./frontend/package.json").scripts?.["build-storybook"] ? 0 : 1)'; then
+        echo "✗ no 'build-storybook' script in frontend/package.json yet — Storybook is added by fe-2." >&2
+        exit 1
+    fi
+    npm run build-storybook -w frontend
 
 # Install the host binary into $GOBIN/<name> (default flapboard; falls back to $GOPATH/bin).
 # Host-only: refuses inside a yolo-jail so an in-jail build never shadows the host/pack binary.
-install name="flapboard":
+install name="flapboard": web-sync
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -n "${YOLO_VERSION:-}" ]; then
@@ -78,7 +127,7 @@ deploy name="flapboard": (install name)
         echo "⚠ systemctl not found — skipped user service registration." >&2
     fi
 
-# Live-reload dev server against fictional .dev-store/ (auto-initializes & seeds if missing).
+# Live-reload dev loop (overmind: Go backend via air + Vite HMR) against fictional .dev-store/ (auto-seeds if missing).
 # Usage: just dev [port | host:port | host port]
 dev host="0.0.0.0" port="":
     #!/usr/bin/env bash
@@ -99,7 +148,10 @@ dev host="0.0.0.0" port="":
     if [ ! -f .dev-store/config.yaml ] || [ ! -d .dev-store/store ]; then
         go run ./cmd/flapboard seed-demo --config .dev-store/config.yaml --init-if-missing
     fi
-    exec air -c .air.toml -- --bind "$bind"
+    # Overmind runs the Go backend (air, live reload) and Vite (HMR) from the Procfile.
+    export FLAPBOARD_BIND="$bind"
+    export FLAPBOARD_BACKEND="http://127.0.0.1:${bind##*:}"
+    exec overmind start
 
 # Wipe and re-seed the fictional .dev-store/ demo dataset cleanly.
 dev-reset:
@@ -108,7 +160,7 @@ dev-reset:
 
 # Read-only dev preview against your real store (auto-detects /ctx/flapboard-store in jail or host config/XDG store).
 # Usage: just dev-ro [port | host:port | host port [store]]
-dev-ro host="" port="" store="":
+dev-ro host="" port="" store="": web-ensure
     #!/usr/bin/env bash
     set -euo pipefail
     h="{{host}}"
@@ -158,7 +210,11 @@ dev-ro host="" port="" store="":
 
 check: format lint test
 
-check-ci: lint-ci test
+check-ci: lint-ci test frontend-check
+
+# Frontend gate: format, lint, typecheck, Vitest, and the production build.
+frontend-check:
+    npm run check -w frontend
 
 check-fast: lint-ci
     go test -short -race ./...

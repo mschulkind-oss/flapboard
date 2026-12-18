@@ -1,0 +1,12 @@
+{
+  "name": "flapboard-workspace",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Root npm workspace for Flapboard's Vite + React web UI.",
+  "workspaces": [
+    "frontend"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}

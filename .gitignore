@@ -20,3 +20,10 @@ yolo-jail.local.jsonc
 .DS_Store
 *.swp
 *.swo
+
+# Frontend (Vite + React) dependencies and build output.
+# web/dist is the embed target: only its .gitkeep stays tracked.
+node_modules/
+frontend/dist/
+web/dist/*
+!web/dist/.gitkeep
