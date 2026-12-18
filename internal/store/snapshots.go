@@ -265,6 +265,35 @@ func (s *MarkdownStore) LoadAudienceRecords(project, audience string) (AudienceR
 	return out, nil
 }
 
+// LoadServableAudienceRecords reads only approved.json and verification.json, so a malformed
+// pending.json or review.json cannot break a servable audience view. Missing files are nil;
+// malformed ones and invalid project or audience names are errors.
+func (s *MarkdownStore) LoadServableAudienceRecords(project, audience string) (AudienceRecords, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, err := s.audienceDir(project, audience)
+	if err != nil {
+		return AudienceRecords{}, err
+	}
+	if err := s.ensureAdoptedLocked(project); err != nil {
+		return AudienceRecords{}, err
+	}
+	var out AudienceRecords
+	var approved model.AudienceVersion
+	var ver model.RoadmapVerificationRecord
+	if found, err := readJSONFile(filepath.Join(dir, "approved.json"), &approved); err != nil {
+		return AudienceRecords{}, err
+	} else if found {
+		out.Approved = &approved
+	}
+	if found, err := readJSONFile(filepath.Join(dir, "verification.json"), &ver); err != nil {
+		return AudienceRecords{}, err
+	} else if found {
+		out.Verification = &ver
+	}
+	return out, nil
+}
+
 // SavePendingAudienceVersion atomically writes audiences/<name>/pending.json.
 func (s *MarkdownStore) SavePendingAudienceVersion(project, audience string, v model.AudienceVersion) error {
 	s.mu.Lock()

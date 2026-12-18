@@ -388,3 +388,86 @@ func TestEmptyHashesNeverVerifyOrApprove(t *testing.T) {
 		t.Fatalf("approved.json changed: %v", err)
 	}
 }
+
+func TestLoadServableAudienceRecordsReadsOnlyApprovedAndVerification(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "alpha"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing files return nil fields without error.
+	recs, err := st.LoadServableAudienceRecords("alpha", "fam")
+	if err != nil || recs.Approved != nil || recs.Verification != nil || recs.Pending != nil || recs.Review != nil {
+		t.Fatalf("missing files: %v %+v", err, recs)
+	}
+
+	// Malformed pending.json and review.json must not affect the servable read.
+	fam := filepath.Join(dir, "alpha", "snapshots", "audiences", "fam")
+	if err := os.MkdirAll(fam, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fam, "pending.json"), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fam, "review.json"), []byte("[]"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveApprovedAudienceVersion("alpha", "fam", model.AudienceVersion{Publication: model.AudiencePublication{ContentHash: "A"}, Approval: &model.AudienceApproval{ContentHash: "A", Basis: model.ApprovalBasisHuman}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordAudienceVerification("alpha", "fam", model.RoadmapVerificationRecord{Status: model.VerificationVerified, ContentHash: "A"}); err != nil {
+		t.Fatal(err)
+	}
+	recs, err = st.LoadServableAudienceRecords("alpha", "fam")
+	if err != nil || recs.Approved == nil || recs.Verification == nil || recs.Pending != nil || recs.Review != nil {
+		t.Fatalf("servable read must ignore pending/review: %v %+v", err, recs)
+	}
+	// The full loader still rejects the malformed pending.json, confirming the split.
+	if _, err := st.LoadAudienceRecords("alpha", "fam"); err == nil {
+		t.Fatal("LoadAudienceRecords must still reject malformed pending.json")
+	}
+}
+
+func TestLoadServableAudienceRecordsRejectsMalformedAndInvalid(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	fam := filepath.Join(dir, "alpha", "snapshots", "audiences", "fam")
+	if err := os.MkdirAll(fam, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.LoadServableAudienceRecords("alpha", "../x"); err == nil {
+		t.Fatal("bad audience name must be refused")
+	}
+	if _, err := st.LoadServableAudienceRecords("../p", "fam"); err == nil || !strings.Contains(err.Error(), "invalid project slug") {
+		t.Fatalf("invalid project slug = %v, want invalid project slug error", err)
+	}
+	if _, err := st.LoadServableAudienceRecords("unadopted", "../x"); err == nil || errors.Is(err, ErrProjectNotAdopted) {
+		t.Fatalf("bad audience on unadopted project = %v, want audience error", err)
+	}
+	if _, err := st.LoadServableAudienceRecords("unadopted", "fam"); !errors.Is(err, ErrProjectNotAdopted) {
+		t.Fatalf("unadopted project = %v, want ErrProjectNotAdopted", err)
+	}
+
+	for _, name := range []string{"approved.json", "verification.json"} {
+		if err := os.WriteFile(filepath.Join(fam, name), []byte("{not json"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.LoadServableAudienceRecords("alpha", "fam"); err == nil {
+			t.Fatalf("malformed %s must return an error", name)
+		}
+		if err := os.Remove(filepath.Join(fam, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
