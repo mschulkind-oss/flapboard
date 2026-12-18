@@ -107,7 +107,7 @@ After the rulings, the build adds tests in the same commit as each behavior:
    _Leaning:_ A (Confine reads, allow filing across projects) — it keeps the charter's report-the-friction step and reuses the existing per-project token behavior; the leaning is weak because searching before filing is lost.
 
    **Answer:**
-   > _(empty — fill in when decided)_
+   > **C — Identity only, no transport confinement** (owner ruling, 2026-12-18). The `kind: proxy` token grants the host proxy (`yolo-jail`) permission to assert **caller identity** (`project:<slug>` principal + `project:<slug>/agent` actor), not hard transport confinement. All authorization and visibility boundaries belong in Flapboard's policy engine (`visibility`, `policy.rules`, `bindings`, audience views), so enabling the proxy token preserves default cross-workspace ticketing and lets permissions layer in cleanly. Use **`X-Caller-Project`** (not `X-Scope-Project`, which stays reserved for `--trust-actor-header` hard tenant confinement) as the identity header on `kind: proxy` tokens and in `loopholes/flapboard/loophole.toml`. Keep `pack_test.go`'s "cross-workspace ticketing must stay unrestricted" intent, updating only its ban on `inject_headers` to assert `X-Caller-Project` and `X-Actor`.
 
 2. 💬 **OQ-PX2: May the workspace name the proxy injects grant that project's authority without the operator listing the project?**<a id="OQ-PX2"></a>
 
@@ -122,16 +122,17 @@ After the rulings, the build adds tests in the same commit as each behavior:
    _Leaning:_ B (Only adopted projects) — adoption is already the explicit operator step that creates a project, so it approves the slug without a second list.
 
    **Answer:**
-   > _(empty — fill in when decided)_
+   > **A — Any valid slug** (owner ruling, 2026-12-18). The `kind: proxy` token is the operator's explicit trust grant to the host proxy (`yolo-jail`) to assert any valid workspace slug (subject to an optional `project`/`projects` cap on the token entry if an operator wants to narrow a specific proxy). Allowing any valid slug keeps day-1 onboarding working (`flapboard adopt`, filing to `inbox`/sidings from unadopted workspaces), while the policy engine still governs what that principal may read or mutate.
 
 ## 6. Decision ledger
 
 | ID | Decision | Date | Settled in |
 | :--- | :--- | :--- | :--- |
 | PX-D1 | *Designer decision, from operator request (owner may overturn):* `kind: proxy` is the only switch; `trust_scope_header` is not added. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
-| PX-D2 | *From operator request; designer chose `403` (owner may overturn):* a proxy token with a missing, empty, or invalid `X-Scope-Project` is refused with no fallback. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
-| PX-D3 | *Designer decision (owner may overturn):* proxy `X-Actor` defaults to `project:<scope>/agent` and must canonicalize to the scope. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
+| PX-D2 | *Owner overturned (2026-12-18):* a `kind: proxy` token reads **`X-Caller-Project`** (not `X-Scope-Project`, which remains reserved for `--trust-actor-header` hard confinement) and refuses a missing, empty, or invalid-slug `X-Caller-Project` with `403` and no fallback. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build), [OQ-PX1](#OQ-PX1) |
+| PX-D3 | *Owner clarified (2026-12-18):* proxy `X-Actor` defaults to `project:<caller-project>/agent` and must canonicalize to the asserted `X-Caller-Project`; identity-only (no hardcoded transport confinement — policy engine governs reads/writes). | 2026-12-18 | [§3](#3-designer-decisions-for-the-build), [OQ-PX1](#OQ-PX1) |
 | PX-D4 | *Designer decision (owner may overturn):* optional `project`/`projects` cap on a proxy entry; `kind: proxy` with `jail` or `bindings` fails config load. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
 | PX-D5 | *Designer decision (owner may overturn):* no loopback bind requirement for proxy tokens; the token file stays host-only. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
 | PX-D6 | *Designer decision (owner may overturn):* daemon before config on rollout; remove the proxy entry before a daemon downgrade. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
-| PX-D7 | *From operator request; designer added the launcher lint check (owner may overturn):* `[http_proxy.inject_headers]` with `X-Scope-Project` and `X-Actor` from `{workspace_name}`. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
+| PX-D7 | *Owner overturned (2026-12-18):* `[http_proxy.inject_headers]` in `loopholes/flapboard/loophole.toml` sets `X-Caller-Project = "{workspace_name}"` and `X-Actor = "project:{workspace_name}/agent"` (using `X-Caller-Project` instead of `X-Scope-Project` to match identity-only semantics). | 2026-12-18 | [§3](#3-designer-decisions-for-the-build), [OQ-PX1](#OQ-PX1) |
+| PX-D8 | *Owner ruling (2026-12-18, OQ-PX1=C, OQ-PX2=A):* `kind: proxy` asserts caller identity (`project:<slug>`) for any valid slug without transport-level confinement; authorization is layered cleanly through Flapboard's policy engine. | 2026-12-18 | [OQ-PX1](#OQ-PX1), [OQ-PX2](#OQ-PX2) |
