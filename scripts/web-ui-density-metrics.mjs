@@ -20,6 +20,7 @@ const DEFAULT_VIEWPORTS = [
 function parseArgs(argv) {
   const opts = {
     baseUrl: "",
+    token: process.env.FLAPBOARD_TOKEN || "",
     outJson: "",
     baseline: "",
     screenshotsDir: "",
@@ -30,6 +31,7 @@ function parseArgs(argv) {
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--base-url") opts.baseUrl = argv[++i];
+    else if (a === "--token") opts.token = argv[++i];
     else if (a === "--out-json") opts.outJson = argv[++i];
     else if (a === "--baseline") opts.baseline = argv[++i];
     else if (a === "--screenshots-dir") opts.screenshotsDir = argv[++i];
@@ -44,6 +46,7 @@ function parseArgs(argv) {
       console.log(`Usage: node scripts/web-ui-density-metrics.mjs --base-url URL [options]
 Options:
   --base-url URL          Running flapboard Web UI base URL (required)
+  --token TOKEN           Caller token sent as Authorization: Bearer (default: $FLAPBOARD_TOKEN)
   --out-json PATH         Write structured JSON metrics report to PATH
   --baseline PATH         Compare against a prior JSON report and print deltas
   --screenshots-dir DIR   Save dark/light viewport screenshots into DIR
@@ -72,10 +75,14 @@ function findChromium() {
   return "";
 }
 
-async function discoverRoutes(baseUrl) {
+function authHeaders(token) {
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+async function discoverRoutes(baseUrl, token) {
   let ticketPath = "";
   try {
-    const html = await (await fetch(`${baseUrl}/`)).text();
+    const html = await (await fetch(`${baseUrl}/`, { headers: authHeaders(token) })).text();
     const m = html.match(/href="(\/tickets\/[^"#?]+)"/);
     if (m) ticketPath = m[1];
   } catch {
@@ -361,7 +368,7 @@ function formatDelta(cur, prev, invertGood = false) {
 
 async function main() {
   const opts = parseArgs(process.argv);
-  const routes = await discoverRoutes(opts.baseUrl);
+  const routes = await discoverRoutes(opts.baseUrl, opts.token);
   if (opts.screenshotsDir) fs.mkdirSync(opts.screenshotsDir, { recursive: true });
 
   const { proc, browserWsUrl, userDataDir } = await launchChromium(opts.chromium);
@@ -378,6 +385,10 @@ async function main() {
     pageClient = new CDPClient(pageTarget.webSocketDebuggerUrl);
     await pageClient.send("Page.enable");
     await pageClient.send("Runtime.enable");
+    if (opts.token) {
+      await pageClient.send("Network.enable");
+      await pageClient.send("Network.setExtraHTTPHeaders", { headers: authHeaders(opts.token) });
+    }
 
     for (const theme of opts.themes) {
       for (const vp of opts.viewports) {
