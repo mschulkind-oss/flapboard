@@ -1,0 +1,114 @@
+/* Component-local styles for MarkdownView. Colours come from the design-system tokens. */
+.markdown-view {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.markdown-view h3,
+.markdown-view h4,
+.markdown-view h5,
+.markdown-view h6 {
+  margin: 0.75em 0 0.35em;
+}
+
+.markdown-view ul,
+.markdown-view ol {
+  margin: 0.4em 0;
+  padding-left: 1.4em;
+}
+
+.markdown-view ul.task-list {
+  list-style: none;
+  padding-left: 0.2em;
+}
+
+.markdown-view .task-checkbox {
+  margin: 0 0.4em 0 0;
+  vertical-align: middle;
+}
+
+.markdown-view blockquote {
+  margin: 0.4em 0;
+  padding: 0.2em 0.8em;
+  border-left: 3px solid currentColor;
+  opacity: 0.85;
+}
+
+.markdown-code {
+  margin: 0.4em 0;
+  padding: 0.6em 0.8em;
+  overflow-x: auto;
+  white-space: pre;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+}
+
+.markdown-table-wrap {
+  margin: 0.5em 0;
+  overflow-x: auto;
+}
+
+.markdown-table {
+  border-collapse: collapse;
+  font-size: 0.92em;
+}
+
+.markdown-table th,
+.markdown-table td {
+  padding: 0.25em 0.6em;
+  border: 1px solid currentColor;
+  vertical-align: top;
+}
+
+.markdown-table th[data-align='left'],
+.markdown-table td[data-align='left'] {
+  text-align: left;
+}
+
+.markdown-table th[data-align='center'],
+.markdown-table td[data-align='center'] {
+  text-align: center;
+}
+
+.markdown-table th[data-align='right'],
+.markdown-table td[data-align='right'] {
+  text-align: right;
+}
+
+.mention {
+  position: relative;
+  display: inline-block;
+}
+
+.mention-link {
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.mention-card {
+  position: absolute;
+  z-index: 10;
+  top: 100%;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2em;
+  min-width: 14em;
+  max-width: 22em;
+  padding: 0.5em 0.7em;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: Canvas;
+  color: CanvasText;
+  font-size: 0.9em;
+  white-space: normal;
+}
+
+.mention-card-meta,
+.mention-card-repo {
+  opacity: 0.8;
+}
+
+.mention-card-desc {
+  opacity: 0.9;
+}
