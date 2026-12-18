@@ -6,7 +6,7 @@ import './ProjectCard.css'
  * lookupProjectInfo resolves a slug against the directory by lower-cased own property only,
  * so prototype keys such as `constructor` never resolve as metadata.
  */
-function lookupProjectInfo(
+export function lookupProjectInfo(
   projects: ProjectDirectory | undefined,
   slug: string,
 ): ProjectInfo | undefined {
@@ -70,6 +70,7 @@ export function ProjectCardLink({
         className={className}
         title={title}
         data-project-slug={slug}
+        data-actor={actor}
         aria-describedby={showCard ? cardId : undefined}
       >
         {children}

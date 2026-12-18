@@ -9,6 +9,7 @@ import { TicketShell, type SidebarData, type ThemePref } from '../components/Tic
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
 import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
 import { ProjectCardLink } from '../components/ProjectCard'
+import { ActorLink, githubAuthor, shortActorName } from '../components/ActorLink'
 import {
   PRActionsPanel,
   PRMetaStrip,
@@ -377,12 +378,44 @@ function Accepted({
   return <HonestValue value={null} />
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+function Field({ label, title, children }: { label: string; title?: string; children: ReactNode }) {
   return (
     <>
       <dt>{label}</dt>
-      <dd>{children}</dd>
+      <dd title={title}>{children}</dd>
     </>
+  )
+}
+
+/**
+ * ReporterView mirrors Go `renderReporterHTML`: GitHub-synced tickets with a `context.author`
+ * link to that GitHub profile with a `(via GitHub sync)` note; everything else renders the
+ * shortened reporter as an actor link.
+ */
+function ReporterView({ t, projects }: { t: TicketData; projects?: ProjectDirectory }) {
+  const author = t.external_ref?.adapter === 'github' ? githubAuthor(t) : ''
+  if (author) {
+    return (
+      <>
+        <a
+          className="inspector-actor"
+          href={`https://github.com/${encodeURIComponent(author)}`}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          @{author}
+        </a>{' '}
+        <span className="muted">(via GitHub sync)</span>
+      </>
+    )
+  }
+  return (
+    <ActorLink
+      actor={t.reporter ?? ''}
+      label={shortActorName(t.reporter)}
+      className="inspector-actor"
+      projects={projects}
+    />
   )
 }
 
@@ -652,7 +685,15 @@ function RelationshipsAndContext({ view }: { view: TicketView }) {
  * Inspector is the Ticket Info aside. It is `position: sticky` (see TicketPage.css), so it stays
  * in view while the discussion scrolls.
  */
-function Inspector({ view, onChanged }: { view: TicketView; onChanged?: () => void }) {
+function Inspector({
+  view,
+  onChanged,
+  projects,
+}: {
+  view: TicketView
+  onChanged?: () => void
+  projects?: ProjectDirectory
+}) {
   const t = view.Ticket
   const ext = t.external_ref ?? null
   return (
@@ -682,7 +723,9 @@ function Inspector({ view, onChanged }: { view: TicketView; onChanged?: () => vo
             status={t.status}
           />
         </Field>
-        <Field label="Reporter">{t.reporter || <HonestValue value={null} />}</Field>
+        <Field label="Reporter" title={t.reporter ?? ''}>
+          {t.reporter ? <ReporterView t={t} projects={projects} /> : <HonestValue value={null} />}
+        </Field>
         <Field label="Trust">{t.trust || <HonestValue value={null} />}</Field>
         <Field label="Provenance">{t.provenance || <HonestValue value={null} />}</Field>
         <Field label="Sensitivity">{t.sensitivity || <HonestValue value={null} />}</Field>
@@ -723,7 +766,17 @@ function Inspector({ view, onChanged }: { view: TicketView; onChanged?: () => vo
         </Field>
         <Field label="Watchers">
           {t.watchers && t.watchers.length > 0 ? (
-            t.watchers.join(', ')
+            t.watchers.map((wa, i) => (
+              <span key={wa}>
+                {i > 0 && ', '}
+                <ActorLink
+                  actor={wa}
+                  label={shortActorName(wa)}
+                  className="label"
+                  projects={projects}
+                />
+              </span>
+            ))
           ) : (
             <HonestValue value={null} inapplicable />
           )}
@@ -847,7 +900,7 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
             />
           </Band>
         </div>
-        <Inspector view={view} onChanged={onChanged} />
+        <Inspector view={view} onChanged={onChanged} projects={projects} />
       </div>
     </article>
   )

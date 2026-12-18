@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CommentThread, MAX_INDENT_DEPTH, type CommentData, type ThreadNode } from './CommentThread'
+import type { ProjectDirectory } from './MarkdownView'
 
 function comment(id: string, extra: Partial<CommentData> = {}): CommentData {
   return {
@@ -246,5 +247,39 @@ describe('CommentThread relative timestamps', () => {
     expect(time).toHaveClass('rel-time')
     expect(time).toHaveAttribute('dateTime', '2026-12-18T09:15:30.000Z')
     expect(time.textContent).not.toContain('2026-12-18T')
+  })
+
+  it('renders comment authors as actor links for directory-known projects', () => {
+    const projects: ProjectDirectory = {
+      tillr: {
+        slug: 'tillr',
+        display_name: 'Tillr',
+        type: 'Concourse',
+        board_url: '/?project=tillr',
+        open_count: 0,
+        total_count: 0,
+        topics: [],
+      },
+    }
+    const { container } = render(
+      <CommentThread
+        nodes={[
+          node('c1', 0, [], { author: 'project:tillr/agent' }),
+          node('c2', 0, [], { author: 'human:matt' }),
+        ]}
+        projects={projects}
+      />,
+    )
+    const authors = container.querySelectorAll('.comment-author')
+    expect(authors[0].tagName).toBe('A')
+    expect(authors[0]).toHaveAttribute('data-actor', 'project:tillr/agent')
+    expect(authors[0]).toHaveClass('comment-author', 'project-ref')
+    expect(authors[1].tagName).toBe('SPAN')
+    expect(authors[1]).toHaveAttribute('title', 'human:matt')
+  })
+
+  it('keeps rendering without a projects prop', () => {
+    const { container } = render(<CommentThread nodes={[node('c1', 0)]} />)
+    expect(container.querySelector('.comment-author')).toHaveTextContent('alice')
   })
 })

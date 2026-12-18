@@ -17,6 +17,13 @@ import {
   sidingView,
   prActionsReadOnlyView,
   prActionsView,
+  actorCommentView,
+  actorWatchersView,
+  githubSyncedView,
+  humanReporterView,
+  localContextAuthorView,
+  projectActorView,
+  unknownProjectActorView,
   shellActiveView,
   shellCollapsedView,
   shellReadOnlyView,
@@ -33,6 +40,13 @@ export default meta
 type Story = StoryObj<typeof meta>
 
 export const Active: Story = {}
+export const ProjectActorReporter: Story = { args: { view: projectActorView } }
+export const UnknownProjectActorReporter: Story = { args: { view: unknownProjectActorView } }
+export const HumanReporter: Story = { args: { view: humanReporterView } }
+export const GitHubSyncedAuthor: Story = { args: { view: githubSyncedView } }
+export const NonGitHubContextAuthor: Story = { args: { view: localContextAuthorView } }
+export const ActorWatchers: Story = { args: { view: actorWatchersView } }
+export const ActorCommentAuthors: Story = { args: { view: actorCommentView } }
 export const Linked: Story = { args: { view: linkedView } }
 export const Quarantined: Story = { args: { view: quarantinedView } }
 export const DeepThreaded: Story = { args: { view: deepThreadedView } }

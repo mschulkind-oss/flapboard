@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Badge, CmdCopy, ReplyPill } from '../design-system'
+import { ActorLink } from './ActorLink'
 import { MarkdownView, type ProjectDirectory } from './MarkdownView'
 import { RelativeTime } from './RelativeTime'
 import './CommentThread.css'
@@ -211,7 +212,7 @@ function CommentNode({
           <a href={`#comment-${c.id}`} id={c.id} className="comment-id">
             {c.id}
           </a>{' '}
-          <span className="comment-author">{c.author}</span>
+          <ActorLink actor={c.author} className="comment-author" projects={projects} />
           {c.to && c.to.length > 0 && (
             <span className="comment-to"> → {c.to.map((t) => `@${t}`).join(' ')}</span>
           )}{' '}

@@ -470,3 +470,104 @@ export const shellUnavailableView: TicketView = {
   ...activeView,
   Sidebar: unavailableSidebar,
 }
+
+const actorDirectoryJSON = JSON.stringify({
+  flapboard: {
+    slug: 'flapboard',
+    display_name: 'Flapboard',
+    type: 'Concourse',
+    description: 'Ticket board and hub.',
+    board_url: '/?project=flapboard',
+    open_count: 2,
+    total_count: 4,
+    topics: ['board'],
+  },
+})
+
+/** projectActorView: reporter is a project agent whose project is in the directory. */
+export const projectActorView: TicketView = {
+  ...baseView,
+  Ticket: { ...base, reporter: 'project:flapboard/agent' },
+  ProjectDirectoryJSON: actorDirectoryJSON,
+}
+
+/** unknownProjectActorView: reporter is a project agent absent from the directory. */
+export const unknownProjectActorView: TicketView = {
+  ...baseView,
+  Ticket: { ...base, reporter: 'project:ghost/agent' },
+  ProjectDirectoryJSON: actorDirectoryJSON,
+}
+
+/** humanReporterView: a plain human reporter, with no project directory entry. */
+export const humanReporterView: TicketView = {
+  ...baseView,
+  Ticket: { ...base, reporter: 'human:matt' },
+  ProjectDirectoryJSON: actorDirectoryJSON,
+}
+
+/** githubSyncedView: a GitHub-synced ticket whose context.author links to the author's profile. */
+export const githubSyncedView: TicketView = {
+  ...baseView,
+  Ticket: {
+    ...base,
+    reporter: 'github:bridge',
+    context: { author: '@octocat' },
+    external_ref: {
+      adapter: 'github',
+      kind: 'issue',
+      key: 'owner/flapboard#42',
+      url: 'https://github.com/owner/flapboard/issues/42',
+      state: 'open',
+      direction: 'inbound',
+    },
+  },
+  ProjectDirectoryJSON: actorDirectoryJSON,
+}
+
+/** localContextAuthorView: a non-GitHub ticket whose context.author must be ignored. */
+export const localContextAuthorView: TicketView = {
+  ...baseView,
+  Ticket: { ...base, reporter: 'human:matt', context: { author: '@octocat' } },
+  ProjectDirectoryJSON: actorDirectoryJSON,
+}
+
+/** actorWatchersView: watchers include a directory-known project actor and a plain human. */
+export const actorWatchersView: TicketView = {
+  ...baseView,
+  Ticket: {
+    ...base,
+    watchers: ['project:flapboard/agent', 'human:matt', 'project:ghost/agent'],
+  },
+  ProjectDirectoryJSON: actorDirectoryJSON,
+}
+
+/** actorCommentView: comment authors include a directory-known project actor and a human. */
+export const actorCommentView: TicketView = {
+  ...baseView,
+  CommentCount: 2,
+  CommentTree: [
+    {
+      Comment: {
+        id: 'c1',
+        author: 'project:flapboard/agent',
+        body: 'agent note',
+        created_at: '2026-12-18T09:00:00Z',
+        visibility: 'internal',
+      },
+      Children: null,
+      Depth: 0,
+    },
+    {
+      Comment: {
+        id: 'c2',
+        author: 'human:matt',
+        body: 'human reply',
+        created_at: '2026-12-18T09:05:00Z',
+        visibility: 'internal',
+      },
+      Children: null,
+      Depth: 0,
+    },
+  ],
+  ProjectDirectoryJSON: actorDirectoryJSON,
+}

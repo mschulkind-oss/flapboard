@@ -11,6 +11,14 @@ import TicketPage, {
 } from './TicketPage'
 import {
   activeView,
+  actorCommentView,
+  actorWatchersView,
+  githubSyncedView,
+  humanReporterView,
+  localContextAuthorView,
+  projectActorView,
+  unknownProjectActorView,
+  baseView,
   deepThreadedView,
   emptySurveyView,
   linkedView,
@@ -120,7 +128,103 @@ describe('TicketDetail: states', () => {
   it('renders the long-metadata sticky-inspector story', () => {
     render(<TicketDetail view={longMetadataView} />)
     const inspector = screen.getByRole('complementary', { name: 'Ticket info' })
-    expect(within(inspector).getByText('alice, bob, carol, dave')).toBeInTheDocument()
+    const watchers = Array.from(inspector.querySelectorAll('span.label')).map(
+      (el) => el.textContent,
+    )
+    expect(watchers).toEqual(['alice', 'bob', 'carol', 'dave'])
+  })
+})
+
+describe('Inspector actor parity', () => {
+  function reporterDd(container: HTMLElement) {
+    const dt = within(container).getByText('Reporter')
+    return dt.nextElementSibling as HTMLElement
+  }
+
+  it('links a directory-known project reporter to its board with a hover card', () => {
+    const { container } = render(<TicketDetail view={projectActorView} />)
+    const dd = reporterDd(container)
+    expect(dd).toHaveAttribute('title', 'project:flapboard/agent')
+    const link = within(dd).getByRole('link', { name: 'flapboard' })
+    expect(link).toHaveClass('inspector-actor', 'project-ref')
+    expect(link).toHaveAttribute('href', '/?project=flapboard')
+    expect(link).toHaveAttribute('data-project-slug', 'flapboard')
+    expect(link).toHaveAttribute('data-actor', 'project:flapboard/agent')
+    fireEvent.mouseEnter(link)
+    expect(screen.getByTestId('project-card')).toHaveTextContent('Flapboard')
+  })
+
+  it('renders an unknown project reporter as a titled span with no link', () => {
+    const { container } = render(<TicketDetail view={unknownProjectActorView} />)
+    const dd = reporterDd(container)
+    expect(within(dd).queryByRole('link')).toBeNull()
+    const span = within(dd).getByText('ghost')
+    expect(span.tagName).toBe('SPAN')
+    expect(span).toHaveClass('inspector-actor')
+    expect(span).toHaveAttribute('title', 'project:ghost/agent')
+  })
+
+  it('renders a human reporter as a titled span with no link', () => {
+    const { container } = render(<TicketDetail view={humanReporterView} />)
+    const dd = reporterDd(container)
+    expect(within(dd).queryByRole('link')).toBeNull()
+    expect(dd).toHaveAttribute('title', 'human:matt')
+    expect(within(dd).getByText('human:matt')).toHaveAttribute('title', 'human:matt')
+  })
+
+  it('links a GitHub-synced author profile with target and attribution', () => {
+    const { container } = render(<TicketDetail view={githubSyncedView} />)
+    const dd = reporterDd(container)
+    const link = within(dd).getByRole('link', { name: '@octocat' })
+    expect(link).toHaveAttribute('href', 'https://github.com/octocat')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(link).toHaveClass('inspector-actor')
+    expect(within(dd).getByText('(via GitHub sync)')).toHaveClass('muted')
+    expect(dd).toHaveAttribute('title', 'github:bridge')
+  })
+
+  it('ignores context.author on non-GitHub tickets', () => {
+    const { container } = render(<TicketDetail view={localContextAuthorView} />)
+    const dd = reporterDd(container)
+    expect(within(dd).queryByText('(via GitHub sync)')).toBeNull()
+    expect(within(dd).queryByRole('link')).toBeNull()
+    expect(within(dd).getByText('human:matt')).toBeInTheDocument()
+  })
+
+  it('shows honest absence for an empty reporter with an empty title', () => {
+    const { container } = render(
+      <TicketDetail view={{ ...baseView, Ticket: { ...baseView.Ticket, reporter: '' } }} />,
+    )
+    const dd = reporterDd(container)
+    expect(dd).toHaveAttribute('title', '')
+    expect(within(dd).queryByRole('link')).toBeNull()
+    expect(dd.querySelector('.inspector-actor')).toBeNull()
+  })
+
+  it('renders directory-known watchers as project links and others as titled spans', () => {
+    render(<TicketDetail view={actorWatchersView} />)
+    const inspector = screen.getByRole('complementary', { name: 'Ticket info' })
+    const link = within(inspector).getByRole('link', { name: 'flapboard' })
+    expect(link).toHaveAttribute('data-actor', 'project:flapboard/agent')
+    const ghost = within(inspector).getByText('ghost')
+    expect(ghost.tagName).toBe('SPAN')
+    expect(ghost).toHaveAttribute('title', 'project:ghost/agent')
+    expect(within(inspector).getByText('human:matt')).toHaveAttribute('title', 'human:matt')
+  })
+
+  it('renders comment authors through the actor link', () => {
+    const { container } = render(<TicketDetail view={actorCommentView} />)
+    const authors = Array.from(container.querySelectorAll('.comment-author'))
+    expect(authors).toHaveLength(2)
+    const agent = authors[0] as HTMLElement
+    expect(agent.tagName).toBe('A')
+    expect(agent).toHaveAttribute('data-actor', 'project:flapboard/agent')
+    expect(agent).toHaveTextContent('project:flapboard/agent')
+    const human = authors[1] as HTMLElement
+    expect(human.tagName).toBe('SPAN')
+    expect(human).toHaveAttribute('title', 'human:matt')
+    expect(human).toHaveTextContent('human:matt')
   })
 })
 
