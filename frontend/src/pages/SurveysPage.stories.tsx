@@ -1,0 +1,19 @@
+import type { Meta, StoryObj } from '@storybook/react-vite'
+import { SurveysPage } from './SurveysPage'
+import { surveysEmpty, surveysPopulated } from './fixtures'
+
+const meta = {
+  title: 'Pages/Surveys',
+  component: SurveysPage,
+  args: { view: surveysPopulated },
+} satisfies Meta<typeof SurveysPage>
+
+export default meta
+type Story = StoryObj<typeof meta>
+
+export const Active: Story = {}
+export const ReadOnly: Story = { args: { view: { ...surveysPopulated, ReadOnly: true } } }
+export const Empty: Story = { args: { view: surveysEmpty } }
+export const Unavailable: Story = {
+  args: { view: { ...surveysPopulated, CommentsUnavailable: true, Surveys: null } },
+}

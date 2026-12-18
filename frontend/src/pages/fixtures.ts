@@ -1,4 +1,4 @@
-import type { OutboxView } from './uiTypes'
+import type { FeedbackView, OutboxView, RoadmapView, SurveysView } from './uiTypes'
 
 const ticket = (id: string, title: string, status = 'triaged', project = 'flapboard') => ({
   id,
@@ -91,4 +91,132 @@ export const outboxEmpty: OutboxView = {
   PolicyProposals: [],
   BridgeOutboxItems: [],
   PRActions: [],
+}
+
+const surveyTicket = (id: string, title: string, status: string) => ticket(id, title, status)
+
+export const surveysPopulated: SurveysView = {
+  SelectedStatus: 'active',
+  ActiveCount: 2,
+  PausedCount: 1,
+  CompletedCount: 1,
+  AllCount: 4,
+  ReadOnly: false,
+  Surveys: [
+    {
+      Ticket: surveyTicket('SV-1', 'Which sync backend do you run?', 'open'),
+      DisplayID: 'SV-1',
+      SurveyStatus: {
+        responded: ['alpha'],
+        acked: ['beta'],
+        pending: ['gamma', 'delta'],
+        skipped: [],
+      },
+      Progress: {
+        RespondedCount: 1,
+        AckedCount: 1,
+        PendingCount: 2,
+        SkippedCount: 0,
+        TotalTargets: 4,
+        RespondedPct: 25,
+        AckedPct: 25,
+        PendingPct: 50,
+      },
+      PreviewTargets: ['alpha', 'beta', 'gamma'],
+      RemainingTargets: 1,
+    },
+  ],
+}
+
+export const surveysEmpty: SurveysView = {
+  SelectedStatus: 'paused',
+  ActiveCount: 0,
+  PausedCount: 0,
+  CompletedCount: 0,
+  AllCount: 0,
+  ReadOnly: true,
+  Surveys: [],
+}
+
+export const roadmapPopulated: RoadmapView = {
+  ProjectSlug: 'flapboard',
+  ReadOnly: false,
+  Sections: [
+    {
+      Slug: 'flapboard',
+      DisplayName: 'Flapboard',
+      PublishedAt: '2026-12-16T09:00:00Z',
+      ContentHash: 'sha256:9f2c1a',
+      Verification: { Status: 'verified', VerifiedAt: '2026-12-16T09:05:00Z', Reason: '' },
+      Entries: [
+        {
+          Title: 'Ship Storybook workbench',
+          RepoKey: 'flapboard',
+          Section: 'Web UI',
+          Milestone: 'v0.9',
+          Priority: 'p1',
+          Status: 'in_progress',
+          Visibility: 'public',
+          TicketID: 'FB-5',
+          NeedsRebind: false,
+        },
+      ],
+      Docs: [
+        {
+          RepoPath: 'docs/design/vite-react-storybook-web-ui.md',
+          Title: 'Web UI design',
+          Visibility: 'public',
+        },
+        { RepoPath: 'docs/design/surveys-ux.md', Title: 'Surveys UX', Visibility: 'public' },
+      ],
+    },
+  ],
+}
+
+export const roadmapEmpty: RoadmapView = {
+  ProjectSlug: '',
+  ReadOnly: false,
+  Sections: [],
+}
+
+export const feedbackReady: FeedbackView = {
+  ExternalSummary: { source_count: 3, open_count: 2, total_count: 9 },
+  TargetRepo: 'mschulkind-oss/flapboard',
+  FeedbackProject: 'flapboard-feedback',
+  GitHubStatus: {
+    gh_installed: true,
+    gh_authenticated: true,
+    upstream_enabled: true,
+    ready: true,
+    read_only: false,
+  },
+  AllowSelfFeedback: true,
+  FallbackIssueURL: 'https://github.com/mschulkind-oss/flapboard/issues/new?title=Idea',
+  DefaultTitle: '',
+  DefaultBody: '',
+  DefaultKind: 'idea',
+  Kinds: ['bug', 'feature', 'idea', 'question'],
+  ReadOnly: false,
+}
+
+export const feedbackLocked: FeedbackView = {
+  ...feedbackReady,
+  ReadOnly: true,
+  AllowSelfFeedback: false,
+  FeedbackProject: '',
+  GitHubStatus: { ...feedbackReady.GitHubStatus!, ready: false, gh_authenticated: false },
+}
+
+export const feedbackEmpty: FeedbackView = {
+  ExternalSummary: { source_count: 0, open_count: 0, total_count: 0 },
+  TargetRepo: '',
+  FeedbackProject: '',
+  GitHubStatus: null,
+  AllowSelfFeedback: false,
+  FallbackIssueURL: '',
+  DefaultTitle: '',
+  DefaultBody: '',
+  DefaultKind: 'idea',
+  Kinds: [],
+  ReadOnly: false,
 }

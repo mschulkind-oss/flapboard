@@ -108,3 +108,108 @@ export interface OutboxView {
   BridgeOutboxItems: OutboxBridge[] | null
   PRActions: PRActionCard[] | null
 }
+
+export interface SurveyStatusRef {
+  responded: string[] | null
+  acked: string[] | null
+  pending: string[] | null
+  skipped?: string[] | null
+}
+
+export interface SurveyProgressView {
+  RespondedCount: number
+  AckedCount: number
+  PendingCount: number
+  SkippedCount: number
+  TotalTargets: number
+  RespondedPct: number
+  AckedPct: number
+  PendingPct: number
+}
+
+export interface SurveyListItemView {
+  Ticket: TicketRef
+  DisplayID: string
+  SurveyStatus: SurveyStatusRef | null
+  Progress: SurveyProgressView
+  PreviewTargets: string[] | null
+  RemainingTargets: number
+}
+
+export interface SurveysView {
+  CommentsUnavailable?: boolean
+  SelectedStatus: string
+  ActiveCount: number
+  PausedCount: number
+  CompletedCount: number
+  AllCount: number
+  Surveys: SurveyListItemView[] | null
+  ReadOnly: boolean
+}
+
+export interface RoadmapEntry {
+  Title: string
+  RepoKey: string
+  Section: string
+  Milestone: string
+  Priority: string
+  Status: string
+  Visibility: string
+  TicketID: string
+  NeedsRebind: boolean
+}
+
+export interface RoadmapDoc {
+  RepoPath: string
+  Title: string
+  Visibility: string
+}
+
+export interface RoadmapSectionView {
+  EntriesUnavailable?: boolean
+  DocsUnavailable?: boolean
+  SnapshotUnavailable?: boolean
+  Slug: string
+  DisplayName: string
+  PublishedAt: string | null
+  ContentHash: string
+  Verification: { Status: string; VerifiedAt: string | null; Reason: string }
+  Entries: RoadmapEntry[] | null
+  Docs: RoadmapDoc[] | null
+}
+
+export interface RoadmapView {
+  SummariesUnavailable?: boolean
+  EntriesUnavailable?: boolean
+  DocsUnavailable?: boolean
+  SnapshotsUnavailable?: boolean
+  ProjectSlug: string
+  Sections: RoadmapSectionView[] | null
+  ReadOnly: boolean
+}
+
+export interface GitHubStatusView {
+  gh_installed: boolean
+  gh_authenticated: boolean
+  upstream_enabled: boolean
+  ready: boolean
+  read_only: boolean
+  install_hint?: string
+  auth_hint?: string
+}
+
+export interface FeedbackView {
+  SummaryUnavailable?: boolean
+  ExternalSummaryUnavailable?: boolean
+  ExternalSummary: { source_count: number; open_count: number; total_count: number }
+  TargetRepo: string
+  FeedbackProject: string
+  GitHubStatus: GitHubStatusView | null
+  AllowSelfFeedback: boolean
+  FallbackIssueURL: string
+  DefaultTitle: string
+  DefaultBody: string
+  DefaultKind: string
+  Kinds: string[] | null
+  ReadOnly: boolean
+}
