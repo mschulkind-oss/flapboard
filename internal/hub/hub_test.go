@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -3001,5 +3002,420 @@ func TestForProjectsWrappersHonorAllowlist(t *testing.T) {
 
 	if out, err := h.ListOutboxCommentsForProjects("", []string{}); err != nil || len(out) != 0 {
 		t.Fatalf("ListOutboxCommentsForProjects(empty allowlist) = %d, %v; want 0", len(out), err)
+	}
+}
+
+func newRequestTestHub(t *testing.T) *Hub {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "qa", Actor: "project:qa/agent"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	return h
+}
+
+func TestFileRequestRejectsBadInput(t *testing.T) {
+	h := newRequestTestHub(t)
+	base := CreateTicketInput{Project: "qa", Kind: "feature", Title: "Ship?", Actor: "a"}
+	cases := map[string]FileRequestInput{
+		"inbox":           {Ticket: CreateTicketInput{Project: "inbox", Kind: "feature", Title: "x", Actor: "a"}, Type: model.RequestTypeDecision, Principal: "participant:p"},
+		"empty project":   {Ticket: CreateTicketInput{Kind: "feature", Title: "x", Actor: "a"}, Type: model.RequestTypeDecision, Principal: "participant:p"},
+		"invalid type":    {Ticket: base, Type: "vote", Principal: "participant:p"},
+		"empty principal": {Ticket: base, Type: model.RequestTypeDecision},
+	}
+	for name, in := range cases {
+		if _, _, err := h.FileRequest(in); err == nil {
+			t.Errorf("%s: FileRequest accepted bad input", name)
+		}
+	}
+}
+
+func TestFileRequestRecordsPrincipalNotActor(t *testing.T) {
+	h := newRequestTestHub(t)
+	tk, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Approve release", Actor: "some/agent"},
+		Type:      model.RequestTypeApproval,
+		Principal: "participant:qa-bot",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	got, _, err := h.GetTicket(tk.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if got.Request == nil || got.Request.Requester != "participant:qa-bot" || got.Request.Type != model.RequestTypeApproval {
+		t.Fatalf("request = %+v", got.Request)
+	}
+	if got.Request.LatestOutcome != "" {
+		t.Fatalf("latest outcome = %q, want empty", got.Request.LatestOutcome)
+	}
+}
+
+func TestApprovalFulfillmentGuard(t *testing.T) {
+	h := newRequestTestHub(t)
+	tk, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Approve", Actor: "a"},
+		Type:      model.RequestTypeApproval,
+		Principal: "participant:qa-bot",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	resolved := "resolved"
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Status: &resolved, Actor: "a"}); !errors.Is(err, ErrRequestUnfulfilled) {
+		t.Fatalf("resolve without response: err=%v, want ErrRequestUnfulfilled", err)
+	}
+	respond := func(outcome string) {
+		t.Helper()
+		if _, _, _, err := h.RecordResponse(tk.ID, RecordResponseInput{
+			Comment:    AddCommentInput{Body: "answer", Actor: "matt"},
+			Outcome:    outcome,
+			Respondent: "matt",
+			Principal:  "participant:qa-bot",
+		}); err != nil {
+			t.Fatalf("RecordResponse %s: %v", outcome, err)
+		}
+	}
+	respond(model.OutcomeChangesRequested)
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Status: &resolved, Actor: "a"}); !errors.Is(err, ErrRequestUnfulfilled) {
+		t.Fatalf("resolve after changes_requested: err=%v", err)
+	}
+	respond(model.OutcomeGranted)
+	after, _, _, _ := h.RecordResponse(tk.ID, RecordResponseInput{Comment: AddCommentInput{Body: "later", Actor: "matt"}, Outcome: model.OutcomeRefused, Respondent: "matt", Principal: "participant:qa-bot"})
+	if after.Status != tk.Status {
+		t.Fatalf("recording a response changed status to %q", after.Status)
+	}
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Status: &resolved, Actor: "a"}); !errors.Is(err, ErrRequestUnfulfilled) {
+		t.Fatalf("resolve after later refusal: err=%v", err)
+	}
+}
+
+func TestDecisionAnsweredNoCanResolve(t *testing.T) {
+	h := newRequestTestHub(t)
+	tk, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Proceed?", Body: "Proceed?", Actor: "a"},
+		Type:      model.RequestTypeDecision,
+		Principal: "participant:qa-bot",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	if _, _, _, err := h.RecordResponse(tk.ID, RecordResponseInput{
+		Comment:    AddCommentInput{Body: "no", Actor: "matt"},
+		Outcome:    model.OutcomeAnswered,
+		Respondent: "matt",
+		Principal:  "participant:qa-bot",
+	}); err != nil {
+		t.Fatalf("RecordResponse: %v", err)
+	}
+	resolved := "resolved"
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Status: &resolved, Actor: "a"}); err != nil {
+		t.Fatalf("resolve after answered decision: %v", err)
+	}
+}
+
+func TestRecordResponseRejections(t *testing.T) {
+	h := newRequestTestHub(t)
+	plain, _, err := h.CreateTicket(CreateTicketInput{Project: "qa", Kind: "feature", Title: "plain", Actor: "a"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	req, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "approve", Actor: "a"},
+		Type:      model.RequestTypeApproval,
+		Principal: "participant:qa-bot",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	ok := RecordResponseInput{Comment: AddCommentInput{Body: "x", Actor: "matt"}, Outcome: model.OutcomeGranted, Respondent: "matt", Principal: "participant:qa-bot"}
+	cases := map[string]struct {
+		id string
+		in RecordResponseInput
+	}{
+		"no request record":  {plain.ID, ok},
+		"mismatched outcome": {req.ID, func() RecordResponseInput { in := ok; in.Outcome = model.OutcomeAnswered; return in }()},
+		"public visibility":  {req.ID, func() RecordResponseInput { in := ok; in.Comment.Visibility = model.VisibilityPublic; return in }()},
+		"empty respondent":   {req.ID, func() RecordResponseInput { in := ok; in.Respondent = " "; return in }()},
+		"empty principal":    {req.ID, func() RecordResponseInput { in := ok; in.Principal = ""; return in }()},
+	}
+	for name, c := range cases {
+		if _, _, _, err := h.RecordResponse(c.id, c.in); err == nil {
+			t.Errorf("%s: RecordResponse accepted bad input", name)
+		}
+	}
+}
+
+func TestRequestRecordsSurviveReindex(t *testing.T) {
+	h := newRequestTestHub(t)
+	tk, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "approve", Actor: "a"},
+		Type:      model.RequestTypeApproval,
+		Principal: "participant:qa-bot",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	_, c, _, err := h.RecordResponse(tk.ID, RecordResponseInput{Comment: AddCommentInput{Body: "x", Actor: "matt"}, Outcome: model.OutcomeGranted, Respondent: "matt", Principal: "participant:qa-bot"})
+	if err != nil {
+		t.Fatalf("RecordResponse: %v", err)
+	}
+	check := func(stage string) {
+		t.Helper()
+		got, comments, err := h.GetTicket(tk.ID, "")
+		if err != nil {
+			t.Fatalf("%s GetTicket: %v", stage, err)
+		}
+		if got.Request == nil || got.Request.LatestOutcome != model.OutcomeGranted || got.Request.Requester != "participant:qa-bot" {
+			t.Fatalf("%s request = %+v", stage, got.Request)
+		}
+		var found bool
+		for _, cm := range comments {
+			if cm.ID == c.ID {
+				found = true
+				if cm.Response == nil || cm.Response.Recorder != "participant:qa-bot" || cm.Response.Respondent != "matt" {
+					t.Fatalf("%s response = %+v", stage, cm.Response)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s comment %s missing", stage, c.ID)
+		}
+	}
+	check("before reindex")
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	check("after reindex")
+}
+
+func TestFailedQAApprovalRepairThenGranted(t *testing.T) {
+	h := newRequestTestHub(t)
+	req, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Release approval", Actor: "a"},
+		Type:      model.RequestTypeApproval,
+		Principal: "participant:qa-bot",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	if _, _, _, err := h.RecordResponse(req.ID, RecordResponseInput{Comment: AddCommentInput{Body: "fix QA", Actor: "matt"}, Outcome: model.OutcomeChangesRequested, Respondent: "matt", Principal: "participant:qa-bot"}); err != nil {
+		t.Fatalf("RecordResponse changes_requested: %v", err)
+	}
+	repair, _, err := h.CreateTicket(CreateTicketInput{Project: "qa", Kind: "task", Title: "Repair QA failure", Actor: "a"})
+	if err != nil {
+		t.Fatalf("CreateTicket repair: %v", err)
+	}
+	if _, err := h.UpdateTicket(req.ID, UpdateTicketInput{AddDependsOn: []string{repair.ID}, Actor: "a"}); err != nil {
+		t.Fatalf("UpdateTicket add prerequisite: %v", err)
+	}
+	if _, _, _, err := h.RecordResponse(req.ID, RecordResponseInput{Comment: AddCommentInput{Body: "granted", Actor: "matt"}, Outcome: model.OutcomeGranted, Respondent: "matt", Principal: "participant:qa-bot"}); err != nil {
+		t.Fatalf("RecordResponse granted: %v", err)
+	}
+	resolved := "resolved"
+	if _, err := h.UpdateTicket(req.ID, UpdateTicketInput{Status: &resolved, Actor: "a"}); err != nil {
+		t.Fatalf("resolve after granted: %v", err)
+	}
+}
+
+func TestFeatureDependsOnTwoRequests(t *testing.T) {
+	h := newRequestTestHub(t)
+	var reqs []string
+	for _, title := range []string{"Decide scope", "Approve launch"} {
+		typ := model.RequestTypeDecision
+		outcome := model.OutcomeAnswered
+		if title == "Approve launch" {
+			typ, outcome = model.RequestTypeApproval, model.OutcomeGranted
+		}
+		tk, _, err := h.FileRequest(FileRequestInput{
+			Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: title, Actor: "a"},
+			Type:      typ,
+			Principal: "participant:qa-bot",
+		})
+		if err != nil {
+			t.Fatalf("FileRequest %s: %v", title, err)
+		}
+		if _, _, _, err := h.RecordResponse(tk.ID, RecordResponseInput{Comment: AddCommentInput{Body: "ok", Actor: "matt"}, Outcome: outcome, Respondent: "matt", Principal: "participant:qa-bot"}); err != nil {
+			t.Fatalf("RecordResponse %s: %v", title, err)
+		}
+		reqs = append(reqs, tk.ID)
+	}
+	feat, _, err := h.CreateTicket(CreateTicketInput{Project: "qa", Kind: "feature", Title: "Ship", Actor: "a", DependsOn: reqs})
+	if err != nil {
+		t.Fatalf("CreateTicket with two gates: %v", err)
+	}
+	if len(feat.DependsOn) != 2 {
+		t.Fatalf("depends_on = %v, want two gates", feat.DependsOn)
+	}
+}
+
+func TestRequestEventsCarryNoRequestOrResponseData(t *testing.T) {
+	h := newRequestTestHub(t)
+	tk, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Approve", Actor: "some/agent"},
+		Type:      model.RequestTypeApproval,
+		Principal: "participant:qa-bot",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	if _, _, _, err := h.RecordResponse(tk.ID, RecordResponseInput{Comment: AddCommentInput{Body: "ok", Actor: "matt-actor"}, Outcome: model.OutcomeGranted, Respondent: "matt", Principal: "participant:qa-bot"}); err != nil {
+		t.Fatalf("RecordResponse: %v", err)
+	}
+	resolved := "resolved"
+	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Status: &resolved, Actor: "a"}); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	evs, err := h.index.EventsSince(0, index.EventFilter{Projects: []string{"qa"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatalf("EventsSince: %v", err)
+	}
+	if len(evs) == 0 {
+		t.Fatal("no events recorded")
+	}
+	for _, ev := range evs {
+		raw, _ := json.Marshal(ev.Payload)
+		for _, banned := range []string{"request", "response", "requester", "recorder", "participant:qa-bot"} {
+			if strings.Contains(string(raw), banned) {
+				t.Fatalf("event %s payload %s contains %q", ev.Type, raw, banned)
+			}
+		}
+	}
+}
+
+func TestListTicketsRequestSurvivesReindexAndOrphansStayAbsent(t *testing.T) {
+	h := newRequestTestHub(t)
+	tk, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Approve", Actor: "a"},
+		Type:      model.RequestTypeApproval,
+		Principal: "participant:qa-bot",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	if _, _, _, err := h.RecordResponse(tk.ID, RecordResponseInput{Comment: AddCommentInput{Body: "ok", Actor: "matt"}, Outcome: model.OutcomeRefused, Respondent: "matt", Principal: "participant:qa-bot"}); err != nil {
+		t.Fatalf("RecordResponse: %v", err)
+	}
+	check := func(stage string, wantRequests int) {
+		t.Helper()
+		list, err := h.ListTickets(index.ListFilter{Projects: []string{"qa"}})
+		if err != nil {
+			t.Fatalf("%s ListTickets: %v", stage, err)
+		}
+		n := 0
+		for _, x := range list {
+			if x.Request != nil {
+				n++
+				if x.Request.LatestOutcome != model.OutcomeRefused {
+					t.Fatalf("%s latest outcome = %q", stage, x.Request.LatestOutcome)
+				}
+			}
+		}
+		if n != wantRequests {
+			t.Fatalf("%s request tickets = %d, want %d", stage, n, wantRequests)
+		}
+	}
+	check("before reindex", 1)
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	check("after reindex", 1)
+}
+
+func TestIdempotencyKeysDoNotCrossOrdinaryAndRequestWrites(t *testing.T) {
+	h := newRequestTestHub(t)
+	ord, _, err := h.CreateTicket(CreateTicketInput{Project: "qa", Kind: "feature", Title: "Ordinary", Actor: "a", IdempotencyKey: "K-ticket"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	// A request filed under an ordinary ticket's key must not replay that ticket.
+	if _, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Ship?", Actor: "a", IdempotencyKey: "K-ticket"},
+		Type:      model.RequestTypeDecision,
+		Principal: "participant:p",
+	}); err == nil {
+		t.Fatalf("FileRequest replayed an ordinary ticket key")
+	}
+	// An ordinary create under a request's key must not replay the request.
+	reqTk, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Ship?", Actor: "a", IdempotencyKey: "K-req"},
+		Type:      model.RequestTypeDecision,
+		Principal: "participant:p",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	if _, _, err := h.CreateTicket(CreateTicketInput{Project: "qa", Kind: "feature", Title: "x", Actor: "a", IdempotencyKey: "K-req"}); err == nil {
+		t.Fatalf("CreateTicket replayed a request key")
+	}
+	// Legitimate retries of each kind still replay.
+	if got, replay, err := h.CreateTicket(CreateTicketInput{Project: "qa", Kind: "feature", Title: "Ordinary", Actor: "a", IdempotencyKey: "K-ticket"}); err != nil || !replay || got.ID != ord.ID {
+		t.Fatalf("ordinary retry: got %v replay=%v err=%v", got.ID, replay, err)
+	}
+	if got, replay, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Ship?", Actor: "a", IdempotencyKey: "K-req"},
+		Type:      model.RequestTypeDecision,
+		Principal: "participant:p",
+	}); err != nil || !replay || got.ID != reqTk.ID {
+		t.Fatalf("request retry: got %v replay=%v err=%v", got.ID, replay, err)
+	}
+}
+
+func TestResponseKeyDoesNotReplayOrdinaryComment(t *testing.T) {
+	h := newRequestTestHub(t)
+	reqTk, _, err := h.FileRequest(FileRequestInput{
+		Ticket:    CreateTicketInput{Project: "qa", Kind: "feature", Title: "Approve?", Actor: "a"},
+		Type:      model.RequestTypeApproval,
+		Principal: "participant:p",
+	})
+	if err != nil {
+		t.Fatalf("FileRequest: %v", err)
+	}
+	if _, _, _, err := h.AddComment(reqTk.ID, AddCommentInput{Body: "chatter", Actor: "a", IdempotencyKey: "K-c"}); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	in := RecordResponseInput{
+		Comment:    AddCommentInput{Body: "ok", Actor: "a", IdempotencyKey: "K-c"},
+		Outcome:    model.OutcomeGranted,
+		Respondent: "participant:r",
+		Principal:  "participant:r",
+	}
+	if _, _, replay, err := h.RecordResponse(reqTk.ID, in); err == nil || replay {
+		t.Fatalf("RecordResponse replayed an ordinary comment: replay=%v err=%v", replay, err)
+	}
+	got, _, err := h.GetTicket(reqTk.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if got.Request == nil || got.Request.LatestOutcome != "" {
+		t.Fatalf("request outcome = %+v, want none recorded", got.Request)
+	}
+	// A legitimate response retry replays the response.
+	in.Comment.IdempotencyKey = "K-resp"
+	_, c1, _, err := h.RecordResponse(reqTk.ID, in)
+	if err != nil {
+		t.Fatalf("RecordResponse: %v", err)
+	}
+	_, c2, replay, err := h.RecordResponse(reqTk.ID, in)
+	if err != nil || !replay || c2.ID != c1.ID || c2.Response == nil {
+		t.Fatalf("response retry: replay=%v id=%s/%s err=%v", replay, c1.ID, c2.ID, err)
 	}
 }

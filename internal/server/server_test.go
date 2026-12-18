@@ -4834,6 +4834,7 @@ func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
 		external_url TEXT NOT NULL DEFAULT '', approved_by TEXT NOT NULL DEFAULT '', provenance TEXT NOT NULL DEFAULT '',
 		trust TEXT NOT NULL DEFAULT '', sensitivity TEXT NOT NULL DEFAULT '', source_ref TEXT NOT NULL DEFAULT '',
 		lifecycle_state TEXT NOT NULL DEFAULT '', edit_history_json TEXT NOT NULL DEFAULT '[]', close_issue INTEGER NOT NULL DEFAULT 0,
+		response_json TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (ticket_id, id))`
 	if _, err := db.Exec(commentsDDL); err != nil {
 		_ = db.Close()

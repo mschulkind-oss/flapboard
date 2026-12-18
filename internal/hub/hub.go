@@ -30,6 +30,77 @@ const (
 // ErrOutboxConflict is returned when an outbox comment is already settled or has an action in flight.
 var ErrOutboxConflict = errors.New("outbox comment is already settled or in flight")
 
+// ErrRequestUnfulfilled is returned when a request is set to resolved without a fulfilling latest outcome.
+var ErrRequestUnfulfilled = errors.New("request is unfulfilled")
+
+// FileRequestInput files a human request: an ordinary ticket with a request record.
+type FileRequestInput struct {
+	Ticket    CreateTicketInput
+	Type      string // decision | approval
+	Principal string // recording principal ID, never taken from Actor
+}
+
+// FileRequest files a human request through CreateTicket's validation, indexing and events.
+// The request's requester is the supplied principal.
+func (h *Hub) FileRequest(in FileRequestInput) (model.Ticket, bool, error) {
+	if strings.TrimSpace(in.Principal) == "" {
+		return model.Ticket{}, false, fmt.Errorf("principal is required")
+	}
+	if err := model.ValidateRequestType(in.Type); err != nil {
+		return model.Ticket{}, false, err
+	}
+	proj := strings.TrimSpace(in.Ticket.Project)
+	if proj == "" || strings.EqualFold(proj, model.InboxProject) {
+		return model.Ticket{}, false, fmt.Errorf("a request must be filed in an adopted project other than %q", model.InboxProject)
+	}
+	req := &model.HumanRequest{Type: in.Type, Requester: in.Principal, FiledAt: time.Now().UTC()}
+	return h.createTicket(in.Ticket, req)
+}
+
+// idempotencyKindConflict reports a key replayed across an ordinary write and a
+// request or response write, which must never succeed as a replay of the other.
+func idempotencyKindConflict(key string) error {
+	return fmt.Errorf("idempotency key %q was already used for a different kind of write (request or response versus ordinary)", key)
+}
+
+// RecordResponseInput records an answer to a request as an ordinary comment with a response record.
+type RecordResponseInput struct {
+	Comment    AddCommentInput
+	Outcome    string
+	Respondent string
+	Principal  string // recording principal ID, never taken from Actor
+}
+
+// RecordResponse records a response to a request. It never changes the ticket's status.
+func (h *Hub) RecordResponse(id string, in RecordResponseInput) (model.Ticket, model.Comment, bool, error) {
+	if strings.TrimSpace(in.Principal) == "" {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("principal is required")
+	}
+	if strings.TrimSpace(in.Respondent) == "" {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("respondent is required")
+	}
+	vis := strings.TrimSpace(in.Comment.Visibility)
+	if vis == "" {
+		vis = model.VisibilityInternal
+	}
+	if vis != model.VisibilityInternal {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("responses are always internal; visibility %q is not allowed", in.Comment.Visibility)
+	}
+	in.Comment.Visibility = vis
+	existing, _, err := h.GetTicket(id, in.Comment.ScopeProject)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, false, err
+	}
+	if existing.Request == nil {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("ticket %s has no request record", existing.ID)
+	}
+	if err := model.ValidateResponseOutcome(existing.Request.Type, in.Outcome); err != nil {
+		return model.Ticket{}, model.Comment{}, false, err
+	}
+	resp := &model.RequestResponse{Outcome: in.Outcome, Respondent: strings.TrimSpace(in.Respondent), Recorder: in.Principal}
+	return h.addComment(id, in.Comment, resp)
+}
+
 // SelfFeedbackProject is the dedicated siding slug used for Flapboard self-feedback.
 const SelfFeedbackProject = "flapboard-feedback"
 
@@ -438,6 +509,12 @@ func (h *Hub) HeadSeq() (int64, error) { return h.index.HeadSeq() }
 // CreateTicket validates, persists to Markdown first, updates SQLite + FTS5, and publishes an event.
 // Returns (ticket, replayedFromIdempotency, err).
 func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
+	return h.createTicket(in, nil)
+}
+
+// createTicket is the shared body of CreateTicket and FileRequest. A non-nil req
+// is written as the ticket's request record.
+func (h *Hub) createTicket(in CreateTicketInput, req *model.HumanRequest) (model.Ticket, bool, error) {
 	if strings.TrimSpace(in.Actor) == "" {
 		return model.Ticket{}, false, fmt.Errorf("actor is required")
 	}
@@ -530,6 +607,9 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		if ok && resType == "ticket" {
 			existing, _, err := h.index.GetTicket(resID)
 			if err == nil {
+				if (existing.Request != nil) != (req != nil) {
+					return model.Ticket{}, false, idempotencyKindConflict(in.IdempotencyKey)
+				}
 				return existing, true, nil
 			}
 		}
@@ -589,6 +669,7 @@ func (h *Hub) CreateTicket(in CreateTicketInput) (model.Ticket, bool, error) {
 		Reporter:         in.Actor,
 		Watchers:         dedupeStrings(watchers),
 		Context:          in.Context,
+		Request:          req,
 	})
 	if err != nil {
 		return model.Ticket{}, false, err
@@ -869,6 +950,12 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 
 	updated, err := h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
 		if in.Status != nil {
+			if *in.Status == "resolved" && t.Request != nil && !model.RequestFulfilled(t.Request.Type, t.Request.LatestOutcome) {
+				if t.Request.LatestOutcome == "" {
+					return fmt.Errorf("%w: no response is recorded yet; record a fulfilling response first", ErrRequestUnfulfilled)
+				}
+				return fmt.Errorf("%w: latest outcome is %q; record a fulfilling response first", ErrRequestUnfulfilled, t.Request.LatestOutcome)
+			}
 			t.Status = *in.Status
 		}
 		if in.Priority != nil {
@@ -1221,6 +1308,12 @@ func (h *Hub) notifyDependentsUnblocked(blocker model.Ticket, actor string) {
 
 // AddComment appends a comment to canonical Markdown first, updates SQLite + FTS5, and publishes an event.
 func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Comment, bool, error) {
+	return h.addComment(id, in, nil)
+}
+
+// addComment is the shared body of AddComment and RecordResponse. A non-nil resp
+// is written as the comment's response record.
+func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestResponse) (model.Ticket, model.Comment, bool, error) {
 	if strings.TrimSpace(in.Actor) == "" {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("actor is required")
 	}
@@ -1277,6 +1370,9 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		if ok && resType == "comment" {
 			c, err := h.index.GetComment(existing.ID, resID)
 			if err == nil && c.TicketID == existing.ID {
+				if (c.Response != nil) != (resp != nil) {
+					return model.Ticket{}, model.Comment{}, false, idempotencyKindConflict(in.IdempotencyKey)
+				}
 				return existing, c, true, nil
 			}
 		}
@@ -1350,7 +1446,7 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 		}
 	}
 
-	tmpl := model.Comment{Author: in.Actor, Body: in.Body, ParentID: in.ParentID, To: targets}
+	tmpl := model.Comment{Author: in.Actor, Body: in.Body, ParentID: in.ParentID, To: targets, Response: resp}
 	if vis == model.VisibilityPublic {
 		tmpl.Visibility = model.VisibilityPublic
 		tmpl.ExternalState = model.ExternalStatePendingApproval
