@@ -771,6 +771,7 @@ Fences list exact repository-relative files, including planned new files, not di
     - In `UpdateTicket`, when the update sets status to `resolved` on a ticket whose canonical `Request` is non-nil and `model.RequestFulfilled(Request.Type, Request.LatestOutcome)` is false, return an error wrapping a new exported `ErrRequestUnfulfilled`. The message names the latest outcome, or says none exists, and says to record a fulfilling response first. Evaluate it inside the store mutation, from the ticket `tg-9`'s `updateTicketLocked` passes to `mutate`. Recording a response never changes status.
     - Event payloads carry no `request` or `response` blocks and no `requester` or `recorder`: add none of them to `model.Event.Payload`.
   - `internal/index/index.go`: add `request_json TEXT NOT NULL DEFAULT ''` to `tickets` and `response_json TEXT NOT NULL DEFAULT ''` to `comments`. Write them from the ticket's `Request` (including the derived `latest_outcome`) and each comment's `Response` whenever the hub indexes them, and from `LoadAll` bundles on reindex. Decode them on every ticket and comment read, so list, show and search return the blocks. Bump `targetSchemaVersion` by one from its current value.
+  - `internal/server/server_test.go`: update `TestWebHandlersPopulateUnifiedSidebarAndAvailability` so restoring the dropped `comments` table matches the updated schema (add `response_json TEXT NOT NULL DEFAULT ''` to `commentsDDL`, or capture the table's `CREATE TABLE` SQL from `sqlite_master` before `DROP TABLE comments` and replay it on restore so future schema additions do not drift).
 - **Tests first:**
   - a feature ticket depending on two request tickets through ordinary `depends_on` (multiple gates);
   - failed QA: an approval answered `changes_requested`, then repair tickets added as ordinary prerequisites, then a `granted` response that lets the request resolve;
@@ -779,7 +780,7 @@ Fences list exact repository-relative files, including planned new files, not di
   - `requester` and `recorder` set from `Principal` even when `Actor` differs;
   - event payloads for filing, responding and status changes carry no request or response data;
   - `GetTicket` and `ListTickets` return `request` with `latest_outcome`, and comments return `response`, before and after `reindex`; orphan records stay absent after `reindex`.
-- **Fences:** `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/index/index.go`, `internal/index/index_test.go`.
+- **Fences:** `internal/hub/hub.go`, `internal/hub/hub_test.go`, `internal/index/index.go`, `internal/index/index_test.go`, `internal/server/server_test.go`.
 - **Criteria:**
   - **c1:** Human requests and responses are ordinary tickets and comments created through the existing validation, indexing and events, with `requester` and `recorder` taken from the supplied principal and kept out of event payloads.
   - **c2:** No request becomes `resolved` on a tg-9 daemon without a fulfilling latest outcome, and recording a response never changes status.
