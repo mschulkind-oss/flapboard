@@ -931,3 +931,63 @@ func mapsEqual(a, b map[string]string) bool {
 	}
 	return true
 }
+
+// ErrInvalidCharter reports a charter publish refused before anything is hashed or written.
+var ErrInvalidCharter = errors.New("invalid charter")
+
+// PublishCharterInput is one charter publish request.
+type PublishCharterInput struct {
+	Title          string
+	Body           string
+	SourceRepo     string
+	SourceRevision string
+	PublishedBy    string
+}
+
+// ProjectSharing returns the parsed sharing.yaml for project, or (nil, nil) when it is absent.
+func (h *Hub) ProjectSharing(project string) (*model.SharingConfig, error) {
+	return h.store.LoadSharing(project)
+}
+
+// GetCharter returns the served charter record for project. A missing file returns store.ErrNotFound.
+func (h *Hub) GetCharter(project string) (model.Charter, error) {
+	return h.store.LoadCharter(project)
+}
+
+// PublishCharter writes snapshots/charter.json for project. An identical content hash returns the
+// stored charter with noOp=true and leaves the file untouched. Publishing emits no event.
+func (h *Hub) PublishCharter(project string, in PublishCharterInput) (model.Charter, bool, error) {
+	c := model.Charter{
+		Title:          in.Title,
+		Body:           in.Body,
+		SourceRepo:     model.NormalizeRepoRef(in.SourceRepo),
+		SourceRevision: strings.TrimSpace(in.SourceRevision),
+		PublishedBy:    in.PublishedBy,
+	}
+	if err := c.Validate(); err != nil {
+		return model.Charter{}, false, fmt.Errorf("%w: %w", ErrInvalidCharter, err)
+	}
+	if in.Body == "" {
+		return model.Charter{}, false, fmt.Errorf("%w: empty body", ErrInvalidCharter)
+	}
+	c.ContentHash = c.ComputeHash()
+
+	h.roadmapMu.Lock()
+	defer h.roadmapMu.Unlock()
+
+	if _, err := h.store.GetProject(project); err != nil {
+		return model.Charter{}, false, err
+	}
+	prev, err := h.store.LoadCharter(project)
+	if err == nil && prev.ContentHash == c.ContentHash {
+		return prev, true, nil
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return model.Charter{}, false, err
+	}
+	c.PublishedAt = time.Now().UTC()
+	if err := h.store.SaveCharter(project, c); err != nil {
+		return model.Charter{}, false, err
+	}
+	return c, false, nil
+}

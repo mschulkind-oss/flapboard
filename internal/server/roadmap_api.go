@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -263,4 +264,86 @@ func (s *Server) handleMaterializeRoadmap(w http.ResponseWriter, r *http.Request
 	}
 	t = s.newReadGateForRequest(r).redactRequest(t)
 	writeJSON(w, status, map[string]any{"ticket": t, "created": created})
+}
+
+// handleGetCharter serves GET /v1/projects/{slug}/charter. Disclosure comes only from sharing.yaml.
+// It never requires or reveals project:discover, so every non-served case returns the shared 404.
+func (s *Server) handleGetCharter(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	g := s.newReadGateForRequest(r)
+	if g.loadErr || (g.bound != nil && !slices.Contains(g.bound, slug)) {
+		writeNotFoundItem(w)
+		return
+	}
+	proj, err := s.hub.Store().GetProject(slug)
+	if err != nil {
+		writeNotFoundItem(w)
+		return
+	}
+	sharing, err := s.hub.ProjectSharing(slug)
+	if err != nil || sharing == nil || sharing.Charter == nil {
+		writeNotFoundItem(w)
+		return
+	}
+	charter, err := s.hub.GetCharter(slug)
+	if err != nil {
+		writeNotFoundItem(w)
+		return
+	}
+	dec := g.eng.Evaluate(r.Context(), policy.Request{
+		Principal: g.principal,
+		Action:    policy.ActionCharterRead,
+		Resource: policy.Resource{
+			Project:        slug,
+			TargetBoundary: proj.EffectiveBoundary(),
+			Visibility:     model.NormalizeVisibility(sharing.Charter.Visibility),
+			AudienceTags:   sharing.Charter.Audience,
+		},
+	})
+	if !dec.Allowed {
+		writeNotFoundItem(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, charter)
+}
+
+type publishCharterReq struct {
+	Title          string `json:"title"`
+	Body           string `json:"body"`
+	SourceRepo     string `json:"source_repo,omitempty"`
+	SourceRevision string `json:"source_revision,omitempty"`
+}
+
+// handlePublishCharter serves PUT /v1/projects/{slug}/charter. It publishes the canonical charter
+// record and never changes sharing.yaml, so disclosure cannot widen through publishing.
+func (s *Server) handlePublishCharter(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	if !s.authorizeSync(w, r, slug, policy.ActionDocSync) {
+		return
+	}
+	var req publishCharterReq
+	if !decodeSnapshotBody(w, r, &req) {
+		return
+	}
+	c, noOp, err := s.hub.PublishCharter(slug, hub.PublishCharterInput{
+		Title:          req.Title,
+		Body:           req.Body,
+		SourceRepo:     req.SourceRepo,
+		SourceRevision: req.SourceRevision,
+		PublishedBy:    s.principalFromRequest(r).ID,
+	})
+	if errors.Is(err, hub.ErrInvalidCharter) {
+		writeError(w, http.StatusBadRequest, "invalid_charter", err.Error())
+		return
+	}
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project":      slug,
+		"content_hash": c.ContentHash,
+		"published_at": c.PublishedAt,
+		"no_op":        noOp,
+	})
 }

@@ -318,6 +318,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/projects/{slug}/docs/sync", s.requireAuth(http.HandlerFunc(s.handleSyncDocs)))
 	s.mux.Handle("GET /v1/projects/{slug}/docs", s.requireAuth(http.HandlerFunc(s.handleListDocs)))
 	s.mux.Handle("GET /v1/projects/{slug}/docs/{path...}", s.requireAuth(http.HandlerFunc(s.handleGetDoc)))
+	s.mux.Handle("GET /v1/projects/{slug}/charter", s.requireAuth(http.HandlerFunc(s.handleGetCharter)))
+	s.mux.Handle("PUT /v1/projects/{slug}/charter", s.requireAuth(http.HandlerFunc(s.handlePublishCharter)))
 
 	// Read-only JSON view models for the Vite/React UI (same handlers and scoping as /ui HTML).
 	s.registerUIAPIRoutes()

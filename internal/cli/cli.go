@@ -122,6 +122,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdDocs(rest, stdout, stderr)
 	case "roadmap":
 		err = cmdRoadmap(rest, stdout, stderr)
+	case "charter":
+		err = cmdCharter(rest, stdout, stderr)
 	case "__schema":
 		err = cmdSchema(rest, stdout, stderr)
 	case "help", "--help", "-h":
@@ -258,6 +260,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   version    Print version
   docs       List every command grouped by task (--output json for agents; 'docs sync' pushes checkout docs)
   roadmap    Sync a checkout roadmap ('roadmap sync') or show a project's roadmap ('roadmap <project>')
+  charter    Show a project's published charter ('charter show') or publish one ('charter publish')
   __schema   Emit the machine-readable command schema as JSON
 
 Examples:

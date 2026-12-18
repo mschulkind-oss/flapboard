@@ -1,14 +1,22 @@
 package server
 
 import (
+	"bytes"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
+	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
 // seedRoadmapFixture adopts alpha (personal, public) and beta (work boundary, public) and
@@ -258,5 +266,249 @@ func TestWebRoadmapOriginatingTicketsFiltered(t *testing.T) {
 	}
 	if strings.Contains(body, hidden.ID) {
 		t.Fatalf("roadmap leaked hidden originating ticket %s", hidden.ID)
+	}
+}
+
+// TestCharterReadWithoutDiscovery pins tg-5c c1: a public charter is readable by a caller that
+// cannot discover the project, and reading it never lists or counts the project.
+// charterTestTokens: admin is unscoped; reader is an unbound hub token that the policy below
+// hides from beta's discovery, roadmap and ticket reads while leaving charter reads to sharing.yaml.
+const (
+	charterAdminTok  = "fb_admin_unscoped"
+	charterReaderTok = "fb_reader_undiscoverable"
+	charterAlphaTok  = "fb_alpha_scoped"
+	charterDeniedTok = "fb_denied_charter"
+)
+
+func newCharterServer(t *testing.T, webUI bool) (*httptest.Server, *hub.Hub) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens: []config.TokenEntry{
+			{Name: "admin", Value: charterAdminTok},
+			{Name: "reader", Value: charterReaderTok},
+			{Name: "alpha-jail", Value: charterAlphaTok, Project: "alpha"},
+			{Name: "denied", Value: charterDeniedTok},
+		},
+		Policy: model.PolicyConfig{Rules: []model.PolicyRule{{
+			ID:         "hide-beta-from-reader",
+			Principals: []string{"hub:reader"},
+			Actions:    []string{policy.ActionProjectDiscover, policy.ActionRoadmapRead, policy.ActionTicketRead},
+			Projects:   []string{"beta"},
+			Effect:     "forbid",
+			Reason:     "undiscoverable",
+		}, {
+			ID:         "deny-charter-and-sync-for-denied",
+			Principals: []string{"hub:denied"},
+			Actions:    []string{policy.ActionCharterRead, policy.ActionDocSync},
+			Projects:   []string{"beta"},
+			Effect:     "forbid",
+			Reason:     "quarantined",
+		}}},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv, err := New(h, Options{DisableWebUI: !webUI, HeartbeatInterval: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, h
+}
+
+func writeCharterSharing(t *testing.T, h *hub.Hub, project, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(h.Store().Root(), project, store.SharingFileName), []byte(content), 0o644); err != nil {
+		t.Fatalf("write sharing.yaml: %v", err)
+	}
+}
+
+// TestCharterReadWithoutDiscovery: one undiscoverable caller reads the public charter while the
+// roadmap is 404 and beta stays absent from project listing, search and the Web sidebar.
+func TestCharterReadWithoutDiscovery(t *testing.T) {
+	ts, h := newCharterServer(t, true)
+	client := ts.Client()
+	seedRoadmapFixture(t, ts, ts.URL, charterAdminTok)
+	writeCharterSharing(t, h, "beta", "charter:\n  visibility: public\n")
+	charterPath := ts.URL + "/v1/projects/beta/charter"
+	code, body := doReq(t, client, "PUT", charterPath, charterAdminTok, "human:admin", "", map[string]any{
+		"title": "Beta charter", "body": "# Beta\nshared text",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("publish charter: status=%d body=%s", code, body)
+	}
+	beta, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "zebra undiscoverable", Kind: "task", Actor: "test"})
+	if err != nil {
+		t.Fatalf("CreateTicket beta: %v", err)
+	}
+
+	code, body = doReq(t, client, "GET", charterPath, charterReaderTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("reader read charter: status=%d body=%s, want 200", code, body)
+	}
+	wantKeys := []string{"body", "content_hash", "published_at", "published_by", "title"}
+	gotKeys := make([]string, 0, len(decodeJSONMap(t, body)))
+	for k := range decodeJSONMap(t, body) {
+		gotKeys = append(gotKeys, k)
+	}
+	slices.Sort(gotKeys)
+	if !slices.Equal(gotKeys, wantKeys) {
+		t.Fatalf("charter response keys = %v, want exactly %v", gotKeys, wantKeys)
+	}
+
+	code, body = doReq(t, client, "GET", ts.URL+"/v1/projects/beta/roadmap", charterReaderTok, "", "", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("reader roadmap read: status=%d body=%s, want 404", code, body)
+	}
+	code, body = doReq(t, client, "GET", ts.URL+"/v1/projects", charterReaderTok, "", "", nil)
+	if code != http.StatusOK || strings.Contains(string(body), `"beta"`) {
+		t.Fatalf("project listing leaked beta after charter read: status=%d body=%s", code, body)
+	}
+	code, body = doReq(t, client, "GET", ts.URL+"/v1/search?q=zebra", charterReaderTok, "", "", nil)
+	if code != http.StatusOK || strings.Contains(string(body), beta.ID) {
+		t.Fatalf("search counted beta after charter read: status=%d body=%s", code, body)
+	}
+	for _, path := range []string{"/", "/roadmap"} {
+		code, page := getReadSurface(t, ts, charterReaderTok, path)
+		if code != http.StatusOK || strings.Contains(page, "beta") {
+			t.Fatalf("web %s leaked beta after charter read: status=%d", path, code)
+		}
+	}
+}
+
+// TestCharterDisclosureFromSharingOnly: every non-served case returns the same 404 bytes as the
+// narrowed-token 404, publishing never edits sharing.yaml or widens disclosure, and publishing
+// needs doc:sync.
+func TestCharterDisclosureFromSharingOnly(t *testing.T) {
+	ts, h := newCharterServer(t, false)
+	client := ts.Client()
+	seedRoadmapFixture(t, ts, ts.URL, charterAdminTok)
+	charterPath := ts.URL + "/v1/projects/beta/charter"
+	sharingPath := filepath.Join(h.Store().Root(), "beta", store.SharingFileName)
+	chartPath := filepath.Join(h.Store().Root(), "beta", "snapshots", "charter.json")
+	writeCharterSharing(t, h, "beta", "charter:\n  visibility: public\n")
+	if code, body := doReq(t, client, "PUT", charterPath, charterAdminTok, "human:admin", "", map[string]any{"title": "B", "body": "one"}); code != http.StatusOK {
+		t.Fatalf("publish charter: status=%d body=%s", code, body)
+	}
+
+	// Reference 404: a token narrowed to alpha is refused before sharing.yaml is read.
+	code, narrowed := doReq(t, client, "GET", charterPath, charterAlphaTok, "", "", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("narrowed read: status=%d body=%s, want 404", code, narrowed)
+	}
+	assert404 := func(name string) {
+		t.Helper()
+		code, body := doReq(t, client, "GET", charterPath, charterReaderTok, "", "", nil)
+		if code != http.StatusNotFound || !bytes.Equal(body, narrowed) {
+			t.Fatalf("%s: status=%d body=%s, want shared 404 %s", name, code, body, narrowed)
+		}
+	}
+
+	// Policy denial: the denied caller reaches the policy check and gets the same bytes.
+	code, denied := doReq(t, client, "GET", charterPath, charterDeniedTok, "", "", nil)
+	if code != http.StatusNotFound || !bytes.Equal(denied, narrowed) {
+		t.Fatalf("policy denial: status=%d body=%s, want shared 404 %s", code, denied, narrowed)
+	}
+	writeCharterSharing(t, h, "beta", "roadmap_source: not-a-repo\n")
+	assert404("missing charter block")
+	writeCharterSharing(t, h, "beta", "charter: [unterminated\n")
+	assert404("malformed sharing.yaml")
+	writeCharterSharing(t, h, "beta", "charter:\n  visibility: public\n")
+	if err := os.Remove(chartPath); err != nil {
+		t.Fatalf("remove charter.json: %v", err)
+	}
+	assert404("missing charter file")
+
+	// Publishing leaves sharing.yaml unchanged and cannot make a private charter readable.
+	writeCharterSharing(t, h, "beta", "charter:\n  visibility: private\n")
+	sharingBefore, err := os.ReadFile(sharingPath)
+	if err != nil {
+		t.Fatalf("read sharing.yaml: %v", err)
+	}
+	if code, body := doReq(t, client, "PUT", charterPath, charterAdminTok, "human:admin", "", map[string]any{"title": "B", "body": "two"}); code != http.StatusOK {
+		t.Fatalf("publish private charter: status=%d body=%s", code, body)
+	}
+	if after, _ := os.ReadFile(sharingPath); !bytes.Equal(sharingBefore, after) {
+		t.Fatalf("publish changed sharing.yaml")
+	}
+	code, body := doReq(t, client, "GET", charterPath, charterDeniedTok, "", "", nil)
+	if code != http.StatusNotFound || !bytes.Equal(body, narrowed) {
+		t.Fatalf("private charter after publish: status=%d body=%s", code, body)
+	}
+
+	// Publishing needs doc:sync: a discoverable caller without it gets 403; an undiscoverable one 404.
+	writeCharterSharing(t, h, "beta", "charter:\n  visibility: public\n")
+	if code, body := doReq(t, client, "PUT", charterPath, charterDeniedTok, "", "", map[string]any{"title": "x", "body": "y"}); code != http.StatusForbidden {
+		t.Fatalf("publish without doc:sync: status=%d body=%s, want 403", code, body)
+	}
+	if code, body := doReq(t, client, "PUT", charterPath, charterAlphaTok, "", "", map[string]any{"title": "x", "body": "y"}); code != http.StatusNotFound {
+		t.Fatalf("undiscoverable publish: status=%d body=%s, want 404", code, body)
+	}
+
+	// Reindex leaves the served charter unchanged.
+	before, _ := os.ReadFile(chartPath)
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	if after, _ := os.ReadFile(chartPath); !bytes.Equal(before, after) {
+		t.Fatalf("reindex changed charter.json")
+	}
+	code, body = doReq(t, client, "GET", charterPath, charterReaderTok, "", "", nil)
+	if code != http.StatusOK || !bytes.Contains(body, []byte(`"title":"B"`)) {
+		t.Fatalf("served charter after reindex: status=%d body=%s", code, body)
+	}
+}
+
+// TestCharterPublishRefusalsAndNoOp pins the publish rules: invalid-charter refusals that leave
+// charter.json byte-identical, and an identical republish as a no-op.
+func TestCharterPublishRefusalsAndNoOp(t *testing.T) {
+	ts, h := newCharterServer(t, false)
+	client := ts.Client()
+	seedRoadmapFixture(t, ts, ts.URL, charterAdminTok)
+	chartPath := filepath.Join(h.Store().Root(), "alpha", "snapshots", "charter.json")
+	charterURL := ts.URL + "/v1/projects/alpha/charter"
+
+	code, body := doReq(t, client, "PUT", charterURL, charterAdminTok, "human:admin", "", map[string]any{"title": "A", "body": "one"})
+	if code != http.StatusOK {
+		t.Fatalf("first publish: status=%d body=%s", code, body)
+	}
+	before, err := os.ReadFile(chartPath)
+	if err != nil {
+		t.Fatalf("read charter.json: %v", err)
+	}
+
+	code, body = doReq(t, client, "PUT", charterURL, charterAdminTok, "human:admin", "", map[string]any{"title": "A", "body": "one"})
+	if code != http.StatusOK || !strings.Contains(string(body), `"no_op":true`) {
+		t.Fatalf("identical republish: status=%d body=%s, want no_op", code, body)
+	}
+	if after, _ := os.ReadFile(chartPath); !bytes.Equal(before, after) {
+		t.Fatalf("no-op publish rewrote charter.json")
+	}
+
+	for _, payload := range []map[string]any{
+		{"title": "a\u0000b", "body": "two"},
+		{"title": "A", "body": ""},
+	} {
+		code, body = doReq(t, client, "PUT", charterURL, charterAdminTok, "human:admin", "", payload)
+		if code != http.StatusBadRequest || !strings.Contains(string(body), "invalid_charter") {
+			t.Fatalf("publish %v: status=%d body=%s, want 400 invalid_charter", payload, code, body)
+		}
+		if after, _ := os.ReadFile(chartPath); !bytes.Equal(before, after) {
+			t.Fatalf("refused publish %v changed charter.json", payload)
+		}
 	}
 }

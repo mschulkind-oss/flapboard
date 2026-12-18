@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1732,5 +1733,32 @@ func TestRoadmapSidecarVisibilityResolution(t *testing.T) {
 	}
 	if res1.ContentHash == "" || res2.ContentHash == res1.ContentHash || res2.NoOp {
 		t.Fatalf("hash did not change on sidecar rule change: %q -> %q (noop=%v)", res1.ContentHash, res2.ContentHash, res2.NoOp)
+	}
+}
+
+// TestPublishCharterRefusalSentinels pins which sentinels each refusal wraps and that a refused
+// publish writes nothing, while an identical republish is a no-op.
+func TestPublishCharterRefusalSentinels(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+
+	_, _, err := h.PublishCharter("alpha", PublishCharterInput{Title: "a\x00b", Body: "x"})
+	if !errors.Is(err, ErrInvalidCharter) || !errors.Is(err, model.ErrCharterTitleNUL) {
+		t.Fatalf("NUL title err = %v, want ErrInvalidCharter and ErrCharterTitleNUL", err)
+	}
+	_, _, err = h.PublishCharter("alpha", PublishCharterInput{Title: "a", Body: ""})
+	if !errors.Is(err, ErrInvalidCharter) || errors.Is(err, model.ErrCharterTitleNUL) {
+		t.Fatalf("empty body err = %v, want ErrInvalidCharter only", err)
+	}
+	if _, err := st.LoadCharter("alpha"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("refused publish wrote charter.json: %v", err)
+	}
+
+	first, noOp, err := h.PublishCharter("alpha", PublishCharterInput{Title: "a", Body: "b"})
+	if err != nil || noOp {
+		t.Fatalf("first publish = %v noOp=%v", err, noOp)
+	}
+	again, noOp, err := h.PublishCharter("alpha", PublishCharterInput{Title: "a", Body: "b", SourceRevision: "r2"})
+	if err != nil || !noOp || again.PublishedAt != first.PublishedAt {
+		t.Fatalf("republish noOp=%v err=%v, want stored charter no-op", noOp, err)
 	}
 }
