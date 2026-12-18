@@ -6,6 +6,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -3813,6 +3814,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	since := fs.String("since", "", "cursor '<epoch>:<seq>' or '<seq>'; when re-arming --once, pass the last event's '<epoch>:<seq>' here to avoid missing events between invocations")
 	afterSeqRaw := fs.String("after-seq", "", "skip attention items and events at or below this cursor '<epoch>:<seq>' or '<seq>' (prevents parallel ack/update + re-arm bounce)")
 	skipPending := fs.Bool("skip-pending", false, "with --for, skip attention.pending catch-up and wait for live events only")
+	cursorFile := fs.String("cursor-file", "", "persist watch progress (epoch, seq, emitted seq-0 pending items) as JSON to this path; resumes from it unless --since/--after-seq are given")
 	once := fs.Bool("once", false, "exit after first matching event or pending attention item")
 	all := fs.Bool("all", false, "allow unscoped watch across all projects")
 	includeSelf := fs.Bool("include-self", false, "with --for, also emit events authored by your own duty projects")
@@ -3844,6 +3846,20 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		}
 		afterSeq = n
 		hasAfterSeq = true
+	}
+
+	var cursor *watchCursor
+	cursorResumed := false
+	if p := strings.TrimSpace(*cursorFile); p != "" {
+		var cerr error
+		if cursor, cerr = loadWatchCursor(p, strings.TrimSpace(*since) == "" && !hasAfterSeq); cerr != nil {
+			return cerr
+		}
+		if cursor.state.Epoch != "" || cursor.state.Seq > 0 {
+			// The saved cursor drives after_seq exactly like an explicit --after-seq '<epoch>:<seq>'.
+			afterEpoch, afterSeq, hasAfterSeq = cursor.state.Epoch, cursor.state.Seq, true
+			cursorResumed = true
+		}
 	}
 
 	dutyProjs := parseForProjects(forProjs)
@@ -3892,6 +3908,9 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	defer stop()
 
 	effectiveSince := strings.TrimSpace(*since)
+	if effectiveSince == "" && cursor != nil {
+		effectiveSince = cursor.sinceCursor()
+	}
 	if effectiveSince == "" && (hasAfterSeq || afterSeq > 0) {
 		if afterEpoch != "" {
 			effectiveSince = fmt.Sprintf("%s:%d", afterEpoch, afterSeq)
@@ -3914,6 +3933,8 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		asJSON:         *asJSON,
 		initialBackoff: 250 * time.Millisecond,
 		maxBackoff:     5 * time.Second,
+		cursor:         cursor,
+		cursorResumed:  cursorResumed,
 	}, stdout)
 }
 
@@ -3934,6 +3955,225 @@ type watchConfig struct {
 	maxBackoff     time.Duration
 	// idleTimeout bounds silence on the stream (keepalives included); 0 uses watchIdleTimeout.
 	idleTimeout time.Duration
+	// cursor, when set by --cursor-file, persists progress and suppresses already-delivered seq-0 items.
+	cursor *watchCursor
+	// cursorResumed is set when the stored cursor (not an explicit --since/--after-seq) supplied the cutoff.
+	cursorResumed bool
+}
+
+// watchCursorState is the JSON document written by watch --cursor-file.
+type watchCursorState struct {
+	Epoch       string           `json:"epoch"`
+	Seq         int64            `json:"seq"`
+	SeenZeroSeq []string         `json:"seen_zero_seq"`
+	SeenPending map[string]int64 `json:"seen_pending,omitempty"`
+}
+
+// watchCursor is the on-disk watch progress. Seq-zero attention items are remembered as "<ticket_id>:<reason>".
+type watchCursor struct {
+	path  string
+	state watchCursorState
+}
+
+// loadWatchCursor reads a cursor file when resume is set. A missing file is an empty cursor.
+// Plain "<epoch>:<seq>" (or "<seq>") files are accepted as well as JSON.
+func loadWatchCursor(path string, resume bool) (*watchCursor, error) {
+	c := &watchCursor{path: path, state: watchCursorState{SeenZeroSeq: []string{}}}
+	if !resume {
+		return c, nil
+	}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return c, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read --cursor-file %s: %w", path, err)
+	}
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return c, nil
+	}
+	if strings.HasPrefix(text, "{") {
+		if err := json.Unmarshal([]byte(text), &c.state); err != nil {
+			return nil, fmt.Errorf("parse --cursor-file %s: %w", path, err)
+		}
+		if c.state.SeenZeroSeq == nil {
+			c.state.SeenZeroSeq = []string{}
+		}
+		return c, nil
+	}
+	if i := strings.Index(text, ":"); i >= 0 {
+		c.state.Epoch, text = text[:i], text[i+1:]
+	}
+	n, perr := strconv.ParseInt(text, 10, 64)
+	if perr != nil || n < 0 {
+		return nil, fmt.Errorf("invalid --cursor-file %s: want JSON or '<epoch>:<seq>'", path)
+	}
+	c.state.Seq = n
+	return c, nil
+}
+
+// sinceCursor returns the stream cursor to resume from, or "" for a fresh cursor.
+func (c *watchCursor) sinceCursor() string {
+	switch {
+	case c == nil:
+		return ""
+	case c.state.Epoch != "":
+		return fmt.Sprintf("%s:%d", c.state.Epoch, c.state.Seq)
+	case c.state.Seq > 0:
+		return strconv.FormatInt(c.state.Seq, 10)
+	}
+	return ""
+}
+
+// observe folds a hub SSE position into the cursor. A known epoch that changes rotates the cursor:
+// seq resets to 0 and remembered pending/seq-zero items are forgotten, so post-reindex items are re-delivered once.
+func (c *watchCursor) observe(epoch string, seq int64) {
+	if c == nil {
+		return
+	}
+	if epoch != "" && epoch != c.state.Epoch {
+		if c.state.Epoch != "" {
+			c.state.Seq = 0
+			c.state.SeenZeroSeq = []string{}
+			c.state.SeenPending = nil
+		}
+		c.state.Epoch = epoch
+	}
+	if seq > c.state.Seq {
+		c.state.Seq = seq
+		for k, v := range c.state.SeenPending {
+			if v <= c.state.Seq {
+				delete(c.state.SeenPending, k)
+			}
+		}
+	}
+}
+
+func watchItemKey(it model.AttentionItem) string {
+	return it.TicketID + ":" + it.Reason
+}
+
+// suppresses reports whether an attention item was already delivered: seq>0 items at or below the
+// SSE cursor or already emitted from a pending snapshot at this or a newer seq, and seq-0 items
+// already recorded for this epoch. New seq-0 items are never suppressed.
+func (c *watchCursor) suppresses(it model.AttentionItem) bool {
+	if c == nil {
+		return false
+	}
+	key := watchItemKey(it)
+	if it.LatestSeq > 0 {
+		if it.LatestSeq <= c.state.Seq {
+			return true
+		}
+		return c.state.SeenPending[key] >= it.LatestSeq
+	}
+	return slices.Contains(c.state.SeenZeroSeq, key)
+}
+
+// recordAttention remembers an emitted pending attention item without advancing the SSE stream cursor
+// past unprocessed events.
+func (c *watchCursor) recordAttention(it model.AttentionItem, epoch string) {
+	if c == nil {
+		return
+	}
+	c.observe(epoch, 0)
+	key := watchItemKey(it)
+	if it.LatestSeq > 0 {
+		if c.state.SeenPending == nil {
+			c.state.SeenPending = map[string]int64{}
+		}
+		if it.LatestSeq > c.state.SeenPending[key] {
+			c.state.SeenPending[key] = it.LatestSeq
+		}
+		return
+	}
+	if !slices.Contains(c.state.SeenZeroSeq, key) {
+		c.state.SeenZeroSeq = append(c.state.SeenZeroSeq, key)
+	}
+}
+
+// undelivered returns the items not yet delivered, judged against the cursor as it stood before this batch.
+func (c *watchCursor) undelivered(items []model.AttentionItem) []model.AttentionItem {
+	if c == nil {
+		return items
+	}
+	out := make([]model.AttentionItem, 0, len(items))
+	for _, it := range items {
+		if !c.suppresses(it) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// fetchUnfilteredAttention reads all pending attention items without after_seq, returning them with the
+// response epoch. Daemons drop seq-0 items whenever after_seq is sent, so a cursor-file watch asks again.
+func fetchUnfilteredAttention(ctx context.Context, cfg watchConfig, httpClient *http.Client, readTimeout time.Duration) ([]model.AttentionItem, string, error) {
+	aq := url.Values{}
+	for _, p := range cfg.forProjects {
+		aq.Add("for", p)
+	}
+	attCtx, wd := newIdleWatchdog(ctx, readTimeout)
+	defer wd.stop()
+	req, err := http.NewRequestWithContext(attCtx, http.MethodGet, cfg.client.baseURL+"/v1/attention?"+aq.Encode(), nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if cfg.client.token != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.client.token)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	body, _ := io.ReadAll(wd.reader(resp.Body))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("attention catch-up failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var parsed struct {
+		Items []model.AttentionItem `json:"items"`
+		Epoch string                `json:"epoch"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, "", err
+	}
+	return parsed.Items, parsed.Epoch, nil
+}
+
+// persist atomically writes the cursor; a failure is returned so the caller never reports progress it did not save.
+func (c *watchCursor) persist() error {
+	if c == nil || c.path == "" {
+		return nil
+	}
+	if err := c.write(); err != nil {
+		return fmt.Errorf("write --cursor-file %s: %w", c.path, err)
+	}
+	return nil
+}
+
+func (c *watchCursor) write() error {
+	b, err := json.MarshalIndent(c.state, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(c.path), "."+filepath.Base(c.path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	_, werr := tmp.Write(b)
+	if err := errors.Join(werr, tmp.Close()); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, c.path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
@@ -3963,6 +4203,14 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 		}
 	}
 
+	var cursorObserver func(epoch string, seq int64) error
+	if cfg.cursor != nil {
+		cursorObserver = func(epoch string, seq int64) error {
+			// observe rotates the saved cursor when the live epoch differs, so live-only watches adopt the new epoch too.
+			cfg.cursor.observe(epoch, seq)
+			return cfg.cursor.persist()
+		}
+	}
 	sleepBackoff := func() bool {
 		timer := time.NewTimer(backoff)
 		defer timer.Stop()
@@ -3993,7 +4241,8 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			for _, p := range cfg.forProjects {
 				aq.Add("for", p)
 			}
-			if cfg.hasAfterSeq || cfg.afterSeq > 0 {
+			sentAfter := cfg.hasAfterSeq || cfg.afterSeq > 0
+			if sentAfter {
 				if cfg.afterEpoch != "" {
 					aq.Set("after_seq", fmt.Sprintf("%s:%d", cfg.afterEpoch, cfg.afterSeq))
 				} else {
@@ -4048,8 +4297,46 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			if err = json.Unmarshal(attBody, &parsed); err == nil && cfg.afterEpoch != "" && parsed.Epoch != "" && parsed.Epoch != cfg.afterEpoch && cfg.stderr != nil {
 				_, _ = fmt.Fprintf(cfg.stderr, "flapboard watch: epoch mismatch (cursor epoch %s, server epoch %s); cursor treated as reset\n", cfg.afterEpoch, parsed.Epoch)
 			}
-			if err == nil && len(parsed.Items) > 0 {
-				for _, it := range parsed.Items {
+			batch := parsed.Items
+			if err == nil && cfg.cursor != nil && cfg.cursorResumed {
+				// Only a resumed cursor needs the unfiltered list; an explicit cutoff keeps the server's semantics.
+				extra, extraEpoch, xerr := fetchUnfilteredAttention(ctx, cfg, httpClient, readTimeout)
+				if xerr != nil || extraEpoch != parsed.Epoch {
+					// A failed or epoch-divergent second read cannot be judged against one cursor; retry the cycle.
+					if xerr == nil && cfg.stderr != nil {
+						_, _ = fmt.Fprintf(cfg.stderr, "flapboard watch: hub epoch changed between attention reads; retrying\n")
+					}
+					if ctx.Err() != nil || !sleepBackoff() {
+						if cfg.once && !printed {
+							return ctx.Err()
+						}
+						return nil
+					}
+					continue
+				}
+				// Use the later unfiltered response as the authoritative pending snapshot so tickets
+				// acknowledged or updated between reads are never re-emitted or duplicated.
+				batch = extra
+			}
+			if cfg.cursor != nil && err == nil && parsed.Epoch != "" {
+				if cfg.cursor.state.Epoch != "" && cfg.cursor.state.Epoch != parsed.Epoch && cfg.stderr != nil {
+					_, _ = fmt.Fprintf(cfg.stderr, "flapboard watch: epoch rotated (cursor epoch %s, server epoch %s); cursor reset to seq 0\n", cfg.cursor.state.Epoch, parsed.Epoch)
+				}
+				cfg.cursor.observe(parsed.Epoch, 0)
+				if perr := cfg.cursor.persist(); perr != nil {
+					return perr
+				}
+			}
+			if err == nil && len(batch) > 0 {
+				// Judge the whole batch against the cursor as it stood, then emit in ascending seq order so
+				// the persisted cursor only moves forward past items that were already written.
+				batch = cfg.cursor.undelivered(batch)
+				if cfg.cursor != nil {
+					slices.SortStableFunc(batch, func(a, b model.AttentionItem) int { return cmp.Compare(a.LatestSeq, b.LatestSeq) })
+				}
+				emitted := false
+				for _, it := range batch {
+					emitted = true
 					if cfg.asJSON {
 						ev := map[string]any{
 							"type":              "attention.pending",
@@ -4085,14 +4372,22 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 							ev["lifecycle_state"] = it.LifecycleState
 						}
 						b, _ := json.Marshal(ev)
-						_, _ = fmt.Fprintln(stdout, string(b))
+						if _, werr := fmt.Fprintln(stdout, string(b)); werr != nil {
+							return werr
+						}
 					} else {
-						_, _ = fmt.Fprintf(stdout, "[attention:%s] %s %s (%s) — %s\n",
-							it.ForProject, it.Reason, it.DisplayID, it.Status, it.Title)
+						if _, werr := fmt.Fprintf(stdout, "[attention:%s] %s %s (%s) — %s\n",
+							it.ForProject, it.Reason, it.DisplayID, it.Status, it.Title); werr != nil {
+							return werr
+						}
 					}
 					printed = true
+					cfg.cursor.recordAttention(it, parsed.Epoch)
+					if perr := cfg.cursor.persist(); perr != nil {
+						return perr
+					}
 				}
-				if cfg.once {
+				if cfg.once && emitted {
 					return nil
 				}
 			}
@@ -4157,8 +4452,11 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			continue
 		}
 
-		gotEvent := consumeSSEStream(wd.reader(resp.Body), cfg.asJSON, cfg.once, excluded, &lastCursor, &printed, stdout)
+		gotEvent, werr := consumeSSEStream(wd.reader(resp.Body), cfg.asJSON, cfg.once, excluded, &lastCursor, &printed, stdout, cursorObserver)
 		wd.stop()
+		if werr != nil {
+			return werr
+		}
 		if wd.fired.Load() && cfg.stderr != nil {
 			_, _ = fmt.Fprintf(cfg.stderr, "flapboard watch: no data from hub for %s (stream presumed dead); reconnecting from cursor %q\n", readTimeout, lastCursor)
 		}
@@ -4184,7 +4482,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 	}
 }
 
-func consumeSSEStream(body io.Reader, asJSON, once bool, excludedActors map[string]struct{}, lastCursor *string, printed *bool, stdout io.Writer) bool {
+func consumeSSEStream(body io.Reader, asJSON, once bool, excludedActors map[string]struct{}, lastCursor *string, printed *bool, stdout io.Writer, onCursor func(epoch string, seq int64) error) (bool, error) {
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var eventID, eventName, dataLine string
@@ -4212,17 +4510,28 @@ func consumeSSEStream(body io.Reader, asJSON, once bool, excludedActors map[stri
 				*lastCursor = eventID
 			}
 			if eventName == "resync_required" {
+				// head_seq moves only the live reconnect position; the saved delivery cursor is never advanced by a resync.
 				var resync struct {
 					Epoch   string `json:"epoch"`
 					HeadSeq int64  `json:"head_seq"`
 				}
 				if err := json.Unmarshal([]byte(dataLine), &resync); err == nil && resync.Epoch != "" {
 					*lastCursor = fmt.Sprintf("%s:%d", resync.Epoch, resync.HeadSeq)
+					// Adopt the hub epoch at seq 0 only: the resync head is a live reconnect position, not delivered progress.
+					if onCursor != nil {
+						if perr := onCursor(resync.Epoch, 0); perr != nil {
+							return gotEvent, perr
+						}
+					}
 				}
+				var werr error
 				if asJSON {
-					_, _ = fmt.Fprintln(stdout, dataLine)
+					_, werr = fmt.Fprintln(stdout, dataLine)
 				} else {
-					_, _ = fmt.Fprintf(stdout, "[resync_required] %s\n", dataLine)
+					_, werr = fmt.Fprintf(stdout, "[resync_required] %s\n", dataLine)
+				}
+				if werr != nil {
+					return gotEvent, werr
 				}
 			} else {
 				var ev model.Event
@@ -4238,13 +4547,23 @@ func consumeSSEStream(body io.Reader, asJSON, once bool, excludedActors map[stri
 						continue
 					}
 				}
+				var werr error
 				if asJSON {
-					_, _ = fmt.Fprintln(stdout, dataLine)
+					_, werr = fmt.Fprintln(stdout, dataLine)
 				} else if hasEvent {
-					_, _ = fmt.Fprintf(stdout, "%s  %-22s  %s  (%s by %s)\n",
+					_, werr = fmt.Fprintf(stdout, "%s  %-22s  %s  (%s by %s)\n",
 						ev.Cursor(), ev.Type, ev.DisplayID, ev.Status, ev.Actor)
 				} else {
-					_, _ = fmt.Fprintln(stdout, dataLine)
+					_, werr = fmt.Fprintln(stdout, dataLine)
+				}
+				if werr != nil {
+					return gotEvent, werr
+				}
+				// Persist only after the event was written, so a failed write is replayed by the next run.
+				if hasEvent && ev.Seq > 0 && onCursor != nil {
+					if perr := onCursor(ev.Epoch, ev.Seq); perr != nil {
+						return gotEvent, perr
+					}
 				}
 			}
 			*printed = true
@@ -4252,11 +4571,11 @@ func consumeSSEStream(body io.Reader, asJSON, once bool, excludedActors map[stri
 			eventName = ""
 			dataLine = ""
 			if once {
-				return gotEvent
+				return gotEvent, nil
 			}
 		}
 	}
-	return gotEvent
+	return gotEvent, nil
 }
 
 type apiClient struct {

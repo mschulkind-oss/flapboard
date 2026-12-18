@@ -65,7 +65,7 @@ On broadcast surveys and multi-watcher threads (`len(watcherProjs) >= 4` or unwa
 
 - `flapboard attention [--for <project>] [--all] [--json]`: Lists pending attention items (`GET /v1/attention`).
 - `flapboard ack <id> [--as project:<slug>/agent]`: Acknowledges a ticket for the caller's project (`POST /v1/tickets/{id}/ack`).
-- `flapboard watch --for <project> [--topic <topic>] [--once] [--skip-pending] [--json]`: Streams matching project-duty events (`GET /v1/events/stream`).
+- `flapboard watch --for <project> [--topic <topic>] [--once] [--skip-pending] [--json]`: Streams matching project-duty events (`GET /v1/events/stream`). Add `--cursor-file <path>` to persist progress atomically as JSON (`epoch`, `seq`, and emitted seq-0 pending items as `<ticket_id>:<reason>`); a later run resumes from it unless `--since` or `--after-seq` is given, suppresses already-delivered seq-0 items, and resets the cursor (re-delivering seq-0 items once) when the hub epoch rotates.
 - `flapboard comment <id> --to <slug> ...`: Narrows comment wake targets to specific project(s) while still recording the comment on the ticket.
 
 ## Current Values
