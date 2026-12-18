@@ -270,7 +270,100 @@ func readProjectYAML(path string) (model.Project, error) {
 	if p.DisplayName == "" {
 		p.DisplayName = p.Slug
 	}
+	// external-defaults.yaml is an operator-edited sidecar. A malformed file never fails the read.
+	// Unknown values are kept per key so policy reports invalid-setting for that key only.
+	if ext, err := os.ReadFile(filepath.Join(filepath.Dir(path), externalDefaultsFile)); err == nil {
+		var d model.ExternalActionDefaults
+		if err := yaml.Unmarshal(ext, &d); err != nil {
+			p.ExternalDefaultsErr = fmt.Sprintf("parse %s: %v", externalDefaultsFile, err)
+		} else {
+			p.ExternalDefaults = &d
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		p.ExternalDefaultsErr = fmt.Sprintf("read %s: %v", externalDefaultsFile, err)
+	}
 	return p, nil
+}
+
+const (
+	externalDefaultsFile   = "external-defaults.yaml"
+	defectVerificationFile = "defect-verification.md"
+)
+
+// GetDefectVerification reads <ticket-dir>/defect-verification.md. It returns nil when absent.
+func (s *MarkdownStore) GetDefectVerification(id string) (*model.DefectVerification, error) {
+	canonical, _, _, err := model.ParseTicketID(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, err := s.findTicketDirLocked(canonical)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, defectVerificationFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	fm, _, err := splitFrontmatter(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", defectVerificationFile, err)
+	}
+	var rec model.DefectVerification
+	if err := yaml.Unmarshal(fm, &rec); err != nil {
+		return nil, fmt.Errorf("%s: %w", defectVerificationFile, err)
+	}
+	if err := ValidateDefectVerification(rec); err != nil {
+		return nil, fmt.Errorf("%s: %w", defectVerificationFile, err)
+	}
+	return &rec, nil
+}
+
+// SetDefectVerification atomically writes the defect verification record for a ticket.
+func (s *MarkdownStore) SetDefectVerification(id string, rec model.DefectVerification) error {
+	canonical, _, _, err := model.ParseTicketID(id)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, err := s.findTicketDirLocked(canonical)
+	if err != nil {
+		return err
+	}
+	if err := ValidateDefectVerification(rec); err != nil {
+		return err
+	}
+	fm, err := yaml.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	data := append([]byte("---\n"), fm...)
+	data = append(data, []byte("---\n")...)
+	return writeFileAtomic(filepath.Join(dir, defectVerificationFile), data, 0o644)
+}
+
+// ClearDefectVerification removes the defect verification record for a ticket.
+func (s *MarkdownStore) ClearDefectVerification(id string) error {
+	canonical, _, _, err := model.ParseTicketID(id)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, err := s.findTicketDirLocked(canonical)
+	if err != nil {
+		return err
+	}
+	err = os.Remove(filepath.Join(dir, defectVerificationFile))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // CreateTicket assigns the next sequential ID for t.Project, generates its slug,
@@ -1444,5 +1537,20 @@ func attachResponseRecord(commentPath string, c *model.Comment) error {
 		return err
 	}
 	c.Response = resp
+	return nil
+}
+
+// ValidateDefectVerification rejects a record missing any field that makes it an attestation.
+func ValidateDefectVerification(rec model.DefectVerification) error {
+	switch {
+	case strings.TrimSpace(rec.ExpectedBehavior) == "":
+		return errors.New("expected_behavior is missing")
+	case strings.TrimSpace(rec.Reproduction) == "":
+		return errors.New("reproduction is missing")
+	case strings.TrimSpace(rec.VerifiedBy) == "":
+		return errors.New("verified_by is missing")
+	case rec.VerifiedAt.IsZero():
+		return errors.New("verified_at is missing")
+	}
 	return nil
 }

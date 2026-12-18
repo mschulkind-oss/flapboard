@@ -844,3 +844,197 @@ func TestUpdateCallbacksCannotChangeReturnedAttachments(t *testing.T) {
 		t.Fatalf("canonical records changed: %+v / %+v", again.Request, comments)
 	}
 }
+
+func TestExternalDefaultsSidecarIsReadButNeverWrittenByUpdateProject(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "tillr", DisplayName: "tillr"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	sidecar := filepath.Join(dir, "tillr", "external-defaults.yaml")
+	body := []byte("consider: hold\nrepair: verified\n")
+	if err := os.WriteFile(sidecar, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := st.GetProject("tillr")
+	if err != nil {
+		t.Fatalf("GetProject: %v", err)
+	}
+	if p.ExternalDefaults == nil || p.ExternalDefaults.Consider != "hold" || p.ExternalDefaults.Repair != "verified" || p.ExternalDefaultsErr != "" {
+		t.Fatalf("ExternalDefaults = %+v err=%q", p.ExternalDefaults, p.ExternalDefaultsErr)
+	}
+
+	if _, err := st.UpdateProject("tillr", func(p *model.Project) error {
+		p.DisplayName = "Tillr Renamed"
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+	got, err := os.ReadFile(sidecar)
+	if err != nil || string(got) != string(body) {
+		t.Fatalf("external-defaults.yaml changed: %q err=%v", got, err)
+	}
+	projYAML, err := os.ReadFile(filepath.Join(dir, "tillr", "project.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(projYAML), "external_defaults") || strings.Contains(string(projYAML), "consider") {
+		t.Fatalf("project.yaml gained external defaults:\n%s", projYAML)
+	}
+}
+
+func TestMalformedExternalDefaultsSidecarKeepsProjectListed(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	if _, err := st.AdoptProject(model.Project{Slug: "tillr", DisplayName: "tillr"}); err != nil {
+		t.Fatalf("AdoptProject: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tillr", "external-defaults.yaml"), []byte("consider: [\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	projects, err := st.ListProjects()
+	if err != nil {
+		t.Fatalf("ListProjects: %v", err)
+	}
+	var found *model.Project
+	for i := range projects {
+		if projects[i].Slug == "tillr" {
+			found = &projects[i]
+		}
+	}
+	if found == nil {
+		t.Fatal("malformed external-defaults.yaml hid the project")
+	}
+	if found.ExternalDefaults != nil || !strings.Contains(found.ExternalDefaultsErr, "external-defaults.yaml") {
+		t.Fatalf("ExternalDefaults = %+v err=%q", found.ExternalDefaults, found.ExternalDefaultsErr)
+	}
+}
+
+func TestDefectVerificationSidecarSurvivesTicketWrites(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewMarkdownStore(dir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	for _, slug := range []string{"tillr", "polyclav"} {
+		if _, err := st.AdoptProject(model.Project{Slug: slug, DisplayName: slug, IDPrefix: strings.ToUpper(slug[:2])}); err != nil {
+			t.Fatalf("AdoptProject %s: %v", slug, err)
+		}
+	}
+	created, err := st.CreateTicket(model.Ticket{
+		Project:  "tillr",
+		Kind:     "bug",
+		Title:    "Build fails on empty config",
+		Reporter: "project:consumer/agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+
+	if rec, err := st.GetDefectVerification(created.ID); err != nil || rec != nil {
+		t.Fatalf("absent record = %+v err=%v, want nil nil", rec, err)
+	}
+	want := model.DefectVerification{
+		ExpectedBehavior: "empty config loads with defaults",
+		Reproduction:     "write an empty config.yaml and run serve",
+		VerifiedBy:       "verifier",
+		VerifiedAt:       time.Date(2026, 12, 18, 9, 30, 0, 0, time.UTC),
+	}
+	if err := st.SetDefectVerification(created.ID, want); err != nil {
+		t.Fatalf("SetDefectVerification: %v", err)
+	}
+	if err := st.SetDefectVerification(created.ID, model.DefectVerification{Reproduction: "x"}); err == nil {
+		t.Fatal("SetDefectVerification accepted a record without expected_behavior")
+	}
+	assertRecord := func(stage, id string) {
+		t.Helper()
+		got, err := st.GetDefectVerification(id)
+		if err != nil || got == nil {
+			t.Fatalf("%s: GetDefectVerification(%s) = %+v err=%v", stage, id, got, err)
+		}
+		if got.ExpectedBehavior != want.ExpectedBehavior || got.Reproduction != want.Reproduction ||
+			got.VerifiedBy != want.VerifiedBy || !got.VerifiedAt.Equal(want.VerifiedAt) {
+			t.Fatalf("%s: record = %+v, want %+v", stage, got, want)
+		}
+	}
+	findSidecar := func(project string) string {
+		t.Helper()
+		matches, err := filepath.Glob(filepath.Join(dir, project, "*", "defect-verification.md"))
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("defect-verification.md under %s: %v err=%v", project, matches, err)
+		}
+		return matches[0]
+	}
+	sidecarBytes := func(project string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(findSidecar(project))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	assertRecord("after set", created.ID)
+	before := sidecarBytes("tillr")
+
+	if _, err := st.UpdateTicket(created.ID, func(tk *model.Ticket) error {
+		tk.Title = "Build fails on an empty config file"
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateTicket: %v", err)
+	}
+	if got := sidecarBytes("tillr"); string(got) != string(before) {
+		t.Fatalf("ticket update changed defect-verification.md")
+	}
+	assertRecord("after update", created.ID)
+
+	// Simulate a pre-tg-3 rewrite of ticket.md through marshalTicketMarkdown alone.
+	cur, _, err := st.GetTicket(created.ID)
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	md, err := marshalTicketMarkdown(cur)
+	if err != nil {
+		t.Fatalf("marshalTicketMarkdown: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(findSidecar("tillr")), "ticket.md"), md, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := sidecarBytes("tillr"); string(got) != string(before) {
+		t.Fatalf("pre-tg-3 rewrite changed defect-verification.md")
+	}
+	assertRecord("after pre-tg-3 rewrite", created.ID)
+
+	if _, err := st.UpdateTicket(created.ID, func(tk *model.Ticket) error {
+		tk.Slug = "empty-config-build-failure"
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateTicket slug: %v", err)
+	}
+	assertRecord("after slug rename", created.ID)
+
+	oldID, moved, _, err := st.MoveTicket(created.ID, "polyclav")
+	if err != nil {
+		t.Fatalf("MoveTicket: %v", err)
+	}
+	if got := sidecarBytes("polyclav"); string(got) != string(before) {
+		t.Fatalf("move changed defect-verification.md")
+	}
+	assertRecord("after move", moved.ID)
+	assertRecord("after move via alias", oldID)
+
+	if err := st.ClearDefectVerification(moved.ID); err != nil {
+		t.Fatalf("ClearDefectVerification: %v", err)
+	}
+	if got, err := st.GetDefectVerification(moved.ID); err != nil || got != nil {
+		t.Fatalf("after clear = %+v err=%v, want nil nil", got, err)
+	}
+	if err := st.ClearDefectVerification(moved.ID); err != nil {
+		t.Fatalf("second ClearDefectVerification: %v", err)
+	}
+}

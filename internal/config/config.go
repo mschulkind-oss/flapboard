@@ -530,6 +530,10 @@ type TokenEntry struct {
 	// Bindings are approved (project, role) pairs. Legacy project/projects
 	// narrow them when both are set. Absent bindings keep legacy behavior.
 	Bindings []model.ProjectBinding `yaml:"bindings,omitempty"`
+	// DefectVerifier lets this token attest external defect reproductions.
+	DefectVerifier bool `yaml:"defect_verifier,omitempty"`
+	// ExternalIdentities lists the token holder's own external accounts as <adapter>:<login>.
+	ExternalIdentities []string `yaml:"external_identities,omitempty"`
 }
 
 // Scoped reports whether the token entry sets project, projects, or bindings.
@@ -615,12 +619,20 @@ type ResolvedToken struct {
 	Kind                  string
 	// Bindings are the canonical approved (project, role) pairs (nil = none).
 	Bindings []model.ProjectBinding
+	// DefectVerifier and ExternalIdentities mirror the token entry's operator declarations.
+	DefectVerifier     bool
+	ExternalIdentities []string
 }
 
 // ValidateTokens checks token entry scope fields (slug format and allow_projects membership).
 func (c *Config) ValidateTokens() error {
 	if c == nil {
 		return nil
+	}
+	for _, e := range c.Tokens {
+		if _, err := NormalizeExternalIdentities(e.ExternalIdentities); err != nil {
+			return fmt.Errorf("token %q: %w", e.Name, err)
+		}
 	}
 	for _, e := range c.Tokens {
 		if len(e.Bindings) > 0 {
@@ -896,6 +908,16 @@ func Load(configPath string) (*Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", configPath, err)
+	}
+	if err := ValidateExternalDefaults(cfg.Policy.ExternalDefaults); err != nil {
+		return nil, fmt.Errorf("config %s: policy.external_defaults: %w", configPath, err)
+	}
+	for i := range cfg.Tokens {
+		ids, err := NormalizeExternalIdentities(cfg.Tokens[i].ExternalIdentities)
+		if err != nil {
+			return nil, fmt.Errorf("config %s: token %q: %w", configPath, cfg.Tokens[i].Name, err)
+		}
+		cfg.Tokens[i].ExternalIdentities = ids
 	}
 	cfg.ClientURL = strings.TrimSpace(cfg.ClientURL)
 	cfg.WebAuth.CookieName = strings.TrimSpace(cfg.WebAuth.CookieName)
@@ -1279,6 +1301,10 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 		if err != nil {
 			return nil, err
 		}
+		identities, err := NormalizeExternalIdentities(entry.ExternalIdentities)
+		if err != nil {
+			return nil, fmt.Errorf("token %q: %w", entry.Name, err)
+		}
 		if entry.Value != "" {
 			if v := strings.TrimSpace(entry.Value); v != "" {
 				out = append(out, ResolvedToken{
@@ -1289,6 +1315,8 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 					Jail:                  strings.TrimSpace(entry.Jail),
 					Kind:                  strings.ToLower(strings.TrimSpace(entry.Kind)),
 					Bindings:              bindings,
+					DefectVerifier:        entry.DefectVerifier,
+					ExternalIdentities:    identities,
 				})
 			}
 		}
@@ -1306,6 +1334,8 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 					Jail:                  strings.TrimSpace(entry.Jail),
 					Kind:                  strings.ToLower(strings.TrimSpace(entry.Kind)),
 					Bindings:              bindings,
+					DefectVerifier:        entry.DefectVerifier,
+					ExternalIdentities:    identities,
 				})
 			}
 		}
@@ -1659,6 +1689,37 @@ func NormalizeBridges(in []BridgeConfig, cfgDir string) ([]BridgeConfig, error) 
 			Tags:         lowerTrimList(b.Tags),
 			PollInterval: pollInterval,
 		})
+	}
+	return out, nil
+}
+
+// ValidateExternalDefaults rejects unknown values for policy.external_defaults in config.yaml.
+func ValidateExternalDefaults(d *model.ExternalActionDefaults) error {
+	if d == nil {
+		return nil
+	}
+	if d.Consider != "" && d.Consider != model.ConsiderAllow && d.Consider != model.ConsiderHold {
+		return fmt.Errorf("consider %q must be allow or hold", d.Consider)
+	}
+	if d.Repair != "" && d.Repair != model.RepairVerified && d.Repair != model.RepairLabel && d.Repair != model.RepairAsk {
+		return fmt.Errorf("repair %q must be verified, label or ask", d.Repair)
+	}
+	if d.Design != "" && d.Design != model.DesignAsk && d.Design != model.DesignAllow {
+		return fmt.Errorf("design %q must be ask or allow", d.Design)
+	}
+	return nil
+}
+
+// NormalizeExternalIdentities lowercases and validates <adapter>:<login> identities.
+func NormalizeExternalIdentities(in []string) ([]string, error) {
+	var out []string
+	for _, raw := range in {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		adapter, login, ok := strings.Cut(id, ":")
+		if !ok || adapter == "" || strings.TrimSpace(login) == "" {
+			return nil, fmt.Errorf("external identity %q must be <adapter>:<login>", raw)
+		}
+		out = append(out, id)
 	}
 	return out, nil
 }

@@ -1074,3 +1074,99 @@ func TestBridgeEffectivePollIntervalDefaultsAndParses(t *testing.T) {
 		t.Fatal("negative poll_interval must be rejected")
 	}
 }
+
+func TestExternalDefaultsConfigValidation(t *testing.T) {
+	for _, body := range []string{
+		"policy:\n  external_defaults:\n    consider: maybe\n",
+		"policy:\n  external_defaults:\n    repair: always\n",
+		"policy:\n  external_defaults:\n    design: hold\n",
+	} {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(cfgPath); err == nil {
+			t.Fatalf("Load(%q) accepted an unknown external_defaults value", body)
+		}
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	valid := `policy:
+  external_defaults:
+    consider: hold
+    repair: label
+    design: allow
+tokens:
+  - name: verifier
+    value: fb_verifier
+    defect_verifier: true
+    external_identities:
+      - " GitHub:Alice "
+`
+	if err := os.WriteFile(cfgPath, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load valid external_defaults: %v", err)
+	}
+	if cfg.Policy.ExternalDefaults == nil || cfg.Policy.ExternalDefaults.Consider != "hold" ||
+		cfg.Policy.ExternalDefaults.Repair != "label" || cfg.Policy.ExternalDefaults.Design != "allow" {
+		t.Fatalf("ExternalDefaults = %+v", cfg.Policy.ExternalDefaults)
+	}
+	resolved, err := cfg.ResolveTokenScopes()
+	if err != nil {
+		t.Fatalf("ResolveTokenScopes: %v", err)
+	}
+	if len(resolved) != 1 || !resolved[0].DefectVerifier || !reflect.DeepEqual(resolved[0].ExternalIdentities, []string{"github:alice"}) {
+		t.Fatalf("resolved token = %+v", resolved)
+	}
+
+	badIdentity := strings.Replace(valid, "GitHub:Alice", "alice", 1)
+	if err := os.WriteFile(cfgPath, []byte(badIdentity), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(cfgPath); err == nil {
+		t.Fatal("Load accepted an external identity without <adapter>:<login>")
+	}
+}
+
+func TestEditGitHubUpstreamPreservesExternalFields(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	body := `bind_addr: 127.0.0.1:8311
+store_dir: store
+policy:
+  external_defaults:
+    consider: hold
+    repair: ask
+tokens:
+  - name: verifier
+    value: fb_verifier
+    defect_verifier: true
+    external_identities:
+      - github:alice
+`
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnableGitHubUpstream(cfgPath); err != nil {
+		t.Fatalf("EnableGitHubUpstream: %v", err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Policy.ExternalDefaults == nil || cfg.Policy.ExternalDefaults.Consider != "hold" || cfg.Policy.ExternalDefaults.Repair != "ask" {
+		t.Fatalf("policy.external_defaults clobbered: %+v", cfg.Policy.ExternalDefaults)
+	}
+	resolved, err := cfg.ResolveTokenScopes()
+	if err != nil {
+		t.Fatalf("ResolveTokenScopes: %v", err)
+	}
+	if len(resolved) != 1 || !resolved[0].DefectVerifier || !reflect.DeepEqual(resolved[0].ExternalIdentities, []string{"github:alice"}) {
+		t.Fatalf("token fields clobbered: %+v", resolved)
+	}
+}

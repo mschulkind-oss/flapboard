@@ -128,9 +128,13 @@ type Project struct {
 	Sync        *ProjectSyncConfig `yaml:"sync,omitempty" json:"sync,omitempty"`
 	Docs        *ProjectDocsConfig `yaml:"docs,omitempty" json:"docs,omitempty"`
 	Policy      *PolicyConfig      `yaml:"policy,omitempty" json:"policy,omitempty"`
-	BuiltIn     bool               `yaml:"-" json:"built_in,omitempty"`
-	CreatedAt   time.Time          `yaml:"created_at" json:"created_at"`
-	UpdatedAt   time.Time          `yaml:"updated_at,omitempty" json:"updated_at,omitempty"`
+	// ExternalDefaults is read from <store>/<slug>/external-defaults.yaml only.
+	// It is never marshaled into project.yaml.
+	ExternalDefaults    *ExternalActionDefaults `yaml:"-" json:"-"`
+	ExternalDefaultsErr string                  `yaml:"-" json:"-"`
+	BuiltIn             bool                    `yaml:"-" json:"built_in,omitempty"`
+	CreatedAt           time.Time               `yaml:"created_at" json:"created_at"`
+	UpdatedAt           time.Time               `yaml:"updated_at,omitempty" json:"updated_at,omitempty"`
 }
 
 // EffectiveVisibility returns the project's visibility tier. An explicit
@@ -308,13 +312,42 @@ const (
 // PolicyConfig holds declarative hub-level or per-project policy settings
 // in config.yaml or <store>/<slug>/project.yaml.
 type PolicyConfig struct {
-	FilingRules                      []FilingRule `yaml:"filing_rules,omitempty" json:"filing_rules,omitempty"`
-	Rules                            []PolicyRule `yaml:"rules,omitempty" json:"rules,omitempty"`
-	TrustedAuthors                   []string     `yaml:"trusted_authors,omitempty" json:"trusted_authors,omitempty"`
-	AutoBuildKinds                   []string     `yaml:"auto_build_kinds,omitempty" json:"auto_build_kinds,omitempty"`
-	RequireHumanApproval             *bool        `yaml:"require_human_approval,omitempty" json:"require_human_approval,omitempty"`
-	CloseOnPublish                   string       `yaml:"close_on_publish,omitempty" json:"close_on_publish,omitempty"`
-	AutoPostNonApprovingCommentsOrgs []string     `yaml:"auto_post_non_approving_comments_orgs,omitempty" json:"auto_post_non_approving_comments_orgs,omitempty"`
+	FilingRules                      []FilingRule            `yaml:"filing_rules,omitempty" json:"filing_rules,omitempty"`
+	Rules                            []PolicyRule            `yaml:"rules,omitempty" json:"rules,omitempty"`
+	TrustedAuthors                   []string                `yaml:"trusted_authors,omitempty" json:"trusted_authors,omitempty"`
+	AutoBuildKinds                   []string                `yaml:"auto_build_kinds,omitempty" json:"auto_build_kinds,omitempty"`
+	RequireHumanApproval             *bool                   `yaml:"require_human_approval,omitempty" json:"require_human_approval,omitempty"`
+	CloseOnPublish                   string                  `yaml:"close_on_publish,omitempty" json:"close_on_publish,omitempty"`
+	AutoPostNonApprovingCommentsOrgs []string                `yaml:"auto_post_non_approving_comments_orgs,omitempty" json:"auto_post_non_approving_comments_orgs,omitempty"`
+	ExternalDefaults                 *ExternalActionDefaults `yaml:"external_defaults,omitempty" json:"external_defaults,omitempty"`
+}
+
+// ExternalActionDefaults sets the default action for untrusted external
+// contributions. Empty fields take the built-in default.
+type ExternalActionDefaults struct {
+	Consider string `yaml:"consider,omitempty" json:"consider,omitempty"`
+	Repair   string `yaml:"repair,omitempty" json:"repair,omitempty"`
+	Design   string `yaml:"design,omitempty" json:"design,omitempty"`
+}
+
+// External action default values (the first value of each key is the default).
+const (
+	ConsiderAllow  = "allow"
+	ConsiderHold   = "hold"
+	RepairVerified = "verified"
+	RepairLabel    = "label"
+	RepairAsk      = "ask"
+	DesignAsk      = "ask"
+	DesignAllow    = "allow"
+)
+
+// DefectVerification is the hub-recorded attestation that an external defect
+// was reproduced. It lives in <ticket-dir>/defect-verification.md.
+type DefectVerification struct {
+	ExpectedBehavior string    `yaml:"expected_behavior" json:"expected_behavior"`
+	Reproduction     string    `yaml:"reproduction" json:"reproduction"`
+	VerifiedBy       string    `yaml:"verified_by" json:"verified_by"`
+	VerifiedAt       time.Time `yaml:"verified_at" json:"verified_at"`
 }
 
 // FilingRule controls N x N cross-project ticket filing between a source
