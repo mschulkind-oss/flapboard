@@ -1476,6 +1476,21 @@ func TestTicketDependenciesAPIAndWebUI(t *testing.T) {
 		t.Errorf("GET /tickets/%s missing Depends on card for %s", dep.ID, blocker.ID)
 	}
 
+	// The ticket page embeds the same policy-filtered diagram as the API (TG-10).
+	if !strings.Contains(string(depHTML), `id="dependency-graph"`) || !strings.Contains(string(depHTML), "owner @") || !strings.Contains(string(depHTML), blocker.DisplayID()) {
+		t.Errorf("GET /tickets/%s missing dependency diagram for %s", dep.ID, blocker.ID)
+	}
+	// A malformed graph cursor falls back to the first page instead of failing the page.
+	if resp, err := ts.Client().Get(ts.URL + "/tickets/" + dep.ID + "?graph_cursor=not-an-id"); err != nil {
+		t.Fatalf("GET graph_cursor: %v", err)
+	} else {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `id="dependency-graph"`) {
+			t.Errorf("GET /tickets/%s?graph_cursor=not-an-id status %d, want 200 with diagram", dep.ID, resp.StatusCode)
+		}
+	}
+
 	resp, err = ts.Client().Get(ts.URL + "/tickets/" + blocker.ID)
 	if err != nil {
 		t.Fatalf("GET /tickets/%s: %v", blocker.ID, err)
@@ -6321,5 +6336,48 @@ func TestDependencyHTTPExactPrincipalAndActorAcrossTokenKinds(t *testing.T) {
 		if bytes.Contains(b, []byte("dependency_declarations")) || bytes.Contains(b, []byte(`"principal"`)) {
 			t.Fatalf("declarations leaked into JSON: %s", b)
 		}
+	}
+}
+
+// TestTicketPageGraphExpansionHidesInaccessibleNeighbours checks that the ticket page's one-level
+// expansion (TG-10) never discloses a hidden neighbour, whether reached through a visible prerequisite
+// or requested directly as graph_expand.
+func TestTicketPageGraphExpansionHidesInaccessibleNeighbours(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	hiddenBase, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden base", Kind: "task", Actor: "test"})
+	visible, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "visible mid", Kind: "task", Actor: "test", DependsOn: []string{hiddenBase.ID}})
+	root, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test", DependsOn: []string{visible.ID}})
+	if err != nil {
+		t.Fatalf("CreateTicket root: %v", err)
+	}
+	get := func(path string) (int, []byte) {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer tok-alpha")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes()
+	}
+	code, body := get("/tickets/" + root.ID + "?graph_expand=" + visible.ID + "#dependency-graph")
+	if code != http.StatusOK {
+		t.Fatalf("expanded page status = %d", code)
+	}
+	if bytes.Contains(body, []byte(hiddenBase.ID)) {
+		t.Fatalf("hidden neighbour %s disclosed through one-level expansion", hiddenBase.ID)
+	}
+	// The visible neighbour's only prerequisite is hidden: the expansion is open and honestly partial, not empty.
+	if !bytes.Contains(body, []byte(`aria-expanded="true"`)) || !bytes.Contains(body, []byte("Partial links of "+visible.DisplayID())) {
+		t.Fatalf("expansion of visible neighbour missing or not reported as partial")
+	}
+	code, body = get("/tickets/" + root.ID + "?graph_expand=" + hiddenBase.ID + "#dependency-graph")
+	if code != http.StatusOK {
+		t.Fatalf("hidden expand status = %d", code)
+	}
+	if bytes.Contains(body, []byte(hiddenBase.ID)) {
+		t.Fatalf("hidden ticket %s disclosed by graph_expand", hiddenBase.ID)
 	}
 }

@@ -1804,3 +1804,265 @@ func TestStyleCSS_OperatePass2LayoutInvariants(t *testing.T) {
 		}
 	}
 }
+
+// TestTicketDependencyGraphDiagram renders the ticket page diagram from policy-filtered graph
+// facts: isolated, shared, declined, partial, and stale reads (TG-10).
+func TestTicketDependencyGraphDiagram(t *testing.T) {
+	r := NewRenderer(false, "")
+	root := model.Ticket{ID: "TG-2", Slug: "root", Project: "app", Title: "Root work", Status: "in_progress"}
+	render := func(g *model.TicketGraph, unavailable bool, cursor string) string {
+		var buf bytes.Buffer
+		if err := r.RenderTicketDetail(&buf, root, nil, nil, nil, TicketRenderOptions{Graph: g, GraphUnavailable: unavailable, GraphCursor: cursor}); err != nil {
+			t.Fatalf("RenderTicketDetail: %v", err)
+		}
+		return buf.String()
+	}
+
+	// Isolated ticket: complete and empty, not partial.
+	iso := &model.TicketGraph{RootID: "TG-2", Scope: "visible_only", Complete: true, Nodes: []model.GraphNode{{ID: "TG-2", DisplayID: "TG-2", Project: "app", Title: "Root work", Status: "in_progress", IsRoot: true}}, Pagination: model.GraphPagination{Direction: "both", Limit: 100}}
+	html := render(iso, false, "")
+	if !strings.Contains(html, "No visible prerequisites or dependents") || !strings.Contains(html, "Complete view of visible links") {
+		t.Errorf("isolated graph missing empty complete state")
+	}
+	if strings.Contains(html, "Partial view") {
+		t.Errorf("isolated complete graph reported partial")
+	}
+
+	// Shared prerequisite once, declined deep path, attribution, active work, request, partial page.
+	shared := &model.TicketGraph{
+		RootID: "TG-2", Scope: "visible_only", Complete: false, IncompleteReasons: []string{"paginated"},
+		Nodes: []model.GraphNode{
+			{ID: "TG-1", DisplayID: "TG-1", Project: "lib", Title: "Shared base", Status: "open", Fulfillment: "outstanding", Request: map[string]any{"type": "decision"}},
+			{ID: "TG-2", DisplayID: "TG-2", Project: "app", Title: "Root work", Status: "in_progress", IsRoot: true},
+			{ID: "TG-3", DisplayID: "TG-3", Project: "app", Title: "Dependent", Status: "open", Fulfillment: "outstanding"},
+		},
+		Edges: []model.GraphEdge{
+			{From: "TG-1", To: "TG-2", Attribution: model.GraphAttribution{State: "recorded", Actor: "agent", Project: "app"}},
+			{From: "TG-2", To: "TG-3", Attribution: model.GraphAttribution{State: "unknown"}},
+			{From: "TG-1", To: "TG-3", Attribution: model.GraphAttribution{State: "withheld"}},
+		},
+		DeclinedPrerequisites: []model.GraphDeclinedPrerequisite{{ID: "TG-9", Depth: 2}},
+		Pagination:            model.GraphPagination{Direction: "both", Limit: 2, HasMore: true, NextCursor: "TG-3"},
+	}
+	html = render(shared, false, "")
+	if strings.Count(html, `href="/tickets/TG-1"`) != 1 {
+		t.Errorf("shared prerequisite not shown exactly once")
+	}
+	for _, want := range []string{
+		"Partial view of visible links",
+		"Attribution: recorded by agent in app",
+		"HUMAN REQUEST",
+		"ACTIVE",
+		"DECLINED",
+		"depth 2",
+		`href="?graph_cursor=TG-3#dependency-graph"`,
+		"TG-1 blocks TG-3 (withheld)",
+		"Attribution: recorded by agent in app",
+		`aria-current="true"`,
+		"owner @lib",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("diagram missing %q", want)
+		}
+	}
+
+	// Stale: a failed read keeps the ticket context, does not claim an empty plan, and offers refresh.
+	stale := render(nil, true, "TG-3")
+	if !strings.Contains(stale, "Stale: the dependency graph could not be read") || !strings.Contains(stale, `href="?graph_cursor=TG-3#dependency-graph"`) {
+		t.Errorf("stale graph missing stale message or refresh")
+	}
+	if strings.Contains(stale, "No visible prerequisites or dependents") {
+		t.Errorf("failed read reported an empty plan")
+	}
+	if !strings.Contains(stale, "Root work") {
+		t.Errorf("failed read dropped the ticket context")
+	}
+
+	// Retained stale view: the client keeps the last diagram when a refresh read fails.
+	if !strings.Contains(stale, `<script>`) || !strings.Contains(stale, "graph-retained") {
+		t.Errorf("diagram lacks the client-side retained-stale handler")
+	}
+
+	// Selected ticket keeps its request and declined facts, like neighbour rows.
+	rootFlags := &model.TicketGraph{
+		RootID: "TG-2", Scope: "visible_only", Complete: true,
+		Nodes:      []model.GraphNode{{ID: "TG-2", DisplayID: "TG-2", Project: "app", Title: "Root work", Status: "open", Fulfillment: model.FulfillmentDeclined, Request: map[string]any{"type": "decision"}, IsRoot: true}},
+		Pagination: model.GraphPagination{Direction: "both", Limit: 100},
+	}
+	html = render(rootFlags, false, "")
+	if !strings.Contains(html, "HUMAN REQUEST") || !strings.Contains(html, "DECLINED") {
+		t.Errorf("selected ticket dropped request or declined marker")
+	}
+
+	// Continuation page: the cursor page renders its own rows and a link to the next page.
+	page2 := &model.TicketGraph{
+		RootID: "TG-2", Scope: "visible_only", Complete: false, IncompleteReasons: []string{"paginated"},
+		Nodes: []model.GraphNode{
+			{ID: "TG-2", DisplayID: "TG-2", Project: "app", Title: "Root work", Status: "in_progress", IsRoot: true},
+			{ID: "TG-5", DisplayID: "TG-5", Project: "app", Title: "Later dependent", Status: "open", Fulfillment: "outstanding"},
+		},
+		Edges:      []model.GraphEdge{{From: "TG-2", To: "TG-5", Attribution: model.GraphAttribution{State: "unknown"}}},
+		Pagination: model.GraphPagination{Direction: "both", Limit: 1, HasMore: true, NextCursor: "TG-5"},
+	}
+	html = render(page2, false, "TG-4")
+	if !strings.Contains(html, "Later dependent") || strings.Contains(html, `href="/tickets/TG-1"`) {
+		t.Errorf("continuation page did not render only its own rows")
+	}
+	if !strings.Contains(html, `href="?graph_cursor=TG-5#dependency-graph"`) {
+		t.Errorf("continuation page missing next link")
+	}
+}
+
+// TestTicketDependencyGraphOncePerTicket: a shared or legacy-cycle ticket renders once, and a
+// declined ticket already shown in a group is not repeated under "Declined paths".
+func TestTicketDependencyGraphOncePerTicket(t *testing.T) {
+	r := NewRenderer(false, "")
+	root := model.Ticket{ID: "TG-2", Slug: "root", Project: "app", Title: "Root work", Status: "in_progress"}
+	g := &model.TicketGraph{
+		RootID: "TG-2", Scope: "visible_only", Complete: true,
+		Nodes: []model.GraphNode{
+			{ID: "TG-1", DisplayID: "TG-1", Project: "lib", Title: "Declined base", Status: "wontfix", Fulfillment: model.FulfillmentDeclined},
+			{ID: "TG-3", DisplayID: "TG-3", Project: "app", Title: "Cyclic", Status: "open", Fulfillment: "outstanding"},
+			{ID: "TG-2", DisplayID: "TG-2", Project: "app", Title: "Root work", Status: "in_progress", IsRoot: true},
+		},
+		Edges: []model.GraphEdge{
+			{From: "TG-1", To: "TG-2", Attribution: model.GraphAttribution{State: "recorded", Actor: "agent", Project: "app"}},
+			{From: "TG-3", To: "TG-2", Attribution: model.GraphAttribution{State: "unknown"}},
+			{From: "TG-2", To: "TG-3", Attribution: model.GraphAttribution{State: "unknown"}},
+		},
+		DeclinedPrerequisites: []model.GraphDeclinedPrerequisite{{ID: "TG-1", Depth: 1}, {ID: "TG-9", Depth: 2}},
+		Pagination:            model.GraphPagination{Direction: "both", Limit: 100},
+	}
+	var buf bytes.Buffer
+	if err := r.RenderTicketDetail(&buf, root, nil, nil, nil, TicketRenderOptions{Graph: g}); err != nil {
+		t.Fatalf("RenderTicketDetail: %v", err)
+	}
+	html := buf.String()
+	for _, id := range []string{"TG-1", "TG-3"} {
+		if n := strings.Count(html, `href="/tickets/`+id+`" class="code-col"`); n != 1 {
+			t.Errorf("%s rendered %d times, want once", id, n)
+		}
+	}
+	if !strings.Contains(html, "ALSO A DEPENDENT") {
+		t.Errorf("legacy cycle not flagged on the single entry")
+	}
+	if !strings.Contains(html, `href="/tickets/TG-9"`) || strings.Contains(html, `aria-label="Declined prerequisites"><li class="graph-item graph-declined"><a href="/tickets/TG-1"`) {
+		t.Errorf("declined paths should list only deep declined tickets, not those already shown")
+	}
+}
+
+// TestTicketDependencyGraphOneLevelExpansion: a neighbour expands one level in place, the selected
+// ticket stays marked, a failed expansion reads as stale (not empty), and focus is moved after swaps.
+func TestTicketDependencyGraphOneLevelExpansion(t *testing.T) {
+	r := NewRenderer(false, "")
+	root := model.Ticket{ID: "TG-2", Slug: "root", Project: "app", Title: "Root work", Status: "in_progress"}
+	g := &model.TicketGraph{
+		RootID: "TG-2", Scope: "visible_only", Complete: true,
+		Nodes: []model.GraphNode{
+			{ID: "TG-1", DisplayID: "TG-1", Project: "lib", Title: "Base", Status: "open", Fulfillment: "outstanding"},
+			{ID: "TG-2", DisplayID: "TG-2", Project: "app", Title: "Root work", Status: "in_progress", IsRoot: true},
+		},
+		Edges:      []model.GraphEdge{{From: "TG-1", To: "TG-2", Attribution: model.GraphAttribution{State: "unknown"}}},
+		Pagination: model.GraphPagination{Direction: "both", Limit: 100},
+	}
+	exp := &model.TicketGraph{
+		RootID: "TG-1", Scope: "visible_only", Complete: false, IncompleteReasons: []string{"paginated"},
+		Nodes: []model.GraphNode{
+			{ID: "TG-0", DisplayID: "TG-0", Project: "core", Title: "Deeper base", Status: "open", Fulfillment: "outstanding"},
+			{ID: "TG-1", DisplayID: "TG-1", Project: "lib", Title: "Base", Status: "open", IsRoot: true},
+			{ID: "TG-2", DisplayID: "TG-2", Project: "app", Title: "Root work", Status: "in_progress"},
+		},
+		Edges: []model.GraphEdge{
+			{From: "TG-0", To: "TG-1", Attribution: model.GraphAttribution{State: "unknown"}},
+			{From: "TG-1", To: "TG-2", Attribution: model.GraphAttribution{State: "unknown"}},
+		},
+		Pagination: model.GraphPagination{Direction: "both", Limit: 100},
+	}
+	render := func(opts TicketRenderOptions) string {
+		opts.Graph = g
+		var buf bytes.Buffer
+		if err := r.RenderTicketDetail(&buf, root, nil, nil, nil, opts); err != nil {
+			t.Fatalf("RenderTicketDetail: %v", err)
+		}
+		return buf.String()
+	}
+
+	collapsed := render(TicketRenderOptions{})
+	if !strings.Contains(collapsed, `href="?graph_expand=TG-1#dependency-graph"`) || strings.Contains(collapsed, "TG-0") {
+		t.Errorf("collapsed diagram should offer a one-level expand link and hide the deeper ticket")
+	}
+
+	expanded := render(TicketRenderOptions{GraphExpand: "TG-1", GraphExpansion: exp})
+	for _, want := range []string{`aria-expanded="true"`, `aria-label="Links of TG-1"`, "TG-0", "prerequisite of TG-1", `aria-current="true"`, "SELECTED", `href="#dependency-graph"`} {
+		if !strings.Contains(expanded, want) {
+			t.Errorf("expanded diagram missing %q", want)
+		}
+	}
+	if n := strings.Count(expanded, `href="/tickets/TG-2"`); n != 1 {
+		t.Errorf("selected ticket rendered %d times in the expanded diagram, want 1", n)
+	}
+	if !strings.Contains(expanded, "Partial links of TG-1") {
+		t.Errorf("partial expansion not labelled partial")
+	}
+
+	stale := render(TicketRenderOptions{GraphExpand: "TG-1", GraphExpandUnavailable: true})
+	if !strings.Contains(stale, "links of TG-1 could not be read") || strings.Contains(stale, "No further visible links") {
+		t.Errorf("failed expansion must read as stale, not as an empty plan")
+	}
+
+	// Focus moves to the new section heading after a swap; a failed read keeps focus on the control.
+	if !strings.Contains(collapsed, "h.focus()") || !strings.Contains(collapsed, "a.focus()") {
+		t.Errorf("graph script lacks focus management for swaps and failed reads")
+	}
+	if !strings.Contains(collapsed, `id="dependency-graph-h" tabindex="-1"`) {
+		t.Errorf("section heading is not a focus target")
+	}
+
+	// Pagination clears graph_expand so advancing to the next page works while a row is expanded,
+	// and expanding a neighbour keeps links to tickets already shown without duplicating their card.
+	gPage := &model.TicketGraph{
+		RootID:   "TG-2",
+		Complete: true,
+		Pagination: model.GraphPagination{
+			HasMore:    true,
+			NextCursor: "cur2",
+		},
+		Nodes: []model.GraphNode{
+			{ID: "TG-2", DisplayID: "TG-2", Title: "Current", Project: "alpha", Status: "open", IsRoot: true},
+			{ID: "TG-1", DisplayID: "TG-1", Title: "Prereq A", Project: "alpha", Status: "open"},
+			{ID: "TG-3", DisplayID: "TG-3", Title: "Prereq B", Project: "alpha", Status: "open"},
+		},
+		Edges: []model.GraphEdge{
+			{From: "TG-1", To: "TG-2", Attribution: model.GraphAttribution{State: "recorded", Actor: "alice"}},
+			{From: "TG-3", To: "TG-2", Attribution: model.GraphAttribution{State: "recorded", Actor: "alice"}},
+		},
+	}
+	expShared := &model.TicketGraph{
+		RootID:   "TG-1",
+		Complete: true,
+		Nodes: []model.GraphNode{
+			{ID: "TG-1", DisplayID: "TG-1", Title: "Prereq A", Project: "alpha", Status: "open", IsRoot: true},
+			{ID: "TG-3", DisplayID: "TG-3", Title: "Prereq B", Project: "alpha", Status: "open"},
+		},
+		Edges: []model.GraphEdge{
+			{From: "TG-3", To: "TG-1", Attribution: model.GraphAttribution{State: "recorded", Actor: "bob"}},
+		},
+	}
+	var sharedBuf bytes.Buffer
+	if err := r.RenderTicketDetail(&sharedBuf, root, nil, nil, nil, TicketRenderOptions{Graph: gPage, GraphExpand: "TG-1", GraphExpansion: expShared}); err != nil {
+		t.Fatalf("RenderTicketDetail shared: %v", err)
+	}
+	sharedHTML := sharedBuf.String()
+	if !strings.Contains(sharedHTML, `href="?graph_cursor=cur2#dependency-graph"`) {
+		t.Errorf("next-page link should clear graph_expand: %s", sharedHTML)
+	}
+	if !strings.Contains(sharedHTML, "TG-3 is prerequisite of TG-1 (recorded by bob)") {
+		t.Errorf("expanded row dropped link to already-shown ticket TG-3")
+	}
+	if strings.Contains(sharedHTML, "No further visible links") {
+		t.Errorf("expanded row falsely claimed no further visible links")
+	}
+	if n := strings.Count(sharedHTML, `href="/tickets/TG-3"`); n != 1 {
+		t.Errorf("already-shown ticket TG-3 rendered %d times, want 1", n)
+	}
+}

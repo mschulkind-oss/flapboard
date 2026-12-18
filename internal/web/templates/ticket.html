@@ -322,6 +322,101 @@
           </dl>
         </section>
 
+        {{with .GraphView}}
+        <section class="inspector-section inspector-graph" id="dependency-graph" aria-labelledby="dependency-graph-h">
+          <h3 class="inspector-h" id="dependency-graph-h" tabindex="-1">Dependency graph</h3>
+          {{if .Unavailable}}
+          <p class="graph-status graph-stale" role="alert">Stale: the dependency graph could not be read, so this is not an empty plan. The ticket above is current; the links are not. <a href="{{.RefreshHref}}" class="graph-refresh">Refresh graph</a></p>
+          {{else}}
+          <p class="graph-status" role="status">{{.Status}}{{if .Reasons}} ({{range $i, $r := .Reasons}}{{if $i}}, {{end}}{{$r}}{{end}}){{end}}.</p>
+          {{if .ExpandMissing}}<p class="graph-status graph-stale" role="alert">That ticket is not a direct link of this ticket, so its links are not shown. <a href="{{.CollapseHref}}" class="graph-expand">Show this ticket's direct links</a></p>{{end}}
+          {{if .Empty}}<p class="graph-empty">No visible prerequisites or dependents.</p>{{end}}
+          {{if .HasMore}}<p class="graph-more">More links exist. <a href="{{.NextHref}}" class="graph-next">Show the next links</a></p>{{end}}
+          <div class="graph-diagram">
+            <div class="graph-col" aria-labelledby="graph-up-h">
+              <h4 class="graph-h" id="graph-up-h">Prerequisites</h4>
+              {{range .Prereqs}}
+              <details class="graph-group" open>
+                <summary>@{{.Project}} ({{len .Rows}})</summary>
+                <ul class="graph-list" aria-label="Prerequisites in {{.Project}}">
+                  {{range .Rows}}{{template "graphRow" .}}{{end}}
+                </ul>
+              </details>
+              {{else}}<p class="graph-none muted">None visible.</p>{{end}}
+            </div>
+            <div class="graph-col graph-col-root" aria-label="Selected ticket">
+              <ul class="graph-list">
+                <li class="graph-item graph-root" aria-current="true">
+                  <a href="{{.Root.Href}}" class="code-col">{{.Root.DisplayID}}</a>
+                  <span class="title-cell" title="{{.Root.Title}}">{{.Root.Title}}</span>
+                  <span class="pill {{statusClass .Root.Status}}">{{.Root.StatusLabel}}</span>
+                  <span class="graph-owner">owner @{{.Root.Project}}</span>
+                  {{if .Root.Active}}<span class="graph-flag">ACTIVE</span>{{end}}
+                  {{if .Root.HasRequest}}<span class="graph-flag">HUMAN REQUEST</span>{{end}}
+                  {{if .Root.Declined}}<span class="graph-flag">DECLINED</span>{{end}}
+                  <span class="graph-fulfil">{{.Root.Fulfillment}}</span>
+                  <span class="graph-flag">SELECTED</span>
+                </li>
+              </ul>
+            </div>
+            <div class="graph-col" aria-labelledby="graph-down-h">
+              <h4 class="graph-h" id="graph-down-h">Dependents</h4>
+              {{range .Dependents}}
+              <details class="graph-group" open>
+                <summary>@{{.Project}} ({{len .Rows}})</summary>
+                <ul class="graph-list" aria-label="Dependents in {{.Project}}">
+                  {{range .Rows}}{{template "graphRow" .}}{{end}}
+                </ul>
+              </details>
+              {{else}}<p class="graph-none muted">None visible.</p>{{end}}
+            </div>
+          </div>
+          {{if .Declined}}<h4 class="graph-h">Declined paths</h4><ul class="graph-list" aria-label="Declined prerequisites">{{range .Declined}}<li class="graph-item graph-declined"><a href="{{.Href}}" class="code-col">{{.DisplayID}}</a> <span class="graph-attr">depth {{.Depth}}</span> <span class="graph-flag">DECLINED</span> <span class="graph-attr">{{.Title}}</span></li>{{end}}</ul>{{end}}
+          {{if .Links}}<h4 class="graph-h">Links between shown tickets</h4><ul class="graph-issues" aria-label="Links between shown tickets">{{range .Links}}<li>{{.}}</li>{{end}}</ul>{{end}}
+          {{if .Issues}}<ul class="graph-issues" aria-label="Graph issues">{{range .Issues}}<li>{{.}}</li>{{end}}</ul>{{end}}
+          {{end}}
+          <script>
+          // Graph controls (next page, refresh, one-level expand) swap only this section, keep the last
+          // visible diagram when a read fails, and move focus to a stable target (TG-10).
+          document.addEventListener('click', function (ev) {
+            var a = ev.target.closest && ev.target.closest('#dependency-graph a.graph-next, #dependency-graph a.graph-refresh, #dependency-graph a.graph-expand');
+            if (!a || !window.fetch || !window.DOMParser) return;
+            ev.preventDefault();
+            var href = a.getAttribute('href');
+            fetch(href, { credentials: 'same-origin', headers: { 'Accept': 'text/html' } }).then(function (r) {
+              if (!r.ok) throw new Error('status ' + r.status);
+              return r.text();
+            }).then(function (html) {
+              var next = new DOMParser().parseFromString(html, 'text/html').getElementById('dependency-graph');
+              if (!next || next.querySelector(':scope > .graph-stale')) throw new Error('stale');
+              var cur = document.getElementById('dependency-graph');
+              if (!cur) throw new Error('missing');
+              cur.replaceWith(next);
+              history.replaceState(null, '', href);
+              var h = next.querySelector('#dependency-graph-h');
+              if (h) h.focus();
+            }).catch(function () {
+              var cur = document.getElementById('dependency-graph');
+              if (!cur) return;
+              if (!cur.querySelector('.graph-retained')) {
+                var note = document.createElement('p');
+                note.className = 'graph-status graph-stale graph-retained';
+                note.setAttribute('role', 'alert');
+                note.appendChild(document.createTextNode('Stale: the last visible dependency graph is kept because the read failed. '));
+                var r = document.createElement('a');
+                r.href = href;
+                r.className = 'graph-refresh';
+                r.textContent = 'Refresh graph';
+                note.appendChild(r);
+                var h = cur.querySelector('h3');
+                if (h) h.insertAdjacentElement('afterend', note); else cur.prepend(note);
+              }
+              if (a.isConnected) a.focus();
+            });
+          });
+          </script>
+        </section>
+        {{end}}
         {{if or .FromSurvey .DependsOnRefs .BlocksRefs .SurveyFollowups .ContextItems .ProjectInfo}}
         <section class="inspector-section inspector-rel" aria-label="Relationships and context">
           <h3 class="inspector-h">Relationships &amp; Context</h3>
@@ -1093,3 +1188,25 @@
   {{end}}
 </article>
 {{end}}
+{{define "graphRow"}}<li class="graph-item{{if .Declined}} graph-declined{{end}}{{if .Active}} graph-active{{end}}{{if .HasRequest}} graph-request{{end}}">
+                    <a href="{{.Href}}" class="code-col">{{.DisplayID}}</a>
+                    <span class="title-cell" title="{{.Title}}">{{.Title}}</span>
+                    <span class="pill {{statusClass .Status}}">{{.StatusLabel}}</span>
+                    <span class="graph-owner">owner @{{.Project}}</span>
+                    {{if .Active}}<span class="graph-flag">ACTIVE</span>{{end}}
+                    {{if .HasRequest}}<span class="graph-flag">HUMAN REQUEST</span>{{end}}
+                    {{if .Declined}}<span class="graph-flag">DECLINED</span>{{end}}
+                    {{if .Cycle}}<span class="graph-flag">ALSO A DEPENDENT</span>{{end}}
+                    {{if .Via}}<span class="graph-attr">{{.Via}}</span>{{end}}
+                    <span class="graph-fulfil">{{.Fulfillment}}</span>
+                    <span class="graph-attr">Attribution: {{.Attribution}}</span>
+                    {{if .ExpandHref}}<a href="{{.ExpandHref}}" class="graph-expand" aria-expanded="{{if .Expanded}}true{{else}}false{{end}}">{{if .Expanded}}Hide links{{else}}Show links{{end}}<span class="visually-hidden"> for {{.DisplayID}}</span></a>{{end}}
+                    {{if .Expanded}}
+                      {{if .SubStale}}<p class="graph-status graph-stale" role="alert">Stale: the links of {{.DisplayID}} could not be read, so this is not an empty plan. <a href="{{.RetryHref}}" class="graph-expand">Retry</a></p>{{else}}
+                      {{if .SubPartial}}<p class="graph-status" role="status">Partial links of {{.DisplayID}}{{range $i, $r := .SubReasons}}{{if $i}}, {{else}} ({{end}}{{$r}}{{end}}{{if .SubReasons}}){{end}}; more may exist.</p>{{end}}
+                      {{if .Sub}}<ul class="graph-list graph-sub" aria-label="Links of {{.DisplayID}}">{{range .Sub}}{{template "graphRow" .}}{{end}}</ul>{{end}}
+                      {{if .SubLinks}}<ul class="graph-issues graph-sub-links" aria-label="Links of {{.DisplayID}} to shown tickets">{{range .SubLinks}}<li>{{.}}</li>{{end}}</ul>{{end}}
+                      {{if and (not .Sub) (not .SubLinks) (not .SubPartial)}}<p class="graph-none muted">No further visible links of {{.DisplayID}}.</p>{{end}}
+                      {{end}}
+                    {{end}}
+                  </li>{{end}}

@@ -4119,3 +4119,39 @@ a.project-ref:hover, a.project-ref:focus-visible { text-decoration: underline; }
 .outbox-table .outbox-actions { display: flex; flex-wrap: wrap; gap: .3rem; }
 .outbox-table .outbox-edit-details summary { cursor: pointer; }
 .outbox-table .outbox-preview { max-width: 72ch; white-space: pre-wrap; }
+
+/* Ticket dependency diagram (TG-10): one structure serves as diagram and accessible list. */
+.inspector-graph .graph-diagram { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+.inspector-graph .graph-col { min-width: 0; overflow-wrap: anywhere; }
+.inspector-graph .graph-col-root { border-left: 3px solid currentColor; padding-left: 0.5rem; }
+.inspector-graph .graph-h { margin: 0.4rem 0 0.2rem; }
+.inspector-graph .graph-group > summary { cursor: pointer; font-weight: 600; }
+.inspector-graph .graph-item { display: flex; flex-wrap: wrap; gap: 0.3rem 0.5rem; align-items: baseline; }
+.inspector-graph .graph-item .title-cell { flex: 1 1 8rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inspector-graph .graph-root { font-weight: 700; outline: 2px solid currentColor; outline-offset: 2px; }
+.inspector-graph .graph-declined { text-decoration: line-through; }
+.inspector-graph .graph-flag { font-size: 0.75em; border: 1px solid currentColor; border-radius: 3px; padding: 0 0.25em; }
+.inspector-graph .graph-attr, .inspector-graph .graph-owner, .inspector-graph .graph-fulfil { font-size: 0.85em; }
+.inspector-graph .graph-stale { border-left: 3px solid currentColor; padding-left: 0.5rem; }
+
+/* Ticket dependency diagram (TG-10): links and expansion controls, and screen-reader-only text. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.inspector-graph .graph-expand {
+  text-decoration: underline;
+  margin-left: 0.4em;
+}
+.inspector-graph .graph-sub {
+  margin-left: 1em;
+  padding-left: 0.5em;
+  border-left: 1px dashed currentColor;
+}

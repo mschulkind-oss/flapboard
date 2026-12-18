@@ -3011,6 +3011,39 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	dependsOnRefs = slices.DeleteFunc(dependsOnRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
 	blocksRefs = slices.DeleteFunc(blocksRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
+	// The diagram uses the same policy-filtered read as GET /v1/tickets/{id}/graph (TG-D11).
+	graphCursor := r.URL.Query().Get("graph_cursor")
+	if graphCursor != "" {
+		if canon, _, _, perr := model.ParseTicketID(graphCursor); perr != nil || canon != graphCursor {
+			graphCursor = ""
+		}
+	}
+	graph, graphErr := buildTicketGraph(gate, t.ID, "both", graphMaxLimit, graphCursor)
+	if graphErr != nil {
+		s.warnSidebar("dependency graph", graphErr)
+	}
+	var graphPtr *model.TicketGraph
+	if graphErr == nil {
+		graphPtr = &graph
+	}
+	// One-level expansion of a direct neighbour (TG-10): its own links are read through the same gate.
+	graphExpand := r.URL.Query().Get("graph_expand")
+	if graphExpand != "" {
+		if canon, _, _, perr := model.ParseTicketID(graphExpand); perr != nil || canon != graphExpand {
+			graphExpand = ""
+		}
+	}
+	var expansion *model.TicketGraph
+	expandUnavailable := false
+	if graphExpand != "" && graphErr == nil && graphExpand != t.ID {
+		exp, expErr := buildTicketGraph(gate, graphExpand, "both", graphMaxLimit, "")
+		if expErr != nil {
+			expandUnavailable = true
+			s.warnSidebar("dependency graph expansion", expErr)
+		} else {
+			expansion = &exp
+		}
+	}
 	dbCountsDur := time.Since(tCounts)
 
 	var dbFlowDur time.Duration
@@ -3039,6 +3072,12 @@ func (s *Server) handleWebTicket(w http.ResponseWriter, r *http.Request) {
 		FromSurvey:              fromSurvey,
 		DependsOnRefs:           dependsOnRefs,
 		BlocksRefs:              blocksRefs,
+		Graph:                   graphPtr,
+		GraphUnavailable:        graphErr != nil,
+		GraphCursor:             graphCursor,
+		GraphExpand:             graphExpand,
+		GraphExpansion:          expansion,
+		GraphExpandUnavailable:  expandUnavailable,
 		GitHubStatus:            &ghStatus,
 		HumanAuthenticated:      s.hasAdminHumanSession(r),
 		HumanAuthOrigin:         requestOrigin(r),

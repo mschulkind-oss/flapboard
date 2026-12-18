@@ -799,6 +799,12 @@ type TicketRenderOptions struct {
 	FromSurvey              *model.Ticket
 	DependsOnRefs           []model.DependencyRef
 	BlocksRefs              []model.DependencyRef
+	Graph                   *model.TicketGraph
+	GraphUnavailable        bool
+	GraphCursor             string
+	GraphExpand             string
+	GraphExpansion          *model.TicketGraph
+	GraphExpandUnavailable  bool
 	GitHubStatus            *githubsync.GitHubStatus
 	HumanAuthenticated      bool
 	HumanAuthOrigin         string
@@ -828,6 +834,7 @@ type TicketPageData struct {
 	FromSurvey              *FromSurveyRef
 	DependsOnRefs           []model.DependencyRef
 	BlocksRefs              []model.DependencyRef
+	GraphView               *TicketGraphView
 	CommentCount            int
 	CommentTree             []*RenderedCommentNode
 	GitHubStatus            *githubsync.GitHubStatus
@@ -1353,6 +1360,7 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		FromSurvey:              fromSurvey,
 		DependsOnRefs:           opts.DependsOnRefs,
 		BlocksRefs:              opts.BlocksRefs,
+		GraphView:               buildTicketGraphView(t, opts.Graph, opts.GraphUnavailable, opts.GraphCursor, opts.GraphExpand, opts.GraphExpansion, opts.GraphExpandUnavailable),
 		CommentCount:            len(comments),
 		CommentTree:             buildRendered(model.BuildCommentTree(comments)),
 		GitHubStatus:            opts.GitHubStatus,
@@ -1695,4 +1703,330 @@ func renderHumanAuthBadge(sb SidebarData) template.HTML {
 		`<details class="human-auth-badge human-unverified"><summary class="human-auth-summary" title="Human approval locked — click for unlock command">Allegedly a Bot (unverified)</summary><div class="human-auth-hint"><p>Human approvals require a host-signed session cookie. Run on the host:</p><code>%s</code></div></details>`,
 		escapedCmd,
 	))
+}
+
+// TicketGraphRow is one ticket in the ticket page's dependency diagram and linked list. Every
+// fact comes from the same model.TicketGraph the agent API returns; nothing is inferred.
+type TicketGraphRow struct {
+	ID          string
+	DisplayID   string
+	Href        string
+	Title       string
+	Project     string
+	Status      string
+	StatusLabel string
+	Fulfillment string
+	Attribution string
+	Via         string
+	Active      bool
+	Declined    bool
+	HasRequest  bool
+	Current     bool
+	Cycle       bool
+	Depth       int
+	ExpandHref  string
+	RetryHref   string
+	Expanded    bool
+	SubStale    bool
+	SubPartial  bool
+	SubReasons  []string
+	Sub         []TicketGraphRow
+	SubLinks    []string
+}
+
+// TicketGraphGroup is one project's contribution in one direction. Groups expand and collapse.
+type TicketGraphGroup struct {
+	Project string
+	Rows    []TicketGraphRow
+}
+
+// TicketGraphView is the template model for the ticket page dependency diagram (TG-D11).
+type TicketGraphView struct {
+	Unavailable   bool
+	Stale         bool
+	Root          TicketGraphRow
+	Prereqs       []TicketGraphGroup
+	Dependents    []TicketGraphGroup
+	Declined      []TicketGraphRow
+	Links         []string
+	Issues        []string
+	Complete      bool
+	Empty         bool
+	Status        string
+	Reasons       []string
+	HasMore       bool
+	NextHref      string
+	RefreshHref   string
+	ExpandID      string
+	ExpandFound   bool
+	ExpandMissing bool
+	CollapseHref  string
+}
+
+// graphHref builds the diagram's own state link: the page cursor and the one expanded row.
+func graphHref(cursor, expand string) string {
+	q := url.Values{}
+	if cursor != "" {
+		q.Set("graph_cursor", cursor)
+	}
+	if expand != "" {
+		q.Set("graph_expand", expand)
+	}
+	if len(q) == 0 {
+		return "#dependency-graph"
+	}
+	return "?" + q.Encode() + "#dependency-graph"
+}
+
+func graphStatusLabel(s string) string {
+	return strings.ReplaceAll(s, "_", " ")
+}
+
+func graphAttributionText(a model.GraphAttribution) string {
+	if a.State != "recorded" {
+		return a.State
+	}
+	out := "recorded"
+	if a.Actor != "" {
+		out += " by " + a.Actor
+	}
+	if a.Project != "" {
+		out += " in " + a.Project
+	}
+	if a.DeclaredAt != nil {
+		out += " at " + a.DeclaredAt.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+func graphRowFor(n model.GraphNode, ok bool, id string) TicketGraphRow {
+	if !ok {
+		return TicketGraphRow{ID: id, DisplayID: id, Href: "/tickets/" + url.PathEscape(id), Title: "(not in this read)"}
+	}
+	return TicketGraphRow{
+		ID:          n.ID,
+		DisplayID:   n.DisplayID,
+		Href:        "/tickets/" + url.PathEscape(n.ID),
+		Title:       n.Title,
+		Project:     n.Project,
+		Status:      n.Status,
+		StatusLabel: graphStatusLabel(n.Status),
+		Fulfillment: n.Fulfillment,
+		Active:      n.Status == "in_progress",
+		Declined:    n.Fulfillment == model.FulfillmentDeclined,
+		HasRequest:  n.Request != nil,
+		Current:     n.IsRoot,
+	}
+}
+
+// buildTicketGraphView converts a policy-filtered graph read into the ticket page model. A nil
+// graph with unavailable set keeps the ticket context and marks the diagram stale for refresh.
+// expansion is the one-level read of expandID (a direct neighbour); each ticket appears once.
+func buildTicketGraphView(root model.Ticket, g *model.TicketGraph, unavailable bool, cursor, expandID string, expansion *model.TicketGraph, expandUnavailable bool) *TicketGraphView {
+	refresh := graphHref(cursor, expandID)
+	if g == nil || unavailable {
+		return &TicketGraphView{
+			Unavailable: true,
+			Stale:       true,
+			Root:        TicketGraphRow{ID: root.ID, DisplayID: root.DisplayID(), Href: "/tickets/" + url.PathEscape(root.ID), Title: root.Title, Project: root.Project, Status: root.Status, StatusLabel: graphStatusLabel(root.Status), Current: true},
+			RefreshHref: refresh,
+		}
+	}
+	byID := map[string]model.GraphNode{}
+	for _, n := range g.Nodes {
+		byID[n.ID] = n
+	}
+	v := &TicketGraphView{
+		Complete:     g.Complete,
+		Reasons:      g.IncompleteReasons,
+		HasMore:      g.Pagination.HasMore,
+		RefreshHref:  refresh,
+		ExpandID:     expandID,
+		CollapseHref: graphHref(cursor, ""),
+	}
+	if rn, ok := byID[g.RootID]; ok {
+		v.Root = graphRowFor(rn, true, g.RootID)
+	} else {
+		v.Root = graphRowFor(model.GraphNode{ID: root.ID, DisplayID: root.DisplayID(), Title: root.Title, Project: root.Project, Status: root.Status, Fulfillment: model.DependencyFulfillment(root), IsRoot: true}, true, root.ID)
+	}
+	v.Root.Href = "/tickets/" + url.PathEscape(root.ID)
+	if g.Pagination.HasMore && g.Pagination.NextCursor != "" {
+		// Advancing to another page clears graph_expand so pagination never fails when the
+		// previously expanded row is absent from the next page.
+		v.NextHref = graphHref(g.Pagination.NextCursor, "")
+	}
+	upIDs, downIDs := map[string]bool{}, map[string]bool{}
+	for _, e := range g.Edges {
+		if e.To == g.RootID && e.From != g.RootID {
+			upIDs[e.From] = true
+		}
+		if e.From == g.RootID && e.To != g.RootID {
+			downIDs[e.To] = true
+		}
+	}
+	// seen holds every ticket already rendered anywhere in the diagram, so a shared ticket appears once.
+	seen := map[string]bool{g.RootID: true}
+	upGroups := map[string]*TicketGraphGroup{}
+	downGroups := map[string]*TicketGraphGroup{}
+	add := func(groups map[string]*TicketGraphGroup, id string, attr model.GraphAttribution) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		n, ok := byID[id]
+		row := graphRowFor(n, ok, id)
+		row.Attribution = graphAttributionText(attr)
+		row.Cycle = upIDs[id] && downIDs[id]
+		grp := groups[row.Project]
+		if grp == nil {
+			grp = &TicketGraphGroup{Project: row.Project}
+			groups[row.Project] = grp
+		}
+		grp.Rows = append(grp.Rows, row)
+	}
+	for _, e := range g.Edges {
+		switch {
+		case e.From == g.RootID && e.To == g.RootID:
+			v.Links = append(v.Links, fmt.Sprintf("%s links to itself (%s)", root.DisplayID(), graphAttributionText(e.Attribution)))
+		case e.To == g.RootID:
+			add(upGroups, e.From, e.Attribution)
+		case e.From == g.RootID:
+			add(downGroups, e.To, e.Attribution)
+		default:
+			v.Links = append(v.Links, fmt.Sprintf("%s blocks %s (%s)", e.From, e.To, graphAttributionText(e.Attribution)))
+		}
+	}
+	for id := range upIDs {
+		if downIDs[id] {
+			v.Links = append(v.Links, fmt.Sprintf("%s is both a prerequisite and a dependent of %s (legacy cycle; shown once as a prerequisite)", id, root.DisplayID()))
+		}
+	}
+	sort.Strings(v.Links)
+	v.Prereqs = sortedGraphGroups(upGroups)
+	v.Dependents = sortedGraphGroups(downGroups)
+	for _, d := range g.DeclinedPrerequisites {
+		if seen[d.ID] {
+			continue
+		}
+		seen[d.ID] = true
+		n, ok := byID[d.ID]
+		row := graphRowFor(n, ok, d.ID)
+		row.Declined = true
+		row.Depth = d.Depth
+		v.Declined = append(v.Declined, row)
+	}
+	for _, is := range g.Issues {
+		v.Issues = append(v.Issues, fmt.Sprintf("%s: %s -> %s", is.Kind, is.From, is.To))
+	}
+	v.Empty = g.Complete && len(v.Prereqs) == 0 && len(v.Dependents) == 0
+	v.Status = "Complete view of visible links"
+	if !g.Complete {
+		v.Status = "Partial view of visible links; this is not a whole-plan result"
+	}
+	// A requested expansion that is not a direct link is reported without echoing its ID (it may be hidden).
+	v.ExpandMissing = expandID != "" && !expandFoundIn(v, expandID)
+	// Every row offers its own one-level toggle; only the requested row expands.
+	for _, groups := range [][]TicketGraphGroup{v.Prereqs, v.Dependents} {
+		for gi := range groups {
+			for ri := range groups[gi].Rows {
+				row := &groups[gi].Rows[ri]
+				row.ExpandHref = graphHref(cursor, row.ID)
+				if row.ID != expandID {
+					continue
+				}
+				v.ExpandFound = true
+				row.Expanded = true
+				row.ExpandHref = graphHref(cursor, "")
+				row.RetryHref = graphHref(cursor, row.ID)
+				if expandUnavailable || expansion == nil {
+					row.SubStale = true
+					continue
+				}
+				row.SubPartial = !expansion.Complete
+				row.SubReasons = expansion.IncompleteReasons
+				row.Sub, row.SubLinks = expansionRows(expansion, row.ID, root, seen)
+			}
+		}
+	}
+	return v
+}
+
+// expansionRows lists the one-level links of an expanded neighbour. Tickets already rendered in the
+// diagram are not duplicated as cards; their relationship, direction and attribution are returned in
+// links so the expanded row still shows them.
+func expansionRows(exp *model.TicketGraph, expandID string, root model.Ticket, seen map[string]bool) ([]TicketGraphRow, []string) {
+	byID := map[string]model.GraphNode{}
+	for _, n := range exp.Nodes {
+		byID[n.ID] = n
+	}
+	via := map[string]model.GraphAttribution{}
+	viaDir := map[string]string{}
+	for _, e := range exp.Edges {
+		// An edge From->To means From is a prerequisite of To.
+		var other, dir string
+		switch {
+		case e.To == expandID && e.From != expandID:
+			other, dir = e.From, "prerequisite of "
+		case e.From == expandID && e.To != expandID:
+			other, dir = e.To, "dependent of "
+		default:
+			continue
+		}
+		via[other] = e.Attribution
+		viaDir[other] = dir + displayFor(byID, expandID)
+	}
+	var rows []TicketGraphRow
+	var links []string
+	ids := make([]string, 0, len(via))
+	for id := range via {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if id == root.ID {
+			continue
+		}
+		if seen[id] {
+			links = append(links, fmt.Sprintf("%s is %s (%s)", displayFor(byID, id), viaDir[id], graphAttributionText(via[id])))
+			continue
+		}
+		seen[id] = true
+		n, ok := byID[id]
+		row := graphRowFor(n, ok, id)
+		row.Attribution = graphAttributionText(via[id])
+		row.Via = viaDir[id]
+		rows = append(rows, row)
+	}
+	return rows, links
+}
+
+func displayFor(byID map[string]model.GraphNode, id string) string {
+	if n, ok := byID[id]; ok && n.DisplayID != "" {
+		return n.DisplayID
+	}
+	return id
+}
+
+func sortedGraphGroups(m map[string]*TicketGraphGroup) []TicketGraphGroup {
+	out := make([]TicketGraphGroup, 0, len(m))
+	for _, grp := range m {
+		sort.Slice(grp.Rows, func(i, j int) bool { return grp.Rows[i].DisplayID < grp.Rows[j].DisplayID })
+		out = append(out, *grp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Project < out[j].Project })
+	return out
+}
+
+// expandFoundIn reports whether id is a row in one of the diagram's direct-link groups.
+func expandFoundIn(v *TicketGraphView, id string) bool {
+	for _, groups := range [][]TicketGraphGroup{v.Prereqs, v.Dependents} {
+		for _, grp := range groups {
+			for _, row := range grp.Rows {
+				if row.ID == id {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

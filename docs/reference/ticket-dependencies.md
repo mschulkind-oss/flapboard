@@ -133,6 +133,16 @@ The text output of `flapboard graph` prints the root, `Scope: visible_only`, `Co
 
 Version skew: a plain `404` with no error code from the graph route means the hub predates TG-D11. The CLI reports `GET /v1/tickets/<id>/graph returned 404 (client/server version skew): upgrade the flapboard hub server ...`. It does not fall back to `watchers`, `depends_on` or the ticket route. An error body with an error code is returned unchanged.
 
+## Ticket page diagram (TG-10)
+
+`GET /tickets/{id}` embeds a dependency diagram built from the same policy-filtered `buildTicketGraph` read as `GET /v1/tickets/{id}/graph`, with `direction=both`. Each project group expands and collapses (`<details>`), and that one structure is also the accessible linked list, so the diagram and list cannot disagree. Rows show ticket, owner project, actual status, fulfillment, and `Attribution:` (`recorded` with the readable actor and project, `unknown`, or `withheld`). Active (`in_progress`), declined, and human-request rows carry text flags, not only color.
+
+- Each ticket appears once on the page: a shared or declined ticket is listed in its project group and not repeated under `Declined paths`. A legacy cycle is flagged `ALSO A DEPENDENT` on that one entry.
+- `Show links` expands one level of a direct link in place (`?graph_expand=<canonical ID>`). The selected ticket stays marked `SELECTED`. A hidden or non-adjacent `graph_expand` is reported without echoing its ID.
+- Continue a paginated graph with `?graph_cursor=<canonical ID>` (the `next_cursor` of the previous page). A malformed cursor falls back to the first page.
+- A failed graph read renders a stale notice and a refresh link, never an empty plan; the ticket context stays visible.
+- A partial read says `Partial view`; a complete empty read says `No visible prerequisites or dependents`.
+
 ## Fulfillment (TG-D12)
 
 Every ticket has one of five fulfillment states, derived from its status and, for a `resolved` human request, its `latest_outcome`:
