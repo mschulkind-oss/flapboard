@@ -1,29 +1,24 @@
 ---
-status: draft
-stage: DESIGN
-next: "Rule OQ-PX1 and OQ-PX2. The pack test change and the proxy principal both wait on them."
-design-audit:
-  content-sha256: "36de789114a8853b23c8ac4013b7ec8342f8c81daffb13e8205c205617d710e4"
-  open-oqs:
-    - OQ-PX1
-    - OQ-PX2
+status: accepted
+stage: DECIDED
+next: "Build kind: proxy tokens that take caller identity from X-Caller-Project, the loophole's injected headers, the pack test change, and the migration section."
 ---
 
-# Per-token trusted proxy scope for a single host proxy token
+# Per-token proxy identity for a single host proxy token
 
-**Status:** 2026-12-18. Nothing built. Evidence verified at `ea896b7`.
+**Status:** 2026-12-18. Decided, nothing built. Evidence verified at `ea896b7`.
 
-> **In short.** An operator request asks for one host-held bearer token that the `yolo-jail` proxy uses for every workspace. The proxy would inject `X-Scope-Project` and `X-Actor` from the workspace name. The hub would trust those headers for that token only, and derive the policy principal `project:<slug>` from them. Two parts of that request collide with recorded decisions, so they need the owner's ruling before anything is built.
+> **In short.** One host-held bearer token, marked `kind: proxy` in `config.yaml`, lets the `yolo-jail` proxy tell the hub which workspace a request comes from. The proxy injects `X-Caller-Project` and `X-Actor` from the workspace name. The hub turns that into the policy principal `project:<slug>`. It does not confine the request: a jailed agent keeps the cross-workspace reach it has today, and the policy engine is where any narrowing happens.
 
-**Why it matters.** The [per-project auth migration](../reference/per-project-auth-migration.md#6-open-decisions-for-the-owner) (open decision 4) has no way to give each `yolo-jail` workspace its own token. The pack's loophole has one user-scope `token_file`. Without per-workspace identity, every jailed agent reaches the hub as `hub:default`.
+**Why it matters.** The [per-project auth migration](../reference/per-project-auth-migration.md#6-open-decisions-for-the-owner) (open decision 4) has no way to give each `yolo-jail` workspace its own identity. The pack's loophole has one user-scope `token_file`, so every jailed agent reaches the hub as `hub:default`. Policy rules cannot tell one workspace from another.
 
-**The shape.** Add `kind: proxy` to `config.yaml` `tokens:` entries. A request on a proxy token must carry a valid `X-Scope-Project`. That header sets the principal and the scope for the request, and the request fails closed without it. Other tokens keep today's behavior. The pack's `loopholes/flapboard/loophole.toml` gains `[http_proxy.inject_headers]`.
+**The shape.** Add `kind: proxy` to `config.yaml` `tokens:` entries. A request on a proxy token must carry a valid `X-Caller-Project`, which sets the principal. Without it, the request is refused. `X-Scope-Project` keeps its existing meaning: hard confinement, read only under `flapboard serve --trust-actor-header`. Other tokens keep today's behavior. The pack's `loopholes/flapboard/loophole.toml` gains `[http_proxy.inject_headers]`.
 
-**Cost.** One token kind in `internal/config` and `internal/policy`, one scope branch in `internal/server`, one manifest table, tests, and a section in the migration reference. It also changes the pack test's recorded "unrestricted" rule, depending on [OQ-PX1](#OQ-PX1).
+**Cost.** One token kind in `internal/config` and `internal/policy`, one identity branch in `internal/server`, one manifest table, a changed assertion in `pack_test.go`, tests, and a section in the migration reference.
 
-**Start at [§2](#2-where-the-request-collides-with-recorded-decisions)**: the two collisions that block the build.
+**Start at [§3](#3-the-design)** for what the build does.
 
-**Needs your ruling:** [OQ-PX1](#OQ-PX1), [OQ-PX2](#OQ-PX2).
+**Settled by owner rulings:** [OQ-PX1](#OQ-PX1), [OQ-PX2](#OQ-PX2).
 
 **Reads with:** [`founding.md`](./founding.md) (trusted-proxy seam under `--trust-actor-header`), [`policy-and-external-lifecycle.md`](./policy-and-external-lifecycle.md) (human-gated actions and `D-PE7` bindings), [`policy-bindings.md`](../reference/policy-bindings.md) (binding identity), [`per-project-auth-migration.md`](../reference/per-project-auth-migration.md) (per-project token rollout).
 
@@ -33,106 +28,114 @@ design-audit:
 
 Each fact below was read at `ea896b7`.
 
-- **Trusted headers are global.** `flapboard serve --trust-actor-header` (`internal/cli/cli.go`) trusts `X-Actor` and `X-Scope-Project` for every request. `validateTrustActorBindAddrs` refuses any non-loopback bind address when the flag is set. In `internal/server/server.go`, `Server.scopeProject` and the token scope check read `X-Scope-Project` only when `s.opts.TrustActorHeader` is true. [`founding.md` §5](./founding.md#5-the-design) describes this seam: a loopback-bound hub behind a gateway, with `404` on cross-project access when the header is present.
-- **Token kinds.** `config.TokenEntry` (`internal/config/config.go`) has a free-form `Kind` string. `policy.principalFromToken` (`internal/policy/policy.go`) maps `poller` and `bridge` to their own principal kinds, and `jail` is mapped there too. No other value has meaning. Config load does not validate the token `kind` value, so an older daemon accepts `kind: proxy` and ignores it.
-- **Scoped tokens.** A token with `project` or `projects` is confined to those projects (`403 project_out_of_scope` on a filter outside them). `allow_cross_project_file: true` lets such a token file new tickets into other projects, sidings, or `inbox`, while every other route stays bound.
-- **The loophole manifest.** `loopholes/flapboard/loophole.toml` defines `[http_proxy]` with `listen = "127.0.0.1:8311"`, `caller_token = true`, and `[http_proxy.client_env]`. It has no injected headers.
-- **The pack test forbids injected scope.** `TestFlapboardLoopholeTOML` in `pack_test.go` fails when the manifest contains `x-scope-project` anywhere (lines 76–78, "must NOT inject X-Scope-Project"). It also fails when `[http_proxy]` defines `headers` or `inject_headers` keys, with the message "cross-workspace ticketing must stay unrestricted" (lines 136–141). Commit `2bed8c7` (2026-12-10) added this test along with the manifest.
-- **Human gates.** [`policy-and-external-lifecycle.md` §2](./policy-and-external-lifecycle.md#2-host-only-human-authentication) states that no bearer token or `X-Scope-Project` may ever authorize a human-gated action. Those routes return `403 human_approval_required`.
-- **Binding identity.** [`policy-bindings.md`](../reference/policy-bindings.md#configuration) states that bindings are approved by a host operator editing `config.yaml` or by an approved policy proposal. It also says "Nothing is inferred from Git, working directories, or `X-Actor`." This comes from designer decision `D-PE7`, which the owner may overturn.
+- **Trusted headers are global.** `flapboard serve --trust-actor-header` (`internal/cli/cli.go`) trusts `X-Actor` and `X-Scope-Project` for every request. `validateTrustActorBindAddrs` refuses any non-loopback bind address when the flag is set. In `internal/server/server.go`, `Server.scopeProject` and `Server.enforceTokenScope` read `X-Scope-Project` only when `s.opts.TrustActorHeader` is true. [`founding.md` §5](./founding.md#5-the-design) describes this seam: a loopback-bound hub behind a gateway, with `404` on cross-project access when the header is present.
+- **Token kinds.** `config.TokenEntry` (`internal/config/config.go`) has a free-form `Kind` string. `policy.principalFromToken` (`internal/policy/policy.go`) maps `poller`, `bridge` and `jail` to their own principal kinds. No other value has meaning. Config load does not validate the `kind` value, so an older daemon accepts `kind: proxy` and ignores it.
+- **Scoped tokens.** `requireAuth` runs `enforceTokenScope` only for a token with `project`, `projects`, or `bindings`. Its bound list is `project` and `projects` plus the project of each binding. The middleware refuses a `project` or `for` query filter outside the bound list, and under `--trust-actor-header` a trusted `X-Scope-Project` outside it (`403 project_out_of_scope`). It also checks `X-Actor`:
+  - On a token with `bindings`, an `X-Actor` naming the token's own `participant:<name>`, or its own `jail:<jail>`, is accepted as informational. An omitted `X-Actor` becomes `participant:<name>`, even when only one project is bound. Any other value must name a bound project.
+  - On other bound tokens, `X-Actor` must name a bound project. An omitted `X-Actor` becomes `project:<bound>/agent` only when exactly one project is bound.
 
-## 2. Where the request collides with recorded decisions
+  The effective scope is the trusted `X-Scope-Project` when `--trust-actor-header` is set and that header names a bound project. Otherwise it falls back to the single bound project when exactly one is bound.
 
-### 2.1 Cross-workspace ticketing
+  The middleware does not inspect write targets or addressed items; route handlers do. `enforceCreateScope` refuses a filing target outside the bound list with `403` unless `allow_cross_project_file: true` is set. `checkTicketInScope` hands an effective single-project scope to the handler without looking the ticket up, so a scoped lookup of another project's ticket can return `404`. Only without an effective scope does it look the ticket up and refuse one outside the bound list with `403`.
 
-The request asks the proxy to inject `X-Scope-Project = "{workspace_name}"` for every jail. It also asks the hub to isolate cross-project reads and writes (`404`) for that token. Together these confine each jailed agent to its own project. That agent could not search another project's board before filing, file a ticket against an upstream tool, or watch that ticket being fixed. Those steps are the [charter's cross-project feedback cycle](../charter.md#the-cross-project-feedback-cycle).
+  `principalFromToken` checks explicit identities first: `kind: poller` or `kind: bridge`, then a `jail` field or `kind: jail`, then `bindings` (a `participant:<name>` principal). Only a token with none of these becomes a `project:` principal from its bound list. That principal is the trusted `X-Scope-Project` when `--trust-actor-header` is set and the header names a bound project; `principalFromRequest` (`internal/server/policy_api.go`) passes the header only under that flag. Otherwise the principal falls back to the first bound project. The fallback names the principal only and does not narrow the transport scope.
+- **`X-Actor` is write attribution.** `Server.requireActor` takes `X-Actor` as the recorded actor on write routes for every token, with no `TrustActorHeader` check, and returns `400 missing_actor` when it is absent. This is the standalone rule in [`founding.md` §5](./founding.md#5-the-design). It never builds a policy principal. The CLI sends `X-Actor` from `--as` or `FLAPBOARD_ACTOR`.
+- **Default reach.** An unscoped token is `hub:<name>`. `isHubLevelPrincipal` gives it default read and discover on every project, and `IsOwnerPrincipal` treats it as owner of every project. A `project` principal with bound projects sees only those (`projectVisibleToPrincipal`).
+- **The loophole manifest.** `loopholes/flapboard/loophole.toml` defines `[http_proxy]` with `listen = "127.0.0.1:8311"`, `caller_token = true`, and `[http_proxy.client_env]`. It injects no headers.
+- **The pack test.** `TestFlapboardLoopholeTOML` in `pack_test.go` fails when the manifest contains `x-scope-project` anywhere (lines 76–78). It also fails when the `[http_proxy]` table itself has a `headers` or `inject_headers` key, with the message "cross-workspace ticketing must stay unrestricted" (lines 136–141). The test's `parseTOML` stores a subtable such as `[http_proxy.inject_headers]` separately, under `doc.tables["http_proxy.inject_headers"]`, the same way it stores `[http_proxy.client_env]`. So those two key checks do not see the requested subtable. Only the `x-scope-project` text ban catches the header the request named.
+- **Human gates.** [`policy-and-external-lifecycle.md` §2](./policy-and-external-lifecycle.md#2-host-only-human-authentication) states that no bearer token or proxy header may ever authorize a human-gated action. Those routes return `403 human_approval_required`.
 
-The pack test records the opposite rule ("cross-workspace ticketing must stay unrestricted") and forbids exactly the manifest text the request asks for. The request also says to keep `pack_test.go` passing. Both cannot hold. Changing the test changes a recorded decision, so it waits on [OQ-PX1](#OQ-PX1).
+## 2. Owner rulings
 
-### 2.2 Authority from a launcher-supplied name
+The first draft asked two questions. The owner answered both on 2026-12-18. Their words are quoted verbatim.
 
-The request derives the authoritative principal `project:<slug>` from `X-Scope-Project`, with no static list of slugs in `config.yaml`. The proxy fills that header from the launcher's workspace name. `D-PE7` says bindings come only from operator config or approved proposals, and are never inferred from working directories or `X-Actor`. Whether a host-proxy-asserted workspace name is an acceptable source of project authority is a policy call. It waits on [OQ-PX2](#OQ-PX2).
+### <a id="OQ-PX1"></a>[OQ-PX1](#OQ-PX1): Should a jailed agent behind the shared proxy token be confined to its own project?
 
-### 2.3 What the recorded decisions already settle
+> **C — Identity only, no transport confinement** (owner ruling, 2026-12-18). The `kind: proxy` token grants the host proxy (`yolo-jail`) permission to assert **caller identity** (`project:<slug>` principal + `project:<slug>/agent` actor), not hard transport confinement. All authorization and visibility boundaries belong in Flapboard's policy engine (`visibility`, `policy.rules`, `bindings`, audience views), so enabling the proxy token preserves default cross-workspace ticketing and lets permissions layer in cleanly. Use **`X-Caller-Project`** (not `X-Scope-Project`, which stays reserved for `--trust-actor-header` hard tenant confinement) as the identity header on `kind: proxy` tokens and in `loopholes/flapboard/loophole.toml`. Keep `pack_test.go`'s "cross-workspace ticketing must stay unrestricted" intent, updating only its ban on `inject_headers` to assert `X-Caller-Project` and `X-Actor`.
 
-These parts of the request need no ruling:
+The other options were confining reads while allowing cross-project filing (A), and confining everything as the request asked (B).
 
-- **Human gates stay closed.** A proxy principal has `IsHuman: false`. The proxy path adds no branch that reaches a human-gated route, so those routes keep returning `403 human_approval_required`. This follows from the [human authentication rule](./policy-and-external-lifecycle.md#2-host-only-human-authentication).
-- **Non-proxy tokens are unchanged.** Without the global flag, they never read `X-Scope-Project` or `X-Actor` as trusted. The request asks for this too.
-- **Additive across versions.** The repository's operating principle in `AGENTS.md` requires additive, skew-safe changes. [§3](#3-designer-decisions-for-the-build) applies it.
+### <a id="OQ-PX2"></a>[OQ-PX2](#OQ-PX2): May the workspace name the proxy injects grant that project's authority without the operator listing the project?
 
-## 3. Designer decisions for the build
+> **A — Any valid slug** (owner ruling, 2026-12-18). The `kind: proxy` token is the operator's explicit trust grant to the host proxy (`yolo-jail`) to assert any valid workspace slug (subject to an optional `project`/`projects` cap on the token entry if an operator wants to narrow a specific proxy). Allowing any valid slug keeps day-1 onboarding working (`flapboard adopt`, filing to `inbox`/sidings from unadopted workspaces), while the policy engine still governs what that principal may read or mutate.
 
-These are designer decisions, or decisions taken from the operator request. The owner may overturn any of them. They hold whichever way the open questions are answered.
+The other options were adopted projects only (B) and operator-listed projects only (C).
 
-- **PX-D1. Spelling.** `kind: proxy` is the only switch. `trust_scope_header` is not added. `kind` already selects how `principalFromToken` derives a principal, and the request's "and/or" allows either spelling. One switch avoids two ways to say the same thing.
-- **PX-D2. Fail closed on a missing scope.** On a `kind: proxy` token, a request with a missing, empty, or invalid-slug `X-Scope-Project` is refused with `403`. It gets no principal and no fallback scope. `GET /v1/health` stays unauthenticated as it is today. The build picks the error code and its hint following the [error ladder](../reference/happy-path-onboarding-and-goldfish/error-ladder-and-doctor.md).
-- **PX-D3. Actor binding.** On a proxy token, an omitted `X-Actor` becomes `project:<scope>/agent`. A sent `X-Actor` is accepted only when it canonicalizes to `project:<scope>`. Anything else gets `403 project_out_of_scope`. This mirrors today's single-project scoped token.
-- **PX-D4. Optional cap.** A proxy entry may also set `project` or `projects`. The header must then name one of them, or the request gets `403`. Combining `kind: proxy` with `jail` or `bindings` fails config load, because each selects a different principal.
-- **PX-D5. No loopback rule for proxy tokens.** The global flag requires loopback because any client on the bind address could send the headers. A proxy token's trust comes from the token secret, which only the host proxy holds through the grant's host-side `token_file`. The token must never be mounted into a jail, the same rule as `human.token`.
-- **PX-D6. Rollout and rollback order.** An older daemon accepts `kind: proxy`, ignores it, and treats the token as an unscoped `hub:<name>` token. That would give every jail full hub access. So: deploy the daemon first, then add the proxy entry, then point the grant's `token_file` at it. Before downgrading the daemon, remove the proxy entry. The migration reference must state both orders.
-- **PX-D7. Manifest.** `[http_proxy.inject_headers]` sets `X-Scope-Project = "{workspace_name}"` and `X-Actor = "project:{workspace_name}/agent"`, as requested. The tree cannot show whether the launcher supports `inject_headers` or the `{workspace_name}` placeholder (`YOLO-JAIL-119`). The build checks this with `yolo pack lint .` on the proposed pack revision. If the lint refuses either one, the manifest part stops there. The injected headers do nothing on a hub that does not trust them.
+## 3. The design
 
-### 3.1 Separable pieces
+Everything in this section is a designer decision, or is taken from the operator request, unless it cites an owner ruling. The owner may overturn any designer decision.
 
-The request names pieces that could each ship alone. The server's proxy kind is inert until an operator adds a `kind: proxy` entry. The manifest change is inert on a hub that does not trust the headers. The migration section documents both. After the rulings, the build plan may land them in that order.
+### 3.1 Token and identity
 
-### 3.2 Reference to check
+- **PX-D1. One switch.** `kind: proxy` is the only switch. `trust_scope_header` is not added. `kind` already selects how `principalFromToken` derives a principal, and the request allowed either spelling. With the identity header renamed by [OQ-PX1](#OQ-PX1), the name `trust_scope_header` would also mislead.
+- **PX-D2. The identity header is required.** On a `kind: proxy` token, `X-Caller-Project` must be present and must be a valid project slug ([OQ-PX1](#OQ-PX1)). Missing, empty, or invalid gets `403` with no principal and no fallback identity. The request asked for this fail-closed behavior. The build picks the error code and hint following the [error ladder](../reference/happy-path-onboarding-and-goldfish/error-ladder-and-doctor.md). `GET /v1/health` stays unauthenticated.
+- **PX-D3. The actor follows the identity.** On a proxy token, an omitted `X-Actor` becomes `project:<caller>/agent`. A sent `X-Actor` is accepted only when it canonicalizes to `project:<caller>`. Anything else gets `403`. This mirrors today's single-project scoped token, and matches the actor named in [OQ-PX1](#OQ-PX1).
+- **PX-D4. Any valid slug, with an optional cap.** Any valid slug is accepted, adopted or not ([OQ-PX2](#OQ-PX2)). If the proxy entry sets `project` or `projects`, `X-Caller-Project` must name one of them, or the request gets `403`. On a proxy entry, the cap limits which identities the proxy may assert. It does not confine the request's reach. `kind: proxy` combined with `jail`, `bindings`, or `allow_cross_project_file` fails config load, because each of those selects a different principal or scope. Failing load avoids a silent fallback.
+- **PX-D5. No loopback rule.** The global flag requires loopback because any client on the bind address could send the headers. A proxy token's trust comes from the token secret, which only the host proxy holds through the grant's host-side `token_file`. The token must never be mounted into a jail, the same rule as `human.token`.
 
-The request cites `FLAPBOARD-29`. In [`docs/roadmap.md`](../roadmap.md#outstanding-ticket-follow-through), `FLAPBOARD-29` has the slug `adopt-from-inbox-substring-match`, an unrelated subject. This document cites the request's words and does not rely on that ticket.
+### 3.2 Reach and policy
+
+- **PX-D6. No confinement by default.** A proxy principal has ID `project:<caller>`, kind `project`, no bound projects, and no scope project. Its default reach equals an unscoped `hub:<name>` token's: read, discover, file, comment, and update across every project. That is what jailed agents have today on `hub:default`, and it is how this design reads "preserves default cross-workspace ticketing" ([OQ-PX1](#OQ-PX1)). The build makes `isHubLevelPrincipal`, `projectVisibleToPrincipal`, and `IsOwnerPrincipal` treat a proxy principal this way, and skips the bound-project checks in `enforceTokenScope` for proxy tokens.
+- **PX-D7. Narrowing goes through the policy engine.** `policy.rules` that name the principal `project:<caller>` apply to proxy requests. Existing `forbid` precedence holds, so an operator can narrow one workspace without touching the token. Project `visibility` and audience views apply as they do to any principal at hub reach.
+- **PX-D8. Human gates stay closed.** A proxy principal has `IsHuman: false`. Proxy requests reach no human-gated route, which keeps returning `403 human_approval_required` ([`policy-and-external-lifecycle.md` §2](./policy-and-external-lifecycle.md#2-host-only-human-authentication)).
+- **PX-D9. `X-Scope-Project` is unchanged.** Without the global flag, no token reads `X-Scope-Project`, proxy tokens included. Under `--trust-actor-header`, it keeps confining every request exactly as today. On a proxy token, `X-Caller-Project` still sets the identity ([OQ-PX1](#OQ-PX1)). Non-proxy tokens never read `X-Caller-Project`. For them, `X-Actor` stays what it is today: write attribution through `requireActor`, checked against the bound list by `enforceTokenScope`, and never a source of principal or scope.
+
+### 3.3 Manifest, pack test, and rollout
+
+- **PX-D10. Manifest.** `[http_proxy.inject_headers]` sets `X-Caller-Project = "{workspace_name}"` and `X-Actor = "project:{workspace_name}/agent"` ([OQ-PX1](#OQ-PX1)). The tree cannot show whether the launcher supports `inject_headers` or the `{workspace_name}` placeholder (`YOLO-JAIL-119`). The build checks both with `yolo pack lint .` on the pack revision. If the lint refuses either one, the manifest part stops there and is reported. The two headers do not behave alike on a hub that has no proxy token. Such a hub ignores `X-Caller-Project`. It does read the injected `X-Actor`: `requireActor` records it as the writer on every daemon version, and `enforceTokenScope` refuses it with `403` on a project-bound token whose list does not include that workspace. It never changes the principal. The tree also cannot show whether the launcher replaces a client-sent `X-Actor` or keeps it. The build checks that with the launcher before landing the manifest, and states it in the migration section.
+- **PX-D11. Pack test.** `TestFlapboardLoopholeTOML` keeps its ban on `x-scope-project` text and its check against a `headers` key on `[http_proxy]`. The check against an `inject_headers` key on `[http_proxy]` is replaced with a positive assertion on the subtable: `doc.tables["http_proxy.inject_headers"]` holds exactly `X-Caller-Project` and `X-Actor`, with the values above ([OQ-PX1](#OQ-PX1)). The assertion must read the subtable, because the old key check never saw it. The "unrestricted" intent stays in the test's messages.
+- **PX-D12. Rollout and rollback.** Every step keeps old and new pieces working together, as the request's skew rule requires. A proxy token refuses a request without `X-Caller-Project` (PX-D2). So no workspace may use the proxy token until its pack revision injects that header.
+  1. Deploy the daemon that understands `kind: proxy`.
+  2. Add the `kind: proxy` entry to `config.yaml`. Keep the token each grant uses today.
+  3. Roll out the pack revision that injects the headers, while each grant still uses its current token. That is safe when the current token is unscoped: the hub ignores `X-Caller-Project` and records `X-Actor` as the writer (PX-D10). It is also safe when the token is bound to the workspace's own project. A grant whose bound token does not cover every workspace using it would refuse the injected `X-Actor` with `403`. For such a grant, switch the pack revision and the grant's `token_file` in the same change.
+  4. Once every workspace on a grant runs the injecting revision, point that grant's `token_file` at the proxy token. Keep the old token in `config.yaml` until nothing uses it, and through the rollback window.
+
+  Rollback mirrors the rollout for each grant. A grant whose old token is unscoped, or bound to each of its workspaces' own projects, points its `token_file` back at the old token first, then downgrades the pack. A grant that switched pack and token in the same change (step 3) reverts both in the same change: its old token would refuse the injected `X-Actor` while the injecting pack is still active. To roll back the daemon, first revert every grant this way, then remove the proxy entry from `config.yaml`, then downgrade. Never drop the cap from a proxy entry that is still in use: on a daemon that understands `kind: proxy`, that would let the proxy assert workspace slugs the operator excluded ([OQ-PX2](#OQ-PX2), PX-D4). Retiring the entry first matters because an older daemon misreads it. That daemon ignores `kind: proxy` and `X-Caller-Project`. A proxy entry without a cap would act as an unscoped `hub:<name>` token: the same reach, with writes still attributed through the injected `X-Actor`, but without per-workspace policy identity. A proxy entry with a cap would be read as a project-bound token. Query filters and injected `X-Actor` values outside the cap would get `403` from the token middleware. Filing outside the cap would get `403` from the filing check; PX-D4 keeps `allow_cross_project_file` off proxy entries. Item routes would follow `checkTicketInScope`: with no effective scope, a ticket outside the cap gets `403`; with one, the scoped lookup of another project's ticket can return `404`. With a single-entry cap, every request would also be scoped to that one project. The principal would be `project:<first cap entry>` for requests without an effective trusted scope. Under `--trust-actor-header`, a trusted `X-Scope-Project` inside the cap would set the principal instead (`principalFromToken`). The migration reference states these orders.
+
+### 3.4 How the request's words are read
+
+The request was filed before the rulings. The build reads it this way:
+
+- Where the request names `X-Scope-Project` as the proxy's header, read `X-Caller-Project` ([OQ-PX1](#OQ-PX1)).
+- Where it asks for strict isolation and `404` on cross-project reads and writes, read identity only. Cross-project access works by default (PX-D6), and narrowing comes from policy rules (PX-D7).
+- "Keep `pack_test.go` passing" holds with the one assertion change in PX-D11. As written, the request's manifest would fail only the `x-scope-project` text ban, which stays.
+- "Without requiring a static list of 40 project slugs" holds ([OQ-PX2](#OQ-PX2)).
+- The fail-closed rule and the migration section stand as written.
+- "Non-proxy tokens must never trust `X-Scope-Project` / `X-Actor` unless global `--trust-actor-header` is explicitly set" is read as three separate contracts (PX-D9). `X-Scope-Project` keeps today's rule: it is trusted only under the global flag. `X-Caller-Project` is never read for a non-proxy token, with or without the flag. `X-Actor` is never a source of principal or scope on any token, with or without the flag. It keeps its standalone role as write attribution through `requireActor`, checked against the bound list by `enforceTokenScope`. Removing that role would break every existing client, and the request asks for backwards-compatible changes.
+
+### 3.5 Reference to check
+
+The request cites `FLAPBOARD-29`. In [`docs/roadmap.md`](../roadmap.md#outstanding-ticket-follow-through), `FLAPBOARD-29` has the slug `adopt-from-inbox-substring-match`, an unrelated subject. This document relies on the request's words, not that ticket.
 
 ## 4. Verification expectations
 
-After the rulings, the build adds tests in the same commit as each behavior:
+The build adds tests in the same commit as each behavior:
 
-- A proxy token with a valid `X-Scope-Project` and `X-Actor` resolves to `project:<slug>`, as shown by `flapboard policy rules`. Cross-project access then behaves as [OQ-PX1](#OQ-PX1) rules.
-- A proxy token with a missing or empty `X-Scope-Project` is refused (PX-D2).
-- A regular token without `--trust-actor-header` cannot change its principal or scope with `X-Scope-Project` or `X-Actor`.
+- A proxy token with a valid `X-Caller-Project` and matching `X-Actor` resolves to `project:<slug>`, as shown by `flapboard policy rules` or the policy explain output.
+- The same request reads, searches, and files into another project successfully, with no `404` or `403`.
+- A `policy.rules` `forbid` naming `project:<slug>` denies that workspace's matching action, while another workspace on the same token is unaffected.
+- A proxy token with a missing, empty, or invalid `X-Caller-Project` is refused (PX-D2). A mismatched `X-Actor` is refused (PX-D3). A slug outside a configured cap is refused (PX-D4).
+- `kind: proxy` with `jail`, `bindings`, or `allow_cross_project_file` fails config load.
+- A regular `hub` token without `--trust-actor-header` cannot change its principal or scope with `X-Caller-Project`, `X-Scope-Project`, or `X-Actor`.
 - A proxy token cannot reach a human-gated route.
-- `TestFlapboardLoopholeTOML` asserts the injected headers. Its "unrestricted" assertions change only as [OQ-PX1](#OQ-PX1) rules.
+- `TestFlapboardLoopholeTOML` asserts the two injected headers by reading `doc.tables["http_proxy.inject_headers"]`, and still rejects `x-scope-project` text and a `headers` key on `[http_proxy]`.
 - `uvx vantage-check` passes on each changed Markdown file.
 
-## 5. Open questions
-
-1. 💬 **OQ-PX1: Should a jailed agent behind the shared proxy token be confined to its own project?**<a id="OQ-PX1"></a>
-
-   Sam runs forty `yolo-jail` workspaces against one host hub. The proxy stamps each request with that workspace's project name. An agent in `beacon-cli` hits a missing flag in `orbit-ui` and runs `flapboard search` and then `flapboard file --project orbit-ui`. Today, on the shared `hub:default` token, both work. The pack test says this must stay so ("cross-workspace ticketing must stay unrestricted"). The request asks for `404` on every cross-project read and write. The hub cannot do both.
-
-   - **A — Confine reads, allow filing across projects.** The agent reads, searches, and watches only `beacon-cli`. Filing into `orbit-ui`, a siding, or `inbox` works, as with `allow_cross_project_file` today. The agent cannot search `orbit-ui` for duplicates first, and cannot follow its upstream ticket after filing. The pack test's "unrestricted" assertion is rewritten to say filing stays open.
-   - **B — Confine everything, as the request says.** `search` and `file` against `orbit-ui` both return `404`, so cross-project reports go through `inbox` or a human. The pack test's "unrestricted" assertion is removed.
-   - **C — Identity only, no confinement.** The agent becomes `project:beacon-cli` for attribution and policy, but reads and filing stay open to every project, subject only to the policy engine's visibility rules. The pack test keeps its "unrestricted" intent, and only its ban on the header text changes. This drops the request's `404` isolation.
-
-   <!-- vantage: question id=OQ-PX1 leaning="A (Confine reads, allow filing across projects) — it keeps the charter's report-the-friction step and reuses the existing per-project token behavior; the leaning is weak because searching before filing is lost." -->
-
-   _Leaning:_ A (Confine reads, allow filing across projects) — it keeps the charter's report-the-friction step and reuses the existing per-project token behavior; the leaning is weak because searching before filing is lost.
-
-   **Answer:**
-   > **C — Identity only, no transport confinement** (owner ruling, 2026-12-18). The `kind: proxy` token grants the host proxy (`yolo-jail`) permission to assert **caller identity** (`project:<slug>` principal + `project:<slug>/agent` actor), not hard transport confinement. All authorization and visibility boundaries belong in Flapboard's policy engine (`visibility`, `policy.rules`, `bindings`, audience views), so enabling the proxy token preserves default cross-workspace ticketing and lets permissions layer in cleanly. Use **`X-Caller-Project`** (not `X-Scope-Project`, which stays reserved for `--trust-actor-header` hard tenant confinement) as the identity header on `kind: proxy` tokens and in `loopholes/flapboard/loophole.toml`. Keep `pack_test.go`'s "cross-workspace ticketing must stay unrestricted" intent, updating only its ban on `inject_headers` to assert `X-Caller-Project` and `X-Actor`.
-
-2. 💬 **OQ-PX2: May the workspace name the proxy injects grant that project's authority without the operator listing the project?**<a id="OQ-PX2"></a>
-
-   Sam adds one `kind: proxy` token to `config.yaml` and lists no projects. A new workspace named `orbit-ui` starts, and the proxy sends `X-Scope-Project: orbit-ui`. Under the request, that agent is now `project:orbit-ui` with whatever that project's principal may do. Policy bindings today say authority is never inferred from working directories or `X-Actor`, only from operator config or an approved proposal. A launcher-supplied workspace name sits between those two.
-
-   - **A — Any valid slug.** Any workspace name that is a valid slug becomes that project's principal, as the request says. If `allow_projects` is set, the slug must be in it. Sam lists nothing, and a mistyped or new workspace name gets its own principal.
-   - **B — Only adopted projects.** The slug must also be an adopted project. A workspace whose project is not adopted yet is refused with `403` until someone runs `flapboard adopt`.
-   - **C — Operator-listed projects only.** The proxy entry must list its projects in `projects:` or `bindings:`. Sam keeps a forty-slug list, which the request wanted to avoid.
-
-   <!-- vantage: question id=OQ-PX2 leaning="B (Only adopted projects) — adoption is already the explicit operator step that creates a project, so it approves the slug without a second list." -->
-
-   _Leaning:_ B (Only adopted projects) — adoption is already the explicit operator step that creates a project, so it approves the slug without a second list.
-
-   **Answer:**
-   > **A — Any valid slug** (owner ruling, 2026-12-18). The `kind: proxy` token is the operator's explicit trust grant to the host proxy (`yolo-jail`) to assert any valid workspace slug (subject to an optional `project`/`projects` cap on the token entry if an operator wants to narrow a specific proxy). Allowing any valid slug keeps day-1 onboarding working (`flapboard adopt`, filing to `inbox`/sidings from unadopted workspaces), while the policy engine still governs what that principal may read or mutate.
-
-## 6. Decision ledger
+## 5. Decision ledger
 
 | ID | Decision | Date | Settled in |
 | :--- | :--- | :--- | :--- |
-| PX-D1 | *Designer decision, from operator request (owner may overturn):* `kind: proxy` is the only switch; `trust_scope_header` is not added. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
-| PX-D2 | *Owner overturned (2026-12-18):* a `kind: proxy` token reads **`X-Caller-Project`** (not `X-Scope-Project`, which remains reserved for `--trust-actor-header` hard confinement) and refuses a missing, empty, or invalid-slug `X-Caller-Project` with `403` and no fallback. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build), [OQ-PX1](#OQ-PX1) |
-| PX-D3 | *Owner clarified (2026-12-18):* proxy `X-Actor` defaults to `project:<caller-project>/agent` and must canonicalize to the asserted `X-Caller-Project`; identity-only (no hardcoded transport confinement — policy engine governs reads/writes). | 2026-12-18 | [§3](#3-designer-decisions-for-the-build), [OQ-PX1](#OQ-PX1) |
-| PX-D4 | *Designer decision (owner may overturn):* optional `project`/`projects` cap on a proxy entry; `kind: proxy` with `jail` or `bindings` fails config load. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
-| PX-D5 | *Designer decision (owner may overturn):* no loopback bind requirement for proxy tokens; the token file stays host-only. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
-| PX-D6 | *Designer decision (owner may overturn):* daemon before config on rollout; remove the proxy entry before a daemon downgrade. | 2026-12-18 | [§3](#3-designer-decisions-for-the-build) |
-| PX-D7 | *Owner overturned (2026-12-18):* `[http_proxy.inject_headers]` in `loopholes/flapboard/loophole.toml` sets `X-Caller-Project = "{workspace_name}"` and `X-Actor = "project:{workspace_name}/agent"` (using `X-Caller-Project` instead of `X-Scope-Project` to match identity-only semantics). | 2026-12-18 | [§3](#3-designer-decisions-for-the-build), [OQ-PX1](#OQ-PX1) |
-| PX-D8 | *Owner ruling (2026-12-18, OQ-PX1=C, OQ-PX2=A):* `kind: proxy` asserts caller identity (`project:<slug>`) for any valid slug without transport-level confinement; authorization is layered cleanly through Flapboard's policy engine. | 2026-12-18 | [OQ-PX1](#OQ-PX1), [OQ-PX2](#OQ-PX2) |
+| [OQ-PX1](#OQ-PX1) | *Owner ruling:* C, identity only, no transport confinement; `X-Caller-Project` is the proxy identity header; `X-Scope-Project` stays reserved for `--trust-actor-header`; the pack test keeps its "unrestricted" intent. | 2026-12-18 | [§2](#2-owner-rulings) |
+| [OQ-PX2](#OQ-PX2) | *Owner ruling:* A, any valid slug, with an optional `project`/`projects` cap on the token entry. | 2026-12-18 | [§2](#2-owner-rulings) |
+| PX-D1 | *Designer decision, from operator request (owner may overturn):* `kind: proxy` is the only switch; `trust_scope_header` is not added. | 2026-12-18 | [§3.1](#31-token-and-identity) |
+| PX-D2 | *From operator request and [OQ-PX1](#OQ-PX1); designer chose `403` (owner may overturn):* a missing, empty, or invalid `X-Caller-Project` on a proxy token is refused with no fallback. | 2026-12-18 | [§3.1](#31-token-and-identity) |
+| PX-D3 | *Designer decision (owner may overturn):* proxy `X-Actor` defaults to `project:<caller>/agent` and must canonicalize to `project:<caller>`. | 2026-12-18 | [§3.1](#31-token-and-identity) |
+| PX-D4 | *Designer decision under [OQ-PX2](#OQ-PX2) (owner may overturn):* the optional cap limits asserted identities, not reach; `kind: proxy` with `jail`, `bindings`, or `allow_cross_project_file` fails config load. | 2026-12-18 | [§3.1](#31-token-and-identity) |
+| PX-D5 | *Designer decision (owner may overturn):* no loopback bind requirement for proxy tokens; the token file stays host-only. | 2026-12-18 | [§3.1](#31-token-and-identity) |
+| PX-D6 | *Designer reading of [OQ-PX1](#OQ-PX1) (owner may overturn):* a proxy principal's default reach equals an unscoped `hub:<name>` token's. | 2026-12-18 | [§3.2](#32-reach-and-policy) |
+| PX-D7 | *Designer decision under [OQ-PX1](#OQ-PX1) (owner may overturn):* `policy.rules` naming `project:<caller>` narrow a proxy workspace. | 2026-12-18 | [§3.2](#32-reach-and-policy) |
+| PX-D8 | *Designer decision, follows [`policy-and-external-lifecycle.md` §2](./policy-and-external-lifecycle.md#2-host-only-human-authentication) (owner may overturn):* proxy principals are never human. | 2026-12-18 | [§3.2](#32-reach-and-policy) |
+| PX-D9 | *Designer decision under [OQ-PX1](#OQ-PX1) (owner may overturn):* `X-Scope-Project` handling is unchanged for every token. | 2026-12-18 | [§3.2](#32-reach-and-policy) |
+| PX-D10 | *From operator request and [OQ-PX1](#OQ-PX1); designer added the launcher checks (owner may overturn):* `[http_proxy.inject_headers]` sets `X-Caller-Project` and `X-Actor` from `{workspace_name}`; a hub without a proxy token ignores the first but records the second as write attribution. | 2026-12-18 | [§3.3](#33-manifest-pack-test-and-rollout) |
+| PX-D11 | *From [OQ-PX1](#OQ-PX1); designer kept the `headers` ban (owner may overturn):* only the pack test's `inject_headers` check changes, into a positive assertion on the `[http_proxy.inject_headers]` subtable. | 2026-12-18 | [§3.3](#33-manifest-pack-test-and-rollout) |
+| PX-D12 | *Designer decision (owner may overturn):* daemon, then proxy entry, then the injecting pack on the old token, then each grant's `token_file` once all its workspaces inject; switch both together for a grant whose bound token does not cover its workspaces; keep the old token for rollback; rollback reverts each grant the way it rolled out (token first, or pack and token together for a coordinated grant); before a daemon downgrade, revert every grant and then remove the proxy entry; never drop the cap from an entry in use. | 2026-12-18 | [§3.3](#33-manifest-pack-test-and-rollout) |
