@@ -35,6 +35,7 @@ type Config struct {
 	BindAddr          string                   `yaml:"bind_addr"`
 	BindAddrs         []string                 `yaml:"bind_addrs,omitempty"`
 	ClientURL         string                   `yaml:"client_url,omitempty"`
+	DefaultProject    string                   `yaml:"default_project,omitempty"`
 	StoreDir          string                   `yaml:"store_dir"`
 	DBPath            string                   `yaml:"db_path"`
 	VantageURL        string                   `yaml:"vantage_url,omitempty"`

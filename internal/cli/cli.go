@@ -61,6 +61,27 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		printUsage(stderr)
 		return 2
 	}
+	// Accept --caller-project <slug> (or --caller-project=<slug>) before the subcommand so any
+	// host CLI call can override default_project / FLAPBOARD_CALLER_PROJECT for kind: proxy tokens.
+	if cp, trimmed, ok, flagErr := extractLeadingCallerProjectFlag(args); flagErr != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", flagErr)
+		return 2
+	} else if ok {
+		prev, hadPrev := os.LookupEnv("FLAPBOARD_CALLER_PROJECT")
+		_ = os.Setenv("FLAPBOARD_CALLER_PROJECT", cp)
+		defer func() {
+			if hadPrev {
+				_ = os.Setenv("FLAPBOARD_CALLER_PROJECT", prev)
+			} else {
+				_ = os.Unsetenv("FLAPBOARD_CALLER_PROJECT")
+			}
+		}()
+		args = trimmed
+		if len(args) == 0 {
+			printUsage(stderr)
+			return 2
+		}
+	}
 	cmd := args[0]
 	rest := args[1:]
 
@@ -1337,6 +1358,10 @@ func doctorClientChecks(check func(string, error, string), stderr io.Writer, cfg
 		_, _ = fmt.Fprintln(stderr, authRes.warning)
 	}
 	check("token", tokErr, authRes.source)
+	callerProj := resolveClientCallerProject("", strings.TrimSpace(os.Getenv("FLAPBOARD_ACTOR")), cfg, authRes.proxy)
+	if callerProj != "" {
+		check("caller_project", nil, callerProj)
+	}
 
 	hc := &http.Client{Timeout: 5 * time.Second}
 	get := func(path, tok string) (*http.Response, error) {
@@ -1346,6 +1371,9 @@ func doctorClientChecks(check func(string, error, string), stderr io.Writer, cfg
 		}
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if callerProj != "" {
+			req.Header.Set("X-Caller-Project", callerProj)
 		}
 		return hc.Do(req)
 	}
@@ -4120,9 +4148,7 @@ func fetchUnfilteredAttention(ctx context.Context, cfg watchConfig, httpClient *
 	if err != nil {
 		return nil, "", err
 	}
-	if cfg.client.token != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.client.token)
-	}
+	cfg.client.applyAuthHeaders(req)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, "", err
@@ -4255,9 +4281,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 				attWD.stop()
 				return err
 			}
-			if cfg.client.token != "" {
-				attReq.Header.Set("Authorization", "Bearer "+cfg.client.token)
-			}
+			cfg.client.applyAuthHeaders(attReq)
 			attResp, err := httpClient.Do(attReq)
 			if err != nil {
 				attWD.stop()
@@ -4410,9 +4434,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if cfg.client.token != "" {
-			req.Header.Set("Authorization", "Bearer "+cfg.client.token)
-		}
+		cfg.client.applyAuthHeaders(req)
 		req.Header.Set("Accept", "text/event-stream")
 		if lastCursor != "" {
 			req.Header.Set("Last-Event-ID", lastCursor)
@@ -4579,10 +4601,72 @@ func consumeSSEStream(body io.Reader, asJSON, once bool, excludedActors map[stri
 }
 
 type apiClient struct {
-	baseURL string
-	token   string
-	actor   string
-	http    *http.Client
+	baseURL       string
+	token         string
+	actor         string
+	callerProject string
+	http          *http.Client
+}
+
+func (c *apiClient) applyAuthHeaders(req *http.Request) {
+	if c == nil {
+		return
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if c.callerProject != "" {
+		req.Header.Set("X-Caller-Project", c.callerProject)
+	}
+}
+
+func extractLeadingCallerProjectFlag(args []string) (string, []string, bool, error) {
+	if len(args) == 0 {
+		return "", args, false, nil
+	}
+	switch {
+	case args[0] == "--caller-project":
+		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+			return "", nil, false, errors.New("--caller-project requires a project slug")
+		}
+		return strings.TrimSpace(args[1]), args[2:], true, nil
+	case strings.HasPrefix(args[0], "--caller-project="):
+		v := strings.TrimSpace(strings.TrimPrefix(args[0], "--caller-project="))
+		if v == "" {
+			return "", nil, false, errors.New("--caller-project requires a project slug")
+		}
+		return v, args[1:], true, nil
+	default:
+		return "", args, false, nil
+	}
+}
+
+// resolveClientCallerProject determines the X-Caller-Project header to send on direct host CLI
+// requests when using a kind: proxy machine token (FLAPBOARD-36). In FLAPBOARD_AUTH=proxy mode
+// (inside jails behind yolo-jail's http_proxy), the proxy owns X-Caller-Project so the CLI omits it.
+func resolveClientCallerProject(flagVal, actor string, cfg *config.Config, proxyMode bool) string {
+	if proxyMode {
+		return ""
+	}
+	for _, candidate := range []string{flagVal, os.Getenv("FLAPBOARD_CALLER_PROJECT")} {
+		if v := strings.ToLower(strings.TrimSpace(candidate)); v != "" {
+			return v
+		}
+	}
+	if cfg != nil {
+		if v := strings.ToLower(strings.TrimSpace(cfg.DefaultProject)); v != "" {
+			return v
+		}
+	}
+	// Fallback: derive from an explicit project:<slug> or project:<slug>/... actor.
+	a := strings.ToLower(strings.TrimSpace(actor))
+	if rest, ok := strings.CutPrefix(a, "project:"); ok {
+		slug, _, _ := strings.Cut(rest, "/")
+		if slug != "" && model.ValidateProjectSlug(slug) == nil {
+			return slug
+		}
+	}
+	return ""
 }
 
 // Client authentication invariants: docs/reference/client-auth-without-token-file.md
@@ -4727,10 +4811,11 @@ func newClientWithStderr(baseURL, token, actor string, stderr io.Writer) (*apiCl
 		actor = strings.TrimSpace(os.Getenv("FLAPBOARD_ACTOR"))
 	}
 	return &apiClient{
-		baseURL: baseURL,
-		token:   authRes.token,
-		actor:   actor,
-		http:    &http.Client{Timeout: 30 * time.Second},
+		baseURL:       baseURL,
+		token:         authRes.token,
+		actor:         actor,
+		callerProject: resolveClientCallerProject("", actor, cfg, authRes.proxy),
+		http:          &http.Client{Timeout: 30 * time.Second},
 	}, nil
 }
 
@@ -4758,9 +4843,7 @@ func (c *apiClient) doJSON(method, path string, body any, idemKey string, out an
 	if err != nil {
 		return err
 	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
+	c.applyAuthHeaders(req)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
