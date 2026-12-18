@@ -599,8 +599,8 @@ func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "20" {
-		t.Fatalf("schema_version = %q err=%v, want 20", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "21" {
+		t.Fatalf("schema_version = %q err=%v, want 21", ver, err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	tk := model.Ticket{
@@ -2019,8 +2019,8 @@ func TestSchemaVersion18SnapshotsAndRoadmapQueueExclusion(t *testing.T) {
 	defer func() { _ = idx.Close() }()
 
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "20" {
-		t.Fatalf("schema_version = %q err=%v, want 20", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "21" {
+		t.Fatalf("schema_version = %q err=%v, want 21", ver, err)
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -2284,5 +2284,336 @@ func TestForProjectsMethodsHonorAllowlist(t *testing.T) {
 	}
 	if len(outbox) != 1 || outbox[0].ID != "ca1" {
 		t.Fatalf("ListOutboxCommentsForProjects(alpha) = %+v, want only ca1", outbox)
+	}
+}
+
+// tgDepTicket builds a minimal ticket for dependency-row tests.
+func tgDepTicket(id string, aliases, deps []string, decls []model.DependencyDeclaration) model.Ticket {
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	return model.Ticket{
+		ID: id, Slug: "t", Aliases: aliases, Project: "tillr", Kind: "task", Title: id,
+		Status: "open", Reporter: "r", DependsOn: deps, DependencyDeclarations: decls,
+		CreatedAt: now, UpdatedAt: now,
+	}
+}
+
+func tgDecl(target, principal, actor string, at time.Time) model.DependencyDeclaration {
+	return model.DependencyDeclaration{Target: target, Project: "tillr", Principal: principal, Actor: actor, DeclaredAt: at}
+}
+
+// tgDumpRows returns every ticket_dependencies row with NULL-aware attribution, sorted.
+func tgDumpRows(t *testing.T, idx *Index) []string {
+	t.Helper()
+	rows, err := idx.db.Query(`SELECT ticket_id, depends_on_id, quote(declared_project), quote(declared_principal), quote(declared_actor), quote(declared_at) FROM ticket_dependencies ORDER BY ticket_id, depends_on_id`)
+	if err != nil {
+		t.Fatalf("dump: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var a, b, p, pr, ac, at string
+		if err := rows.Scan(&a, &b, &p, &pr, &ac, &at); err != nil {
+			t.Fatalf("scan dump: %v", err)
+		}
+		out = append(out, strings.Join([]string{a, b, p, pr, ac, at}, "|"))
+	}
+	return out
+}
+
+func tgRowFor(rows []string, from, to string) (string, bool) {
+	for _, r := range rows {
+		if strings.HasPrefix(r, from+"|"+to+"|") {
+			return r, true
+		}
+	}
+	return "", false
+}
+
+func TestDependencyRowsLiveMoveAndRebuildParity(t *testing.T) {
+	base := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	at := func(h int) time.Time { return base.Add(time.Duration(h) * time.Hour) }
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	final := map[string]model.Ticket{}
+	create := func(tk model.Ticket) {
+		t.Helper()
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.updated", Project: "tillr", TicketID: tk.ID, DisplayID: tk.DisplayID(), Status: tk.Status, Kind: tk.Kind, Actor: "r"}, ""); err != nil {
+			t.Fatalf("upsert %s: %v", tk.ID, err)
+		}
+		final[tk.ID] = tk
+	}
+	move := func(oldID string, moved model.Ticket) {
+		t.Helper()
+		if _, err := idx.MoveTicketAndEvent(oldID, moved, nil, model.Event{Type: "ticket.moved", Project: "tillr", TicketID: moved.ID, DisplayID: moved.DisplayID(), Status: moved.Status, Kind: moved.Kind, Actor: "r"}); err != nil {
+			t.Fatalf("move %s->%s: %v", oldID, moved.ID, err)
+		}
+		delete(final, oldID)
+		final[moved.ID] = moved
+	}
+
+	create(tgDepTicket("A-1", nil, nil, nil))
+	create(tgDepTicket("E-2", nil, []string{"A-1"}, []model.DependencyDeclaration{tgDecl("A-1", "p1", "a1", at(1))}))
+	create(tgDepTicket("D-3", nil, []string{"A-1", "C-1"}, []model.DependencyDeclaration{tgDecl("C-1", "p3", "a3", at(3)), tgDecl("A-1", "p2", "a2", at(2))}))
+	move("A-1", tgDepTicket("B-1", []string{"A-1"}, nil, nil))
+	create(tgDepTicket("F-4", nil, []string{"Z-9"}, nil))
+	move("B-1", tgDepTicket("C-1", []string{"A-1", "B-1"}, []string{"A-1", "C-1"}, nil))
+	create(tgDepTicket("H-6", []string{"Q-1"}, nil, nil))
+	create(tgDepTicket("J-7", []string{"Q-1"}, nil, nil))
+	create(tgDepTicket("K-8", nil, []string{"Q-1"}, []model.DependencyDeclaration{tgDecl("Q-1", "p8", "a8", at(8))}))
+	create(tgDepTicket("V-13", []string{"X-1"}, nil, nil))
+	create(tgDepTicket("X-1", nil, nil, nil))
+	create(tgDepTicket("N-14", nil, []string{"X-1"}, nil))
+	move("X-1", tgDepTicket("Y-2", []string{"X-1"}, nil, nil))
+	create(tgDepTicket("P-16", nil, nil, nil))
+	create(tgDepTicket("Q-17", nil, []string{"P-16"}, nil))
+	create(tgDepTicket("P-16", nil, []string{"Q-17"}, nil))
+	create(tgDepTicket("T-18", nil, []string{"P-16"}, []model.DependencyDeclaration{tgDecl("P-16", "p1", "a1", at(1)), tgDecl("P-16", "p9", "a9", at(0))}))
+
+	// A dangling alias reference becomes a canonical link when a later live write claims that alias.
+	create(tgDepTicket("M-20", nil, []string{"OLD-4"}, []model.DependencyDeclaration{tgDecl("OLD-4", "p20", "a20", at(20))}))
+	create(tgDepTicket("R-21", []string{"OLD-4"}, nil, nil))
+	if r, ok := tgRowFor(tgDumpRows(t, idx), "M-20", "R-21"); !ok || !strings.Contains(r, `'p20'`) {
+		t.Fatalf("live claim of alias should retarget dependent M-20 to R-21, rows=%v", tgDumpRows(t, idx))
+	}
+	if _, ok := tgRowFor(tgDumpRows(t, idx), "M-20", "OLD-4"); ok {
+		t.Fatalf("M-20 must not keep a dangling row after the alias resolves")
+	}
+
+	live := tgDumpRows(t, idx)
+
+	// Expected semantics, checked directly so parity cannot pass vacuously.
+	if r, ok := tgRowFor(live, "E-2", "C-1"); !ok || !strings.Contains(r, `'p1'`) {
+		t.Fatalf("E-2 should link C-1 attributed to p1 after multi-hop move, rows=%v", live)
+	}
+	if r, ok := tgRowFor(live, "D-3", "C-1"); !ok || !strings.Contains(r, `'p2'`) || !strings.Contains(r, `'2026-12-18T02:00:00Z'`) {
+		t.Fatalf("D-3 collapsed row should keep earliest declaration p2, rows=%v", live)
+	}
+	if _, ok := tgRowFor(live, "D-3", "A-1"); ok {
+		t.Fatalf("D-3 must not keep a row for the old ID: %v", live)
+	}
+	if r, ok := tgRowFor(live, "C-1", "C-1"); !ok || !strings.Contains(r, "NULL|NULL|NULL|NULL") {
+		t.Fatalf("collapsed canonical+alias self-loop must keep one unknown row, rows=%v", live)
+	}
+	if r, ok := tgRowFor(live, "F-4", "Z-9"); !ok || !strings.Contains(r, "NULL|NULL|NULL|NULL") {
+		t.Fatalf("dangling row missing: %v", live)
+	}
+	if r, ok := tgRowFor(live, "K-8", "Q-1"); !ok || !strings.Contains(r, `'p8'`) {
+		t.Fatalf("ambiguous row missing or unattributed: %v", live)
+	}
+	if _, ok := tgRowFor(live, "N-14", "X-1"); !ok {
+		t.Fatalf("move that makes a reference ambiguous must leave a row under oldID: %v", live)
+	}
+	if r, ok := tgRowFor(live, "T-18", "P-16"); !ok || !strings.Contains(r, `'p1'`) {
+		t.Fatalf("duplicate declaration must pair only the first: %v", live)
+	}
+	if _, ok := tgRowFor(live, "P-16", "Q-17"); !ok {
+		t.Fatalf("multi-edge loop row missing: %v", live)
+	}
+
+	bundles := func(reverse bool) []store.TicketBundle {
+		ids := make([]string, 0, len(final))
+		for id := range final {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		if reverse {
+			slices.Reverse(ids)
+		}
+		var out []store.TicketBundle
+		for _, id := range ids {
+			out = append(out, store.TicketBundle{Ticket: final[id]})
+		}
+		return out
+	}
+	for _, reverse := range []bool{false, true} {
+		fresh, err := Open(filepath.Join(t.TempDir(), "rebuilt.db"))
+		if err != nil {
+			t.Fatalf("Open rebuilt: %v", err)
+		}
+		if _, _, err := fresh.Rebuild(nil, bundles(reverse)); err != nil {
+			t.Fatalf("Rebuild(reverse=%v): %v", reverse, err)
+		}
+		got := tgDumpRows(t, fresh)
+		_ = fresh.Close()
+		if !slices.Equal(got, live) {
+			t.Fatalf("rebuild(reverse=%v) rows differ from live\nlive:    %v\nrebuilt: %v", reverse, live, got)
+		}
+	}
+}
+
+func TestDependencyDamagedStoreInspectableAndRepairable(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	bundles := []store.TicketBundle{
+		{Ticket: tgDepTicket("A-1", nil, []string{"A-1"}, nil)},
+		{Ticket: tgDepTicket("C-3", []string{"OLD-4"}, []string{"C-3", "OLD-4"}, nil)},
+		{Ticket: tgDepTicket("F-7", nil, []string{"Z-9"}, nil)},
+		{Ticket: tgDepTicket("H-6", []string{"Q-1"}, nil, nil)},
+		{Ticket: tgDepTicket("J-9", []string{"Q-1"}, nil, nil)},
+		{Ticket: tgDepTicket("G-10", nil, []string{"Q-1"}, nil)},
+		{Ticket: tgDepTicket("K-5", nil, []string{"L-6"}, nil)},
+		{Ticket: tgDepTicket("L-6", nil, []string{"K-5"}, nil)},
+	}
+	if _, _, err := idx.Rebuild(nil, bundles); err != nil {
+		t.Fatalf("Rebuild on damaged store: %v", err)
+	}
+	rows := tgDumpRows(t, idx)
+	for _, want := range [][2]string{{"A-1", "A-1"}, {"C-3", "C-3"}, {"F-7", "Z-9"}, {"G-10", "Q-1"}, {"K-5", "L-6"}, {"L-6", "K-5"}} {
+		if _, ok := tgRowFor(rows, want[0], want[1]); !ok {
+			t.Fatalf("row %v missing after Rebuild: %v", want, rows)
+		}
+	}
+	insp, err := idx.InspectDependencyGraph()
+	if err != nil {
+		t.Fatalf("InspectDependencyGraph: %v", err)
+	}
+	has := func(list []DependencyLinkRef, from, to string) bool {
+		for _, l := range list {
+			if l.TicketID == from && l.DependsOnID == to {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(insp.Dangling, "F-7", "Z-9") || !has(insp.Ambiguous, "G-10", "Q-1") {
+		t.Fatalf("dangling/ambiguous not reported: %+v", insp)
+	}
+	for _, c := range [][2]string{{"A-1", "A-1"}, {"C-3", "C-3"}, {"K-5", "L-6"}, {"L-6", "K-5"}} {
+		if !has(insp.Cyclic, c[0], c[1]) {
+			t.Fatalf("cycle row %v not reported: %+v", c, insp)
+		}
+	}
+	if has(insp.Cyclic, "F-7", "Z-9") {
+		t.Fatalf("dangling row reported as cyclic: %+v", insp)
+	}
+
+	// Repair through a canonical write: clearing L-6's link breaks the loop.
+	fixed := tgDepTicket("L-6", nil, nil, nil)
+	if _, err := idx.UpsertTicketAndEvent(fixed, model.Event{Type: "ticket.updated", Project: "tillr", TicketID: "L-6", DisplayID: fixed.DisplayID(), Status: "open", Kind: "task", Actor: "r"}, ""); err != nil {
+		t.Fatalf("repair upsert: %v", err)
+	}
+	insp, err = idx.InspectDependencyGraph()
+	if err != nil {
+		t.Fatalf("InspectDependencyGraph after repair: %v", err)
+	}
+	if has(insp.Cyclic, "K-5", "L-6") || has(insp.Cyclic, "L-6", "K-5") {
+		t.Fatalf("loop still reported after repair: %+v", insp)
+	}
+	if !has(insp.Cyclic, "A-1", "A-1") {
+		t.Fatalf("unrelated self-loop must stay inspectable: %+v", insp)
+	}
+}
+
+// TestDependencyLiveAliasRemovalMatchesRebuild covers an ambiguous alias becoming resolved when a holder
+// drops it: the dependent's stored row must follow the rebuild answer, not keep the old ambiguous key.
+func TestDependencyLiveAliasRemovalMatchesRebuild(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+	ev := func(tk model.Ticket) model.Event {
+		return model.Event{Type: "ticket.updated", Project: "tillr", TicketID: tk.ID, DisplayID: tk.DisplayID(), Status: tk.Status, Kind: tk.Kind, Actor: "r"}
+	}
+	b := tgDepTicket("B-1", []string{"A-1"}, nil, nil)
+	c := tgDepTicket("C-1", []string{"A-1"}, nil, nil)
+	d := tgDepTicket("D-1", nil, []string{"A-1"}, nil)
+	for _, tk := range []model.Ticket{b, c, d} {
+		if _, err := idx.UpsertTicketAndEvent(tk, ev(tk), ""); err != nil {
+			t.Fatalf("upsert %s: %v", tk.ID, err)
+		}
+	}
+	if r, ok := tgRowFor(tgDumpRows(t, idx), "D-1", "A-1"); !ok {
+		t.Fatalf("ambiguous reference should keep a row under A-1, got %v", r)
+	}
+
+	// B-1 drops alias A-1 while C-1 still holds it: D-1 must now resolve to C-1.
+	b.Aliases = nil
+	if _, err := idx.UpsertTicketAndEvent(b, ev(b), ""); err != nil {
+		t.Fatalf("upsert B-1 without alias: %v", err)
+	}
+	live := tgDumpRows(t, idx)
+	if _, ok := tgRowFor(live, "D-1", "A-1"); ok {
+		t.Fatalf("D-1 kept stale ambiguous row under A-1: %v", live)
+	}
+	if _, ok := tgRowFor(live, "D-1", "C-1"); !ok {
+		t.Fatalf("D-1 should resolve to C-1 after B-1 drops the alias: %v", live)
+	}
+
+	fresh, err := Open(filepath.Join(t.TempDir(), "rebuilt.db"))
+	if err != nil {
+		t.Fatalf("Open rebuilt: %v", err)
+	}
+	defer func() { _ = fresh.Close() }()
+	if _, _, err := fresh.Rebuild(nil, []store.TicketBundle{{Ticket: b}, {Ticket: c}, {Ticket: d}}); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	if got := tgDumpRows(t, fresh); !slices.Equal(got, live) {
+		t.Fatalf("rebuild rows differ from live\nlive:    %v\nrebuilt: %v", live, got)
+	}
+}
+
+// TestDependencyDeclarationsRoundTripThroughScanTicket checks that raw declarations persisted in
+// tickets.dependency_declarations_json come back on every read path, and that a declaration with
+// no recorded attribution stores SQL NULLs rather than empty strings.
+func TestDependencyDeclarationsRoundTripThroughScanTicket(t *testing.T) {
+	base := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	idx, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	target := tgDepTicket("B-1", nil, nil, nil)
+	if _, err := idx.UpsertTicketAndEvent(target, model.Event{Type: "ticket.created", Project: "tillr", TicketID: "B-1", Status: "open", Kind: "task", Actor: "r"}, ""); err != nil {
+		t.Fatalf("upsert B-1: %v", err)
+	}
+	// Z-9 has no paired declaration, so its link is unknown attribution and must store NULLs.
+	decls := []model.DependencyDeclaration{tgDecl("B-1", "p1", "a1", base.Add(time.Hour))}
+	dependent := tgDepTicket("A-1", nil, []string{"B-1", "Z-9"}, decls)
+	if _, err := idx.UpsertTicketAndEvent(dependent, model.Event{Type: "ticket.created", Project: "tillr", TicketID: "A-1", Status: "open", Kind: "task", Actor: "r"}, ""); err != nil {
+		t.Fatalf("upsert A-1: %v", err)
+	}
+
+	got, _, err := idx.GetTicket("A-1")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if len(got.DependencyDeclarations) != 1 {
+		t.Fatalf("GetTicket declarations = %+v, want 1", got.DependencyDeclarations)
+	}
+	first := got.DependencyDeclarations[0]
+	if first.Target != "B-1" || first.Principal != "p1" || first.Actor != "a1" || !first.DeclaredAt.Equal(base.Add(time.Hour)) {
+		t.Fatalf("first declaration did not round-trip: %+v", first)
+	}
+
+	listed, err := idx.ListTickets(ListFilter{})
+	if err != nil {
+		t.Fatalf("ListTickets: %v", err)
+	}
+	var fromList model.Ticket
+	for _, tk := range listed {
+		if tk.ID == "A-1" {
+			fromList = tk
+		}
+	}
+	if len(fromList.DependencyDeclarations) != 1 {
+		t.Fatalf("ListTickets declarations = %+v, want 1", fromList.DependencyDeclarations)
+	}
+
+	rows := tgDumpRows(t, idx)
+	if r, ok := tgRowFor(rows, "A-1", "Z-9"); !ok || !strings.Contains(r, "|NULL|NULL|NULL|NULL") {
+		t.Fatalf("undeclared-attribution row should be all NULL, rows=%v", rows)
+	}
+	if r, ok := tgRowFor(rows, "A-1", "B-1"); !ok || strings.Contains(r, "NULL") {
+		t.Fatalf("recorded row should carry attribution, rows=%v", rows)
 	}
 }

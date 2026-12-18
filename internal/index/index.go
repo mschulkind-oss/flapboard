@@ -412,7 +412,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "20"
+	const targetSchemaVersion = "21"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -475,6 +475,7 @@ func (idx *Index) initSchema() error {
 		survey_pinged_at TEXT NOT NULL DEFAULT '',
 		target_pinged_at_json TEXT NOT NULL DEFAULT '{}',
 		depends_on_json TEXT NOT NULL DEFAULT '[]',
+		dependency_declarations_json TEXT NOT NULL DEFAULT '[]',
 		reporter TEXT NOT NULL,
 		watchers_json TEXT NOT NULL DEFAULT '[]',
 		acked_by_json TEXT NOT NULL DEFAULT '{}',
@@ -585,6 +586,10 @@ func (idx *Index) initSchema() error {
 	CREATE TABLE IF NOT EXISTS ticket_dependencies (
 		ticket_id TEXT NOT NULL,
 		depends_on_id TEXT NOT NULL,
+		declared_project TEXT,
+		declared_principal TEXT,
+		declared_actor TEXT,
+		declared_at TEXT,
 		PRIMARY KEY (ticket_id, depends_on_id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_ticket_deps_target ON ticket_dependencies(depends_on_id, ticket_id);
@@ -718,7 +723,7 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 	}
 
 	for _, b := range bundles {
-		if err := upsertTicketTx(tx, b.Ticket); err != nil {
+		if err := upsertTicketRowTx(tx, b.Ticket); err != nil {
 			return "", 0, err
 		}
 		for _, c := range b.Comments {
@@ -729,6 +734,11 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		if err := rebuildFTSTx(tx, b.Ticket, b.Comments); err != nil {
 			return "", 0, err
 		}
+	}
+
+	// Pass 2: every alias is loaded, so each dependent's links are computed independent of file order.
+	if err := recomputeAllDependenciesTx(tx, bundles); err != nil {
+		return "", 0, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -770,6 +780,10 @@ func (idx *Index) MoveTicketAndEvent(oldID string, moved model.Ticket, comments 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	prevAliases, err := storedAliasesTx(tx, oldID)
+	if err != nil {
+		return model.Event{}, err
+	}
 	if _, err := tx.Exec(`DELETE FROM tickets WHERE id = ?`, oldID); err != nil {
 		return model.Event{}, err
 	}
@@ -785,11 +799,14 @@ func (idx *Index) MoveTicketAndEvent(oldID string, moved model.Ticket, comments 
 	if _, err := tx.Exec(`DELETE FROM ticket_dependencies WHERE ticket_id = ?`, oldID); err != nil {
 		return model.Event{}, err
 	}
-	if _, err := tx.Exec(`UPDATE ticket_dependencies SET depends_on_id = ? WHERE depends_on_id = ?`, moved.ID, oldID); err != nil {
+	names := append([]string{oldID, moved.ID}, moved.Aliases...)
+	names = append(names, prevAliases...)
+	dependents, err := affectedDependentsTx(tx, names, moved.ID)
+	if err != nil {
 		return model.Event{}, err
 	}
 
-	if err := upsertTicketTx(tx, moved); err != nil {
+	if err := upsertTicketRowTx(tx, moved); err != nil {
 		return model.Event{}, err
 	}
 	for _, c := range comments {
@@ -799,6 +816,20 @@ func (idx *Index) MoveTicketAndEvent(oldID string, moved model.Ticket, comments 
 	}
 	if err := rebuildFTSTx(tx, moved, comments); err != nil {
 		return model.Event{}, err
+	}
+
+	// Recompute, never patch: the moved ticket and every dependent that named oldID or moved.ID.
+	resolver, err := loadDependencyResolverTx(tx)
+	if err != nil {
+		return model.Event{}, err
+	}
+	if err := replaceTicketDependenciesTx(tx, moved.ID, moved.DependsOn, moved.DependencyDeclarations, resolver); err != nil {
+		return model.Event{}, err
+	}
+	for _, id := range dependents {
+		if err := recomputeStoredDependenciesTx(tx, id, resolver); err != nil {
+			return model.Event{}, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -985,7 +1016,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 	row := idx.db.QueryRow(`
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
-		       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+		       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 		       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json,
 		       created_at, updated_at
 		FROM tickets WHERE id = ?`, targetID)
@@ -1000,7 +1031,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 		row = idx.db.QueryRow(`
 			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 			       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
-			       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+			       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 			       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json,
 			       created_at, updated_at
 			FROM tickets WHERE id = ?`, resolvedID)
@@ -1129,7 +1160,7 @@ func (idx *Index) listTicketsLocked(f ListFilter) ([]model.Ticket, error) {
 	q := `
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
-		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.depends_on_json, t.dependency_declarations_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state, t.request_json,
 		       t.created_at, t.updated_at
 		FROM tickets t`
@@ -1240,7 +1271,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 		tRows, err := idx.db.Query(`
 			SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 			       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
-			       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+			       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 			       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json,
 			       created_at, updated_at
 			FROM tickets WHERE id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
@@ -1557,7 +1588,7 @@ func upsertProjectTx(tx *sql.Tx, p model.Project) error {
 	return err
 }
 
-func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
+func upsertTicketRowTx(tx *sql.Tx, t model.Ticket) error {
 	aliasesJSON, _ := json.Marshal(nonNilSlice(t.Aliases))
 	labelsJSON, _ := json.Marshal(nonNilSlice(t.Labels))
 	topicsJSON, _ := json.Marshal(nonNilSlice(t.Topics))
@@ -1576,6 +1607,7 @@ func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
 		targetPingedAtJSON = []byte("{}")
 	}
 	dependsOnJSON, _ := json.Marshal(nonNilSlice(t.DependsOn))
+	declsJSON, _ := json.Marshal(nonNilDeclarations(t.DependencyDeclarations))
 	watchersJSON, _ := json.Marshal(nonNilSlice(t.Watchers))
 	ackedByJSON, _ := json.Marshal(t.AckedBy)
 	if len(t.AckedBy) == 0 {
@@ -1593,13 +1625,13 @@ func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
 		INSERT OR REPLACE INTO tickets (
 			id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 			labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
-			depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+			depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 			provenance, trust, sensitivity, source_ref, lifecycle_state, request_json,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.Slug, string(aliasesJSON), t.Project, t.Kind, t.Title, t.Body, t.Status, t.Priority, t.ProposedPriority, t.Severity, t.ProposedSeverity,
 		string(labelsJSON), string(topicsJSON), string(targetsJSON), string(excludedTargetsJSON), t.FollowUpOf, draftInt, surveyPingedAtStr, string(targetPingedAtJSON),
-		string(dependsOnJSON), t.Reporter, string(watchersJSON), string(ackedByJSON), string(ctxJSON), string(extJSON),
+		string(dependsOnJSON), string(declsJSON), t.Reporter, string(watchersJSON), string(ackedByJSON), string(ctxJSON), string(extJSON),
 		t.Provenance, t.Trust, t.Sensitivity, t.SourceRef, t.LifecycleState, requestJSON,
 		t.CreatedAt.UTC().Format(time.RFC3339), t.UpdatedAt.UTC().Format(time.RFC3339),
 	)
@@ -1617,15 +1649,35 @@ func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`DELETE FROM ticket_dependencies WHERE ticket_id = ?`, t.ID); err != nil {
+	return nil
+}
+
+// upsertTicketTx writes a ticket row and its dependency links, then recomputes every other dependent
+// that names this ticket or one of its aliases, so a new ID resolves references the same way rebuild does.
+func upsertTicketTx(tx *sql.Tx, t model.Ticket) error {
+	// Aliases the row held before this write still matter: dependents that named them may now resolve differently.
+	prevAliases, err := storedAliasesTx(tx, t.ID)
+	if err != nil {
 		return err
 	}
-	for _, dep := range t.DependsOn {
-		dep = strings.TrimSpace(dep)
-		if dep == "" || dep == t.ID {
-			continue
-		}
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO ticket_dependencies (ticket_id, depends_on_id) VALUES (?, ?)`, t.ID, dep); err != nil {
+	if err := upsertTicketRowTx(tx, t); err != nil {
+		return err
+	}
+	resolver, err := loadDependencyResolverTx(tx)
+	if err != nil {
+		return err
+	}
+	if err := replaceTicketDependenciesTx(tx, t.ID, t.DependsOn, t.DependencyDeclarations, resolver); err != nil {
+		return err
+	}
+	names := append([]string{t.ID}, t.Aliases...)
+	names = append(names, prevAliases...)
+	dependents, err := affectedDependentsTx(tx, names, t.ID)
+	if err != nil {
+		return err
+	}
+	for _, id := range dependents {
+		if err := recomputeStoredDependenciesTx(tx, id, resolver); err != nil {
 			return err
 		}
 	}
@@ -1794,17 +1846,20 @@ func scanTicket(s scanner) (model.Ticket, error) {
 	var t model.Ticket
 	var aliasesJSON, labelsJSON, topicsJSON, targetsJSON, excludedTargetsJSON, surveyPingedAtStr, targetPingedAtJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr string
 	var draftInt int
-	var requestJSON string
+	var requestJSON, declsJSON string
 	if err := s.Scan(
 		&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
 		&labelsJSON, &topicsJSON, &targetsJSON, &excludedTargetsJSON, &t.FollowUpOf, &draftInt, &surveyPingedAtStr, &targetPingedAtJSON,
-		&dependsOnJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
+		&dependsOnJSON, &declsJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &ctxJSON, &extJSON,
 		&t.Provenance, &t.Trust, &t.Sensitivity, &t.SourceRef, &t.LifecycleState, &requestJSON,
 		&createdStr, &updatedStr,
 	); err != nil {
 		return model.Ticket{}, err
 	}
 	hydrateTicketJSON(&t, aliasesJSON, labelsJSON, topicsJSON, targetsJSON, excludedTargetsJSON, draftInt, surveyPingedAtStr, targetPingedAtJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr)
+	if declsJSON != "" && declsJSON != "null" && declsJSON != "[]" {
+		_ = json.Unmarshal([]byte(declsJSON), &t.DependencyDeclarations)
+	}
 	if requestJSON != "" {
 		var req model.HumanRequest
 		if err := json.Unmarshal([]byte(requestJSON), &req); err == nil {
@@ -2458,7 +2513,7 @@ func attentionTicketsQuery(projs []string, topicsByProject map[string][]string, 
 	q := `
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
-		       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+		       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 		       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json,
 		       created_at, updated_at
 		FROM tickets`
@@ -3157,7 +3212,7 @@ func (idx *Index) ListSurveysForProjects(statuses []string, allowed []string, li
 	query := fmt.Sprintf(`
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
-		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.depends_on_json, t.dependency_declarations_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state, t.request_json,
 		       t.created_at, t.updated_at
 		FROM tickets t INDEXED BY idx_tickets_surveys
@@ -3219,7 +3274,7 @@ func (idx *Index) ListSurveyFollowupsForProjects(surveyID string, allowed []stri
 	rows, err := idx.db.Query(`
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
-		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.depends_on_json, t.dependency_declarations_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state, t.request_json,
 		       t.created_at, t.updated_at
 		FROM tickets t
@@ -3341,7 +3396,7 @@ func (idx *Index) DependentTickets(blockerID string) ([]model.Ticket, error) {
 	rows, err := idx.db.Query(`
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
-		       t.depends_on_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
+		       t.depends_on_json, t.dependency_declarations_json, t.reporter, t.watchers_json, t.acked_by_json, t.context_json, t.external_ref_json,
 		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state, t.request_json,
 		       t.created_at, t.updated_at
 		FROM ticket_dependencies d
@@ -3808,7 +3863,7 @@ func (idx *Index) GetRoadmapTicketBySourceRef(project, sourceRef string) (model.
 	row := idx.db.QueryRow(`
 		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
 		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, draft, survey_pinged_at, target_pinged_at_json,
-		       depends_on_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+		       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
 		       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json,
 		       created_at, updated_at
 		FROM tickets
