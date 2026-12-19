@@ -185,7 +185,7 @@ export interface RoadmapSectionView {
   DisplayName: string
   PublishedAt: string | null
   ContentHash: string
-  Verification: { Status: string; VerifiedAt: string | null; Reason: string }
+  Verification: { Status: string; VerifiedAt: string | null; Reason: string; SourceURL?: string }
   Entries: RoadmapEntry[] | null
   Docs: RoadmapDoc[] | null
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,10 +23,12 @@ Sync a checkout roadmap to the hub, or show a project's synced roadmap.
 
 Subcommands:
   sync      Parse docs/roadmap.md locally and push it to the hub (--project, --file, --root, --url, --token, --json)
-  PROJECT   Show the synced roadmap entries for a project (--url, --token, --json)
+  sync --retrieve  Ask the hub to retrieve the public roadmap from its configured public source (--project, --url, --token, --json)
+  PROJECT   Show the synced roadmap entries and public source verification for a project (--url, --token, --json)
 
 Examples:
   flapboard roadmap sync --project flapboard
+  flapboard roadmap sync --project flapboard --retrieve
   flapboard roadmap flapboard --json
 `)
 }
@@ -110,8 +113,9 @@ func cmdRoadmapSync(args []string, stdout, stderr io.Writer) error {
 	repo := fs.String("repo", "", "source repository (owner/name) recorded as provenance")
 	revision := fs.String("revision", "", "source revision recorded as provenance")
 	jsonOut := fs.Bool("json", false, "output JSON")
+	retrieve := fs.Bool("retrieve", false, "ask the hub to retrieve the public roadmap from its configured public source instead of pushing a local file")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "usage: flapboard roadmap sync [--project <slug>] [--file <path>] [--root <dir>] [--repo <repo>] [--revision <rev>] [--url <url>] [--token <tok>] [--json]")
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard roadmap sync [--project <slug>] [--file <path>] [--root <dir>] [--repo <repo>] [--revision <rev>] [--url <url>] [--token <tok>] [--json] [--retrieve]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -123,6 +127,19 @@ func cmdRoadmapSync(args []string, stdout, stderr io.Writer) error {
 	slug, err := resolveProjectSlug(*project)
 	if err != nil {
 		return err
+	}
+	if *retrieve {
+		var refused []string
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "file", "root", "repo", "revision":
+				refused = append(refused, "--"+f.Name)
+			}
+		})
+		if len(refused) > 0 {
+			return fmt.Errorf("--retrieve fetches the public roadmap from the hub's configured source and cannot be combined with %s", strings.Join(refused, ", "))
+		}
+		return cmdRoadmapRetrieve(slug, *baseURL, *token, *jsonOut, stdout, stderr)
 	}
 	rootAbs, err := resolveRoot(*root)
 	if err != nil {
@@ -168,6 +185,90 @@ func cmdRoadmapSync(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// roadmapRetrieveResponse mirrors the hub's POST /v1/projects/{slug}/roadmap/retrieve success body.
+type roadmapRetrieveResponse struct {
+	Project      string                          `json:"project"`
+	ContentHash  string                          `json:"content_hash"`
+	NoOp         bool                            `json:"no_op"`
+	SyncedAt     time.Time                       `json:"synced_at"`
+	Verification model.RoadmapVerificationRecord `json:"verification"`
+}
+
+// cmdRoadmapRetrieve asks the hub to retrieve the project's public roadmap. It prints the verification
+// result honestly: a verified retrieval prints its source link, while 409 and 502 exit non-zero with
+// the hub's failure reason.
+func cmdRoadmapRetrieve(slug, baseURL, token string, jsonOut bool, stdout, stderr io.Writer) error {
+	c, err := newClientWithStderr(baseURL, token, "", stderr)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+"/v1/projects/"+url.PathEscape(slug)+"/roadmap/retrieve", nil)
+	if err != nil {
+		return err
+	}
+	c.applyAuthHeaders(req)
+	if c.actor != "" {
+		req.Header.Set("X-Actor", c.actor)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	// The hub's error envelope is {"code": <machine code>, "error": <human text>}. The 502 verification
+	// failure carries its code in "error", its text in "message", and the verification record.
+	var env struct {
+		Code         string                          `json:"code"`
+		Error        string                          `json:"error"`
+		Message      string                          `json:"message"`
+		Verification model.RoadmapVerificationRecord `json:"verification"`
+	}
+	_ = json.Unmarshal(raw, &env)
+	switch {
+	case resp.StatusCode == http.StatusNotFound && env.Code == "" && env.Error == "":
+		return fmt.Errorf("hub returned 404 for roadmap retrieve: the hub predates public roadmap retrieval\nhint: upgrade the hub to a release that supports 'flapboard roadmap sync --retrieve'")
+	case resp.StatusCode == http.StatusConflict:
+		return fmt.Errorf("public roadmap retrieval is not enabled for %s (code=%s: %s)\nhint: set public_roadmap.enabled and public_roadmap.retrieve in sharing.yaml",
+			slug, emptyDash(env.Code), emptyDash(env.Error))
+	case resp.StatusCode == http.StatusBadGateway:
+		return fmt.Errorf("public roadmap verification failed for %s (code=%s: %s): status=%s reason=%s source_repo=%s source_path=%s verified_at=%s",
+			slug, emptyDash(env.Error), emptyDash(env.Message), emptyDash(env.Verification.Status), emptyDash(env.Verification.Reason),
+			emptyDash(env.Verification.SourceRepo), emptyDash(env.Verification.SourcePath), verifiedAtText(env.Verification.VerifiedAt))
+	case resp.StatusCode >= 400:
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var res roadmapRetrieveResponse
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return fmt.Errorf("decode retrieve response: %w", err)
+	}
+	if jsonOut {
+		var pass any
+		if err := json.Unmarshal(raw, &pass); err != nil {
+			return err
+		}
+		return writeIndentedJSON(stdout, pass)
+	}
+	v := res.Verification
+	_, _ = fmt.Fprintf(stdout, "public roadmap retrieved: project=%s status=%s verified_at=%s source_revision=%s content_hash=%s no_op=%v\n",
+		slug, emptyDash(v.Status), verifiedAtText(v.VerifiedAt), emptyDash(v.SourceRevision), emptyDash(res.ContentHash), res.NoOp)
+	if v.SourceURL != "" {
+		_, _ = fmt.Fprintf(stdout, "source: %s\n", v.SourceURL)
+	}
+	return nil
+}
+
+// verifiedAtText renders a verification timestamp, or a dash when none was recorded.
+func verifiedAtText(t *time.Time) string {
+	if t == nil {
+		return "-"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
 // roadmapSyncResponse mirrors the hub's POST /v1/projects/{slug}/roadmap/sync result.
 type roadmapSyncResponse struct {
 	Project     string    `json:"project"`
@@ -179,10 +280,11 @@ type roadmapSyncResponse struct {
 
 // roadmapListPayload mirrors GET /v1/projects/{slug}/roadmap.
 type roadmapListPayload struct {
-	Project     string               `json:"project"`
-	ContentHash string               `json:"content_hash"`
-	SyncedAt    time.Time            `json:"synced_at"`
-	Entries     []model.RoadmapEntry `json:"entries"`
+	Project            string                           `json:"project"`
+	ContentHash        string                           `json:"content_hash"`
+	SyncedAt           time.Time                        `json:"synced_at"`
+	Entries            []model.RoadmapEntry             `json:"entries"`
+	SourceVerification *model.RoadmapVerificationRecord `json:"source_verification,omitempty"`
 }
 
 func cmdRoadmapList(args []string, stdout, stderr io.Writer) error {
@@ -208,14 +310,32 @@ func cmdRoadmapList(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	var resp roadmapListPayload
-	if err := c.doJSON(http.MethodGet, "/v1/projects/"+url.PathEscape(slug)+"/roadmap", nil, "", &resp); err != nil {
+	var raw map[string]any
+	if err := c.doJSON(http.MethodGet, "/v1/projects/"+url.PathEscape(slug)+"/roadmap", nil, "", &raw); err != nil {
 		return err
 	}
 	if *jsonOut {
-		return writeIndentedJSON(stdout, resp)
+		return writeIndentedJSON(stdout, raw)
+	}
+	var resp roadmapListPayload
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, &resp); err != nil {
+		return err
 	}
 	_, _ = fmt.Fprintf(stdout, "roadmap: %s (content_hash=%s)\n", emptyDash(resp.Project), emptyDash(resp.ContentHash))
+	if sv := resp.SourceVerification; sv != nil {
+		_, _ = fmt.Fprintf(stdout, "source verification: status=%s verified_at=%s", emptyDash(sv.Status), verifiedAtText(sv.VerifiedAt))
+		if sv.SourceURL != "" {
+			_, _ = fmt.Fprintf(stdout, " source=%s", sv.SourceURL)
+		}
+		if sv.Reason != "" {
+			_, _ = fmt.Fprintf(stdout, " reason=%s", sv.Reason)
+		}
+		_, _ = fmt.Fprintln(stdout)
+	}
 	if len(resp.Entries) == 0 {
 		_, _ = fmt.Fprintln(stdout, "entries: (none)")
 		return nil

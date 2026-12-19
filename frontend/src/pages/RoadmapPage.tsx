@@ -40,6 +40,16 @@ function SectionCard({ section }: { section: RoadmapSectionView }) {
         Published {section.PublishedAt ?? 'no data'} · hash{' '}
         <code>{section.ContentHash || 'no data'}</code> ·{' '}
         <Badge tone={verificationTone(v.Status)}>{v.Status || 'unverified'}</Badge>
+        {v.VerifiedAt && v.Status === 'verified' ? ` verified ${v.VerifiedAt}` : ''}
+        {v.VerifiedAt && v.Status === 'failed' ? ` failed ${v.VerifiedAt}` : ''}
+        {v.SourceURL ? (
+          <>
+            {' · '}
+            <a href={v.SourceURL} target="_blank" rel="noopener noreferrer">
+              source
+            </a>
+          </>
+        ) : null}
         {v.Reason ? ` ${v.Reason}` : ''}
       </p>
       {section.EntriesUnavailable ? <Notice tone="warn">Entries unavailable.</Notice> : null}

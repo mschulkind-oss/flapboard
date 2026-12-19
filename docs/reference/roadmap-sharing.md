@@ -136,3 +136,69 @@ Procedure:
 5. To re-upgrade, install the `tg-5` hub again, then remove the covering rules. Audiences and the charter take effect again.
 
 While the rules are present and the newer hub is running, the new hub enforces them as well. Covered audience members then get no roadmap data at all (no discovery, no roadmap reads, no ticket reads), which is stricter than the audience view. Their charter access follows the charter's own policy, as described above.
+
+## 7. Public roadmap retrieval
+
+A project may publish its roadmap from a public GitHub source. The hub then retrieves it without a checkout, verifies the exact snapshot it serves, and withdraws it from non-owners whenever that verification does not hold. Retrieval is off by default.
+
+### Enablement
+
+Add a `public_roadmap` block to `<store>/<project>/sharing.yaml`:
+
+```yaml
+# <store>/<project>/sharing.yaml
+roadmap_source: github.com/acme/app   # a public GitHub repository, valid per section 3
+public_roadmap:
+  enabled: true                       # opt in to public roadmap handling
+  retrieve: true                      # allow unauthenticated hub retrieval
+  path: docs/roadmap.md               # optional; defaults to project docs.roadmap, then docs/roadmap.md
+  ref: main                           # optional; defaults to the project's default_branch
+```
+
+Prerequisites:
+
+- `public_roadmap.enabled: true` and `public_roadmap.retrieve: true`. Retrieve without enabled is reported as an invalid setting.
+- A valid public GitHub `roadmap_source`, or `project.yaml` `repo` when `roadmap_source` is empty.
+- A valid repository-relative `path`.
+
+`project.yaml` visibility and compartment or policy rules still decide who may discover and read the project. They do not gate retrieval or verification.
+
+Retrieval happens in two ways: during ordinary sync (the GitHub syncer polls and retrieves public roadmaps on its timer), and on demand:
+
+```sh
+flapboard roadmap sync --project acme-app --retrieve
+```
+
+`--retrieve` reads nothing from the local checkout. It cannot be combined with `--file`, `--root`, `--repo`, or `--revision`. The endpoint is `POST /v1/projects/{slug}/roadmap/retrieve`, which requires roadmap sync permission.
+
+### Verification states
+
+Each retrieval leaves one source verification record. It has a status, a `verified_at` time, and, for a verified record, the source revision and source URL. `flapboard roadmap <project>` and `GET /v1/projects/{slug}/roadmap` report it as `source_verification`.
+
+| Status | Meaning | Non-owner read |
+| --- | --- | --- |
+| `verified` | The current snapshot matches the public source at `source_revision`. | Public entries, `kind: roadmap` tickets, counts, search hits, and roadmap events are visible. |
+| `failed` | Retrieval or verification failed. `reason` says why, for example a missing file, a non-GitHub source, or a transient upstream error. | Withdrawn. |
+| `unverified` | No verification matches the current snapshot, for example after a manual push. | Withdrawn. |
+
+On the retrieve endpoint, a failed verification returns `502` with `error: public_roadmap_verification_failed` and the `verification` record. Opt-out returns `409 public_roadmap_not_enabled`.
+
+Owners always keep full read access. Audience views (section 4) receive only `status` and `verified_at` for `source_verification`; the source link, reason, and provenance are withheld from them.
+
+### Withdrawal
+
+Non-owners lose all public roadmap content when any of these holds:
+
+- `public_roadmap.enabled` is false or the block is removed (opt-out), whether the project was previously verified or failed.
+- The snapshot is unverified, or its hash or source has drifted from the verified record, including after a manual `roadmap sync` push.
+- The project was converted to private, or a transient retrieval failure occurred.
+
+Withdrawal covers public entries, `kind: roadmap` tickets, counts, search hits, and roadmap events. When no public entry remains readable, the roadmap snapshot hash and synced time are withheld from non-owners. Restoring a verified state restores read access immediately, with no manual approval.
+
+Separate things are not affected by withdrawal: approved audience overlays (section 4), private docs, and linked private roadmap entries stay as they were. Projects that never opted in behave as they did before.
+
+### Rollback
+
+To stop public disclosure at once, set `public_roadmap.enabled: false` (or remove the block) in `sharing.yaml`. No restart is needed. Non-owners lose public content on their next read or event. Do not delete `sharing.yaml` or the stored records to roll back.
+
+Rollback to a pre-`tg-6` hub: the older hub ignores `public_roadmap` and the `/retrieve` endpoint. It serves the roadmap as stored, so public content may become visible again there. Before rolling back, opt out (`enabled: false`) and add covering rules as described in section 6. Then roll back the binary. Re-upgrading restores the previous state of the `public_roadmap` block.

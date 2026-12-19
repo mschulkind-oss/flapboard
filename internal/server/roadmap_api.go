@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -41,6 +42,9 @@ func (g *readGate) itemAllowed(action, project, visibility string, audience []st
 		return false
 	}
 	if action == policy.ActionRoadmapRead && g.roadmapViewFor(slug).kind == viewAudience && model.NormalizeVisibility(visibility) != model.VisibilityPublic {
+		return false
+	}
+	if action == policy.ActionRoadmapRead && model.NormalizeVisibility(visibility) == model.VisibilityPublic && g.publicRoadmapWithdrawn(slug) {
 		return false
 	}
 	res := policy.Resource{Project: slug, Visibility: model.NormalizeVisibility(visibility), AudienceTags: audience}
@@ -176,19 +180,138 @@ func (g *readGate) projectEntryLinks(e model.RoadmapEntry) model.RoadmapEntry {
 	return e
 }
 
+// sourceVerificationWire projects the effective public source verification for the caller. Owners
+// get the full record; audience views get only D8's allowlist (status and verified_at); other
+// source views get the provenance fields, with source_revision and source_url only when verified.
+func (g *readGate) sourceVerificationWire(slug string, kind string) map[string]any {
+	st := g.publicRoadmapState(slug)
+	eff := st.Effective
+	if eff == nil {
+		return nil
+	}
+	if policy.IsOwnerPrincipal(g.principal, slug) {
+		out := map[string]any{"status": eff.Status, "reason": eff.Reason, "content_hash": eff.ContentHash,
+			"source_repo": eff.SourceRepo, "source_path": eff.SourcePath, "source_ref": eff.SourceRef,
+			"source_revision": eff.SourceRevision, "source_url": eff.SourceURL, "public_managed": eff.PublicManaged}
+		if eff.VerifiedAt != nil {
+			out["verified_at"] = eff.VerifiedAt
+		}
+		return out
+	}
+	out := map[string]any{"status": eff.Status}
+	if eff.VerifiedAt != nil {
+		out["verified_at"] = eff.VerifiedAt
+	}
+	if kind == viewAudience {
+		return out
+	}
+	out["reason"] = eff.Reason
+	out["source_repo"] = eff.SourceRepo
+	out["source_path"] = eff.SourcePath
+	if eff.Status == model.VerificationVerified {
+		out["source_revision"] = eff.SourceRevision
+		out["source_url"] = eff.SourceURL
+	}
+	return out
+}
+
+func (s *Server) handleRetrievePublicRoadmap(w http.ResponseWriter, r *http.Request) {
+	slug := normalizeAPISlug(r.PathValue("slug"))
+	if !s.authorizeSync(w, r, slug, policy.ActionRoadmapSync) {
+		return
+	}
+	res, err := s.hub.RetrievePublicRoadmap(r.Context(), slug)
+	switch {
+	case errors.Is(err, hub.ErrPublicRoadmapNotEnabled):
+		writeError(w, http.StatusConflict, "public_roadmap_not_enabled", "public roadmap retrieval is not enabled for this project")
+		return
+	case errors.Is(err, store.ErrNotFound):
+		writeNotFoundItem(w)
+		return
+	case res.Verification.Status == model.VerificationFailed:
+		msg := res.Verification.Reason
+		if err != nil {
+			msg = err.Error()
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":        "public_roadmap_verification_failed",
+			"message":      msg,
+			"verification": res.Verification,
+		})
+		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "retrieve_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project":      slug,
+		"content_hash": res.ContentHash,
+		"no_op":        res.NoOp,
+		"synced_at":    res.SyncedAt,
+		"verification": res.Verification,
+	})
+}
+
+// roadmapRows is one roadmap read bound to a single public roadmap state: the index entries and the
+// snapshot fingerprint were read between two equal reads of that state.
+type roadmapRows struct {
+	entries  []model.RoadmapEntry
+	hash     string
+	syncedAt time.Time
+	hashErr  error
+}
+
+// roadmapReadHook, when set by tests, runs between the entry read and the fingerprint read of
+// stableRoadmapRows so a test can interleave a snapshot or verification change.
+var roadmapReadHook func(slug string)
+
+// roadmapRowsAttempts bounds how often stableRoadmapRows re-reads a changing public roadmap.
+const roadmapRowsAttempts = 3
+
+// stableRoadmapRows loads slug's roadmap rows so they and the public roadmap state used to filter
+// them describe the same snapshot. The state is read before and after the rows; a change between the
+// two reads retries. If the state keeps changing, public content is withheld for this request.
+func (g *readGate) stableRoadmapRows(slug string) (roadmapRows, error) {
+	slug = normalizeAPISlug(slug)
+	var out roadmapRows
+	for attempt := 0; attempt < roadmapRowsAttempts; attempt++ {
+		before := g.srv.hub.PublicRoadmapState(slug)
+		entries, err := g.srv.hub.Index().ListRoadmapEntries(slug)
+		if err != nil {
+			return out, err
+		}
+		if roadmapReadHook != nil {
+			roadmapReadHook(slug)
+		}
+		hash, syncedAt, hashErr := g.srv.hub.Index().GetSnapshotHash(slug, "roadmap")
+		out = roadmapRows{entries: entries, hash: hash, syncedAt: syncedAt, hashErr: hashErr}
+		after := g.srv.hub.PublicRoadmapState(slug)
+		if reflect.DeepEqual(before, after) {
+			g.setPublicRoadmapState(slug, after)
+			return out, nil
+		}
+	}
+	g.setPublicRoadmapState(slug, hub.PublicRoadmapStatus{
+		Withdrawn: true,
+		Effective: &model.RoadmapVerificationRecord{Status: model.VerificationFailed, Reason: "public roadmap changed during read"},
+	})
+	out.hash, out.syncedAt, out.hashErr = "", time.Time{}, nil
+	return out, nil
+}
+
 func (s *Server) handleListRoadmap(w http.ResponseWriter, r *http.Request) {
 	slug := normalizeAPISlug(r.PathValue("slug"))
 	g, ok := s.visibleProject(w, r, slug)
 	if !ok {
 		return
 	}
-	entries, err := s.hub.Index().ListRoadmapEntries(slug)
+	rows, err := g.stableRoadmapRows(slug)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "list_roadmap_failed", err.Error())
 		return
 	}
-	out := make([]model.RoadmapEntry, 0, len(entries))
-	for _, e := range entries {
+	out := make([]model.RoadmapEntry, 0, len(rows.entries))
+	for _, e := range rows.entries {
 		if g.itemAllowed(policy.ActionRoadmapRead, slug, e.Visibility, e.AudienceTags) {
 			out = append(out, e)
 		}
@@ -213,25 +336,37 @@ func (s *Server) handleListRoadmap(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "list_roadmap_failed", err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"project":      slug,
 			"content_hash": hash,
 			"synced_at":    syncedAt,
 			"entries":      out,
 			"view":         view.wire(),
-		})
+		}
+		if sv := g.sourceVerificationWire(slug, viewAudience); sv != nil {
+			resp["source_verification"] = sv
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	hash, syncedAt, err := s.hub.Index().GetSnapshotHash(slug, "roadmap")
-	if err != nil {
+	hash, syncedAt := rows.hash, rows.syncedAt
+	if rows.hashErr != nil {
 		hash, syncedAt = "", time.Time{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	if g.publicRoadmapWithdrawn(slug) && len(out) == 0 {
+		// Withdrawn public content must not leak its snapshot fingerprint to non-owners.
+		hash, syncedAt = "", time.Time{}
+	}
+	resp := map[string]any{
 		"project":      slug,
 		"content_hash": hash,
 		"synced_at":    syncedAt,
 		"entries":      out,
-	})
+	}
+	if sv := g.sourceVerificationWire(slug, viewSource); sv != nil {
+		resp["source_verification"] = sv
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleListDocs(w http.ResponseWriter, r *http.Request) {
@@ -450,16 +585,19 @@ func (s *Server) handleListAudienceVersions(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"project":                slug,
-		"repositories":           listing.Repositories,
-		"roadmap_source":         listing.RoadmapSource,
-		"roadmap_source_invalid": listing.RoadmapSourceInvalid,
-		"sharing_errors":         listing.SharingErrors,
-		"audience_errors":        listing.AudienceErrors,
-		"audiences":              listing.Audiences,
-		"source_verification":    listing.SourceVerification,
-		"rollback_ready":         rollbackReady,
-		"rollback_uncovered":     uncovered,
+		"project":                        slug,
+		"repositories":                   listing.Repositories,
+		"roadmap_source":                 listing.RoadmapSource,
+		"roadmap_source_invalid":         listing.RoadmapSourceInvalid,
+		"sharing_errors":                 listing.SharingErrors,
+		"audience_errors":                listing.AudienceErrors,
+		"audiences":                      listing.Audiences,
+		"source_verification":            listing.SourceVerification,
+		"public_roadmap":                 listing.PublicRoadmap,
+		"public_roadmap_errors":          listing.PublicRoadmapErrors,
+		"source_verification_superseded": listing.SourceVerificationSuperseded,
+		"rollback_ready":                 rollbackReady,
+		"rollback_uncovered":             uncovered,
 	})
 }
 

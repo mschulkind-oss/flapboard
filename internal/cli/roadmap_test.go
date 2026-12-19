@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -438,5 +439,50 @@ func TestCLIRoadmapHelpAndFlagOrder(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"project"`) {
 		t.Fatalf("json output = %s", out.String())
+	}
+}
+
+func TestCLIRoadmapRetrieveFlagsAndStatusMapping(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if err := cmdRoadmapSync([]string{"--project", "acme", "--retrieve", "--file", "x.md"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "--file") {
+		t.Fatalf("--retrieve with --file: err=%v, want refusal naming --file", err)
+	}
+	if err := cmdRoadmapSync([]string{"--project", "acme", "--retrieve", "--repo", "a/b"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "--repo") {
+		t.Fatalf("--retrieve with --repo: err=%v, want refusal naming --repo", err)
+	}
+
+	legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer legacy.Close()
+	err := cmdRoadmapSync([]string{"--project", "acme", "--retrieve", "--url", legacy.URL, "--token", "t"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "predates") {
+		t.Fatalf("plain 404: err=%v, want version-skew hint", err)
+	}
+
+	// Bodies below are the hub's real envelopes: writeError emits {"code", "error"}; the 502 verification
+	// failure emits {"error": <code>, "message", "verification"}.
+	disabled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"public_roadmap_not_enabled","error":"public roadmap retrieval is not enabled for this project"}`))
+	}))
+	defer disabled.Close()
+	err = cmdRoadmapSync([]string{"--project", "acme", "--retrieve", "--url", disabled.URL, "--token", "t"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "public_roadmap_not_enabled") || !strings.Contains(err.Error(), "is not enabled for this project") {
+		t.Fatalf("409: err=%v, want hub code and message", err)
+	}
+
+	failed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"error":"public_roadmap_verification_failed","message":"fetch upstream: 503","verification":{"status":"failed","reason":"fetch upstream: 503","source_repo":"acme/beta","source_path":"docs/roadmap.md"}}`))
+	}))
+	defer failed.Close()
+	err = cmdRoadmapSync([]string{"--project", "acme", "--retrieve", "--url", failed.URL, "--token", "t"}, &stdout, &stderr)
+	for _, want := range []string{"public_roadmap_verification_failed", "fetch upstream: 503", "status=failed", "source_repo=acme/beta"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("502: err=%v, want %q", err, want)
+		}
 	}
 }

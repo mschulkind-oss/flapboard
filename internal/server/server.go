@@ -89,6 +89,9 @@ type Server struct {
 	// sseAfterSubscribe is a test seam: when set, handleEvents calls it between Subscribe and the
 	// post-Subscribe replay gate so tests can change the catalog in that window. Nil in production.
 	sseAfterSubscribe func()
+	// sseBeforeReplayEvent is a test seam: when set, handleEvents calls it with the index of each
+	// replayed event before that event's read gate is rebuilt.
+	sseBeforeReplayEvent func(i int)
 	// sseBeforeLiveGate is a test seam: called for each live event before its gate is rebuilt.
 	sseBeforeLiveGate func()
 }
@@ -317,6 +320,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/bridges/{name}/sync", s.requireAuth(http.HandlerFunc(s.handleBridgeSync)))
 	s.mux.Handle("GET /v1/bridges/{name}/export", s.requireAuth(http.HandlerFunc(s.handleBridgeExport)))
 	s.mux.Handle("GET /v1/projects/{slug}/roadmap", s.requireAuth(http.HandlerFunc(s.handleListRoadmap)))
+	s.mux.Handle("POST /v1/projects/{slug}/roadmap/retrieve", s.requireAuth(http.HandlerFunc(s.handleRetrievePublicRoadmap)))
 	s.mux.Handle("POST /v1/projects/{slug}/roadmap/materialize", s.requireAuth(http.HandlerFunc(s.handleMaterializeRoadmap)))
 	s.mux.Handle("POST /v1/projects/{slug}/docs/sync", s.requireAuth(http.HandlerFunc(s.handleSyncDocs)))
 	s.mux.Handle("GET /v1/projects/{slug}/docs", s.requireAuth(http.HandlerFunc(s.handleListDocs)))
@@ -2241,11 +2245,21 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	if len(sub.Replay) > 0 || !sub.ResyncRequired {
-		for _, ev := range sub.Replay {
-			if !s.eventReadable(replayGate, ev) {
+		for i, ev := range sub.Replay {
+			if s.sseBeforeReplayEvent != nil {
+				s.sseBeforeReplayEvent(i)
+			}
+			// Rebuild the gate per replayed event so a withdrawal or opt-out mid-replay applies
+			// immediately, as it does for live events; a cached verification decision never persists.
+			live := s.buildReadGate(p, bound)
+			if live.loadErr || live.anyAudienceView() {
+				flusher.Flush()
+				return
+			}
+			if !s.eventReadable(live, ev) {
 				continue
 			}
-			out := replayGate.sanitizeEvent(ev)
+			out := live.sanitizeEvent(ev)
 			if !typeRequested(requestedTypes, ev, out) {
 				continue
 			}
@@ -4592,11 +4606,12 @@ func (s *Server) warnSidebar(query string, err error) {
 func (s *Server) roadmapReadableCountChecked(gate *readGate, visible []string) (int, error) {
 	n := 0
 	for _, slug := range visible {
-		entries, err := s.hub.Index().ListRoadmapEntries(slug)
+		// Entries and the public roadmap state are read as one stable snapshot, matching the page.
+		snap, err := gate.stableRoadmapRows(slug)
 		if err != nil {
 			return 0, err
 		}
-		for _, e := range entries {
+		for _, e := range snap.entries {
 			if gate.itemAllowed(policy.ActionRoadmapRead, slug, e.Visibility, e.AudienceTags) {
 				n++
 			}
@@ -4633,14 +4648,6 @@ func (s *Server) roadmapEntryView(gate *readGate, e model.RoadmapEntry) web.Road
 		}
 	}
 	return v
-}
-
-// derefTime returns the zero time for an unrecorded pointer.
-func derefTime(t *time.Time) time.Time {
-	if t == nil {
-		return time.Time{}
-	}
-	return *t
 }
 
 // roadmapViewLabel names the view a reader is shown for one project's roadmap section.
@@ -4715,7 +4722,8 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 		SummariesUnavailable: sidebar.OpenUnavailable,
 	}
 	for _, slug := range scope {
-		entries, entriesErr := s.hub.Index().ListRoadmapEntries(slug)
+		snap, entriesErr := gate.stableRoadmapRows(slug)
+		entries := snap.entries
 		if entriesErr != nil {
 			s.warnSidebar("roadmap entries", entriesErr)
 			data.EntriesUnavailable = true
@@ -4761,10 +4769,10 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 			}
 			if vr := view.verification; vr != nil && view.state == viewStateServed {
 				// Under an audience view only the status and time are shown, never the hub's reason.
-				sec.Verification = web.RoadmapVerification{Status: vr.Status, VerifiedAt: derefTime(vr.VerifiedAt)}
+				sec.Verification = web.RoadmapVerification{Status: vr.Status, VerifiedAt: vr.VerifiedAt}
 			}
 		} else {
-			hash, syncedAt, snapshotErr := s.hub.Index().GetSnapshotHash(slug, "roadmap")
+			hash, syncedAt, snapshotErr := snap.hash, snap.syncedAt, snap.hashErr
 			if snapshotErr != nil {
 				s.warnSidebar("roadmap snapshot", snapshotErr)
 				sec.SnapshotUnavailable = true
@@ -4774,11 +4782,12 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 				sec.ContentHash = hash
 				sec.PublishedAt = syncedAt
 			}
-			// A source verification is recorded hub-side; publication age never implies a result.
-			if rec, verErr := s.hub.Store().LoadSourceVerification(slug); verErr != nil {
-				s.warnSidebar("roadmap verification", verErr)
-			} else if rec != nil {
-				sec.Verification = web.RoadmapVerification{Status: rec.Status, VerifiedAt: derefTime(rec.VerifiedAt), Reason: rec.Reason}
+			// A source verification is the effective record for this snapshot; publication age never implies a result.
+			if eff := gate.publicRoadmapState(slug).Effective; eff != nil {
+				sec.Verification = web.RoadmapVerification{Status: eff.Status, VerifiedAt: eff.VerifiedAt, Reason: eff.Reason}
+				if eff.Status == model.VerificationVerified {
+					sec.Verification.SourceURL = eff.SourceURL
+				}
 			}
 		}
 		for _, e := range rows {
@@ -4816,7 +4825,7 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// The aggregate page omits lines with nothing readable to show; a named line is always shown.
-		if selected == "" && len(sec.Entries) == 0 && len(sec.Docs) == 0 && sec.ContentHash == "" && len(sec.AudienceCards) == 0 {
+		if selected == "" && len(sec.Entries) == 0 && len(sec.Docs) == 0 && sec.ContentHash == "" && len(sec.AudienceCards) == 0 && sec.Verification.Status != model.VerificationFailed {
 			continue
 		}
 		data.Sections = append(data.Sections, sec)

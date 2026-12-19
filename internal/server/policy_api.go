@@ -541,7 +541,40 @@ type readGate struct {
 	projects  map[string]model.Project
 	hubPolicy model.PolicyConfig
 	loadErr   bool
-	views     map[string]roadmapView // per-slug roadmap view cache for this request
+	views     map[string]roadmapView             // per-slug roadmap view cache for this request
+	pubState  map[string]hub.PublicRoadmapStatus // per-slug public roadmap state cache for this request
+}
+
+// publicRoadmapState returns the public roadmap state for slug, computed once per gate.
+func (g *readGate) publicRoadmapState(slug string) hub.PublicRoadmapStatus {
+	slug = normalizeAPISlug(slug)
+	if st, ok := g.pubState[slug]; ok {
+		return st
+	}
+	if g.pubState == nil {
+		g.pubState = map[string]hub.PublicRoadmapStatus{}
+	}
+	st := g.srv.hub.PublicRoadmapState(slug)
+	g.pubState[slug] = st
+	return st
+}
+
+// setPublicRoadmapState caches slug's public roadmap state for the rest of this request.
+func (g *readGate) setPublicRoadmapState(slug string, st hub.PublicRoadmapStatus) {
+	if g.pubState == nil {
+		g.pubState = map[string]hub.PublicRoadmapStatus{}
+	}
+	g.pubState[normalizeAPISlug(slug)] = st
+}
+
+// publicRoadmapWithdrawn reports whether public roadmap content of slug must be withheld from a
+// non-owner. Owners always keep read access. Legacy projects that never opted in are unaffected.
+func (g *readGate) publicRoadmapWithdrawn(slug string) bool {
+	slug = normalizeAPISlug(slug)
+	if policy.IsOwnerPrincipal(g.principal, slug) {
+		return false
+	}
+	return g.publicRoadmapState(slug).Withdrawn
 }
 
 // roadmapView is the roadmap one caller reads for one project. kind is "source" (today's roadmap,
@@ -945,6 +978,12 @@ func (g *readGate) allowsTicket(t model.Ticket) bool {
 	if t.Kind == model.KindRoadmap && g.roadmapViewFor(t.Project).kind == viewAudience {
 		vis, _ := g.srv.hub.ResolveTicketVisibility(t)
 		if model.NormalizeVisibility(vis) != model.VisibilityPublic {
+			return false
+		}
+	}
+	if t.Kind == model.KindRoadmap {
+		vis, _ := g.srv.hub.ResolveTicketVisibility(t)
+		if model.NormalizeVisibility(vis) == model.VisibilityPublic && g.publicRoadmapWithdrawn(t.Project) {
 			return false
 		}
 	}
@@ -1363,6 +1402,9 @@ func (s *Server) eventReadable(g *readGate, ev model.Event) bool {
 	if ev.Project != "" && g.roadmapViewFor(ev.Project).kind == viewAudience && roadmapBearingEvent(ev) && !s.roadmapEventPublic(g, ev) {
 		return false
 	}
+	if ev.Project != "" && roadmapBearingEvent(ev) && g.publicRoadmapWithdrawn(ev.Project) && !s.roadmapEventNonPublic(g, ev) {
+		return false
+	}
 	if ev.TicketID != "" {
 		if t, _, err := s.hub.GetTicket(ev.TicketID, ""); err == nil {
 			return g.allowsTicket(t)
@@ -1374,6 +1416,44 @@ func (s *Server) eventReadable(g *readGate, ev model.Event) bool {
 // roadmapBearingEvent reports whether ev carries roadmap data: a roadmap ticket, a roadmap.* type, or a source ref.
 func roadmapBearingEvent(ev model.Event) bool {
 	return ev.Kind == model.KindRoadmap || strings.HasPrefix(ev.Type, "roadmap.") || ev.SourceRef != ""
+}
+
+// roadmapEventNonPublic reports whether a roadmap-bearing event of a withdrawn project may still reach
+// a non-owner. Only events whose ticket is readable and whose every carried key resolves to a
+// readable non-public entry qualify; public and vanished roadmap events are withheld.
+func (s *Server) roadmapEventNonPublic(g *readGate, ev model.Event) bool {
+	if ev.TicketID == "" {
+		return false
+	}
+	t, _, err := s.hub.GetTicket(ev.TicketID, "")
+	if err != nil || !g.allowsTicket(t) {
+		return false
+	}
+	var keys []string
+	if ev.SourceRef != "" {
+		keys = append(keys, ev.SourceRef)
+	}
+	for _, k := range []string{"source_ref", "old_key", "new_key", "suspected_new_key"} {
+		v, ok := ev.Payload[k]
+		if !ok {
+			continue
+		}
+		str, isStr := v.(string)
+		if !isStr || strings.TrimSpace(str) == "" {
+			return false
+		}
+		keys = append(keys, str)
+	}
+	for _, key := range keys {
+		entry, err := s.hub.Index().GetRoadmapEntry(ev.Project, key)
+		if err != nil || model.NormalizeVisibility(entry.Visibility) == model.VisibilityPublic {
+			return false
+		}
+		if !g.itemAllowed(policy.ActionRoadmapRead, ev.Project, entry.Visibility, entry.AudienceTags) {
+			return false
+		}
+	}
+	return true
 }
 
 // roadmapEventPublic reports whether a roadmap-bearing event may reach an audience caller: its ticket

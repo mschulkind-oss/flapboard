@@ -481,9 +481,12 @@ type SurveysData struct {
 // Status is "" or "unverified" (no check recorded), "verified", or "failed". VerifiedAt and Reason
 // are rendered only when recorded; age of publication never implies verification failure.
 type RoadmapVerification struct {
-	Status     string
-	VerifiedAt time.Time
+	Status string
+	// VerifiedAt is nil when no verification time was recorded, so the view never shows a zero time.
+	VerifiedAt *time.Time
 	Reason     string
+	// SourceURL links the verified public source; set only for source views with a verified record.
+	SourceURL string
 }
 
 // RoadmapEntryView is one readable synced roadmap entry. TicketID is set only when the viewer may
