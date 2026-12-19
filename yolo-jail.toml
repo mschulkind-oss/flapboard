@@ -9,17 +9,8 @@ nix = [
   "air",      # Live-reload runner used by `just dev` for Go + embedded Web UI
 ]
 
-[requests.git]
-push = ["main"]
-
-[requests.journal]
-read = true
-
 [skill_imports.impeccable]
 git = "https://github.com/pbakaus/impeccable"
 ref = "main"
 path = ".claude/skills"
 only = ["impeccable"]
-
-[requests.github]
-runs = ["*"]

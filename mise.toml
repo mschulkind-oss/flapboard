@@ -1,5 +1,6 @@
 [tools]
-go = "latest"
+go = "1.26"
+node = "24"
 just = "latest"
 "go:honnef.co/go/tools/cmd/staticcheck" = "latest"
 "go:github.com/air-verse/air" = "latest"
