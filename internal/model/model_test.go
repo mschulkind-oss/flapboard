@@ -1240,3 +1240,25 @@ func TestTicketGraphCompletenessOnlyAtTopLevel(t *testing.T) {
 		t.Fatalf("node must not carry incomplete_reasons: %s", nodeRaw)
 	}
 }
+
+func TestSharingPublicRoadmapErrors(t *testing.T) {
+	var nilCfg *SharingConfig
+	if errs := nilCfg.PublicRoadmapErrors(); len(errs) != 0 {
+		t.Fatalf("nil config errors = %v", errs)
+	}
+	if errs := (&SharingConfig{}).PublicRoadmapErrors(); len(errs) != 0 {
+		t.Fatalf("absent block errors = %v", errs)
+	}
+	retrieveOnly := &SharingConfig{PublicRoadmap: &SharingPublicRoadmap{Retrieve: true}}
+	if errs := retrieveOnly.PublicRoadmapErrors(); len(errs) != 1 {
+		t.Fatalf("retrieve without enabled errors = %v, want one", errs)
+	}
+	badPath := &SharingConfig{PublicRoadmap: &SharingPublicRoadmap{Enabled: true, Path: "../x.md"}}
+	if errs := badPath.PublicRoadmapErrors(); len(errs) != 1 {
+		t.Fatalf("traversal path errors = %v, want one", errs)
+	}
+	ok := &SharingConfig{PublicRoadmap: &SharingPublicRoadmap{Enabled: true, Retrieve: true, Path: "docs/roadmap.md"}}
+	if errs := ok.PublicRoadmapErrors(); len(errs) != 0 {
+		t.Fatalf("valid config errors = %v", errs)
+	}
+}

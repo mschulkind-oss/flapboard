@@ -1962,6 +1962,22 @@ func (s *SharingConfig) EffectivePublicRoadmapPath(docs *ProjectDocsConfig) (str
 	return "docs/roadmap.md", false
 }
 
+// PublicRoadmapErrors reports invalid public_roadmap settings: retrieve without enabled, or a
+// set path that fails normalization. Safe on nil.
+func (s *SharingConfig) PublicRoadmapErrors() []string {
+	if s == nil || s.PublicRoadmap == nil {
+		return nil
+	}
+	var errs []string
+	if s.PublicRoadmap.Retrieve && !s.PublicRoadmap.Enabled {
+		errs = append(errs, "public_roadmap.retrieve is true but public_roadmap.enabled is false; retrieval is not enabled")
+	}
+	if strings.TrimSpace(s.PublicRoadmap.Path) != "" && NormalizeRepoPath(s.PublicRoadmap.Path) == "" {
+		errs = append(errs, fmt.Sprintf("public_roadmap.path %q is not a valid repository-relative path", s.PublicRoadmap.Path))
+	}
+	return errs
+}
+
 var audienceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // ValidAudienceName reports whether name is a usable roadmap audience name.
