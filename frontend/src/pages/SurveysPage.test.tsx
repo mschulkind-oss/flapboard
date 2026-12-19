@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
@@ -16,9 +16,17 @@ function jsonResponse(body: unknown, status = 200) {
   })
 }
 
+function renderPage(view = surveysPopulated) {
+  return render(
+    <MemoryRouter>
+      <SurveysPage view={view} />
+    </MemoryRouter>,
+  )
+}
+
 describe('SurveysPage progress and responses', () => {
   it('renders the survey heading, status tabs, and progress summary', () => {
-    render(<SurveysPage view={surveysPopulated} />)
+    renderPage()
     expect(screen.getByRole('heading', { name: /Which sync backend/ })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Active (2)' })).toHaveAttribute('aria-current', 'page')
     expect(screen.getByRole('link', { name: 'All (4)' })).toBeInTheDocument()
@@ -27,8 +35,25 @@ describe('SurveysPage progress and responses', () => {
     expect(screen.getByText(/\+1 more/)).toBeInTheDocument()
   })
 
+  it('links each survey title to its ticket and drops the count from the band title', () => {
+    renderPage()
+    expect(screen.getByRole('link', { name: 'Which sync backend do you run?' })).toHaveAttribute(
+      'href',
+      '/tickets/SV-1',
+    )
+    expect(screen.queryByText(/^Surveys \(\d+\)$/)).not.toBeInTheDocument()
+  })
+
+  it('renders status tabs as router links', () => {
+    renderPage()
+    expect(screen.getByRole('link', { name: 'Paused (1)' })).toHaveAttribute(
+      'href',
+      '/?status=paused',
+    )
+  })
+
   it('renders the response table with one row per response state', () => {
-    render(<SurveysPage view={surveysPopulated} />)
+    renderPage()
     const table = screen.getByRole('table', { name: 'Responses for SV-1' })
     const rows = within(table).getAllByRole('row')
     expect(rows).toHaveLength(4)
@@ -41,14 +66,19 @@ describe('SurveysPage progress and responses', () => {
   })
 
   it('shows the read-only notice and empty state for an empty read-only view', () => {
-    render(<SurveysPage view={surveysEmpty} />)
+    renderPage(surveysEmpty)
     expect(screen.getByText('Read-only mode: surveys cannot be changed here.')).toBeInTheDocument()
     expect(screen.getByText('No surveys in this view')).toBeInTheDocument()
+  })
+
+  it('leaves AppShell as the only main landmark', () => {
+    renderPage()
+    expect(screen.queryAllByRole('main')).toHaveLength(0)
   })
 })
 
 describe('routes load live data', () => {
-  it('fetches /v1/ui/surveys and renders the page', async () => {
+  it('fetches /v1/ui/surveys and renders the page inside the single AppShell main', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValue(jsonResponse(surveysPopulated))
@@ -59,6 +89,27 @@ describe('routes load live data', () => {
     )
     expect(await screen.findByRole('heading', { name: /Which sync backend/ })).toBeInTheDocument()
     expect(fetchMock.mock.calls[0][0]).toBe('/v1/ui/surveys')
+    expect(screen.getAllByRole('main')).toHaveLength(1)
+  })
+
+  it('clicking a status tab updates the filter in-app without a full-page navigation', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(surveysPopulated))
+      .mockResolvedValueOnce(jsonResponse(surveysEmpty))
+    render(
+      <MemoryRouter initialEntries={['/surveys']}>
+        <App />
+      </MemoryRouter>,
+    )
+    await screen.findByRole('heading', { name: /Which sync backend/ })
+    const tab = screen.getByRole('link', { name: 'Paused (1)' })
+    // A plain anchor leaves the default navigation in place; a router Link calls preventDefault.
+    const notPrevented = fireEvent.click(tab)
+    expect(notPrevented).toBe(false)
+    expect(await screen.findByText('No surveys in this view')).toBeInTheDocument()
+    expect(fetchMock.mock.calls[1][0]).toBe('/v1/ui/surveys?status=paused')
+    expect(screen.getByRole('link', { name: 'Paused (0)' })).toHaveAttribute('aria-current', 'page')
   })
 
   it('passes the status query through to /v1/ui/surveys', async () => {

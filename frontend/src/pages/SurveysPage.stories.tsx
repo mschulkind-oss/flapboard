@@ -1,10 +1,18 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
+import { MemoryRouter } from 'react-router-dom'
 import { SurveysPage } from './SurveysPage'
 import { surveysEmpty, surveysPopulated } from './fixtures'
 
 const meta = {
   title: 'Pages/Surveys',
   component: SurveysPage,
+  decorators: [
+    (Story) => (
+      <MemoryRouter>
+        <Story />
+      </MemoryRouter>
+    ),
+  ],
   args: { view: surveysPopulated },
 } satisfies Meta<typeof SurveysPage>
 

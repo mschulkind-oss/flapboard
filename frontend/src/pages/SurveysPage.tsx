@@ -2,7 +2,7 @@ import { AppShell, Band, Badge, EmptyState, Notice } from '../design-system'
 import { NAV_LINES } from './nav'
 import { useUIView } from './uiFetch'
 import type { SurveyListItemView, SurveysView } from './uiTypes'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 
 export interface SurveysPageProps {
   view: SurveysView
@@ -54,7 +54,7 @@ function SegmentedBar({ survey }: { survey: SurveyListItemView }) {
 export function SurveysPage({ view }: SurveysPageProps) {
   const surveys = view.Surveys ?? []
   return (
-    <main aria-label="Surveys">
+    <div className="ds-page">
       <h1>Surveys</h1>
       {view.CommentsUnavailable ? (
         <Notice tone="warn">Survey responses are unavailable right now.</Notice>
@@ -68,18 +68,18 @@ export function SurveysPage({ view }: SurveysPageProps) {
             const current = (view.SelectedStatus ?? '') === t.value
             return (
               <li key={t.value || 'all'}>
-                <a
-                  href={t.value ? `?status=${t.value}` : '?'}
+                <Link
+                  to={t.value ? `?status=${t.value}` : '?'}
                   aria-current={current ? 'page' : undefined}
                 >
                   {t.label} ({t.count(view)})
-                </a>
+                </Link>
               </li>
             )
           })}
         </ul>
       </nav>
-      <Band title={`Surveys (${surveys.length})`}>
+      <Band title="Surveys">
         {surveys.length === 0 ? (
           <EmptyState title="No surveys in this view">Surveys appear here once filed.</EmptyState>
         ) : (
@@ -87,7 +87,8 @@ export function SurveysPage({ view }: SurveysPageProps) {
             {surveys.map((s) => (
               <li key={s.Ticket.id} style={{ marginBottom: 16 }}>
                 <h3 style={{ overflowWrap: 'anywhere' }}>
-                  {s.DisplayID} {s.Ticket.title}
+                  {s.DisplayID}{' '}
+                  <Link to={`/tickets/${s.DisplayID || s.Ticket.id}`}>{s.Ticket.title}</Link>
                 </h3>
                 <p>
                   <Badge tone="info">{s.Ticket.status}</Badge> {s.Ticket.project}
@@ -132,7 +133,7 @@ export function SurveysPage({ view }: SurveysPageProps) {
           </ul>
         )}
       </Band>
-    </main>
+    </div>
   )
 }
 
