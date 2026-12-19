@@ -19,6 +19,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/policy"
 	"github.com/mschulkind-oss/flapboard/internal/store"
+	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
 // seedRoadmapFixture adopts alpha (personal, public) and beta (work boundary, public) and
@@ -163,9 +164,33 @@ func TestCompartmentWebUIHidesDeniedProjects(t *testing.T) {
 	}
 }
 
-// TestWebRoadmapRoutesIsolation checks GET /roadmap and GET /projects/{slug}/roadmap: a
+// getRoadmapView fetches a /v1/ui/roadmap path and decodes web.RoadmapData on 200.
+func getRoadmapView(t *testing.T, ts *httptest.Server, token, path string) (int, string, web.RoadmapData) {
+	t.Helper()
+	code, body := getReadSurface(t, ts, token, path)
+	var view web.RoadmapData
+	if code == http.StatusOK {
+		if err := json.Unmarshal([]byte(body), &view); err != nil {
+			t.Fatalf("decode GET %s: %v", path, err)
+		}
+	}
+	return code, body, view
+}
+
+// roadmapEntryTitles lists every entry title across a roadmap view's sections.
+func roadmapEntryTitles(view web.RoadmapData) []string {
+	var titles []string
+	for _, sec := range view.Sections {
+		for _, e := range sec.Entries {
+			titles = append(titles, e.Title)
+		}
+	}
+	return titles
+}
+
+// TestWebRoadmapRoutesIsolation checks /v1/ui/roadmap, including ?project={slug}: a
 // principal without access to beta gets the same 404 as for a missing project, and beta's
-// entries, titles, and slug never appear in the aggregate page or sidebar.
+// entries and titles never appear in the aggregate view.
 func TestWebRoadmapRoutesIsolation(t *testing.T) {
 	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
@@ -182,35 +207,35 @@ func TestWebRoadmapRoutesIsolation(t *testing.T) {
 	}
 
 	// Alpha-bound token: disallowed project and missing project share one 404 body.
-	code, missing := getReadSurface(t, ts, "tok-alpha", "/projects/nosuch/roadmap")
-	if code != http.StatusNotFound {
-		t.Fatalf("missing project status = %d, want 404", code)
+	missingCode, missing := getReadSurface(t, ts, "tok-alpha", "/v1/ui/roadmap?project=nosuch")
+	if missingCode != http.StatusNotFound {
+		t.Fatalf("missing project status = %d, want 404", missingCode)
 	}
-	code, denied := getReadSurface(t, ts, "tok-alpha", "/projects/beta/roadmap")
+	code, denied := getReadSurface(t, ts, "tok-alpha", "/v1/ui/roadmap?project=beta")
 	if code != http.StatusNotFound || denied != missing {
 		t.Fatalf("disallowed project = %d %q, want uniform 404 %q", code, denied, missing)
 	}
-	code, body := getReadSurface(t, ts, "tok-alpha", "/roadmap")
+	code, body, all := getRoadmapView(t, ts, "tok-alpha", "/v1/ui/roadmap")
 	if code != http.StatusOK {
-		t.Fatalf("GET /roadmap as alpha status = %d", code)
+		t.Fatalf("GET /v1/ui/roadmap as alpha status = %d", code)
 	}
-	for _, leak := range []string{"Beta public roadmap", "Zebra hidden plan", "/projects/beta", "?project=beta"} {
+	for _, leak := range []string{"Beta public roadmap", "Zebra hidden plan", `"beta"`} {
 		if strings.Contains(body, leak) {
-			t.Fatalf("GET /roadmap as alpha leaked %q", leak)
+			t.Fatalf("GET /v1/ui/roadmap as alpha leaked %q", leak)
 		}
 	}
-	if !strings.Contains(body, "Alpha public roadmap") {
-		t.Fatalf("GET /roadmap as alpha omitted its own public entry")
+	if titles := roadmapEntryTitles(all); !slices.Contains(titles, "Alpha public roadmap") {
+		t.Fatalf("GET /v1/ui/roadmap as alpha titles = %v, want own public entry", titles)
 	}
-	code, body = getReadSurface(t, ts, "tok-alpha", "/projects/alpha/roadmap")
-	if code != http.StatusOK || !strings.Contains(body, "Alpha public roadmap") {
-		t.Fatalf("GET /projects/alpha/roadmap as alpha = %d, want 200 with own entry", code)
+	code, _, own := getRoadmapView(t, ts, "tok-alpha", "/v1/ui/roadmap?project=alpha")
+	if code != http.StatusOK || !slices.Contains(roadmapEntryTitles(own), "Alpha public roadmap") {
+		t.Fatalf("GET /v1/ui/roadmap?project=alpha as alpha = %d, want 200 with own entry", code)
 	}
 
-	// Multi-project token sees beta; its page must match the API's per-item visibility.
-	code, body = getReadSurface(t, ts, "tok-multi", "/projects/beta/roadmap")
-	if code != http.StatusOK || !strings.Contains(body, "Beta public roadmap") {
-		t.Fatalf("GET /projects/beta/roadmap as multi = %d, want 200 with public entry", code)
+	// Multi-project token sees beta; its view must match the API's per-item visibility.
+	code, body, beta := getRoadmapView(t, ts, "tok-multi", "/v1/ui/roadmap?project=beta")
+	if code != http.StatusOK || !slices.Contains(roadmapEntryTitles(beta), "Beta public roadmap") {
+		t.Fatalf("GET /v1/ui/roadmap?project=beta as multi = %d, want 200 with public entry", code)
 	}
 	apiCode, apiBody := doReq(t, ts.Client(), "GET", ts.URL+"/v1/projects/beta/roadmap", "tok-multi", "", "", nil)
 	if apiCode != http.StatusOK {
@@ -236,20 +261,34 @@ func TestWebRoadmapMaterializedLinkAndBoardSeparation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MaterializeRoadmapEntry: %v", err)
 	}
-	_, body := getReadSurface(t, ts, "tok-hub", "/projects/alpha/roadmap")
-	if !strings.Contains(body, `href="/tickets/`+tk.ID+`"`) {
-		t.Fatalf("roadmap tab missing materialized ticket link %s", tk.ID)
+	_, _, view := getRoadmapView(t, ts, "tok-hub", "/v1/ui/roadmap?project=alpha")
+	linked := false
+	for _, sec := range view.Sections {
+		for _, e := range sec.Entries {
+			if e.TicketID == tk.ID && e.Title == "Quokka roadmap feature" {
+				linked = true
+			}
+		}
 	}
-	if !strings.Contains(body, "Quokka roadmap feature") {
-		t.Fatalf("roadmap tab missing synced entry title")
+	if !linked {
+		t.Fatalf("roadmap view missing synced entry %q linked to ticket %s", "Quokka roadmap feature", tk.ID)
 	}
-	_, board := getReadSurface(t, ts, "tok-hub", "/?project=alpha")
-	if strings.Contains(board, tk.ID) {
-		t.Fatalf("kind:roadmap ticket %s leaked onto the default board", tk.ID)
+	boardCode, boardBody := getReadSurface(t, ts, "tok-hub", "/v1/ui/board?project=alpha")
+	if boardCode != http.StatusOK {
+		t.Fatalf("GET /v1/ui/board?project=alpha = %d", boardCode)
 	}
-	_, all := getReadSurface(t, ts, "tok-hub", "/roadmap")
-	if !strings.Contains(all, "Roadmap") || !strings.Contains(all, "Quokka roadmap feature") {
-		t.Fatalf("aggregate /roadmap missing alpha entry")
+	var board web.BoardData
+	if err := json.Unmarshal([]byte(boardBody), &board); err != nil {
+		t.Fatalf("decode board: %v", err)
+	}
+	for _, row := range board.Tickets {
+		if row.DisplayID == tk.ID {
+			t.Fatalf("kind:roadmap ticket %s leaked onto the default board", tk.ID)
+		}
+	}
+	code, _, all := getRoadmapView(t, ts, "tok-hub", "/v1/ui/roadmap")
+	if code != http.StatusOK || !slices.Contains(roadmapEntryTitles(all), "Quokka roadmap feature") {
+		t.Fatalf("aggregate /v1/ui/roadmap missing alpha entry")
 	}
 }
 
@@ -268,12 +307,27 @@ func TestWebRoadmapOriginatingTicketsFiltered(t *testing.T) {
 	}}}); err != nil {
 		t.Fatalf("SyncRoadmap: %v", err)
 	}
-	code, body := getReadSurface(t, ts, "tok-alpha", "/projects/alpha/roadmap")
-	if code != http.StatusOK || !strings.Contains(body, "Origin entry") {
-		t.Fatalf("alpha roadmap = %d, want 200 with entry", code)
+	code, body := getReadSurface(t, ts, "tok-alpha", "/v1/ui/roadmap?project=alpha")
+	if code != http.StatusOK {
+		t.Fatalf("alpha roadmap = %d, want 200", code)
 	}
-	if strings.Contains(body, hidden.ID) {
-		t.Fatalf("roadmap leaked hidden originating ticket %s", hidden.ID)
+	var view web.RoadmapData
+	if err := json.Unmarshal([]byte(body), &view); err != nil {
+		t.Fatalf("decode /v1/ui/roadmap: %v", err)
+	}
+	var found *web.RoadmapEntryView
+	for _, sec := range view.Sections {
+		for i := range sec.Entries {
+			if sec.Entries[i].Title == "Origin entry" {
+				found = &sec.Entries[i]
+			}
+		}
+	}
+	if found == nil {
+		t.Fatalf("alpha roadmap missing Origin entry: %s", body)
+	}
+	if slices.Contains(found.OriginatingTicketIDs, hidden.ID) || len(found.OriginatingTicketIDs) != 0 {
+		t.Fatalf("roadmap leaked or kept hidden originating ticket %s: %v", hidden.ID, found.OriginatingTicketIDs)
 	}
 }
 
@@ -391,7 +445,7 @@ func TestCharterReadWithoutDiscovery(t *testing.T) {
 	if code != http.StatusOK || strings.Contains(string(body), beta.ID) {
 		t.Fatalf("search counted beta after charter read: status=%d body=%s", code, body)
 	}
-	for _, path := range []string{"/", "/roadmap"} {
+	for _, path := range []string{"/v1/ui/board", "/v1/ui/roadmap"} {
 		code, page := getReadSurface(t, ts, charterReaderTok, path)
 		if code != http.StatusOK || strings.Contains(page, "beta") {
 			t.Fatalf("web %s leaked beta after charter read: status=%d", path, code)

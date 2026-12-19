@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -56,20 +55,6 @@ func newScopedConsumerOutboxFixture(t *testing.T) (*Server, *httptest.Server) {
 		}
 	}
 	return srv, ts
-}
-
-func getOutboxHTML(t *testing.T, client *http.Client, ts *httptest.Server) string {
-	t.Helper()
-	resp, err := client.Get(ts.URL + "/outbox")
-	if err != nil {
-		t.Fatalf("GET /outbox: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /outbox = %d, want 200", resp.StatusCode)
-	}
-	b, _ := io.ReadAll(resp.Body)
-	return string(b)
 }
 
 func getOutboxView(t *testing.T, client *http.Client, ts *httptest.Server) web.OutboxData {

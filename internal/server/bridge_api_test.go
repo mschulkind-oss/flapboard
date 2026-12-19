@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
+	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
 // newBridgeTestServer builds a hub with the given tokens, consumers, and bridges. Bridges are
@@ -359,24 +361,40 @@ func TestOutboxRendersBridgeCardsHostAdminOnly(t *testing.T) {
 	demoItem := pendingBridgeItemFor(t, srv.hub, "demolink")
 	otherItem := pendingBridgeItemFor(t, srv.hub, "otherlink")
 
+	bridgeIDs := func(view web.OutboxData) []string {
+		ids := make([]string, 0, len(view.BridgeOutboxItems))
+		for _, it := range view.BridgeOutboxItems {
+			ids = append(ids, it.Item.ID)
+		}
+		return ids
+	}
+
 	admin := mintHumanSessionClient(t, ts, srv)
-	adminHTML := getOutboxHTML(t, admin, ts)
+	adminView := getOutboxView(t, admin, ts)
+	adminIDs := bridgeIDs(adminView)
+	if !adminView.HumanAuthenticated || adminView.ReadOnly {
+		t.Fatal("admin /v1/ui/outbox should offer bridge approve/reject controls (HumanAuthenticated and not ReadOnly)")
+	}
 	for _, id := range []string{demoItem.ID, otherItem.ID} {
-		if !strings.Contains(adminHTML, "/ui/outbox/bridge/"+id+"/approve") {
-			t.Fatalf("admin /outbox missing approve form for %s", id)
+		if !slices.Contains(adminIDs, id) {
+			t.Fatalf("admin /v1/ui/outbox missing bridge item %s: %v", id, adminIDs)
 		}
 	}
 
 	consumer := mintConsumerClient(t, ts, srv, "hayley")
-	html := getOutboxHTML(t, consumer, ts)
-	if strings.Contains(html, otherItem.ID) || strings.Contains(html, "Other bridge card") {
-		t.Fatal("consumer /outbox leaked an out-of-scope bridge item")
+	consumerView := getOutboxView(t, consumer, ts)
+	consumerIDs := bridgeIDs(consumerView)
+	if slices.Contains(consumerIDs, otherItem.ID) {
+		t.Fatal("consumer /v1/ui/outbox leaked an out-of-scope bridge item")
 	}
-	if !strings.Contains(html, demoItem.ID) {
-		t.Fatal("consumer /outbox should show the in-scope bridge card")
+	if !slices.Contains(consumerIDs, demoItem.ID) {
+		t.Fatal("consumer /v1/ui/outbox should show the in-scope bridge card")
 	}
-	if strings.Contains(html, "/ui/outbox/bridge/") {
-		t.Fatal("consumer /outbox must not render bridge approve/reject forms")
+	if strings.Contains(outboxItemsJSON(t, consumerView), "Other bridge card") {
+		t.Fatal("consumer /v1/ui/outbox leaked the out-of-scope bridge title")
+	}
+	if consumerView.HumanAuthenticated && !consumerView.ReadOnly {
+		t.Fatal("consumer /v1/ui/outbox must not offer bridge approve/reject controls")
 	}
 }
 

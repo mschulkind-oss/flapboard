@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1322,102 +1321,119 @@ func TestWebSurveysUXAndFollowups(t *testing.T) {
 		t.Fatalf("unmarshal followup: %v", err)
 	}
 
-	getHTML := func(path string) string {
-		t.Helper()
-		resp, err := http.Get(ts.URL + path)
-		if err != nil {
-			t.Fatalf("GET %s: %v", path, err)
+	// Each /v1/ui/* view model carries the facts this test checked on the HTML pages.
+	// Presentation (copy, classes, markup) is owned by the React page tests.
+	var homeView web.BoardData
+	getUIJSON(t, ts, "/v1/ui/board?status=open", &homeView)
+	for _, row := range homeView.Tickets {
+		if strings.Contains(row.Ticket.Title, "Batch CLI UX survey") || strings.Contains(row.Ticket.Title, "Legacy open survey") {
+			t.Errorf("/v1/ui/board?status=open leaked outbound survey %q into Incoming (open) board", row.Ticket.Title)
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
-		}
-		b, _ := io.ReadAll(resp.Body)
-		return string(b)
 	}
-
-	// 2. Outbound surveys do NOT appear in Incoming (status=open) Dispatch Board on / or /?project=goldfish.
-	for _, path := range []string{"/?status=open", "/?project=goldfish&status=open"} {
-		openHTML := getHTML(path)
-		boardStart := strings.Index(openHTML, `<section class="board">`)
-		if boardStart < 0 {
-			t.Fatalf("%s missing <section class=\"board\">", path)
-		}
-		boardEnd := strings.Index(openHTML[boardStart:], `</section>`)
-		boardSlice := openHTML[boardStart : boardStart+boardEnd]
-		if strings.Contains(boardSlice, "Batch CLI UX survey") || strings.Contains(boardSlice, "Legacy open survey") {
-			t.Errorf("%s leaked outbound survey into Incoming (open) Dispatch Board", path)
+	var goldfishOpen web.BoardData
+	getUIJSON(t, ts, "/v1/ui/board?project=goldfish&status=open", &goldfishOpen)
+	for _, row := range goldfishOpen.Tickets {
+		if strings.Contains(row.Ticket.Title, "Batch CLI UX survey") || strings.Contains(row.Ticket.Title, "Legacy open survey") {
+			t.Errorf("/v1/ui/board?project=goldfish&status=open leaked outbound survey %q", row.Ticket.Title)
 		}
 	}
 
-	// 3. / renders sidebar Surveys link, Active Surveys strip, and SURVEY 1/3 badge.
-	homeHTML := getHTML("/")
-	for _, want := range []string{
-		`href="/surveys"`,
-		`2 active`,
-		`Active Surveys (2)`,
-		`Batch CLI UX survey`,
-		`SURVEY <span class="survey-frac">1/3</span>`,
-	} {
-		if !strings.Contains(homeHTML, want) {
-			t.Errorf("GET / missing %q", want)
+	// 3. The board carries the sidebar survey count and the Active Surveys strip with the 1/3 progress.
+	if homeView.Sidebar.ActiveSurveyCount != 2 {
+		t.Errorf("/v1/ui/board Sidebar.ActiveSurveyCount = %d, want 2", homeView.Sidebar.ActiveSurveyCount)
+	}
+	var batchStrip *web.ActiveSurveyStripItem
+	for i := range homeView.ActiveSurveys {
+		if homeView.ActiveSurveys[i].Ticket.Title == "Batch CLI UX survey" {
+			batchStrip = &homeView.ActiveSurveys[i]
 		}
+	}
+	if batchStrip == nil {
+		t.Fatalf("/v1/ui/board ActiveSurveys missing %q", "Batch CLI UX survey")
+	} else if batchStrip.Progress.RespondedCount != 1 || batchStrip.Progress.TotalTargets != 3 {
+		t.Errorf("Batch CLI UX survey progress = %+v, want 1/3 responded", batchStrip.Progress)
 	}
 
 	// 4. Per-project Active Surveys strip states.
-	if gHTML := getHTML("/?project=goldfish"); !strings.Contains(gHTML, "Sponsored · 1/3 responded") {
-		t.Errorf("GET /?project=goldfish missing sponsor state")
+	wantStates := map[string]string{
+		"goldfish": "Sponsored · 1/3 responded",
+		"tillr":    "Responded",
+		"yolo":     "Acked",
+		"vantage":  "Awaiting response",
 	}
-	if tHTML := getHTML("/?project=tillr"); !strings.Contains(tHTML, "Responded") {
-		t.Errorf("GET /?project=tillr missing Responded state")
-	}
-	if yHTML := getHTML("/?project=yolo"); !strings.Contains(yHTML, "Acked") {
-		t.Errorf("GET /?project=yolo missing Acked state")
-	}
-	if vHTML := getHTML("/?project=vantage"); !strings.Contains(vHTML, "Awaiting response") {
-		t.Errorf("GET /?project=vantage missing Awaiting response state")
-	}
-
-	// 5. GET /surveys renders active/completed/all with segmented bar and tabular counts.
-	surveysHTML := getHTML("/surveys")
-	for _, want := range []string{
-		`Fleet Surveys`,
-		`class="dense-table surveys-table"`,
-		`<th class="num-col">RESP</th>`,
-		`<th class="num-col">ACK</th>`,
-		`<th class="num-col">PEND</th>`,
-		`<th class="num-col">SKIP</th>`,
-		`<td class="num-col tabular-nums">1/3</td>`,
-		`class="bar-inline surveys-bar"`,
-		`sp-responded`,
-		`Batch CLI UX survey`,
-	} {
-		if !strings.Contains(surveysHTML, want) {
-			t.Errorf("GET /surveys missing %q", want)
+	for project, want := range wantStates {
+		var view web.BoardData
+		getUIJSON(t, ts, "/v1/ui/board?project="+project, &view)
+		found := false
+		for _, item := range view.ActiveSurveys {
+			if strings.Contains(item.TargetState, want) {
+				found = true
+			}
 		}
-	}
-	if completedHTML := getHTML("/surveys?status=completed"); strings.Contains(completedHTML, "Batch CLI UX survey") {
-		t.Errorf("GET /surveys?status=completed should not include active survey")
-	}
-
-	// 6. ticket.html for survey: SURVEY pill, segmented bar, #c1 jump-link, Follow-up Tickets.
-	surveyDetailHTML := getHTML("/tickets/" + surveyTk.ID)
-	for _, want := range []string{
-		`class="survey-pill">SURVEY</span>`,
-		`class="bar-inline"`,
-		`href="#c1"`,
-		`>Follow-up<`,
-		followupTk.ID,
-	} {
-		if !strings.Contains(surveyDetailHTML, want) {
-			t.Errorf("GET /tickets/%s missing %q", surveyTk.ID, want)
+		if !found {
+			t.Errorf("/v1/ui/board?project=%s missing target state %q", project, want)
 		}
 	}
 
-	// 7. ticket.html for follow-up: From Survey back-link pill.
-	followupDetailHTML := getHTML("/tickets/" + followupTk.ID)
-	if !strings.Contains(followupDetailHTML, `rel-kind">From Survey</td>`) || !strings.Contains(followupDetailHTML, surveyTk.ID) {
-		t.Errorf("GET /tickets/%s missing From Survey pill", followupTk.ID)
+	// 5. /v1/ui/surveys lists the active survey with its 1/3 progress; completed excludes it.
+	var surveysView web.SurveysData
+	getUIJSON(t, ts, "/v1/ui/surveys", &surveysView)
+	var batchSurvey *web.SurveyListItem
+	for i := range surveysView.Surveys {
+		if surveysView.Surveys[i].Ticket.Title == "Batch CLI UX survey" {
+			batchSurvey = &surveysView.Surveys[i]
+		}
+	}
+	if batchSurvey == nil {
+		t.Fatalf("/v1/ui/surveys missing %q", "Batch CLI UX survey")
+	} else if batchSurvey.Progress.RespondedCount != 1 || batchSurvey.Progress.TotalTargets != 3 {
+		t.Errorf("/v1/ui/surveys Batch CLI UX survey progress = %+v, want 1/3", batchSurvey.Progress)
+	}
+	var completedView web.SurveysData
+	getUIJSON(t, ts, "/v1/ui/surveys?status=completed", &completedView)
+	for _, item := range completedView.Surveys {
+		if item.Ticket.Title == "Batch CLI UX survey" {
+			t.Errorf("/v1/ui/surveys?status=completed should not include active survey")
+		}
+	}
+
+	// 6. The survey ticket view model carries the scorecard progress and its follow-up ticket.
+	var surveyDetail web.TicketPageData
+	getUIJSON(t, ts, "/v1/ui/tickets/"+surveyTk.ID, &surveyDetail)
+	if surveyDetail.SurveyProgress.TotalTargets == 0 {
+		t.Errorf("/v1/ui/tickets/%s SurveyProgress empty, want segmented scorecard", surveyTk.ID)
+	}
+	followupFound := false
+	for _, f := range surveyDetail.SurveyFollowups {
+		if f.Ticket.ID == followupTk.ID {
+			followupFound = true
+		}
+	}
+	if !followupFound {
+		t.Errorf("/v1/ui/tickets/%s SurveyFollowups missing %s", surveyTk.ID, followupTk.ID)
+	}
+
+	// 7. The follow-up ticket view model links back to its originating survey.
+	var followupDetail web.TicketPageData
+	getUIJSON(t, ts, "/v1/ui/tickets/"+followupTk.ID, &followupDetail)
+	if followupDetail.FromSurvey == nil || followupDetail.FromSurvey.ID != surveyTk.ID {
+		t.Errorf("/v1/ui/tickets/%s FromSurvey = %+v, want survey %s", followupTk.ID, followupDetail.FromSurvey, surveyTk.ID)
+	}
+}
+
+// getUIJSON GETs one /v1/ui/* view model without credentials, requires 200, and decodes it into out.
+func getUIJSON(t *testing.T, ts *httptest.Server, path string, out any) {
+	t.Helper()
+	resp, err := http.Get(ts.URL + path)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		t.Fatalf("decode GET %s: %v", path, err)
 	}
 }
 
@@ -3776,42 +3792,33 @@ func TestWebUISendFeedbackAndSelfFeedbackIsolation(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	getHTML := func(u string) string {
+	getUI := func(path string, out any) {
 		t.Helper()
-		resp, err := ts.Client().Get(u)
+		resp, err := ts.Client().Get(ts.URL + path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = resp.Body.Close() }()
-		b, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s = %d: %s", u, resp.StatusCode, string(b))
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("GET %s = %d: %s", path, resp.StatusCode, string(b))
 		}
-		return string(b)
-	}
-
-	// 1. Board page has "Send Feedback" link to /feedback.
-	boardHTML := getHTML(ts.URL + "/")
-	if !strings.Contains(boardHTML, `href="/feedback"`) || !strings.Contains(boardHTML, "Send Feedback") {
-		t.Fatalf("board.html missing Send Feedback link to /feedback")
-	}
-
-	// 2. GET /feedback when ready == false: Happy Path onboarding + GitHub fallback, no Approve & Submit.
-	unreadyHTML := getHTML(ts.URL + "/feedback")
-	for _, want := range []string{
-		"Send Feedback to Flapboard",
-		"mschulkind-oss/flapboard",
-		"Enable GitHub Upstream Feedback",
-		"Re-check",
-		"Open pre-filled issue on GitHub",
-		"https://github.com/mschulkind-oss/flapboard/issues/new",
-	} {
-		if !strings.Contains(unreadyHTML, want) {
-			t.Fatalf("unready /feedback missing %q", want)
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			t.Fatalf("decode GET %s: %v", path, err)
 		}
 	}
-	if strings.Contains(unreadyHTML, "Approve &amp; Submit to mschulkind-oss/flapboard") {
-		t.Fatalf("unready /feedback should not show Approve & Submit button")
+
+	// 1. /v1/ui/feedback when ready == false: target repo and fallback issue URL, no submit composer.
+	var unreadyView web.FeedbackData
+	getUI("/v1/ui/feedback", &unreadyView)
+	if unreadyView.TargetRepo != "mschulkind-oss/flapboard" {
+		t.Fatalf("unready /v1/ui/feedback TargetRepo = %q, want mschulkind-oss/flapboard", unreadyView.TargetRepo)
+	}
+	if unreadyView.GitHubStatus == nil || unreadyView.GitHubStatus.Ready {
+		t.Fatalf("unready /v1/ui/feedback GitHubStatus = %+v, want not ready", unreadyView.GitHubStatus)
+	}
+	if unreadyView.FallbackIssueURL != "https://github.com/mschulkind-oss/flapboard/issues/new" {
+		t.Fatalf("unready /v1/ui/feedback FallbackIssueURL = %q", unreadyView.FallbackIssueURL)
 	}
 
 	// 3. Enable github_upstream via UI form -> GET /feedback shows ready == true composer.
@@ -3825,9 +3832,11 @@ func TestWebUISendFeedbackAndSelfFeedbackIsolation(t *testing.T) {
 		t.Fatalf("POST /ui/github/enable = %d, want 303", enResp.StatusCode)
 	}
 
-	readyHTML := getHTML(ts.URL + "/feedback")
-	if !strings.Contains(readyHTML, `action="/ui/feedback"`) || !strings.Contains(readyHTML, "Approve &amp; Submit to mschulkind-oss/flapboard") {
-		t.Fatalf("ready /feedback missing POST /ui/feedback form or Approve & Submit button")
+	// 2. Enabling upstream makes the feedback view ready.
+	var readyView web.FeedbackData
+	getUI("/v1/ui/feedback", &readyView)
+	if readyView.GitHubStatus == nil || !readyView.GitHubStatus.Ready {
+		t.Fatalf("ready /v1/ui/feedback GitHubStatus = %+v, want ready", readyView.GitHubStatus)
 	}
 
 	// 4. Submit feedback via POST /ui/feedback -> files in flapboard-feedback siding & upstreams in one click.
@@ -3880,12 +3889,13 @@ func TestWebUISendFeedbackAndSelfFeedbackIsolation(t *testing.T) {
 			AllowSelfFeedback: &f,
 		},
 	})
-	disabledHTML := getHTML(ts.URL + "/feedback")
-	if !strings.Contains(disabledHTML, "allow_self_feedback") || strings.Contains(disabledHTML, "Approve &amp; Submit") {
-		t.Fatalf("allow_self_feedback=false /feedback should show disabled notice and hide Approve & Submit")
+	var disabledView web.FeedbackData
+	getUI("/v1/ui/feedback", &disabledView)
+	if disabledView.AllowSelfFeedback {
+		t.Fatalf("allow_self_feedback=false /v1/ui/feedback AllowSelfFeedback = true, want false")
 	}
-	if !strings.Contains(disabledHTML, "Open pre-filled issue on GitHub") {
-		t.Fatalf("allow_self_feedback=false /feedback should still offer GitHub browser fallback")
+	if disabledView.FallbackIssueURL == "" {
+		t.Fatalf("allow_self_feedback=false /v1/ui/feedback should still offer GitHub browser fallback")
 	}
 	disResp, err := noRedirect.PostForm(ts.URL+"/ui/feedback", url.Values{
 		"title": {"Should be rejected"},
@@ -4133,21 +4143,30 @@ func TestWebSurveysWontfixIsCompleted(t *testing.T) {
 		t.Fatalf("UpdateTicket wontfix: %v", err)
 	}
 
-	code, activeBody := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/surveys?status=active", token, "", "", nil)
-	if code != http.StatusOK {
-		t.Fatalf("GET /surveys?status=active status = %d: %s", code, activeBody)
-	}
-	if strings.Contains(string(activeBody), tk.DisplayID()) {
-		t.Fatalf("wontfix survey %s should not appear in /surveys?status=active", tk.DisplayID())
+	activeIDs := uiSurveyDisplayIDs(t, ts, token, "status=active")
+	if slices.Contains(activeIDs, tk.DisplayID()) {
+		t.Fatalf("wontfix survey %s should not appear in /v1/ui/surveys?status=active: %v", tk.DisplayID(), activeIDs)
 	}
 
-	code, completedBody := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/surveys?status=completed", token, "", "", nil)
-	if code != http.StatusOK {
-		t.Fatalf("GET /surveys?status=completed status = %d: %s", code, completedBody)
+	completedIDs := uiSurveyDisplayIDs(t, ts, token, "status=completed")
+	if !slices.Contains(completedIDs, tk.DisplayID()) {
+		t.Fatalf("wontfix survey %s should appear in /v1/ui/surveys?status=completed: %v", tk.DisplayID(), completedIDs)
 	}
-	if !strings.Contains(string(completedBody), tk.DisplayID()) {
-		t.Fatalf("wontfix survey %s should appear in /surveys?status=completed", tk.DisplayID())
+}
+
+// uiSurveyDisplayIDs decodes GET /v1/ui/surveys?query into web.SurveysData and returns the display
+// ID of each listed survey.
+func uiSurveyDisplayIDs(t *testing.T, ts *httptest.Server, token, query string) []string {
+	t.Helper()
+	var data web.SurveysData
+	if err := json.Unmarshal(getUIRaw(t, ts.Client(), ts.URL+"/v1/ui/surveys?"+query, token), &data); err != nil {
+		t.Fatalf("decode /v1/ui/surveys?%s: %v", query, err)
 	}
+	ids := make([]string, 0, len(data.Surveys))
+	for _, s := range data.Surveys {
+		ids = append(ids, s.DisplayID)
+	}
+	return ids
 }
 
 func TestSurveyLifecycleHTTPAPI(t *testing.T) {
@@ -4400,89 +4419,100 @@ func TestWebSurveysPausedDraftAndActiveStrip(t *testing.T) {
 		t.Fatalf("UpdateTicket resolved: %v", err)
 	}
 
-	getHTML := func(path string) string {
+	getView := func(path string, out any) {
 		t.Helper()
 		code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+path, token, "", "", nil)
 		if code != http.StatusOK {
 			t.Fatalf("GET %s status = %d: %s", path, code, body)
 		}
-		return string(body)
+		if err := json.Unmarshal(body, out); err != nil {
+			t.Fatalf("decode GET %s: %v", path, err)
+		}
+	}
+	surveyIDs := func(view web.SurveysData) map[string]bool {
+		ids := map[string]bool{}
+		for _, item := range view.Surveys {
+			ids[item.DisplayID] = true
+		}
+		return ids
 	}
 
-	// 1. "/" Active Surveys strip & sidebar ActiveSurveyCount exclude paused, draft, and completed.
-	indexHTML := getHTML("/")
-	if !strings.Contains(indexHTML, "1 active") {
-		t.Errorf("GET / sidebar missing '1 active' survey count")
+	// 1. The board's Active Surveys strip and sidebar count exclude paused, draft, and completed.
+	var indexView web.BoardData
+	getView("/v1/ui/board", &indexView)
+	if indexView.Sidebar.ActiveSurveyCount != 1 {
+		t.Errorf("/v1/ui/board Sidebar.ActiveSurveyCount = %d, want 1", indexView.Sidebar.ActiveSurveyCount)
 	}
-	stripIdx := strings.Index(indexHTML, `class="active-surveys-strip"`)
-	if stripIdx < 0 {
-		t.Fatalf("GET / missing active-surveys-strip")
+	stripIDs := map[string]bool{}
+	for _, item := range indexView.ActiveSurveys {
+		stripIDs[item.DisplayID] = true
 	}
-	stripEnd := strings.Index(indexHTML[stripIdx:], `</section>`)
-	stripSection := indexHTML[stripIdx : stripIdx+stripEnd]
-	if !strings.Contains(stripSection, activeTk.DisplayID()) {
-		t.Errorf("GET / Active Surveys strip missing %s", activeTk.DisplayID())
+	if !stripIDs[activeTk.DisplayID()] {
+		t.Errorf("/v1/ui/board ActiveSurveys missing %s", activeTk.DisplayID())
 	}
 	for _, excluded := range []string{pausedTk.DisplayID(), draftTk.DisplayID(), doneTk.DisplayID()} {
-		if strings.Contains(stripSection, excluded) {
-			t.Errorf("GET / Active Surveys strip should not contain %s", excluded)
+		if stripIDs[excluded] {
+			t.Errorf("/v1/ui/board ActiveSurveys should not contain %s", excluded)
 		}
 	}
 
-	// 2. "/surveys?status=active" shows only active survey and accurate tab counts.
-	activeHTML := getHTML("/surveys?status=active")
-	for _, want := range []string{
-		activeTk.DisplayID(),
-		`href="/surveys?status=active" class="tab active">Active <span class="tab-count">1</span>`,
-		`href="/surveys?status=paused" class="tab">Paused <span class="tab-count">2</span>`,
-		`href="/surveys?status=completed" class="tab">Completed <span class="tab-count">1</span>`,
-		`href="/surveys?status=all" class="tab">All <span class="tab-count">4</span>`,
-	} {
-		if !strings.Contains(activeHTML, want) {
-			t.Errorf("GET /surveys?status=active missing %q", want)
-		}
+	// 2. status=active lists only the active survey, with accurate per-status counts.
+	var activeView web.SurveysData
+	getView("/v1/ui/surveys?status=active", &activeView)
+	activeIDs := surveyIDs(activeView)
+	if !activeIDs[activeTk.DisplayID()] {
+		t.Errorf("/v1/ui/surveys?status=active missing %s", activeTk.DisplayID())
 	}
 	for _, excluded := range []string{pausedTk.DisplayID(), draftTk.DisplayID(), doneTk.DisplayID()} {
-		if strings.Contains(activeHTML, excluded) {
-			t.Errorf("GET /surveys?status=active should not contain %s", excluded)
+		if activeIDs[excluded] {
+			t.Errorf("/v1/ui/surveys?status=active should not contain %s", excluded)
 		}
 	}
+	if activeView.ActiveCount != 1 || activeView.PausedCount != 2 || activeView.CompletedCount != 1 || activeView.AllCount != 4 {
+		t.Errorf("/v1/ui/surveys?status=active counts = active %d paused %d completed %d all %d, want 1/2/1/4",
+			activeView.ActiveCount, activeView.PausedCount, activeView.CompletedCount, activeView.AllCount)
+	}
 
-	// 3. "/surveys?status=paused" shows paused and draft surveys with badges and skipped chip.
-	pausedHTML := getHTML("/surveys?status=paused")
-	for _, want := range []string{
-		pausedTk.DisplayID(),
-		draftTk.DisplayID(),
-		`class="pill status-paused">PAUSED</span>`,
-		`class="pill pill-draft">DRAFT</span>`,
-		`class="chip chip-skipped" title="Skipped (non-blocking)">gamma</a>`,
-	} {
-		if !strings.Contains(pausedHTML, want) {
-			t.Errorf("GET /surveys?status=paused missing %q", want)
+	// 3. status=paused lists paused and draft surveys; the draft carries its skipped target.
+	var pausedView web.SurveysData
+	getView("/v1/ui/surveys?status=paused", &pausedView)
+	pausedIDs := surveyIDs(pausedView)
+	for _, want := range []string{pausedTk.DisplayID(), draftTk.DisplayID()} {
+		if !pausedIDs[want] {
+			t.Errorf("/v1/ui/surveys?status=paused missing %s", want)
 		}
 	}
 	for _, excluded := range []string{activeTk.DisplayID(), doneTk.DisplayID()} {
-		if strings.Contains(pausedHTML, excluded) {
-			t.Errorf("GET /surveys?status=paused should not contain %s", excluded)
+		if pausedIDs[excluded] {
+			t.Errorf("/v1/ui/surveys?status=paused should not contain %s", excluded)
+		}
+	}
+	for _, item := range pausedView.Surveys {
+		if item.DisplayID == draftTk.DisplayID() && (item.SurveyStatus == nil || !slices.Contains(item.SurveyStatus.Skipped, "gamma")) {
+			t.Errorf("/v1/ui/surveys?status=paused %s SurveyStatus.Skipped should include gamma: %+v", draftTk.DisplayID(), item.SurveyStatus)
 		}
 	}
 
-	// 4. "/surveys?status=completed" shows only completed survey.
-	completedHTML := getHTML("/surveys?status=completed")
-	if !strings.Contains(completedHTML, doneTk.DisplayID()) {
-		t.Errorf("GET /surveys?status=completed missing %s", doneTk.DisplayID())
+	// 4. status=completed lists only the completed survey.
+	var completedView web.SurveysData
+	getView("/v1/ui/surveys?status=completed", &completedView)
+	completedIDs := surveyIDs(completedView)
+	if !completedIDs[doneTk.DisplayID()] {
+		t.Errorf("/v1/ui/surveys?status=completed missing %s", doneTk.DisplayID())
 	}
 	for _, excluded := range []string{activeTk.DisplayID(), pausedTk.DisplayID(), draftTk.DisplayID()} {
-		if strings.Contains(completedHTML, excluded) {
-			t.Errorf("GET /surveys?status=completed should not contain %s", excluded)
+		if completedIDs[excluded] {
+			t.Errorf("/v1/ui/surveys?status=completed should not contain %s", excluded)
 		}
 	}
 
-	// 5. "/surveys?status=all" shows all 4 surveys.
-	allHTML := getHTML("/surveys?status=all")
+	// 5. status=all lists all 4 surveys.
+	var allView web.SurveysData
+	getView("/v1/ui/surveys?status=all", &allView)
+	allIDs := surveyIDs(allView)
 	for _, want := range []string{activeTk.DisplayID(), pausedTk.DisplayID(), draftTk.DisplayID(), doneTk.DisplayID()} {
-		if !strings.Contains(allHTML, want) {
-			t.Errorf("GET /surveys?status=all missing %s", want)
+		if !allIDs[want] {
+			t.Errorf("/v1/ui/surveys?status=all missing %s", want)
 		}
 	}
 }
@@ -4725,7 +4755,7 @@ func TestRoadmapMaterializationTokenScope(t *testing.T) {
 // 200 while the shared sidebar flags each failed metric as unavailable (never a silent 0).
 func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
 	t.Parallel()
-	collectionRoutes := []string{"/", "/surveys", "/outbox", "/sidings", "/roadmap", "/feedback"}
+	collectionRoutes := []string{"/v1/ui/board", "/v1/ui/surveys", "/v1/ui/outbox", "/v1/ui/sidings", "/v1/ui/roadmap", "/v1/ui/feedback"}
 
 	ts, token, h := newTestServer(t, false)
 	defer ts.Close()
@@ -4805,72 +4835,32 @@ func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
 	}}}); err != nil {
 		t.Fatalf("sync sidebar roadmap: %v", err)
 	}
-	// A deliberately tiny test template lets these HTTP tests observe the ui-2 view model without
-	// moving the ui-3..ui-7 presentation work into this four-file fence. Every real handler renders
-	// this same data binding, including the ticket renderer.
-	devDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(devDir, "templates"), 0o755); err != nil {
-		t.Fatalf("mkdir templates: %v", err)
-	}
-	probeTemplate := `{{fmtCount .Sidebar.AllOpenCount (not .Sidebar.OpenUnavailable)}}|{{fmtCount .Sidebar.ActiveSurveyCount (not .Sidebar.ActiveSurveyUnavailable)}}|{{fmtCount .Sidebar.OutboxCount (not .Sidebar.OutboxUnavailable)}}|{{fmtCount .Sidebar.RoadmapCount (not .Sidebar.RoadmapUnavailable)}}|{{fmtCount .Sidebar.ExternalSummary.OpenCount (not .Sidebar.ExternalUnavailable)}}`
-	pageTemplates := map[string]string{
-		"board.html":    probeTemplate + `|{{fmtCount 0 (not .CommentCountsUnavailable)}}`,
-		"surveys.html":  probeTemplate + `|{{fmtCount 0 (not .CommentsUnavailable)}}`,
-		"outbox.html":   probeTemplate + `|{{fmtCount 0 (not .CommentsUnavailable)}}`,
-		"external.html": probeTemplate + `|{{fmtCount 0 (not .CommentCountsUnavailable)}}`,
-		"roadmap.html":  probeTemplate + `|{{fmtCount 0 (not .DocsUnavailable)}}`,
-		"feedback.html": probeTemplate + `|{{fmtCount 0 (not .SummaryUnavailable)}}`,
-	}
-	for name, body := range pageTemplates {
-		if err := os.WriteFile(filepath.Join(devDir, "templates", name), []byte(body), 0o644); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(devDir, "templates", "ticket.html"), []byte(probeTemplate+`|{{fmtCount 0 (not .DependenciesUnavailable)}}`), 0o644); err != nil {
-		t.Fatalf("write ticket template: %v", err)
-	}
-	probeServer, err := New(h, Options{DevMode: true, DevWebDir: devDir, HeartbeatInterval: 5 * time.Second})
-	if err != nil {
-		t.Fatalf("probe server.New: %v", err)
-	}
-	probeTS := httptest.NewServer(probeServer.Handler())
-	defer probeTS.Close()
-	defer probeServer.Close()
-
-	get := func(url string) (int, string) {
+	// Sidebar and page availability facts are asserted on the /v1/ui/* view models. The React
+	// pages own how counts and "no data" states are presented.
+	uiView := func(path string, out any) {
 		t.Helper()
-		resp, err := http.Get(url)
-		if err != nil {
-			t.Fatalf("GET %s: %v", url, err)
+		if err := json.Unmarshal(getUIRaw(t, ts.Client(), ts.URL+path, token), out); err != nil {
+			t.Fatalf("decode GET %s: %v", path, err)
 		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, string(body)
+	}
+	type sidebarView struct {
+		Sidebar web.SidebarData
 	}
 
-	// Healthy: every route, including ticket detail, renders the same fully populated sidebar.
-	// All five aggregate fields are deliberately nonzero so this catches routes that rebuild,
-	// overwrite, or drop any one of them.
-	ticketRoute := "/tickets/" + created.DisplayID
+	// Healthy: every view carries the same fully populated sidebar. All five aggregate fields are
+	// deliberately nonzero so this catches routes that rebuild, overwrite, or drop any one of them.
+	ticketRoute := "/v1/ui/tickets/" + created.DisplayID
 	allRoutes := append(append([]string(nil), collectionRoutes...), ticketRoute)
 	assertHealthySidebar := func(path string) {
 		t.Helper()
-		status, body := get(probeTS.URL + path)
-		if status != http.StatusOK {
-			t.Fatalf("healthy GET %s status = %d, want 200", path, status)
+		var v sidebarView
+		uiView(path, &v)
+		sb := v.Sidebar
+		if sb.OpenUnavailable || sb.ActiveSurveyUnavailable || sb.OutboxUnavailable || sb.RoadmapUnavailable || sb.ExternalUnavailable || sb.OutgoingUnavailable {
+			t.Fatalf("healthy GET %s flagged a sidebar metric unavailable: %+v", path, sb)
 		}
-		if strings.Contains(body, "no data") {
-			t.Fatalf("healthy GET %s rendered no data; sidebar should be measured: %q", path, body)
-		}
-		fields := strings.Split(body, "|")
-		if len(fields) < 5 {
-			t.Fatalf("healthy GET %s body = %q, want unified sidebar fields", path, body)
-		}
-		for field := 0; field < 5; field++ {
-			count, err := strconv.Atoi(fields[field])
-			if err != nil || count <= 0 {
-				t.Fatalf("healthy GET %s sidebar field %d = %q, want nonzero measured count (body %q)", path, field, fields[field], body)
-			}
+		if sb.AllOpenCount <= 0 || sb.ActiveSurveyCount <= 0 || sb.OutboxCount <= 0 || sb.RoadmapCount <= 0 || sb.ExternalSummary.OpenCount <= 0 {
+			t.Fatalf("healthy GET %s sidebar counts = %+v, want nonzero measured counts", path, sb)
 		}
 	}
 	for _, path := range allRoutes {
@@ -4893,9 +4883,9 @@ func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
 		t.Fatalf("healthy sidebar missing InboxItem")
 	}
 
-	// Failure in a shared sidebar query: removing roadmap entries leaves every page's primary data
-	// readable, but all seven routes must preserve RoadmapUnavailable on their SidebarData and render
-	// "no data" instead of a measured zero.
+	// Failure in a shared sidebar query: removing roadmap entries leaves every view's primary data
+	// readable, but all seven views must preserve RoadmapUnavailable on their SidebarData instead of
+	// reporting a measured zero.
 	db, err := sql.Open("sqlite", h.Config().DBPath)
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
@@ -4908,17 +4898,15 @@ func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
 		t.Fatalf("close test db: %v", err)
 	}
 	for _, path := range allRoutes {
-		status, body := get(probeTS.URL + path)
-		if status != http.StatusOK {
-			t.Fatalf("degraded sidebar GET %s status = %d, want 200", path, status)
-		}
-		if !strings.Contains(body, "no data") {
-			t.Fatalf("degraded sidebar GET %s body = %q, want rendered no data", path, body)
+		var v sidebarView
+		uiView(path, &v)
+		if !v.Sidebar.RoadmapUnavailable {
+			t.Fatalf("degraded sidebar GET %s RoadmapUnavailable = false, want true", path)
 		}
 	}
 
 	// Failure in comment-backed aggregates: remove the comments table so secondary outbox and
-	// comment-count queries fail. Collection routes still return 200 and retain their page-level
+	// comment-count queries fail. Collection views still return 200 and retain their sidebar
 	// availability flags (ticket loading is tested after comments are restored below).
 	db, err = sql.Open("sqlite", h.Config().DBPath)
 	if err != nil {
@@ -4932,12 +4920,10 @@ func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
 		t.Fatalf("close test db: %v", err)
 	}
 	for _, path := range collectionRoutes {
-		status, body := get(probeTS.URL + path)
-		if status != http.StatusOK {
-			t.Fatalf("degraded GET %s status = %d, want 200", path, status)
-		}
-		if !strings.Contains(body, "no data") {
-			t.Fatalf("degraded GET %s body = %q, want rendered no data", path, body)
+		var v sidebarView
+		uiView(path, &v)
+		if !v.Sidebar.OutboxUnavailable {
+			t.Fatalf("degraded GET %s OutboxUnavailable = false, want true", path)
 		}
 	}
 
@@ -4976,8 +4962,10 @@ func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close test db: %v", err)
 	}
-	if status, body := get(probeTS.URL + ticketRoute); status != http.StatusOK || !strings.HasSuffix(body, "|no data") {
-		t.Fatalf("degraded GET %s = %d %q, want 200, preserved sidebar fields, and ticket dependency no data", ticketRoute, status, body)
+	var ticketView web.TicketPageData
+	uiView(ticketRoute, &ticketView)
+	if !ticketView.DependenciesUnavailable || ticketView.Sidebar.OpenUnavailable {
+		t.Fatalf("degraded GET %s = dependencies unavailable %v, sidebar %+v; want dependency unavailability with preserved sidebar", ticketRoute, ticketView.DependenciesUnavailable, ticketView.Sidebar)
 	}
 
 	// Roadmap and feedback each have a page-level aggregate independent of the shared outbox count.
@@ -4992,8 +4980,10 @@ func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close aggregate test db: %v", err)
 	}
-	if status, body := get(probeTS.URL + "/roadmap"); status != http.StatusOK || !strings.HasSuffix(body, "|no data") {
-		t.Fatalf("degraded roadmap = %d %q, want page-level docs unavailability", status, body)
+	var roadmapView web.RoadmapData
+	uiView("/v1/ui/roadmap", &roadmapView)
+	if !roadmapView.DocsUnavailable {
+		t.Fatalf("degraded roadmap DocsUnavailable = false, want page-level docs unavailability")
 	}
 
 	db, err = sql.Open("sqlite", h.Config().DBPath)
@@ -5007,8 +4997,10 @@ func TestWebHandlersPopulateUnifiedSidebarAndAvailability(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close feedback test db: %v", err)
 	}
-	if status, body := get(probeTS.URL + "/feedback"); status != http.StatusOK || !strings.HasSuffix(body, "|no data") {
-		t.Fatalf("degraded feedback = %d %q, want page-level summary unavailability", status, body)
+	var feedbackView web.FeedbackData
+	uiView("/v1/ui/feedback", &feedbackView)
+	if !feedbackView.SummaryUnavailable {
+		t.Fatalf("degraded feedback SummaryUnavailable = false, want page-level summary unavailability")
 	}
 }
 
@@ -5204,10 +5196,10 @@ func TestWebPolicyLoginCookieStaysScoped(t *testing.T) {
 	if cookie == "" {
 		t.Fatalf("POST /login set no session cookie (status %d)", resp.StatusCode)
 	}
-	if code, body := webGet(t, ts, "/tickets/"+betaTk.ID, cookie, ""); code != http.StatusNotFound || strings.Contains(body, "LOGIN beta probe") {
+	if code, body := webGet(t, ts, "/v1/ui/tickets/"+betaTk.ID, cookie, ""); code != http.StatusNotFound || strings.Contains(body, "LOGIN beta probe") {
 		t.Fatalf("login-scoped beta ticket = %d, want uniform 404", code)
 	}
-	for _, path := range []string{"/", "/surveys?status=all", "/outbox", "/sidings", "/external", "/feedback"} {
+	for _, path := range []string{"/v1/ui/board", "/v1/ui/surveys?status=all", "/v1/ui/outbox", "/v1/ui/sidings", "/v1/ui/feedback"} {
 		code, body := webGet(t, ts, path, cookie, "")
 		if code != http.StatusOK || strings.Contains(body, "LOGIN beta probe") || strings.Contains(body, "LOGIN beta survey") {
 			t.Fatalf("login-scoped GET %s = %d and leaks beta data", path, code)
@@ -5254,10 +5246,10 @@ streamDone:
 	streamCancel()
 	_ = streamResp.Body.Close()
 
-	if code, _ := webGet(t, ts, "/roadmap", cookie, ""); code != http.StatusOK {
-		t.Fatalf("login-scoped /roadmap = %d, want 200", code)
+	if code, _ := webGet(t, ts, "/v1/ui/roadmap", cookie, ""); code != http.StatusOK {
+		t.Fatalf("login-scoped /v1/ui/roadmap = %d, want 200", code)
 	}
-	if code, _ := webGet(t, ts, "/projects/beta/roadmap", cookie, ""); code != http.StatusNotFound {
+	if code, _ := webGet(t, ts, "/v1/ui/roadmap?project=beta", cookie, ""); code != http.StatusNotFound {
 		t.Fatalf("login-scoped beta roadmap = %d, want 404", code)
 	}
 }
@@ -5347,14 +5339,15 @@ func TestWebRoadmapIgnoresTicketReadDenial(t *testing.T) {
 		t.Fatalf("UpdateProject(beta): %v", err)
 	}
 
-	for _, path := range []string{"/", "/roadmap", "/projects/beta/roadmap"} {
+	for _, path := range []string{"/v1/ui/board", "/v1/ui/roadmap", "/v1/ui/roadmap?project=beta"} {
 		code, body := webGet(t, ts, path, "", "")
 		if code != http.StatusOK {
 			t.Fatalf("GET %s = %d, want 200", path, code)
 		}
-		if path == "/" {
-			if !strings.Contains(body, "2 entries") {
-				t.Fatalf("Sidebar RoadmapCount missing readable entries on %s", path)
+		if path == "/v1/ui/board" {
+			var board web.BoardData
+			if err := json.Unmarshal([]byte(body), &board); err != nil || board.Sidebar.RoadmapCount != 2 {
+				t.Fatalf("Sidebar RoadmapCount missing readable entries on %s: count=%d err=%v", path, board.Sidebar.RoadmapCount, err)
 			}
 			continue
 		}
@@ -5411,7 +5404,7 @@ func TestRemainingWebPagesStayWithinExplicitScope(t *testing.T) {
 		{name: "login-cookie", cookie: "tok-alpha"},
 		{name: "trusted-proxy", scope: "alpha"},
 	} {
-		for _, path := range []string{"/surveys?status=all", "/outbox", "/sidings", "/external", "/external?source=beta", "/feedback"} {
+		for _, path := range []string{"/v1/ui/surveys?status=all", "/v1/ui/outbox", "/v1/ui/sidings", "/v1/ui/sidings?source=beta", "/v1/ui/feedback"} {
 			code, body := webGet(t, ts, path, auth.cookie, auth.scope)
 			if code != http.StatusOK {
 				t.Fatalf("%s GET %s = %d, want 200", auth.name, path, code)
@@ -5421,13 +5414,10 @@ func TestRemainingWebPagesStayWithinExplicitScope(t *testing.T) {
 					t.Fatalf("%s GET %s leaked %q", auth.name, path, secret)
 				}
 			}
-			if path == "/external?source=beta" && strings.Contains(body, `name="source" value="beta"`) {
-				t.Fatalf("%s undiscoverable source was echoed into the response", auth.name)
-			}
 		}
-		_, surveys := webGet(t, ts, "/surveys?status=all", auth.cookie, auth.scope)
-		if !strings.Contains(surveys, "ALPHA SURVEY TARGETS") || strings.Contains(surveys, `/?project=beta`) {
-			t.Fatalf("%s survey targets were not sanitized: beta project reference remains", auth.name)
+		_, surveys := webGet(t, ts, "/v1/ui/surveys?status=all", auth.cookie, auth.scope)
+		if !strings.Contains(surveys, "ALPHA SURVEY TARGETS") {
+			t.Fatalf("%s survey targets missing the allowed alpha survey", auth.name)
 		}
 	}
 }
@@ -5490,26 +5480,27 @@ func TestRemainingWebPagesUseConditionalTicketRead(t *testing.T) {
 		model.PolicyRule{ID: "conditional-alpha-bug", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Projects: []string{"alpha"}, Kinds: []string{"bug"}, Effect: "forbid"},
 	)
 
-	for _, path := range []string{"/external", "/sidings", "/feedback"} {
+	for _, path := range []string{"/v1/ui/sidings", "/v1/ui/feedback"} {
 		code, body := webGet(t, ts, path, "tok-multi", "")
 		if code != http.StatusOK {
 			t.Fatalf("GET %s = %d, want 200", path, code)
 		}
-		if path != "/feedback" && !strings.Contains(body, "owner/discoverable-beta") {
+		if path != "/v1/ui/feedback" && !strings.Contains(body, "owner/discoverable-beta") {
 			t.Fatalf("GET %s dropped discoverable siding metadata", path)
 		}
 		if strings.Contains(body, "BETA CONDITIONAL HIDDEN PR") {
 			t.Fatalf("GET %s leaked conditionally forbidden siding ticket", path)
 		}
 	}
-	code, surveys := webGet(t, ts, "/surveys?status=all", "tok-multi", "")
+	code, surveys := webGet(t, ts, "/v1/ui/surveys?status=all", "tok-multi", "")
 	if code != http.StatusOK || !strings.Contains(surveys, "ALPHA CONDITIONAL SURVEY") || strings.Contains(surveys, "ALPHA FORBIDDEN BUG SURVEY") {
 		t.Fatalf("conditional surveys = %d with wrong rows", code)
 	}
-	if !strings.Contains(surveys, `>All <span class="tab-count">1</span>`) || !strings.Contains(surveys, `>Active <span class="tab-count">1</span>`) {
-		t.Fatalf("conditional survey counts included forbidden tickets")
+	var surveyView web.SurveysData
+	if err := json.Unmarshal([]byte(surveys), &surveyView); err != nil || surveyView.AllCount != 1 || surveyView.ActiveCount != 1 {
+		t.Fatalf("conditional survey counts included forbidden tickets: all=%d active=%d err=%v", surveyView.AllCount, surveyView.ActiveCount, err)
 	}
-	code, outbox := webGet(t, ts, "/outbox", "tok-multi", "")
+	code, outbox := webGet(t, ts, "/v1/ui/outbox", "tok-multi", "")
 	if code != http.StatusOK {
 		t.Fatalf("GET /outbox = %d, want 200", code)
 	}
@@ -5523,8 +5514,9 @@ func TestRemainingWebPagesUseConditionalTicketRead(t *testing.T) {
 			t.Fatalf("conditional /outbox leaked %q", hidden)
 		}
 	}
-	if !strings.Contains(outbox, "PR Actions (1)") {
-		t.Fatalf("conditional /outbox PR action count included a forbidden card")
+	var outboxView web.OutboxData
+	if err := json.Unmarshal([]byte(outbox), &outboxView); err != nil || len(outboxView.PRActions) != 1 {
+		t.Fatalf("conditional /outbox PR action count included a forbidden card: %d err=%v", len(outboxView.PRActions), err)
 	}
 
 	// A uniform ticket:read denial must make selecting the discoverable siding indistinguishable from
@@ -5538,9 +5530,9 @@ func TestRemainingWebPagesUseConditionalTicketRead(t *testing.T) {
 	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
 		ID: "uniform-beta-ticket-denial", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead}, Projects: []string{"beta"}, Effect: "forbid",
 	})
-	for _, route := range []string{"/sidings", "/external"} {
-		_, denied := webGet(t, ts, route+"?source=beta", "tok-multi", "")
-		_, missing := webGet(t, ts, route+"?source=missing", "tok-multi", "")
+	for _, route := range []string{"/sidings"} {
+		_, denied := webGet(t, ts, "/v1/ui"+route+"?source=beta", "tok-multi", "")
+		_, missing := webGet(t, ts, "/v1/ui"+route+"?source=missing", "tok-multi", "")
 		if denied != missing {
 			n := 0
 			for n < len(denied) && n < len(missing) && denied[n] == missing[n] {
@@ -5551,10 +5543,12 @@ func TestRemainingWebPagesUseConditionalTicketRead(t *testing.T) {
 			missingEnd := min(len(missing), n+160)
 			t.Fatalf("%s denied and nonexistent siding selections differ at %d:\ndenied: %q\nmissing: %q", route, n, denied[start:deniedEnd], missing[start:missingEnd])
 		}
-		for _, secret := range []string{"owner/discoverable-beta", `name="source" value="beta"`} {
-			if strings.Contains(denied, secret) {
-				t.Fatalf("%s denied siding selection leaked %q", route, secret)
-			}
+		var deniedView web.ExternalData
+		if err := json.Unmarshal([]byte(denied), &deniedView); err != nil {
+			t.Fatalf("decode %s denied selection: %v", route, err)
+		}
+		if deniedView.SelectedSidingRepo != "" || deniedView.SelectedSource != "" {
+			t.Fatalf("%s denied siding selection retained repo %q / source %q", route, deniedView.SelectedSidingRepo, deniedView.SelectedSource)
 		}
 	}
 }
@@ -5630,17 +5624,21 @@ func TestWebFeedbackHidesUndiscoverableLocalSidingMetadata(t *testing.T) {
 		{name: "login-cookie", cookie: "tok-alpha"},
 		{name: "trusted-proxy", scope: "alpha"},
 	} {
-		code, body := webGet(t, ts, "/feedback", auth.cookie, auth.scope)
+		code, body := webGet(t, ts, "/v1/ui/feedback", auth.cookie, auth.scope)
 		if code != http.StatusOK {
-			t.Fatalf("%s GET /feedback = %d, want 200", auth.name, code)
+			t.Fatalf("%s GET /v1/ui/feedback = %d, want 200", auth.name, code)
 		}
 		for _, secret := range []string{hub.SelfFeedbackProject, "feedback-secret-kind"} {
 			if strings.Contains(body, secret) {
-				t.Fatalf("%s GET /feedback leaked local siding metadata %q", auth.name, secret)
+				t.Fatalf("%s GET /v1/ui/feedback leaked local siding metadata %q", auth.name, secret)
 			}
 		}
-		if !strings.Contains(body, hub.SelfFeedbackRepo) || !strings.Contains(body, "Open pre-filled issue on GitHub") {
-			t.Fatalf("%s GET /feedback dropped the public GitHub fallback", auth.name)
+		var fb web.FeedbackData
+		if err := json.Unmarshal([]byte(body), &fb); err != nil {
+			t.Fatalf("%s decode /v1/ui/feedback: %v", auth.name, err)
+		}
+		if fb.TargetRepo != hub.SelfFeedbackRepo || fb.FallbackIssueURL == "" {
+			t.Fatalf("%s /v1/ui/feedback dropped the public GitHub fallback: repo %q url %q", auth.name, fb.TargetRepo, fb.FallbackIssueURL)
 		}
 	}
 }
@@ -5910,9 +5908,9 @@ func TestWebSurveysReadFailureIsNotRenderedAsEmpty(t *testing.T) {
 	if err := h.Index().Close(); err != nil {
 		t.Fatalf("close index: %v", err)
 	}
-	code, body := webGet(t, ts, "/surveys", "tok-alpha", "")
-	if code < http.StatusInternalServerError || strings.Contains(body, "No active surveys yet") {
-		t.Fatalf("GET /surveys after read failure = %d %q, want unavailable response rather than measured empty", code, body)
+	code, body := webGet(t, ts, "/v1/ui/surveys", "tok-alpha", "")
+	if code < http.StatusInternalServerError {
+		t.Fatalf("GET /v1/ui/surveys after read failure = %d %q, want unavailable response rather than measured empty", code, body)
 	}
 }
 
@@ -6448,22 +6446,49 @@ func TestTicketPageGraphExpansionHidesInaccessibleNeighbours(t *testing.T) {
 		_, _ = buf.ReadFrom(resp.Body)
 		return resp.StatusCode, buf.Bytes()
 	}
-	code, body := get("/tickets/" + root.ID + "?graph_expand=" + visible.ID + "#dependency-graph")
+	// GraphView.ExpandID and RefreshHref echo the caller's own graph_expand value back; the leak check ignores those echoes and looks at everything else.
+	disclosed := func(body []byte, id string) bool {
+		var p web.TicketPageData
+		if err := json.Unmarshal(body, &p); err != nil {
+			t.Fatalf("decode /v1/ui/tickets: %v", err)
+		}
+		if p.GraphView != nil {
+			p.GraphView.ExpandID = ""
+			p.GraphView.RefreshHref = ""
+		}
+		b, _ := json.Marshal(p)
+		return bytes.Contains(b, []byte(id))
+	}
+	code, body := get("/v1/ui/tickets/" + root.ID + "?graph_expand=" + visible.ID)
 	if code != http.StatusOK {
 		t.Fatalf("expanded page status = %d", code)
 	}
-	if bytes.Contains(body, []byte(hiddenBase.ID)) {
+	if disclosed(body, hiddenBase.ID) {
 		t.Fatalf("hidden neighbour %s disclosed through one-level expansion", hiddenBase.ID)
 	}
 	// The visible neighbour's only prerequisite is hidden: the expansion is open and honestly partial, not empty.
-	if !bytes.Contains(body, []byte(`aria-expanded="true"`)) || !bytes.Contains(body, []byte("Partial links of "+visible.DisplayID())) {
-		t.Fatalf("expansion of visible neighbour missing or not reported as partial")
+	var page web.TicketPageData
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatalf("decode /v1/ui/tickets/%s: %v", root.ID, err)
 	}
-	code, body = get("/tickets/" + root.ID + "?graph_expand=" + hiddenBase.ID + "#dependency-graph")
+	var expanded *web.TicketGraphRow
+	if page.GraphView != nil {
+		for gi := range page.GraphView.Prereqs {
+			for ri := range page.GraphView.Prereqs[gi].Rows {
+				if row := &page.GraphView.Prereqs[gi].Rows[ri]; row.ID == visible.ID {
+					expanded = row
+				}
+			}
+		}
+	}
+	if expanded == nil || !expanded.Expanded || !expanded.SubPartial {
+		t.Fatalf("expansion of visible neighbour missing or not reported as partial: %+v", expanded)
+	}
+	code, body = get("/v1/ui/tickets/" + root.ID + "?graph_expand=" + hiddenBase.ID)
 	if code != http.StatusOK {
 		t.Fatalf("hidden expand status = %d", code)
 	}
-	if bytes.Contains(body, []byte(hiddenBase.ID)) {
+	if disclosed(body, hiddenBase.ID) {
 		t.Fatalf("hidden ticket %s disclosed by graph_expand", hiddenBase.ID)
 	}
 }
@@ -6606,7 +6631,41 @@ func TestWebRoadmapApproveHostAdminOnly(t *testing.T) {
 	}
 }
 
-// TestWebRoadmapSelectedViewAudienceMember (c2): an audience member's roadmap page and sidebar count
+// roadmapProjectView GETs /v1/ui/roadmap?project={slug} as client and decodes the selected section
+// with the sidebar roadmap count. The HTML page presents the same model; assertions read the model.
+func roadmapProjectView(t *testing.T, client *http.Client, base, slug string) (web.RoadmapSection, int) {
+	t.Helper()
+	resp, err := client.Get(base + "/v1/ui/roadmap?project=" + slug)
+	if err != nil {
+		t.Fatalf("GET /v1/ui/roadmap?project=%s: %v", slug, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/ui/roadmap?project=%s status=%d", slug, resp.StatusCode)
+	}
+	var view web.RoadmapData
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatalf("decode roadmap view: %v", err)
+	}
+	for _, sec := range view.Sections {
+		if sec.Slug == slug {
+			return sec, view.Sidebar.RoadmapCount
+		}
+	}
+	t.Fatalf("roadmap view for %s has no section", slug)
+	return web.RoadmapSection{}, 0
+}
+
+// roadmapEntryTitleSet returns the entry titles of one decoded roadmap section.
+func roadmapEntryTitleSet(sec web.RoadmapSection) []string {
+	titles := make([]string, 0, len(sec.Entries))
+	for _, e := range sec.Entries {
+		titles = append(titles, e.Title)
+	}
+	return titles
+}
+
+// TestWebRoadmapSelectedViewAudienceMember (c2): an audience member's roadmap view and sidebar count
 // show exactly the approved audience view, its projected hash and publication metadata, and no
 // verification reason; a non-member sees only the public source view.
 func TestWebRoadmapSelectedViewAudienceMember(t *testing.T) {
@@ -6621,31 +6680,27 @@ func TestWebRoadmapSelectedViewAudienceMember(t *testing.T) {
 	}
 
 	partner := mintConsumerClient(t, ts, srv, "partner")
-	resp, err := partner.Get(ts.URL + "/projects/demo/roadmap")
-	if err != nil {
-		t.Fatalf("GET partner roadmap: %v", err)
+	sec, count := roadmapProjectView(t, partner, ts.URL, "demo")
+	if !strings.Contains(sec.ViewLabel, "partners") {
+		t.Fatalf("partner view label = %q", sec.ViewLabel)
 	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("partner roadmap status=%d", resp.StatusCode)
-	}
-	page := pageBody(t, resp)
-	for _, want := range []string{"Audience view: partners", "Source public item", "Pending plan", "Second plan", "verified"} {
-		if !strings.Contains(page, want) {
-			t.Fatalf("partner page lacks %q", want)
+	titles := roadmapEntryTitleSet(sec)
+	for _, want := range []string{"Source public item", "Pending plan", "Second plan"} {
+		if !slices.Contains(titles, want) {
+			t.Fatalf("partner view lacks entry %q: %v", want, titles)
 		}
 	}
-	if strings.Contains(page, "Source secret item") {
-		t.Fatal("partner page shows a private source entry")
+	if slices.Contains(titles, "Source secret item") {
+		t.Fatal("partner view shows a private source entry")
 	}
-	if !strings.Contains(page, `title="3 roadmap entries you can read"`) {
-		t.Fatal("partner sidebar count is not the selected view count of 3")
+	if sec.Verification.Status != model.VerificationVerified {
+		t.Fatalf("partner verification = %q, want verified", sec.Verification.Status)
 	}
-	if strings.Contains(page, `id="audience-partners"`) {
-		t.Fatal("audience member sees an approval card")
+	if count != 3 {
+		t.Fatalf("partner sidebar count = %d, want the selected view count of 3", count)
 	}
 
-	// The page hash is the projected hash of the rows shown: the public source entries from the index,
-	// then the served version's entries stamped with its publication time.
+	// The projected hash and publication time are exposed as publication metadata.
 	recs, err := h.Store().LoadServableAudienceRecords("demo", "partners")
 	if err != nil || recs.Approved == nil {
 		t.Fatalf("load approved version: %v", err)
@@ -6669,87 +6724,72 @@ func TestWebRoadmapSelectedViewAudienceMember(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RoadmapEntriesHash: %v", err)
 	}
-	if !strings.Contains(page, projected) {
-		t.Fatalf("partner page lacks projected hash %s", projected)
+	if sec.ContentHash != projected {
+		t.Fatalf("partner content hash = %q, want projected %q", sec.ContentHash, projected)
 	}
-	if !strings.Contains(page, `<code>`+projected+`</code>`) {
-		t.Fatal("partner page does not show the projected hash as publication metadata")
-	}
-	if !strings.Contains(page, recs.Approved.Publication.PublishedAt.UTC().Format("2006")) {
-		t.Fatal("partner page lacks the publication time")
+	if !sec.PublishedAt.Equal(recs.Approved.Publication.PublishedAt) {
+		t.Fatalf("partner publication time = %v, want %v", sec.PublishedAt, recs.Approved.Publication.PublishedAt)
 	}
 
-	// A failed verification keeps the view label honest and never shows the hub's reason.
+	// A failed verification keeps the view honest and never exposes the hub's reason.
 	failHash := approvedAudienceHash(t, h)
 	if _, err := h.RecordRoadmapVerification("demo", "partners", failHash, model.VerificationFailed, "secret-reason-xyz"); err != nil {
 		t.Fatalf("RecordRoadmapVerification failed: %v", err)
 	}
-	resp, err = partner.Get(ts.URL + "/projects/demo/roadmap")
-	if err != nil {
-		t.Fatalf("GET partner roadmap after failure: %v", err)
+	failSec, _ := roadmapProjectView(t, partner, ts.URL, "demo")
+	failJSON, _ := json.Marshal(failSec)
+	if strings.Contains(string(failJSON), "secret-reason-xyz") {
+		t.Fatal("audience view discloses the verification reason")
 	}
-	failPage := pageBody(t, resp)
-	if strings.Contains(failPage, "secret-reason-xyz") {
-		t.Fatal("audience page discloses the verification reason")
-	}
-	if !strings.Contains(failPage, "Audience view: partners (verification failed)") {
-		t.Fatal("audience page lacks the verification-failed view label")
+	if !strings.Contains(failSec.ViewLabel, "verification failed") {
+		t.Fatalf("audience view label = %q, want verification-failed label", failSec.ViewLabel)
 	}
 
 	outsider := mintConsumerClient(t, ts, srv, "outsider")
-	resp, err = outsider.Get(ts.URL + "/projects/demo/roadmap")
-	if err != nil {
-		t.Fatalf("GET outsider roadmap: %v", err)
+	outSec, outCount := roadmapProjectView(t, outsider, ts.URL, "demo")
+	outTitles := roadmapEntryTitleSet(outSec)
+	if slices.Contains(outTitles, "Pending plan") || strings.Contains(outSec.ViewLabel, "partners") {
+		t.Fatal("non-member view shows the audience view or its served entries")
 	}
-	outPage := pageBody(t, resp)
-	if strings.Contains(outPage, "Pending plan") || strings.Contains(outPage, "Audience view: partners") {
-		t.Fatal("non-member page shows the audience view or its served entries")
-	}
-	if !strings.Contains(outPage, `title="2 roadmap entries you can read"`) {
-		t.Fatal("non-member sidebar count does not match the source view of 2")
+	if outCount != 2 {
+		t.Fatalf("non-member sidebar count = %d, want the source view count of 2", outCount)
 	}
 }
 
 // TestWebRoadmapPendingCardsOwnerOnly: an owner's host-admin session sees the pending card; an
-// authenticated non-owner gets a rendered roadmap without the card or the pending hash.
+// authenticated non-owner gets a roadmap view without the card or the pending hash.
 func TestWebRoadmapPendingCardsOwnerOnly(t *testing.T) {
 	t.Parallel()
 	srv, ts, _, hash := newWebRoadmapApprovalFixture(t)
 	admin := mintHumanSessionClient(t, ts, srv)
-	resp, err := admin.Get(ts.URL + "/projects/demo/roadmap")
-	if err != nil {
-		t.Fatalf("GET admin roadmap: %v", err)
+	sec, _ := roadmapProjectView(t, admin, ts.URL, "demo")
+	foundCard := false
+	for _, c := range sec.AudienceCards {
+		if c.Audience == "partners" && c.ContentHash == hash {
+			foundCard = true
+		}
 	}
-	page := pageBody(t, resp)
-	if !strings.Contains(page, `id="audience-partners"`) || !strings.Contains(page, hash) {
-		t.Fatal("admin roadmap page lacks pending card for partners")
-	}
-	if !strings.Contains(page, "/ui/roadmap/demo/versions/partners/approve") {
-		t.Fatal("admin roadmap page lacks approve form")
+	if !foundCard {
+		t.Fatalf("admin roadmap view lacks pending card for partners with hash %s", hash)
 	}
 
 	partner := mintConsumerClient(t, ts, srv, "partner")
-	resp, err = partner.Get(ts.URL + "/projects/demo/roadmap")
-	if err != nil {
-		t.Fatalf("GET partner roadmap: %v", err)
+	pSec, _ := roadmapProjectView(t, partner, ts.URL, "demo")
+	if !slices.Contains(roadmapEntryTitleSet(pSec), "Source public item") {
+		t.Fatal("partner roadmap view did not render the source entry")
 	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("partner roadmap status=%d", resp.StatusCode)
-	}
-	pPage := pageBody(t, resp)
-	if !strings.Contains(pPage, "Source public item") {
-		t.Fatal("partner roadmap did not render")
-	}
-	if strings.Contains(pPage, `id="audience-partners"`) || strings.Contains(pPage, hash) || strings.Contains(pPage, "Approve partners") {
-		t.Fatal("non-owner page shows pending card or pending hash")
+	pJSON, _ := json.Marshal(pSec)
+	if len(pSec.AudienceCards) != 0 || strings.Contains(string(pJSON), hash) {
+		t.Fatal("non-owner view shows pending card or pending hash")
 	}
 
-	anon, err := ts.Client().Get(ts.URL + "/projects/demo/roadmap")
+	anon, err := ts.Client().Get(ts.URL + "/v1/ui/roadmap?project=demo")
 	if err != nil {
 		t.Fatalf("GET anon roadmap: %v", err)
 	}
-	if strings.Contains(pageBody(t, anon), hash) {
-		t.Fatal("anonymous page leaked pending hash")
+	anonBody := pageBody(t, anon)
+	if strings.Contains(anonBody, hash) {
+		t.Fatal("anonymous view leaked pending hash")
 	}
 }
 

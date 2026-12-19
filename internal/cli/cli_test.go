@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/server"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
+	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
 func TestCLIEndToEndWorkflow(t *testing.T) {
@@ -1827,19 +1829,44 @@ func TestCLISurveyTargetingWakeScorecardAndWebUI(t *testing.T) {
 		}
 	}
 
-	// Web UI ticket page renders the Survey Scorecard.
-	resp, err := http.Get(ts.URL + "/tickets/TILLR-1")
+	// Web UI ticket view model carries the Survey Scorecard facts (the /v1/ui/tickets JSON).
+	resp, err := http.Get(ts.URL + "/v1/ui/tickets/TILLR-1")
 	if err != nil {
-		t.Fatalf("GET /tickets/TILLR-1: %v", err)
+		t.Fatalf("GET /v1/ui/tickets/TILLR-1: %v", err)
 	}
 	defer resp.Body.Close()
-	bodyBytes, _ := io.ReadAll(resp.Body)
-	html := string(bodyBytes)
-	for _, want := range []string{"Survey Scorecard", "Responded", "Acked (no feedback)"} {
-		if !strings.Contains(html, want) {
-			t.Fatalf("Web UI /tickets/TILLR-1 missing %q", want)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/ui/tickets/TILLR-1 status = %d, want 200", resp.StatusCode)
+	}
+	var page web.TicketPageData
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		t.Fatalf("decode /v1/ui/tickets/TILLR-1: %v", err)
+	}
+	if page.SurveyStatus == nil {
+		t.Fatalf("SurveyStatus is nil; want the survey scorecard")
+	}
+	if !slices.Equal(page.SurveyStatus.Responded, []string{"alpha", "gamma"}) {
+		t.Fatalf("SurveyStatus.Responded = %v, want [alpha gamma]", page.SurveyStatus.Responded)
+	}
+	if !slices.Equal(page.SurveyStatus.Acked, []string{"beta"}) {
+		t.Fatalf("SurveyStatus.Acked = %v, want [beta]", page.SurveyStatus.Acked)
+	}
+	if len(page.SurveyStatus.Pending) != 0 {
+		t.Fatalf("SurveyStatus.Pending = %v, want empty", page.SurveyStatus.Pending)
+	}
+	if page.SurveyProgress.RespondedCount != 2 || page.SurveyProgress.AckedCount != 1 {
+		t.Fatalf("SurveyProgress = %+v, want responded=2 acked=1", page.SurveyProgress)
+	}
+}
+
+// surveyListHasTicket reports whether a /v1/ui/surveys view lists the ticket with this display ID.
+func surveyListHasTicket(view web.SurveysData, id string) bool {
+	for _, item := range view.Surveys {
+		if item.Ticket.ID == id {
+			return true
 		}
 	}
+	return false
 }
 
 func setupSurveyCLITestHub(t *testing.T) (string, func(args ...string) (int, string, string)) {
@@ -1932,14 +1959,22 @@ func TestCLISurveyDraftAndPublish(t *testing.T) {
 	if strings.Contains(alphaAtt, "TILLR-1") {
 		t.Fatalf("draft survey should not create attention for alpha: %q", alphaAtt)
 	}
-	resp, err := http.Get(baseURL + "/surveys?status=active")
+	resp, err := http.Get(baseURL + "/v1/ui/surveys?status=active")
 	if err != nil {
-		t.Fatalf("GET /surveys?status=active: %v", err)
+		t.Fatalf("GET /v1/ui/surveys?status=active: %v", err)
 	}
-	activeHTML, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		t.Fatalf("GET /v1/ui/surveys?status=active status = %d, want 200", resp.StatusCode)
+	}
+	var draftView web.SurveysData
+	err = json.NewDecoder(resp.Body).Decode(&draftView)
 	_ = resp.Body.Close()
-	if strings.Contains(string(activeHTML), "Draft survey") {
-		t.Fatalf("draft survey should not appear in /surveys?status=active")
+	if err != nil {
+		t.Fatalf("decode /v1/ui/surveys?status=active: %v", err)
+	}
+	if surveyListHasTicket(draftView, "TILLR-1") {
+		t.Fatalf("draft survey TILLR-1 should not appear in /v1/ui/surveys?status=active")
 	}
 
 	// Publish with flag before positional ID and --json output.
@@ -1960,6 +1995,21 @@ func TestCLISurveyDraftAndPublish(t *testing.T) {
 	}
 	if published.Status != "in_progress" {
 		t.Fatalf("expected status=in_progress after publish, got %q", published.Status)
+	}
+
+	// Positive control: once published, the same JSON view lists the survey.
+	resp, err = http.Get(baseURL + "/v1/ui/surveys?status=active")
+	if err != nil {
+		t.Fatalf("GET /v1/ui/surveys?status=active after publish: %v", err)
+	}
+	var publishedView web.SurveysData
+	err = json.NewDecoder(resp.Body).Decode(&publishedView)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("decode /v1/ui/surveys?status=active after publish: %v", err)
+	}
+	if !surveyListHasTicket(publishedView, "TILLR-1") {
+		t.Fatalf("published survey TILLR-1 should appear in /v1/ui/surveys?status=active")
 	}
 
 	// Publishing wakes targets.

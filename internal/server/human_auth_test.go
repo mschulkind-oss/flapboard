@@ -21,6 +21,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
+	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
 func mintHumanSessionClient(t *testing.T, ts *httptest.Server, srv *Server) *http.Client {
@@ -685,92 +686,76 @@ func TestWebUIHumanAuthStatusBadge(t *testing.T) {
 	defer ts.Close()
 
 	pages := []string{
-		"/",
-		"/tickets/" + tk.ID,
-		"/outbox",
-		"/sidings",
-		"/surveys",
-		"/feedback",
+		"/v1/ui/board",
+		"/v1/ui/tickets/" + tk.ID,
+		"/v1/ui/outbox",
+		"/v1/ui/sidings",
+		"/v1/ui/surveys",
+		"/v1/ui/feedback",
 	}
 
-	wantHint := "flapboard auth browser --url " + ts.URL
-
-	// 1. Unverified browser requests show "Allegedly a Bot (unverified)" and exact --url origin hint.
-	for _, path := range pages {
-		t.Run("unverified"+path, func(t *testing.T) {
-			resp, err := ts.Client().Get(ts.URL + path)
-			if err != nil {
-				t.Fatalf("GET %s: %v", path, err)
-			}
-			body, err := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if err != nil {
-				t.Fatalf("read body %s: %v", path, err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("GET %s = %d, want 200", path, resp.StatusCode)
-			}
-			htmlStr := string(body)
-			if !strings.Contains(htmlStr, "Allegedly a Bot (unverified)") {
-				t.Fatalf("GET %s missing unverified badge", path)
-			}
-			if !strings.Contains(htmlStr, wantHint) {
-				t.Fatalf("GET %s missing %q hint", path, wantHint)
-			}
-			if strings.Contains(htmlStr, "Certified Human") {
-				t.Fatalf("GET %s unexpectedly rendered Certified Human without session cookie", path)
-			}
-		})
-	}
-
-	// 2. Forwarded origin headers are reflected in the --url hint.
-	t.Run("forwarded_origin", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, ts.URL+"/outbox", nil)
+	// decodeSidebar fetches one /v1/ui view with the given client and returns its unified sidebar.
+	// The badge text and --url hint are presentation; the view model carries the same facts.
+	decodeSidebar := func(t *testing.T, client *http.Client, path string, headers map[string]string) web.SidebarData {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, ts.URL+path, nil)
 		if err != nil {
-			t.Fatalf("NewRequest: %v", err)
+			t.Fatalf("NewRequest %s: %v", path, err)
 		}
-		req.Header.Set("X-Forwarded-Proto", "https")
-		req.Header.Set("X-Forwarded-Host", "flapboard.example.test:8443")
-		resp, err := ts.Client().Do(req)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
 		if err != nil {
-			t.Fatalf("GET /outbox forwarded: %v", err)
+			t.Fatalf("GET %s: %v", path, err)
 		}
 		body, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if err != nil {
-			t.Fatalf("read body: %v", err)
+			t.Fatalf("read body %s: %v", path, err)
 		}
-		wantFwd := "flapboard auth browser --url https://flapboard.example.test:8443"
-		if !strings.Contains(string(body), wantFwd) {
-			t.Fatalf("forwarded GET /outbox missing %q", wantFwd)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, resp.StatusCode)
+		}
+		var view struct {
+			Sidebar web.SidebarData
+		}
+		if err := json.Unmarshal(body, &view); err != nil {
+			t.Fatalf("decode GET %s: %v", path, err)
+		}
+		return view.Sidebar
+	}
+
+	// 1. Unverified browser requests carry no human session and report the exact --url origin.
+	for _, path := range pages {
+		t.Run("unverified"+path, func(t *testing.T) {
+			sb := decodeSidebar(t, ts.Client(), path, nil)
+			if sb.HumanAuthenticated {
+				t.Fatalf("GET %s reported HumanAuthenticated without session cookie", path)
+			}
+			if sb.HumanAuthOrigin != ts.URL {
+				t.Fatalf("GET %s HumanAuthOrigin = %q, want %q", path, sb.HumanAuthOrigin, ts.URL)
+			}
+		})
+	}
+
+	// 2. Forwarded origin headers are reflected in the --url origin.
+	t.Run("forwarded_origin", func(t *testing.T) {
+		sb := decodeSidebar(t, ts.Client(), "/v1/ui/outbox", map[string]string{
+			"X-Forwarded-Proto": "https",
+			"X-Forwarded-Host":  "flapboard.example.test:8443",
+		})
+		if want := "https://flapboard.example.test:8443"; sb.HumanAuthOrigin != want {
+			t.Fatalf("forwarded GET /v1/ui/outbox HumanAuthOrigin = %q, want %q", sb.HumanAuthOrigin, want)
 		}
 	})
 
-	// 3. Verified human session cookie renders "Certified Human" across all six pages.
+	// 3. A verified human session cookie marks every view as human-authenticated.
 	humanClient := mintHumanSessionClient(t, ts, srv)
 	for _, path := range pages {
 		t.Run("verified"+path, func(t *testing.T) {
-			resp, err := humanClient.Get(ts.URL + path)
-			if err != nil {
-				t.Fatalf("GET %s with human cookie: %v", path, err)
-			}
-			body, err := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if err != nil {
-				t.Fatalf("read body %s: %v", path, err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("GET %s with human cookie = %d, want 200", path, resp.StatusCode)
-			}
-			htmlStr := string(body)
-			if !strings.Contains(htmlStr, "Certified Human") {
-				t.Fatalf("GET %s with human cookie missing Certified Human badge", path)
-			}
-			if strings.Contains(htmlStr, "Allegedly a Bot (unverified)") {
-				t.Fatalf("GET %s with human cookie unexpectedly rendered unverified badge", path)
-			}
-			if strings.Contains(htmlStr, "flapboard auth browser --url") {
-				t.Fatalf("GET %s with human cookie unexpectedly rendered --url auth hint", path)
+			if sb := decodeSidebar(t, humanClient, path, nil); !sb.HumanAuthenticated {
+				t.Fatalf("GET %s with human cookie HumanAuthenticated = false, want true", path)
 			}
 		})
 	}
