@@ -1646,6 +1646,8 @@ type RoadmapSnapshot struct {
 	// They are provenance only and are excluded from ContentHash.
 	SourceRepo     string `json:"source_repo,omitempty"`
 	SourceRevision string `json:"source_revision,omitempty"`
+	// PublicRetrieved marks a snapshot written by checkout-free public-source retrieval.
+	PublicRetrieved bool `json:"public_retrieved,omitempty"`
 }
 
 // DocEntry represents one synced documentation file in a project's docs snapshot.
@@ -1909,10 +1911,55 @@ type RoadmapAudience struct {
 // SharingConfig is the parsed <store>/<project>/sharing.yaml. Only the hub
 // administrator edits this file; no binary writes it.
 type SharingConfig struct {
-	Repositories     []string          `yaml:"repositories,omitempty" json:"repositories,omitempty"`
-	RoadmapSource    string            `yaml:"roadmap_source,omitempty" json:"roadmap_source,omitempty"`
-	Charter          *SharingCharter   `yaml:"charter,omitempty" json:"charter,omitempty"`
-	RoadmapAudiences []RoadmapAudience `yaml:"roadmap_audiences,omitempty" json:"roadmap_audiences,omitempty"`
+	Repositories     []string              `yaml:"repositories,omitempty" json:"repositories,omitempty"`
+	RoadmapSource    string                `yaml:"roadmap_source,omitempty" json:"roadmap_source,omitempty"`
+	Charter          *SharingCharter       `yaml:"charter,omitempty" json:"charter,omitempty"`
+	RoadmapAudiences []RoadmapAudience     `yaml:"roadmap_audiences,omitempty" json:"roadmap_audiences,omitempty"`
+	PublicRoadmap    *SharingPublicRoadmap `yaml:"public_roadmap,omitempty" json:"public_roadmap,omitempty"`
+}
+
+// SharingPublicRoadmap is the optional public_roadmap block of sharing.yaml. Both switches
+// default to off, so an absent block keeps public-source handling disabled.
+type SharingPublicRoadmap struct {
+	Enabled  bool   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Retrieve bool   `yaml:"retrieve,omitempty" json:"retrieve,omitempty"`
+	Path     string `yaml:"path,omitempty" json:"path,omitempty"`
+	Ref      string `yaml:"ref,omitempty" json:"ref,omitempty"`
+}
+
+// PublicRoadmapEnabled reports whether public-source roadmap handling is opted in. Safe on nil.
+func (s *SharingConfig) PublicRoadmapEnabled() bool {
+	return s != nil && s.PublicRoadmap != nil && s.PublicRoadmap.Enabled
+}
+
+// PublicRoadmapRetrieveEnabled reports whether checkout-free hub retrieval is opted in.
+// Retrieval requires both enabled and retrieve, so retrieve alone never fetches. Safe on nil.
+func (s *SharingConfig) PublicRoadmapRetrieveEnabled() bool {
+	return s.PublicRoadmapEnabled() && s.PublicRoadmap.Retrieve
+}
+
+// EffectivePublicRoadmapPath resolves the repo-relative roadmap path for public sources. A
+// non-empty public_roadmap.path wins, then a non-empty docs.roadmap, then docs/roadmap.md.
+// An explicit value that normalizes to nothing (for example traversal such as "../x")
+// returns ("", true) and never falls back to the default. Safe on nil receiver and docs.
+func (s *SharingConfig) EffectivePublicRoadmapPath(docs *ProjectDocsConfig) (string, bool) {
+	if s != nil && s.PublicRoadmap != nil {
+		if raw := strings.TrimSpace(s.PublicRoadmap.Path); raw != "" {
+			if p := NormalizeRepoPath(raw); p != "" {
+				return p, false
+			}
+			return "", true
+		}
+	}
+	if docs != nil {
+		if raw := strings.TrimSpace(docs.Roadmap); raw != "" {
+			if p := NormalizeRepoPath(raw); p != "" {
+				return p, false
+			}
+			return "", true
+		}
+	}
+	return "docs/roadmap.md", false
 }
 
 var audienceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -2062,6 +2109,13 @@ type RoadmapVerificationRecord struct {
 	VerifiedAt  *time.Time `json:"verified_at,omitempty"`
 	Reason      string     `json:"reason,omitempty"`
 	ContentHash string     `json:"content_hash"`
+	// Additive public-source provenance; omitted by older binaries and on pre-tg-6 records.
+	SourceRepo     string `json:"source_repo,omitempty"`
+	SourcePath     string `json:"source_path,omitempty"`
+	SourceRef      string `json:"source_ref,omitempty"`
+	SourceRevision string `json:"source_revision,omitempty"`
+	SourceURL      string `json:"source_url,omitempty"`
+	PublicManaged  bool   `json:"public_managed,omitempty"`
 }
 
 // Review cause values for RoadmapReview.Causes.
