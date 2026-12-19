@@ -13,6 +13,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/lifecycle"
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
 // newScopedConsumerOutboxFixture builds a hub with projects demo (consumer-bound) and other
@@ -71,22 +72,68 @@ func getOutboxHTML(t *testing.T, client *http.Client, ts *httptest.Server) strin
 	return string(b)
 }
 
+func getOutboxView(t *testing.T, client *http.Client, ts *httptest.Server) web.OutboxData {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/ui/outbox", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/ui/outbox: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/ui/outbox = %d, want 200", resp.StatusCode)
+	}
+	var view web.OutboxData
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatalf("decode /v1/ui/outbox: %v", err)
+	}
+	return view
+}
+
+// webGetOutboxView is webGet for GET /v1/ui/outbox. It decodes the view model when the status is
+// 200 and returns the raw body for leak checks.
+func webGetOutboxView(t *testing.T, ts *httptest.Server, cookie, scope string) (int, web.OutboxData, string) {
+	t.Helper()
+	code, raw := webGet(t, ts, "/v1/ui/outbox", cookie, scope)
+	var view web.OutboxData
+	if code == http.StatusOK {
+		if err := json.Unmarshal([]byte(raw), &view); err != nil {
+			t.Fatalf("decode /v1/ui/outbox: %v", err)
+		}
+	}
+	return code, view, raw
+}
+
+// outboxItemsJSON returns the JSON of view.Items, so a leak check covers every item field.
+func outboxItemsJSON(t *testing.T, view web.OutboxData) string {
+	t.Helper()
+	b, err := json.Marshal(view.Items)
+	if err != nil {
+		t.Fatalf("marshal outbox items: %v", err)
+	}
+	return string(b)
+}
+
 func TestConsumerOutboxIsScopedToBoundProjects(t *testing.T) {
 	t.Parallel()
 	srv, ts := newScopedConsumerOutboxFixture(t)
 
 	admin := mintHumanSessionClient(t, ts, srv)
-	if html := getOutboxHTML(t, admin, ts); !strings.Contains(html, "SECRET-OTHER") || !strings.Contains(html, "VISIBLE-DEMO") {
-		t.Fatalf("admin /outbox should show both projects (control check)")
+	if items := outboxItemsJSON(t, getOutboxView(t, admin, ts)); !strings.Contains(items, "SECRET-OTHER") || !strings.Contains(items, "VISIBLE-DEMO") {
+		t.Fatalf("admin /v1/ui/outbox should show both projects (control check)")
 	}
 
 	consumer := mintConsumerClient(t, ts, srv, "hayley")
-	html := getOutboxHTML(t, consumer, ts)
-	if strings.Contains(html, "SECRET-OTHER") {
-		t.Fatal("consumer /outbox leaked a comment from an out-of-scope project")
+	items := outboxItemsJSON(t, getOutboxView(t, consumer, ts))
+	if strings.Contains(items, "SECRET-OTHER") {
+		t.Fatal("consumer /v1/ui/outbox leaked a comment from an out-of-scope project")
 	}
-	if !strings.Contains(html, "VISIBLE-DEMO") {
-		t.Fatal("consumer /outbox should show comments in its bound project")
+	if !strings.Contains(items, "VISIBLE-DEMO") {
+		t.Fatal("consumer /v1/ui/outbox should show comments in its bound project")
 	}
 }
 

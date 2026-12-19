@@ -29,6 +29,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/policy"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 	ghsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
+	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
 func doReq(t *testing.T, client *http.Client, method, url, token, actor, scope string, payload any) (int, []byte) {
@@ -2952,23 +2953,41 @@ func TestServerCommentVisibilityAndOutbox(t *testing.T) {
 	var c3 model.Comment
 	_ = json.Unmarshal(body, &c3)
 
-	// 4. GET / shows Pending External Outbox banner, GET /outbox lists all 3, GET /tickets/{id} shows inline controls.
-	code, boardHTML := doReq(t, noRedirectClient, "GET", ts.URL+"/", "", "", "", nil)
-	if code != http.StatusOK || !strings.Contains(string(boardHTML), "Pending External Outbox") {
-		t.Fatalf("GET / status=%d, missing Pending External Outbox banner", code)
-	}
-	code, outboxHTML := doReq(t, noRedirectClient, "GET", ts.URL+"/outbox", "", "", "", nil)
+	// 4. GET /v1/ui/outbox lists all 3 pending public comments, and /v1/ui/tickets/{id} shows inline controls.
+	code, outboxBody := doReq(t, noRedirectClient, "GET", ts.URL+"/v1/ui/outbox", "", "", "", nil)
 	if code != http.StatusOK {
-		t.Fatalf("GET /outbox status=%d, want 200", code)
+		t.Fatalf("GET /v1/ui/outbox status=%d, want 200", code)
 	}
-	for _, want := range []string{"acme/flap#42", "Draft public reply 1", "Draft public reply 2", "Draft public reply 3", "Approve &amp; Post", "Edit &amp; Post", "Reject (Convert to Internal)"} {
-		if !strings.Contains(string(outboxHTML), want) {
-			t.Errorf("GET /outbox missing %q", want)
+	var outboxView web.OutboxData
+	if err := json.Unmarshal(outboxBody, &outboxView); err != nil {
+		t.Fatalf("decode /v1/ui/outbox: %v", err)
+	}
+	bodies, keys := map[string]bool{}, map[string]bool{}
+	for _, it := range outboxView.Items {
+		bodies[it.Comment.Body] = true
+		keys[it.ExternalKey] = true
+	}
+	for _, want := range []string{"Draft public reply 1", "Draft public reply 2", "Draft public reply 3"} {
+		if !bodies[want] {
+			t.Errorf("GET /v1/ui/outbox Items missing comment body %q", want)
 		}
 	}
-	code, ticketHTML := doReq(t, noRedirectClient, "GET", ts.URL+"/tickets/"+ghTk.DisplayID(), "", "", "", nil)
-	if code != http.StatusOK || !strings.Contains(string(ticketHTML), "/ui/outbox/"+ghTk.DisplayID()+"/"+c1.ID+"/approve") {
-		t.Fatalf("GET /tickets/%s status=%d, missing inline outbox controls", ghTk.DisplayID(), code)
+	if !keys["acme/flap#42"] {
+		t.Errorf("GET /v1/ui/outbox Items missing ExternalKey acme/flap#42")
+	}
+	code, ticketBody := doReq(t, noRedirectClient, "GET", ts.URL+"/v1/ui/tickets/"+ghTk.DisplayID(), "", "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/ui/tickets/%s status=%d, want 200", ghTk.DisplayID(), code)
+	}
+	var ticketPage web.TicketPageData
+	if err := json.Unmarshal(ticketBody, &ticketPage); err != nil {
+		t.Fatalf("decode /v1/ui/tickets/%s: %v", ghTk.DisplayID(), err)
+	}
+	c1Node := findRenderedCommentNode(ticketPage.CommentTree, c1.ID)
+	if c1Node == nil {
+		t.Errorf("GET /v1/ui/tickets/%s CommentTree missing pending comment %s", ghTk.DisplayID(), c1.ID)
+	} else if !c1Node.IsOutboxActionable {
+		t.Errorf("GET /v1/ui/tickets/%s CommentTree node %s IsOutboxActionable = false, want true (inline approval)", ghTk.DisplayID(), c1.ID)
 	}
 
 	// 5. Approve & Post c1 via mocked gh runner -> 303 See Other, canonical Markdown + SQLite updated.
@@ -3121,6 +3140,16 @@ func TestServerOutboxReadOnlyEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, _, err := h.ProposePRAction(context.Background(), hub.ProposePRActionInput{
+		TicketID: ghTk.ID,
+		Type:     model.PRActionReply,
+		HeadSHA:  strings.Repeat("a", 40),
+		Body:     "Pending PR reply in read-only",
+		Actor:    "project:flap/agent",
+	}); err != nil {
+		t.Fatalf("ProposePRAction: %v", err)
+	}
+
 	srv, err := New(h, Options{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
@@ -3148,34 +3177,44 @@ func TestServerOutboxReadOnlyEnforcement(t *testing.T) {
 		t.Fatalf("read-only reject status=%d, want 403", resp.StatusCode)
 	}
 
-	// GET /outbox and GET /tickets/{id} render disabled controls and read-only notice.
-	code, outboxHTML := doReq(t, ts.Client(), "GET", ts.URL+"/outbox", "", "", "", nil)
+	// GET /v1/ui/outbox and GET /v1/ui/tickets/{id} report read-only state on the page and its PR actions.
+	code, outboxBody := doReq(t, ts.Client(), "GET", ts.URL+"/v1/ui/outbox", "", "", "", nil)
 	if code != http.StatusOK {
-		t.Fatalf("GET /outbox read-only status=%d, want 200", code)
+		t.Fatalf("GET /v1/ui/outbox read-only status=%d, want 200", code)
 	}
-	for _, want := range []string{
-		`Read-only mode:`,
-		`class="btn btn-approve" disabled`,
-		`class="btn btn-muted btn-reject" disabled`,
-		`class="outbox-edit-textarea" disabled`,
-	} {
-		if !strings.Contains(string(outboxHTML), want) {
-			t.Errorf("GET /outbox read-only missing %q", want)
+	var outboxView web.OutboxData
+	if err := json.Unmarshal(outboxBody, &outboxView); err != nil {
+		t.Fatalf("decode /v1/ui/outbox: %v", err)
+	}
+	if !outboxView.ReadOnly {
+		t.Error("GET /v1/ui/outbox ReadOnly = false, want true")
+	}
+	if len(outboxView.PRActions) == 0 {
+		t.Fatal("GET /v1/ui/outbox PRActions empty, want the pending PR action")
+	}
+	for _, a := range outboxView.PRActions {
+		if !a.ReadOnly {
+			t.Errorf("GET /v1/ui/outbox PRActions[%s].ReadOnly = false, want true", a.ID)
 		}
 	}
 
-	code, ticketHTML := doReq(t, ts.Client(), "GET", ts.URL+"/tickets/"+ghTk.DisplayID(), "", "", "", nil)
+	code, ticketBody := doReq(t, ts.Client(), "GET", ts.URL+"/v1/ui/tickets/"+ghTk.DisplayID(), "", "", "", nil)
 	if code != http.StatusOK {
-		t.Fatalf("GET /tickets read-only status=%d, want 200", code)
+		t.Fatalf("GET /v1/ui/tickets read-only status=%d, want 200", code)
 	}
-	for _, want := range []string{
-		`Read-only mode:`,
-		`class="btn btn-approve" disabled`,
-		`class="btn btn-muted btn-reject" disabled`,
-		`class="outbox-edit-textarea" disabled`,
-	} {
-		if !strings.Contains(string(ticketHTML), want) {
-			t.Errorf("GET /tickets read-only missing %q", want)
+	var ticketPage web.TicketPageData
+	if err := json.Unmarshal(ticketBody, &ticketPage); err != nil {
+		t.Fatalf("decode /v1/ui/tickets/%s: %v", ghTk.DisplayID(), err)
+	}
+	if !ticketPage.ReadOnly {
+		t.Error("GET /v1/ui/tickets ReadOnly = false, want true")
+	}
+	if len(ticketPage.PRActions) == 0 {
+		t.Fatal("GET /v1/ui/tickets PRActions empty, want the pending PR action")
+	}
+	for _, a := range ticketPage.PRActions {
+		if !a.ReadOnly {
+			t.Errorf("GET /v1/ui/tickets PRActions[%s].ReadOnly = false, want true", a.ID)
 		}
 	}
 }
@@ -5543,9 +5582,9 @@ func TestOutboxBridgePayloadHonorsConditionalTicketRead(t *testing.T) {
 		t.Fatalf("held payload tickets = %d, want 1", len(item.Payload.Tickets))
 	}
 
-	code, body := webGet(t, ts, "/outbox", "tok-alpha", "")
-	if code != http.StatusOK || !strings.Contains(body, "Bridge Outbox (1)") {
-		t.Fatalf("visible bridge payload = %d, missing card", code)
+	code, view, _ := webGetOutboxView(t, ts, "tok-alpha", "")
+	if code != http.StatusOK || len(view.BridgeOutboxItems) != 1 {
+		t.Fatalf("visible bridge payload = %d, bridge items = %d, want 1", code, len(view.BridgeOutboxItems))
 	}
 
 	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
@@ -5553,11 +5592,14 @@ func TestOutboxBridgePayloadHonorsConditionalTicketRead(t *testing.T) {
 		Actions: []string{policy.ActionTicketRead}, Projects: []string{"alpha"},
 		Kinds: []string{"task"}, Effect: "forbid",
 	})
-	code, body = webGet(t, ts, "/outbox", "tok-alpha", "")
+	code, view, body := webGetOutboxView(t, ts, "tok-alpha", "")
 	if code != http.StatusOK {
 		t.Fatalf("denied bridge payload GET = %d, want 200", code)
 	}
-	for _, secret := range []string{item.ID, "conditional-link", "Bridge Outbox (1)"} {
+	if len(view.BridgeOutboxItems) != 0 {
+		t.Fatalf("conditionally denied bridge payload still lists %d items, want 0", len(view.BridgeOutboxItems))
+	}
+	for _, secret := range []string{item.ID, "conditional-link"} {
 		if strings.Contains(body, secret) {
 			t.Fatalf("conditionally denied bridge payload leaked %q", secret)
 		}
@@ -5779,12 +5821,16 @@ func TestOutboxConditionalRoadmapsDoNotConsumeGateTicketCap(t *testing.T) {
 	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
 		ID: "conditional-outbox-cap", Actions: []string{policy.ActionTicketRead}, Kinds: []string{"bug"}, Effect: "forbid",
 	})
-	code, body := webGet(t, ts, "/outbox", "tok-alpha", "")
-	if code != http.StatusOK || !strings.Contains(body, gate.Title) {
-		t.Fatalf("conditional /outbox cap = %d, gate ticket omitted", code)
+	code, view, body := webGetOutboxView(t, ts, "tok-alpha", "")
+	gateListed := false
+	for _, q := range view.QuarantinedItems {
+		gateListed = gateListed || q.Ticket.Title == gate.Title
+	}
+	if code != http.StatusOK || !gateListed {
+		t.Fatalf("conditional /v1/ui/outbox cap = %d, gate ticket omitted", code)
 	}
 	if strings.Contains(body, "ROADMAP CAP 204") {
-		t.Fatal("conditional /outbox rendered a roadmap ticket")
+		t.Fatal("conditional /v1/ui/outbox rendered a roadmap ticket")
 	}
 }
 
@@ -5836,18 +5882,25 @@ func TestWebOutboxScopedReaderHidesHubPolicyProposal(t *testing.T) {
 		{name: "login-cookie", cookie: "tok-alpha"},
 		{name: "trusted-proxy", scope: "alpha"},
 	} {
-		code, body := webGet(t, ts, "/outbox", auth.cookie, auth.scope)
+		code, scopedView, body := webGetOutboxView(t, ts, auth.cookie, auth.scope)
 		if code != http.StatusOK {
-			t.Fatalf("%s GET /outbox = %d, want 200", auth.name, code)
+			t.Fatalf("%s GET /v1/ui/outbox = %d, want 200", auth.name, code)
+		}
+		if len(scopedView.PolicyProposals) != 0 {
+			t.Fatalf("%s /v1/ui/outbox PolicyProposals = %d, want 0", auth.name, len(scopedView.PolicyProposals))
 		}
 		if strings.Contains(body, proposal.Title) || strings.Contains(body, proposal.ID) {
-			t.Fatalf("%s /outbox leaked hub-level proposal %q", auth.name, proposal.ID)
+			t.Fatalf("%s /v1/ui/outbox leaked hub-level proposal %q", auth.name, proposal.ID)
 		}
 	}
 
-	code, body := webGet(t, ts, "/outbox", "", "")
-	if code != http.StatusOK || !strings.Contains(body, proposal.Title) {
-		t.Fatalf("unscoped local GET /outbox = %d, want hub proposal visible", code)
+	code, view, _ := webGetOutboxView(t, ts, "", "")
+	proposalListed := false
+	for _, p := range view.PolicyProposals {
+		proposalListed = proposalListed || p.Proposal.Title == proposal.Title
+	}
+	if code != http.StatusOK || !proposalListed {
+		t.Fatalf("unscoped local GET /v1/ui/outbox = %d, want hub proposal visible", code)
 	}
 }
 
@@ -6737,4 +6790,17 @@ func mergeCommentNode(node, comment map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+// findCommentNode returns the rendered comment node with the given ID, or nil.
+func findRenderedCommentNode(nodes []*web.RenderedCommentNode, id string) *web.RenderedCommentNode {
+	for _, n := range nodes {
+		if n.Comment.ID == id {
+			return n
+		}
+		if found := findRenderedCommentNode(n.Children, id); found != nil {
+			return found
+		}
+	}
+	return nil
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -20,6 +19,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/lifecycle"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
+	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
 func newOutboxGateTestServer(t *testing.T) (*hub.Hub, *Server, *httptest.Server) {
@@ -170,36 +170,24 @@ func TestOutboxGatesLifecycleEditableDraftsAndProposals(t *testing.T) {
 		return nil
 	}))
 
-	// 0. Unauthenticated /outbox shows unlock banner and empty state explaining all 4 gates.
-	code, htmlBytes := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/outbox", "", "", "", nil)
-	if code != http.StatusOK {
-		t.Fatalf("GET /outbox = %d, want 200", code)
+	// 0. Unauthenticated /v1/ui/outbox returns an empty view with no human session.
+	// The unlock banner and gate headings are template markup, owned by the React outbox tests.
+	anonCode, anonBody := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/ui/outbox", "", "", "", nil)
+	if anonCode != http.StatusOK {
+		t.Fatalf("GET /v1/ui/outbox (anonymous) = %d, want 200", anonCode)
 	}
-	for _, want := range []string{
-		"flapboard auth browser",
-		"Gate 1 (Inbound Admit)",
-		"Gate 3 (Build Approval)",
-		"Gate 5/6 (Outbound Replies &amp; Issue Close)",
-		"Policy Change Proposals",
-	} {
-		if !strings.Contains(string(htmlBytes), want) {
-			t.Errorf("GET /outbox missing %q", want)
-		}
+	var anonView web.OutboxData
+	if err := json.Unmarshal(anonBody, &anonView); err != nil {
+		t.Fatalf("decode anonymous /v1/ui/outbox: %v", err)
+	}
+	if anonView.HumanAuthenticated {
+		t.Errorf("anonymous /v1/ui/outbox HumanAuthenticated = true, want false")
 	}
 
-	// Mint human session cookie; banner should disappear.
+	// Mint human session cookie; the view must now be authenticated.
 	humanClient := mintHumanSessionClient(t, ts, srv)
-	resp, err := humanClient.Get(ts.URL + "/outbox")
-	if err != nil {
-		t.Fatalf("GET /outbox (human): %v", err)
-	}
-	humanHTML := make([]byte, 0)
-	buf := make([]byte, 64*1024)
-	n, _ := resp.Body.Read(buf)
-	humanHTML = append(humanHTML, buf[:n]...)
-	_ = resp.Body.Close()
-	if strings.Contains(string(humanHTML), "Human approval locked:") {
-		t.Errorf("authenticated /outbox should not show unlock banner")
+	if view := getOutboxGateView(t, humanClient, ts); !view.HumanAuthenticated {
+		t.Errorf("authenticated /v1/ui/outbox HumanAuthenticated = false, want true")
 	}
 
 	// 1. Gate 1: Quarantined tickets (admit + decline).
@@ -263,30 +251,43 @@ func TestOutboxGatesLifecycleEditableDraftsAndProposals(t *testing.T) {
 	var pp2 model.PolicyProposal
 	_ = json.Unmarshal(propBody2, &pp2)
 
-	// Verify GET /outbox renders all 4 sections + collapsible edit history + close_issue checkbox.
-	outboxResp, err := humanClient.Get(ts.URL + "/outbox")
-	if err != nil {
-		t.Fatalf("GET /outbox: %v", err)
+	// Verify GET /v1/ui/outbox carries every gate section, the draft with its edit history, and the proposals.
+	view := getOutboxGateView(t, humanClient, ts)
+	if len(view.QuarantinedItems) != 2 {
+		t.Errorf("Gate 1 QuarantinedItems = %d, want 2", len(view.QuarantinedItems))
 	}
-	outboxBuf := make([]byte, 256*1024)
-	n, _ = outboxResp.Body.Read(outboxBuf)
-	_ = outboxResp.Body.Close()
-	outboxStr := string(outboxBuf[:n])
-	for _, want := range []string{
-		"Gate 1 · Inbound Admit",
-		"Gate 3 · Build Approval",
-		"Gate 5/6 · Outbound Replies &amp; Issue Close",
-		"Policy Change Proposals",
-		"Edit history (1 prior revision)",
-		"Initial draft reply",
-		"Refined draft reply",
-		"Also close GitHub issue",
-		pp1.ID,
-		"Add alice to trusted_authors",
-	} {
-		if !strings.Contains(outboxStr, want) {
-			t.Errorf("GET /outbox missing %q", want)
+	if len(view.BuildApprovalItems) != 2 {
+		t.Errorf("Gate 3 BuildApprovalItems = %d, want 2", len(view.BuildApprovalItems))
+	}
+	var draft *web.OutboxItem
+	for i := range view.Items {
+		if view.Items[i].Ticket.ID == ghTk.ID && view.Items[i].Comment.ID == draftComment.ID {
+			draft = &view.Items[i]
 		}
+	}
+	if draft == nil {
+		t.Fatalf("Gate 5/6 Items missing draft comment %s", draftComment.ID)
+	}
+	if draft.Comment.Body != "Refined draft reply" {
+		t.Errorf("draft body = %q, want %q", draft.Comment.Body, "Refined draft reply")
+	}
+	if len(draft.Comment.EditHistory) != 1 || draft.Comment.EditHistory[0].Body != "Initial draft reply" {
+		t.Errorf("draft EditHistory = %+v, want one prior revision %q", draft.Comment.EditHistory, "Initial draft reply")
+	}
+	if !draft.CanCloseIssue {
+		t.Errorf("draft CanCloseIssue = false, want true (GitHub issue)")
+	}
+	if len(view.SkipOutboxItems) != 1 || view.SkipOutboxItems[0].Ticket.ID != skipTk.ID {
+		t.Errorf("SkipOutboxItems = %+v, want only %s", view.SkipOutboxItems, skipTk.ID)
+	}
+	foundPP1 := false
+	for _, p := range view.PolicyProposals {
+		if p.Proposal.ID == pp1.ID && p.Proposal.Title == "Add alice to trusted_authors" {
+			foundPP1 = true
+		}
+	}
+	if !foundPP1 {
+		t.Errorf("PolicyProposals missing %s %q", pp1.ID, "Add alice to trusted_authors")
 	}
 
 	// Execute Gate 1 admit & decline.
@@ -424,36 +425,42 @@ func TestOutboxDraftProposedCloseIssueAndOverride(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	outboxResp, err := humanClient.Get(ts.URL + "/outbox")
-	if err != nil {
-		t.Fatal(err)
-	}
-	outboxBytes, _ := io.ReadAll(outboxResp.Body)
-	_ = outboxResp.Body.Close()
-	outboxHTML := string(outboxBytes)
-	for _, want := range []string{
-		"CLOSES ISSUE",
-		"Approve, Post &amp; Close Issue",
-		"Approve &amp; Post",
-		`name="close_issue_present"`,
-		"ext-state-open",
-	} {
-		if !strings.Contains(outboxHTML, want) {
-			t.Errorf("GET /outbox missing %q", want)
+	// The close-issue affordance is carried as CanCloseIssue on each draft item.
+	view := getOutboxGateView(t, humanClient, ts)
+	// Comment IDs are per-ticket (c1 on every ticket), so key by ticket and comment.
+	proposedClose := map[string]bool{}
+	for _, it := range view.Items {
+		proposedClose[it.Ticket.ID+"/"+it.Comment.ID] = it.Comment.CloseIssue
+		if !it.CanCloseIssue {
+			t.Errorf("draft %s CanCloseIssue = false, want true (GitHub issue)", it.Comment.ID)
+		}
+		if it.ExternalKind != "Issue" {
+			t.Errorf("draft %s ExternalKind = %q, want Issue", it.Comment.ID, it.ExternalKind)
 		}
 	}
-
-	// Verify / and /tickets/{id} show ext-state-open before close.
-	for _, route := range []string{"/", "/tickets/" + tkClose.DisplayID()} {
-		r, err := humanClient.Get(ts.URL + route)
-		if err != nil {
-			t.Fatal(err)
+	if !proposedClose[tkClose.ID+"/"+cClose.ID] || !proposedClose[tkOverride.ID+"/"+cOverride.ID] {
+		t.Errorf("close-proposed drafts Comment.CloseIssue = %v, want true", proposedClose)
+	}
+	if v, ok := proposedClose[tkReplyOnly.ID+"/"+cReplyOnly.ID]; !ok {
+		t.Errorf("reply-only draft %s/%s missing from Items", tkReplyOnly.ID, cReplyOnly.ID)
+	} else if v {
+		t.Errorf("reply-only draft Comment.CloseIssue = true, want false")
+	}
+	// The GitHub open state is carried on each outbox ticket, and on the ticket page before close.
+	openItems := 0
+	for _, it := range view.Items {
+		if it.Ticket.ExternalRef != nil && it.Ticket.ExternalRef.State == "open" {
+			openItems++
 		}
-		b, _ := io.ReadAll(r.Body)
-		_ = r.Body.Close()
-		if !strings.Contains(string(b), "ext-state-open") {
-			t.Errorf("GET %s missing ext-state-open", route)
-		}
+	}
+	if openItems != 3 {
+		t.Errorf("outbox items with ExternalRef.State open = %d, want 3", openItems)
+	}
+	if tp := getUITicketPage(t, humanClient, ts, tkClose.DisplayID()); tp.Ticket.ExternalRef == nil || tp.Ticket.ExternalRef.State != "open" {
+		t.Errorf("GET /v1/ui/tickets/%s ExternalRef.State before close, want open", tkClose.DisplayID())
+	}
+	if board := getUIBoard(t, humanClient, ts); !boardRowState(board, tkClose.ID, "open") {
+		t.Errorf("GET /v1/ui/board row %s ExternalRef.State before close, want open", tkClose.ID)
 	}
 
 	postForm := func(path string, vals url.Values) {
@@ -481,15 +488,40 @@ func TestOutboxDraftProposedCloseIssueAndOverride(t *testing.T) {
 	if len(closedIssues) != 1 || closedIssues[0] != "o/r#101" {
 		t.Fatalf("closedIssues = %v, want [o/r#101]", closedIssues)
 	}
-	tkResp, err := humanClient.Get(ts.URL + "/tickets/" + tkClose.DisplayID())
+	if tp := getUITicketPage(t, humanClient, ts, tkClose.DisplayID()); tp.Ticket.ExternalRef == nil || tp.Ticket.ExternalRef.State != "closed" {
+		t.Errorf("GET /v1/ui/tickets/%s after close ExternalRef.State, want closed", tkClose.DisplayID())
+	}
+	if board := getUIBoard(t, humanClient, ts); !boardRowState(board, tkClose.ID, "closed") {
+		t.Errorf("GET /v1/ui/board row %s ExternalRef.State after close, want closed", tkClose.ID)
+	}
+}
+
+// getUIBoard decodes the /v1/ui/board view model.
+func getUIBoard(t *testing.T, client *http.Client, ts *httptest.Server) web.BoardData {
+	t.Helper()
+	resp, err := client.Get(ts.URL + "/v1/ui/board")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("GET /v1/ui/board: %v", err)
 	}
-	tkBytes, _ := io.ReadAll(tkResp.Body)
-	_ = tkResp.Body.Close()
-	if !strings.Contains(string(tkBytes), "ext-state-closed") {
-		t.Errorf("GET /tickets/%s after close missing ext-state-closed", tkClose.DisplayID())
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/ui/board = %d, want 200", resp.StatusCode)
 	}
+	var view web.BoardData
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatalf("decode /v1/ui/board: %v", err)
+	}
+	return view
+}
+
+// boardRowState reports whether the board row for ticket id carries the given external state.
+func boardRowState(board web.BoardData, id, state string) bool {
+	for _, row := range board.Tickets {
+		if row.Ticket.ID == id {
+			return row.Ticket.ExternalRef != nil && row.Ticket.ExternalRef.State == state
+		}
+	}
+	return false
 }
 
 func TestOutboxGate1ExcludesTerminalTickets(t *testing.T) {
@@ -530,33 +562,64 @@ func TestOutboxGate1ExcludesTerminalTickets(t *testing.T) {
 	}
 
 	humanClient := mintHumanSessionClient(t, ts, srv)
-	resp, err := humanClient.Get(ts.URL + "/outbox")
-	if err != nil {
-		t.Fatalf("GET /outbox: %v", err)
-	}
-	bodyBytes, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if err != nil {
-		t.Fatalf("read /outbox: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /outbox status = %d, want 200", resp.StatusCode)
-	}
-	html := string(bodyBytes)
+	view := getOutboxGateView(t, humanClient, ts)
 
-	if !strings.Contains(html, "Gate 1 · Inbound Admit (1)") {
-		t.Errorf("expected Gate 1 · Inbound Admit (1) in /outbox HTML")
+	if len(view.QuarantinedItems) != 1 {
+		t.Fatalf("Gate 1 QuarantinedItems = %d, want 1", len(view.QuarantinedItems))
 	}
-	if !strings.Contains(html, openTk.DisplayID()) || !strings.Contains(html, "Active quarantined ticket") {
-		t.Errorf("expected open quarantined ticket %s in /outbox HTML", openTk.DisplayID())
+	if got := view.QuarantinedItems[0]; got.DisplayID != openTk.DisplayID() || got.Ticket.ID != openTk.ID || got.Ticket.Title != "Active quarantined ticket" {
+		t.Errorf("Gate 1 item = %s (id=%s) %q, want %s (id=%s) %q", got.DisplayID, got.Ticket.ID, got.Ticket.Title, openTk.DisplayID(), openTk.ID, "Active quarantined ticket")
 	}
 	for _, excluded := range []string{
 		"Already resolved quarantined ticket",
 		"Already closed quarantined ticket",
 		"Already wontfix quarantined ticket",
 	} {
-		if strings.Contains(html, excluded) {
-			t.Errorf("unexpected terminal quarantined ticket %q in /outbox HTML", excluded)
+		for _, q := range view.QuarantinedItems {
+			if q.Ticket.Title == excluded {
+				t.Errorf("unexpected terminal quarantined ticket %q in QuarantinedItems", excluded)
+			}
 		}
 	}
+}
+
+// getOutboxGateView fetches GET /v1/ui/outbox with the given client and decodes the view model.
+func getOutboxGateView(t *testing.T, client *http.Client, ts *httptest.Server) web.OutboxData {
+	t.Helper()
+	resp, err := client.Get(ts.URL + "/v1/ui/outbox")
+	if err != nil {
+		t.Fatalf("GET /v1/ui/outbox: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/ui/outbox = %d, want 200", resp.StatusCode)
+	}
+	var view web.OutboxData
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatalf("decode /v1/ui/outbox: %v", err)
+	}
+	return view
+}
+
+// getUITicketPage fetches GET /v1/ui/tickets/{id} with the given client and decodes the page model.
+func getUITicketPage(t *testing.T, client *http.Client, ts *httptest.Server, id string) web.TicketPageData {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/ui/tickets/"+id, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/ui/tickets/%s: %v", id, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/ui/tickets/%s = %d, want 200", id, resp.StatusCode)
+	}
+	var page web.TicketPageData
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		t.Fatalf("decode /v1/ui/tickets/%s: %v", id, err)
+	}
+	return page
 }
