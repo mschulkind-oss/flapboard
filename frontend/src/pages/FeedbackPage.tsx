@@ -83,6 +83,11 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
     },
     { key: 'target', item: 'Target repo', value: view.TargetRepo || 'no data' },
     { key: 'project', item: 'Feedback project', value: view.FeedbackProject || 'not available' },
+    {
+      key: 'self',
+      item: 'Self-feedback',
+      value: view.AllowSelfFeedback ? 'enabled' : 'disabled',
+    },
   ]
   const deliveryColumns: DenseColumn<DeliveryRow>[] = [
     { key: 'item', header: 'Item', width: 200, render: (r) => r.item },

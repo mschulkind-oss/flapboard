@@ -92,3 +92,23 @@ describe('routes load live data', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/v1/ui/feedback')
   })
 })
+
+describe('FeedbackPage self-feedback row', () => {
+  it('shows enabled when self-feedback is allowed and disabled when it is not', () => {
+    const { unmount } = render(<FeedbackPage view={feedbackReady} />)
+    let table = screen.getByRole('table', { name: 'Delivery status' })
+    expect(
+      within(within(table).getByText('Self-feedback').closest('tr') as HTMLElement).getByText(
+        'enabled',
+      ),
+    ).toBeInTheDocument()
+    unmount()
+    render(<FeedbackPage view={feedbackLocked} />)
+    table = screen.getByRole('table', { name: 'Delivery status' })
+    expect(
+      within(within(table).getByText('Self-feedback').closest('tr') as HTMLElement).getByText(
+        'disabled',
+      ),
+    ).toBeInTheDocument()
+  })
+})
