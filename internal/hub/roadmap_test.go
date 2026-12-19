@@ -2137,3 +2137,291 @@ func TestRoadmapFulfillmentPublishesDependentEvents(t *testing.T) {
 		t.Fatalf("want exactly one dependency_unfulfilled after vanish, got %d", unfulfilled)
 	}
 }
+
+// publicRoadmapSharing returns sharing.yaml that opts into public_roadmap, optionally with
+// checkout-free retrieval and an explicit ref.
+func publicRoadmapSharing(retrieve bool, ref string) string {
+	s := "repositories: [acme/beta]\nroadmap_source: acme/beta\npublic_roadmap:\n  enabled: true\n"
+	if retrieve {
+		s += "  retrieve: true\n"
+	}
+	if ref != "" {
+		s += "  ref: " + ref + "\n"
+	}
+	return s
+}
+
+func provenanceSnapshot(title string) model.RoadmapSnapshot {
+	return model.RoadmapSnapshot{Entries: []model.RoadmapEntry{{RepoKey: "k", Title: title}}}
+}
+
+// TestRoadmapProvenanceExternalSyncForcesPublicRetrievedFalse: an HTTP-style sync can never claim
+// public retrieval, and it leaves roadmap.verification.json untouched.
+func TestRoadmapProvenanceExternalSyncForcesPublicRetrievedFalse(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", publicRoadmapSharing(false, ""))
+	if _, err := h.SyncRoadmap("beta", provenanceSnapshot("one")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSourceVerification("beta", model.RoadmapVerificationRecord{Status: model.VerificationFailed, ContentHash: "x", Reason: "kept"}); err != nil {
+		t.Fatal(err)
+	}
+	verPath := filepath.Join(st.Root(), "beta", "snapshots", "roadmap.verification.json")
+	before, err := os.ReadFile(verPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spoof := provenanceSnapshot("one")
+	spoof.PublicRetrieved = true
+	if _, err := h.SyncRoadmap("beta", spoof); err != nil {
+		t.Fatal(err)
+	}
+	changed := provenanceSnapshot("two")
+	changed.PublicRetrieved = true
+	if _, err := h.SyncRoadmap("beta", changed); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.PublicRetrieved {
+		t.Fatal("external sync persisted PublicRetrieved = true")
+	}
+	after, err := os.ReadFile(verPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("external sync changed roadmap.verification.json")
+	}
+}
+
+// TestRoadmapProvenancePublicSameHashUpgradesOnce: the first same-hash public sync upgrades the
+// provenance flag once, keeping SyncedAt; a repeat is a no-op that rewrites nothing.
+func TestRoadmapProvenancePublicSameHashUpgradesOnce(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", publicRoadmapSharing(false, ""))
+	if _, err := h.SyncRoadmap("beta", provenanceSnapshot("one")); err != nil {
+		t.Fatal(err)
+	}
+	first, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPath := filepath.Join(st.Root(), "beta", "snapshots", "roadmap.json")
+
+	res, err := h.syncRoadmap("beta", provenanceSnapshot("one"), true)
+	if err != nil || !res.NoOp {
+		t.Fatalf("first public same-hash sync: res=%+v err=%v, want NoOp", res, err)
+	}
+	upgraded, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !upgraded.PublicRetrieved || upgraded.ContentHash != first.ContentHash || !upgraded.SyncedAt.Equal(first.SyncedAt) {
+		t.Fatalf("upgrade = %+v, want PublicRetrieved with hash and SyncedAt preserved", upgraded)
+	}
+	bytesOnce, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err = h.syncRoadmap("beta", provenanceSnapshot("one"), true)
+	if err != nil || !res.NoOp {
+		t.Fatalf("repeat public sync: res=%+v err=%v, want NoOp", res, err)
+	}
+	bytesTwice, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(bytesOnce, bytesTwice) {
+		t.Fatal("repeat public sync rewrote an already-retrieved snapshot")
+	}
+}
+
+// TestRoadmapProvenanceVerifiedRefusedWhenRetrieveEnabled: with checkout-free retrieval on, the
+// operator cannot mark the source verified by hand, but may still record failed to revoke it.
+func TestRoadmapProvenanceVerifiedRefusedWhenRetrieveEnabled(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", publicRoadmapSharing(true, "main"))
+	if _, err := h.SyncRoadmap("beta", provenanceSnapshot("one")); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.RecordRoadmapVerification("beta", "", snap.ContentHash, model.VerificationVerified, ""); !errors.Is(err, ErrInvalidVerification) {
+		t.Fatalf("manual verified with retrieve: err = %v, want ErrInvalidVerification", err)
+	}
+	rec, err := h.RecordRoadmapVerification("beta", "", snap.ContentHash, model.VerificationFailed, "revoked")
+	if err != nil || rec.Status != model.VerificationFailed || !rec.PublicManaged {
+		t.Fatalf("manual failed with retrieve: rec=%+v err=%v", rec, err)
+	}
+}
+
+// TestRoadmapProvenanceVerificationBindsHashAndTuple: a source verification binds the current
+// snapshot hash and the configured (source, path, ref) tuple, and a stale caller hash is refused.
+func TestRoadmapProvenanceVerificationBindsHashAndTuple(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", publicRoadmapSharing(false, "release"))
+	if _, err := h.SyncRoadmap("beta", provenanceSnapshot("one")); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.RecordRoadmapVerification("beta", "", "sha256:stale", model.VerificationVerified, ""); !errors.Is(err, store.ErrStaleVersion) {
+		t.Fatalf("stale hash: err = %v, want store.ErrStaleVersion", err)
+	}
+	rec, err := h.RecordRoadmapVerification("beta", "", "", model.VerificationVerified, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.ContentHash != snap.ContentHash || rec.SourceRepo != "acme/beta" || rec.SourcePath != "docs/roadmap.md" || rec.SourceRef != "release" || !rec.PublicManaged {
+		t.Fatalf("bound record = %+v", rec)
+	}
+	loaded, err := st.LoadSourceVerification("beta")
+	if err != nil || loaded == nil || loaded.ContentHash != snap.ContentHash || loaded.SourceRef != "release" {
+		t.Fatalf("persisted record = %+v err=%v", loaded, err)
+	}
+}
+
+// verifyBeta syncs one snapshot to beta and records it verified against the current hash.
+func verifyBeta(t *testing.T, h *Hub, st *store.MarkdownStore, sharing string) {
+	t.Helper()
+	writeProjectSharing(t, st, "beta", sharing)
+	if _, err := h.SyncRoadmap("beta", provenanceSnapshot("one")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.RecordRoadmapVerification("beta", "", "", model.VerificationVerified, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPublicRoadmapStateVerifiedBindsCurrentSnapshot: Verified holds only for the snapshot that was
+// verified; a new snapshot hash withdraws it and marks the record superseded.
+func TestPublicRoadmapStateVerifiedBindsCurrentSnapshot(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	verifyBeta(t, h, st, publicRoadmapSharing(false, "release"))
+	state := h.PublicRoadmapState("beta")
+	if !state.Verified || state.Withdrawn || state.RawSuperseded || state.Effective == nil || state.Effective.Status != model.VerificationVerified {
+		t.Fatalf("verified state = %+v", state)
+	}
+	if _, err := h.SyncRoadmap("beta", provenanceSnapshot("two")); err != nil {
+		t.Fatal(err)
+	}
+	state = h.PublicRoadmapState("beta")
+	if state.Verified || !state.Withdrawn || !state.RawSuperseded || state.Effective == nil || state.Effective.Status != "unverified" {
+		t.Fatalf("drifted snapshot state = %+v", state)
+	}
+}
+
+// TestPublicRoadmapStateTupleDriftWithdraws: changing the configured ref withdraws a verification
+// bound to the old tuple.
+func TestPublicRoadmapStateTupleDriftWithdraws(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	verifyBeta(t, h, st, publicRoadmapSharing(false, "release"))
+	writeProjectSharing(t, st, "beta", publicRoadmapSharing(false, "other"))
+	if state := h.PublicRoadmapState("beta"); state.Verified || !state.Withdrawn {
+		t.Fatalf("ref drift state = %+v, want withdrawn", state)
+	}
+}
+
+// TestPublicRoadmapStateOptOutWithdraws: opting out withdraws the public roadmap even though the
+// verification record still matches the snapshot.
+func TestPublicRoadmapStateOptOutWithdraws(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	verifyBeta(t, h, st, publicRoadmapSharing(false, "release"))
+	writeProjectSharing(t, st, "beta", "repositories: [acme/beta]\nroadmap_source: acme/beta\npublic_roadmap:\n  enabled: false\n")
+	state := h.PublicRoadmapState("beta")
+	if state.Verified || !state.Withdrawn || !state.Configured || state.Enabled {
+		t.Fatalf("opt-out state = %+v, want withdrawn", state)
+	}
+}
+
+// TestPublicRoadmapStateFailedAndUnreadableWithdraw: a failed record and an unreadable record both
+// withdraw the roadmap fail-closed.
+func TestPublicRoadmapStateFailedAndUnreadableWithdraw(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	verifyBeta(t, h, st, publicRoadmapSharing(false, "release"))
+	if _, err := h.RecordRoadmapVerification("beta", "", "", model.VerificationFailed, "tests red"); err != nil {
+		t.Fatal(err)
+	}
+	state := h.PublicRoadmapState("beta")
+	if state.Verified || !state.Withdrawn || state.Effective == nil || state.Effective.Status != model.VerificationFailed {
+		t.Fatalf("failed state = %+v", state)
+	}
+
+	verPath := filepath.Join(st.Root(), "beta", "snapshots", "roadmap.verification.json")
+	if err := os.WriteFile(verPath, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state = h.PublicRoadmapState("beta")
+	if state.Verified || !state.Withdrawn || state.Effective == nil || state.Effective.Reason != "verification record unreadable" {
+		t.Fatalf("unreadable state = %+v", state)
+	}
+}
+
+// TestPublicRoadmapStateLegacyUnaffected: projects that never opted in are never withdrawn and
+// expose no effective public verification.
+func TestPublicRoadmapStateLegacyUnaffected(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	if state := h.PublicRoadmapState("alpha"); state.Withdrawn || state.Verified || state.Effective != nil {
+		t.Fatalf("project without sharing = %+v", state)
+	}
+	writeProjectSharing(t, st, "beta", "repositories: [acme/beta]\nroadmap_source: acme/beta\n")
+	if _, err := h.SyncRoadmap("beta", provenanceSnapshot("one")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.RecordRoadmapVerification("beta", "", "", model.VerificationVerified, ""); err != nil {
+		t.Fatal(err)
+	}
+	if state := h.PublicRoadmapState("beta"); state.Withdrawn || state.Verified || state.Effective != nil {
+		t.Fatalf("legacy verified project = %+v", state)
+	}
+}
+
+// TestPublicRoadmapStateRetrieveRequiresProvenance: with retrieve enabled, Verified also needs a
+// public-retrieved snapshot and the revision and URL recorded by retrieval.
+func TestPublicRoadmapStateRetrieveRequiresProvenance(t *testing.T) {
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", publicRoadmapSharing(true, "release"))
+	if _, err := h.SyncRoadmap("beta", provenanceSnapshot("one")); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := model.RoadmapVerificationRecord{
+		Status: model.VerificationVerified, ContentHash: snap.ContentHash,
+		SourceRepo: "acme/beta", SourcePath: "docs/roadmap.md", SourceRef: "release",
+		SourceRevision: "r1", SourceURL: "https://github.com/acme/beta/blob/release/docs/roadmap.md",
+	}
+	if err := st.SaveSourceVerification("beta", rec); err != nil {
+		t.Fatal(err)
+	}
+	if state := h.PublicRoadmapState("beta"); state.Verified || !state.Withdrawn {
+		t.Fatalf("ordinary push with retrieve = %+v, want not verified", state)
+	}
+
+	snap.PublicRetrieved = true
+	if _, err := h.syncRoadmap("beta", snap, true); err != nil {
+		t.Fatal(err)
+	}
+	if state := h.PublicRoadmapState("beta"); !state.Verified || state.Withdrawn || !state.RetrieveEnabled || !state.PublicRetrieved {
+		t.Fatalf("retrieved with provenance = %+v, want verified", state)
+	}
+
+	rec.SourceRevision = ""
+	if err := st.SaveSourceVerification("beta", rec); err != nil {
+		t.Fatal(err)
+	}
+	if state := h.PublicRoadmapState("beta"); state.Verified {
+		t.Fatalf("missing revision = %+v, want not verified", state)
+	}
+}

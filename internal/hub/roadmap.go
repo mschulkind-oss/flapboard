@@ -244,7 +244,16 @@ func applyRoadmapSidecar(docs *model.ProjectDocsConfig, entries []model.RoadmapE
 }
 
 // SyncRoadmap persists a project's roadmap snapshot to the canonical store and SQLite index.
+// It is the HTTP-facing entry point: it never records public-source retrieval, so a caller cannot
+// claim provenance it did not earn. It leaves roadmap.verification.json untouched.
 func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadmapResult, error) {
+	snap.PublicRetrieved = false
+	return h.syncRoadmap(project, snap, false)
+}
+
+// syncRoadmap is SyncRoadmap with the public-retrieval provenance supplied by the caller. Only the
+// hub's own retrieval path may pass publicRetrieved=true.
+func (h *Hub) syncRoadmap(project string, snap model.RoadmapSnapshot, publicRetrieved bool) (SyncRoadmapResult, error) {
 	proj, err := h.store.GetProject(project)
 	if err != nil {
 		return SyncRoadmapResult{}, err
@@ -280,6 +289,7 @@ func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadm
 	}
 	snap.Project = project
 	snap.SyncedAt = now
+	snap.PublicRetrieved = publicRetrieved
 	snap.Entries = entries
 	snap.Warnings = warnings
 	data, err := json.MarshalIndent(snap, "", "  ")
@@ -298,6 +308,11 @@ func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadm
 		return SyncRoadmapResult{}, err
 	}
 	if prevHash, prevSynced, err := h.index.GetSnapshotHash(project, "roadmap"); err == nil && prevHash != "" && prevHash == snap.ContentHash {
+		if publicRetrieved {
+			if err := h.markSnapshotPublicRetrieved(project); err != nil {
+				return SyncRoadmapResult{}, err
+			}
+		}
 		return SyncRoadmapResult{
 			Project:     project,
 			ContentHash: snap.ContentHash,
@@ -385,6 +400,27 @@ func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadm
 		Warnings:    warnings,
 		SyncedAt:    now,
 	}, nil
+}
+
+// markSnapshotPublicRetrieved upgrades the canonical snapshot's provenance flag after a public
+// retrieval whose content hash matched the stored snapshot. It rewrites nothing when the flag is
+// already set, and keeps SyncedAt. The caller holds h.roadmapMu.
+func (h *Hub) markSnapshotPublicRetrieved(project string) error {
+	prev, err := h.store.LoadRoadmapSnapshot(project)
+	if err != nil {
+		return err
+	}
+	if prev.PublicRetrieved {
+		return nil
+	}
+	prev.PublicRetrieved = true
+	if err := h.store.SaveRoadmapSnapshot(project, prev); err != nil {
+		return err
+	}
+	if err := h.index.UpsertRoadmapSnapshot(prev); err != nil {
+		return fmt.Errorf("index roadmap snapshot after disk write (run reindex): %w", err)
+	}
+	return nil
 }
 
 // Recovery runs before hash no-op and materialization. Markdown and its durable
@@ -1266,13 +1302,69 @@ func (h *Hub) RecordRoadmapVerification(project, audience, contentHash, status, 
 		rec.Reason = reason
 	}
 	if audience == "" {
-		if err := h.store.SaveSourceVerification(project, rec); err != nil {
-			return model.RoadmapVerificationRecord{}, err
-		}
-		return rec, nil
+		return h.recordSourceVerification(project, rec)
 	}
 	if err := h.store.RecordAudienceVerification(project, audience, rec); err != nil {
 		return model.RoadmapVerificationRecord{}, err
+	}
+	return rec, nil
+}
+
+// recordSourceVerification persists the source verification record. For a project that opted into
+// public_roadmap, a verified record is bound to the current snapshot hash and the configured
+// (source, path, ref) tuple, and a failed record drops the project's conditional-request cache.
+// Legacy projects keep the record shape but bind the hash when the caller omitted it.
+func (h *Hub) recordSourceVerification(project string, rec model.RoadmapVerificationRecord) (model.RoadmapVerificationRecord, error) {
+	h.roadmapMu.Lock()
+	defer h.roadmapMu.Unlock()
+
+	sharing, sharingErr := h.ProjectSharing(project)
+	managed := sharingErr == nil && sharing.PublicRoadmapEnabled()
+	if managed {
+		rec.PublicManaged = true
+	}
+	switch {
+	case managed && rec.Status == model.VerificationVerified:
+		if sharing.PublicRoadmapRetrieveEnabled() {
+			return model.RoadmapVerificationRecord{}, fmt.Errorf("%w: verified is recorded by public retrieval when public_roadmap.retrieve is enabled", ErrInvalidVerification)
+		}
+		proj, err := h.store.GetProject(project)
+		if err != nil {
+			return model.RoadmapVerificationRecord{}, err
+		}
+		source, sourceInvalid := sharing.EffectiveRoadmapSource(proj.Repo)
+		roadmapPath, pathInvalid := sharing.EffectivePublicRoadmapPath(proj.Docs)
+		if sourceInvalid || pathInvalid {
+			return model.RoadmapVerificationRecord{}, fmt.Errorf("%w: roadmap source or public path is invalid", ErrInvalidVerification)
+		}
+		curHash, _, err := h.index.GetSnapshotHash(project, "roadmap")
+		if err != nil || curHash == "" {
+			return model.RoadmapVerificationRecord{}, fmt.Errorf("%w: no roadmap snapshot to verify", ErrInvalidVerification)
+		}
+		if rec.ContentHash != "" && rec.ContentHash != curHash {
+			return model.RoadmapVerificationRecord{}, store.ErrStaleVersion
+		}
+		rec.ContentHash = curHash
+		rec.SourceRepo = source
+		rec.SourcePath = roadmapPath
+		rec.SourceRef = h.publicRoadmapRef(sharing, project)
+	case rec.Status == model.VerificationVerified:
+		curHash, _, err := h.index.GetSnapshotHash(project, "roadmap")
+		if err != nil {
+			return model.RoadmapVerificationRecord{}, err
+		}
+		if rec.ContentHash != "" && rec.ContentHash != curHash {
+			return model.RoadmapVerificationRecord{}, store.ErrStaleVersion
+		}
+		if rec.ContentHash == "" {
+			rec.ContentHash = curHash
+		}
+	}
+	if err := h.store.SaveSourceVerification(project, rec); err != nil {
+		return model.RoadmapVerificationRecord{}, err
+	}
+	if rec.Status == model.VerificationFailed {
+		h.publicRoadmapCacheClear(project)
 	}
 	return rec, nil
 }
@@ -1312,8 +1404,13 @@ type AudienceVersionListing struct {
 	AudienceErrors       []string                         `json:"audience_errors,omitempty"`
 	Audiences            []AudienceVersionStatus          `json:"audiences"`
 	SourceVerification   *model.RoadmapVerificationRecord `json:"source_verification,omitempty"`
-	SharingParsed        bool                             `json:"-"`
-	Sharing              *model.SharingConfig             `json:"-"`
+	// PublicRoadmap and PublicRoadmapErrors echo the public_roadmap block and its validation errors.
+	PublicRoadmap       *model.SharingPublicRoadmap `json:"public_roadmap,omitempty"`
+	PublicRoadmapErrors []string                    `json:"public_roadmap_errors,omitempty"`
+	// SourceVerificationSuperseded is set when the recorded source verification no longer applies.
+	SourceVerificationSuperseded bool                 `json:"source_verification_superseded,omitempty"`
+	SharingParsed                bool                 `json:"-"`
+	Sharing                      *model.SharingConfig `json:"-"`
 }
 
 // AudienceVersionListing returns the owner listing for project. An unparseable sharing.yaml is
@@ -1337,6 +1434,11 @@ func (h *Hub) AudienceVersionListing(project string) (AudienceVersionListing, er
 	out.RoadmapSource, out.RoadmapSourceInvalid = source, invalid
 	if rec, err := h.store.LoadSourceVerification(project); err == nil {
 		out.SourceVerification = rec
+	}
+	out.SourceVerificationSuperseded = h.PublicRoadmapState(project).RawSuperseded
+	if sharing != nil {
+		out.PublicRoadmap = sharing.PublicRoadmap
+		out.PublicRoadmapErrors = sharing.PublicRoadmapErrors()
 	}
 	if sharing == nil {
 		return out, nil

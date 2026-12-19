@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
 // ErrPublicRoadmapNotEnabled is returned when public roadmap retrieval is not opted in for a project.
@@ -316,4 +317,113 @@ func (h *Hub) publicRoadmapCacheClear(project string) {
 	h.publicRoadmapMu.Lock()
 	defer h.publicRoadmapMu.Unlock()
 	delete(h.publicRoadmapCache, project)
+}
+
+// PublicRoadmapStatus is the read-side view of one project's public roadmap. Verified is true only
+// for the exact current snapshot and the configured (source, path, ref) tuple. Withdrawn is true
+// whenever the public roadmap must not be served.
+type PublicRoadmapStatus struct {
+	Configured      bool
+	Enabled         bool
+	RetrieveEnabled bool
+	PublicRetrieved bool
+	Verified        bool
+	Withdrawn       bool
+	// Effective is the record a caller should show: a failed or unreadable record, the verified
+	// record, or an unverified placeholder for opted-in projects. Nil for legacy projects.
+	Effective *model.RoadmapVerificationRecord
+	// Raw is the persisted source verification record, nil when none is readable.
+	Raw *model.RoadmapVerificationRecord
+	// RawSuperseded is set when Raw says verified but no longer matches the current state.
+	RawSuperseded bool
+}
+
+// SourceVerification returns the persisted source verification record for project. A missing
+// record returns (nil, nil).
+func (h *Hub) SourceVerification(project string) (*model.RoadmapVerificationRecord, error) {
+	return h.store.LoadSourceVerification(project)
+}
+
+// PublicRoadmapRetrieveEnabled reports whether checkout-free retrieval is opted in for project.
+func (h *Hub) PublicRoadmapRetrieveEnabled(project string) bool {
+	sharing, err := h.ProjectSharing(project)
+	return err == nil && sharing.PublicRoadmapRetrieveEnabled()
+}
+
+// publicRoadmapRef resolves the configured ref: public_roadmap.ref, then the project's
+// default_branch from the hub config, then empty.
+func (h *Hub) publicRoadmapRef(sharing *model.SharingConfig, project string) string {
+	if sharing != nil && sharing.PublicRoadmap != nil {
+		if ref := strings.TrimSpace(sharing.PublicRoadmap.Ref); ref != "" {
+			return ref
+		}
+	}
+	if cfg := h.Config(); cfg != nil {
+		return strings.TrimSpace(cfg.Projects[project].DefaultBranch)
+	}
+	return ""
+}
+
+// PublicRoadmapState evaluates project's public roadmap from sharing.yaml, the canonical snapshot,
+// the index hash, and roadmap.verification.json. Any unreadable input fails closed.
+func (h *Hub) PublicRoadmapState(project string) PublicRoadmapStatus {
+	var out PublicRoadmapStatus
+	proj, projErr := h.store.GetProject(project)
+	sharing, sharingErr := h.ProjectSharing(project)
+	if sharingErr != nil {
+		sharing = nil
+	}
+	out.Configured = sharing != nil && sharing.PublicRoadmap != nil
+	out.Enabled = projErr == nil && sharing.PublicRoadmapEnabled()
+	out.RetrieveEnabled = out.Enabled && sharing.PublicRoadmapRetrieveEnabled()
+
+	snap, snapErr := h.store.LoadRoadmapSnapshot(project)
+	curHash, _, idxErr := h.index.GetSnapshotHash(project, "roadmap")
+	out.PublicRetrieved = snapErr == nil && snap.PublicRetrieved
+
+	rec, recErr := h.store.LoadSourceVerification(project)
+	recOK := recErr == nil && rec != nil
+	if recErr == nil {
+		out.Raw = rec
+	}
+
+	source, sourceInvalid := sharing.EffectiveRoadmapSource(proj.Repo)
+	roadmapPath, pathInvalid := sharing.EffectivePublicRoadmapPath(proj.Docs)
+	ref := h.publicRoadmapRef(sharing, project)
+
+	out.Verified = projErr == nil && out.Enabled && recOK && rec.Status == model.VerificationVerified &&
+		snapErr == nil && idxErr == nil && curHash != "" && snap.ContentHash == curHash &&
+		rec.ContentHash != "" && rec.ContentHash == curHash &&
+		!sourceInvalid && !pathInvalid &&
+		rec.SourceRepo == source && rec.SourcePath == roadmapPath && rec.SourceRef == ref
+	if out.Verified && out.RetrieveEnabled {
+		out.Verified = out.PublicRetrieved && source != "" && model.NormalizeGitHubRepo(source) != "" &&
+			rec.SourceRevision != "" && rec.SourceURL != ""
+	}
+
+	managed := recOK && rec.PublicManaged
+	out.Withdrawn = (out.Enabled && !out.Verified) ||
+		(out.Configured && !out.Enabled) ||
+		((out.PublicRetrieved || managed) && !out.Enabled) ||
+		recErr != nil ||
+		(recOK && rec.Status == model.VerificationFailed) ||
+		(snapErr != nil && !errors.Is(snapErr, store.ErrNotFound))
+
+	switch {
+	case recErr != nil:
+		out.Effective = &model.RoadmapVerificationRecord{Status: model.VerificationFailed, Reason: "verification record unreadable"}
+	case recOK && rec.Status == model.VerificationFailed:
+		cp := *rec
+		out.Effective = &cp
+	case out.Verified:
+		cp := *rec
+		out.Effective = &cp
+	case out.Enabled || out.Configured || out.PublicRetrieved || managed:
+		out.Effective = &model.RoadmapVerificationRecord{Status: "unverified"}
+	}
+
+	out.RawSuperseded = recOK && rec.Status == model.VerificationVerified && !out.Verified &&
+		(out.Enabled || out.Configured || out.PublicRetrieved || rec.PublicManaged ||
+			(rec.ContentHash != "" && rec.ContentHash != curHash))
+	return out
 }
