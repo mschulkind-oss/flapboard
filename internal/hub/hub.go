@@ -338,6 +338,10 @@ type Hub struct {
 	outboxMu        sync.Mutex
 	outboxInFlight  map[string]bool
 	roadmapMu       sync.Mutex
+	// publicRoadmapMu guards the public roadmap fetcher and per-project ETag cache.
+	publicRoadmapMu      sync.Mutex
+	publicRoadmapFetcher PublicRoadmapFetcher
+	publicRoadmapCache   map[string]publicRoadmapCacheEntry
 }
 
 // SetCommentPublisher configures the outbound external comment publisher (e.g. GitHub `gh`).
