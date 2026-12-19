@@ -1,8 +1,7 @@
 ---
 title: "Every Flapboard Web UI page must read like a dense station concourse, not stretched cards"
 status: accepted
-stage: DECIDED
-next: "Build the remaining ui-8 task in dense-operator-web-ui-plan.md"
+stage: BUILT
 depends-on:
   - ./founding.md
   - ./surveys-ux.md
@@ -17,9 +16,9 @@ depends-on:
 
 **Why it matters.** At `1280×800`, the Concourse board spends its entire above-the-fold viewport on stacked banners and 4 stretched metric cards before showing the first ticket row; at `>= 1440px`, sparse Outbox, Survey, and Roadmap cards stretch across more than 1,100px of empty horizontal space; and silently discarding SQLite errors in [`server.go`](../../internal/server/server.go) renders failed counts as `0`, making a broken index indistinguishable from an empty queue.
 
-**The shape.** One unified navigation shell and shared dense-table/band CSS primitive layer in [`style.css`](../../internal/web/static/style.css), pure honest-absence view-model formatting in [`embed.go`](../../internal/web/embed.go), seven persona-anchored page refactors under `internal/web/templates/`, and a dual-viewport + theme verification suite.
+**The shape.** One unified navigation shell and shared dense-table/band CSS primitive layer in `style.css`, pure honest-absence view-model formatting in [`embed.go`](../../internal/web/embed.go), seven persona-anchored page refactors under `internal/web/templates/`, and a dual-viewport + theme verification suite.
 
-**Cost.** Replaces the current card-stack markup across all seven templates, updates the rendered HTML snapshot in [`board_perf_test.go`](../../internal/web/board_perf_test.go), and adds explicit absence flags to view-model structs. Zero HTTP routes, form actions, CLI flags, YAML schemas, or read-only/auth invariants break.
+**Cost.** Replaces the current card-stack markup across all seven templates, updates the rendered HTML snapshot in `board_perf_test.go`, and adds explicit absence flags to view-model structs. Zero HTTP routes, form actions, CLI flags, YAML schemas, or read-only/auth invariants break.
 
 **Start at [§2](#2-four-personas-anchor-what-belongs-above-the-fold-on-all-seven-pages)** — the persona-to-page decision matrix. Every per-page layout and deletion choice in [§4](#4-per-page-dense-operator-audit-and-target-specifications) falls out of it.
 
@@ -34,7 +33,7 @@ depends-on:
 Flapboard's Web UI is an **Operate-mode** tool (`impeccable` Operate mode) with localized **Read-mode** islands strictly inside Markdown prose (ticket descriptions, comment bodies, and outbox previews, capped at `65–75ch`). Refinement preserves identity; this overhaul refines the existing station-concourse aesthetic rather than replacing it:
 
 - **Earned familiarity over novelty.** Standard navigation rail + topbar, crisp 1px structural dividers, native `<details>` disclosures instead of gratuitous modals, consistent interactive states (default, hover, focus, active, disabled, error), and `150–250ms` state-only transitions (honoring `prefers-reduced-motion: reduce`).
-- **Dual-theme token discipline.** Preserve both **Softened Dark** (`:root` in [`style.css`](../../internal/web/static/style.css)) and **Warm Limestone Light** (`[data-theme="light"]` in [`style.css`](../../internal/web/static/style.css)), with restrained semantic accents reserved for state, selection, and primary actions. Fix all undeclared CSS variable references in [`style.css`](../../internal/web/static/style.css) (`--text-muted` at `:2782`/`:2792`, `--surface` at `:2960`/`:2999`, `--font-mono` at `:2997`, `--ok` at `:3639`, `--warn` at `:3640`, and `--btn-ink` at `:799`) so neither theme falls back to unstyled browser defaults or mismatched hardcoded hex values.
+- **Dual-theme token discipline.** Preserve both **Softened Dark** (`:root` in `style.css`) and **Warm Limestone Light** (`[data-theme="light"]` in `style.css`), with restrained semantic accents reserved for state, selection, and primary actions. Fix all undeclared CSS variable references in `style.css` (`--text-muted` at `:2782`/`:2792`, `--surface` at `:2960`/`:2999`, `--font-mono` at `:2997`, `--ok` at `:3639`, `--warn` at `:3640`, and `--btn-ink` at `:799`) so neither theme falls back to unstyled browser defaults or mismatched hardcoded hex values.
 - **Typography.** One monospace family (`--mono`) with `font-variant-numeric: tabular-nums` for IDs, counts, dates, hashes, and column headers; one system sans family (`--sans`) on a fixed `rem` scale (`1.125–1.2` ratio, never fluid `clamp()` headings) for titles, controls, and prose.
 - **Station-concourse identity preserved.** Keep the mechanical split-flap `FLAPBOARD` logo, live SSE indicator (`LIVE` / `RECONNECTING`), Solari departure ticker (compact single-line height), and railroad vocabulary (`Concourse`, `Lines`, `Sidings`, `Outbox`, `Inbox`).
 - **Read-only, auth, and no-host-config-mutation invariants.** Every human-gated POST route (`requireHumanApproval` + same-origin CSRF in [`human_auth.go`](../../internal/server/human_auth.go)) and `--read-only` middleware guard in [`server.go`](../../internal/server/server.go) remains intact. Read-only mode and locked browser sessions continue to disable mutation controls and surface copyable host CLI commands (`flapboard serve`, `flapboard auth browser`). Named consumer (`v2`) sessions never gain host-admin approval actions or cross-compartment counts.
@@ -57,13 +56,13 @@ Every layout decision across the seven templates serves one of four concrete per
 
 | Page template | Route(s) | Primary persona(s) | Secondary persona(s) | Primary above-the-fold decision (`1280×800`) |
 | :--- | :--- | :--- | :--- | :--- |
-| [`board.html`](../../internal/web/templates/board.html) | `GET /`, `GET /?project=<slug>` | Maya (Fleet), Sam (Line) | Derek (Reader) | Assess flow health + cross-line waits + active surveys, filter/search, and scan the first 6–8 active dispatch rows. |
-| [`ticket.html`](../../internal/web/templates/ticket.html) | `GET /tickets/{id}` | Sam (Maintainer), Priya (Approver) | Maya, Derek | Read ticket identity, status/priority/trust, description start, any blocking PR/Outbox gate, and key inspector metadata side by side. |
-| [`external.html`](../../internal/web/templates/external.html) | `GET /sidings`, `GET /external` | Maya (Fleet), Sam (Maintainer) | Priya (Upstream) | See which external tools have open friction, confirm GitHub upstream/repo readiness, and scan the first 8–10 siding rows. |
-| [`surveys.html`](../../internal/web/templates/surveys.html) | `GET /surveys` | Maya (Fleet), Sam (Maintainer) | Derek (Reader) | Compare response completion (`Responded`, `Acked`, `Pending`, `Skipped`) across active/paused/completed surveys at a glance and jump to laggards. |
-| [`outbox.html`](../../internal/web/templates/outbox.html) | `GET /outbox` | Priya (Approver) | Sam (Maintainer), Derek (`v2` scoped viewer) | Verify session lock / read-only state, see pending counts by gate, and inspect + act on the first 3–5 pending approval rows immediately. |
-| [`roadmap.html`](../../internal/web/templates/roadmap.html) | `GET /roadmap`, `GET /projects/{slug}/roadmap` | Derek (Reader), Maya (Fleet) | Sam (Maintainer) | Confirm publication timestamp, snapshot hash, and verification state separately, then scan aligned roadmap entries and readable docs. |
-| [`feedback.html`](../../internal/web/templates/feedback.html) | `GET /feedback` | Priya (Approver), Sam (Maintainer) | Maya (Fleet) | Confirm target repo, siding, and `gh` readiness alongside the complete title/kind/body composer and submit button without scrolling. |
+| `board.html` | `GET /`, `GET /?project=<slug>` | Maya (Fleet), Sam (Line) | Derek (Reader) | Assess flow health + cross-line waits + active surveys, filter/search, and scan the first 6–8 active dispatch rows. |
+| `ticket.html` | `GET /tickets/{id}` | Sam (Maintainer), Priya (Approver) | Maya, Derek | Read ticket identity, status/priority/trust, description start, any blocking PR/Outbox gate, and key inspector metadata side by side. |
+| `external.html` | `GET /sidings`, `GET /external` | Maya (Fleet), Sam (Maintainer) | Priya (Upstream) | See which external tools have open friction, confirm GitHub upstream/repo readiness, and scan the first 8–10 siding rows. |
+| `surveys.html` | `GET /surveys` | Maya (Fleet), Sam (Maintainer) | Derek (Reader) | Compare response completion (`Responded`, `Acked`, `Pending`, `Skipped`) across active/paused/completed surveys at a glance and jump to laggards. |
+| `outbox.html` | `GET /outbox` | Priya (Approver) | Sam (Maintainer), Derek (`v2` scoped viewer) | Verify session lock / read-only state, see pending counts by gate, and inspect + act on the first 3–5 pending approval rows immediately. |
+| `roadmap.html` | `GET /roadmap`, `GET /projects/{slug}/roadmap` | Derek (Reader), Maya (Fleet) | Sam (Maintainer) | Confirm publication timestamp, snapshot hash, and verification state separately, then scan aligned roadmap entries and readable docs. |
+| `feedback.html` | `GET /feedback` | Priya (Approver), Sam (Maintainer) | Maya (Fleet) | Confirm target repo, siding, and `gh` readiness alongside the complete title/kind/body composer and submit button without scrolling. |
 
 ---
 
@@ -75,17 +74,17 @@ Before per-page refactors, five systemic defects across all seven templates must
 
 Today, sidebar navigation drifts across pages:
 
-- [`board.html`](../../internal/web/templates/board.html) lists `All Lines`, `Surveys`, `Roadmap & Docs`, `Outbox`, `Inbox`, adopted `Lines`, and `Sidings`.
-- [`outbox.html`](../../internal/web/templates/outbox.html), [`surveys.html`](../../internal/web/templates/surveys.html), and [`ticket.html`](../../internal/web/templates/ticket.html) omit `Roadmap & Docs` and `Sidings`.
-- [`external.html`](../../internal/web/templates/external.html) omits `Roadmap & Docs`, `Outbox`, and `Inbox`.
-- [`feedback.html`](../../internal/web/templates/feedback.html) omits `Roadmap & Docs`, `Inbox`, and adopted `Lines`.
-- [`roadmap.html`](../../internal/web/templates/roadmap.html) omits the brand SVG icon, `Surveys`, `Outbox`, `Inbox`, `Sidings`, `↓in / ↑out` counts, and even the `#theme-toggle` click script (making the theme button a dead control on `/roadmap`).
+- `board.html` lists `All Lines`, `Surveys`, `Roadmap & Docs`, `Outbox`, `Inbox`, adopted `Lines`, and `Sidings`.
+- `outbox.html`, `surveys.html`, and `ticket.html` omit `Roadmap & Docs` and `Sidings`.
+- `external.html` omits `Roadmap & Docs`, `Outbox`, and `Inbox`.
+- `feedback.html` omits `Roadmap & Docs`, `Inbox`, and adopted `Lines`.
+- `roadmap.html` omits the brand SVG icon, `Surveys`, `Outbox`, `Inbox`, `Sidings`, `↓in / ↑out` counts, and even the `#theme-toggle` click script (making the theme button a dead control on `/roadmap`).
 
-**Contract (Designer-settled, `D-UI1`):** All seven templates render the exact same canonical topbar and sidebar navigation order (`Concourse`: `All Lines`, `Surveys`, `Roadmap & Docs`, `Outbox`, conditional `Inbox`, `Sidings`; followed by `Lines (N)` for adopted projects, or `Sidings (N)` as the secondary section on `/sidings`) and include the shared theme-toggle script. Every page uses `.main-canvas` directly (eliminating the competing `.main-content` `720px` cap that only [`feedback.html`](../../internal/web/templates/feedback.html) uses).
+**Contract (Designer-settled, `D-UI1`):** All seven templates render the exact same canonical topbar and sidebar navigation order (`Concourse`: `All Lines`, `Surveys`, `Roadmap & Docs`, `Outbox`, conditional `Inbox`, `Sidings`; followed by `Lines (N)` for adopted projects, or `Sidings (N)` as the secondary section on `/sidings`) and include the shared theme-toggle script. Every page uses `.main-canvas` directly (eliminating the competing `.main-content` `720px` cap that only `feedback.html` uses).
 
 ### 3.2 Seven `dense-operator-ui` rules codified as CSS primitives
 
-Every rule from `dense-operator-ui` maps to a reusable primitive in [`style.css`](../../internal/web/static/style.css) (Designer-settled, `D-UI2`):
+Every rule from `dense-operator-ui` maps to a reusable primitive in `style.css` (Designer-settled, `D-UI2`):
 
 1. **Rule 1 — Compact tables with shrink-to-fit metadata tracks, full-width operator canvas, never stretched cards.**
    - Keep `.main-canvas` **full-width** (`width: 100%`, zero `max-width: 1440px` dead side gutters on desktop/ultrawide monitors) so high-density dispatch and sidings tables use the full viewport width cleanly; bound only prose/form/empty-state blocks (`max-width: 72ch` / `640px`) and keep sparse summary panels from stretching via `band-pair-wide` / fixed `72px` bars.
@@ -106,7 +105,7 @@ Every rule from `dense-operator-ui` maps to a reusable primitive in [`style.css`
    - Define the exact data-absence contract in [§3.3](#33-honest-absence-contract-and-pure-vs-effectful-split) below.
    - Provide `.val-absent` (`color: var(--muted); font-style: normal;`) for `—` and `.val-nodata` (`font-family: var(--mono); font-size: 0.72rem; color: var(--muted);`) for `no data`, plus a compact `.table-legend` footnote (`— = not set or not applicable; no data = metric unavailable`) whenever a table uses `—`.
 7. **Rule 7 — Dual-viewport verification contract.**
-   - Define explicit responsive breakpoints in [`style.css`](../../internal/web/static/style.css): wide desktop (`>= 1440px`), standard laptop (`1280×800`), side-by-side band threshold (`>= 1100px`), compact tablet/rail collapse (`<= 860px`), and narrow mobile (`<= 640px`). Verify every page at `1280×800`, `>= 1440px` (`1440×900` and `1920×1080`), and narrow (`390×844`) across both Softened Dark and Warm Limestone Light themes (per-page checks in [§4](#4-per-page-dense-operator-audit-and-target-specifications) and shared harness in [§5](#5-dual-viewport-and-dual-theme-verification-contract)).
+   - Define explicit responsive breakpoints in `style.css`: wide desktop (`>= 1440px`), standard laptop (`1280×800`), side-by-side band threshold (`>= 1100px`), compact tablet/rail collapse (`<= 860px`), and narrow mobile (`<= 640px`). Verify every page at `1280×800`, `>= 1440px` (`1440×900` and `1920×1080`), and narrow (`390×844`) across both Softened Dark and Warm Limestone Light themes (per-page checks in [§4](#4-per-page-dense-operator-audit-and-target-specifications) and shared harness in [§5](#5-dual-viewport-and-dual-theme-verification-contract)).
 
 ### 3.3 Honest-absence contract and pure vs. effectful split
 
@@ -127,7 +126,7 @@ Today, [`server.go`](../../internal/server/server.go) discards SQLite query erro
 
 Each subsection below audits the current template against all 7 `dense-operator-ui` rules and specifies the exact target layout, columns, deletions, degenerate-input behavior, and Rule 7 dual-viewport + dual-theme acceptance checks.
 
-### 4.1 Concourse Board — [`board.html`](../../internal/web/templates/board.html)
+### 4.1 Concourse Board — `board.html`
 
 **Personas:** Maya (Fleet Operator, `GET /`), Sam (Project Maintainer, `GET /?project=<slug>`), Derek (Reader).
 
@@ -170,7 +169,7 @@ Each subsection below audits the current template against all 7 `dense-operator-
   - **Narrow (`390×844`, `<= 860px` / `<= 640px`):** Sidebar collapses cleanly, `.band-pair-wide` stacks to 1 column below `1100px`, `.toolbar` wraps without clipping search/kind controls, secondary columns (`REPORTER`, `PRIO`) stack or fold cleanly into compact sub-lines so `scrollWidth <= innerWidth` with zero clipped links.
   - **Both themes (Softened Dark & Warm Limestone Light):** Split-flap logo, sparkline strokes, `.bar-inline` segments, `.win-btn.active`, `.ext-state` pills, and `.table-legend` resolve 100% declared tokens with legible contrast in both `:root` and `[data-theme="light"]`.
 
-### 4.2 Ticket Detail — [`ticket.html`](../../internal/web/templates/ticket.html)
+### 4.2 Ticket Detail — `ticket.html`
 
 **Personas:** Sam (Project Maintainer), Priya (Host Human Approver), Maya (Fleet Operator), Derek (Reader).
 
@@ -204,7 +203,7 @@ Each subsection below audits the current template against all 7 `dense-operator-
   - **Narrow (`390×844`, `<= 860px` / `<= 640px`):** `.detail-layout` collapses to 1 column (primary content first, inspector sections stacked cleanly below without sticky viewport clipping), comment indent caps cleanly so prose stays readable, inline Outbox/PR buttons wrap without overflowing `innerWidth`, and `scrollWidth <= innerWidth`.
   - **Both themes (Softened Dark & Warm Limestone Light):** Internal vs. public comment borders, inline `.outbox-preview`/`.outbox-edit-textarea` (`--surface-2`, `--mono`), Survey Scorecard segments, proposed-vs-accepted chips, and hover tooltips render with declared tokens and clean contrast in both themes.
 
-### 4.3 Sidings (Unadopted & External Feedback) — [`external.html`](../../internal/web/templates/external.html)
+### 4.3 Sidings (Unadopted & External Feedback) — `external.html`
 
 **Personas:** Maya (Fleet Operator), Sam (Project Maintainer), Priya (Upstream Filer).
 
@@ -231,7 +230,7 @@ Each subsection below audits the current template against all 7 `dense-operator-
   - **Narrow (`390×844`, `<= 860px` / `<= 640px`):** `.band-pair-wide` stacks cleanly, `.upstream-repo-form` inputs stack vertically with full-width tap targets, siding rows fold secondary metadata cleanly, and `scrollWidth <= innerWidth`.
   - **Both themes (Softened Dark & Warm Limestone Light):** Siding pills, `.upstream-disclosure` status dot and inputs, disabled `--read-only` buttons, and `.table-legend` render with declared tokens and clean contrast in both themes.
 
-### 4.4 Fleet Surveys — [`surveys.html`](../../internal/web/templates/surveys.html)
+### 4.4 Fleet Surveys — `surveys.html`
 
 **Personas:** Maya (Fleet Operator), Sam (Project Maintainer), Derek (Reader).
 
@@ -267,7 +266,7 @@ Each subsection below audits the current template against all 7 `dense-operator-
   - **Narrow (`390×844`, `<= 860px` / `<= 640px`):** Status tabs wrap cleanly, `.surveys-table` switches cleanly to a responsive compact row layout or bounded horizontal-safe grid where `ID`, `SURVEY`, `RESP/PEND`, and `72px` `PROGRESS` remain visible with `scrollWidth <= innerWidth` and collapsible target drawers never overflow.
   - **Both themes (Softened Dark & Warm Limestone Light):** Segmented bar fills (`sp-responded`, `sp-acked`, `sp-pending`), `pill-draft`, status chips, target chips (`chip-responded`, `chip-acked`, `chip-pending`, `chip-skipped`), and `.val-nodata` render cleanly in both themes.
 
-### 4.5 Pending External Outbox — [`outbox.html`](../../internal/web/templates/outbox.html)
+### 4.5 Pending External Outbox — `outbox.html`
 
 **Personas:** Priya (Host Human Approver), Sam (Project Maintainer), Derek (`v2` scoped consumer viewer).
 
@@ -300,7 +299,7 @@ Each subsection below audits the current template against all 7 `dense-operator-
   - **Narrow (`390×844`, `<= 860px` / `<= 640px`):** Summary + Safety band stacks cleanly, gate approval rows stack action buttons and collapsible `<details>` editors cleanly inside the viewport with `scrollWidth <= innerWidth` and zero clipped `Approve`/`Reject` controls.
   - **Both themes (Softened Dark & Warm Limestone Light):** Fixed `.outbox-preview` (`--surface-2`), `.outbox-edit-textarea` (`--surface-2`, `--mono`), high-contrast `FAILED` and `STALE` badges, disabled `--read-only` / locked-auth controls, and `.table-legend` render cleanly in both themes.
 
-### 4.6 Roadmap & Docs — [`roadmap.html`](../../internal/web/templates/roadmap.html)
+### 4.6 Roadmap & Docs — `roadmap.html`
 
 **Personas:** Derek (Scoped Consumer / Reader), Maya (Fleet Operator), Sam (Project Maintainer).
 
@@ -329,7 +328,7 @@ Each subsection below audits the current template against all 7 `dense-operator-
   - **Narrow (`390×844`, `<= 860px` / `<= 640px`):** `.band-pair-wide` stacks Entries above Docs, Publication/Verification strip wraps cleanly, long `RepoPath` values wrap without overflowing, and `scrollWidth <= innerWidth`.
   - **Both themes (Softened Dark & Warm Limestone Light):** `#theme-toggle` actively cycles `AUTO` / `LIGHT` / `DARK` on `/roadmap` and `/projects/{slug}/roadmap`; `.verify-verified` (`--green`), `.verify-failed` (`--red` + `role="alert"`), `.verify-unrecorded`, and `.pill-visibility-*` render with declared tokens and clean contrast in both themes.
 
-### 4.7 Send Feedback — [`feedback.html`](../../internal/web/templates/feedback.html)
+### 4.7 Send Feedback — `feedback.html`
 
 **Personas:** Priya (Host Human Approver), Sam (Project Maintainer), Maya (Fleet Operator).
 
@@ -364,11 +363,11 @@ Rule 7 (`dense-operator-ui`) forbids eyeballing a single desktop width. Because 
 
 A dedicated Go test suite in `internal/web/dense_ui_contract_test.go` runs in every `just check-fast` / `just check-ci` invocation and fails loudly on regressions:
 
-1. **CSS primitive & breakpoint contract:** Parses embedded [`style.css`](../../internal/web/static/style.css) and asserts:
+1. **CSS primitive & breakpoint contract:** Parses embedded `style.css` and asserts:
    - Explicit breakpoints exist for `1100px` (`.band-pair` / `.band-pair-wide` activation), `860px` (rail collapse), and `640px` (narrow forms), plus full-width `.main-canvas` (`width: 100%`, zero `max-width: 1440px` side-gutter cap per [§3.2](#32-seven-dense-operator-ui-rules-codified-as-css-primitives) Rule 1 and `D-UI1b`).
    - All inline bar widths (`.bar-inline`, `.survey-progress-compact`) sit strictly within `64px–88px`.
    - Every numeric column class (`.num-col`, `.tabular-nums`) declares `font-variant-numeric: tabular-nums`.
-   - Every static `var(--...)` referenced in [`style.css`](../../internal/web/static/style.css) (excluding JS-driven per-element animation properties `--flap-delay` and `--flap-dur` that declare explicit fallbacks, plus theme-agnostic spacing/font tokens) is defined in `:root`, and every color/surface/semantic token overridden in `[data-theme="light"]` resolves cleanly — eliminating undeclared token bugs (`--surface`, `--text-muted`, `--font-mono`, `--ok`, `--warn`, `--btn-ink`) forever.
+   - Every static `var(--...)` referenced in `style.css` (excluding JS-driven per-element animation properties `--flap-delay` and `--flap-dur` that declare explicit fallbacks, plus theme-agnostic spacing/font tokens) is defined in `:root`, and every color/surface/semantic token overridden in `[data-theme="light"]` resolves cleanly — eliminating undeclared token bugs (`--surface`, `--text-muted`, `--font-mono`, `--ok`, `--warn`, `--btn-ink`) forever.
 2. **Per-page structural & dense-UI rules contract:** Renders all 7 templates with representative populated, sparse, empty, read-only, and unavailable-metric fixtures and parses the HTML DOM (`golang.org/x/net/html` or strict Go HTML tokenizer) to assert:
    - Canonical sidebar links (`All Lines`, `Surveys`, `Roadmap & Docs`, `Outbox`, `Sidings`) and working `#theme-toggle` script exist on all 7 pages.
    - Zero middle-dot metadata soup (`·` or `&middot;`) inside `<td>`, `.dense-cell`, `.metric-period`, or `.survey-tally`.

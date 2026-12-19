@@ -1,8 +1,7 @@
 ---
 status: accepted
-stage: DECIDED
+stage: BUILT
 owner: mschulkind
-next: "Implement Task cs-1 in cli-siding-filter-alias-plan.md"
 ---
 
 # Siding Filter Alias (`--siding`) for `flapboard list` and `flapboard search`

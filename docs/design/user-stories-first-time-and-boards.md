@@ -1,8 +1,7 @@
 ---
 title: "User Stories: First-Time Experience and Multi-Project Boards"
 status: accepted
-stage: DECIDED
-next: "Implement OQ-2 (doctor client mode) and OQ-3 (default active-only board filter)."
+stage: BUILT
 depends-on:
   - ./founding.md
 ---
@@ -87,7 +86,7 @@ This document explores what happens when humans and agents encounter `flapboard`
    # error: FLAPBOARD_TOKEN (or --token) is required
    ```
 
-   **Gap:** Until `yolo-jail` has the generic HTTP auth-proxy loophole (see [yolo-jail-http-broker-request.md](yolo-jail-http-broker-request.md)), `pack.toml` delivers the binary and skill, but Sam still has to manually forward port `8311` and pass `FLAPBOARD_URL` + `FLAPBOARD_TOKEN` + `FLAPBOARD_ACTOR` into the jail.
+   **Gap:** Until `yolo-jail` has the generic HTTP auth-proxy loophole (see [yolo-jail-http-broker-request.md](../yolo-jail-http-broker-request.md)), `pack.toml` delivers the binary and skill, but Sam still has to manually forward port `8311` and pass `FLAPBOARD_URL` + `FLAPBOARD_TOKEN` + `FLAPBOARD_ACTOR` into the jail.
 
 4. Sam forwards `8311` and sets `FLAPBOARD_URL=http://127.0.0.1:8311` and `FLAPBOARD_TOKEN=...`, then runs `flapboard file` without `FLAPBOARD_ACTOR`:
    ```bash

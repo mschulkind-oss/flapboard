@@ -1,8 +1,7 @@
 ---
 title: Ticket dependencies describe outcomes, not a schedule
 status: accepted
-stage: DECIDED
-next: Implement the graph after policy enforcement and disclosure checks.
+stage: BUILT
 summary: Any ticket can anchor a cross-project dependency diagram that includes human work.
 ---
 

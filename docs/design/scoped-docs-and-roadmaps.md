@@ -1,7 +1,6 @@
 ---
 status: accepted
-stage: DECIDED
-next: "Implement compartment visibility, bounded hub bridges, and roadmap/doc sync per settled rulings OQ-DR1, OQ-DR2, and OQ-DR3"
+stage: BUILT
 ---
 
 # How projects share roadmaps and docs across boundaries without leaking secrets or repo IDs

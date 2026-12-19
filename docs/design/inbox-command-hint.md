@@ -1,8 +1,7 @@
 ---
 status: accepted
-stage: DECIDED
+stage: BUILT
 owner: mschulkind
-next: "Implement Task ih-1 in inbox-command-hint-plan.md"
 ---
 
 # Targeted `flapboard inbox` Unknown-Command Hint and Briefing Alignment

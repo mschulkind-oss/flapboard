@@ -1,7 +1,6 @@
 ---
 status: accepted
-stage: DECIDED
-next: "Build kind: proxy tokens that take caller identity from X-Caller-Project, the loophole's injected headers, the pack test change, and the migration section."
+stage: BUILT
 ---
 
 # Per-token proxy identity for a single host proxy token

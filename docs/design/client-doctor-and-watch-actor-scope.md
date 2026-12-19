@@ -1,6 +1,6 @@
 ---
 status: accepted
-stage: DECIDED
+stage: BUILT
 ---
 
 # Client-Only `flapboard doctor` and `watch` Actor Scope Inference
