@@ -118,6 +118,40 @@ describe('TicketDetail: states', () => {
     expect(screen.queryByText(/sync.github/)).not.toBeInTheDocument()
   })
 
+  it('copies the upstream sync snippet from the tip', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    render(<TicketDetail view={syncTipView} />)
+    const note = screen.getByRole('note')
+    fireEvent.click(within(note).getByRole('button', { name: 'Copy' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('sync: {github: {issues: true}}'))
+  })
+
+  it('keeps trust, sensitivity, provenance and external state out of the header line', () => {
+    const view = {
+      ...sidingView,
+      Ticket: { ...sidingView.Ticket, sensitivity: 'internal' },
+    }
+    const { container } = render(<TicketDetail view={view} />)
+    const header = container.querySelector('.ticket-header') as HTMLElement
+    expect(within(header).getByText(view.DisplayID)).toBeVisible()
+    expect(within(header).getByText(view.Ticket.kind)).toHaveClass('ds-badge')
+    expect(within(header).getByText(view.Ticket.status)).toHaveClass('ds-badge')
+    expect(header).not.toHaveTextContent(/trust |sensitivity |provenance |GitHub open/)
+    const inspector = screen.getByRole('complementary', { name: 'Ticket info' })
+    expect(within(inspector).getByText('trust trusted')).toHaveClass('ds-badge')
+    expect(within(inspector).getByText('sensitivity internal')).toHaveClass('ds-badge')
+    expect(within(inspector).getByText('provenance human')).toHaveClass('ds-badge')
+    expect(within(inspector).getByText('GitHub open')).toHaveClass('ds-badge')
+  })
+
+  it('places Dependencies above Discussion', () => {
+    render(<TicketDetail view={activeView} />)
+    const deps = screen.getByRole('heading', { name: 'Dependencies' })
+    const discussion = screen.getByRole('heading', { name: /^Discussion/ })
+    expect(deps.compareDocumentPosition(discussion) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
   it('renders deep threads with a capped visible depth', () => {
     const { container } = render(<TicketDetail view={deepThreadedView} />)
     const depths = Array.from(container.querySelectorAll('[data-depth]')).map((el) =>

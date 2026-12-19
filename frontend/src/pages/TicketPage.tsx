@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useLocation, useParams } from 'react-router-dom'
 import { useEventStream, type LiveStatus } from '../api/sse'
 import { REFRESH_DEBOUNCE_MS } from '../api/useLiveView'
-import { Badge, Band, EmptyState, HonestValue, Notice, type Tone } from '../design-system'
+import { Badge, Band, CmdCopy, EmptyState, HonestValue, Notice, type Tone } from '../design-system'
 import { CommentThread, type ThreadNode } from '../components/CommentThread'
 import { RelativeTime } from '../components/RelativeTime'
 import { TicketShell, type SidebarData, type ThemePref } from '../components/TicketShell'
@@ -728,9 +728,27 @@ function Inspector({
         <Field label="Reporter" title={t.reporter ?? ''}>
           {t.reporter ? <ReporterView t={t} projects={projects} /> : <HonestValue value={null} />}
         </Field>
-        <Field label="Trust">{t.trust || <HonestValue value={null} />}</Field>
-        <Field label="Provenance">{t.provenance || <HonestValue value={null} />}</Field>
-        <Field label="Sensitivity">{t.sensitivity || <HonestValue value={null} />}</Field>
+        <Field label="Trust">
+          {t.trust ? (
+            <Badge tone="neutral">{`trust ${t.trust}`}</Badge>
+          ) : (
+            <HonestValue value={null} />
+          )}
+        </Field>
+        <Field label="Provenance">
+          {t.provenance ? (
+            <Badge tone="neutral">{`provenance ${t.provenance}`}</Badge>
+          ) : (
+            <HonestValue value={null} />
+          )}
+        </Field>
+        <Field label="Sensitivity">
+          {t.sensitivity ? (
+            <Badge tone="warn">{`sensitivity ${t.sensitivity}`}</Badge>
+          ) : (
+            <HonestValue value={null} />
+          )}
+        </Field>
         <Field label="Created">
           <RelativeTime value={t.created_at} />
         </Field>
@@ -793,6 +811,12 @@ function Inspector({
           ) : (
             <HonestValue value={null} inapplicable />
           )}
+          {ext?.state && (
+            <>
+              {' '}
+              <Badge tone="info">{`GitHub ${ext.state}`}</Badge>
+            </>
+          )}
         </Field>
       </dl>
       <RelationshipsAndContext view={view} />
@@ -835,12 +859,8 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
               {badge}
             </span>
           )}{' '}
-          {t.external_ref?.state && <Badge tone="info">{`GitHub ${t.external_ref.state}`}</Badge>}{' '}
           {view.SurveyStatus && <span className="survey-pill">SURVEY</span>}{' '}
-          {t.lifecycle_state === 'quarantined' && <Badge tone="danger">QUARANTINED</Badge>}{' '}
-          {t.trust && <Badge tone="neutral">{`trust ${t.trust}`}</Badge>}{' '}
-          {t.sensitivity && <Badge tone="warn">{`sensitivity ${t.sensitivity}`}</Badge>}{' '}
-          {t.provenance && <Badge tone="neutral">{`provenance ${t.provenance}`}</Badge>}
+          {t.lifecycle_state === 'quarantined' && <Badge tone="danger">QUARANTINED</Badge>}
         </p>
         <h1 id="ticket-title">{t.title}</h1>
       </header>
@@ -870,24 +890,14 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
           {view.ShowUpstreamSyncTip && (
             <div className="upstream-sync-tip" role="note">
               <strong>Tip:</strong> This issue is linked to GitHub. Enable Phase 1{' '}
-              <code>sync.github</code> (<code>issues: true</code>) in{' '}
-              <code>{t.project}/project.yaml</code> to sync replies back into Flapboard.
+              <code>sync.github</code> in <code>{t.project}/project.yaml</code> with the snippet
+              below to sync replies back into Flapboard.
+              <div className="upstream-sync-snippet">
+                <CmdCopy command="sync: {github: {issues: true}}" />
+              </div>
             </div>
           )}
           <SurveyScorecard view={view} projects={projects} />
-          <Band title={`Discussion (${view.CommentCount ?? comments.length})`}>
-            {isGitHub && (
-              <p className="comments-note muted">
-                Internal notes stay local; public replies wait in <a href="/outbox">Outbox</a>.
-              </p>
-            )}
-            <CommentThread
-              nodes={comments}
-              external={isGitHub}
-              projects={projects}
-              outbox={isGitHub ? { ticketId: t.id, readOnly: view.ReadOnly, onChanged } : undefined}
-            />
-          </Band>
           <Band title="Dependencies">
             <DependencyGraph
               center={{
@@ -899,6 +909,19 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
               dependsOn={toGraphNodes(view.DependsOnRefs, 'depends_on')}
               blocks={toGraphNodes(view.BlocksRefs, 'blocks')}
               unavailable={view.DependenciesUnavailable}
+            />
+          </Band>
+          <Band title={`Discussion (${view.CommentCount ?? comments.length})`}>
+            {isGitHub && (
+              <p className="comments-note muted">
+                Internal notes stay local; public replies wait in <a href="/outbox">Outbox</a>.
+              </p>
+            )}
+            <CommentThread
+              nodes={comments}
+              external={isGitHub}
+              projects={projects}
+              outbox={isGitHub ? { ticketId: t.id, readOnly: view.ReadOnly, onChanged } : undefined}
             />
           </Band>
         </div>
