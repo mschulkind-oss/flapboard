@@ -5042,6 +5042,7 @@ func parseContextPairs(pairs []string) (map[string]string, error) {
 	return out, nil
 }
 
+// Siding filter alias invariants: docs/reference/cli-siding-filter-alias.md
 // resolveProjectOrSiding enforces mutual exclusion between --project and --siding
 // and returns whichever slice was provided for forwarding to buildFilterQuery.
 func resolveProjectOrSiding(projects, sidings []string) ([]string, error) {
