@@ -117,3 +117,79 @@ describe('RoadmapPage verification display', () => {
     )
   })
 })
+
+describe('RoadmapPage document body and project picker', () => {
+  it('shows the indexed body of the selected doc', () => {
+    render(<RoadmapPage view={roadmapPopulated} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Web UI design' }))
+    const viewer = screen.getByRole('article', { name: 'Document viewer' })
+    expect(within(viewer).getByText(/The SPA renders JSON view models/)).toBeInTheDocument()
+  })
+
+  it('says when a doc has no indexed body', () => {
+    render(<RoadmapPage view={roadmapPopulated} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Surveys UX' }))
+    expect(screen.getByText('No document body is indexed for this file.')).toBeInTheDocument()
+  })
+
+  it('links each visible project to its roadmap and marks the current one', () => {
+    render(
+      <RoadmapPage
+        view={{
+          ...roadmapPopulated,
+          Sidebar: {
+            AdoptedProjects: [
+              { Slug: 'flapboard', DisplayName: 'Flapboard' },
+              { Slug: 'beta', DisplayName: 'Beta' },
+            ],
+          },
+        }}
+      />,
+    )
+    const nav = screen.getByRole('navigation', { name: 'Roadmap projects' })
+    expect(within(nav).getByRole('link', { name: 'Beta' })).toHaveAttribute(
+      'href',
+      '/projects/beta/roadmap',
+    )
+    expect(within(nav).getByRole('link', { name: 'Flapboard' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
+  })
+
+  it('does not let an empty ?project= override the route slug', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(jsonResponse(roadmapPopulated))
+    render(
+      <MemoryRouter initialEntries={['/projects/beta/roadmap?project=']}>
+        <App />
+      </MemoryRouter>,
+    )
+    await screen.findByText('Ship Storybook workbench')
+    expect(fetchMock.mock.calls[0][0]).toBe('/v1/ui/roadmap?project=beta')
+  })
+})
+
+describe('RoadmapPage publication metadata and landmarks', () => {
+  it('renders publication metadata as a definition list', () => {
+    render(<RoadmapPage view={roadmapPopulated} />)
+    const dl = document.querySelector('dl')
+    expect(dl).not.toBeNull()
+    expect(within(dl as HTMLElement).getByText('Published').tagName).toBe('DT')
+    expect(within(dl as HTMLElement).getByText('Content hash').tagName).toBe('DT')
+    expect(within(dl as HTMLElement).getByText('Verification').tagName).toBe('DT')
+  })
+
+  it('keeps the shell main as the only main landmark', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(roadmapPopulated))
+    const { container } = render(
+      <MemoryRouter initialEntries={['/roadmap']}>
+        <App />
+      </MemoryRouter>,
+    )
+    await screen.findByText('Ship Storybook workbench')
+    expect(screen.getAllByRole('main')).toHaveLength(1)
+    expect(container.querySelector('main .ds-page')).not.toBeNull()
+  })
+})

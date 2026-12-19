@@ -511,6 +511,8 @@ type RoadmapDocView struct {
 	RepoPath   string
 	Title      string
 	Visibility string
+	// Body is the indexed Markdown source of the document, shown by the roadmap doc viewer.
+	Body string
 }
 
 // RoadmapSection groups one project's publication metadata, verification record, entries, and docs.

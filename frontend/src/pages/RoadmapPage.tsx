@@ -1,9 +1,9 @@
 import { useState } from 'react'
+import { useParams, useSearchParams } from 'react-router-dom'
 import { AppShell, Band, Badge, EmptyState, Notice } from '../design-system'
 import { NAV_LINES } from './nav'
 import { useUIView } from './uiFetch'
-import type { RoadmapDoc, RoadmapSectionView, RoadmapView } from './uiTypes'
-import { useParams, useSearchParams } from 'react-router-dom'
+import type { RoadmapDoc, RoadmapProjectNav, RoadmapSectionView, RoadmapView } from './uiTypes'
 
 export interface RoadmapPageProps {
   view: RoadmapView
@@ -23,6 +23,11 @@ function DocsViewer({ doc }: { doc: RoadmapDoc | null }) {
       <p>
         <code>{doc.RepoPath}</code> <Badge>{doc.Visibility || 'no data'}</Badge>
       </p>
+      {doc.Body ? (
+        <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{doc.Body}</pre>
+      ) : (
+        <p>No document body is indexed for this file.</p>
+      )}
     </article>
   )
 }
@@ -36,22 +41,29 @@ function SectionCard({ section }: { section: RoadmapSectionView }) {
   return (
     <section aria-label={`Roadmap ${section.DisplayName || section.Slug}`}>
       <h2>{section.DisplayName || section.Slug}</h2>
-      <p>
-        Published {section.PublishedAt ?? 'no data'} · hash{' '}
-        <code>{section.ContentHash || 'no data'}</code> ·{' '}
-        <Badge tone={verificationTone(v.Status)}>{v.Status || 'unverified'}</Badge>
-        {v.VerifiedAt && v.Status === 'verified' ? ` verified ${v.VerifiedAt}` : ''}
-        {v.VerifiedAt && v.Status === 'failed' ? ` failed ${v.VerifiedAt}` : ''}
-        {v.SourceURL ? (
-          <>
-            {' · '}
-            <a href={v.SourceURL} target="_blank" rel="noopener noreferrer">
-              source
-            </a>
-          </>
-        ) : null}
-        {v.Reason ? ` ${v.Reason}` : ''}
-      </p>
+      <dl style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '4px 16px' }}>
+        <dt>Published</dt>
+        <dd>{section.PublishedAt ?? 'no data'}</dd>
+        <dt>Content hash</dt>
+        <dd>
+          <code>{section.ContentHash || 'no data'}</code>
+        </dd>
+        <dt>Verification</dt>
+        <dd>
+          <Badge tone={verificationTone(v.Status)}>{v.Status || 'unverified'}</Badge>
+          {v.VerifiedAt && v.Status === 'verified' ? ` verified ${v.VerifiedAt}` : ''}
+          {v.VerifiedAt && v.Status === 'failed' ? ` failed ${v.VerifiedAt}` : ''}
+          {v.SourceURL ? (
+            <>
+              {' · '}
+              <a href={v.SourceURL} target="_blank" rel="noopener noreferrer">
+                source
+              </a>
+            </>
+          ) : null}
+          {v.Reason ? ` ${v.Reason}` : ''}
+        </dd>
+      </dl>
       {section.EntriesUnavailable ? <Notice tone="warn">Entries unavailable.</Notice> : null}
       {entries.length === 0 ? (
         <EmptyState title="No roadmap entries" />
@@ -94,6 +106,42 @@ function SectionCard({ section }: { section: RoadmapSectionView }) {
   )
 }
 
+/** ProjectPicker links each visible project to its own roadmap; the current project is marked. */
+function ProjectPicker({ current, sidebar }: { current: string; sidebar: RoadmapView['Sidebar'] }) {
+  const seen = new Set<string>()
+  const projects: RoadmapProjectNav[] = [
+    ...(sidebar?.AdoptedProjects ?? []),
+    ...(sidebar?.TopProjects ?? []),
+    ...(sidebar?.OtherProjects ?? []),
+  ].filter((p) => {
+    if (!p.Slug || seen.has(p.Slug)) return false
+    seen.add(p.Slug)
+    return true
+  })
+  if (projects.length === 0) return null
+  return (
+    <nav aria-label="Roadmap projects">
+      <ul>
+        <li>
+          <a href="/roadmap" aria-current={current === '' ? 'page' : undefined}>
+            All projects
+          </a>
+        </li>
+        {projects.map((p) => (
+          <li key={p.Slug}>
+            <a
+              href={`/projects/${encodeURIComponent(p.Slug)}/roadmap`}
+              aria-current={p.Slug === current ? 'page' : undefined}
+            >
+              {p.DisplayName || p.Slug}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </nav>
+  )
+}
+
 /**
  * RoadmapPage: compartment-scoped roadmaps with publication metadata, a separate verification
  * record, entries, and a registered docs viewer. Read-only by design.
@@ -101,8 +149,9 @@ function SectionCard({ section }: { section: RoadmapSectionView }) {
 export function RoadmapPage({ view }: RoadmapPageProps) {
   const sections = view.Sections ?? []
   return (
-    <main aria-label="Roadmap">
+    <div className="ds-page" aria-label="Roadmap">
       <h1>Roadmap{view.ProjectSlug ? ` · ${view.ProjectSlug}` : ''}</h1>
+      <ProjectPicker current={view.ProjectSlug ?? ''} sidebar={view.Sidebar} />
       {view.ReadOnly ? (
         <Notice tone="warn">Read-only mode: roadmaps cannot be changed here.</Notice>
       ) : null}
@@ -116,15 +165,15 @@ export function RoadmapPage({ view }: RoadmapPageProps) {
       ) : (
         sections.map((s) => <SectionCard key={s.Slug} section={s} />)
       )}
-    </main>
+    </div>
   )
 }
 
-/** Route container: reads ?project= and loads /v1/ui/roadmap for it. */
+/** Route container: reads ?project= and loads /v1/ui/roadmap for it. An empty ?project= never overrides :slug. */
 export function RoadmapRoute() {
   const [params] = useSearchParams()
   const { slug } = useParams()
-  const project = params.get('project') ?? slug ?? ''
+  const project = (params.get('project') ?? '').trim() || (slug ?? '')
   const path = project ? `/v1/ui/roadmap?project=${encodeURIComponent(project)}` : '/v1/ui/roadmap'
   const { data, error, loading } = useUIView<RoadmapView>(path)
   return (

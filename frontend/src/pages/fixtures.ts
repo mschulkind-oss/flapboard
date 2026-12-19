@@ -141,6 +141,14 @@ export const surveysEmpty: SurveysView = {
 export const roadmapPopulated: RoadmapView = {
   ProjectSlug: 'flapboard',
   ReadOnly: false,
+  Sidebar: {
+    AdoptedProjects: [
+      { Slug: 'flapboard', DisplayName: 'Flapboard' },
+      { Slug: 'beta', DisplayName: 'Beta' },
+    ],
+    TopProjects: [],
+    OtherProjects: [],
+  },
   Sections: [
     {
       Slug: 'flapboard',
@@ -166,6 +174,7 @@ export const roadmapPopulated: RoadmapView = {
           RepoPath: 'docs/design/vite-react-storybook-web-ui.md',
           Title: 'Web UI design',
           Visibility: 'public',
+          Body: '# Web UI design\n\nThe SPA renders JSON view models.',
         },
         { RepoPath: 'docs/design/surveys-ux.md', Title: 'Surveys UX', Visibility: 'public' },
       ],

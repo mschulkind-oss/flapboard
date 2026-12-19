@@ -15,7 +15,9 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
+	"github.com/mschulkind-oss/flapboard/internal/web"
 )
 
 // uiAPIPaths lists the seven read-only JSON view-model endpoints, with a builder for the ticket path.
@@ -627,4 +629,36 @@ func TestUIAPIServerTimingMatchesHTMLPages(t *testing.T) {
 			t.Errorf("GET %s Server-Timing = %q, want none", p, got)
 		}
 	}
+}
+
+// TestUIRoadmapCarriesDocBodies checks that /v1/ui/roadmap includes each readable doc's body so the
+// SPA can show the document instead of metadata only.
+func TestUIRoadmapCarriesDocBodies(t *testing.T) {
+	t.Parallel()
+	ts, token, h := newTestServerWithWebAuth(t, config.WebAuthConfig{}, false)
+	seedUIProject(t, ts, token, "alpha")
+	const body = "# Plan\n\nShip the viewer."
+	if _, err := h.SyncDocs("alpha", model.DocsSnapshot{Project: "alpha", ContentHash: "h", SyncedAt: time.Now().UTC().Truncate(time.Second),
+		Docs: []model.DocEntry{{RepoPath: "docs/plan.md", Title: "Plan", Visibility: "public", ContentHash: "h", Body: body}}}); err != nil {
+		t.Fatalf("SyncDocs: %v", err)
+	}
+	code, raw, _ := uiGet(t, ts.Client(), ts.URL+"/v1/ui/roadmap?project=alpha", token, "")
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/ui/roadmap = %d: %s", code, raw)
+	}
+	var view web.RoadmapData
+	if err := json.Unmarshal([]byte(raw), &view); err != nil {
+		t.Fatalf("decode roadmap view: %v", err)
+	}
+	for _, sec := range view.Sections {
+		for _, d := range sec.Docs {
+			if d.RepoPath == "docs/plan.md" {
+				if d.Body != body {
+					t.Fatalf("doc body = %q, want %q", d.Body, body)
+				}
+				return
+			}
+		}
+	}
+	t.Fatalf("docs/plan.md missing from roadmap sections: %s", raw)
 }

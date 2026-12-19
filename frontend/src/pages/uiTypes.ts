@@ -175,6 +175,8 @@ export interface RoadmapDoc {
   RepoPath: string
   Title: string
   Visibility: string
+  /** Indexed Markdown source; empty when none was synced. */
+  Body?: string
 }
 
 export interface RoadmapSectionView {
@@ -198,6 +200,17 @@ export interface RoadmapView {
   ProjectSlug: string
   Sections: RoadmapSectionView[] | null
   ReadOnly: boolean
+  /** Sidebar project lists the reader may see; the roadmap project picker reads them. */
+  Sidebar?: {
+    AdoptedProjects?: RoadmapProjectNav[] | null
+    TopProjects?: RoadmapProjectNav[] | null
+    OtherProjects?: RoadmapProjectNav[] | null
+  } | null
+}
+
+export interface RoadmapProjectNav {
+  Slug: string
+  DisplayName: string
 }
 
 export interface GitHubStatusView {

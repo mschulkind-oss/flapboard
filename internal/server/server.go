@@ -4804,7 +4804,7 @@ func (s *Server) handleWebRoadmap(w http.ResponseWriter, r *http.Request) {
 		} else {
 			for _, d := range docs {
 				if gate.itemAllowed(policy.ActionDocRead, slug, d.Visibility, d.AudienceTags) {
-					sec.Docs = append(sec.Docs, web.RoadmapDocView{RepoPath: d.RepoPath, Title: d.Title, Visibility: model.NormalizeVisibility(d.Visibility)})
+					sec.Docs = append(sec.Docs, web.RoadmapDocView{RepoPath: d.RepoPath, Title: d.Title, Visibility: model.NormalizeVisibility(d.Visibility), Body: d.Body})
 				}
 			}
 		}

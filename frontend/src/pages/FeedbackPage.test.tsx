@@ -26,7 +26,7 @@ describe('FeedbackPage delivery status', () => {
     expect(within(rows[3]).getByText('ready')).toBeInTheDocument()
     expect(within(rows[4]).getByText('mschulkind-oss/flapboard')).toBeInTheDocument()
     expect(within(rows[5]).getByText('flapboard-feedback')).toBeInTheDocument()
-    expect(screen.getByText('ready', { selector: '.ds-badge' })).toHaveAttribute('data-tone', 'ok')
+    expect(screen.queryByText('ready', { selector: '.ds-badge' })).not.toBeInTheDocument()
   })
 
   it('reports an unauthenticated, not-ready upstream in the table', () => {
@@ -34,7 +34,7 @@ describe('FeedbackPage delivery status', () => {
     const table = screen.getByRole('table', { name: 'Delivery status' })
     expect(within(table).getByText('not authenticated')).toBeInTheDocument()
     expect(within(table).getByText('enabled, not ready')).toBeInTheDocument()
-    expect(screen.getByText('not ready')).toBeInTheDocument()
+    expect(screen.queryByText('not ready')).not.toBeInTheDocument()
   })
 
   it('shows no-data placeholders for an empty hub', () => {
@@ -110,5 +110,64 @@ describe('FeedbackPage self-feedback row', () => {
         'disabled',
       ),
     ).toBeInTheDocument()
+  })
+})
+
+describe('FeedbackPage missing project notice', () => {
+  it('explains the missing feedback project and the supported filing path', () => {
+    render(<FeedbackPage view={feedbackLocked} />)
+    const notice =
+      screen.getByText(/is not visible to this session/).closest('div, p, section') ?? document.body
+    expect(notice).toHaveTextContent('flapboard-feedback')
+    expect(notice).toHaveTextContent('flapboard feedback --title')
+    expect(notice).not.toHaveTextContent('flapboard adopt')
+  })
+
+  it('shows no missing-project notice when the feedback project is available', () => {
+    render(<FeedbackPage view={feedbackReady} />)
+    expect(screen.queryByText(/is not visible to this session/)).not.toBeInTheDocument()
+  })
+})
+
+describe('FeedbackPage external work and readiness', () => {
+  it('renders external counts as table cells with their values', () => {
+    render(<FeedbackPage view={feedbackReady} />)
+    const table = screen.getByRole('table', { name: 'External work' })
+    expect(within(table).getByRole('columnheader', { name: 'Sources' })).toBeInTheDocument()
+    expect(within(table).getByRole('columnheader', { name: 'Open' })).toBeInTheDocument()
+    expect(within(table).getByRole('columnheader', { name: 'Total' })).toBeInTheDocument()
+    expect(
+      within(table)
+        .getAllByRole('cell')
+        .map((c) => c.textContent),
+    ).toEqual(['3', '2', '9'])
+  })
+
+  it('shows honest no-data placeholders when external counts are unavailable', () => {
+    render(<FeedbackPage view={{ ...feedbackEmpty, ExternalSummaryUnavailable: true }} />)
+    const table = screen.getByRole('table', { name: 'External work' })
+    expect(
+      within(table)
+        .getAllByRole('cell')
+        .map((c) => c.textContent),
+    ).toEqual(['no data', 'no data', 'no data'])
+  })
+
+  it('shows upstream readiness once, not as a separate badge', () => {
+    render(<FeedbackPage view={feedbackReady} />)
+    expect(screen.queryAllByText('ready', { exact: true })).toHaveLength(1)
+    expect(screen.queryByText('not ready', { exact: true })).not.toBeInTheDocument()
+  })
+
+  it('keeps the shell main as the only main landmark', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(feedbackReady))
+    const { container } = render(
+      <MemoryRouter initialEntries={['/feedback']}>
+        <App />
+      </MemoryRouter>,
+    )
+    await screen.findByRole('heading', { name: 'Send Feedback to Flapboard' })
+    expect(screen.getAllByRole('main')).toHaveLength(1)
+    expect(container.querySelector('main .ds-page')).not.toBeNull()
   })
 })

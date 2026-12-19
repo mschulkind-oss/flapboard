@@ -1,15 +1,7 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import {
-  AppShell,
-  Band,
-  Badge,
-  DenseTable,
-  Disclosure,
-  HonestValue,
-  Notice,
-} from '../design-system'
+import { AppShell, Band, DenseTable, Disclosure, HonestValue, Notice } from '../design-system'
 import type { DenseColumn } from '../design-system'
 import { NAV_LINES } from './nav'
 import { postUIAction, useUIView } from './uiFetch'
@@ -26,6 +18,9 @@ interface DeliveryRow {
   item: string
   value: string
 }
+
+/** Destination of self-feedback; the Notice names it when the session cannot see it. */
+const FEEDBACK_PROJECT = 'flapboard-feedback'
 
 /**
  * FeedbackPage: composer, delivery status, and the upstream fallback. Submission is refused
@@ -95,24 +90,35 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
   ]
 
   const ext = view.ExternalSummary
-  const extRows = [
+  const extUnavailable = view.ExternalSummaryUnavailable
+  const extRow = {
+    key: 'external',
+    sources: extUnavailable ? null : ext.source_count,
+    open: extUnavailable ? null : ext.open_count,
+    total: extUnavailable ? null : ext.total_count,
+  }
+  const extColumns: DenseColumn<typeof extRow>[] = [
     {
       key: 'sources',
-      label: 'Sources',
-      value: view.ExternalSummaryUnavailable ? null : ext.source_count,
+      header: 'Sources',
+      width: 160,
+      render: (r) => <HonestValue value={r.sources} />,
     },
-    { key: 'open', label: 'Open', value: view.ExternalSummaryUnavailable ? null : ext.open_count },
-    {
-      key: 'total',
-      label: 'Total',
-      value: view.ExternalSummaryUnavailable ? null : ext.total_count,
-    },
+    { key: 'open', header: 'Open', width: 160, render: (r) => <HonestValue value={r.open} /> },
+    { key: 'total', header: 'Total', width: 160, render: (r) => <HonestValue value={r.total} /> },
   ]
 
   return (
-    <main aria-label="Feedback">
+    <div className="ds-page" aria-label="Feedback">
       <h1>Send Feedback to Flapboard</h1>
       {view.ReadOnly ? <Notice tone="warn">Read-only mode: feedback cannot be sent.</Notice> : null}
+      {!view.FeedbackProject ? (
+        <Notice tone="warn">
+          Feedback project <code>{FEEDBACK_PROJECT}</code> is not visible to this session, so the
+          composer is disabled. Send feedback from a session that can reach it with{' '}
+          <code>flapboard feedback --title &quot;…&quot;</code>.
+        </Notice>
+      ) : null}
       {!view.AllowSelfFeedback ? (
         <Notice tone="warn">Self-feedback upstreaming is disabled on this hub.</Notice>
       ) : null}
@@ -170,15 +176,12 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
           rowKey={(r) => r.key}
           caption="Delivery status"
         />
-        <p>
-          External work:{' '}
-          {extRows.map((r) => (
-            <span key={r.key} style={{ marginRight: 12 }}>
-              {r.label} <HonestValue value={r.value} />
-            </span>
-          ))}
-        </p>
-        {gh?.ready ? <Badge tone="ok">ready</Badge> : <Badge tone="warn">not ready</Badge>}
+        <DenseTable
+          columns={extColumns}
+          rows={[extRow]}
+          rowKey={(r) => r.key}
+          caption="External work"
+        />
       </Band>
 
       <Disclosure summary="Upstream issue fallback">
@@ -197,7 +200,7 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
           </p>
         )}
       </Disclosure>
-    </main>
+    </div>
   )
 }
 
