@@ -3833,7 +3833,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "usage: flapboard watch [--for <project>] [--project <slug>] [--once] [--since <cursor>] [--json] [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard watch [--for <project>] [--project <slug>] [--once] [--since <cursor>] [--json] [--actionable] [--compact] [flags]")
 		fs.PrintDefaults()
 		_, _ = fmt.Fprintln(stderr, watchOnceResumeNote)
 	}
@@ -3847,6 +3847,8 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	all := fs.Bool("all", false, "allow unscoped watch across all projects")
 	includeSelf := fs.Bool("include-self", false, "with --for, also emit events authored by your own duty projects")
 	asJSON := fs.Bool("json", false, "output NDJSON")
+	actionable := fs.Bool("actionable", false, "skip passive bookkeeping events (ticket.acked and open -> in_progress status changes); explicit reping wakes, tickets, comments, mentions, attention items, and terminal/needs_info transitions still arrive")
+	compact := fs.Bool("compact", false, "one concise line per event, e.g. 'PROJ-12 · comment c1 by actor (seq 17)' (ignored with --json)")
 	var forProjs, projects, watchers, topics, tickets, statuses, kinds, types, excludeActors stringSlice
 	fs.Var(&forProjs, "for", "responsible project slug (repeatable, or FLAPBOARD_FOR): catches up on pending attention first, then watches project + cross-project threads without self-echo")
 	fs.Var(&projects, "project", "project filter (repeatable)")
@@ -3959,6 +3961,8 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		stderr:         stderr,
 		once:           *once,
 		asJSON:         *asJSON,
+		actionable:     *actionable,
+		compact:        *compact,
 		initialBackoff: 250 * time.Millisecond,
 		maxBackoff:     5 * time.Second,
 		cursor:         cursor,
@@ -3979,6 +3983,8 @@ type watchConfig struct {
 	stderr         io.Writer
 	once           bool
 	asJSON         bool
+	actionable     bool // with --actionable, skip events watchEventActionable rejects
+	compact        bool // with --compact, one concise line per event (JSON wins when both are set)
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
 	// idleTimeout bounds silence on the stream (keepalives included); 0 uses watchIdleTimeout.
@@ -4399,6 +4405,10 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 						if _, werr := fmt.Fprintln(stdout, string(b)); werr != nil {
 							return werr
 						}
+					} else if cfg.compact {
+						if _, werr := fmt.Fprintln(stdout, formatCompactAttention(it)); werr != nil {
+							return werr
+						}
 					} else {
 						if _, werr := fmt.Fprintf(stdout, "[attention:%s] %s %s (%s) — %s\n",
 							it.ForProject, it.Reason, it.DisplayID, it.Status, it.Title); werr != nil {
@@ -4474,7 +4484,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			continue
 		}
 
-		gotEvent, werr := consumeSSEStream(wd.reader(resp.Body), cfg.asJSON, cfg.once, excluded, &lastCursor, &printed, stdout, cursorObserver)
+		gotEvent, werr := consumeSSEStreamRender(wd.reader(resp.Body), watchRender{asJSON: cfg.asJSON, actionable: cfg.actionable, compact: cfg.compact}, cfg.once, excluded, &lastCursor, &printed, stdout, cursorObserver)
 		wd.stop()
 		if werr != nil {
 			return werr
@@ -4504,7 +4514,78 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 	}
 }
 
+// watchRender selects how consumeSSEStreamRender writes events.
+type watchRender struct {
+	asJSON     bool
+	actionable bool
+	compact    bool
+}
+
+// watchEventActionable reports whether a live event should wake a `watch --actionable` consumer.
+// Passive bookkeeping is dropped: ticket.acked and open -> in_progress status changes. Everything else,
+// including terminal and needs_info transitions, passes through.
+func watchEventActionable(ev model.Event) bool {
+	switch ev.Type {
+	case "ticket.acked":
+		return false
+	case "ticket.status_changed":
+		if len(ev.Targets) > 0 {
+			// An explicit reping wakes its recipients; never drop a targeted wake.
+			return true
+		}
+		from, _ := ev.Payload["from"].(string)
+		to, _ := ev.Payload["to"].(string)
+		if to == "" {
+			to = ev.Status
+		}
+		if from == "open" && to == "in_progress" {
+			return false
+		}
+	}
+	return true
+}
+
+// formatCompactEvent renders one event as a single line: "<display id> · <what> by <actor> (seq N)".
+func formatCompactEvent(ev model.Event) string {
+	id := ev.DisplayID
+	if id == "" {
+		id = ev.TicketID
+	}
+	what := ev.Type
+	switch ev.Type {
+	case "comment.created":
+		if cid, _ := ev.Payload["comment_id"].(string); cid != "" {
+			what = "comment " + cid
+		} else {
+			what = "comment"
+		}
+	case "ticket.status_changed":
+		from, _ := ev.Payload["from"].(string)
+		to, _ := ev.Payload["to"].(string)
+		if to == "" {
+			to = ev.Status
+		}
+		what = fmt.Sprintf("status %s -> %s", from, to)
+	}
+	return fmt.Sprintf("%s · %s by %s (seq %d)", id, what, ev.Actor, ev.Seq)
+}
+
+// formatCompactAttention renders one pending attention item as a single line, with any multiline title collapsed.
+func formatCompactAttention(it model.AttentionItem) string {
+	return fmt.Sprintf("%s · attention %s (%s) for %s: %s", it.DisplayID, it.Reason, it.Status, it.ForProject, singleLineText(it.Title))
+}
+
+// singleLineText collapses all whitespace runs (including newlines) to single spaces so text fits one line.
+func singleLineText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
 func consumeSSEStream(body io.Reader, asJSON, once bool, excludedActors map[string]struct{}, lastCursor *string, printed *bool, stdout io.Writer, onCursor func(epoch string, seq int64) error) (bool, error) {
+	return consumeSSEStreamRender(body, watchRender{asJSON: asJSON}, once, excludedActors, lastCursor, printed, stdout, onCursor)
+}
+
+func consumeSSEStreamRender(body io.Reader, r watchRender, once bool, excludedActors map[string]struct{}, lastCursor *string, printed *bool, stdout io.Writer, onCursor func(epoch string, seq int64) error) (bool, error) {
+	asJSON := r.asJSON
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var eventID, eventName, dataLine string
@@ -4569,9 +4650,23 @@ func consumeSSEStream(body io.Reader, asJSON, once bool, excludedActors map[stri
 						continue
 					}
 				}
+				if hasEvent && r.actionable && !watchEventActionable(ev) {
+					// Judged passive: not written, not counted as printed (so --once keeps waiting), but its cursor is consumed.
+					if ev.Seq > 0 && onCursor != nil {
+						if perr := onCursor(ev.Epoch, ev.Seq); perr != nil {
+							return gotEvent, perr
+						}
+					}
+					eventID = ""
+					eventName = ""
+					dataLine = ""
+					continue
+				}
 				var werr error
 				if asJSON {
 					_, werr = fmt.Fprintln(stdout, dataLine)
+				} else if hasEvent && r.compact {
+					_, werr = fmt.Fprintln(stdout, formatCompactEvent(ev))
 				} else if hasEvent {
 					_, werr = fmt.Fprintf(stdout, "%s  %-22s  %s  (%s by %s)\n",
 						ev.Cursor(), ev.Type, ev.DisplayID, ev.Status, ev.Actor)

@@ -56,7 +56,7 @@ var commandRegistry = []commandDoc{
 	{Name: "attention", Group: "Client", Summary: "Show persistent unanswered tickets & replies waiting on your project(s) (--for)", Examples: []string{"flapboard attention --help"}},
 	{Name: "ack", Group: "Client", Summary: "Acknowledge one or more tickets' latest activity without posting a comment (--as)", Examples: []string{"flapboard ack --help"}},
 	{Name: "unwatch", Group: "Client", Summary: "Remove your project from a ticket's watchers and ack (alias: mute)", Examples: []string{"flapboard unwatch --help"}},
-	{Name: "watch", Group: "Client", Summary: "Catch up on pending attention (--for) and stream live SSE events", Examples: []string{"flapboard watch --help"}},
+	{Name: "watch", Group: "Client", Summary: "Catch up on pending attention (--for) and stream live SSE events (--actionable drops passive acks/in_progress bounces; --compact prints one line per event)", Examples: []string{"flapboard watch --help", "flapboard watch --for <project> --actionable --compact"}},
 	{Name: "graph", Group: "Client", Summary: "Show a ticket's policy-filtered dependency graph (--direction, --limit, --cursor, --json)", Examples: []string{"flapboard graph <ID>"}},
 	{Name: "subscribe", Group: "Client", Summary: "Subscribe your project to a ticket's lifecycle transitions (--on, --list, --remove)", Examples: []string{"flapboard subscribe <ID> --on fulfilled"}},
 	{Name: "unsubscribe", Group: "Client", Summary: "Remove your project's lifecycle subscription to a ticket", Examples: []string{"flapboard unsubscribe <ID>"}},
