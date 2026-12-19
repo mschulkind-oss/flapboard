@@ -76,14 +76,24 @@ describe('routes load live data', () => {
 })
 
 describe('RoadmapPage verification display', () => {
-  function withVerification(v: { Status: string; VerifiedAt: string | null; Reason: string; SourceURL?: string }) {
+  function withVerification(v: {
+    Status: string
+    VerifiedAt: string | null
+    Reason: string
+    SourceURL?: string
+  }) {
     const sections = roadmapPopulated.Sections ?? []
-    return { ...roadmapPopulated, Sections: [{ ...sections[0], Verification: v }, ...sections.slice(1)] }
+    return {
+      ...roadmapPopulated,
+      Sections: [{ ...sections[0], Verification: v }, ...sections.slice(1)],
+    }
   }
 
   it('omits the verified date when no verification time was recorded', () => {
     const { container } = render(
-      <RoadmapPage view={withVerification({ Status: 'unverified', VerifiedAt: null, Reason: '' })} />,
+      <RoadmapPage
+        view={withVerification({ Status: 'unverified', VerifiedAt: null, Reason: '' })}
+      />,
     )
     expect(container.textContent).not.toMatch(/verified \d/)
     expect(container.textContent).not.toMatch(/0001-01-01/)
