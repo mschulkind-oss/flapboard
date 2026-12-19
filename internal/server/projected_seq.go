@@ -77,6 +77,11 @@ func (s *Server) projectedBootID() string {
 	return s.projBootID
 }
 
+// failClosedEpoch is the opaque cursor epoch every catalog-error path reports (D12) in place of the raw
+// hub epoch, which an audience caller must never see while the catalog cannot be read. It pairs with
+// head_seq 0 on SSE resync frames and /v1/health, and /v1/attention returns it with empty items.
+const failClosedEpoch = "catalog-unavailable"
+
 // projectedAttemptHook is a test seam: when set, projectedEventLog runs it once per attempt right after
 // reading the hub epoch, so a test can move the epoch and force the retry loop to exhaust. Nil in production.
 var projectedAttemptHook func()
@@ -243,8 +248,8 @@ func (s *Server) streamProjectedEvents(w http.ResponseWriter, r *http.Request, f
 	if log.LoadErr || log.NotProjected {
 		// The catalog failed or the caller left audience mode mid-request: close so the client reconnects.
 		writeSSEHeaders(w)
-		if log.LoadErr && hasSince && ((sinceEpoch != "" && sinceEpoch != log.BaseEpoch) || sinceSeq > 0) {
-			writeSSEResync(w, log.BaseEpoch, 0)
+		if log.LoadErr && hasSince && ((sinceEpoch != "" && sinceEpoch != failClosedEpoch) || sinceSeq > 0) {
+			writeSSEResync(w, failClosedEpoch, 0)
 		}
 		flusher.Flush()
 		return

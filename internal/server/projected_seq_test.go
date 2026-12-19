@@ -639,8 +639,8 @@ func TestAttentionCatalogLoadErrFailsClosed(t *testing.T) {
 	if items, _ := m["items"].([]any); len(items) != 0 {
 		t.Fatalf("attention items with catalog unreadable: %s", body)
 	}
-	if m["epoch"] != h.Epoch() {
-		t.Fatalf("attention epoch=%v with catalog unreadable, want base %q", m["epoch"], h.Epoch())
+	if m["epoch"] != failClosedEpoch {
+		t.Fatalf("attention epoch=%v with catalog unreadable, want fail-closed %q", m["epoch"], failClosedEpoch)
 	}
 }
 
@@ -817,7 +817,7 @@ func TestAnonymousHealthProjectsOnAudienceHub(t *testing.T) {
 }
 
 // TestAnonymousHealthFailsClosedOnLoadErr: with the catalog unreadable, an anonymous /v1/health reports
-// head_seq 0 and the base epoch.
+// head_seq 0 and the fail-closed epoch.
 func TestAnonymousHealthFailsClosedOnLoadErr(t *testing.T) {
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
@@ -828,8 +828,8 @@ func TestAnonymousHealthFailsClosedOnLoadErr(t *testing.T) {
 			t.Fatalf("%s: GET /v1/health status=%d: %s", tc.name, code, body)
 		}
 		m := decodeJSONMap(t, body)
-		if m["status"] != "ok" || m["store_mode"] != "local" || m["head_seq"] != float64(0) || m["epoch"] != h.Epoch() {
-			t.Fatalf("%s: got %s, want ok/local, head_seq 0, base epoch %q", tc.name, body, h.Epoch())
+		if m["status"] != "ok" || m["store_mode"] != "local" || m["head_seq"] != float64(0) || m["epoch"] != failClosedEpoch {
+			t.Fatalf("%s: got %s, want ok/local, head_seq 0, fail-closed epoch %q", tc.name, body, failClosedEpoch)
 		}
 	}
 }

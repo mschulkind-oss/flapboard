@@ -1008,7 +1008,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	case log.LoadErr:
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":     "ok",
-			"epoch":      log.BaseEpoch,
+			"epoch":      failClosedEpoch,
 			"head_seq":   int64(0),
 			"store_mode": "local",
 		})
@@ -1989,7 +1989,7 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	p, bound := s.apiReadContext(r)
 	log, logErr := s.projectedEventLog(p, bound, false)
 	if log.LoadErr {
-		writeJSON(w, http.StatusOK, map[string]any{"items": []model.AttentionItem{}, "epoch": log.BaseEpoch})
+		writeJSON(w, http.StatusOK, map[string]any{"items": []model.AttentionItem{}, "epoch": failClosedEpoch})
 		return
 	}
 	curEpoch := log.BaseEpoch
@@ -2215,10 +2215,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	gate := s.buildReadGate(p, bound)
 	if gate.loadErr {
 		// Fail closed: no subscription and no live loop while the catalog cannot be read.
-		curEpoch := s.hub.Epoch()
 		writeSSEHeaders(w)
-		if hasSince && ((sinceEpoch != "" && sinceEpoch != curEpoch) || sinceSeq > 0) {
-			writeSSEResync(w, curEpoch, 0)
+		if hasSince && ((sinceEpoch != "" && sinceEpoch != failClosedEpoch) || sinceSeq > 0) {
+			writeSSEResync(w, failClosedEpoch, 0)
 		}
 		flusher.Flush()
 		return
@@ -2245,8 +2244,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	replayGate := s.buildReadGate(p, bound)
 	if replayGate.loadErr {
 		writeSSEHeaders(w)
-		if hasSince && ((sinceEpoch != "" && sinceEpoch != sub.Epoch) || sinceSeq > 0) {
-			writeSSEResync(w, sub.Epoch, 0)
+		if hasSince && ((sinceEpoch != "" && sinceEpoch != failClosedEpoch) || sinceSeq > 0) {
+			writeSSEResync(w, failClosedEpoch, 0)
 		}
 		flusher.Flush()
 		return
