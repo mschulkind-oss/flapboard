@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
-import { AppShell, Band, Badge, CmdCopy, DenseTable, EmptyState, Notice } from '../design-system'
+import { Link } from 'react-router-dom'
+import { AppShell, Band, Badge, CmdCopy, DenseTable, Notice } from '../design-system'
 import type { DenseColumn } from '../design-system'
 import { NAV_LINES } from './nav'
 import { postUIAction, useUIView } from './uiFetch'
@@ -22,6 +23,15 @@ interface GateRow {
   gate: string
   pending: number
   anchor: string
+}
+
+interface GateSection {
+  id: string
+  label: string
+  title: string
+  count: number
+  empty: string
+  body: ReactNode
 }
 
 interface SafetyRow {
@@ -127,6 +137,10 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
     }
   }
 
+  const ticketLink = (displayID: string, ticketID: string) => (
+    <Link to={`/tickets/${displayID || ticketID}`}>{displayID || ticketID}</Link>
+  )
+
   function actionButtons(opts: {
     approve: string
     reject?: string
@@ -135,17 +149,26 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
   }) {
     return (
       <span className="ds-actions">
-        <button type="button" disabled={!canAct || busy !== null} onClick={() => act(opts.approve)}>
+        <button
+          type="button"
+          disabled={!canAct || busy !== null}
+          title={canAct ? undefined : (lockedReason ?? undefined)}
+          onClick={() => act(opts.approve)}
+        >
           {opts.approveLabel}
         </button>
         {opts.reject ? (
           <button
             type="button"
             disabled={!canAct || busy !== null}
+            title={canAct ? undefined : (lockedReason ?? undefined)}
             onClick={() => act(opts.reject as string)}
           >
             {opts.rejectLabel}
           </button>
+        ) : null}
+        {!canAct && lockedReason ? (
+          <span className="outbox-disabled-reason">{lockedReason}</span>
         ) : null}
       </span>
     )
@@ -167,127 +190,111 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
     void act(`/v1/ui/outbox/${c.Ticket.id}/${c.Comment.id}/approve`, fields)
   }
 
-  return (
-    <main className="outbox-page" aria-label="Outbox">
-      <h1>Outbox</h1>
-      <p>
-        <Badge tone={view.HumanAuthenticated ? 'ok' : 'warn'}>
-          {view.HumanAuthenticated ? 'Unlocked' : 'Locked'}
-        </Badge>{' '}
-        <Badge tone={view.ReadOnly ? 'warn' : 'neutral'}>
-          {view.ReadOnly ? 'Read-only' : 'Writable'}
-        </Badge>{' '}
-        <span>{view.TotalPending} pending</span>
-      </p>
+  const lockedReason = !view.HumanAuthenticated
+    ? 'Locked: run flapboard auth browser on the host to approve.'
+    : view.ReadOnly
+      ? 'Read-only: the hub was started with --read-only.'
+      : null
 
-      {!view.HumanAuthenticated ? (
-        <Notice tone="warn">
-          <strong>Human approval locked:</strong> browser approvals need a host-signed session
-          cookie. Run the command in Session &amp; Safety on the host and open the single-use link
-          it prints.
-        </Notice>
-      ) : null}
-      {view.ReadOnly ? (
-        <Notice tone="warn">
-          <strong>Read-only mode:</strong> outbox actions are disabled because the hub was started
-          with <code>--read-only</code>.
-        </Notice>
-      ) : null}
-      {error ? <Notice tone="danger">{error}</Notice> : null}
-
-      <Band title="Session & Safety">
-        <DenseTable
-          columns={safetyColumns}
-          rows={safetyRows}
-          rowKey={(r) => r.key}
-          caption="Session and safety state"
-        />
-      </Band>
-
-      <Band title="6-Gate Summary">
-        <DenseTable
-          columns={gateColumns}
-          rows={gates}
-          rowKey={(r) => r.key}
-          caption="Gate summary"
-        />
-      </Band>
-
-      <section id="gate-pr" aria-label="PR Actions">
-        <Band title={`PR Actions (${prActions.length})`}>
-          {prActions.length === 0 ? (
-            <EmptyState title="No PR actions waiting" />
-          ) : (
-            <ul>
-              {prActions.map((p) => (
-                <li key={p.ID}>
-                  <strong>{p.Type}</strong> {p.DisplayID} {p.ExternalKey} <Badge>{p.Status}</Badge>{' '}
-                  {actionButtons({
-                    approve: `/v1/ui/outbox/pr-actions/${p.ID}/approve`,
-                    reject: `/v1/ui/outbox/pr-actions/${p.ID}/reject`,
-                    approveLabel: 'Approve PR Action',
-                    rejectLabel: 'Reject PR Action',
-                  })}
-                </li>
-              ))}
-            </ul>
-          )}
-        </Band>
-      </section>
-
-      <section id="gate-1" aria-label="Gate 1 Inbound Admit">
-        <Band title={`Gate 1 · Inbound Admit (${quarantined.length})`}>
-          {quarantined.length === 0 ? (
-            <EmptyState title="Nothing awaiting admit" />
-          ) : (
-            <ul>
-              {quarantined.map((t) => (
-                <li key={t.Ticket.id}>
-                  {t.DisplayID} {t.Ticket.title}{' '}
-                  {actionButtons({
-                    approve: `/v1/ui/outbox/tickets/${t.Ticket.id}/admit`,
-                    reject: `/v1/ui/outbox/tickets/${t.Ticket.id}/decline`,
-                    approveLabel: 'Admit to Triage',
-                    rejectLabel: 'Decline',
-                  })}
-                </li>
-              ))}
-            </ul>
-          )}
-        </Band>
-      </section>
-
-      <section id="gate-3" aria-label="Gate 3 Build Approval">
-        <Band title={`Gate 3 · Build Approval (${build.length})`}>
-          {build.length === 0 ? (
-            <EmptyState title="Nothing awaiting build approval" />
-          ) : (
-            <ul>
-              {build.map((t) => (
-                <li key={t.Ticket.id}>
-                  {t.DisplayID} {t.Ticket.title}{' '}
-                  {actionButtons({
-                    approve: `/v1/ui/outbox/tickets/${t.Ticket.id}/approve-build`,
-                    reject: `/v1/ui/outbox/tickets/${t.Ticket.id}/decline-build`,
-                    approveLabel: 'Approve Build',
-                    rejectLabel: 'Decline',
-                  })}
-                </li>
-              ))}
-            </ul>
-          )}
-        </Band>
-      </section>
-
-      <section id="gate-5" aria-label="Gate 5/6 Outbound Replies and Issue Close">
-        <Band title={`Gate 5/6 · Outbound Replies & Issue Close (${items.length + skip.length})`}>
-          {items.length === 0 && skip.length === 0 ? (
-            <EmptyState title="No outbound replies waiting" />
+  const sections: GateSection[] = [
+    {
+      id: 'gate-pr',
+      label: 'PR Actions',
+      title: `PR Actions (${prActions.length})`,
+      count: prActions.length,
+      empty: 'No PR actions waiting',
+      body: (
+        <>
+          <p className="outbox-effect">
+            Reject cancels the staged PR action; nothing is sent to GitHub.
+          </p>
+          <ul>
+            {prActions.map((p) => (
+              <li key={p.ID}>
+                <strong>{p.Type}</strong> {p.DisplayID} {p.ExternalKey} <Badge>{p.Status}</Badge>{' '}
+                {actionButtons({
+                  approve: `/v1/ui/outbox/pr-actions/${p.ID}/approve`,
+                  reject: `/v1/ui/outbox/pr-actions/${p.ID}/reject`,
+                  approveLabel: 'Approve PR Action',
+                  rejectLabel: 'Reject',
+                })}
+              </li>
+            ))}
+          </ul>
+        </>
+      ),
+    },
+    {
+      id: 'gate-1',
+      label: 'Gate 1 Inbound Admit',
+      title: `Gate 1 · Inbound Admit (${quarantined.length})`,
+      count: quarantined.length,
+      empty: 'Nothing awaiting admit',
+      body: (
+        <>
+          <p className="outbox-effect">
+            Decline marks the quarantined ticket declined without admitting it to triage.
+          </p>
+          <ul>
+            {quarantined.map((t) => (
+              <li key={t.Ticket.id}>
+                {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}{' '}
+                {actionButtons({
+                  approve: `/v1/ui/outbox/tickets/${t.Ticket.id}/admit`,
+                  reject: `/v1/ui/outbox/tickets/${t.Ticket.id}/decline`,
+                  approveLabel: 'Admit to Triage',
+                  rejectLabel: 'Decline',
+                })}
+              </li>
+            ))}
+          </ul>
+        </>
+      ),
+    },
+    {
+      id: 'gate-3',
+      label: 'Gate 3 Build Approval',
+      title: `Gate 3 · Build Approval (${build.length})`,
+      count: build.length,
+      empty: 'Nothing awaiting build approval',
+      body: (
+        <>
+          <p className="outbox-effect">
+            Decline marks the ticket declined without authorizing build work.
+          </p>
+          <ul>
+            {build.map((t) => (
+              <li key={t.Ticket.id}>
+                {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}{' '}
+                {actionButtons({
+                  approve: `/v1/ui/outbox/tickets/${t.Ticket.id}/approve-build`,
+                  reject: `/v1/ui/outbox/tickets/${t.Ticket.id}/decline-build`,
+                  approveLabel: 'Approve Build',
+                  rejectLabel: 'Decline',
+                })}
+              </li>
+            ))}
+          </ul>
+        </>
+      ),
+    },
+    {
+      id: 'gate-5',
+      label: 'Gate 5/6 Outbound Replies and Issue Close',
+      title: `Gate 5/6 · Outbound Replies & Issue Close (${items.length + skip.length})`,
+      count: items.length + skip.length,
+      empty: 'No outbound replies waiting',
+      body: (
+        <>
+          {items.length > 0 ? (
+            <p className="outbox-effect">
+              Reject converts the reply to an internal note; nothing is posted.
+            </p>
           ) : null}
           <ul>
             {items.map((c) => (
               <li key={c.Comment.id}>
-                {c.DisplayID} · {c.Comment.author}: {c.Comment.body}{' '}
+                {ticketLink(c.DisplayID, c.Ticket.id)} · {c.Comment.author}: {c.Comment.body}{' '}
                 {c.IsFailed ? <Badge tone="danger">failed</Badge> : null}{' '}
                 {actionButtons({
                   approve: `/v1/ui/outbox/${c.Ticket.id}/${c.Comment.id}/approve`,
@@ -296,7 +303,7 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
                     c.CanCloseIssue && c.Comment.close_issue
                       ? 'Approve, Post & Close Issue'
                       : 'Approve & Post',
-                  rejectLabel: 'Reject (Convert to Internal)',
+                  rejectLabel: 'Reject',
                 })}
                 <form
                   aria-label={`Edit and post ${c.DisplayID}`}
@@ -329,7 +336,7 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
             ))}
             {skip.map((t) => (
               <li key={t.Ticket.id}>
-                {t.DisplayID} {t.Ticket.title}{' '}
+                {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}{' '}
                 {actionButtons({
                   approve: `/v1/ui/outbox/tickets/${t.Ticket.id}/skip`,
                   approveLabel: 'Skip Outbox',
@@ -337,53 +344,138 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
               </li>
             ))}
           </ul>
-        </Band>
-      </section>
+        </>
+      ),
+    },
+    {
+      id: 'gate-bridge',
+      label: 'Bridge Outbox',
+      title: `Bridge Outbox (${bridge.length})`,
+      count: bridge.length,
+      empty: 'No bridge payloads held',
+      body: (
+        <>
+          <p className="outbox-effect">
+            Reject discards the staged bridge payload; nothing is synced.
+          </p>
+          <ul>
+            {bridge.map((b) => (
+              <li key={b.Item.id}>
+                {b.Item.bridge} · {b.Item.direction} · {b.TicketCount} tickets{' '}
+                {actionButtons({
+                  approve: `/v1/ui/outbox/bridge/${b.Item.id}/approve`,
+                  reject: `/v1/ui/outbox/bridge/${b.Item.id}/reject`,
+                  approveLabel: 'Approve',
+                  rejectLabel: 'Reject',
+                })}
+              </li>
+            ))}
+          </ul>
+        </>
+      ),
+    },
+    {
+      id: 'gate-policy',
+      label: 'Policy Change Proposals',
+      title: `Policy Change Proposals (${proposals.length})`,
+      count: proposals.length,
+      empty: 'No policy proposals',
+      body: (
+        <>
+          <p className="outbox-effect">
+            Reject closes the proposal without changing active policy.
+          </p>
+          <ul>
+            {proposals.map((p) => (
+              <li key={p.Proposal.id}>
+                {p.Proposal.title} · proposed by {p.Proposal.proposed_by}{' '}
+                {actionButtons({
+                  approve: `/v1/ui/outbox/proposals/${p.Proposal.id}/approve`,
+                  reject: `/v1/ui/outbox/proposals/${p.Proposal.id}/reject`,
+                  approveLabel: 'Approve Proposal',
+                  rejectLabel: 'Reject',
+                })}
+              </li>
+            ))}
+          </ul>
+        </>
+      ),
+    },
+  ]
+  // Pending bands first, then the empty gates as one-line rows, then Session & Safety and the summary.
+  const pendingFirst = [
+    ...sections.filter((s) => s.count > 0),
+    ...sections.filter((s) => s.count === 0),
+  ]
+  const compactSafety = view.HumanAuthenticated && !view.ReadOnly
 
-      <section id="gate-bridge" aria-label="Bridge Outbox">
-        <Band title={`Bridge Outbox (${bridge.length})`}>
-          {bridge.length === 0 ? (
-            <EmptyState title="No bridge payloads held" />
-          ) : (
-            <ul>
-              {bridge.map((b) => (
-                <li key={b.Item.id}>
-                  {b.Item.bridge} · {b.Item.direction} · {b.TicketCount} tickets{' '}
-                  {actionButtons({
-                    approve: `/v1/ui/outbox/bridge/${b.Item.id}/approve`,
-                    reject: `/v1/ui/outbox/bridge/${b.Item.id}/reject`,
-                    approveLabel: 'Approve',
-                    rejectLabel: 'Reject',
-                  })}
-                </li>
-              ))}
-            </ul>
-          )}
-        </Band>
-      </section>
+  return (
+    <div className="ds-page" aria-label="Outbox">
+      <h1>Outbox</h1>
+      <p>
+        <Badge tone={view.HumanAuthenticated ? 'ok' : 'warn'}>
+          {view.HumanAuthenticated ? 'Unlocked' : 'Locked'}
+        </Badge>{' '}
+        <Badge tone={view.ReadOnly ? 'warn' : 'neutral'}>
+          {view.ReadOnly ? 'Read-only' : 'Writable'}
+        </Badge>{' '}
+        <span>{view.TotalPending} pending</span>
+      </p>
 
-      <section id="gate-policy" aria-label="Policy Change Proposals">
-        <Band title={`Policy Change Proposals (${proposals.length})`}>
-          {proposals.length === 0 ? (
-            <EmptyState title="No policy proposals" />
-          ) : (
-            <ul>
-              {proposals.map((p) => (
-                <li key={p.Proposal.id}>
-                  {p.Proposal.title} · proposed by {p.Proposal.proposed_by}{' '}
-                  {actionButtons({
-                    approve: `/v1/ui/outbox/proposals/${p.Proposal.id}/approve`,
-                    reject: `/v1/ui/outbox/proposals/${p.Proposal.id}/reject`,
-                    approveLabel: 'Approve Proposal',
-                    rejectLabel: 'Reject Proposal',
-                  })}
-                </li>
-              ))}
-            </ul>
-          )}
+      {!view.HumanAuthenticated ? (
+        <Notice tone="warn">
+          <strong>Human approval locked:</strong> browser approvals need a host-signed session
+          cookie. Run this on the host, then open the single-use link it prints:{' '}
+          <CmdCopy command={AUTH_COMMAND} />
+        </Notice>
+      ) : null}
+      {view.ReadOnly ? (
+        <Notice tone="warn">
+          <strong>Read-only mode:</strong> outbox actions are disabled because the hub was started
+          with <code>--read-only</code>.
+        </Notice>
+      ) : null}
+      {error ? <Notice tone="danger">{error}</Notice> : null}
+
+      {pendingFirst.map((s) =>
+        s.count > 0 ? (
+          <section key={s.id} id={s.id} aria-label={s.label}>
+            <Band title={s.title}>{s.body}</Band>
+          </section>
+        ) : (
+          <section key={s.id} id={s.id} aria-label={s.label} className="outbox-gate-empty">
+            <p>
+              <strong>{s.label}</strong> <span>{s.empty}</span>
+            </p>
+          </section>
+        ),
+      )}
+
+      {compactSafety ? (
+        <p className="outbox-safety-strip" aria-label="Session and safety strip">
+          <strong>Session &amp; Safety:</strong> <Badge tone="ok">Unlocked</Badge>{' '}
+          <Badge tone="neutral">Writable</Badge> hub accepts outbox actions from this session.
+        </p>
+      ) : (
+        <Band title="Session & Safety">
+          <DenseTable
+            columns={safetyColumns}
+            rows={safetyRows}
+            rowKey={(r) => r.key}
+            caption="Session and safety state"
+          />
         </Band>
-      </section>
-    </main>
+      )}
+
+      <Band title="6-Gate Summary">
+        <DenseTable
+          columns={gateColumns}
+          rows={gates}
+          rowKey={(r) => r.key}
+          caption="Gate summary"
+        />
+      </Band>
+    </div>
   )
 }
 
