@@ -2,8 +2,13 @@ import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import SidingsPage, { starterCommand } from './SidingsPage'
-import { SIDINGS_VIEW, row, ticket } from './boardFixtures'
+import SidingsPage, {
+  EMPTY_STATE_COMMAND,
+  SidingsContent,
+  repoCommand,
+  starterCommand,
+} from './SidingsPage'
+import { SIDINGS_VIEW, SIDINGS_VIEW_EMPTY, row, ticket } from './boardFixtures'
 
 class FakeES {
   static instances: FakeES[] = []
@@ -121,6 +126,49 @@ describe('SidingsPage', () => {
 
   it('builds a copyable starter command for a siding', () => {
     expect(starterCommand('vendor-kit')).toContain('flapboard file --siding vendor-kit')
+  })
+
+  it('offers a copyable file --siding command in the empty state, not adopt', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    render(
+      <MemoryRouter>
+        <SidingsContent
+          view={SIDINGS_VIEW_EMPTY}
+          live="LIVE"
+          filters={{ q: '', source: '', status: '' }}
+          onFiltersChange={() => {}}
+        />
+      </MemoryRouter>,
+    )
+    expect(screen.getByText('No sidings yet')).toBeInTheDocument()
+    expect(screen.getByText(/creates it, and it then appears here/)).toBeInTheDocument()
+    expect(screen.queryByText(/flapboard adopt/)).not.toBeInTheDocument()
+    expect(EMPTY_STATE_COMMAND).toBe(
+      'flapboard file --siding SIDING --kind idea --title "<what you need>"',
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    })
+    expect(writeText).toHaveBeenCalledWith(EMPTY_STATE_COMMAND)
+  })
+
+  it('offers a copyable projects update --repo command for a siding missing its repo', () => {
+    render(
+      <MemoryRouter>
+        <SidingsContent
+          view={SIDINGS_VIEW}
+          live="LIVE"
+          filters={{ q: '', source: '', status: '' }}
+          onFiltersChange={() => {}}
+        />
+      </MemoryRouter>,
+    )
+    expect(screen.getByText(/Missing a repo: partner-api/)).toBeInTheDocument()
+    expect(screen.getByText(repoCommand('partner-api'))).toBeInTheDocument()
+    expect(repoCommand('partner-api')).toBe(
+      'flapboard projects update partner-api --repo OWNER/NAME',
+    )
   })
 
   it('renders inside the themed AppShell and links each ticket title to its ticket', async () => {

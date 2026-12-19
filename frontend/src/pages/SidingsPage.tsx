@@ -31,6 +31,18 @@ export function starterCommand(slug: string): string {
   return `flapboard file --siding ${slug} --kind idea --title "<what you need>"`
 }
 
+/** Command that records the upstream repo for a siding; host-only. Replace OWNER/NAME before running. */
+export function repoCommand(slug: string): string {
+  return `flapboard projects update ${slug} --repo OWNER/NAME`
+}
+
+/**
+ * Command for the empty state; host-only. Filing the first ticket with --siding creates the
+ * siding (an external board), so it appears on /sidings. Replace SIDING with the slug first.
+ */
+export const EMPTY_STATE_COMMAND =
+  'flapboard file --siding SIDING --kind idea --title "<what you need>"'
+
 /** Link to a ticket from a board or sidings row, by its display ID (or canonical ID). */
 function ticketLink(row: BoardRow) {
   return <Link to={`/tickets/${row.DisplayID || row.Ticket.id}`}>{row.Ticket.title}</Link>
@@ -127,7 +139,13 @@ export function SidingsContent({ view, live, filters, onFiltersChange }: Sidings
       </Disclosure>
 
       {missing.length > 0 && (
-        <Notice tone="warn">Missing a repo: {missing.map((m) => m.slug).join(', ')}</Notice>
+        <Notice tone="warn">
+          Missing a repo: {missing.map((m) => m.slug).join(', ')}. Replace OWNER/NAME with the
+          GitHub repo, then run:{' '}
+          {missing.map((m) => (
+            <CmdCopy key={m.slug} command={repoCommand(m.slug)} />
+          ))}
+        </Notice>
       )}
 
       <form
@@ -180,7 +198,10 @@ export function SidingsContent({ view, live, filters, onFiltersChange }: Sidings
 
       <Band title="Sidings">
         {sources.length === 0 ? (
-          <EmptyState title="No sidings yet">Adopt a siding to see it here.</EmptyState>
+          <EmptyState title="No sidings yet">
+            Filing the first ticket for a siding creates it, and it then appears here. Replace
+            SIDING with the siding&apos;s slug, then run: <CmdCopy command={EMPTY_STATE_COMMAND} />
+          </EmptyState>
         ) : (
           <DenseTable
             columns={SOURCE_COLUMNS}
