@@ -277,8 +277,18 @@ func (s *Server) streamProjectedEvents(w http.ResponseWriter, r *http.Request, f
 	if resyncRequired {
 		writeSSEResync(w, streamEpoch, log.VisibleHead)
 	}
-	for _, ev := range replay {
-		out := log.Gate.sanitizeEvent(ev)
+	for i, ev := range replay {
+		if s.sseBeforeReplayEvent != nil {
+			s.sseBeforeReplayEvent(i)
+		}
+		// Re-check visibility for every replayed event. A withdrawal, opt-out, or verification change bumps
+		// the projected epoch, so the stream closes here instead of sending events its first gate admitted.
+		now, err := s.projectedEventLog(p, bound, false)
+		if err != nil || now.LoadErr || now.NotProjected || now.Epoch != streamEpoch || !s.eventReadable(now.Gate, ev) {
+			flusher.Flush()
+			return
+		}
+		out := now.Gate.sanitizeEvent(ev)
 		if !typeRequested(requestedTypes, ev, out) {
 			continue
 		}

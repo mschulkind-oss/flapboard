@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -533,6 +534,9 @@ type MaterializeRoadmapInput struct {
 	RepoKey  string
 	Actor    string
 	Watchers []string
+	// Authorized, when set, is the entry the caller authorized. Materialization refuses with
+	// ErrRoadmapEntryChanged unless the key still resolves to exactly this entry under roadmapMu.
+	Authorized *model.RoadmapEntry
 }
 
 // MaterializeRoadmapEntry atomically creates a kind:roadmap ticket bound to source_ref on first interaction,
@@ -561,6 +565,10 @@ func (h *Hub) MaterializeRoadmapEntry(in MaterializeRoadmapInput) (model.Ticket,
 	entry, err := h.index.GetRoadmapEntry(project, repoKey)
 	if err != nil {
 		return model.Ticket{}, false, err
+	}
+
+	if in.Authorized != nil && !reflect.DeepEqual(*in.Authorized, entry) {
+		return model.Ticket{}, false, ErrRoadmapEntryChanged
 	}
 
 	if tk, ok := h.findMaterializedRoadmapTicket(project, repoKey); ok {
@@ -1067,6 +1075,10 @@ func (h *Hub) PublishCharter(project string, in PublishCharterInput) (model.Char
 
 // ErrRoadmapSourceMismatch refuses a sync whose source_repo is not the effective roadmap source.
 var ErrRoadmapSourceMismatch = errors.New("roadmap_source_mismatch")
+
+// ErrRoadmapEntryChanged is returned when a materialization bound to an authorized entry finds the key
+// replaced (by a sync, or an opt-out's snapshot change) before the ticket is created.
+var ErrRoadmapEntryChanged = errors.New("roadmap_entry_changed")
 
 // ErrAudienceInvalid refuses a publish to an audience whose configuration is malformed.
 var ErrAudienceInvalid = errors.New("audience_invalid")

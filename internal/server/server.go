@@ -92,6 +92,9 @@ type Server struct {
 	// sseBeforeReplayEvent is a test seam: when set, handleEvents calls it with the index of each
 	// replayed event before that event's read gate is rebuilt.
 	sseBeforeReplayEvent func(i int)
+	// roadmapMaterializeHook is a test seam: when set, handleMaterializeRoadmap calls it after authorizing
+	// the entry and before materialization, so tests can interleave a sync or opt-out. Nil in production.
+	roadmapMaterializeHook func()
 	// sseBeforeLiveGate is a test seam: called for each live event before its gate is rebuilt.
 	sseBeforeLiveGate func()
 }

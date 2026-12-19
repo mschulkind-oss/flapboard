@@ -448,8 +448,17 @@ func (s *Server) handleMaterializeRoadmap(w http.ResponseWriter, r *http.Request
 	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketFile, policy.Resource{Project: slug}); !ok {
 		return
 	}
-	t, created, err := s.hub.MaterializeRoadmapEntry(hub.MaterializeRoadmapInput{Project: slug, RepoKey: repoKey, Actor: actor})
+	view := g.roadmapViewFor(slug)
+	if s.roadmapMaterializeHook != nil {
+		s.roadmapMaterializeHook()
+	}
+	// Bind materialization to the entry authorized above: a sync that replaced the key in between refuses.
+	t, created, err := s.hub.MaterializeRoadmapEntry(hub.MaterializeRoadmapInput{Project: slug, RepoKey: repoKey, Actor: actor, Authorized: &entry})
 	if err != nil {
+		if errors.Is(err, hub.ErrRoadmapEntryChanged) {
+			writeError(w, http.StatusConflict, "roadmap_entry_changed", "roadmap entry changed since it was authorized; retry")
+			return
+		}
 		writeSyncError(w, err)
 		return
 	}
@@ -457,15 +466,25 @@ func (s *Server) handleMaterializeRoadmap(w http.ResponseWriter, r *http.Request
 	if created {
 		status = http.StatusCreated
 	}
-	if g.roadmapViewFor(slug).kind == viewAudience {
-		// Reuse the request's initial read gate so authorization and projection always select the same view.
-		if !g.allowsTicket(t) {
+	// Authorize the returned content on a fresh gate. The request gate's cached publication state and
+	// verification decision are not reused, so an opt-out or view change after authorization refuses.
+	fresh := s.newReadGateForRequest(r)
+	if fresh.loadErr || fresh.roadmapViewFor(slug).kind != view.kind {
+		writeNotFoundItem(w)
+		return
+	}
+	if view.kind == viewAudience {
+		if !fresh.allowsTicket(t) {
 			writeNotFoundItem(w)
 			return
 		}
-		t = g.sanitizeTicket(t)
+		t = fresh.sanitizeTicket(t)
 	} else {
-		t = g.redactRequest(t)
+		if vis, _ := s.hub.ResolveTicketVisibility(t); model.NormalizeVisibility(vis) == model.VisibilityPublic && fresh.publicRoadmapWithdrawn(slug) {
+			writeNotFoundItem(w)
+			return
+		}
+		t = fresh.redactRequest(t)
 	}
 	writeJSON(w, status, map[string]any{"ticket": t, "created": created})
 }
