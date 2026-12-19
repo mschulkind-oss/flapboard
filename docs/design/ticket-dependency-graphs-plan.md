@@ -785,7 +785,7 @@ Fences list exact repository-relative files, including planned new files, not di
   - **c1:** No existing `flapboard roadmap` invocation changes meaning.
   - **c2:** The guide documents every workflow, and the rollback procedure, that `tg-5` through `tg-5g` ship.
 
-### Task tg-6-1: Add public_roadmap sharing model types and extract pure ParseRoadmapMarkdown
+### Task tg-6a: Add public_roadmap sharing model types and extract pure ParseRoadmapMarkdown
 
 - **After:** tg-5g
 - **Seat:** build
@@ -812,9 +812,9 @@ Fences list exact repository-relative files, including planned new files, not di
   - **c1:** `SharingPublicRoadmap` helpers fail closed on nil/opt-out/traversal (`public_roadmap.path` and `docs.roadmap`), and additive `RoadmapSnapshot`/`RoadmapVerificationRecord` fields round-trip cleanly with `omitempty`.
   - **c2:** `model.ParseRoadmapMarkdown` performs zero filesystem access and preserves exact CLI roadmap parsing parity (`go test -race ./internal/model ./internal/cli -run 'Roadmap|Sharing|PublicRoadmap'`).
 
-### Task tg-6-2: Add unauthenticated GitHub Contents API PublicRoadmapFetcher and Hub wiring
+### Task tg-6c: Add unauthenticated GitHub Contents API PublicRoadmapFetcher and Hub wiring
 
-- **After:** tg-6-1
+- **After:** tg-6a
 - **Seat:** build
 - **Waits on questions:** none
 - **Scope (Part 2 of 5 of D11 retrieval):** Implement the injectable unauthenticated `PublicRoadmapFetcher` / `HTTPPublicRoadmapFetcher` and wire the fetcher, per-project singleflight map, and in-memory ETag cache onto `Hub`. Do not modify `internal/hub/roadmap.go`, `internal/sync`, `internal/server`, or `internal/cli`.
@@ -832,9 +832,9 @@ Fences list exact repository-relative files, including planned new files, not di
   - **c1:** `HTTPPublicRoadmapFetcher` sends zero credentials, enforces same-host redirects and 1 MiB decoded cap, rejects `304` without `If-None-Match`, and sanitizes all failure categories without leaking raw bodies.
   - **c2:** Synthetic `httptest.Server` tests in `internal/hub/public_roadmap_test.go` pass under `go test -race ./internal/hub -run 'TestHTTPPublicRoadmapFetcher'`.
 
-### Task tg-6-3: Add snapshot provenance, verification binding, and PublicRoadmapState read predicate
+### Task tg-6d: Add snapshot provenance, verification binding, and PublicRoadmapState read predicate
 
-- **After:** tg-6-2
+- **After:** tg-6c
 - **Seat:** build
 - **Waits on questions:** none
 - **Scope (Part 3 of 5 of D11 retrieval):** Wire `publicRetrieved` provenance in `SyncRoadmap`, source/hash binding in `RecordRoadmapVerification`, additive fields in `AudienceVersionListing`, and the fail-closed `PublicRoadmapState`/`SourceVerification`/`PublicRoadmapRetrieveEnabled` helpers in `internal/hub`. Do not implement `RetrievePublicRoadmap` or modify `internal/sync`, `internal/server`, or `internal/cli` here.
@@ -859,9 +859,9 @@ Fences list exact repository-relative files, including planned new files, not di
   - **c1:** `PublicRoadmapState` binds `Verified` to the exact current snapshot hash and configured `(source, path, ref)` tuple, marks `Withdrawn` on opt-out/unverified/drift/failure/unreadable record, and keeps legacy non-opted-in projects unaffected.
   - **c2:** `RecordRoadmapVerification` and `SyncRoadmap` provenance tests pass under `go test -race ./internal/hub -run 'Roadmap|PublicRoadmap'`.
 
-### Task tg-6-4: Implement Hub.RetrievePublicRoadmap state machine, singleflight, and 304 race handling
+### Task tg-6e: Implement Hub.RetrievePublicRoadmap state machine, singleflight, and 304 race handling
 
-- **After:** tg-6-3
+- **After:** tg-6d
 - **Seat:** build
 - **Waits on questions:** none
 - **Scope (Part 4 of 5 of D11 retrieval):** Implement `(*Hub).RetrievePublicRoadmap` with per-project singleflight, snapshot-bound `If-None-Match`, exhaustive 7-branch `304` race re-check under `h.roadmapMu`, and `200 OK`/failure persistence, plus synthetic upstream end-to-end tests. Do not modify `internal/sync`, `internal/server`, or `internal/cli`.
@@ -896,9 +896,9 @@ Fences list exact repository-relative files, including planned new files, not di
   - **c1:** `RetrievePublicRoadmap` runs only when `public_roadmap.enabled && public_roadmap.retrieve`, coalesces concurrent triggers via singleflight, binds `If-None-Match` and `304` verification to exact current snapshot hash and `(source, path, ref)`, handles all 7 `304` race branches in order, and keeps linked private files and overlays separate.
   - **c2:** Synthetic upstream end-to-end tests pass under `go test -race ./internal/hub -run 'TestRetrievePublicRoadmap'`.
 
-### Task tg-6-5: Wire public roadmap retrieval into GitHub Syncer SyncProject and runDue
+### Task tg-6f: Wire public roadmap retrieval into GitHub Syncer SyncProject and runDue
 
-- **After:** tg-6-4
+- **After:** tg-6e
 - **Seat:** build
 - **Waits on questions:** none
 - **Scope (Part 5 of 5 of D11 retrieval):** Reuse `internal/sync/github`'s existing per-project `Syncer.SyncProject` and `Syncer.runDue` cadence (`st.mu`, `st.nextAt`, `st.quiet`, `adaptiveInterval`) to call `s.Hub.RetrievePublicRoadmap` for opted-in projects with zero new scheduler or duplicate polling.
@@ -914,7 +914,7 @@ Fences list exact repository-relative files, including planned new files, not di
 
 ### Task tg-6b: Enforce public-roadmap withdrawal on reads/events and add `--retrieve` CLI and sharing guide
 
-- **After:** tg-6-5
+- **After:** tg-6f
 - **Seat:** build
 - **Waits on questions:** none
 - **Scope (Part 2 of 2 — server enforcement/API, Web verification display, CLI `--retrieve`, and sharing guide):** Wire `tg-6`'s `Hub.PublicRoadmapState`, `Hub.SourceVerification`, and `Hub.RetrievePublicRoadmap` into `internal/server`, add `flapboard roadmap sync --retrieve` and verification display in `internal/cli/roadmap.go`, and document enablement, verification failures, opt-out withdrawal, and rollback in `docs/reference/roadmap-sharing.md`.
