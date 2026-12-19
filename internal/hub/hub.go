@@ -342,6 +342,8 @@ type Hub struct {
 	publicRoadmapMu      sync.Mutex
 	publicRoadmapFetcher PublicRoadmapFetcher
 	publicRoadmapCache   map[string]publicRoadmapCacheEntry
+	// publicRoadmapFlights coalesces concurrent RetrievePublicRoadmap calls per project.
+	publicRoadmapFlights map[string]*publicRoadmapFlight
 }
 
 // SetCommentPublisher configures the outbound external comment publisher (e.g. GitHub `gh`).

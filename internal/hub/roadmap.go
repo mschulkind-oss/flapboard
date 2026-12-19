@@ -254,6 +254,14 @@ func (h *Hub) SyncRoadmap(project string, snap model.RoadmapSnapshot) (SyncRoadm
 // syncRoadmap is SyncRoadmap with the public-retrieval provenance supplied by the caller. Only the
 // hub's own retrieval path may pass publicRetrieved=true.
 func (h *Hub) syncRoadmap(project string, snap model.RoadmapSnapshot, publicRetrieved bool) (SyncRoadmapResult, error) {
+	h.roadmapMu.Lock()
+	defer h.roadmapMu.Unlock()
+	return h.syncRoadmapLocked(project, snap, publicRetrieved)
+}
+
+// syncRoadmapLocked is syncRoadmap for callers that already hold h.roadmapMu, so they can commit
+// verification metadata in the same critical section as the snapshot write.
+func (h *Hub) syncRoadmapLocked(project string, snap model.RoadmapSnapshot, publicRetrieved bool) (SyncRoadmapResult, error) {
 	proj, err := h.store.GetProject(project)
 	if err != nil {
 		return SyncRoadmapResult{}, err
@@ -300,10 +308,7 @@ func (h *Hub) syncRoadmap(project string, snap model.RoadmapSnapshot, publicRetr
 		return SyncRoadmapResult{}, store.ErrSnapshotTooLarge
 	}
 
-	// Serialize the no-op check and diff against snapshot writes and materialization.
-	h.roadmapMu.Lock()
-	defer h.roadmapMu.Unlock()
-
+	// The caller holds h.roadmapMu: the no-op check and diff are serialized with snapshot writes and materialization.
 	if err := h.recoverRoadmapSync(project); err != nil {
 		return SyncRoadmapResult{}, err
 	}

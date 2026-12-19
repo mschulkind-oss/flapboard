@@ -1,18 +1,28 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
 // publicRoadmapContentsJSON builds a GitHub Contents API file response body.
@@ -491,5 +501,973 @@ func TestHTTPPublicRoadmapFetcherNeverUsesProxyCredentials(t *testing.T) {
 	}
 	if tr, ok := f.httpClient().Transport.(*http.Transport); !ok || tr.Proxy != nil {
 		t.Error("default fetcher transport must have Proxy disabled")
+	}
+}
+
+// fakeUpstream is a synthetic public source. Each call is recorded and answered by respond, which
+// receives the 1-based call number.
+type fakeUpstream struct {
+	mu      sync.Mutex
+	calls   []PublicRoadmapFetchRequest
+	respond func(n int) (PublicRoadmapFetchResult, error)
+}
+
+func (f *fakeUpstream) Fetch(_ context.Context, req PublicRoadmapFetchRequest) (PublicRoadmapFetchResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, req)
+	n := len(f.calls)
+	f.mu.Unlock()
+	return f.respond(n)
+}
+
+func (f *fakeUpstream) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func (f *fakeUpstream) request(i int) PublicRoadmapFetchRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[i]
+}
+
+const publicRoadmapDoc = "# Roadmap\n\n## Now\n\n- Alpha: first item.\n"
+
+func ok200(etag string) PublicRoadmapFetchResult {
+	return PublicRoadmapFetchResult{Content: []byte(publicRoadmapDoc), Revision: "rev-" + etag, ETag: etag, SourceURL: "https://github.com/acme/beta/blob/main/docs/roadmap.md"}
+}
+
+func retrieveHub(t *testing.T, sharing string, up *fakeUpstream) (*Hub, *store.MarkdownStore) {
+	t.Helper()
+	h, st, _ := newTestRoadmapHub(t)
+	writeProjectSharing(t, st, "beta", sharing)
+	h.SetPublicRoadmapFetcher(up)
+	return h, st
+}
+
+// TestRetrievePublicRoadmapDisabledNoFetch: without enabled and retrieve there is no upstream call
+// and no disk write.
+func TestRetrievePublicRoadmapDisabledNoFetch(t *testing.T) {
+	up := &fakeUpstream{respond: func(int) (PublicRoadmapFetchResult, error) { return ok200(`"v1"`), nil }}
+	h, st := retrieveHub(t, publicRoadmapSharing(false, ""), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); !errors.Is(err, ErrPublicRoadmapNotEnabled) {
+		t.Fatalf("err = %v, want ErrPublicRoadmapNotEnabled", err)
+	}
+	if up.count() != 0 {
+		t.Fatalf("upstream calls = %d, want 0", up.count())
+	}
+	if _, err := st.LoadRoadmapSnapshot("beta"); err == nil {
+		t.Fatal("roadmap snapshot written while retrieval disabled")
+	}
+}
+
+// TestRetrievePublicRoadmapSuccessThenNotModified: a 200 records a verified, bound, public snapshot
+// and caches the ETag; the next call sends If-None-Match and a 304 refreshes verified_at only.
+func TestRetrievePublicRoadmapSuccessThenNotModified(t *testing.T) {
+	up := &fakeUpstream{respond: func(n int) (PublicRoadmapFetchResult, error) {
+		if n == 1 {
+			return ok200(`"v1"`), nil
+		}
+		return PublicRoadmapFetchResult{NotModified: true}, nil
+	}}
+	h, st := retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	first, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil || first.NoOp {
+		t.Fatalf("first: res=%+v err=%v", first, err)
+	}
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil || rec.Status != model.VerificationVerified || rec.ContentHash != first.ContentHash ||
+		rec.SourceRepo != "acme/beta" || rec.SourcePath != "docs/roadmap.md" || rec.SourceRef != "main" || !rec.PublicManaged {
+		t.Fatalf("verified record = %+v err=%v", rec, err)
+	}
+	snap, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil || !snap.PublicRetrieved || snap.ContentHash != first.ContentHash {
+		t.Fatalf("snapshot = %+v err=%v", snap, err)
+	}
+	second, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := up.request(1); got.ETag != `"v1"` || got.Ref != "main" || got.Path != "docs/roadmap.md" {
+		t.Fatalf("conditional request = %+v, want If-None-Match v1 on main", got)
+	}
+	if !second.NoOp || second.ContentHash != first.ContentHash {
+		t.Fatalf("304 result = %+v, want NoOp with same hash", second)
+	}
+}
+
+// TestRetrievePublicRoadmapFailurePersistsFailedRecord: an upstream error records a failed verification
+// and leaves the canonical snapshot unchanged.
+func TestRetrievePublicRoadmapFailurePersistsFailedRecord(t *testing.T) {
+	up := &fakeUpstream{respond: func(n int) (PublicRoadmapFetchResult, error) {
+		if n == 1 {
+			return ok200(`"v1"`), nil
+		}
+		return PublicRoadmapFetchResult{}, errors.New("upstream exploded")
+	}}
+	h, st := retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err == nil {
+		t.Fatal("expected upstream failure")
+	}
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil || rec.Status != model.VerificationFailed || !strings.Contains(rec.Reason, "upstream exploded") {
+		t.Fatalf("record = %+v err=%v, want failed with reason", rec, err)
+	}
+	after, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil || after.ContentHash != before.ContentHash || !after.SyncedAt.Equal(before.SyncedAt) {
+		t.Fatalf("snapshot changed on failure: before=%+v after=%+v err=%v", before, after, err)
+	}
+	// The failed record drops the conditional cache, so the next call is unconditional.
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err == nil {
+		t.Fatal("expected upstream failure")
+	}
+	if got := up.request(2); got.ETag != "" {
+		t.Fatalf("request after failure sent If-None-Match %q, want none", got.ETag)
+	}
+}
+
+// TestRetrievePublicRoadmapTupleChangeForcesUnconditional: a changed ref never reuses the cached
+// ETag, so the request is unconditional against the new binding.
+func TestRetrievePublicRoadmapTupleChangeForcesUnconditional(t *testing.T) {
+	up := &fakeUpstream{respond: func(n int) (PublicRoadmapFetchResult, error) { return ok200(`"v1"`), nil }}
+	h, st := retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectSharing(t, st, "beta", publicRoadmapSharing(true, "release"))
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	if got := up.request(1); got.ETag != "" || got.Ref != "release" {
+		t.Fatalf("request after ref change = %+v, want unconditional on release", got)
+	}
+}
+
+// waitForFlightFollowers blocks until n goroutines are parked receiving on an in-flight
+// RetrievePublicRoadmap's done channel, excluding the leader (which is inside the upstream fetch).
+func waitForFlightFollowers(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		buf := make([]byte, 1<<22)
+		buf = buf[:runtime.Stack(buf, true)]
+		parked := 0
+		for _, g := range strings.Split(string(buf), "\n\n") {
+			if strings.Contains(g, "[chan receive]") && strings.Contains(g, "publicRoadmapSingleflight") &&
+				!strings.Contains(g, "retrievePublicRoadmapOnce") {
+				parked++
+			}
+		}
+		if parked >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d followers joined the flight", parked, n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestRetrievePublicRoadmapSingleflight: concurrent calls for one project share a single upstream fetch.
+func TestRetrievePublicRoadmapSingleflight(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	up := &fakeUpstream{respond: func(int) (PublicRoadmapFetchResult, error) {
+		started <- struct{}{}
+		<-release
+		return ok200(`"v1"`), nil
+	}}
+	h, _ := retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	const callers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	// The leader blocks inside the upstream fetch until release, so the flight stays registered for
+	// every follower that calls before release.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+		errs <- err
+	}()
+	<-started
+	for range callers - 1 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+			errs <- err
+		}()
+	}
+	// Release the leader only after every follower has joined the flight: a follower parked on
+	// the flight's done channel has necessarily completed its lookup under publicRoadmapMu.
+	waitForFlightFollowers(t, callers-1)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("caller err = %v", err)
+		}
+	}
+	if got := up.count(); got != 1 {
+		t.Fatalf("upstream calls = %d, want 1 (singleflight)", got)
+	}
+}
+
+// TestRetrievePublicRoadmapRevokedBeforeNotModified: a concurrent manual revocation is preserved by
+// the 304 re-check and never refreshed to verified.
+func TestRetrievePublicRoadmapRevokedBeforeNotModified(t *testing.T) {
+	up := &fakeUpstream{respond: func(int) (PublicRoadmapFetchResult, error) { return ok200(`"v1"`), nil }}
+	h, st := retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	revoked := model.RoadmapVerificationRecord{Status: model.VerificationFailed, Reason: "revoked", PublicManaged: true}
+	if err := st.SaveSourceVerification("beta", revoked); err != nil {
+		t.Fatal(err)
+	}
+	verPath := filepath.Join(st.Root(), "beta", "snapshots", "roadmap.verification.json")
+	before, err := os.ReadFile(verPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.roadmapMu.Lock()
+	out, next, rerr := h.reconcileNotModifiedLocked("beta", publicRoadmapTuple{source: "acme/beta", repo: "acme/beta", path: "docs/roadmap.md", ref: "main"})
+	h.roadmapMu.Unlock()
+	if rerr == nil || next != nil || out.Verification.Status != model.VerificationFailed {
+		t.Fatalf("revoked 304 re-check: out=%+v next=%v err=%v, want preserved failure", out, next, rerr)
+	}
+	after, err := os.ReadFile(verPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("revoked record was rewritten by the 304 re-check")
+	}
+}
+
+// trackedFiles returns the bytes of every file under the project directory except the canonical
+// roadmap snapshot pair, so tests can prove that private files and audience overlays are untouched.
+func trackedFiles(t *testing.T, st *store.MarkdownStore, project string) map[string]string {
+	t.Helper()
+	root := filepath.Join(st.Root(), project)
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		if rel == filepath.Join("snapshots", "roadmap.json") || rel == filepath.Join("snapshots", "roadmap.verification.json") {
+			return nil
+		}
+		data, rerr := os.ReadFile(p)
+		files[rel] = string(data)
+		return rerr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// seedPrivateLinks writes a private linked file and an audience overlay that public retrieval must
+// never read, publish, or modify.
+func seedPrivateLinks(t *testing.T, st *store.MarkdownStore, project string) {
+	t.Helper()
+	for rel, body := range map[string]string{
+		"private/notes.md":        "# Private\n\n### Secret\n\nDo not publish.\n",
+		"audiences/partners.yaml": "entries:\n  - title: Partner only\n",
+	} {
+		p := filepath.Join(st.Root(), project, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func pushSnapshot(t *testing.T, h *Hub, title string) {
+	t.Helper()
+	if _, err := h.SyncRoadmap("beta", provenanceSnapshot(title)); err != nil {
+		t.Fatalf("manual push: %v", err)
+	}
+}
+
+// TestRetrievePublicRoadmapLinksStayUntouched: an initial retrieval and a 304 refresh never read into
+// or rewrite linked private files or audience overlays, and the retrieved snapshot excludes them.
+func TestRetrievePublicRoadmapLinksStayUntouched(t *testing.T) {
+	up := &fakeUpstream{respond: func(n int) (PublicRoadmapFetchResult, error) {
+		if n == 1 {
+			return ok200(`"v1"`), nil
+		}
+		return PublicRoadmapFetchResult{NotModified: true}, nil
+	}}
+	h, st := retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	seedPrivateLinks(t, st, "beta")
+	before := trackedFiles(t, st, "beta")
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	after := trackedFiles(t, st, "beta")
+	if len(before) != len(after) {
+		t.Fatalf("file set changed: before=%v after=%v", before, after)
+	}
+	for k, v := range before {
+		if after[k] != v {
+			t.Fatalf("%s changed during public retrieval", k)
+		}
+	}
+	snap, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range snap.Entries {
+		if e.Title == "Partner only" || e.Title == "Secret" || e.Visibility != model.VisibilityPublic {
+			t.Fatalf("snapshot leaked or mis-scoped entry %+v", e)
+		}
+	}
+}
+
+// TestRetrievePublicRoadmapManualPushDuringConditionalGET: a manual push that lands while the
+// conditional GET is in flight makes the 304 fall back to exactly one unconditional GET; a second
+// 304 on that fallback fails closed with no further request.
+func TestRetrievePublicRoadmapManualPushDuringConditionalGET(t *testing.T) {
+	var h *Hub
+	up := &fakeUpstream{}
+	up.respond = func(n int) (PublicRoadmapFetchResult, error) {
+		switch n {
+		case 1:
+			return ok200(`"v1"`), nil
+		case 2:
+			pushSnapshot(t, h, "manual")
+			return PublicRoadmapFetchResult{NotModified: true}, nil
+		case 3:
+			return ok200(`"v2"`), nil
+		}
+		return PublicRoadmapFetchResult{}, errors.New("unexpected extra request")
+	}
+	var st *store.MarkdownStore
+	h, st = retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil {
+		t.Fatalf("fallback retrieval: %v", err)
+	}
+	if up.count() != 3 || up.request(2).ETag != "" || up.request(1).ETag != `"v1"` {
+		t.Fatalf("requests = %d, want conditional then one unconditional", up.count())
+	}
+	if res.NoOp || res.Verification.Status != model.VerificationVerified {
+		t.Fatalf("result = %+v, want fresh verified content", res)
+	}
+	snap, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil || !snap.PublicRetrieved || snap.ContentHash != res.ContentHash {
+		t.Fatalf("snapshot = %+v err=%v", snap, err)
+	}
+}
+
+// TestRetrievePublicRoadmapSecond304FailsClosed: a 304 on the single unconditional fallback fails
+// closed, persists a failed record, and never loops into another request.
+func TestRetrievePublicRoadmapSecond304FailsClosed(t *testing.T) {
+	var h *Hub
+	up := &fakeUpstream{}
+	up.respond = func(n int) (PublicRoadmapFetchResult, error) {
+		switch n {
+		case 1:
+			return ok200(`"v1"`), nil
+		case 2:
+			pushSnapshot(t, h, "manual")
+			return PublicRoadmapFetchResult{NotModified: true}, nil
+		case 3:
+			return PublicRoadmapFetchResult{NotModified: true}, nil
+		}
+		return PublicRoadmapFetchResult{}, errors.New("unexpected extra request")
+	}
+	var st *store.MarkdownStore
+	h, st = retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err == nil {
+		t.Fatal("second 304 on fallback must fail")
+	}
+	if up.count() != 3 {
+		t.Fatalf("upstream calls = %d, want 3 (no retry loop)", up.count())
+	}
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil || rec.Status != model.VerificationFailed {
+		t.Fatalf("record = %+v err=%v, want failed", rec, err)
+	}
+}
+
+// TestRetrievePublicRoadmapTupleEditDuringConditionalGET: a source/path/ref edit that lands while the
+// conditional GET is in flight triggers exactly one unconditional GET against the new binding.
+func TestRetrievePublicRoadmapTupleEditDuringConditionalGET(t *testing.T) {
+	var h *Hub
+	var st *store.MarkdownStore
+	up := &fakeUpstream{}
+	up.respond = func(n int) (PublicRoadmapFetchResult, error) {
+		switch n {
+		case 1:
+			return ok200(`"v1"`), nil
+		case 2:
+			writeProjectSharing(t, st, "beta", publicRoadmapSharing(true, "release"))
+			return PublicRoadmapFetchResult{NotModified: true}, nil
+		case 3:
+			return ok200(`"v2"`), nil
+		}
+		return PublicRoadmapFetchResult{}, errors.New("unexpected extra request")
+	}
+	h, st = retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatalf("tuple-edit fallback: %v", err)
+	}
+	if up.count() != 3 {
+		t.Fatalf("upstream calls = %d, want 3", up.count())
+	}
+	if got := up.request(2); got.ETag != "" || got.Ref != "release" {
+		t.Fatalf("fallback request = %+v, want unconditional on release", got)
+	}
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil || rec.Status != model.VerificationVerified || rec.SourceRef != "release" {
+		t.Fatalf("record = %+v err=%v, want verified on release", rec, err)
+	}
+}
+
+// TestRetrievePublicRoadmapRevocationDuringConditionalGET: a manual revocation that lands while the
+// conditional GET is in flight is preserved: no overwrite, no fallback GET.
+func TestRetrievePublicRoadmapRevocationDuringConditionalGET(t *testing.T) {
+	var st *store.MarkdownStore
+	up := &fakeUpstream{}
+	up.respond = func(n int) (PublicRoadmapFetchResult, error) {
+		switch n {
+		case 1:
+			return ok200(`"v1"`), nil
+		case 2:
+			if err := st.SaveSourceVerification("beta", model.RoadmapVerificationRecord{Status: model.VerificationFailed, Reason: "revoked", PublicManaged: true}); err != nil {
+				t.Errorf("revoke: %v", err)
+			}
+			return PublicRoadmapFetchResult{NotModified: true}, nil
+		}
+		return PublicRoadmapFetchResult{}, errors.New("unexpected extra request")
+	}
+	var h *Hub
+	h, st = retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err == nil || up.count() != 2 {
+		t.Fatalf("err=%v calls=%d, want failure with no fallback", err, up.count())
+	}
+	if res.Verification.Status != model.VerificationFailed || res.Verification.Reason != "revoked" {
+		t.Fatalf("result verification = %+v, want preserved revocation", res.Verification)
+	}
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil || rec.Status != model.VerificationFailed || rec.Reason != "revoked" {
+		t.Fatalf("record = %+v err=%v, want preserved revocation", rec, err)
+	}
+}
+
+// TestRetrievePublicRoadmapOptOutDuringConditionalGET: opting out while the conditional GET is in
+// flight returns ErrPublicRoadmapNotEnabled without refreshing the verification record.
+func TestRetrievePublicRoadmapOptOutDuringConditionalGET(t *testing.T) {
+	var st *store.MarkdownStore
+	up := &fakeUpstream{}
+	up.respond = func(n int) (PublicRoadmapFetchResult, error) {
+		switch n {
+		case 1:
+			return ok200(`"v1"`), nil
+		case 2:
+			writeProjectSharing(t, st, "beta", publicRoadmapSharing(false, "main"))
+			return PublicRoadmapFetchResult{NotModified: true}, nil
+		}
+		return PublicRoadmapFetchResult{}, errors.New("unexpected extra request")
+	}
+	var h *Hub
+	h, st = retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.LoadSourceVerification("beta")
+	if err != nil || before == nil {
+		t.Fatalf("record before: %v", err)
+	}
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); !errors.Is(err, ErrPublicRoadmapNotEnabled) {
+		t.Fatalf("err = %v, want ErrPublicRoadmapNotEnabled", err)
+	}
+	after, err := st.LoadSourceVerification("beta")
+	if err != nil || after == nil || !after.VerifiedAt.Equal(*before.VerifiedAt) {
+		t.Fatalf("record refreshed on opt-out: before=%+v after=%+v err=%v", before, after, err)
+	}
+}
+
+// TestRetrievePublicRoadmapReasonIsSanitized: a fetcher error with control characters and a long
+// body is persisted as a single bounded line.
+func TestRetrievePublicRoadmapReasonIsSanitized(t *testing.T) {
+	long := strings.Repeat("x", 500)
+	up := &fakeUpstream{respond: func(int) (PublicRoadmapFetchResult, error) {
+		return PublicRoadmapFetchResult{}, errors.New("line one\n\tline two\x1b[31m " + long)
+	}}
+	h, st := retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err == nil {
+		t.Fatal("expected failure")
+	}
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil {
+		t.Fatalf("record: %v", err)
+	}
+	if strings.ContainsAny(rec.Reason, "\n\t\x1b") || len([]rune(rec.Reason)) > maxPublicRoadmapReasonRunes {
+		t.Fatalf("reason not sanitized: %q", rec.Reason)
+	}
+}
+
+// TestRetrievePublicRoadmapUpstreamFailuresLeaveSnapshotUntouched: private conversion, transient and
+// rate-limit failures all persist a failed record and
+// leave roadmap.json untouched.
+func TestRetrievePublicRoadmapUpstreamFailuresLeaveSnapshotUntouched(t *testing.T) {
+	type upstreamReply struct {
+		status int
+		header map[string]string
+	}
+	replies := map[string]upstreamReply{
+		"private-404":    {status: http.StatusNotFound},
+		"denied-401":     {status: http.StatusUnauthorized},
+		"denied-403":     {status: http.StatusForbidden},
+		"rate-limit-403": {status: http.StatusForbidden, header: map[string]string{"X-RateLimit-Remaining": "0"}},
+		"rate-limit-429": {status: http.StatusTooManyRequests},
+		"transient-503":  {status: http.StatusServiceUnavailable},
+	}
+	body := publicRoadmapContentsJSON(t, []byte(publicRoadmapDoc), nil)
+	for name, reply := range replies {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			_, fetcher := newPublicRoadmapTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 1 {
+					w.Header().Set("ETag", `"v1"`)
+					_, _ = w.Write([]byte(body))
+					return
+				}
+				for k, v := range reply.header {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(reply.status)
+			})
+			h, st, _ := newTestRoadmapHub(t)
+			writeProjectSharing(t, st, "beta", publicRoadmapSharing(true, "main"))
+			h.SetPublicRoadmapFetcher(fetcher)
+			if _, _, err := h.CreateTicket(CreateTicketInput{Project: "beta", Kind: "task", Title: "Local ticket", Actor: "beta/agent"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+				t.Fatal(err)
+			}
+			before, err := st.LoadRoadmapSnapshot("beta")
+			if err != nil {
+				t.Fatal(err)
+			}
+			filesBefore := trackedFiles(t, st, "beta")
+			res, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+			if err == nil {
+				t.Fatal("expected failure")
+			}
+			if res.Verification.Status != model.VerificationFailed {
+				t.Fatalf("result verification = %+v, want failed", res.Verification)
+			}
+			rec, err := st.LoadSourceVerification("beta")
+			if err != nil || rec == nil || rec.Status != model.VerificationFailed || rec.ContentHash != "" {
+				t.Fatalf("record = %+v err=%v, want failed with empty content hash", rec, err)
+			}
+			after, err := st.LoadRoadmapSnapshot("beta")
+			if err != nil || after.ContentHash != before.ContentHash || !after.SyncedAt.Equal(before.SyncedAt) || len(after.Entries) != len(before.Entries) {
+				t.Fatalf("snapshot changed on failure: before=%+v after=%+v err=%v", before, after, err)
+			}
+			if filesAfter := trackedFiles(t, st, "beta"); !maps.Equal(filesBefore, filesAfter) {
+				t.Fatal("materialized tickets or project files changed on upstream failure")
+			}
+		})
+	}
+}
+
+// TestRetrievePublicRoadmapOversizedSnapshotFails: a verified body whose snapshot exceeds the size
+// cap is never recorded as verified, and the previous snapshot stays in place.
+func TestRetrievePublicRoadmapOversizedSnapshotFails(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("# Roadmap\n\n## Now\n\n")
+	for i := 0; sb.Len() <= model.MaxSnapshotBytes+1024; i++ {
+		fmt.Fprintf(&sb, "- Item %d %s\n", i, strings.Repeat("x", 900))
+	}
+	big := sb.String()
+	up := &fakeUpstream{respond: func(n int) (PublicRoadmapFetchResult, error) {
+		if n == 1 {
+			return ok200(`"v1"`), nil
+		}
+		res := ok200(`"v2"`)
+		res.Content = []byte(big)
+		return res, nil
+	}}
+	h, st := retrieveHub(t, publicRoadmapSharing(true, "main"), up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	filesBefore := trackedFiles(t, st, "beta")
+	res, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err == nil {
+		t.Fatal("expected oversized snapshot failure")
+	}
+	if res.Verification.Status != model.VerificationFailed {
+		t.Fatalf("result verification = %+v, want failed", res.Verification)
+	}
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil || rec.Status != model.VerificationFailed {
+		t.Fatalf("record = %+v err=%v, want failed", rec, err)
+	}
+	after, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil || after.ContentHash != before.ContentHash {
+		t.Fatalf("snapshot changed on oversized failure: before=%+v after=%+v err=%v", before, after, err)
+	}
+	if !maps.Equal(filesBefore, trackedFiles(t, st, "beta")) {
+		t.Fatal("materialized tickets changed on oversized failure")
+	}
+}
+
+// publicRoadmapAudienceSharing enables retrieval and declares one audience so tests can observe
+// review causes that a source change would add.
+const publicRoadmapAudienceSharing = `repositories: [acme/beta]
+roadmap_source: acme/beta
+public_roadmap:
+  enabled: true
+  retrieve: true
+  ref: main
+roadmap_audiences:
+  - name: partners
+    principals: [hub:partner]
+`
+
+const publicRoadmapDocB = "# Roadmap\n\n## Now\n\n- Beta: second item.\n"
+
+func roadmapFilePath(st *store.MarkdownStore, name string) string {
+	return filepath.Join(st.Root(), "beta", "snapshots", name)
+}
+
+func readRoadmapFile(t *testing.T, st *store.MarkdownStore, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(roadmapFilePath(st, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// approvePartners publishes and approves the partners audience so review causes are observable.
+func approvePartners(t *testing.T, h *Hub) {
+	t.Helper()
+	pub, err := h.PublishAudienceVersion("beta", "partners", model.RoadmapSnapshot{}, "human:admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ApproveAudienceVersion("beta", "partners", pub.ContentHash, "human:admin"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func partnersReviewCauses(t *testing.T, st *store.MarkdownStore) int {
+	t.Helper()
+	recs, err := st.LoadAudienceRecords("beta", "partners")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recs.Review == nil {
+		return 0
+	}
+	return len(recs.Review.Causes)
+}
+
+// TestRetrievePublicRoadmapOptOutVariants: an absent public_roadmap block, enabled: false, and
+// retrieve: false each stop before any HTTP request or verification write.
+func TestRetrievePublicRoadmapOptOutVariants(t *testing.T) {
+	cases := map[string]string{
+		"absent":         "repositories: [acme/beta]\nroadmap_source: acme/beta\n",
+		"enabled_false":  "repositories: [acme/beta]\nroadmap_source: acme/beta\npublic_roadmap:\n  enabled: false\n  retrieve: true\n",
+		"retrieve_false": "repositories: [acme/beta]\nroadmap_source: acme/beta\npublic_roadmap:\n  enabled: true\n  retrieve: false\n",
+	}
+	for name, sharing := range cases {
+		t.Run(name, func(t *testing.T) {
+			up := &fakeUpstream{respond: func(int) (PublicRoadmapFetchResult, error) { return ok200(`"v1"`), nil }}
+			h, st := retrieveHub(t, sharing, up)
+			if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); !errors.Is(err, ErrPublicRoadmapNotEnabled) {
+				t.Fatalf("err = %v, want ErrPublicRoadmapNotEnabled", err)
+			}
+			if up.count() != 0 {
+				t.Fatalf("upstream calls = %d, want 0", up.count())
+			}
+			if _, err := os.Stat(roadmapFilePath(st, "roadmap.verification.json")); !os.IsNotExist(err) {
+				t.Fatalf("verification record written while opted out (stat err=%v)", err)
+			}
+			if _, err := st.LoadRoadmapSnapshot("beta"); err == nil {
+				t.Fatal("roadmap snapshot written while opted out")
+			}
+		})
+	}
+}
+
+// TestRetrievePublicRoadmapNotModifiedRefreshesVerifiedAt: a 304 on a bound snapshot advances
+// verified_at only. roadmap.json is byte-identical and no source_changed review cause is added.
+func TestRetrievePublicRoadmapNotModifiedRefreshesVerifiedAt(t *testing.T) {
+	up := &fakeUpstream{respond: func(n int) (PublicRoadmapFetchResult, error) {
+		if n == 1 {
+			return ok200(`"v1"`), nil
+		}
+		return PublicRoadmapFetchResult{NotModified: true}, nil
+	}}
+	h, st := retrieveHub(t, publicRoadmapAudienceSharing, up)
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	approvePartners(t, h)
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil {
+		t.Fatalf("record = %+v err=%v", rec, err)
+	}
+	old := *rec
+	old.VerifiedAt = timePtr(time.Date(2001, 1, 2, 3, 4, 5, 0, time.UTC))
+	if err := st.SaveSourceVerification("beta", old); err != nil {
+		t.Fatal(err)
+	}
+	snapBefore := readRoadmapFile(t, st, "roadmap.json")
+	causesBefore := partnersReviewCauses(t, st)
+
+	res, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := up.request(1); got.ETag != `"v1"` {
+		t.Fatalf("conditional request sent If-None-Match %q, want v1", got.ETag)
+	}
+	if !res.NoOp {
+		t.Fatalf("304 result = %+v, want NoOp", res)
+	}
+	after, err := st.LoadSourceVerification("beta")
+	if err != nil || after == nil || after.Status != model.VerificationVerified || after.ContentHash != rec.ContentHash {
+		t.Fatalf("record after 304 = %+v err=%v", after, err)
+	}
+	if !after.VerifiedAt.After(*old.VerifiedAt) {
+		t.Fatalf("verified_at = %v, want advanced past %v", after.VerifiedAt, old.VerifiedAt)
+	}
+	if !bytes.Equal(readRoadmapFile(t, st, "roadmap.json"), snapBefore) {
+		t.Fatal("roadmap.json rewritten by a 304")
+	}
+	if got := partnersReviewCauses(t, st); got != causesBefore {
+		t.Fatalf("review causes = %d after 304, want %d unchanged", got, causesBefore)
+	}
+}
+
+// TestRetrievePublicRoadmapSameContentEmptyCache: a 200 with unchanged content after the conditional
+// cache is lost is a NoOp: no snapshot rewrite, fresh verified_at, and no source_changed cause.
+func TestRetrievePublicRoadmapSameContentEmptyCache(t *testing.T) {
+	up := &fakeUpstream{respond: func(int) (PublicRoadmapFetchResult, error) { return ok200(`"v1"`), nil }}
+	h, st := retrieveHub(t, publicRoadmapAudienceSharing, up)
+	first, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvePartners(t, h)
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil {
+		t.Fatalf("record = %+v err=%v", rec, err)
+	}
+	old := *rec
+	old.VerifiedAt = timePtr(time.Date(2001, 1, 2, 3, 4, 5, 0, time.UTC))
+	if err := st.SaveSourceVerification("beta", old); err != nil {
+		t.Fatal(err)
+	}
+	h.publicRoadmapCacheClear("beta")
+	snapBefore := readRoadmapFile(t, st, "roadmap.json")
+	causesBefore := partnersReviewCauses(t, st)
+
+	res, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := up.request(1); got.ETag != "" {
+		t.Fatalf("request with empty cache sent If-None-Match %q, want none", got.ETag)
+	}
+	if !res.NoOp || res.ContentHash != first.ContentHash {
+		t.Fatalf("result = %+v, want NoOp with hash %s", res, first.ContentHash)
+	}
+	after, err := st.LoadSourceVerification("beta")
+	if err != nil || after == nil || after.Status != model.VerificationVerified || !after.VerifiedAt.After(*old.VerifiedAt) {
+		t.Fatalf("record after same-content 200 = %+v err=%v", after, err)
+	}
+	if !bytes.Equal(readRoadmapFile(t, st, "roadmap.json"), snapBefore) {
+		t.Fatal("roadmap.json rewritten for unchanged content")
+	}
+	if got := partnersReviewCauses(t, st); got != causesBefore {
+		t.Fatalf("review causes = %d, want %d unchanged", got, causesBefore)
+	}
+}
+
+// TestRetrievePublicRoadmapRestoredAccessChangedContent: after a failed retrieval, restored access
+// sends an unconditional GET and applies changed content as a verified update.
+func TestRetrievePublicRoadmapRestoredAccessChangedContent(t *testing.T) {
+	up := &fakeUpstream{respond: func(n int) (PublicRoadmapFetchResult, error) {
+		switch n {
+		case 1:
+			return ok200(`"v1"`), nil
+		case 2:
+			return PublicRoadmapFetchResult{}, errors.New("upstream returned HTTP 503")
+		default:
+			return PublicRoadmapFetchResult{Content: []byte(publicRoadmapDocB), Revision: "rev-2", ETag: `"v2"`, SourceURL: "https://github.com/acme/beta/blob/main/docs/roadmap.md"}, nil
+		}
+	}}
+	h, st := retrieveHub(t, publicRoadmapAudienceSharing, up)
+	first, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err == nil {
+		t.Fatal("expected upstream failure")
+	}
+	res, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := up.request(2); got.ETag != "" {
+		t.Fatalf("restored-access request sent If-None-Match %q, want unconditional", got.ETag)
+	}
+	if res.NoOp || res.ContentHash == first.ContentHash {
+		t.Fatalf("restored result = %+v, want a changed snapshot", res)
+	}
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil || rec.Status != model.VerificationVerified || rec.ContentHash != res.ContentHash {
+		t.Fatalf("record = %+v err=%v, want verified with new hash", rec, err)
+	}
+	snap, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil || !snap.PublicRetrieved || snap.ContentHash != res.ContentHash {
+		t.Fatalf("snapshot = %+v err=%v", snap, err)
+	}
+}
+
+// TestRetrievePublicRoadmapRestoredAccessUnchangedContent: after a failed retrieval, restored access
+// with unchanged content is an unconditional NoOp that keeps synced_at and the snapshot bytes.
+func TestRetrievePublicRoadmapRestoredAccessUnchangedContent(t *testing.T) {
+	up := &fakeUpstream{respond: func(n int) (PublicRoadmapFetchResult, error) {
+		if n == 2 {
+			return PublicRoadmapFetchResult{}, errors.New("upstream returned HTTP 503")
+		}
+		return ok200(`"v1"`), nil
+	}}
+	h, st := retrieveHub(t, publicRoadmapAudienceSharing, up)
+	first, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapBefore := readRoadmapFile(t, st, "roadmap.json")
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err == nil {
+		t.Fatal("expected upstream failure")
+	}
+	res, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := up.request(2); got.ETag != "" {
+		t.Fatalf("restored-access request sent If-None-Match %q, want unconditional", got.ETag)
+	}
+	if !res.NoOp || res.ContentHash != first.ContentHash || !res.SyncedAt.Equal(first.SyncedAt) {
+		t.Fatalf("restored result = %+v, want NoOp preserving hash and synced_at %v", res, first.SyncedAt)
+	}
+	if !bytes.Equal(readRoadmapFile(t, st, "roadmap.json"), snapBefore) {
+		t.Fatal("roadmap.json rewritten for unchanged restored content")
+	}
+	rec, err := st.LoadSourceVerification("beta")
+	if err != nil || rec == nil || rec.Status != model.VerificationVerified {
+		t.Fatalf("record = %+v err=%v, want verified", rec, err)
+	}
+}
+
+// TestRetrievePublicRoadmapProvenanceUpgrade: a manually pushed snapshot with the same content
+// hash is upgraded to public-retrieved provenance on the first retrieval. That rewrites
+// roadmap.json once, keeps synced_at, and later 304s do not rewrite it again. A failed first
+// retrieval before the upgrade leaves the manual snapshot untouched.
+func TestRetrievePublicRoadmapProvenanceUpgrade(t *testing.T) {
+	up := &fakeUpstream{respond: func(n int) (PublicRoadmapFetchResult, error) {
+		switch n {
+		case 1:
+			return PublicRoadmapFetchResult{}, errors.New("upstream returned HTTP 503")
+		case 2:
+			return ok200(`"v1"`), nil
+		default:
+			return PublicRoadmapFetchResult{NotModified: true}, nil
+		}
+	}}
+	h, st := retrieveHub(t, publicRoadmapAudienceSharing, up)
+	entries, _ := model.ParseRoadmapMarkdown(publicRoadmapDoc, "docs/roadmap.md")
+	for i := range entries {
+		entries[i].Visibility = model.VisibilityPublic
+	}
+	oldSynced := time.Date(2001, 1, 2, 3, 4, 5, 0, time.UTC)
+	if _, err := h.SyncRoadmap("beta", model.RoadmapSnapshot{Entries: entries, SyncedAt: oldSynced}); err != nil {
+		t.Fatalf("manual push: %v", err)
+	}
+	if snap, err := st.LoadRoadmapSnapshot("beta"); err != nil || snap.PublicRetrieved {
+		t.Fatalf("manual snapshot = %+v err=%v, want not public-retrieved", snap, err)
+	}
+	manualBytes := readRoadmapFile(t, st, "roadmap.json")
+
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err == nil {
+		t.Fatal("expected upstream failure")
+	}
+	if !bytes.Equal(readRoadmapFile(t, st, "roadmap.json"), manualBytes) {
+		t.Fatal("failed retrieval rewrote the manual snapshot")
+	}
+
+	res, err := h.RetrievePublicRoadmap(context.Background(), "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := up.request(1); got.ETag != "" {
+		t.Fatalf("upgrade request sent If-None-Match %q, want unconditional", got.ETag)
+	}
+	if !res.NoOp || !res.SyncedAt.Equal(oldSynced) {
+		t.Fatalf("upgrade result = %+v, want NoOp preserving synced_at %v", res, oldSynced)
+	}
+	snap, err := st.LoadRoadmapSnapshot("beta")
+	if err != nil || !snap.PublicRetrieved || !snap.SyncedAt.Equal(oldSynced) {
+		t.Fatalf("upgraded snapshot = %+v err=%v", snap, err)
+	}
+	upgradedBytes := readRoadmapFile(t, st, "roadmap.json")
+	if bytes.Equal(upgradedBytes, manualBytes) {
+		t.Fatal("provenance upgrade did not rewrite roadmap.json")
+	}
+
+	if _, err := h.RetrievePublicRoadmap(context.Background(), "beta"); err != nil {
+		t.Fatal(err)
+	}
+	if got := up.request(2); got.ETag != `"v1"` {
+		t.Fatalf("follow-up request sent If-None-Match %q, want v1", got.ETag)
+	}
+	if !bytes.Equal(readRoadmapFile(t, st, "roadmap.json"), upgradedBytes) {
+		t.Fatal("roadmap.json rewritten again after the upgrade")
 	}
 }

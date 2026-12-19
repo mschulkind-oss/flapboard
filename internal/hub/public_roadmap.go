@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
@@ -426,4 +427,353 @@ func (h *Hub) PublicRoadmapState(project string) PublicRoadmapStatus {
 		(out.Enabled || out.Configured || out.PublicRetrieved || rec.PublicManaged ||
 			(rec.ContentHash != "" && rec.ContentHash != curHash))
 	return out
+}
+
+// RetrievePublicRoadmapResult reports one public roadmap retrieval. Verification is the persisted
+// source verification record after the attempt, and NoOp is set when the snapshot was unchanged.
+type RetrievePublicRoadmapResult struct {
+	Project      string
+	ContentHash  string
+	NoOp         bool
+	SyncedAt     time.Time
+	Verification model.RoadmapVerificationRecord
+}
+
+// publicRoadmapTuple is one resolved (source, path, ref) binding for public retrieval.
+type publicRoadmapTuple struct {
+	source string
+	repo   string
+	path   string
+	ref    string
+}
+
+// publicRoadmapFlight is one in-progress RetrievePublicRoadmap call that concurrent callers share.
+type publicRoadmapFlight struct {
+	done chan struct{}
+	res  RetrievePublicRoadmapResult
+	err  error
+}
+
+// publicRoadmapSingleflight runs fn once per project at a time. Concurrent callers wait for the
+// in-flight call and receive its result. It runs fn without holding any hub lock.
+func (h *Hub) publicRoadmapSingleflight(project string, fn func() (RetrievePublicRoadmapResult, error)) (RetrievePublicRoadmapResult, error) {
+	h.publicRoadmapMu.Lock()
+	if c, ok := h.publicRoadmapFlights[project]; ok {
+		h.publicRoadmapMu.Unlock()
+		<-c.done
+		return c.res, c.err
+	}
+	if h.publicRoadmapFlights == nil {
+		h.publicRoadmapFlights = map[string]*publicRoadmapFlight{}
+	}
+	c := &publicRoadmapFlight{done: make(chan struct{})}
+	h.publicRoadmapFlights[project] = c
+	h.publicRoadmapMu.Unlock()
+
+	defer func() {
+		h.publicRoadmapMu.Lock()
+		delete(h.publicRoadmapFlights, project)
+		h.publicRoadmapMu.Unlock()
+		close(c.done)
+	}()
+	c.res, c.err = fn()
+	return c.res, c.err
+}
+
+// RetrievePublicRoadmap fetches the project's public roadmap from its configured public source and
+// records it as verified public content. It runs only when public_roadmap.enabled and
+// public_roadmap.retrieve are both true; otherwise it returns ErrPublicRoadmapNotEnabled with no
+// network call or disk write. Concurrent calls for one project coalesce into a single fetch.
+func (h *Hub) RetrievePublicRoadmap(ctx context.Context, project string) (RetrievePublicRoadmapResult, error) {
+	// Opt-in is checked before joining a flight, so a caller that arrives after retrieval was
+	// disabled never receives a successful result from a leader that started earlier.
+	if err := h.checkPublicRoadmapRetrieveEnabled(project); err != nil {
+		return RetrievePublicRoadmapResult{Project: project}, err
+	}
+	return h.publicRoadmapSingleflight(project, func() (RetrievePublicRoadmapResult, error) {
+		return h.retrievePublicRoadmapOnce(ctx, project)
+	})
+}
+
+// checkPublicRoadmapRetrieveEnabled returns ErrPublicRoadmapNotEnabled unless the project's
+// sharing config enables public roadmap retrieval. It performs no network call and no write.
+func (h *Hub) checkPublicRoadmapRetrieveEnabled(project string) error {
+	if _, err := h.store.GetProject(project); err != nil {
+		return err
+	}
+	sharing, err := h.ProjectSharing(project)
+	if err != nil || !sharing.PublicRoadmapRetrieveEnabled() {
+		return ErrPublicRoadmapNotEnabled
+	}
+	return nil
+}
+
+func (h *Hub) retrievePublicRoadmapOnce(ctx context.Context, project string) (RetrievePublicRoadmapResult, error) {
+	out := RetrievePublicRoadmapResult{Project: project}
+	proj, err := h.store.GetProject(project)
+	if err != nil {
+		return out, err
+	}
+	sharing, err := h.ProjectSharing(project)
+	if err != nil || !sharing.PublicRoadmapRetrieveEnabled() {
+		return out, ErrPublicRoadmapNotEnabled
+	}
+	tuple, reason := h.resolvePublicRoadmapTuple(sharing, proj, project)
+	if reason != "" {
+		return h.failPublicRetrieval(project, tuple, reason)
+	}
+
+	// The bindings behind If-None-Match are read together under h.roadmapMu, so a concurrent
+	// revocation or push cannot land between the checks and the selection of the validator.
+	h.roadmapMu.Lock()
+	etag := h.publicRoadmapConditionalETag(project, tuple)
+	h.roadmapMu.Unlock()
+	res, err := h.fetchPublicRoadmap(ctx, tuple, etag)
+	if err != nil {
+		return h.failPublicRetrieval(project, tuple, err.Error())
+	}
+	if res.NotModified {
+		if etag == "" {
+			return h.failPublicRetrieval(project, tuple, "public source returned HTTP 304 without If-None-Match")
+		}
+		return h.reconcileNotModified(ctx, project, tuple)
+	}
+	return h.applyPublicRoadmap(project, tuple, res)
+}
+
+// resolvePublicRoadmapTuple resolves the source, path, and ref. A non-empty reason names an
+// invalid source, a non-GitHub source, or an invalid path.
+func (h *Hub) resolvePublicRoadmapTuple(sharing *model.SharingConfig, proj model.Project, project string) (publicRoadmapTuple, string) {
+	source, sourceInvalid := sharing.EffectiveRoadmapSource(proj.Repo)
+	roadmapPath, pathInvalid := sharing.EffectivePublicRoadmapPath(proj.Docs)
+	tuple := publicRoadmapTuple{source: source, repo: model.NormalizeGitHubRepo(source), path: roadmapPath, ref: h.publicRoadmapRef(sharing, project)}
+	switch {
+	case sourceInvalid:
+		return tuple, "roadmap source is invalid"
+	case tuple.repo == "":
+		return tuple, "roadmap source is not a public GitHub repository"
+	case pathInvalid:
+		return tuple, "public roadmap path is invalid"
+	}
+	return tuple, ""
+}
+
+// publicRoadmapConditionalETag returns the cached ETag only when every binding holds: the cache,
+// the persisted verified record, the canonical snapshot, and the index all agree on the exact
+// current content hash and the (source, path, ref) tuple. Otherwise it clears the cache and returns "".
+func (h *Hub) publicRoadmapConditionalETag(project string, tuple publicRoadmapTuple) string {
+	cache, ok := h.publicRoadmapCacheGet(project)
+	if !ok || cache.etag == "" || cache.contentHash == "" ||
+		cache.source != tuple.source || cache.path != tuple.path || cache.ref != tuple.ref {
+		h.publicRoadmapCacheClear(project)
+		return ""
+	}
+	rec, recErr := h.store.LoadSourceVerification(project)
+	snap, snapErr := h.store.LoadRoadmapSnapshot(project)
+	curHash, _, idxErr := h.index.GetSnapshotHash(project, "roadmap")
+	if recErr == nil && rec != nil && rec.Status == model.VerificationVerified && rec.ContentHash != "" &&
+		rec.SourceRepo == tuple.source && rec.SourcePath == tuple.path && rec.SourceRef == tuple.ref &&
+		snapErr == nil && snap.PublicRetrieved && idxErr == nil && curHash != "" &&
+		curHash == snap.ContentHash && curHash == rec.ContentHash && curHash == cache.contentHash {
+		return cache.etag
+	}
+	h.publicRoadmapCacheClear(project)
+	return ""
+}
+
+// fetchPublicRoadmap issues one GET for tuple, sending If-None-Match only when etag is non-empty.
+// It must be called without h.roadmapMu held.
+func (h *Hub) fetchPublicRoadmap(ctx context.Context, tuple publicRoadmapTuple, etag string) (PublicRoadmapFetchResult, error) {
+	return h.publicRoadmapFetcherOrDefault().Fetch(ctx, PublicRoadmapFetchRequest{
+		Repo: tuple.repo, Path: tuple.path, Ref: tuple.ref, ETag: etag,
+	})
+}
+
+// fetchUnconditionalPublicRoadmap performs the single unconditional GET used by fallback branches.
+// An unexpected 304 fails closed without another retry. It must be called without h.roadmapMu held.
+func (h *Hub) fetchUnconditionalPublicRoadmap(ctx context.Context, project string, tuple publicRoadmapTuple) (RetrievePublicRoadmapResult, error) {
+	res, err := h.fetchPublicRoadmap(ctx, tuple, "")
+	if err != nil {
+		return h.failPublicRetrieval(project, tuple, err.Error())
+	}
+	if res.NotModified {
+		return h.failPublicRetrieval(project, tuple, "public source returned HTTP 304 without If-None-Match")
+	}
+	return h.applyPublicRoadmap(project, tuple, res)
+}
+
+// failPublicRetrieval clears the conditional cache and persists a failed verification record that
+// leaves roadmap.json and materialized tickets untouched.
+func (h *Hub) failPublicRetrieval(project string, tuple publicRoadmapTuple, reason string) (RetrievePublicRoadmapResult, error) {
+	h.roadmapMu.Lock()
+	defer h.roadmapMu.Unlock()
+	return h.failPublicRetrievalLocked(project, tuple, reason)
+}
+
+// failPublicRetrievalLocked is failPublicRetrieval for callers that already hold h.roadmapMu.
+func (h *Hub) failPublicRetrievalLocked(project string, tuple publicRoadmapTuple, reason string) (RetrievePublicRoadmapResult, error) {
+	h.publicRoadmapCacheClear(project)
+	reason = sanitizePublicRoadmapReason(reason)
+	out := RetrievePublicRoadmapResult{Project: project}
+	rec := model.RoadmapVerificationRecord{
+		Status:        model.VerificationFailed,
+		VerifiedAt:    timePtr(time.Now().UTC().Truncate(time.Second)),
+		Reason:        reason,
+		SourceRepo:    tuple.source,
+		SourcePath:    tuple.path,
+		SourceRef:     tuple.ref,
+		PublicManaged: true,
+	}
+	if err := h.store.SaveSourceVerification(project, rec); err != nil {
+		return out, errors.Join(errors.New(reason), err)
+	}
+	out.Verification = rec
+	return out, errors.New(reason)
+}
+
+func timePtr(t time.Time) *time.Time { return &t }
+
+// maxPublicRoadmapReasonRunes bounds the verification reason persisted for a failed retrieval.
+const maxPublicRoadmapReasonRunes = 200
+
+// sanitizePublicRoadmapReason makes a failure reason safe to persist and return: control characters
+// (including newlines) collapse to single spaces, the text is capped, and an empty reason gets a
+// fixed fallback. The hub enforces this for every fetcher, not only the default HTTP fetcher.
+func sanitizePublicRoadmapReason(reason string) string {
+	clean := strings.Join(strings.FieldsFunc(reason, unicode.IsControl), " ")
+	clean = strings.Join(strings.Fields(clean), " ")
+	if clean == "" {
+		return "public roadmap retrieval failed"
+	}
+	if runes := []rune(clean); len(runes) > maxPublicRoadmapReasonRunes {
+		clean = string(runes[:maxPublicRoadmapReasonRunes])
+	}
+	return clean
+}
+
+// reconcileNotModified handles a 304 to a conditional GET. Under h.roadmapMu it re-checks every
+// binding in order and either refreshes verified_at, preserves a revoked record, fails closed, or
+// falls back to one unconditional GET against the current binding.
+func (h *Hub) reconcileNotModified(ctx context.Context, project string, tuple publicRoadmapTuple) (RetrievePublicRoadmapResult, error) {
+	h.roadmapMu.Lock()
+	out, next, err := h.reconcileNotModifiedLocked(project, tuple)
+	h.roadmapMu.Unlock()
+	if next != nil {
+		return h.fetchUnconditionalPublicRoadmap(ctx, project, *next)
+	}
+	return out, err
+}
+
+// reconcileNotModifiedLocked evaluates the seven 304 branches in order. A non-nil next asks the
+// caller to fetch unconditionally against that tuple after releasing h.roadmapMu. The caller holds h.roadmapMu.
+func (h *Hub) reconcileNotModifiedLocked(project string, tuple publicRoadmapTuple) (RetrievePublicRoadmapResult, *publicRoadmapTuple, error) {
+	out := RetrievePublicRoadmapResult{Project: project}
+	cache, cacheOK := h.publicRoadmapCacheGet(project)
+	rec, recErr := h.store.LoadSourceVerification(project)
+	sharing, sharingErr := h.ProjectSharing(project)
+	proj, projErr := h.store.GetProject(project)
+	snap, snapErr := h.store.LoadRoadmapSnapshot(project)
+	curHash, _, idxErr := h.index.GetSnapshotHash(project, "roadmap")
+
+	// 1. An unreadable verification record is never overwritten.
+	if recErr != nil {
+		h.publicRoadmapCacheClear(project)
+		return out, nil, fmt.Errorf("public roadmap verification record is unreadable: %w", recErr)
+	}
+	// 2. A concurrent manual revocation wins: preserve the failed record unconditionally.
+	if rec != nil && rec.Status == model.VerificationFailed {
+		h.publicRoadmapCacheClear(project)
+		out.Verification = *rec
+		return out, nil, errors.New("public roadmap verification was revoked while retrieval was in flight")
+	}
+	// 3. Opt-out during the request withdraws retrieval without refreshing the record.
+	if sharingErr != nil || !sharing.PublicRoadmapRetrieveEnabled() {
+		h.publicRoadmapCacheClear(project)
+		return out, nil, ErrPublicRoadmapNotEnabled
+	}
+	if projErr != nil {
+		h.publicRoadmapCacheClear(project)
+		return out, nil, projErr
+	}
+	// 4. A source or path that became invalid is a failure.
+	curTuple, reason := h.resolvePublicRoadmapTuple(sharing, proj, project)
+	if reason != "" {
+		out2, err := h.failPublicRetrievalLocked(project, curTuple, reason)
+		return out2, nil, err
+	}
+	// 5. A source, path, or ref edit during the request triggers one unconditional fetch.
+	if curTuple != tuple {
+		h.publicRoadmapCacheClear(project)
+		return out, &curTuple, nil
+	}
+	// 6. Any other mismatch between snapshot, index, record, and cache triggers one unconditional fetch.
+	if snapErr != nil || !snap.PublicRetrieved || idxErr != nil || curHash == "" ||
+		snap.ContentHash != curHash || !cacheOK || cache.contentHash != curHash ||
+		rec == nil || rec.Status != model.VerificationVerified ||
+		rec.ContentHash != curHash || rec.SourceRepo != curTuple.source ||
+		rec.SourcePath != curTuple.path || rec.SourceRef != curTuple.ref {
+		h.publicRoadmapCacheClear(project)
+		return out, &curTuple, nil
+	}
+	// 7. Everything matches: refresh verified_at only. No snapshot rewrite and no review cause.
+	refreshed := *rec
+	refreshed.VerifiedAt = timePtr(time.Now().UTC().Truncate(time.Second))
+	if err := h.store.SaveSourceVerification(project, refreshed); err != nil {
+		return out, nil, err
+	}
+	out.Verification = refreshed
+	out.NoOp = true
+	out.ContentHash = snap.ContentHash
+	out.SyncedAt = snap.SyncedAt
+	return out, nil, nil
+}
+
+// applyPublicRoadmap parses a 200 OK body and runs the shared sync with public provenance. The sync
+// and the verification record are committed in one h.roadmapMu critical section, so a concurrent
+// manual push or revocation cannot land between them. A sync failure persists a failed record
+// rather than a verified one. It must be called without h.roadmapMu held.
+func (h *Hub) applyPublicRoadmap(project string, tuple publicRoadmapTuple, res PublicRoadmapFetchResult) (RetrievePublicRoadmapResult, error) {
+	entries, _ := model.ParseRoadmapMarkdown(string(res.Content), tuple.path)
+	for i := range entries {
+		entries[i].Visibility = model.VisibilityPublic
+	}
+	snap := model.RoadmapSnapshot{
+		Entries:        entries,
+		SourceRepo:     tuple.source,
+		SourceRevision: res.Revision,
+	}
+
+	h.roadmapMu.Lock()
+	defer h.roadmapMu.Unlock()
+	syncRes, syncErr := h.syncRoadmapLocked(project, snap, true)
+	if syncErr != nil {
+		reason := "roadmap snapshot could not be stored"
+		if errors.Is(syncErr, store.ErrSnapshotTooLarge) {
+			reason = "roadmap snapshot exceeds size limit"
+		}
+		return h.failPublicRetrievalLocked(project, tuple, reason)
+	}
+
+	rec := model.RoadmapVerificationRecord{
+		Status:         model.VerificationVerified,
+		VerifiedAt:     timePtr(time.Now().UTC().Truncate(time.Second)),
+		ContentHash:    syncRes.ContentHash,
+		SourceRepo:     tuple.source,
+		SourcePath:     tuple.path,
+		SourceRef:      tuple.ref,
+		SourceRevision: res.Revision,
+		SourceURL:      res.SourceURL,
+		PublicManaged:  true,
+	}
+	out := RetrievePublicRoadmapResult{Project: project, ContentHash: syncRes.ContentHash, NoOp: syncRes.NoOp, SyncedAt: syncRes.SyncedAt}
+	if err := h.store.SaveSourceVerification(project, rec); err != nil {
+		h.publicRoadmapCacheClear(project)
+		return out, err
+	}
+	h.publicRoadmapCacheSet(project, publicRoadmapCacheEntry{
+		source: tuple.source, path: tuple.path, ref: tuple.ref,
+		etag: res.ETag, revision: res.Revision, sourceURL: res.SourceURL, contentHash: syncRes.ContentHash,
+	})
+	out.Verification = rec
+	return out, nil
 }
