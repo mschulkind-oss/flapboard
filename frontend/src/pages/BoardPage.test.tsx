@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import BoardPage from './BoardPage'
@@ -172,5 +172,106 @@ describe('BoardPage', () => {
     expect(container.querySelector('.ds-shell[data-theme]')).not.toBeNull()
     const link = screen.getByRole('link', { name: 'Board refresh stalls after reconnect' })
     expect(link).toHaveAttribute('href', `/tickets/${BOARD_VIEW.Tickets?.[0].DisplayID}`)
+  })
+
+  it('shows onboarding with copyable adopt and file commands on a fresh store', async () => {
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            ...BOARD_VIEW,
+            Tickets: [],
+            TotalCount: 0,
+            Flow: { ...BOARD_VIEW.Flow, TotalCount: 0 },
+          }),
+          { status: 200 },
+        ),
+    )
+    renderAt('/')
+    expect(await screen.findByText('No tickets yet')).toBeInTheDocument()
+    expect(screen.getByText('flapboard adopt <slug>')).toBeInTheDocument()
+    expect(screen.getByText('flapboard file --project <slug> --title "..."')).toBeInTheDocument()
+    expect(screen.queryByText('No tickets match')).not.toBeInTheDocument()
+  })
+
+  it('shows the filter miss, not onboarding, when a filter is on', async () => {
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ ...BOARD_VIEW, Tickets: [], TotalCount: 4 }), {
+          status: 200,
+        }),
+    )
+    renderAt('/?q=nothing-matches')
+    expect(await screen.findByText('No tickets match')).toBeInTheDocument()
+    expect(screen.queryByText('No tickets yet')).not.toBeInTheDocument()
+  })
+
+  it('lists active filters as chips and removes one on click', async () => {
+    renderAt('/?q=csv&project=beta')
+    await screen.findByText('Export CSV of dispatch table')
+    const chips = screen.getByRole('group', { name: 'Active filters' })
+    expect(within(chips).getByRole('button', { name: 'Remove Search: csv' })).toBeInTheDocument()
+    expect(within(chips).getByRole('button', { name: 'Remove Project: beta' })).toBeInTheDocument()
+    fireEvent.click(within(chips).getByRole('button', { name: 'Remove Project: beta' }))
+    await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/v1/ui/board?q=csv'))
+  })
+
+  it('shows no chips and labels the default status explicitly', async () => {
+    renderAt('/')
+    await screen.findByText('Board refresh stalls after reconnect')
+    expect(screen.queryByRole('group', { name: 'Active filters' })).not.toBeInTheDocument()
+    const status = screen.getByRole('combobox', { name: 'Status' }) as HTMLSelectElement
+    expect(Array.from(status.options).map((o) => o.textContent)).toContain('active (default)')
+    expect(Array.from(status.options).map((o) => o.value)).toContain('all')
+  })
+
+  it('shows an Updated column with the relative age of each ticket', async () => {
+    const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString()
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            ...BOARD_VIEW,
+            Tickets: [
+              row(ticket({ id: 'FLAP-77', title: 'Stale claim', updated_at: threeHoursAgo })),
+            ],
+          }),
+          { status: 200 },
+        ),
+    )
+    renderAt('/')
+    expect(await screen.findByText('Stale claim')).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'Age / Updated' })).toBeInTheDocument()
+    expect(screen.getByText('3h ago')).toBeInTheDocument()
+  })
+
+  it('says cleared tickets are below only when there are cleared rows', async () => {
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            ...BOARD_VIEW,
+            Tickets: [],
+            RecentlyCleared: [],
+            TotalCount: 0,
+            Flow: { ...BOARD_VIEW.Flow, TotalCount: 2 },
+          }),
+          { status: 200 },
+        ),
+    )
+    renderAt('/')
+    expect(await screen.findByText('No active tickets')).toBeInTheDocument()
+    expect(screen.queryByText(/Cleared tickets are listed below/)).not.toBeInTheDocument()
+    expect(screen.queryByText('No tickets yet')).not.toBeInTheDocument()
+    expect(screen.queryByText('No tickets match')).not.toBeInTheDocument()
+  })
+
+  it('lists cleared tickets below the no-active message when they exist', async () => {
+    fetchMock.mockImplementation(
+      async () => new Response(JSON.stringify({ ...BOARD_VIEW, Tickets: [] }), { status: 200 }),
+    )
+    renderAt('/')
+    expect(await screen.findByText('No active tickets')).toBeInTheDocument()
+    expect(screen.getByText(/Cleared tickets are listed below/)).toBeInTheDocument()
   })
 })

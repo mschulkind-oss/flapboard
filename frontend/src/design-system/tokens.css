@@ -402,6 +402,33 @@ body {
   font-size: 12px;
   color: var(--text-secondary);
 }
+.ds-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1, 4px);
+  margin-bottom: var(--s-2);
+  font-size: 12px;
+}
+.ds-chip {
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--panel-alt);
+  color: var(--text);
+  cursor: pointer;
+}
+.ds-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .ds-ticker {
   display: inline-flex;
   flex-wrap: wrap;

@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
 import { MemoryRouter } from 'react-router-dom'
 import { BoardContent } from './BoardPage'
-import { BOARD_VIEW, BOARD_VIEW_EMPTY } from './boardFixtures'
+import { BOARD_VIEW, BOARD_VIEW_EMPTY, BOARD_VIEW_FRESH } from './boardFixtures'
 
 const meta: Meta<typeof BoardContent> = {
   title: 'Pages/Concourse board',
@@ -40,6 +40,17 @@ export const Filtered: Story = {
 
 export const Empty: Story = {
   args: { view: BOARD_VIEW_EMPTY, live: 'RECONNECTING' },
+}
+
+export const FreshStore: Story = {
+  args: { view: BOARD_VIEW_FRESH },
+}
+
+export const FilterMiss: Story = {
+  args: {
+    filters: { q: 'nothing-matches', project: '', status: '', kind: '', window: '' },
+    view: BOARD_VIEW_EMPTY,
+  },
 }
 
 export const Dark: Story = {

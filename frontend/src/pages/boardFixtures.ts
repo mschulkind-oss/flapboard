@@ -206,3 +206,10 @@ export const SIDINGS_VIEW_EMPTY: SidingsView = {
   Summary: { source_count: 0, open_count: 0, total_count: 0 },
   MissingRepoSidings: [],
 }
+
+/** A fresh store: no tickets have been filed yet, so the Dispatch band shows onboarding. */
+export const BOARD_VIEW_FRESH: BoardView = {
+  ...BOARD_VIEW_EMPTY,
+  Flow: { ...BOARD_VIEW_EMPTY.Flow, ActiveCount: 0, TotalCount: 0 },
+  TotalCount: 0,
+}

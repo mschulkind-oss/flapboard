@@ -6,7 +6,8 @@ import { useLiveView } from '../api/useLiveView'
 import { DenseTable, type DenseColumn } from '../design-system/DenseTable'
 import { SplitFlapTicker } from '../design-system/SplitFlapTicker'
 import { Band } from '../design-system/Band'
-import { Badge, EmptyState, HonestValue, type Tone } from '../design-system/Primitives'
+import { Badge, CmdCopy, EmptyState, HonestValue, type Tone } from '../design-system/Primitives'
+import { RelativeTime } from '../components/RelativeTime'
 import { nextParams, paramOr, Spark, StaleBanner, type FilterParams } from './viewUtil'
 import { AppShell } from '../design-system/AppShell'
 import { NAV_LINES } from './nav'
@@ -48,6 +49,12 @@ const DISPATCH_COLUMNS: DenseColumn<BoardRow>[] = [
   { key: 'project', header: 'Project', width: 120, render: (r) => r.Ticket.project },
   { key: 'kind', header: 'Kind', width: 90, render: (r) => r.Ticket.kind },
   { key: 'status', header: 'Status', width: 120, render: (r) => statusBadge(r.Ticket.status) },
+  {
+    key: 'updated',
+    header: 'Age / Updated',
+    width: 130,
+    render: (r) => <RelativeTime value={r.Ticket.updated_at} />,
+  },
   { key: 'priority', header: 'Priority', width: 90, render: (r) => r.Ticket.priority },
 ]
 
@@ -57,6 +64,17 @@ const CLEARED_COLUMNS: DenseColumn<BoardRow>[] = [
   { key: 'project', header: 'Project', width: 120, render: (r) => r.Ticket.project },
   { key: 'status', header: 'Status', width: 120, render: (r) => statusBadge(r.Ticket.status) },
 ]
+
+/** Filters that narrow the board. The default Status (`active`) is the server's baseline, not a filter. */
+function activeFilterChips(filters: BoardFilters): { key: keyof BoardFilters; label: string }[] {
+  const chips: { key: keyof BoardFilters; label: string }[] = []
+  if (filters.q) chips.push({ key: 'q', label: `Search: ${filters.q}` })
+  if (filters.project) chips.push({ key: 'project', label: `Project: ${filters.project}` })
+  if (filters.status && filters.status !== 'active')
+    chips.push({ key: 'status', label: `Status: ${filters.status}` })
+  if (filters.kind) chips.push({ key: 'kind', label: `Kind: ${filters.kind}` })
+  return chips
+}
 
 export interface BoardContentProps {
   view: BoardView
@@ -73,6 +91,8 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
   const flow = view.Flow
   const waiting = view.Flow.WaitingProjects ?? []
   const ticker = `${view.TotalCount} tickets · ${flow.ActiveCount} active`
+  const chips = activeFilterChips(filters)
+  const filtered = chips.length > 0
 
   return (
     <div className="ds-page" aria-label="Concourse board">
@@ -118,10 +138,11 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
           Status
           <select
             name="status"
-            value={filters.status}
+            value={filters.status === 'active' ? '' : filters.status}
             onChange={(e) => onFiltersChange({ status: e.target.value })}
           >
-            <option value="">active</option>
+            <option value="">active (default)</option>
+            <option value="all">all statuses</option>
             {(view.Statuses ?? []).map((s) => (
               <option key={s} value={s}>
                 {s}
@@ -215,8 +236,47 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
       </Band>
 
       <Band title="Dispatch">
+        {chips.length > 0 && (
+          <div className="ds-filter-chips" role="group" aria-label="Active filters">
+            {chips.map((c) => (
+              <button
+                type="button"
+                key={c.key}
+                className="ds-chip"
+                aria-label={`Remove ${c.label}`}
+                title={c.label}
+                onClick={() => onFiltersChange({ [c.key]: '' })}
+              >
+                <span className="ds-chip-label">{c.label}</span> <span aria-hidden="true">×</span>
+              </button>
+            ))}
+            <Link to="/">Clear all</Link>
+          </div>
+        )}
         {rows.length === 0 ? (
-          <EmptyState title="No tickets match">Clear the search or filters to see more.</EmptyState>
+          filtered ? (
+            <EmptyState title="No tickets match">
+              Clear the search or filters to see more.
+            </EmptyState>
+          ) : flow.TotalCount === 0 ? (
+            <div className="ds-empty" role="status">
+              <strong>No tickets yet</strong>
+              <p>Register a project, then file the first ticket into it from the host:</p>
+              <p>
+                <CmdCopy command="flapboard adopt <slug>" />
+              </p>
+              <p>
+                <CmdCopy command={'flapboard file --project <slug> --title "..."'} />
+              </p>
+            </div>
+          ) : (
+            <EmptyState title="No active tickets">
+              Nothing is open, triaged, in progress, or waiting.
+              {cleared.length > 0 && !view.RecentlyClearedUnavailable
+                ? ' Cleared tickets are listed below.'
+                : ' Set Status to all to see other tickets.'}
+            </EmptyState>
+          )
         ) : (
           <DenseTable
             columns={DISPATCH_COLUMNS}
