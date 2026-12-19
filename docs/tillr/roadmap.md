@@ -24,7 +24,3 @@ This roadmap orders active design documents and companion build plans by priorit
 ## Milestone 3: Ticket Dependency Graphs and Human Requests
 
 3. [Ticket Dependency Graphs](../design/ticket-dependency-graphs.md) ([build plan](../design/ticket-dependency-graphs-plan.md)) — makes ticket dependencies reliable across moves with cycle prevention, fulfillment notifications, human-request attribution, and an interactive dependency diagram.
-
-## Milestone 4: Dense Operator Web UI & Per-Page Persona Overhaul
-
-4. [Dense Operator Web UI & Per-Page Persona Overhaul](../design/dense-operator-web-ui.md) ([build plan](../design/dense-operator-web-ui-plan.md)) — unifies the station-concourse shell and overhauls all seven Web UI pages around four concrete operator/reader personas with compact aligned tables, side-by-side above-the-fold bands, honest-absence formatting, and dual-viewport verification.

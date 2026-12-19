@@ -1,4 +1,5 @@
 // Package web embeds and renders Flapboard's read-only split-flap Web UI.
+// Architecture and invariants: docs/reference/dense-operator-web-ui/README.md
 // Architecture and invariants: docs/reference/happy-path-onboarding-and-goldfish/README.md
 // Architecture and invariants: docs/reference/sidings-upstream-github-feedback/README.md
 package web

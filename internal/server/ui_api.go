@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/dense-operator-web-ui/view-models-and-honest-absence.md
 package server
 
 import (

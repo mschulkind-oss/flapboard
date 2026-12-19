@@ -23,7 +23,7 @@ summary: "Settles six post-cutover React SPA product decisions: one unified AppS
 
 **Needs your ruling:** None (0 open questions).
 
-**Reads with:** [`web-ui-persona-flow-audit.md`](../audits/web-ui-persona-flow-audit.md) (source walkthrough of all seven React SPA routes), [`dense-operator-web-ui.md`](dense-operator-web-ui.md) (canonical four-persona definitions and dense-operator contracts), [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) (narrative workflows to align to the four operator personas).
+**Reads with:** [`web-ui-persona-flow-audit.md`](../audits/web-ui-persona-flow-audit.md) (source walkthrough of all seven React SPA routes), [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md) (canonical four-persona definitions and dense-operator contracts), [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) (narrative workflows to align to the four operator personas).
 
 ---
 
@@ -52,14 +52,14 @@ Browser mutations remain concentrated in `/outbox` (host-signed human approval s
 ## 3. Layout Gate & Canonical Personas
 
 - **Primary above-the-fold acceptance gate (`1280×800`):** Above-the-fold placement—including 3–5 pending Outbox approval rows and prominent Dependencies visibility—is gated at `1280×800` ([OQ-5](#OQ-5)), while `0px` horizontal overflow remains enforced across `1280×800`, `1440×900`, `1920×1080`, and `390×844` in Dark and Light themes.
-- **Canonical four-persona cast:** [`dense-operator-web-ui.md`](dense-operator-web-ui.md#21-persona-definitions) defines the canonical four personas—Maya (Fleet Operator), Sam (Project Maintainer), Priya (Host Human Approver), and Derek (Scoped Consumer & Reader)—and [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) is aligned to match them ([OQ-6](#OQ-6)).
+- **Canonical four-persona cast:** [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md#persona-definitions) defines the canonical four personas—Maya (Fleet Operator), Sam (Project Maintainer), Priya (Host Human Approver), and Derek (Scoped Consumer & Reader)—and [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) is aligned to match them ([OQ-6](#OQ-6)).
 
 ## 4. What Done Looks Like
 
 1. `TicketShell` is deleted; all seven routes render inside unified `AppShell` with live sidebar counts, `aria-current="page"`, React Router links, and a 3-state `auto`/`light`/`dark` toggle (`just frontend-check` + `just storybook-build` pass).
 2. `/surveys`, `/roadmap`, and `/` clearly identify their CLI-only write paths with copyable `CmdCopy` commands.
 3. `1280×800` renders Outbox pending approvals and Ticket Dependencies above the fold with `0px` overflow across all 56 route×viewport×theme checks.
-4. [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) aligns Maya and Priya to [`dense-operator-web-ui.md`](dense-operator-web-ui.md#21-persona-definitions).
+4. [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) aligns Maya and Priya to [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md#persona-definitions).
 
 ---
 
@@ -71,5 +71,5 @@ Browser mutations remain concentrated in `/outbox` (host-signed human approval s
 | **OQ-2** | **A — Converge on one unified `AppShell` and delete `TicketShell`.** All seven routes share live counts, `aria-current="page"`, React Router links, and 3-state Auto/Light/Dark theme toggle. | 2026-12-19 | [§1 Unified Navigation Shell](#1-unified-navigation-shell) |
 | **OQ-3** | **A — Review roadmaps in the SPA, approve on the CLI.** Keeps browser mutations narrowly scoped to `/outbox` while surfacing copyable CLI approval commands on `/roadmap`. | 2026-12-19 | [§2 Browser Write Boundaries vs. CLI Workflows](#2-browser-write-boundaries-vs-cli-workflows) |
 | **OQ-4** | **A — Keep general ticket filing on the CLI.** Preserves workspace attribution and keeps `/` pure triage chrome with copyable `flapboard adopt`/`file` commands. | 2026-12-19 | [§2 Browser Write Boundaries vs. CLI Workflows](#2-browser-write-boundaries-vs-cli-workflows) |
-| **OQ-5** | **A — Gate above-the-fold placement at `1280×800`.** Matches [`dense-operator-web-ui.md`](dense-operator-web-ui.md) and guarantees 13-inch laptop operators never scroll past static summaries. | 2026-12-19 | [§3 Layout Gate & Canonical Personas](#3-layout-gate--canonical-personas) |
-| **OQ-6** | **A — Align user stories to the dense-operator personas.** Maya, Sam, Priya, and Derek from [`dense-operator-web-ui.md`](dense-operator-web-ui.md#21-persona-definitions) are the single canonical cast. | 2026-12-19 | [§3 Layout Gate & Canonical Personas](#3-layout-gate--canonical-personas) |
+| **OQ-5** | **A — Gate above-the-fold placement at `1280×800`.** Matches [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md) and guarantees 13-inch laptop operators never scroll past static summaries. | 2026-12-19 | [§3 Layout Gate & Canonical Personas](#3-layout-gate--canonical-personas) |
+| **OQ-6** | **A — Align user stories to the dense-operator personas.** Maya, Sam, Priya, and Derek from [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md#persona-definitions) are the single canonical cast. | 2026-12-19 | [§3 Layout Gate & Canonical Personas](#3-layout-gate--canonical-personas) |

@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/dense-operator-web-ui/README.md
 import { Route, Routes } from 'react-router-dom'
 import BoardPage from './pages/BoardPage'
 import SidingsPage from './pages/SidingsPage'

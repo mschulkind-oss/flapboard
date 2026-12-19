@@ -2,14 +2,14 @@
 
 - **Status:** Audit for owner review. No fixes are implemented. Every finding below is a recommendation that waits for owner approval.
 - **Scope:** The seven React SPA routes under `frontend/src/` at base `32b4f60`: `/`, `/tickets/:id`, `/sidings` (and its alias `/external`), `/surveys`, `/outbox`, `/roadmap` (and `/projects/:slug/roadmap`), `/feedback`. The route table is `frontend/src/App.tsx:23–34`.
-- **Governing inputs:** `docs/design/dense-operator-web-ui.md` [§2](../design/dense-operator-web-ui.md#2-four-personas-anchor-what-belongs-above-the-fold-on-all-seven-pages) (four personas and the persona-to-page matrix) and [§3](../design/dense-operator-web-ui.md#3-shared-dense-operator-primitives-and-cross-page-contracts) (shared primitives); `docs/design/user-stories-first-time-and-boards.md`; `DESIGN.md`; the `impeccable` skill in Operate mode (the mode for tools people use daily to get work done) and the `dense-operator-ui` skill rules.
+- **Governing inputs:** [`docs/reference/dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md) ([Canonical Personas and Above-the-Fold Matrix](../reference/dense-operator-web-ui/README.md#canonical-personas-and-above-the-fold-matrix) and [Cross-Cutting Invariants](../reference/dense-operator-web-ui/README.md#cross-cutting-invariants), graduated from the original dense-operator design doc); `docs/design/user-stories-first-time-and-boards.md`; `DESIGN.md`; the `impeccable` skill in Operate mode (the mode for tools people use daily to get work done) and the `dense-operator-ui` skill rules.
 - **Method and limits:** This is a source-based walkthrough. It reads the page components, the shared design-system primitives, and the navigation data. The pages were not rendered for this report. The above-the-fold judgments at `1280×800` and `1440×900` (Dark and Light) are inferred from component order and CSS, not measured. [§7](#7-follow-up) gives the commands for the rendered check.
-- **Terms:** *Above the fold* means visible in a `1280×800` window without scrolling, as defined in [§2](../design/dense-operator-web-ui.md#2-four-personas-anchor-what-belongs-above-the-fold-on-all-seven-pages) of the design doc. *Honest absence* means a missing value shows as `no data`, `—`, or a real `0`, never a silent `0`. *Dead end* means a state with no visible next step.
+- **Terms:** *Above the fold* means visible in a `1280×800` window without scrolling, as defined in [Shared Vocabulary](../reference/dense-operator-web-ui/README.md#shared-vocabulary) of the dense-operator Web UI reference. *Honest absence* means a missing value shows as `no data`, `—`, or a real `0`, never a silent `0`. *Dead end* means a state with no visible next step.
 
 ## Two input mismatches found before the walkthrough
 
-- **The design doc's per-page section describes the retired templates.** `dense-operator-web-ui.md` [§4](../design/dense-operator-web-ui.md#4-per-page-dense-operator-audit-and-target-specifications) audits `internal/web/templates/*.html` ("Current defects found at `9dec35a`"), and its [§1](../design/dense-operator-web-ui.md#1-visual-identity-surface-mode-and-non-negotiable-invariants) still says "Pure Go `html/template` + embedded CSS". `AGENTS.md` says those templates are retired. This audit uses [§2](../design/dense-operator-web-ui.md#2-four-personas-anchor-what-belongs-above-the-fold-on-all-seven-pages) and [§3](../design/dense-operator-web-ui.md#3-shared-dense-operator-primitives-and-cross-page-contracts) as the standard and does not read the per-page section as a description of the SPA.
-- **The personas differ between the two documents.** `dense-operator-web-ui.md` [§2.1](../design/dense-operator-web-ui.md#21-persona-definitions) calls Maya a Fleet Operator and Priya a Host Human Approver who approves gates in the browser. In `user-stories-first-time-and-boards.md`, Maya is a maintainer filing across four projects (story 1), and Priya is an upstream maintainer *agent* who triages through the CLI while a human watches the board (story 5). This audit uses the request's names, which match the design doc. See owner question Q6 in [§6](#6-owner-decisions-required-not-settled-here).
+- **The original design doc's per-page section described the retired templates.** At audit time, the superseded `dense-operator-web-ui` design doc still audited `internal/web/templates/*.html` and pure Go `html/template` + embedded CSS, even though those templates were retired; that reference has since been graduated to the React SPA in [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md) and [`pages-and-shells.md`](../reference/dense-operator-web-ui/pages-and-shells.md). This audit used the four-persona matrix and shared dense-operator invariants as the standard.
+- **The personas differ between the two documents.** [Persona Definitions](../reference/dense-operator-web-ui/README.md#persona-definitions) calls Maya a Fleet Operator and Priya a Host Human Approver who approves gates in the browser. In `user-stories-first-time-and-boards.md`, Maya is a maintainer filing across four projects (story 1), and Priya is an upstream maintainer *agent* who triages through the CLI while a human watches the board (story 5). This audit uses the request's names, which match the dense-operator reference. See owner question Q6 in [§6](#6-owner-decisions-required-not-settled-here).
 
 ## 1. Persona walkthrough
 
@@ -29,7 +29,7 @@
 
 ### 1.2 Persona by page
 
-Each cell says whether that persona's main job on that page has an obvious path. "—" means the page is not that persona's job in [§2.2](../design/dense-operator-web-ui.md#22-persona-to-page-decision-matrix).
+Each cell says whether that persona's main job on that page has an obvious path. "—" means the page is not that persona's job in the [Persona-to-Page Decision Matrix](../reference/dense-operator-web-ui/README.md#persona-to-page-decision-matrix).
 
 | Page | Maya (Fleet Operator) | Sam (Project Maintainer) | Priya (Host Human Approver) | Derek (Scoped Consumer & Reader) |
 |---|---|---|---|---|
@@ -88,7 +88,7 @@ Each cell says whether that persona's main job on that page has an obvious path.
 
 ## 3. Visual weight vs. use-case frequency
 
-How often each flow happens, taken from the persona definitions in [§2.1](../design/dense-operator-web-ui.md#21-persona-definitions) ("several times an hour" for Maya) and the user stories:
+How often each flow happens, taken from the [Persona Definitions](../reference/dense-operator-web-ui/README.md#persona-definitions) ("several times an hour" for Maya) and the user stories:
 
 - **Daily or hourly:** board triage (`/`), ticket detail (`/tickets/:id`), outbox approval for Priya (`/outbox`).
 - **Weekly:** sidings and survey tracking (`/sidings`, `/surveys`).
@@ -97,7 +97,7 @@ How often each flow happens, taken from the persona definitions in [§2.1](../de
 What the source shows:
 
 - **Board and sidings match their frequency.** Both use the shared `ds-page` and `Band` layout, and their main tables come right after the filters. `DESIGN.md` requires fixed-width `DenseTable` columns at a `13px` base size, which keeps rows short.
-- **The outbox inverts its frequency.** Two static tables, plus Notices when locked, come before the approval rows. At `1280×800` (`746px` below the top bar) the first pending item is likely at or below the fold. The design doc asks for "the first 3–5 pending approval rows" above the fold ([§2.2](../design/dense-operator-web-ui.md#22-persona-to-page-decision-matrix)).
+- **The outbox inverts its frequency.** Two static tables, plus Notices when locked, come before the approval rows. At `1280×800` (`746px` below the top bar) the first pending item is likely at or below the fold. The reference matrix asks for pending approvals above the fold ([Persona-to-Page Decision Matrix](../reference/dense-operator-web-ui/README.md#persona-to-page-decision-matrix)).
 - **The ticket header buries status.** Status is the second of up to ten items on one line, styled like the rest.
 - **The feedback composer outweighs its status.** That fits a rare action, but a user with a blocked send needs the reason before the form.
 - **Theme emphasis can split across pages.** `TicketShell` can save `auto`, and `AppShell` reads anything other than `light` as `dark` (`AppShell.tsx:20–26`). A user on a light OS who picks Auto sees a Light ticket page and Dark everywhere else.
@@ -105,7 +105,7 @@ What the source shows:
 
 ## 4. Cross-route consistency
 
-- **Two shells.** Six routes use `AppShell`: static nav, two-state Light/Dark button (`AppShell.tsx:63–70`). `/tickets/:id` uses `TicketShell`: per-project counts, pending counts, three-state Auto/Light/Dark (`TicketShell.tsx:170–343`, `:415–422`). Design doc [§3.1](../design/dense-operator-web-ui.md#31-one-consistent-navigation-shell-across-all-seven-pages) requires one shell.
+- **Two shells.** Six routes use `AppShell`: static nav, two-state Light/Dark button (`AppShell.tsx:63–70`). `/tickets/:id` uses `TicketShell`: per-project counts, pending counts, three-state Auto/Light/Dark (`TicketShell.tsx:170–343`, `:415–422`). Decision `D-UI1` in [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md#why-it-is-this-way) calls for one unified shell.
 - **Nav carries no state.** `NAV_LINES` (`pages/nav.ts:4–11`) has no counts. `AppShell` renders plain `<a href>` links with no `aria-current` (`AppShell.tsx:81–85`). `TicketShell` sets `aria-current` on most lines but not on All Lines or Sidings.
 - **Nested `<main>`.** `AppShell` renders `<main className="ds-main">` (`AppShell.tsx:88`). Feedback (`:113`), Outbox (`:171`), Surveys (`:57`), and Roadmap (`:94`) each put another `<main>` inside it. Board and Sidings use `<div className="ds-page">`.
 
@@ -154,5 +154,5 @@ Priority key: **P0** confusing or broken flow. **P1** wrong visual weight, or a 
   - `flapboard seed-demo --config <dir>/config.yaml --init-if-missing`
   - `flapboard serve --config <dir>/config.yaml --read-only --bind 127.0.0.1:<port>`
   - `node scripts/web-ui-density-metrics.mjs --base-url http://127.0.0.1:<port> --viewports 1280x800,1440x900 --themes dark,light --out-json <dir>/metrics.json --screenshots-dir <dir>/shots`
-- **Design doc refresh.** Update `dense-operator-web-ui.md` [§1](../design/dense-operator-web-ui.md#1-visual-identity-surface-mode-and-non-negotiable-invariants) and [§4](../design/dense-operator-web-ui.md#4-per-page-dense-operator-audit-and-target-specifications) to describe the SPA, not the retired templates. That is a design-doc edit for the designer, not part of this audit.
+- **Design doc refresh (completed via graduation).** The original template-era design doc has been graduated to [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md) and [`pages-and-shells.md`](../reference/dense-operator-web-ui/pages-and-shells.md) describing the shipped React SPA.
 - **No code changed.** This audit changed no production code, CSS, templates, or tests.
