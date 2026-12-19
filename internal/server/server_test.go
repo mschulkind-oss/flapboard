@@ -226,8 +226,8 @@ func TestAPIAuthScopeSSEAndWebUI(t *testing.T) {
 		t.Fatalf("expected TILLR-1 SSE event, got %q", sawEvent)
 	}
 
-	// Embedded read-only Web UI renders board, ticket page, and CSS.
-	for _, path := range []string{"/v1/ui/board", "/v1/ui/tickets/" + tk1["display_id"].(string), "/static/style.css"} {
+	// Embedded read-only Web UI renders the board and ticket view models.
+	for _, path := range []string{"/v1/ui/board", "/v1/ui/tickets/" + tk1["display_id"].(string)} {
 		resp, err := client.Get(ts.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -728,20 +728,9 @@ func TestWebCSSETagAndCacheControl(t *testing.T) {
 		return ts
 	}
 
-	// Non-devMode emits strong ETag, Cache-Control, and honors If-None-Match.
+	// Non-devMode emits a strong ETag and Cache-Control on the favicon, and honors If-None-Match.
 	ts := newServerWithDevMode(false)
 	client := ts.Client()
-
-	resp, err := client.Get(ts.URL + "/static/style.css")
-	if err != nil {
-		t.Fatalf("GET /static/style.css: %v", err)
-	}
-	cssBody, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK || len(cssBody) == 0 {
-		t.Fatalf("GET /static/style.css status=%d len=%d", resp.StatusCode, len(cssBody))
-	}
 
 	favResp, err := client.Get(ts.URL + "/favicon.svg")
 	if err != nil {
@@ -752,31 +741,17 @@ func TestWebCSSETagAndCacheControl(t *testing.T) {
 	if favResp.StatusCode != http.StatusOK || !strings.Contains(favResp.Header.Get("Content-Type"), "image/svg+xml") || !strings.Contains(string(favBody), "<svg") {
 		t.Fatalf("GET /favicon.svg status=%d ct=%q len=%d", favResp.StatusCode, favResp.Header.Get("Content-Type"), len(favBody))
 	}
-	favETag := favResp.Header.Get("ETag")
-	if favETag == "" {
-		t.Fatal("expected ETag on /favicon.svg")
-	}
-	favReq304, _ := http.NewRequest(http.MethodGet, ts.URL+"/favicon.svg", nil)
-	favReq304.Header.Set("If-None-Match", favETag)
-	fav304, err := client.Do(favReq304)
-	if err != nil {
-		t.Fatalf("GET /favicon.svg with If-None-Match: %v", err)
-	}
-	_ = fav304.Body.Close()
-	if fav304.StatusCode != http.StatusNotModified {
-		t.Fatalf("GET /favicon.svg 304 status = %d, want 304", fav304.StatusCode)
-	}
-	etag := resp.Header.Get("ETag")
+	etag := favResp.Header.Get("ETag")
 	if etag == "" || !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) || strings.HasPrefix(etag, `W/`) {
 		t.Fatalf("expected strong ETag, got %q", etag)
 	}
-	if cc := resp.Header.Get("Cache-Control"); cc != "public, max-age=60" {
-		t.Fatalf("Cache-Control = %q, want %q", cc, "public, max-age=60")
+	if cc := favResp.Header.Get("Cache-Control"); cc != "public, max-age=3600" {
+		t.Fatalf("Cache-Control = %q, want %q", cc, "public, max-age=3600")
 	}
 
 	// Matching If-None-Match returns 304 Not Modified with empty body.
 	for _, inm := range []string{etag, `"other", ` + etag, `*`} {
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/static/style.css", nil)
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/favicon.svg", nil)
 		req.Header.Set("If-None-Match", inm)
 		r304, err := client.Do(req)
 		if err != nil {
@@ -793,13 +768,13 @@ func TestWebCSSETagAndCacheControl(t *testing.T) {
 		if got := r304.Header.Get("ETag"); got != etag {
 			t.Fatalf("304 ETag = %q, want %q", got, etag)
 		}
-		if got := r304.Header.Get("Cache-Control"); got != "public, max-age=60" {
-			t.Fatalf("304 Cache-Control = %q, want %q", got, "public, max-age=60")
+		if got := r304.Header.Get("Cache-Control"); got != "public, max-age=3600" {
+			t.Fatalf("304 Cache-Control = %q, want %q", got, "public, max-age=3600")
 		}
 	}
 
-	// Non-matching If-None-Match returns 200 OK with CSS body.
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/static/style.css", nil)
+	// Non-matching If-None-Match returns 200 OK with the full favicon body.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/favicon.svg", nil)
 	req.Header.Set("If-None-Match", `"stale-etag"`)
 	r200, err := client.Do(req)
 	if err != nil {
@@ -807,22 +782,21 @@ func TestWebCSSETagAndCacheControl(t *testing.T) {
 	}
 	b200, _ := io.ReadAll(r200.Body)
 	_ = r200.Body.Close()
-	if r200.StatusCode != http.StatusOK || !bytes.Equal(b200, cssBody) {
+	if r200.StatusCode != http.StatusOK || !bytes.Equal(b200, favBody) {
 		t.Fatalf("stale If-None-Match status=%d len=%d (want 200 and full body)", r200.StatusCode, len(b200))
 	}
 
 	// DevMode omits ETag and Cache-Control and does not return 304.
 	devTS := newServerWithDevMode(true)
-	devReq, _ := http.NewRequest(http.MethodGet, devTS.URL+"/static/style.css", nil)
+	devReq, _ := http.NewRequest(http.MethodGet, devTS.URL+"/favicon.svg", nil)
 	devReq.Header.Set("If-None-Match", "*")
 	devResp, err := devTS.Client().Do(devReq)
 	if err != nil {
-		t.Fatalf("GET /static/style.css in devMode: %v", err)
+		t.Fatalf("GET /favicon.svg in devMode: %v", err)
 	}
-	devBody, _ := io.ReadAll(devResp.Body)
 	_ = devResp.Body.Close()
-	if devResp.StatusCode != http.StatusOK || len(devBody) == 0 {
-		t.Fatalf("devMode GET /static/style.css status=%d len=%d", devResp.StatusCode, len(devBody))
+	if devResp.StatusCode != http.StatusOK {
+		t.Fatalf("devMode GET /favicon.svg status=%d", devResp.StatusCode)
 	}
 	if got := devResp.Header.Get("ETag"); got != "" {
 		t.Fatalf("devMode expected no ETag, got %q", got)
@@ -958,112 +932,6 @@ func TestServerWatchersEndpointsAndCrossProjectSSE(t *testing.T) {
 		if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"project":"proj-b"`) {
 			t.Fatalf("trusted-proxy X-Scope-Project leaked cross-project watcher event: %s", line)
 		}
-	}
-}
-
-func TestWebEvents_DevModeLiveReload(t *testing.T) {
-	t.Parallel()
-	devDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(devDir, "static"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(devDir, "templates"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cssPath := filepath.Join(devDir, "static", "style.css")
-	boardPath := filepath.Join(devDir, "templates", "board.html")
-	if err := os.WriteFile(cssPath, []byte("body{color:red}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(boardPath, []byte("<html>v1</html>\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	dir := t.TempDir()
-	cfg := &config.Config{
-		StoreDir: filepath.Join(dir, "store"),
-		DBPath:   filepath.Join(dir, "flapboard.db"),
-		Tokens:   []config.TokenEntry{{Name: "test", Value: "fb_dev_reload"}},
-	}
-	st, err := store.NewMarkdownStore(cfg.StoreDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idx, err := index.Open(cfg.DBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h, err := hub.New(cfg, st, idx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = h.Close() })
-
-	srv, err := New(h, Options{
-		DevMode:   true,
-		DevWebDir: devDir,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/ui/events", nil)
-	resp, err := ts.Client().Do(req)
-	if err != nil {
-		t.Fatalf("GET /ui/events: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	sc := bufio.NewScanner(resp.Body)
-	readEvent := func() (evName, data string) {
-		for sc.Scan() {
-			line := sc.Text()
-			if strings.HasPrefix(line, "event: ") {
-				evName = strings.TrimPrefix(line, "event: ")
-			} else if strings.HasPrefix(line, "data: ") {
-				data = strings.TrimPrefix(line, "data: ")
-			} else if line == "" && evName != "" {
-				return evName, data
-			}
-		}
-		return "", ""
-	}
-
-	ev, data := readEvent()
-	if ev != "hello" || !strings.Contains(data, `"boot":"`) {
-		t.Fatalf("first event = (%q, %q), want hello with boot ID", ev, data)
-	}
-
-	writeAtomic := func(path, content string) {
-		t.Helper()
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(tmp, path); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Modify CSS -> expect dev_reload css event.
-	time.Sleep(25 * time.Millisecond)
-	writeAtomic(cssPath, "body{color:blue}\n")
-	ev, data = readEvent()
-	if ev != "dev_reload" || data != `{"kind":"css"}` {
-		t.Fatalf("css change event = (%q, %q), want (dev_reload, {\"kind\":\"css\"})", ev, data)
-	}
-
-	// Modify template -> expect dev_reload page event.
-	time.Sleep(25 * time.Millisecond)
-	writeAtomic(boardPath, "<html>v2</html>\n")
-	ev, data = readEvent()
-	if ev != "dev_reload" || data != `{"kind":"page"}` {
-		t.Fatalf("template change event = (%q, %q), want (dev_reload, {\"kind\":\"page\"})", ev, data)
 	}
 }
 
@@ -1678,11 +1546,10 @@ func TestWebUISecurityHeaders(t *testing.T) {
 		path        string
 		contentType string
 	}{
-		{"/static/style.css", "text/css"},
 		{"/favicon.svg", "image/svg+xml"},
 		{"/static/favicon.svg", "image/svg+xml"},
 	}
-	var cssETag string
+	var faviconETag string
 	for _, tc := range staticRoutes {
 		resp, err := client.Get(ts.URL + tc.path)
 		if err != nil {
@@ -1697,23 +1564,23 @@ func TestWebUISecurityHeaders(t *testing.T) {
 			t.Errorf("GET %s Content-Type = %q, want %q", tc.path, resp.Header.Get("Content-Type"), tc.contentType)
 		}
 		assertWebSecurityHeaders(t, resp.Header, tc.path)
-		if tc.path == "/static/style.css" {
-			cssETag = resp.Header.Get("ETag")
+		if tc.path == "/static/favicon.svg" {
+			faviconETag = resp.Header.Get("ETag")
 		}
 	}
 
 	// 304 Not Modified on static assets also carries security headers.
-	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/static/style.css", nil)
-	req304.Header.Set("If-None-Match", cssETag)
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/static/favicon.svg", nil)
+	req304.Header.Set("If-None-Match", faviconETag)
 	resp304, err := client.Do(req304)
 	if err != nil {
-		t.Fatalf("GET /static/style.css 304: %v", err)
+		t.Fatalf("GET /static/favicon.svg 304: %v", err)
 	}
 	_ = resp304.Body.Close()
 	if resp304.StatusCode != http.StatusNotModified {
-		t.Fatalf("GET /static/style.css 304 status = %d, want 304", resp304.StatusCode)
+		t.Fatalf("GET /static/favicon.svg 304 status = %d, want 304", resp304.StatusCode)
 	}
-	assertWebSecurityHeaders(t, resp304.Header, "/static/style.css (304)")
+	assertWebSecurityHeaders(t, resp304.Header, "/static/favicon.svg (304)")
 
 	// /ui/events SSE stream carries security headers and streams events.
 	sseCtx, sseCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1917,7 +1784,7 @@ func TestWebAuthRedirect401BearerAndCookieLogin(t *testing.T) {
 	}
 
 	// Static assets and GET /login remain accessible.
-	for _, pub := range []string{"/login", "/static/style.css", "/favicon.svg"} {
+	for _, pub := range []string{"/login", "/favicon.svg"} {
 		r, err := client.Get(tsRW.URL + pub)
 		if err != nil {
 			t.Fatalf("GET %s: %v", pub, err)

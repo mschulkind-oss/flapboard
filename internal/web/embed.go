@@ -7,8 +7,8 @@ import (
 	"bytes"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"html"
 	"html/template"
 	"io"
 	"math"
@@ -16,9 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/yuin/goldmark"
@@ -28,7 +26,7 @@ import (
 	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 )
 
-//go:embed templates/*.html static/*.css static/*.svg
+//go:embed static/favicon.svg
 var embeddedFS embed.FS
 
 // ProjectNavItem holds display metadata, live ticket counts, and external links for a project.
@@ -133,35 +131,6 @@ func PartitionSidebarProjects(projects []ProjectNavItem, selected string) (top, 
 		}
 	}
 	return top, other
-}
-
-// FormatCountOrAbsence renders a count that is either measured (available) or absent.
-// An unavailable metric renders "no data" even when n is zero, so failures never look like zeros.
-func FormatCountOrAbsence(n int, available bool) string {
-	if !available {
-		return "no data"
-	}
-	return strconv.Itoa(n)
-}
-
-// FormatOptionalCount renders an optional count. A measured zero means "not set" and renders "—";
-// an unavailable metric renders "no data".
-func FormatOptionalCount(n int, available bool) string {
-	if !available {
-		return "no data"
-	}
-	if n == 0 {
-		return "—"
-	}
-	return strconv.Itoa(n)
-}
-
-// FormatOptionalText renders an optional text cell; an empty or whitespace-only value renders "—".
-func FormatOptionalText(s string) string {
-	if strings.TrimSpace(s) == "" {
-		return "—"
-	}
-	return strings.TrimSpace(s)
 }
 
 // SparkPoint is a single serialized coordinate for interactive hover scrubbing on a sparkline.
@@ -356,21 +325,6 @@ type BoardData struct {
 	FiledByCount               int
 	ExternalSummary            model.ExternalSummary
 	FilterURLs                 BoardFilterURLs
-}
-
-// HasActiveFilter reports whether any board filter or search narrows the Concourse view.
-// The window selector is a display range, and the default "active" status is the
-// baseline view, so neither counts as a filter.
-func (d BoardData) HasActiveFilter() bool {
-	if s := strings.TrimSpace(d.SelectedStatus); s != "" && s != "active" {
-		return true
-	}
-	for _, v := range []string{d.SelectedProj, d.SelectedKind, d.SelectedPriority, d.SelectedSeverity, d.SelectedTopic, d.SelectedLabel, d.Query} {
-		if strings.TrimSpace(v) != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // BoardFilterURLs holds precomputed base/clear URLs for clickable board filter chips.
@@ -734,20 +688,6 @@ func ShortSHA(sha string) string {
 	return sha
 }
 
-// ciStatusClass maps a ci_status value onto a CSS modifier class.
-func ciStatusClass(s string) string {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "success":
-		return "ci-success"
-	case "failure", "failed", "error":
-		return "ci-failure"
-	case "":
-		return "ci-unknown"
-	default:
-		return "ci-pending"
-	}
-}
-
 // BoardRow represents a single row on the split-flap board.
 type BoardRow struct {
 	Ticket           model.Ticket
@@ -890,17 +830,13 @@ type Renderer struct {
 	linkCfg           LinkConfig
 	allowedImageHosts []string
 	md                goldmark.Markdown
-	funcs             template.FuncMap
-	cache             *templateCache
 	// sink, when set, receives each prepared view model in place of rendered HTML.
 	sink func(any)
 }
 
-// templateCache holds parsed embedded templates. It is shared by shallow copies of a Renderer.
-type templateCache struct {
-	mu    sync.RWMutex
-	tmpls map[string]*template.Template
-}
+// ErrHTMLRenderingRetired is returned by a Render method that has no view sink. The HTML
+// templates are retired; /v1/ui/* is the only caller and always sets a sink.
+var ErrHTMLRenderingRetired = errors.New("web: HTML rendering is retired; use the /v1/ui/* view models")
 
 // WithViewSink returns a shallow copy of r whose Render methods pass each prepared view model to fn
 // instead of writing HTML. The copy shares r's template cache; r itself is unchanged.
@@ -917,59 +853,12 @@ func NewRenderer(devMode bool, devDir string, opts ...RendererOption) *Renderer 
 		devDir = filepath.Join("internal", "web")
 	}
 	r := &Renderer{
-		cache:   &templateCache{},
 		devMode: devMode,
 		devDir:  devDir,
 		md:      goldmark.New(goldmark.WithExtensions(extension.GFM)),
-		funcs: template.FuncMap{
-			"upper": strings.ToUpper,
-			"fmtTime": func(t time.Time) string {
-				if t.IsZero() {
-					return ""
-				}
-				return t.UTC().Format("2006-01-02 15:04 UTC")
-			},
-			"isoTime": func(t time.Time) string {
-				if t.IsZero() {
-					return ""
-				}
-				return t.UTC().Format(time.RFC3339)
-			},
-			"relTime": formatRelativeTime,
-			"shortActor": func(a string) string {
-				a = strings.TrimSpace(a)
-				a = strings.TrimPrefix(a, "project:")
-				a = strings.TrimSuffix(a, "/agent")
-				return a
-			},
-			"statusClass": func(s string) string {
-				return "status-" + strings.ReplaceAll(strings.ToLower(s), "_", "-")
-			},
-			"boardFilterURL":   buildBoardFilterURL,
-			"displayReporter":  displayReporter,
-			"reporterTitle":    reporterTitle,
-			"externalShortRef": externalShortRef,
-			"shortSHA":         ShortSHA,
-			"ciStatusClass":    ciStatusClass,
-			"humanAuthBadge":   renderHumanAuthBadge,
-			"fmtCount":         FormatCountOrAbsence,
-			"fmtOptCount":      FormatOptionalCount,
-			"fmtOpt":           FormatOptionalText,
-			"add":              func(a, b int) int { return a + b },
-		},
 	}
 	for _, opt := range opts {
 		opt(r)
-	}
-	if !r.devMode {
-		r.cache.tmpls = make(map[string]*template.Template, 7)
-		_, _ = r.loadTemplate("board.html")
-		_, _ = r.loadTemplate("ticket.html")
-		_, _ = r.loadTemplate("surveys.html")
-		_, _ = r.loadTemplate("external.html")
-		_, _ = r.loadTemplate("outbox.html")
-		_, _ = r.loadTemplate("feedback.html")
-		_, _ = r.loadTemplate("roadmap.html")
 	}
 	return r
 }
@@ -1081,15 +970,11 @@ func (r *Renderer) RenderBoard(w io.Writer, data BoardData) error {
 	enrichBoardRowDisplay(data.Tickets)
 	enrichBoardRowDisplay(data.RecentlyCleared)
 	enrichBoardRowDisplay(data.FiledByTickets)
-	if r.sink != nil {
-		r.sink(data)
-		return nil
+	if r.sink == nil {
+		return ErrHTMLRenderingRetired
 	}
-	tmpl, err := r.loadTemplate("board.html")
-	if err != nil {
-		return err
-	}
-	return tmpl.Execute(w, &data)
+	r.sink(data)
+	return nil
 }
 
 func enrichBoardRowDisplay(rows []BoardRow) {
@@ -1104,45 +989,33 @@ func enrichBoardRowDisplay(rows []BoardRow) {
 func (r *Renderer) RenderExternal(w io.Writer, data ExternalData) error {
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
-	if r.sink != nil {
-		r.sink(data)
-		return nil
+	if r.sink == nil {
+		return ErrHTMLRenderingRetired
 	}
-	tmpl, err := r.loadTemplate("external.html")
-	if err != nil {
-		return err
-	}
-	return tmpl.Execute(w, &data)
+	r.sink(data)
+	return nil
 }
 
 // RenderSurveys renders the Concourse /surveys directory page.
 func (r *Renderer) RenderSurveys(w io.Writer, data SurveysData) error {
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
-	if r.sink != nil {
-		r.sink(data)
-		return nil
+	if r.sink == nil {
+		return ErrHTMLRenderingRetired
 	}
-	tmpl, err := r.loadTemplate("surveys.html")
-	if err != nil {
-		return err
-	}
-	return tmpl.Execute(w, &data)
+	r.sink(data)
+	return nil
 }
 
 // RenderRoadmap renders the Roadmap & Docs tab (GET /roadmap and GET /projects/{slug}/roadmap).
 func (r *Renderer) RenderRoadmap(w io.Writer, data RoadmapData) error {
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
-	if r.sink != nil {
-		r.sink(data)
-		return nil
+	if r.sink == nil {
+		return ErrHTMLRenderingRetired
 	}
-	tmpl, err := r.loadTemplate("roadmap.html")
-	if err != nil {
-		return err
-	}
-	return tmpl.Execute(w, &data)
+	r.sink(data)
+	return nil
 }
 
 // RenderOutbox renders the Pending External Outbox page (GET /outbox).
@@ -1152,30 +1025,22 @@ func (r *Renderer) RenderOutbox(w io.Writer, data OutboxData) error {
 	for i := range data.PRActions {
 		data.PRActions[i].ReadOnly = r.readOnly
 	}
-	if r.sink != nil {
-		r.sink(data)
-		return nil
+	if r.sink == nil {
+		return ErrHTMLRenderingRetired
 	}
-	tmpl, err := r.loadTemplate("outbox.html")
-	if err != nil {
-		return err
-	}
-	return tmpl.Execute(w, &data)
+	r.sink(data)
+	return nil
 }
 
 // RenderFeedback renders the "Send Feedback to Flapboard" page (GET /feedback).
 func (r *Renderer) RenderFeedback(w io.Writer, data FeedbackData) error {
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
-	if r.sink != nil {
-		r.sink(data)
-		return nil
+	if r.sink == nil {
+		return ErrHTMLRenderingRetired
 	}
-	tmpl, err := r.loadTemplate("feedback.html")
-	if err != nil {
-		return err
-	}
-	return tmpl.Execute(w, &data)
+	r.sink(data)
+	return nil
 }
 
 // RenderTicket renders a single ticket detail page.
@@ -1392,15 +1257,11 @@ func (r *Renderer) RenderTicketDetail(w io.Writer, t model.Ticket, comments []mo
 		DevMode:                 r.devMode,
 		ReadOnly:                r.readOnly,
 	}
-	if r.sink != nil {
-		r.sink(page)
-		return nil
+	if r.sink == nil {
+		return ErrHTMLRenderingRetired
 	}
-	tmpl, err := r.loadTemplate("ticket.html")
-	if err != nil {
-		return err
-	}
-	return tmpl.Execute(w, page)
+	r.sink(page)
+	return nil
 }
 
 func shortActorName(a string) string {
@@ -1475,41 +1336,6 @@ func buildBoardFilterURLs(data *BoardData) BoardFilterURLs {
 		SetLabel:      setLabel,
 		ClearLabel:    clearLabel,
 	}
-}
-
-func buildBoardFilterURL(data *BoardData, key, val string) string {
-	val = strings.TrimSpace(val)
-	if data.FilterURLs.SetStatus == "" {
-		data.FilterURLs = buildBoardFilterURLs(data)
-	}
-	u := data.FilterURLs
-	var setPrefix, clearURL, cur string
-	switch key {
-	case "project":
-		setPrefix, clearURL, cur = u.SetProject, u.ClearProject, data.SelectedProj
-	case "status":
-		if strings.EqualFold(strings.TrimSpace(data.SelectedStatus), val) && val != "active" {
-			return u.ResetStatus
-		}
-		if val == "" {
-			return u.ResetStatus
-		}
-		return u.SetStatus + url.QueryEscape(val)
-	case "kind":
-		setPrefix, clearURL, cur = u.SetKind, u.ClearKind, data.SelectedKind
-	case "priority":
-		setPrefix, clearURL, cur = u.SetPriority, u.ClearPriority, data.SelectedPriority
-	case "severity":
-		setPrefix, clearURL, cur = u.SetSeverity, u.ClearSeverity, data.SelectedSeverity
-	case "topic":
-		setPrefix, clearURL, cur = u.SetTopic, u.ClearTopic, data.SelectedTopic
-	case "label":
-		setPrefix, clearURL, cur = u.SetLabel, u.ClearLabel, data.SelectedLabel
-	}
-	if val == "" || strings.EqualFold(strings.TrimSpace(cur), val) {
-		return clearURL
-	}
-	return setPrefix + url.QueryEscape(val)
 }
 
 func githubAuthor(t model.Ticket) string {
@@ -1590,16 +1416,6 @@ func buildUpstreamPreview(ticketBody string, comments []model.Comment) (string, 
 	return strings.Join(parts, "\n\n---\n\n"), opts
 }
 
-// ReadCSS returns the stylesheet bytes (from disk in --dev mode, embedded otherwise).
-func (r *Renderer) ReadCSS() ([]byte, error) {
-	if r.devMode {
-		if b, err := os.ReadFile(filepath.Join(r.devDir, "static", "style.css")); err == nil {
-			return b, nil
-		}
-	}
-	return embeddedFS.ReadFile("static/style.css")
-}
-
 // ReadFavicon returns the SVG favicon bytes (from disk in --dev mode, embedded otherwise).
 func (r *Renderer) ReadFavicon() ([]byte, error) {
 	if r.devMode {
@@ -1608,75 +1424,6 @@ func (r *Renderer) ReadFavicon() ([]byte, error) {
 		}
 	}
 	return embeddedFS.ReadFile("static/favicon.svg")
-}
-
-// DevDir returns the filesystem directory used for templates and static assets in dev mode.
-func (r *Renderer) DevDir() string {
-	return r.devDir
-}
-
-func (r *Renderer) loadTemplate(name string) (*template.Template, error) {
-	if r.devMode {
-		p := filepath.Join(r.devDir, "templates", name)
-		if b, err := os.ReadFile(p); err == nil {
-			return template.New(name).Funcs(r.funcs).Parse(string(b))
-		}
-		b, err := embeddedFS.ReadFile("templates/" + name)
-		if err != nil {
-			return nil, fmt.Errorf("read embedded template %s: %w", name, err)
-		}
-		return template.New(name).Funcs(r.funcs).Parse(string(b))
-	}
-
-	r.cache.mu.RLock()
-	if tmpl, ok := r.cache.tmpls[name]; ok {
-		r.cache.mu.RUnlock()
-		return tmpl, nil
-	}
-	r.cache.mu.RUnlock()
-
-	r.cache.mu.Lock()
-	defer r.cache.mu.Unlock()
-	if tmpl, ok := r.cache.tmpls[name]; ok {
-		return tmpl, nil
-	}
-	b, err := embeddedFS.ReadFile("templates/" + name)
-	if err != nil {
-		return nil, fmt.Errorf("read embedded template %s: %w", name, err)
-	}
-	tmpl, err := template.New(name).Funcs(r.funcs).Parse(string(b))
-	if err != nil {
-		return nil, err
-	}
-	if r.cache.tmpls == nil {
-		r.cache.tmpls = make(map[string]*template.Template, 2)
-	}
-	r.cache.tmpls[name] = tmpl
-	return tmpl, nil
-}
-
-func formatRelativeTime(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	d := time.Since(t)
-	if d < 0 {
-		d = 0
-	}
-	switch {
-	case d < 10*time.Second:
-		return "just now"
-	case d < time.Minute:
-		return fmt.Sprintf("%ds ago", int(d.Seconds()))
-	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh ago", int(d.Hours()))
-	case d < 14*24*time.Hour:
-		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-	default:
-		return t.UTC().Format("Jan 2")
-	}
 }
 
 func describeFeedbackStyle(raw string) (string, string) {
@@ -1700,21 +1447,6 @@ func describeFeedbackStyle(raw string) (string, string) {
 		}
 		return strings.Join(parts, " "), fmt.Sprintf("Custom project preference (%s) guiding agents and humans on what details to include when filing tickets.", raw)
 	}
-}
-
-func renderHumanAuthBadge(sb SidebarData) template.HTML {
-	if sb.HumanAuthenticated {
-		return template.HTML(`<span class="human-auth-badge human-verified" title="Valid host-signed human browser session">Certified Human</span>`)
-	}
-	cmd := "flapboard auth browser"
-	if origin := strings.TrimSpace(sb.HumanAuthOrigin); origin != "" {
-		cmd += " --url " + origin
-	}
-	escapedCmd := html.EscapeString(cmd)
-	return template.HTML(fmt.Sprintf(
-		`<details class="human-auth-badge human-unverified"><summary class="human-auth-summary" title="Human approval locked — click for unlock command">Allegedly a Bot (unverified)</summary><div class="human-auth-hint"><p>Human approvals require a host-signed session cookie. Run on the host:</p><code>%s</code></div></details>`,
-		escapedCmd,
-	))
 }
 
 // TicketGraphRow is one ticket in the ticket page's dependency diagram and linked list. Every

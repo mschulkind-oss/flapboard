@@ -189,23 +189,102 @@ func TestHintsFromDoctorResolveAgainstLiveCLI(t *testing.T) {
 	verifyHints(t, "doctor repairs", extractFlapboardHints(strings.Join(all, "\n")))
 }
 
-func TestHintsFromWebTemplatesResolveAgainstLiveCLI(t *testing.T) {
-	files, err := filepath.Glob(filepath.Join("..", "web", "templates", "*.html"))
+func TestHintsFromWebUIResolveAgainstLiveCLI(t *testing.T) {
+	var files []string
+	err := filepath.WalkDir(filepath.Join("..", "..", "frontend", "src"), func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if strings.HasSuffix(name, ".tsx") && !strings.HasSuffix(name, ".test.tsx") && !strings.HasSuffix(name, ".stories.tsx") {
+			files = append(files, p)
+		}
+		return nil
+	})
 	if err != nil || len(files) == 0 {
-		t.Fatalf("no web templates found: %v", err)
+		t.Fatalf("no React sources found: %v", err)
 	}
 	sort.Strings(files)
+	yielded := 0
 	for _, f := range files {
 		raw, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
-		text := string(raw)
-		hints := extractFlapboardHints(text)
-		if len(hints) == 0 && !strings.Contains(text, "flapboard") {
+		sources := tsxHintSources(string(raw))
+		if len(sources) == 0 {
 			continue
 		}
+		hints := extractFlapboardHints(strings.Join(sources, "\n"))
+		if len(hints) == 0 {
+			continue
+		}
+		yielded++
 		verifyHints(t, filepath.Base(f), hints)
+	}
+	if yielded == 0 {
+		t.Fatal("no React source yielded a flapboard hint; the scan or source is broken")
+	}
+}
+
+// tsxHintSources returns the text inside each JS string literal or JSX text run that
+// contains "flapboard ". Delimiters are not returned, so no quote or backtick reaches
+// extractFlapboardHints, and each ${...} interpolation becomes the placeholder x.
+func tsxHintSources(src string) []string {
+	var out []string
+	add := func(s string) {
+		if strings.Contains(s, "flapboard ") {
+			out = append(out, tsxInterpolationRe.ReplaceAllString(s, "x"))
+		}
+	}
+	for _, m := range tsxTemplateLiteralRe.FindAllStringSubmatch(src, -1) {
+		add(m[1])
+	}
+	for _, line := range strings.Split(src, "\n") {
+		for _, m := range tsxSingleQuotedRe.FindAllStringSubmatch(line, -1) {
+			add(m[1])
+		}
+		for _, m := range tsxDoubleQuotedRe.FindAllStringSubmatch(line, -1) {
+			add(m[1])
+		}
+		for _, m := range tsxJSXTextRe.FindAllStringSubmatch(line, -1) {
+			add(m[1])
+		}
+	}
+	return out
+}
+
+var (
+	tsxTemplateLiteralRe = regexp.MustCompile("(?s)`([^`]*)`")
+	tsxSingleQuotedRe    = regexp.MustCompile(`'([^'\n]*)'`)
+	tsxDoubleQuotedRe    = regexp.MustCompile(`"([^"\n]*)"`)
+	tsxJSXTextRe         = regexp.MustCompile(`>([^<>{}\n]*)<`)
+	tsxInterpolationRe   = regexp.MustCompile(`\$\{[^}]*\}`)
+)
+
+func TestTSXHintSourcesStripDelimiters(t *testing.T) {
+	cases := []struct {
+		src  string
+		want []string
+	}{
+		{`export const AUTH_COMMAND = 'flapboard auth browser'`, []string{"auth", "browser"}},
+		{`<CmdCopy command="flapboard serve" />`, []string{"serve"}},
+		{"`flapboard github enable --siding ${project}`", []string{"github", "enable", "--siding", "x"}},
+		{`<code>flapboard serve</code>`, []string{"serve"}},
+		{"`flapboard file --siding ${slug} --kind idea --title \"<what you need>\"`", []string{"file", "--siding", "x", "--kind", "idea", "--title"}},
+	}
+	for _, c := range cases {
+		sources := tsxHintSources(c.src)
+		if len(sources) != 1 {
+			t.Fatalf("%s: want 1 source, got %q", c.src, sources)
+		}
+		hints := extractFlapboardHints(strings.Join(sources, "\n"))
+		if len(hints) != 1 || strings.Join(hints[0], " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: want tokens %v, got %v", c.src, c.want, hints)
+		}
 	}
 }
 

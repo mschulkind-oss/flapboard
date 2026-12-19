@@ -425,7 +425,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	dbPathOverride := fs.String("db-path", "", "override ephemeral SQLite DB path")
 	trustActor := fs.Bool("trust-actor-header", false, "trust X-Actor and enforce X-Scope-Project from loopback reverse proxy")
 	devMode := fs.Bool("dev", false, "reload Web UI templates and CSS from disk on every request")
-	devWebDir := fs.String("dev-web-dir", "", "path to internal/web directory in --dev mode")
+	devWebDir := fs.String("dev-web-dir", "", "path to the web package directory (locates static/favicon.svg) in --dev mode")
 	disableWebUI := fs.Bool("disable-web-ui", false, "disable the embedded read-only Web UI")
 	readOnly := fs.Bool("read-only", false, "refuse all write HTTP methods (safe for read-only store previews)")
 	vantageURL := fs.String("vantage-url", "", "base URL of a running Vantage instance for doc links (also FLAPBOARD_VANTAGE_URL)")

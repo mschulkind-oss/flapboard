@@ -16,7 +16,7 @@ Repo-specific guidance only. Portfolio-wide standards live in user-level agent c
 - **Branching discussions:** Comments get sequential per-ticket IDs (`c1`, `c2`, …), support arbitrary-depth replies via `parent_id` (`--reply-to`), and can be resolved/reopened (`PATCH /v1/tickets/{id}/comments/{cid}`).
 - **Searchable project metadata:** `project.yaml` stores optional `repo`, `keywords`, and `metadata` key-value pairs searchable via `GET /v1/projects?q=...` and `flapboard projects --query`.
 - **Trusted-proxy seam:** `flapboard serve --trust-actor-header` trusts `X-Actor` and enforces strict `X-Scope-Project` isolation on collection, search, SSE, and item-addressed routes (`404` on cross-project access).
-- **Embedded read-only Web UI:** `internal/web/` embeds HTML templates and CSS via `//go:embed` (tracked in Git so `go install ...@latest` always compiles cleanly). Under `--dev`, templates/CSS are read from disk for live reload.
+- **Vite + React SPA:** the Web UI is a Vite + React single-page app in `frontend/`. Its build is mirrored into `web/dist/` and embedded via `//go:embed` (only `web/dist/.gitkeep` is tracked, so `go install ...@latest` compiles on a fresh checkout without npm). `/v1/ui/*` serves JSON view models built by `internal/web`; the SPA renders them. The Go HTML templates and `style.css` are retired.
 
 ## Project Structure
 
@@ -27,7 +27,8 @@ Repo-specific guidance only. Portfolio-wide standards live in user-level agent c
 - `internal/index/`: Ephemeral SQLite + FTS5 database, event log, idempotency cache, and reindex engine.
 - `internal/hub/`: Coordinator tying `MarkdownStore` + `SQLite` index + `cskr/pubsub` together.
 - `internal/server/`: HTTP + SSE API (`net/http`), bearer auth, trusted-proxy scoping, and read-only Web UI routes.
-- `internal/web/`: Embedded `html/template` + CSS read-only split-flap board and ticket detail views.
+- `internal/web/`: Go view-model builders for `/v1/ui/*` (board, ticket, external, surveys, roadmap, outbox, feedback). `Render*` methods hand a view model to a sink and return `ErrHTMLRenderingRetired` when none is set. Also embeds `static/favicon.svg`.
+- `frontend/`: Vite + React SPA source (`src/`), built into `web/dist/`.
 - `internal/cli/`: Subcommands (`init`, `serve`, `adopt`, `projects`, `file`, `move`, `comment`, `show`, `list`, `search`, `update`, `watch`, `reindex`, `doctor`).
 - `docs/design/founding.md`: Founding design document.
 
@@ -35,5 +36,5 @@ Repo-specific guidance only. Portfolio-wide standards live in user-level agent c
 
 - `just check`: Format, lint, and run all tests.
 - `just check-ci`: Read-only verification gate (`gofmt`, `go vet`, `staticcheck`, `go test ./...`).
-- `just dev`: Live-reload development server via `air` (`flapboard serve --dev`).
+- `just dev`: Live-reload dev loop via `overmind`, which runs the Go backend (`air`, `flapboard serve --dev`) and Vite HMR from the Procfile.
 - `just build`: Build `./flapboard` binary.

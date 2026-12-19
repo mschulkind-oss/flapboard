@@ -17,8 +17,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -27,8 +25,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cskr/pubsub/v2"
-	"github.com/fsnotify/fsnotify"
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
@@ -56,7 +52,7 @@ type Options struct {
 	GitHubRunner       githubsync.Runner
 	LinkConfig         web.LinkConfig
 	HeartbeatInterval  time.Duration
-	// Deprecated: dev live-reload now uses fsnotify; kept for backwards compatibility.
+	// Deprecated: unused since the dev asset watcher was retired; kept for backwards compatibility.
 	DevPollInterval time.Duration
 	Logger          *slog.Logger
 	Verbose         bool
@@ -86,10 +82,6 @@ type Server struct {
 	// humanCodeConsumers maps a minted consumer link code to its principal name.
 	humanCodeConsumers map[string]string
 	humanClock         func() time.Time
-	devBus             *pubsub.PubSub[string, string]
-	devWatchCancel     context.CancelFunc
-	devWatchDone       chan struct{}
-	closeOnce          sync.Once
 	// projectedSeqMu serializes per-caller D10 projected event sequence state (projected_seq.go).
 	projectedSeqMu sync.Mutex
 	projBootID     string
@@ -140,25 +132,12 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 		humanToken:    humanToken,
 		humanCodes:    make(map[string]time.Time),
 	}
-	if opts.DevMode {
-		s.devBus = pubsub.New[string, string](16)
-		s.startDevWatcher()
-	}
 	s.registerRoutes()
 	return s, nil
 }
 
-// Close stops background watchers owned by the Server (such as --dev asset watching).
+// Close releases the Server. It owns no background goroutines, so it has nothing to stop.
 func (s *Server) Close() error {
-	s.closeOnce.Do(func() {
-		if s.devWatchCancel != nil {
-			s.devWatchCancel()
-			<-s.devWatchDone
-		}
-		if s.devBus != nil {
-			s.devBus.Shutdown()
-		}
-	})
 	return nil
 }
 
@@ -399,7 +378,6 @@ func (s *Server) registerRoutes() {
 		protectedWebRoute("POST /ui/sidings/{slug}/repo", s.handleWebSidingRepo, false)
 		protectedWebRoute("GET /tickets/{id}", s.handleSPA, false)
 		webRoute("GET /assets/{path...}", s.handleSPAAsset)
-		webRoute("GET /static/style.css", s.handleWebCSS)
 		webRoute("GET /favicon.svg", s.handleWebFavicon)
 		webRoute("GET /static/favicon.svg", s.handleWebFavicon)
 		protectedWebRoute("GET /ui/events", s.handleWebEvents, true)
@@ -4140,26 +4118,6 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 	writeUIMutationOK(w, r, "/tickets/"+updated.DisplayID())
 }
 
-func (s *Server) handleWebCSS(w http.ResponseWriter, r *http.Request) {
-	css, err := s.web.ReadCSS()
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	if !s.opts.DevMode {
-		sum := sha256.Sum256(css)
-		etag := fmt.Sprintf(`"%x"`, sum)
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "public, max-age=60")
-		if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-	}
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	_, _ = w.Write(css)
-}
-
 func (s *Server) handleWebFavicon(w http.ResponseWriter, r *http.Request) {
 	svg, err := s.web.ReadFavicon()
 	if err != nil {
@@ -4227,24 +4185,12 @@ func (s *Server) handleWebEvents(w http.ResponseWriter, r *http.Request) {
 	ticker := time.NewTicker(s.opts.HeartbeatInterval)
 	defer ticker.Stop()
 
-	var devCh chan string
-	if s.devBus != nil {
-		devCh = s.devBus.Sub(devReloadTopic)
-		defer s.devBus.Unsub(devCh, devReloadTopic)
-	}
-
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
-			flusher.Flush()
-		case kind, open := <-devCh:
-			if !open {
-				return
-			}
-			_, _ = fmt.Fprintf(w, "event: dev_reload\ndata: {\"kind\":%q}\n\n", kind)
 			flusher.Flush()
 		case ev, open := <-sub.Live:
 			if !open {
@@ -4283,118 +4229,6 @@ func (s *Server) webEventReadable(g *readGate, ev model.Event) bool {
 		return false
 	}
 	return s.eventReadable(g, ev)
-}
-
-const (
-	devReloadTopic   = "dev_reload"
-	devDebounceDelay = 25 * time.Millisecond
-)
-
-func (s *Server) startDevWatcher() {
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		if s.logger != nil {
-			s.logger.Warn("dev asset watcher init failed", "err", err)
-		}
-		return
-	}
-	devDir := s.web.DevDir()
-	watched := 0
-	for _, sub := range []string{"templates", "static"} {
-		dir := filepath.Join(devDir, sub)
-		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
-			if err := watcher.Add(dir); err != nil {
-				if s.logger != nil {
-					s.logger.Warn("dev asset watch add failed", "dir", dir, "err", err)
-				}
-			} else {
-				watched++
-			}
-		}
-	}
-	if watched == 0 {
-		_ = watcher.Close()
-		return
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	s.devWatchCancel = cancel
-	s.devWatchDone = done
-
-	go func() {
-		defer close(done)
-		defer func() { _ = watcher.Close() }()
-
-		var debounce *time.Timer
-		var debounceC <-chan time.Time
-		var pendingKind string
-
-		for {
-			select {
-			case <-ctx.Done():
-				if debounce != nil {
-					debounce.Stop()
-				}
-				return
-			case err, ok := <-watcher.Errors:
-				if !ok {
-					return
-				}
-				if s.logger != nil {
-					s.logger.Warn("dev asset watcher error", "err", err)
-				}
-			case ev, ok := <-watcher.Events:
-				if !ok {
-					return
-				}
-				if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) == 0 {
-					continue
-				}
-				kind := devAssetKind(ev.Name)
-				if kind == "" {
-					continue
-				}
-				if pendingKind != "page" {
-					pendingKind = kind
-				}
-				if debounce == nil {
-					debounce = time.NewTimer(devDebounceDelay)
-					debounceC = debounce.C
-				} else {
-					if !debounce.Stop() {
-						select {
-						case <-debounce.C:
-						default:
-						}
-					}
-					debounce.Reset(devDebounceDelay)
-				}
-			case <-debounceC:
-				debounceC = nil
-				debounce = nil
-				if pendingKind != "" {
-					s.devBus.TryPub(pendingKind, devReloadTopic)
-					pendingKind = ""
-				}
-			}
-		}
-	}()
-}
-
-func devAssetKind(name string) string {
-	base := filepath.Base(name)
-	if strings.HasPrefix(base, ".") {
-		return ""
-	}
-	switch strings.ToLower(filepath.Ext(base)) {
-	case ".css":
-		return "css"
-	case ".html", ".svg":
-		return "page"
-	default:
-		return ""
-	}
 }
 
 var tailscaleCGNATNet = func() *net.IPNet {

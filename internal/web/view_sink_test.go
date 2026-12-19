@@ -2,32 +2,18 @@ package web
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
-// TestViewSinkRendersWithoutTemplates proves that every /v1/ui/* view model reaches the sink
-// without any template being loaded. Each template file is replaced on disk by a malformed
-// fixture, and dev mode reads on-disk files before the embedded copies, so any template load
-// would fail with a parse error instead of falling back to the embedded templates.
-func TestViewSinkRendersWithoutTemplates(t *testing.T) {
-	dir := t.TempDir()
-	tdir := filepath.Join(dir, "templates")
-	if err := os.MkdirAll(tdir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"board.html", "external.html", "surveys.html", "roadmap.html", "outbox.html", "feedback.html", "ticket.html"} {
-		if err := os.WriteFile(filepath.Join(tdir, name), []byte("{{"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
+// TestViewSinkRendersEveryView proves that every /v1/ui/* view model reaches the sink and that
+// no Render method writes HTML while a sink is set.
+func TestViewSinkRendersEveryView(t *testing.T) {
 	var got []any
-	r := NewRenderer(true, dir).WithViewSink(func(v any) { got = append(got, v) })
+	r := NewRenderer(false, "").WithViewSink(func(v any) { got = append(got, v) })
 	var buf bytes.Buffer
 
 	steps := []struct {
@@ -59,5 +45,20 @@ func TestViewSinkRendersWithoutTemplates(t *testing.T) {
 		if typ := fmt.Sprintf("%T", got[len(got)-1]); typ != s.want {
 			t.Fatalf("Render%s sink value = %s, want %s", s.name, typ, s.want)
 		}
+	}
+}
+
+// TestRenderWithoutSinkIsRetired proves that HTML rendering no longer runs without a sink.
+func TestRenderWithoutSinkIsRetired(t *testing.T) {
+	r := NewRenderer(false, "")
+	var buf bytes.Buffer
+	if err := r.RenderBoard(&buf, BoardData{}); !errors.Is(err, ErrHTMLRenderingRetired) {
+		t.Fatalf("RenderBoard without sink: err = %v, want ErrHTMLRenderingRetired", err)
+	}
+	if err := r.RenderTicketDetail(&buf, model.Ticket{ID: "TILLR-1", Project: "tillr", Title: "t"}, nil, nil, nil, TicketRenderOptions{}); !errors.Is(err, ErrHTMLRenderingRetired) {
+		t.Fatalf("RenderTicketDetail without sink: err = %v, want ErrHTMLRenderingRetired", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("retired render wrote %d bytes", buf.Len())
 	}
 }
