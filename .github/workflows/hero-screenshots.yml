@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     paths:
+      - 'frontend/**'
+      - 'web/**'
       - 'internal/web/**'
       - 'internal/server/**'
       - 'internal/index/**'
@@ -34,13 +36,28 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: extractions/setup-just@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
       - name: Install shot-scraper
         run: |
           pip install --upgrade shot-scraper
           shot-scraper install
 
-      - name: Build flapboard and seed fictional demo hub
+      - name: Build web bundle, flapboard and seed fictional demo hub
         run: |
+          just web-sync
+          if [ ! -f web/dist/index.html ]; then
+            echo "::error::web/dist/index.html is missing after just web-sync; refusing to capture the 503 notice or a loading shell"
+            exit 1
+          fi
           DEMO_DIR="$(mktemp -d)"
           go build -trimpath -o "$DEMO_DIR/flapboard" ./cmd/flapboard
           "$DEMO_DIR/flapboard" init \
@@ -68,11 +85,61 @@ jobs:
           shot-scraper http://127.0.0.1:8319/ \
             -o docs/images/hero-dark.png \
             --width 1440 --height 900 --wait 1200 \
-            --javascript 'document.documentElement.setAttribute("data-theme","dark");document.documentElement.setAttribute("data-theme-pref","dark");const l=document.getElementById("theme-label");if(l)l.textContent="DARK";'
+            --javascript 'new Promise((resolve, reject) => {
+              const want = "dark";
+              const started = Date.now();
+              const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+              const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              const ready = () => {
+                const shell = document.querySelector(".ds-shell[data-theme]");
+                return shell && !document.querySelector("[aria-busy=\"true\"]") && document.querySelector("[aria-label=\"Concourse board\"]") ? shell : null;
+              };
+              (async () => {
+                let shell = null;
+                while (!(shell = ready())) {
+                  if (Date.now() - started > 10000) throw new Error("board view did not load");
+                  await wait(100);
+                }
+                if (shell.getAttribute("data-theme") !== want) {
+                  const toggle = document.querySelector(".ds-topbar button[aria-pressed]");
+                  if (!toggle) throw new Error("theme toggle missing");
+                  toggle.click();
+                }
+                await frames();
+                const after = document.querySelector(".ds-shell");
+                const got = after && after.getAttribute("data-theme");
+                if (got !== want) throw new Error("theme is " + got + ", want " + want);
+              })().then(() => resolve(true), reject);
+            })'
           shot-scraper http://127.0.0.1:8319/ \
             -o docs/images/hero-light.png \
             --width 1440 --height 900 --wait 1200 \
-            --javascript 'document.documentElement.setAttribute("data-theme","light");document.documentElement.setAttribute("data-theme-pref","light");const l=document.getElementById("theme-label");if(l)l.textContent="LIGHT";'
+            --javascript 'new Promise((resolve, reject) => {
+              const want = "light";
+              const started = Date.now();
+              const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+              const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              const ready = () => {
+                const shell = document.querySelector(".ds-shell[data-theme]");
+                return shell && !document.querySelector("[aria-busy=\"true\"]") && document.querySelector("[aria-label=\"Concourse board\"]") ? shell : null;
+              };
+              (async () => {
+                let shell = null;
+                while (!(shell = ready())) {
+                  if (Date.now() - started > 10000) throw new Error("board view did not load");
+                  await wait(100);
+                }
+                if (shell.getAttribute("data-theme") !== want) {
+                  const toggle = document.querySelector(".ds-topbar button[aria-pressed]");
+                  if (!toggle) throw new Error("theme toggle missing");
+                  toggle.click();
+                }
+                await frames();
+                const after = document.querySelector(".ds-shell");
+                const got = after && after.getAttribute("data-theme");
+                if (got !== want) throw new Error("theme is " + got + ", want " + want);
+              })().then(() => resolve(true), reject);
+            })'
 
       - name: Stop demo hub
         if: always()

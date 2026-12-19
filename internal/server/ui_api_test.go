@@ -82,7 +82,7 @@ func seedUIProject(t *testing.T, ts *httptest.Server, token, slug string) {
 // newUIReadOnlyServer serves h read-only. Seeding goes through a writable server on the same hub.
 func newUIReadOnlyServer(t *testing.T, h *hub.Hub) (*httptest.Server, *Server) {
 	t.Helper()
-	srv, err := New(h, Options{ReadOnly: true, HeartbeatInterval: 5 * time.Second})
+	srv, err := New(h, Options{WebDist: spaFixture, ReadOnly: true, HeartbeatInterval: 5 * time.Second})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestUIAPIBrowserSessionAuthFlags(t *testing.T) {
 		t.Fatalf("hub.New: %v", err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
-	rwSrv, err := New(h, Options{HeartbeatInterval: 5 * time.Second})
+	rwSrv, err := New(h, Options{WebDist: spaFixture, HeartbeatInterval: 5 * time.Second})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -431,9 +431,12 @@ func assertUIPairParity(t *testing.T, client *http.Client, ts *httptest.Server, 
 		apiPath := strings.ReplaceAll(pair.api, "{id}", ticketID)
 		htmlCode, _ := uiStatusFor(t, client, ts.URL+htmlPath, "text/html", token, scope, cookies...)
 		apiCode, apiBody := uiStatusFor(t, client, ts.URL+apiPath, "application/json", token, scope, cookies...)
-		htmlAllowed := htmlCode == http.StatusOK
+		// The page now serves the SPA shell (200) to any authorized browser, so
+		// compare refusal outcomes only: a refused page and a refused API must agree.
+		htmlRefused := htmlCode == http.StatusFound || htmlCode == http.StatusUnauthorized || htmlCode == http.StatusForbidden
 		apiAllowed := apiCode == http.StatusOK
-		if htmlAllowed != apiAllowed {
+		apiRefused := apiCode == http.StatusUnauthorized || apiCode == http.StatusForbidden
+		if htmlRefused != apiRefused {
 			t.Errorf("%s: %s html=%d api=%d differ: %.200s", scenario, pair.api, htmlCode, apiCode, apiBody)
 		}
 		if i == 0 {

@@ -49,7 +49,7 @@ func newOutboxGateTestServer(t *testing.T) (*hub.Hub, *Server, *httptest.Server)
 	if err != nil {
 		t.Fatalf("hub.New: %v", err)
 	}
-	srv, err := New(h, Options{ConfigPath: cfgPath})
+	srv, err := New(h, Options{ConfigPath: cfgPath, WebDist: spaFixture})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"io/fs"
 	"log/slog"
 	"math"
 	"net"
@@ -36,6 +37,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/store"
 	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 	"github.com/mschulkind-oss/flapboard/internal/web"
+	embedweb "github.com/mschulkind-oss/flapboard/web"
 )
 
 // Options configures the HTTP + SSE server and embedded read-only Web UI.
@@ -58,6 +60,8 @@ type Options struct {
 	DevPollInterval time.Duration
 	Logger          *slog.Logger
 	Verbose         bool
+	// WebDist is the SPA bundle root (index.html and assets/). Nil uses the embedded bundle.
+	WebDist fs.FS
 }
 
 // Server exposes the flapboard HTTP/SSE API and embedded read-only Web UI.
@@ -70,6 +74,7 @@ type Server struct {
 	tokenValues   []string
 	hostAllowlist *config.HostAllowlist
 	web           *web.Renderer
+	webDist       fs.FS
 	webCSP        string
 	mux           *http.ServeMux
 	logger        *slog.Logger
@@ -115,6 +120,10 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 	}
 
 	allowedImgHosts := h.Config().WebImages.EffectiveAllowedHosts()
+	webDist := opts.WebDist
+	if webDist == nil {
+		webDist = embedweb.Dist()
+	}
 	s := &Server{
 		hub:           h,
 		opts:          opts,
@@ -122,6 +131,7 @@ func New(h *hub.Hub, opts Options) (*Server, error) {
 		tokenValues:   tokenValues,
 		hostAllowlist: h.Config().BuildHostAllowlist(),
 		web:           web.NewRenderer(opts.DevMode, opts.DevWebDir, web.WithLinkConfig(opts.LinkConfig), web.WithReadOnly(opts.ReadOnly), web.WithAllowedImageHosts(allowedImgHosts)),
+		webDist:       webDist,
 		webCSP:        buildWebCSP(allowedImgHosts),
 		mux:           http.NewServeMux(),
 		logger:        opts.Logger,
@@ -360,11 +370,13 @@ func (s *Server) registerRoutes() {
 			s.mux.Handle(pattern, s.webSecurityHeaders(s.requireWebAuth(s.requireHumanApproval(fn), false)))
 		}
 		webRoute("GET /auth/human", s.handleHumanCodeExchange)
-		protectedWebRoute("GET /{$}", s.handleWebBoard, false)
-		protectedWebRoute("GET /surveys", s.handleWebSurveys, false)
-		protectedWebRoute("GET /outbox", s.handleWebOutbox, false)
-		protectedWebRoute("GET /roadmap", s.handleWebRoadmap, false)
-		protectedWebRoute("GET /projects/{slug}/roadmap", s.handleWebRoadmap, false)
+		// Browser pages are served by the embedded SPA shell; the React pages read
+		// their data from /v1/ui/*. The page handlers stay as the /v1/ui/* builders.
+		protectedWebRoute("GET /{$}", s.handleSPA, false)
+		protectedWebRoute("GET /surveys", s.handleSPA, false)
+		protectedWebRoute("GET /outbox", s.handleSPA, false)
+		protectedWebRoute("GET /roadmap", s.handleSPA, false)
+		protectedWebRoute("GET /projects/{slug}/roadmap", s.handleSPA, false)
 		humanGatedWebRoute("POST /ui/outbox/{ticket}/{cid}/approve", s.handleWebOutboxApprove)
 		humanGatedWebRoute("POST /ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject)
 		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/admit", s.handleWebOutboxAdmit)
@@ -378,14 +390,15 @@ func (s *Server) registerRoutes() {
 		humanGatedWebRoute("POST /ui/outbox/bridge/{id}/approve", s.handleWebOutboxBridgeApprove)
 		humanGatedWebRoute("POST /ui/outbox/bridge/{id}/reject", s.handleWebOutboxBridgeReject)
 		humanGatedWebRoute("POST /ui/outbox/pr-actions/{id}/reject", s.handleWebPRActionReject)
-		protectedWebRoute("GET /sidings", s.handleWebExternal, false)
-		protectedWebRoute("GET /external", s.handleWebExternal, false)
-		protectedWebRoute("GET /feedback", s.handleWebFeedback, false)
+		protectedWebRoute("GET /sidings", s.handleSPA, false)
+		protectedWebRoute("GET /external", s.handleSPA, false)
+		protectedWebRoute("GET /feedback", s.handleSPA, false)
 		protectedWebRoute("POST /ui/feedback", s.handleWebFeedbackSubmit, false)
 		humanGatedWebRoute("POST /ui/github/enable", s.handleWebGitHubEnable)
 		humanGatedWebRoute("POST /ui/roadmap/{slug}/versions/{audience}/approve", s.handleWebRoadmapApprove)
 		protectedWebRoute("POST /ui/sidings/{slug}/repo", s.handleWebSidingRepo, false)
-		protectedWebRoute("GET /tickets/{id}", s.handleWebTicket, false)
+		protectedWebRoute("GET /tickets/{id}", s.handleSPA, false)
+		webRoute("GET /assets/{path...}", s.handleSPAAsset)
 		webRoute("GET /static/style.css", s.handleWebCSS)
 		webRoute("GET /favicon.svg", s.handleWebFavicon)
 		webRoute("GET /static/favicon.svg", s.handleWebFavicon)

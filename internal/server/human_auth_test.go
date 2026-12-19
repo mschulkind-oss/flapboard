@@ -94,7 +94,7 @@ func TestHumanAuthTokenFileCreation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hub.New: %v", err)
 	}
-	srv, err := New(h, Options{ConfigPath: cfgPath})
+	srv, err := New(h, Options{WebDist: spaFixture, ConfigPath: cfgPath})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestHumanAuthCodeExchangeRollingCookieAndCSRF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hub.New: %v", err)
 	}
-	srv, err := New(h, Options{ConfigPath: cfgPath, TrustActorHeader: true})
+	srv, err := New(h, Options{WebDist: spaFixture, ConfigPath: cfgPath, TrustActorHeader: true})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestHumanGatesRejectAgentTokensAndTailscaleHeader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hub.New: %v", err)
 	}
-	srv, err := New(h, Options{ConfigPath: cfgPath, TrustActorHeader: true})
+	srv, err := New(h, Options{WebDist: spaFixture, ConfigPath: cfgPath, TrustActorHeader: true})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -433,7 +433,7 @@ func TestHumanAuthPrefetchSignedInRedirectAndHTMLRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hub.New: %v", err)
 	}
-	srv, err := New(h, Options{ConfigPath: cfgPath})
+	srv, err := New(h, Options{WebDist: spaFixture, ConfigPath: cfgPath})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -677,7 +677,7 @@ func TestWebUIHumanAuthStatusBadge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTicket: %v", err)
 	}
-	srv, err := New(h, Options{ConfigPath: cfgPath})
+	srv, err := New(h, Options{WebDist: spaFixture, ConfigPath: cfgPath})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -788,7 +788,7 @@ func TestHumanApprovalRequiredHTMLForBrowserAndJSONForAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hub.New: %v", err)
 	}
-	srv, err := New(h, Options{ConfigPath: cfgPath})
+	srv, err := New(h, Options{WebDist: spaFixture, ConfigPath: cfgPath})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -955,7 +955,7 @@ func TestCanonicalLocalhostOptionGatesRedirect(t *testing.T) {
 	for _, on := range []bool{false, true} {
 		ts, _, h := newTestServer(t, false)
 		ts.Close()
-		srv, err := New(h, Options{CanonicalLocalhost: on})
+		srv, err := New(h, Options{WebDist: spaFixture, CanonicalLocalhost: on})
 		if err != nil {
 			t.Fatal(err)
 		}

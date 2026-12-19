@@ -102,6 +102,7 @@ func newTestServer(t *testing.T, trustProxy bool) (*httptest.Server, string, *hu
 	srv, err := New(h, Options{
 		TrustActorHeader:  trustProxy,
 		HeartbeatInterval: 5 * time.Second,
+		WebDist:           spaFixture,
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -1615,7 +1616,7 @@ func TestWebUISecurityHeaders(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = h.Close() })
 
-	srv, err := New(h, Options{HeartbeatInterval: 100 * time.Millisecond})
+	srv, err := New(h, Options{WebDist: spaFixture, HeartbeatInterval: 100 * time.Millisecond})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -1651,11 +1652,11 @@ func TestWebUISecurityHeaders(t *testing.T) {
 		path    string
 		contain string
 	}{
-		{"/", "<svg"},
-		{"/surveys", "<script>"},
-		{"/sidings", "<script>"},
-		{"/external", "<script>"},
-		{"/tickets/" + tk.ID, tk.Title},
+		{"/", `id="root"`},
+		{"/surveys", `id="root"`},
+		{"/sidings", `id="root"`},
+		{"/external", `id="root"`},
+		{"/tickets/" + tk.ID, `id="root"`},
 	}
 	for _, tc := range htmlRoutes {
 		resp, err := client.Get(ts.URL + tc.path)
@@ -1771,6 +1772,7 @@ func newTestServerWithWebAuth(t *testing.T, webAuth config.WebAuthConfig, readOn
 	srv, err := New(h, Options{
 		ReadOnly:          readOnly,
 		HeartbeatInterval: 5 * time.Second,
+		WebDist:           spaFixture,
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -2179,7 +2181,7 @@ func TestHostAllowlistHTTP(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = h.Close() })
 
-	srv, err := New(h, Options{HeartbeatInterval: 5 * time.Second})
+	srv, err := New(h, Options{WebDist: spaFixture, HeartbeatInterval: 5 * time.Second})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -5084,7 +5086,7 @@ func TestWebPolicyWiringHidesDeniedTicketsAndScope(t *testing.T) {
 	}
 
 	// Roadmap: a hidden project is 404 for the named route and absent from the aggregate page.
-	if code, _ := webGet(t, ts, "/projects/beta/roadmap", scopedCookie, ""); code != http.StatusNotFound {
+	if code, _ := webGet(t, ts, "/v1/ui/roadmap?project=beta", scopedCookie, ""); code != http.StatusNotFound {
 		t.Fatalf("scoped GET hidden project roadmap = %d, want 404", code)
 	}
 
@@ -5098,7 +5100,7 @@ func TestWebPolicyWiringHidesDeniedTicketsAndScope(t *testing.T) {
 	if code, body := webGet(t, ts, "/v1/ui/board", "", "alpha"); code != http.StatusOK || !strings.Contains(body, "ALPHA visible probe") || strings.Contains(body, "BETA hidden probe") {
 		t.Fatalf("trusted scope alpha board = %d, want alpha rows only", code)
 	}
-	if code, _ := webGet(t, ts, "/projects/beta/roadmap", "", "alpha"); code != http.StatusNotFound {
+	if code, _ := webGet(t, ts, "/v1/ui/roadmap?project=beta", "", "alpha"); code != http.StatusNotFound {
 		t.Fatalf("trusted scope alpha hidden roadmap = %d, want 404", code)
 	}
 
