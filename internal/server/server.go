@@ -89,6 +89,11 @@ type Server struct {
 	projectedSeqMu sync.Mutex
 	projBootID     string
 	projectedSeq   map[string]*projectedSeqState
+	// sseAfterSubscribe is a test seam: when set, handleEvents calls it between Subscribe and the
+	// post-Subscribe replay gate so tests can change the catalog in that window. Nil in production.
+	sseAfterSubscribe func()
+	// sseBeforeLiveGate is a test seam: called for each live event before its gate is rebuilt.
+	sseBeforeLiveGate func()
 }
 
 // New constructs a Server bound to h.
@@ -2218,6 +2223,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer sub.Cancel()
+	if s.sseAfterSubscribe != nil {
+		s.sseAfterSubscribe()
+	}
 
 	// Re-check the catalog after Subscribe: a load error or an audience view that appeared in the
 	// gap must not leak global sequences; close cleanly so the client reconnects in the right mode.
@@ -2269,6 +2277,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case ev, open := <-sub.Live:
 			if !open {
 				return
+			}
+			if s.sseBeforeLiveGate != nil {
+				s.sseBeforeLiveGate()
 			}
 			// Rebuild the gate for each live event so policy and visibility revocations apply mid-stream.
 			live := s.buildReadGate(p, bound)

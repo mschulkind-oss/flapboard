@@ -608,6 +608,14 @@ func newProvenanceServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 // newProvenanceServerWith builds the provenance fixture with the given hub policy and beta sharing.
 func newProvenanceServerWith(t *testing.T, pol model.PolicyConfig, sharing string) (*httptest.Server, *hub.Hub) {
 	t.Helper()
+	ts, h, _ := newProvenanceServerSrv(t, pol, sharing)
+	return ts, h
+}
+
+// newProvenanceServerSrv is newProvenanceServerWith that also returns the Server, so a test can set
+// its sseAfterSubscribe seam.
+func newProvenanceServerSrv(t *testing.T, pol model.PolicyConfig, sharing string) (*httptest.Server, *hub.Hub, *Server) {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -640,7 +648,7 @@ func newProvenanceServerWith(t *testing.T, pol model.PolicyConfig, sharing strin
 	t.Cleanup(ts.Close)
 	seedRoadmapFixture(t, ts, ts.URL, provAdminTok)
 	writeCharterSharing(t, h, "beta", sharing)
-	return ts, h
+	return ts, h, srv
 }
 
 // TestRollbackReadyListing: rollback_ready needs a covering forbid rule for every audience and a
