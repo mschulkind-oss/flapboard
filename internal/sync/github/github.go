@@ -257,6 +257,7 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 			return
 		}
 		if !p.GitHubSyncEnabled() {
+			s.runDuePublicRoadmap(ctx, p)
 			continue
 		}
 		interval, err := validate(p)
@@ -289,6 +290,23 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 	}
 	s.runDueOrgs(ctx, projects, coveredRepos, warned)
 	s.runDuePRSearch(ctx, warned)
+}
+
+// runDuePublicRoadmap retrieves the public roadmap of a project that has GitHub sync disabled but
+// public retrieval enabled. It reuses the project's poll timer (st.nextAt and adaptiveInterval)
+// instead of a separate scheduler, and runs inline in runDue.
+func (s *Syncer) runDuePublicRoadmap(ctx context.Context, p model.Project) {
+	if s.Hub == nil || !s.Hub.PublicRoadmapRetrieveEnabled(p.Slug) {
+		return
+	}
+	st := s.state(p.Slug)
+	if s.now().Before(st.nextAt) {
+		return
+	}
+	st.mu.Lock()
+	s.retrievePublicRoadmap(ctx, p.Slug, st)
+	st.mu.Unlock()
+	st.nextAt = s.now().Add(adaptiveInterval(config.DefaultGitHubOrgPollInterval, st.quiet))
 }
 
 func (s *Syncer) runDueOrgs(ctx context.Context, projects []model.Project, coveredRepos map[string]bool, warned map[string]string) {
@@ -651,7 +669,28 @@ func (s *Syncer) SyncProject(ctx context.Context, p model.Project) error {
 			s.logf("project %s: promote quarantined trusted tickets: %v", p.Slug, err)
 		}
 	}
-	return s.syncRepo(ctx, p, repo, cfg.Issues, cfg.PullRequests, st)
+	err := s.syncRepo(ctx, p, repo, cfg.Issues, cfg.PullRequests, st)
+	s.retrievePublicRoadmap(ctx, p.Slug, st)
+	return err
+}
+
+// retrievePublicRoadmap runs public roadmap retrieval for an opted-in project on the project's
+// existing poll cycle (the caller holds st.mu). Failures are logged and never stall issue/PR sync;
+// quiet backoff resets only when retrieval actually changed the roadmap.
+func (s *Syncer) retrievePublicRoadmap(ctx context.Context, slug string, st *projectState) {
+	if s.Hub == nil || !s.Hub.PublicRoadmapRetrieveEnabled(slug) {
+		return
+	}
+	res, err := s.Hub.RetrievePublicRoadmap(ctx, slug)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logf("project %s: public roadmap retrieval: %v", slug, err)
+		}
+		return
+	}
+	if !res.NoOp {
+		st.quiet = 0
+	}
 }
 
 func (s *Syncer) syncRepo(ctx context.Context, p model.Project, repo string, issues, prs bool, st *projectState) error {

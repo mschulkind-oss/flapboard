@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1914,5 +1915,144 @@ func TestSyncerFetchPRForTrackPRByURL(t *testing.T) {
 	}
 	if tk.ExternalRef == nil || tk.ExternalRef.Direction != model.PRDirectionOutgoing || tk.ExternalRef.HeadSHA != "sha55" {
 		t.Fatalf("unexpected ExternalRef: %+v", tk.ExternalRef)
+	}
+}
+
+// publicRoadmapUpstream is a synthetic public roadmap source that counts upstream fetches.
+type publicRoadmapUpstream struct {
+	mu    sync.Mutex
+	calls int
+}
+
+const publicRoadmapTestDoc = "# Roadmap\n\n## Now\n\n- Alpha: first item.\n"
+
+func (u *publicRoadmapUpstream) Fetch(_ context.Context, _ hub.PublicRoadmapFetchRequest) (hub.PublicRoadmapFetchResult, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.calls++
+	return hub.PublicRoadmapFetchResult{Content: []byte(publicRoadmapTestDoc), Revision: "rev1", ETag: `"v1"`, SourceURL: "https://github.com/o/r/blob/main/docs/roadmap.md"}, nil
+}
+
+func (u *publicRoadmapUpstream) count() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.calls
+}
+
+// writePublicRoadmapSharing opts slug into public roadmap retrieval (or leaves it opted out).
+func writePublicRoadmapSharing(t *testing.T, h *hub.Hub, slug string, retrieve bool) {
+	t.Helper()
+	body := "repositories: [o/r]\nroadmap_source: o/r\npublic_roadmap:\n  enabled: true\n"
+	if retrieve {
+		body += "  retrieve: true\n"
+	}
+	if err := os.WriteFile(filepath.Join(h.Store().Root(), slug, store.SharingFileName), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSyncProjectRetrievesPublicRoadmapWhenEnabled(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PollInterval: "1h"}, "")
+	writePublicRoadmapSharing(t, h, p.Slug, true)
+	up := &publicRoadmapUpstream{}
+	h.SetPublicRoadmapFetcher(up)
+	s := &Syncer{Hub: h, Runner: fullRunner()}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if up.count() != 1 {
+		t.Fatalf("public roadmap fetches = %d, want 1", up.count())
+	}
+}
+
+func TestSyncProjectSkipsPublicRoadmapWhenOptedOut(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PollInterval: "1h"}, "")
+	writePublicRoadmapSharing(t, h, p.Slug, false)
+	up := &publicRoadmapUpstream{}
+	h.SetPublicRoadmapFetcher(up)
+	s := &Syncer{Hub: h, Runner: fullRunner()}
+	if err := s.SyncProject(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if up.count() != 0 {
+		t.Fatalf("public roadmap fetches = %d, want 0 for opted-out project", up.count())
+	}
+}
+
+func TestSyncProjectKeepsDisabledGitHubSyncGuard(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: false, Repo: "o/r"}, "")
+	writePublicRoadmapSharing(t, h, p.Slug, true)
+	up := &publicRoadmapUpstream{}
+	h.SetPublicRoadmapFetcher(up)
+	s := &Syncer{Hub: h, Runner: fullRunner()}
+	if err := s.SyncProject(context.Background(), p); err == nil {
+		t.Fatal("SyncProject with github sync disabled must keep its error guard")
+	}
+	if up.count() != 0 {
+		t.Fatalf("public roadmap fetches = %d, want 0", up.count())
+	}
+}
+
+func TestRunDueRetrievesPublicRoadmapWithoutGitHubSync(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: false, Repo: "o/r"}, "")
+	writePublicRoadmapSharing(t, h, p.Slug, true)
+	up := &publicRoadmapUpstream{}
+	h.SetPublicRoadmapFetcher(up)
+	r := fullRunner()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return now }}
+	warned := map[string]string{}
+	s.runDue(context.Background(), warned)
+	if up.count() != 1 {
+		t.Fatalf("public roadmap fetches after first runDue = %d, want 1", up.count())
+	}
+	// The project's poll timer gates the next retrieval: no duplicate polling before nextAt.
+	s.runDue(context.Background(), warned)
+	if up.count() != 1 {
+		t.Fatalf("public roadmap fetches before nextAt = %d, want 1", up.count())
+	}
+	if len(r.calls) != 0 {
+		t.Fatalf("gh calls = %d, want 0 for a project with github sync disabled", len(r.calls))
+	}
+	now = now.Add(2 * config.DefaultGitHubOrgPollInterval)
+	s.runDue(context.Background(), warned)
+	if up.count() != 2 {
+		t.Fatalf("public roadmap fetches after nextAt = %d, want 2", up.count())
+	}
+}
+
+func TestRunDueSkipsOptedOutPublicRoadmap(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: false, Repo: "o/r"}, "")
+	writePublicRoadmapSharing(t, h, p.Slug, false)
+	up := &publicRoadmapUpstream{}
+	h.SetPublicRoadmapFetcher(up)
+	s := &Syncer{Hub: h, Runner: fullRunner()}
+	s.runDue(context.Background(), map[string]string{})
+	if up.count() != 0 {
+		t.Fatalf("public roadmap fetches = %d, want 0 for opted-out project", up.count())
+	}
+}
+
+func TestRunDueRetrievesPublicRoadmapWithGitHubSync(t *testing.T) {
+	h, p := newHub(t, model.GitHubSyncConfig{Enabled: true, Repo: "o/r", Issues: true, PollInterval: "1h"}, "")
+	writePublicRoadmapSharing(t, h, p.Slug, true)
+	up := &publicRoadmapUpstream{}
+	h.SetPublicRoadmapFetcher(up)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s := &Syncer{Hub: h, Runner: fullRunner(), Now: func() time.Time { return now }}
+	warned := map[string]string{}
+	s.runDue(context.Background(), warned)
+	if up.count() != 1 {
+		t.Fatalf("public roadmap fetches after first runDue = %d, want 1", up.count())
+	}
+	// The project's poll timer gates the next retrieval: no duplicate polling before nextAt.
+	s.runDue(context.Background(), warned)
+	if up.count() != 1 {
+		t.Fatalf("public roadmap fetches before nextAt = %d, want 1", up.count())
+	}
+	now = now.Add(7 * 24 * time.Hour)
+	s.runDue(context.Background(), warned)
+	if up.count() != 2 {
+		t.Fatalf("public roadmap fetches after nextAt = %d, want 2", up.count())
 	}
 }
