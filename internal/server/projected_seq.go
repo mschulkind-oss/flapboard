@@ -3,10 +3,13 @@ package server
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
@@ -193,4 +196,198 @@ func (s *Server) checkProjectedStreamMode(p policy.Principal, bound []string) bo
 		return false
 	}
 	return true
+}
+
+// writeSSEHeaders writes the event-stream response headers and status.
+func writeSSEHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+}
+
+// writeSSEResync emits a resync_required frame carrying the sequence space the client must resume in.
+func writeSSEResync(w http.ResponseWriter, epoch string, headSeq int64) {
+	payload, _ := json.Marshal(map[string]any{"epoch": epoch, "head_seq": headSeq})
+	_, _ = fmt.Fprintf(w, "event: resync_required\ndata: %s\n\n", payload)
+}
+
+// streamProjectedEvents serves GET /v1/events for a caller whose gate selects an audience view (D10). Every
+// cursor and sequence is in the caller's projected space, independent of the request's query filters, so
+// the stream never reveals hidden events or global sequence numbers.
+func (s *Server) streamProjectedEvents(w http.ResponseWriter, r *http.Request, flusher http.Flusher,
+	p policy.Principal, bound []string, ef index.EventFilter, requestedTypes []string,
+	sinceEpoch string, sinceSeq int64, hasSince bool) {
+	if len(ef.ForProjects) > 0 {
+		if subTopics, err := s.hub.Index().SubscribedTopics(ef.ForProjects); err == nil && len(subTopics) > 0 {
+			topics := slices.Clone(ef.ForTopics)
+			topics = append(topics, subTopics...)
+			slices.Sort(topics)
+			ef.ForTopics = slices.Compact(topics)
+		}
+	}
+
+	// Subscribe before reading the log so events appended in between are seen live (deduplicated by lastGlobalSeq).
+	sub, err := s.hub.Subscribe(r.Context(), index.EventFilter{}, "", 0, false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "subscribe_failed", err.Error())
+		return
+	}
+	defer sub.Cancel()
+
+	log, err := s.projectedEventLog(p, bound, false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "subscribe_failed", err.Error())
+		return
+	}
+	if log.LoadErr || log.NotProjected {
+		// The catalog failed or the caller left audience mode mid-request: close so the client reconnects.
+		writeSSEHeaders(w)
+		if log.LoadErr && hasSince && ((sinceEpoch != "" && sinceEpoch != log.BaseEpoch) || sinceSeq > 0) {
+			writeSSEResync(w, log.BaseEpoch, 0)
+		}
+		flusher.Flush()
+		return
+	}
+
+	curEpoch := log.BaseEpoch
+	streamEpoch := log.Epoch
+	lastGlobalSeq := log.LastGlobalSeq
+
+	resyncRequired := false
+	var replay []model.Event
+	if hasSince {
+		switch {
+		case sinceEpoch != "" && sinceEpoch != streamEpoch:
+			resyncRequired = true
+		case sinceSeq > log.VisibleHead:
+			resyncRequired = true
+			replay = filterProjectedReplay(log.Readable, 0, ef)
+		default:
+			replay = filterProjectedReplay(log.Readable, sinceSeq, ef)
+		}
+	}
+
+	writeSSEHeaders(w)
+	if resyncRequired {
+		writeSSEResync(w, streamEpoch, log.VisibleHead)
+	}
+	for _, ev := range replay {
+		out := log.Gate.sanitizeEvent(ev)
+		if !typeRequested(requestedTypes, ev, out) {
+			continue
+		}
+		writeSSEEvent(w, out)
+	}
+	flusher.Flush()
+
+	ticker := time.NewTicker(s.opts.HeartbeatInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		case ev, open := <-sub.Live:
+			if !open {
+				return
+			}
+			if ev.Seq == 0 {
+				// Unpersisted control events carry no global sequence; they are relayed with Seq 0.
+				if ev.Epoch != "" && ev.Epoch != curEpoch && ev.Epoch == s.hub.Epoch() {
+					curEpoch = ev.Epoch
+					lastGlobalSeq = 0
+				}
+				if !ef.Matches(ev) {
+					if !s.checkProjectedStreamMode(p, bound) {
+						return
+					}
+					continue
+				}
+				logNow, err := s.projectedEventLog(p, bound, false)
+				if err != nil || logNow.LoadErr || logNow.NotProjected {
+					return
+				}
+				if logNow.BaseEpoch != curEpoch {
+					curEpoch = logNow.BaseEpoch
+					lastGlobalSeq = 0
+				}
+				if !s.eventReadable(logNow.Gate, ev) {
+					continue
+				}
+				out := logNow.Gate.sanitizeEvent(ev)
+				out.Epoch = logNow.Epoch
+				out.Seq = 0
+				if !typeRequested(requestedTypes, ev, out) {
+					continue
+				}
+				if logNow.Epoch != streamEpoch {
+					writeSSEResync(w, logNow.Epoch, logNow.VisibleHead)
+					streamEpoch = logNow.Epoch
+				}
+				writeSSEEvent(w, out)
+				flusher.Flush()
+				continue
+			}
+
+			if ev.Epoch != curEpoch {
+				if ev.Epoch != s.hub.Epoch() {
+					// Stale pre-reindex event: the mode check decides whether the stream may continue.
+					if !s.checkProjectedStreamMode(p, bound) {
+						return
+					}
+					continue
+				}
+				curEpoch = ev.Epoch
+				lastGlobalSeq = 0
+			} else if ev.Seq <= lastGlobalSeq {
+				// Already counted in the projected log (queued between Subscribe and the log read).
+				if !s.checkProjectedStreamMode(p, bound) {
+					return
+				}
+				continue
+			}
+			lastGlobalSeq = ev.Seq
+			if !ef.Matches(ev) {
+				if !s.checkProjectedStreamMode(p, bound) {
+					return
+				}
+				continue
+			}
+			logNow, err := s.projectedEventLog(p, bound, false)
+			if err != nil || logNow.LoadErr || logNow.NotProjected || logNow.BaseEpoch != ev.Epoch {
+				return
+			}
+			evSeq, ok := logNow.ProjectedSeqByGlobal[ev.Seq]
+			if !ok {
+				continue
+			}
+			out := logNow.Gate.sanitizeEvent(ev)
+			out.Epoch = logNow.Epoch
+			out.Seq = evSeq
+			if !typeRequested(requestedTypes, ev, out) {
+				continue
+			}
+			if logNow.Epoch != streamEpoch {
+				writeSSEResync(w, logNow.Epoch, logNow.VisibleHead)
+				streamEpoch = logNow.Epoch
+			}
+			writeSSEEvent(w, out)
+			flusher.Flush()
+		}
+	}
+}
+
+// filterProjectedReplay returns readable events with projected Seq > afterSeq that match the filter.
+func filterProjectedReplay(readable []model.Event, afterSeq int64, ef index.EventFilter) []model.Event {
+	var out []model.Event
+	for _, ev := range readable {
+		if ev.Seq > afterSeq && ef.Matches(ev) {
+			out = append(out, ev)
+		}
+	}
+	return out
 }

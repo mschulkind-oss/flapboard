@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -6843,4 +6844,583 @@ func findRenderedCommentNode(nodes []*web.RenderedCommentNode, id string) *web.R
 		}
 	}
 	return nil
+}
+
+// sseEventFrames returns the parsed SSE id/event/data frames read from GET /v1/events until the marker.
+type sseFrame struct{ id, event, data string }
+
+func openProjectedEvents(t *testing.T, ts *httptest.Server, token, actor, query string) <-chan sseFrame {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events?"+query, nil)
+	if err != nil {
+		t.Fatalf("NewRequest events: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if actor != "" {
+		req.Header.Set("X-Actor", actor)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/events: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		t.Fatalf("GET /v1/events status=%d, want 200", resp.StatusCode)
+	}
+	ch := make(chan sseFrame, 256)
+	go func() {
+		defer close(ch)
+		defer func() { _ = resp.Body.Close() }()
+		sc := bufio.NewScanner(resp.Body)
+		var cur sseFrame
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case line == "":
+				if cur.event != "" || cur.data != "" || cur.id != "" {
+					ch <- cur
+				}
+				cur = sseFrame{}
+			case strings.HasPrefix(line, "id: "):
+				cur.id = strings.TrimPrefix(line, "id: ")
+			case strings.HasPrefix(line, "event: "):
+				cur.event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				cur.data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+	return ch
+}
+
+// readProjectedFrames collects frames until one carries marker in its data, failing on timeout.
+func readProjectedFrames(t *testing.T, ch <-chan sseFrame, marker string) []sseFrame {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	var got []sseFrame
+	for {
+		select {
+		case f, ok := <-ch:
+			if !ok {
+				t.Fatalf("stream closed before %q; got %+v", marker, got)
+			}
+			got = append(got, f)
+			if strings.Contains(f.data, marker) {
+				return got
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for %q; got %+v", marker, got)
+		}
+	}
+}
+
+// TestEventsAudienceStreamProjectsSeqAndHidesGlobals: the partner audience caller sees projected seqs
+// 1..n with the projected epoch on every frame and resync_required, never the global epoch or sequences.
+func TestEventsAudienceStreamProjectsSeqAndHidesGlobals(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	global := h.Epoch()
+
+	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since=0")
+	frames := readProjectedFrames(t, ch, last)
+	var seqs []string
+	for _, f := range frames {
+		if strings.Contains(f.data, `"epoch":"`+global+`"`) || strings.HasPrefix(f.id, global+":") {
+			t.Fatalf("audience frame leaked global epoch %q: %+v", global, f)
+		}
+		if f.id != "" {
+			seqs = append(seqs, f.id)
+		}
+	}
+	if len(seqs) == 0 {
+		t.Fatalf("audience stream emitted no projected ids: %+v", frames)
+	}
+	for i, id := range seqs {
+		if !strings.Contains(id, "-p") || !strings.HasSuffix(id, ":"+strconv.Itoa(i+1)) {
+			t.Fatalf("frame %d id=%q, want projected seq %d", i, id, i+1)
+		}
+	}
+
+	code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provPartnerTok, "", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/health: %d", code)
+	}
+	health := decodeJSONMap(t, body)
+	if health["epoch"] != strings.Split(seqs[0], ":")[0] {
+		t.Fatalf("health epoch %v does not match projected stream epoch in %q", health["epoch"], seqs[0])
+	}
+	if health["head_seq"] != float64(len(seqs)) {
+		t.Fatalf("health head_seq=%v, stream delivered %d projected frames", health["head_seq"], len(seqs))
+	}
+}
+
+// TestEventsOwnerKeepsGlobalStream: a hub owner's stream keeps the global epoch and global sequences.
+func TestEventsOwnerKeepsGlobalStream(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	ch := openProjectedEvents(t, ts, provAdminTok, "human:admin", "since=0")
+	frames := readProjectedFrames(t, ch, last)
+	for _, f := range frames {
+		if f.id != "" && !strings.HasPrefix(f.id, h.Epoch()+":") {
+			t.Fatalf("owner frame id=%q, want global epoch %q", f.id, h.Epoch())
+		}
+	}
+}
+
+// TestEventsAudienceFailsClosedOnCatalogLoadErr: with the catalog unreadable, the audience stream closes
+// without emitting any event frame, and only resync_required carrying no global head.
+func TestEventsAudienceFailsClosedOnCatalogLoadErr(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	breakProjectCatalog(t, h)
+	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since=0")
+	for f := range ch {
+		if f.event != "resync_required" {
+			t.Fatalf("catalog-unreadable stream emitted frame %+v", f)
+		}
+		if strings.Contains(f.data, h.Epoch()) {
+			t.Fatalf("resync leaked global epoch: %s", f.data)
+		}
+	}
+}
+
+// TestEventsAudienceLiveSeqMatchesHealthAndClosesOnModeSwitch: a live append reaches the audience stream
+// with the projected seq that /v1/health reports as head_seq, and removing the audience closes the stream.
+func TestEventsAudienceLiveSeqMatchesHealthAndClosesOnModeSwitch(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since=0")
+	readProjectedFrames(t, ch, "third beta ticket")
+
+	tk, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "task", Title: "live beta ticket", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	frames := readProjectedFrames(t, ch, tk.ID)
+	live := frames[len(frames)-1]
+	_, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provPartnerTok, "", "", nil)
+	health := decodeJSONMap(t, body)
+	wantID := fmt.Sprintf("%v:%v", health["epoch"], health["head_seq"])
+	if live.id != wantID {
+		t.Fatalf("live id=%q, health epoch:head_seq=%q", live.id, wantID)
+	}
+
+	writeCharterSharing(t, h, "beta", projectedNoAudienceSharing)
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "task", Title: "after switch", Actor: "project:alpha/agent"}); err != nil {
+		t.Fatalf("CreateTicket after switch: %v", err)
+	}
+	for f := range ch {
+		if strings.Contains(f.data, "after switch") {
+			t.Fatalf("audience stream delivered an event after the audience was removed: %+v", f)
+		}
+	}
+}
+
+// readUntilResync collects frames up to and including the first resync_required frame, failing on timeout.
+func readUntilResync(t *testing.T, ch <-chan sseFrame) []sseFrame {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	var got []sseFrame
+	for {
+		select {
+		case f, ok := <-ch:
+			if !ok {
+				t.Fatalf("stream closed before resync_required; got %+v", got)
+			}
+			got = append(got, f)
+			if f.event == "resync_required" {
+				return got
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for resync_required; got %+v", got)
+		}
+	}
+}
+
+// resyncFrameOf returns the decoded payload of the first resync_required frame, failing if none is present.
+func resyncFrameOf(t *testing.T, frames []sseFrame) map[string]any {
+	t.Helper()
+	for _, f := range frames {
+		if f.event == "resync_required" {
+			return decodeJSONMap(t, []byte(f.data))
+		}
+	}
+	t.Fatalf("no resync_required frame in %+v", frames)
+	return nil
+}
+
+// TestEventsAudienceStaleGlobalCursorResyncsProjectedHead: a raw hub-epoch cursor from the global space
+// resyncs the audience stream into the projected space, reporting the projected head and never global values.
+func TestEventsAudienceStaleGlobalCursorResyncsProjectedHead(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	global := h.Epoch()
+
+	_, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provPartnerTok, "", "", nil)
+	health := decodeJSONMap(t, body)
+	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since="+global+":1")
+	frames := readUntilResync(t, ch)
+	res := resyncFrameOf(t, frames)
+	if res["epoch"] != health["epoch"] || res["head_seq"] != health["head_seq"] {
+		t.Fatalf("resync=%v, want projected health epoch/head %v/%v", res, health["epoch"], health["head_seq"])
+	}
+	for _, f := range frames {
+		if strings.Contains(f.data, `"epoch":"`+global+`"`) || strings.HasPrefix(f.id, global+":") {
+			t.Fatalf("audience frame leaked global epoch %q: %+v", global, f)
+		}
+	}
+}
+
+// TestEventsAudienceCatalogLoadErrStaleCursorResyncsZeroHead: with the catalog unreadable at connection
+// start, a stale cursor gets resync_required with head_seq 0, the stream delivers no events, and it closes.
+func TestEventsAudienceCatalogLoadErrStaleCursorResyncsZeroHead(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	global := h.Epoch()
+	breakProjectCatalog(t, h)
+	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since="+global+":3")
+	var frames []sseFrame
+	for f := range ch {
+		frames = append(frames, f)
+	}
+	res := resyncFrameOf(t, frames)
+	if res["head_seq"] != float64(0) {
+		t.Fatalf("catalog-unreadable resync head_seq=%v, want 0", res["head_seq"])
+	}
+	for _, f := range frames {
+		if f.event != "resync_required" {
+			t.Fatalf("catalog-unreadable stream emitted frame %+v", f)
+		}
+	}
+}
+
+// TestEventsAudienceReindexResyncsOldProjectedCursor: after a reindex, a projected cursor from before the
+// reindex resyncs into the new projected epoch and the stream replays the readable events.
+func TestEventsAudienceReindexResyncsOldProjectedCursor(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "since=0"), last)
+	var oldCursor string
+	for _, f := range frames {
+		if strings.Contains(f.data, last) {
+			oldCursor = f.id
+		}
+	}
+	if oldCursor == "" {
+		t.Fatalf("no projected cursor for %q in %+v", last, frames)
+	}
+	if _, _, err := h.Reindex(); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+
+	_, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provPartnerTok, "", "", nil)
+	health := decodeJSONMap(t, body)
+	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since="+oldCursor)
+	reFrames := readUntilResync(t, ch)
+	res := resyncFrameOf(t, reFrames)
+	if res["epoch"] != health["epoch"] {
+		t.Fatalf("post-reindex resync epoch=%v, want projected health epoch %v", res["epoch"], health["epoch"])
+	}
+	if res["epoch"] == strings.Split(oldCursor, ":")[0] {
+		t.Fatalf("post-reindex projected epoch unchanged: %q", oldCursor)
+	}
+}
+
+// TestEventsAudienceModeRoundTripResyncsOldCursor: leaving audience mode (observed by /v1/health) and
+// returning bumps the projected epoch, so a cursor from before the switch resyncs instead of resuming.
+func TestEventsAudienceModeRoundTripResyncsOldCursor(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "since=0"), last)
+	var oldCursor string
+	for _, f := range frames {
+		if strings.Contains(f.data, last) {
+			oldCursor = f.id
+		}
+	}
+
+	writeCharterSharing(t, h, "beta", projectedNoAudienceSharing)
+	doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provPartnerTok, "", "", nil)
+	writeCharterSharing(t, h, "beta", projectedPartnerSharing)
+
+	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since="+oldCursor)
+	reFrames := readUntilResync(t, ch)
+	res := resyncFrameOf(t, reFrames)
+	if res["epoch"] == strings.Split(oldCursor, ":")[0] {
+		t.Fatalf("mode round-trip kept projected epoch %q; want resync", oldCursor)
+	}
+}
+
+// TestEventsNonAudienceStreamClosesOnLiveAudienceEntry: a partner stream open in global mode closes cleanly
+// when an audience appears, and the event filed after entry is never delivered with a global sequence.
+func TestEventsNonAudienceStreamClosesOnLiveAudienceEntry(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	writeCharterSharing(t, h, "beta", projectedNoAudienceSharing)
+	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since=0")
+	readProjectedFrames(t, ch, last)
+
+	writeCharterSharing(t, h, "beta", projectedPartnerSharing)
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "task", Title: "after audience entry", Actor: "project:alpha/agent"}); err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case f, ok := <-ch:
+			if !ok {
+				return
+			}
+			if strings.Contains(f.data, "after audience entry") || strings.HasPrefix(f.id, h.Epoch()+":") {
+				t.Fatalf("non-audience stream delivered global frame after audience entry: %+v", f)
+			}
+		case <-timeout:
+			t.Fatalf("stream did not close after audience entry")
+		}
+	}
+}
+
+// openProjectedEventsLEID is openProjectedEvents with an explicit Last-Event-ID header instead of since=.
+func openProjectedEventsLEID(t *testing.T, ts *httptest.Server, token, query, leid string) <-chan sseFrame {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events?"+query, nil)
+	if err != nil {
+		t.Fatalf("NewRequest events: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Last-Event-ID", leid)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/events: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		t.Fatalf("GET /v1/events status=%d, want 200", resp.StatusCode)
+	}
+	ch := make(chan sseFrame, 256)
+	go func() {
+		defer close(ch)
+		defer func() { _ = resp.Body.Close() }()
+		sc := bufio.NewScanner(resp.Body)
+		var cur sseFrame
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case line == "":
+				if cur.event != "" || cur.data != "" || cur.id != "" {
+					ch <- cur
+				}
+				cur = sseFrame{}
+			case strings.HasPrefix(line, "id: "):
+				cur.id = strings.TrimPrefix(line, "id: ")
+			case strings.HasPrefix(line, "event: "):
+				cur.event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				cur.data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+	return ch
+}
+
+// projSeqOf returns the sequence part of a projected "<epoch>:<seq>" SSE id.
+func projSeqOf(t *testing.T, id string) int64 {
+	t.Helper()
+	i := strings.LastIndex(id, ":")
+	if i < 0 {
+		t.Fatalf("id %q has no sequence", id)
+	}
+	n, err := strconv.ParseInt(id[i+1:], 10, 64)
+	if err != nil {
+		t.Fatalf("id %q: %v", id, err)
+	}
+	return n
+}
+
+// healthOf returns GET /v1/health decoded for the token.
+func healthOf(t *testing.T, ts *httptest.Server, token string) map[string]any {
+	t.Helper()
+	_, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", token, "", "", nil)
+	return decodeJSONMap(t, body)
+}
+
+// TestEventsAudienceLastEventIDResumesAfterCursor: resuming with Last-Event-ID from the first projected
+// frame replays only the later readable events in the same projected epoch, with no resync.
+func TestEventsAudienceLastEventIDResumesAfterCursor(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "since=0"), last)
+	var first string
+	for _, f := range frames {
+		if f.id != "" {
+			first = f.id
+			break
+		}
+	}
+	if first == "" {
+		t.Fatalf("no projected frames in %+v", frames)
+	}
+	resumed := readProjectedFrames(t, openProjectedEventsLEID(t, ts, provPartnerTok, "", first), last)
+	for _, f := range resumed {
+		if f.event == "resync_required" {
+			t.Fatalf("Last-Event-ID %q resynced: %+v", first, resumed)
+		}
+		if f.id != "" && projSeqOf(t, f.id) <= projSeqOf(t, first) {
+			t.Fatalf("resumed stream replayed seq %q at or before cursor %q", f.id, first)
+		}
+		if f.id != "" && !strings.HasPrefix(f.id, strings.Split(first, ":")[0]+":") {
+			t.Fatalf("resumed frame %q left the projected epoch of %q", f.id, first)
+		}
+	}
+}
+
+// TestEventsAudienceAboveHeadCursorResyncsProjectedHead: a cursor beyond the projected head (projected or
+// bare) resyncs with the projected head, never the global HeadSeq, and replays the readable events.
+func TestEventsAudienceAboveHeadCursorResyncsProjectedHead(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	seedBetaTickets(t, h)
+	health := healthOf(t, ts, provPartnerTok)
+	projEpoch := health["epoch"].(string)
+	headProj := health["head_seq"]
+	if headProj == float64(0) || h.Epoch() == projEpoch {
+		t.Fatalf("unexpected health %v", health)
+	}
+	for _, q := range []string{"since=" + projEpoch + ":99", "since=99"} {
+		frames := readUntilResync(t, openProjectedEvents(t, ts, provPartnerTok, "", q))
+		res := resyncFrameOf(t, frames)
+		if res["epoch"] != projEpoch || res["head_seq"] != headProj {
+			t.Fatalf("%s: resync=%v, want projected %v/%v", q, res, projEpoch, headProj)
+		}
+		for _, f := range frames {
+			if strings.Contains(f.data, `"head_seq":99`) || strings.Contains(f.data, `"epoch":"`+h.Epoch()+`"`) {
+				t.Fatalf("%s leaked global values: %+v", q, f)
+			}
+		}
+	}
+}
+
+// TestEventsAudienceAttentionEpochMatchesStream: the projected stream epoch equals the epoch that
+// /v1/health and /v1/attention report to the same audience caller.
+func TestEventsAudienceAttentionEpochMatchesStream(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "since=0"), last)
+	streamEpoch := strings.Split(frames[len(frames)-1].id, ":")[0]
+	health := healthOf(t, ts, provPartnerTok)
+	_, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/attention?for=beta", provPartnerTok, "", "", nil)
+	att := decodeJSONMap(t, body)
+	if health["epoch"] != streamEpoch || att["epoch"] != streamEpoch {
+		t.Fatalf("stream epoch %q, health %v, attention %v", streamEpoch, health["epoch"], att["epoch"])
+	}
+	if strings.Contains(string(body), `"epoch":"`+h.Epoch()+`"`) {
+		t.Fatalf("attention leaked global epoch: %s", body)
+	}
+}
+
+// TestEventsAudienceFilteredStreamUsesCallerWideSeq: a ?project= filtered audience stream carries the
+// same caller-wide projected epoch and sequence numbers as the unfiltered stream and /v1/health.
+func TestEventsAudienceFilteredStreamUsesCallerWideSeq(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "project=beta&since=0"), last)
+	health := healthOf(t, ts, provPartnerTok)
+	var lastID string
+	for _, f := range frames {
+		if f.id != "" {
+			lastID = f.id
+		}
+	}
+	if lastID != fmt.Sprintf("%v:%v", health["epoch"], health["head_seq"]) {
+		t.Fatalf("filtered last id %q, health %v:%v", lastID, health["epoch"], health["head_seq"])
+	}
+}
+
+// TestEventsOwnerGlobalSeqAndResyncHead: a hub owner keeps the global epoch, global sequence ids, and
+// the global head in resync_required.
+func TestEventsOwnerGlobalSeqAndResyncHead(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provAdminTok, "human:admin", "since=0"), last)
+	health := healthOf(t, ts, provAdminTok)
+	if health["epoch"] != h.Epoch() {
+		t.Fatalf("owner health epoch=%v, want global %q", health["epoch"], h.Epoch())
+	}
+	var lastID string
+	for _, f := range frames {
+		if f.id != "" {
+			lastID = f.id
+		}
+	}
+	if lastID != fmt.Sprintf("%s:%v", h.Epoch(), health["head_seq"]) {
+		t.Fatalf("owner last id %q, want global %s:%v", lastID, h.Epoch(), health["head_seq"])
+	}
+	res := resyncFrameOf(t, readUntilResync(t, openProjectedEvents(t, ts, provAdminTok, "human:admin", "since=bogus-epoch:1")))
+	if res["epoch"] != h.Epoch() || res["head_seq"] != health["head_seq"] {
+		t.Fatalf("owner resync=%v, want global %s/%v", res, h.Epoch(), health["head_seq"])
+	}
+}
+
+// TestEventsNonOwnerNonAudienceKeepsGlobalSeq: an authenticated non-owner whose project has no audience
+// sharing keeps the global epoch and global sequence ids.
+func TestEventsNonOwnerNonAudienceKeepsGlobalSeq(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	writeCharterSharing(t, h, "beta", projectedNoAudienceSharing)
+	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "since=0"), last)
+	health := healthOf(t, ts, provPartnerTok)
+	if health["epoch"] != h.Epoch() {
+		t.Fatalf("non-audience health epoch=%v, want global %q", health["epoch"], h.Epoch())
+	}
+	var lastID string
+	for _, f := range frames {
+		if f.id != "" {
+			lastID = f.id
+			if !strings.HasPrefix(f.id, h.Epoch()+":") {
+				t.Fatalf("non-audience frame %q not in global epoch", f.id)
+			}
+		}
+	}
+	if lastID != fmt.Sprintf("%s:%v", h.Epoch(), health["head_seq"]) {
+		t.Fatalf("non-audience last id %q, health %v", lastID, health["head_seq"])
+	}
+}
+
+// TestEventsAudienceOpenStreamCatalogLoadErrCloses: a catalog that becomes unreadable while an audience
+// stream is open closes the stream on its next live event; no later frame is delivered.
+func TestEventsAudienceOpenStreamCatalogLoadErrCloses(t *testing.T) {
+	ts, h := setupProjectedFixture(t)
+	last := seedBetaTickets(t, h)
+	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since=0")
+	readProjectedFrames(t, ch, last)
+	// Corrupt beta's project.yaml so the catalog fails to load, then file in alpha so a live event
+	// reaches the open stream and its live gate observes the load error.
+	path := filepath.Join(h.Store().Root(), "beta", "project.yaml")
+	if err := os.WriteFile(path, []byte("visibility: [unterminated\n"), 0o644); err != nil {
+		t.Fatalf("corrupt project.yaml: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(path) })
+	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "alpha after catalog failure", Actor: "project:alpha/agent"}); err != nil {
+		t.Fatalf("CreateTicket alpha: %v", err)
+	}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case f, ok := <-ch:
+			if !ok {
+				return
+			}
+			if f.event != "resync_required" {
+				t.Fatalf("open stream delivered frame after catalog failure: %+v", f)
+			}
+			if strings.Contains(f.data, h.Epoch()) {
+				t.Fatalf("resync leaked global epoch: %+v", f)
+			}
+		case <-timeout:
+			t.Fatalf("open audience stream did not close after catalog failure")
+		}
+	}
 }

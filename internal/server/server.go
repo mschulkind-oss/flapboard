@@ -2193,6 +2193,25 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	p, bound := s.apiReadContext(r)
+	gate := s.buildReadGate(p, bound)
+	if gate.loadErr {
+		// Fail closed: no subscription and no live loop while the catalog cannot be read.
+		curEpoch := s.hub.Epoch()
+		writeSSEHeaders(w)
+		if hasSince && ((sinceEpoch != "" && sinceEpoch != curEpoch) || sinceSeq > 0) {
+			writeSSEResync(w, curEpoch, 0)
+		}
+		flusher.Flush()
+		return
+	}
+	if gate.anyAudienceView() {
+		s.streamProjectedEvents(w, r, flusher, p, bound, ef, requestedTypes, sinceEpoch, sinceSeq, hasSince)
+		return
+	}
+
+	// Invalidate the caller's projected state before Subscribe so a later audience re-entry bumps gen.
+	s.invalidateProjectedSeq(p, bound)
 	sub, err := s.hub.Subscribe(r.Context(), ef, sinceEpoch, sinceSeq, hasSince)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "subscribe_failed", err.Error())
@@ -2200,26 +2219,35 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer sub.Cancel()
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
+	// Re-check the catalog after Subscribe: a load error or an audience view that appeared in the
+	// gap must not leak global sequences; close cleanly so the client reconnects in the right mode.
+	replayGate := s.buildReadGate(p, bound)
+	if replayGate.loadErr {
+		writeSSEHeaders(w)
+		if hasSince && ((sinceEpoch != "" && sinceEpoch != sub.Epoch) || sinceSeq > 0) {
+			writeSSEResync(w, sub.Epoch, 0)
+		}
+		flusher.Flush()
+		return
+	}
+	if replayGate.anyAudienceView() {
+		writeSSEHeaders(w)
+		flusher.Flush()
+		return
+	}
+	s.invalidateProjectedSeq(p, bound)
 
+	writeSSEHeaders(w)
 	if sub.ResyncRequired {
-		payload, _ := json.Marshal(map[string]any{
-			"epoch":    sub.Epoch,
-			"head_seq": sub.HeadSeq,
-		})
-		_, _ = fmt.Fprintf(w, "event: resync_required\ndata: %s\n\n", payload)
+		writeSSEResync(w, sub.Epoch, sub.HeadSeq)
 		flusher.Flush()
 	}
 	if len(sub.Replay) > 0 || !sub.ResyncRequired {
-		gate := s.newReadGateForRequest(r)
 		for _, ev := range sub.Replay {
-			if !s.eventReadable(gate, ev) {
+			if !s.eventReadable(replayGate, ev) {
 				continue
 			}
-			out := gate.sanitizeEvent(ev)
+			out := replayGate.sanitizeEvent(ev)
 			if !typeRequested(requestedTypes, ev, out) {
 				continue
 			}
@@ -2243,7 +2271,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// Rebuild the gate for each live event so policy and visibility revocations apply mid-stream.
-			live := s.newReadGateForRequest(r)
+			live := s.buildReadGate(p, bound)
+			if live.loadErr || live.anyAudienceView() {
+				return
+			}
+			s.invalidateProjectedSeq(p, bound)
 			if !s.eventReadable(live, ev) {
 				continue
 			}
