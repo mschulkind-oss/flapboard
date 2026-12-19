@@ -27,6 +27,7 @@ These are follow-ups, not instructions to deploy, approve a change or merge a pu
 
 ## Recently shipped
 
+- [Targeted `flapboard inbox` unknown-command hint](reference/happy-path-onboarding-and-goldfish/cli-discovery.md#aliases-and-targeted-unknown-command-hints) (`b27da95`, `413e38c`). Directs `flapboard inbox` invocations to `flapboard attention --for <slug>` and `flapboard list --project inbox` on `stderr` (exit `2`, omitting full usage help), aligned with the trimmed pack briefing and `flapboard` skill.
 - [Vite + React + Storybook Web UI & Design System](design/vite-react-storybook-web-ui.md) (`3686be4`, `b5846ed`). Replaced embedded Go `html/template` pages with a React 19 + TypeScript SPA backed by `DESIGN.md`, Storybook, and 56/56 `0px`-overflow dual-viewport density checks.
 - [Scoped docs, public roadmaps, and sharing](design/scoped-docs-and-roadmaps.md) (`4caff24`..`deefc53`, [roadmap sharing guide](reference/roadmap-sharing.md)). Shipped compartment visibility, named readers, bounded hub bridges, CLI `roadmap`/`docs`/`policy explain` views, and unauthenticated public roadmap retrieval with fail-closed withdrawal.
 - [Ticket dependency graphs and human requests](design/ticket-dependency-graphs.md) (`tg-1`..`tg-10`). Shipped link declarations, move-safe links, cycle prevention, fulfillment notifications, human-request records, and the interactive `DependencyGraph` in the Web UI.
