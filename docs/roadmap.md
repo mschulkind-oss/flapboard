@@ -11,18 +11,16 @@ Last reconciled December 19, 2026. Read top to bottom for priority, not delivery
 ## GitHub, notifications and maintenance
 
 4. **Acknowledge only what the reader saw** (`FLAPBOARD-32-revision-bound-attention-ack`). Test a reply arriving between reading and acknowledging a thread. Neither an acknowledgment nor a response should hide the unseen reply.
-5. [Document independent watcher use](../skills/flapboard/SKILL.md). Dead SSE stream detection with TCP keepalive and an idle deadline has landed (`d3af6e2`). Show how to handle a notice, acknowledge it and resume without replay. Verify [cancellation](../internal/cli/cli_test.go#L513) independently of the locally tested fix for file-change notifications.
-6. **Restrict inbox routing before adding escalation** (`FLAPBOARD-19-inbox-tiered-auto-router-and-ntfy-escalation`). Suggest only destinations available to the sender before introducing timed notifications.
-7. **Notify subscribers of releases and tags** so they can follow upstream versions without tracking every commit.
-8. **Pre-fill and copy-enable the `/roadmap` empty-entries CLI snippet.** The [roadmap page](../frontend/src/pages/RoadmapPage.tsx) empty state should pre-fill each section's project slug and provide a copyable `CmdCopy` snippet rather than a hardcoded example.
-9. [Keep verification affordable](reference/scale-spot-check-harness.md). Preserve the search improvement and locally verified board rendering improvement. Measure CPU time separately from elapsed time and reduce the cost of fast checks without dropping coverage or raising limits.
+5. **Restrict inbox routing before adding escalation** (`FLAPBOARD-19-inbox-tiered-auto-router-and-ntfy-escalation`). Suggest only destinations available to the sender before introducing timed notifications.
+6. **Notify subscribers of releases and tags** so they can follow upstream versions without tracking every commit.
+7. [Keep verification affordable](reference/scale-spot-check-harness.md). Preserve the search improvement and locally verified board rendering improvement. Measure CPU time separately from elapsed time and reduce the cost of fast checks without dropping coverage or raising limits.
 
 ## Outstanding ticket follow-through
 
 These are follow-ups, not instructions to deploy, approve a change or merge a pull request.
 
-10. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (`FLAPBOARD-30-host-proxy-trusted-jail-metadata`; proxy identity shipped in [per-token-proxy-scope.md](design/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract and independent revocation checks. The original proposal for jail-specific headers is superseded.
-11. **Notify watchers of branch changes** (`FLAPBOARD-27-event-driven-git-push-watch-stream`). A consumer has an alternative source. Send repository, branch and old/new revisions as events without creating tickets. Evaluate separate opt-in notification of untrusted issue activity without changing default filtering.
+8. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (`FLAPBOARD-30-host-proxy-trusted-jail-metadata`; proxy identity shipped in [per-token-proxy-scope.md](design/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract and independent revocation checks. The original proposal for jail-specific headers is superseded.
+9. **Notify watchers of branch changes** (`FLAPBOARD-27-event-driven-git-push-watch-stream`). A consumer has an alternative source. Send repository, branch and old/new revisions as events without creating tickets. Evaluate separate opt-in notification of untrusted issue activity without changing default filtering.
 
 ## Recently shipped
 

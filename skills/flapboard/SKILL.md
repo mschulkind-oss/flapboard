@@ -58,6 +58,27 @@ flapboard watch --for <slug> [--for <tool2>...] [--after-seq <seq>] --once --jso
 - Reply or run `flapboard ack <ID> --as project:<slug>/agent` to clear attention, then immediately re-arm `watch`.
 - Inspect pending queue anytime with `flapboard attention --for <slug> [--json]`.
 
+#### Independent watcher loop: handle, acknowledge, resume
+
+A `watch --once --json` run is independent of your turn. It exits after its first wake, which is either a pending `attention.pending` item drained from `/v1/attention` or the first live event. A wake can print several JSON lines: a pending batch can hold several notices, and a live event that belongs to a batch can be followed by the rest of that batch before the run exits. Treat every wake as possibly multi-notice.
+
+1. **Handle each notice:** for an `attention.pending` line, reply, triage, or update the ticket it names. For a live event line, act on the ticket it names (its `display_id` and `type`). Do not stop at the first line.
+2. **Acknowledge pending attention for each handled scope:** run `flapboard ack <ID> --as project:<for_project>/agent` for each handled `attention.pending` notice (using the notice's `for_project` when watching multiple `--for` scopes). A stream event itself has no separate stream ack, **but** a live event (such as a targeted `comment.created`) can announce a change that also creates a pending attention entry — acknowledge that corresponding attention entry for the affected project scope before advancing `--after-seq`, or `--after-seq` will hide the unacknowledged notice on the next run. Acknowledged items leave `flapboard attention --for <for_project>`.
+3. **Re-arm from the last cursor you handled:** after the whole wake is handled, note the highest `<epoch>:<seq>` you handled and re-arm preserving **all** watched `--for` scopes with one of:
+   - `--after-seq <epoch>:<seq>` to drop everything you handled. It filters both the pending attention queue and the live stream, so handled notices and events at or below the cutoff do not wake the watcher again. Use it after handling and acknowledging pending attention, or after a live event once any corresponding attention entry has been acknowledged.
+   - `--since <epoch>:<seq>` to continue the live stream while still checking pending attention. It sets only the live stream's starting cursor. It does **not** filter the pending attention queue, so an unacknowledged attention item at or below that cursor can still wake the watcher.
+
+   ```bash
+   flapboard watch --for <slug1> [--for <slug2>...] --after-seq <epoch>:<seq> --once --json
+   flapboard watch --for <slug1> [--for <slug2>...] --since <epoch>:<seq> --once --json
+   ```
+
+When you re-arm with `--after-seq`, the ack and the re-arm can run in parallel, since the cutoff already excludes what you handled.
+
+`--cursor-file <path>` saves the watcher's own progress between runs. The file is written after the watcher prints an item, not after you handle it. If you stop after the watcher prints but before you handle the item, a restart from the saved cursor skips that item. Use `--cursor-file` to track what was emitted; if handling must survive a crash, record the handled cursor yourself and re-arm with `--after-seq`. A cursor file resumes from its saved position unless `--since` or `--after-seq` is given.
+
+A `--once` run cancelled before any event prints nothing and returns a cancellation error rather than completing, so a stopped watcher is not mistaken for a completed wake.
+
 ### 6. Report Check-In Summary
 
 Summarize using `<ID>-<slug>` references: project status, `inbox` tickets moved, open/pending tickets transitioned, and active watcher status.
