@@ -1,0 +1,236 @@
+{
+  "format": 1,
+  "reference": {
+    "rev": "d8cb34f",
+    "ref_sha": "d8cb34fdd4d4b812348170d1c29583586ad92e83"
+  },
+  "ref_sha": "d8cb34fdd4d4b812348170d1c29583586ad92e83",
+  "head_sha": "3300620a3f1c4bc64f29b4852b24ae5ac23cc5ad",
+  "seed_time": "2026-12-20T12:00:00Z",
+  "fixtures": {
+    "demo": {
+      "profile": "demo",
+      "at": "2026-12-20T12:00:00Z",
+      "ticket_path": "/tickets/ACME-1-webhook-delivery-retries-drop"
+    },
+    "stress": {
+      "profile": "stress",
+      "at": "2026-12-20T12:00:00Z",
+      "ticket_path": "/tickets/CIND-6-survey-3-align-on-billing"
+    }
+  },
+  "compatibility": [
+    {
+      "binary": "d8cb34f",
+      "fixture": "demo",
+      "reindex": "ok"
+    },
+    {
+      "binary": "d8cb34f",
+      "fixture": "stress",
+      "reindex": "ok"
+    }
+  ],
+  "captures": [
+    {
+      "fixture": "demo",
+      "route": "board",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "file": "demo-board-1440x900-dark.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "ticket",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "file": "demo-ticket-1440x900-dark.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "sidings",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "file": "demo-sidings-1440x900-dark.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "surveys",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "file": "demo-surveys-1440x900-dark.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "outbox",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "file": "demo-outbox-1440x900-dark.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "roadmap",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "file": "demo-roadmap-1440x900-dark.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "feedback",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "file": "demo-feedback-1440x900-dark.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "stress",
+      "route": "board",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "file": "stress-board-1440x900-dark.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "stress",
+      "route": "board",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "file": "stress-board-1280x800-dark.png",
+      "width": 1280,
+      "height": 800,
+      "notes": ""
+    },
+    {
+      "fixture": "stress",
+      "route": "board",
+      "viewport": "390x844",
+      "theme": "dark",
+      "file": "stress-board-390x844-dark.png",
+      "width": 390,
+      "height": 844,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "board",
+      "viewport": "1440x900",
+      "theme": "light",
+      "file": "demo-board-1440x900-light.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "ticket",
+      "viewport": "1440x900",
+      "theme": "light",
+      "file": "demo-ticket-1440x900-light.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "sidings",
+      "viewport": "1440x900",
+      "theme": "light",
+      "file": "demo-sidings-1440x900-light.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "surveys",
+      "viewport": "1440x900",
+      "theme": "light",
+      "file": "demo-surveys-1440x900-light.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "outbox",
+      "viewport": "1440x900",
+      "theme": "light",
+      "file": "demo-outbox-1440x900-light.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "roadmap",
+      "viewport": "1440x900",
+      "theme": "light",
+      "file": "demo-roadmap-1440x900-light.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "demo",
+      "route": "feedback",
+      "viewport": "1440x900",
+      "theme": "light",
+      "file": "demo-feedback-1440x900-light.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "stress",
+      "route": "board",
+      "viewport": "1440x900",
+      "theme": "light",
+      "file": "stress-board-1440x900-light.png",
+      "width": 1440,
+      "height": 900,
+      "notes": ""
+    },
+    {
+      "fixture": "stress",
+      "route": "board",
+      "viewport": "1280x800",
+      "theme": "light",
+      "file": "stress-board-1280x800-light.png",
+      "width": 1280,
+      "height": 800,
+      "notes": ""
+    },
+    {
+      "fixture": "stress",
+      "route": "board",
+      "viewport": "390x844",
+      "theme": "light",
+      "file": "stress-board-390x844-light.png",
+      "width": 390,
+      "height": 844,
+      "notes": ""
+    }
+  ]
+}
