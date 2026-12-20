@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
 import { composeUpstreamBody } from '../components/upstreamFormat'
 import TicketPage, {
+  type TicketView,
   TicketDetail,
   TicketState,
   externalBadge,
@@ -12,6 +13,7 @@ import TicketPage, {
 } from './TicketPage'
 import {
   activeView,
+  populatedSidebar,
   actorCommentView,
   actorWatchersView,
   githubSyncedView,
@@ -265,18 +267,67 @@ describe('Inspector actor parity', () => {
 
 describe('TicketState: route states', () => {
   it('shows loading', () => {
-    render(<TicketState id="FLAP-14" load={{ state: 'loading' }} />)
+    render(
+      <MemoryRouter>
+        <TicketState id="FLAP-14" load={{ state: 'loading' }} />
+      </MemoryRouter>,
+    )
     expect(screen.getByRole('status')).toHaveTextContent('Loading ticket')
   })
 
   it('shows not-found for a missing or hidden ticket', () => {
-    render(<TicketState id="FLAP-404" load={{ state: 'missing' }} />)
+    render(
+      <MemoryRouter>
+        <TicketState id="FLAP-404" load={{ state: 'missing' }} />
+      </MemoryRouter>,
+    )
     expect(screen.getByText('Ticket not found')).toBeInTheDocument()
   })
 
   it('shows the error notice', () => {
-    render(<TicketState id="FLAP-14" load={{ state: 'error', message: 'HTTP 500' }} />)
+    render(
+      <MemoryRouter>
+        <TicketState id="FLAP-14" load={{ state: 'error', message: 'HTTP 500' }} />
+      </MemoryRouter>,
+    )
     expect(screen.getByRole('note')).toHaveTextContent('HTTP 500')
+  })
+})
+
+describe('TicketState: unified AppShell', () => {
+  const ready = (view: TicketView, path = '/tickets/FLAP-14') =>
+    render(
+      <MemoryRouter initialEntries={[path]}>
+        <TicketState id="FLAP-14" load={{ state: 'ready', view }} />
+      </MemoryRouter>,
+    )
+
+  it('renders the ticket inside one AppShell main landmark with breadcrumbs', () => {
+    const { container } = ready(activeView)
+    expect(container.querySelectorAll('main')).toHaveLength(1)
+    expect(container.querySelector('main')).toHaveClass('ds-main')
+    const crumbs = screen.getByRole('navigation', { name: 'Breadcrumb' })
+    expect(within(crumbs).getByText('FLAP-14')).toBeInTheDocument()
+    expect(within(crumbs).getByRole('link', { name: 'concourse' })).toHaveAttribute('href', '/')
+  })
+
+  it('shows DEV and READ-ONLY station badges from the view', () => {
+    ready({ ...activeView, DevMode: true, ReadOnly: true })
+    expect(screen.getByText('DEV')).toBeInTheDocument()
+    expect(screen.getByText('READ-ONLY')).toBeInTheDocument()
+  })
+
+  it('shows Certified Human without an unlock disclosure when verified', () => {
+    ready({ ...activeView, Sidebar: { ...activeView.Sidebar, HumanAuthenticated: true } })
+    expect(screen.getByText('Certified Human')).toBeInTheDocument()
+    expect(screen.queryByText('Allegedly a Bot (unverified)')).not.toBeInTheDocument()
+  })
+
+  it('marks the ticket line current and shows live project counts from the sidebar', () => {
+    ready({ ...activeView, Sidebar: populatedSidebar }, '/?project=flapboard')
+    const line = screen.getByRole('link', { name: 'Flapboard' })
+    expect(line).toHaveAttribute('aria-current', 'page')
+    expect(line.parentElement).toHaveTextContent('4')
   })
 })
 

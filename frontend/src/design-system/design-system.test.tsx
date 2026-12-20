@@ -258,6 +258,24 @@ describe('AppShell', () => {
     expect(screen.getByRole('link', { name: 'beta' })).toBeInTheDocument()
   })
 
+  it('partitions top and other project lines; other lines stay reachable and filterable', () => {
+    const sidebar: SidebarData = {
+      TopProjects: [{ Slug: 'alpha', DisplayName: 'Alpha', OpenCount: 3, TotalCount: 9 }],
+      OtherProjects: [{ Slug: 'beta', DisplayName: 'Beta', OpenCount: 0, TotalCount: 1 }],
+    }
+    render(shell({ lines: [{ label: 'Concourse board', href: '/' }], sidebar }, '/?project=alpha'))
+    const nav = screen.getByRole('navigation', { name: 'primary' })
+    // The active top line is current; the other line is still a real link to its filter.
+    expect(within(nav).getByRole('link', { name: 'Alpha' })).toHaveAttribute('aria-current', 'page')
+    expect(within(nav).getByRole('link', { name: 'Beta' })).toHaveAttribute(
+      'href',
+      '/?project=beta',
+    )
+    fireEvent.change(screen.getByLabelText('Filter lines'), { target: { value: 'bet' } })
+    expect(within(nav).getByRole('link', { name: 'Beta' })).toBeInTheDocument()
+    expect(within(nav).queryByRole('link', { name: 'Alpha' })).toBeNull()
+  })
+
   it('shows the honest "no data" mark when a count read failed', () => {
     render(
       shell({

@@ -3,9 +3,9 @@ import { useLocation, useParams } from 'react-router-dom'
 import { useEventStream, type LiveStatus } from '../api/sse'
 import { REFRESH_DEBOUNCE_MS } from '../api/useLiveView'
 import { Badge, Band, CmdCopy, EmptyState, HonestValue, Notice, type Tone } from '../design-system'
+import { AppShell, type StationIndicators, type ThemePref } from '../design-system/AppShell'
 import { CommentThread, type ThreadNode } from '../components/CommentThread'
 import { RelativeTime } from '../components/RelativeTime'
-import { TicketShell, type SidebarData, type ThemePref } from '../components/TicketShell'
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
 import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
 import { ProjectCardLink } from '../components/ProjectCard'
@@ -17,8 +17,9 @@ import {
   type GitHubStatusData,
   type UpstreamCommentOption,
 } from '../components/UpstreamFiling'
+import { NAV_LINES } from './nav'
 import { UIError, getUIView } from './uiFetch'
-import type { PRActionCard } from './uiTypes'
+import type { PRActionCard, SidebarData } from './uiTypes'
 import { StaleBanner } from './viewUtil'
 import './TicketPage.css'
 
@@ -931,8 +932,69 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
   )
 }
 
+/** HumanAuthControl: a certified human badge, or the calm unlock disclosure for unverified sessions. */
+function HumanAuthControl({ sidebar }: { sidebar?: SidebarData | null }) {
+  if (sidebar?.HumanAuthenticated) {
+    return (
+      <span
+        className="human-auth-badge human-verified"
+        title="Valid host-signed human browser session"
+      >
+        Certified Human
+      </span>
+    )
+  }
+  const origin = sidebar?.HumanAuthOrigin?.trim() ?? ''
+  const command = origin ? `flapboard auth browser --url ${origin}` : 'flapboard auth browser'
+  return (
+    <details className="human-auth-badge human-unverified">
+      <summary title="Human approval locked — click for unlock command">
+        Allegedly a Bot (unverified)
+      </summary>
+      <div className="human-auth-hint">
+        <p>Human approvals require a host-signed session cookie. Run on the host:</p>
+        <CmdCopy command={command} />
+      </div>
+    </details>
+  )
+}
+
 /**
- * TicketState renders every route state inside the shell (topbar + Station Lines rail + the single
+ * TicketChrome is the ticket route's header inside the shared AppShell: the breadcrumb trail, the
+ * mode and link-target badges, human-auth status, and the back link to the project line.
+ */
+function TicketChrome({
+  ticket,
+  sidebar,
+}: {
+  ticket: { id: string; project: string }
+  sidebar?: SidebarData | null
+}) {
+  return (
+    <header className="ticket-topbar-page">
+      <nav className="ticket-crumbs" aria-label="Breadcrumb">
+        <a href="/">concourse</a> /{' '}
+        <a href={`/?project=${encodeURIComponent(ticket.project)}`}>{ticket.project}</a> /{' '}
+        <strong>{ticket.id}</strong>
+      </nav>
+      <div className="ticket-topbar-group">
+        <HumanAuthControl sidebar={sidebar} />
+        <a href="/feedback" className="ds-btn">
+          Send Feedback
+        </a>
+        <span className="link-mode-badge" title="Document link target">
+          {sidebar?.VantageActive ? 'Docs: Vantage' : 'Docs: GitHub'}
+        </span>
+        <a href={`/?project=${encodeURIComponent(ticket.project)}`} className="ds-btn">
+          ← {ticket.project}
+        </a>
+      </div>
+    </header>
+  )
+}
+
+/**
+ * TicketState renders every route state inside the shared AppShell (topbar + Lines rail + the single
  * `<main>`): the ready detail, or the loading, not-found, and error states. The shell's sidebar
  * data comes from the ready view only; the other states fall back to NAV_LINES.
  */
@@ -956,17 +1018,21 @@ export function TicketState({
   if (load.state === 'ready') {
     const view = load.view
     return (
-      <TicketShell
-        ticket={{ id: view.Ticket.id, project: view.Ticket.project }}
-        devMode={view.DevMode}
-        readOnly={view.ReadOnly}
+      <AppShell
+        lines={NAV_LINES}
         sidebar={view.Sidebar}
-        live={live}
+        station={{ dev: view.DevMode, readOnly: view.ReadOnly, live }}
         initialTheme={initialTheme}
       >
-        {refreshError && <StaleBanner error={refreshError} onRetry={() => onChanged?.()} />}
-        <TicketDetail view={view} onChanged={onChanged} />
-      </TicketShell>
+        <div className="ds-page ticket-page">
+          <TicketChrome
+            ticket={{ id: view.Ticket.id, project: view.Ticket.project }}
+            sidebar={view.Sidebar}
+          />
+          {refreshError && <StaleBanner error={refreshError} onRetry={() => onChanged?.()} />}
+          <TicketDetail view={view} onChanged={onChanged} />
+        </div>
+      </AppShell>
     )
   }
   let body: ReactNode
@@ -986,10 +1052,11 @@ export function TicketState({
     body = <Notice tone="danger">Could not load this ticket ({load.message}).</Notice>
   }
   // The live indicator is omitted while loading: the loading text owns the only status role there.
+  const station: StationIndicators = { live: load.state === 'loading' ? undefined : live }
   return (
-    <TicketShell live={load.state === 'loading' ? undefined : live} initialTheme={initialTheme}>
-      {body}
-    </TicketShell>
+    <AppShell lines={NAV_LINES} station={station} initialTheme={initialTheme}>
+      <div className="ds-page ticket-page">{body}</div>
+    </AppShell>
   )
 }
 

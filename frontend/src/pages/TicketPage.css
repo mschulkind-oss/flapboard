@@ -115,3 +115,62 @@
     overflow: visible;
   }
 }
+
+/* Ticket chrome inside the shared AppShell: breadcrumb trail and actions on one row. */
+.ticket-topbar-page {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.ticket-topbar-page .ticket-topbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.link-mode-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.human-auth-badge {
+  font-size: 12px;
+  position: relative;
+}
+
+.human-auth-badge.human-verified {
+  color: var(--green);
+}
+
+.human-auth-badge.human-unverified summary {
+  cursor: pointer;
+  color: var(--amber-ink);
+}
+
+.human-auth-hint {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  z-index: 20;
+  margin-top: 6px;
+  padding: 8px 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  min-width: 260px;
+  max-width: 360px;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.25);
+}
+
+.human-auth-hint p {
+  margin: 0 0 6px;
+}

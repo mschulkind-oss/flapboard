@@ -1,6 +1,6 @@
 import type { ThreadNode } from '../components/CommentThread'
 import type { TicketView } from './TicketPage'
-import type { ProjectNavItemData, SidebarData } from '../components/TicketShell'
+import type { ProjectNavItem as ProjectNavItemData, SidebarData } from './uiTypes'
 import type { PRActionCard } from './uiTypes'
 
 const base = {
@@ -391,19 +391,55 @@ export const prActionsView: TicketView = {
 export const prActionsReadOnlyView: TicketView = { ...prActionsView, ReadOnly: true }
 
 const topLines: ProjectNavItemData[] = [
-  { Slug: 'flapboard', DisplayName: 'Flapboard', OpenCount: 4, OutgoingOpenCount: 1 },
-  { Slug: 'beacon-cli', DisplayName: 'Beacon CLI', OpenCount: 0, OutgoingOpenCount: 2 },
-  { Slug: 'ops-tools', DisplayName: 'Ops Tools', OpenCount: 1, OutgoingOpenCount: 0 },
+  {
+    Slug: 'flapboard',
+    DisplayName: 'Flapboard',
+    OpenCount: 4,
+    TotalCount: 5,
+    OutgoingOpenCount: 1,
+  },
+  {
+    Slug: 'beacon-cli',
+    DisplayName: 'Beacon CLI',
+    OpenCount: 0,
+    TotalCount: 2,
+    OutgoingOpenCount: 2,
+  },
+  {
+    Slug: 'ops-tools',
+    DisplayName: 'Ops Tools',
+    OpenCount: 1,
+    TotalCount: 1,
+    OutgoingOpenCount: 0,
+  },
 ]
 
 const quietLines: ProjectNavItemData[] = [
-  { Slug: 'archive-2025', DisplayName: 'Archive 2025', OpenCount: 0, OutgoingOpenCount: 0 },
-  { Slug: 'playground', DisplayName: 'Playground', OpenCount: 2, OutgoingOpenCount: 0 },
+  {
+    Slug: 'archive-2025',
+    DisplayName: 'Archive 2025',
+    OpenCount: 0,
+    TotalCount: 0,
+    OutgoingOpenCount: 0,
+  },
+  {
+    Slug: 'playground',
+    DisplayName: 'Playground',
+    OpenCount: 2,
+    TotalCount: 2,
+    OutgoingOpenCount: 0,
+  },
 ]
 
 /** populatedSidebar: every count read successfully; the operator is certified human. */
 export const populatedSidebar: SidebarData = {
-  InboxItem: { Slug: 'inbox', DisplayName: 'Inbox', OpenCount: 3, OutgoingOpenCount: 0 },
+  InboxItem: {
+    Slug: 'inbox',
+    DisplayName: 'Inbox',
+    OpenCount: 3,
+    TotalCount: 3,
+    OutgoingOpenCount: 0,
+  },
   AdoptedProjects: topLines,
   TopProjects: topLines,
   OtherProjects: [],
@@ -442,7 +478,6 @@ export const unavailableSidebar: SidebarData = {
   OpenUnavailable: true,
   ActiveSurveyUnavailable: true,
   OutboxUnavailable: true,
-  OutgoingUnavailable: true,
 }
 
 /** shellActiveView is the ready ticket inside the full shell: populated lines, DEV mode. */
