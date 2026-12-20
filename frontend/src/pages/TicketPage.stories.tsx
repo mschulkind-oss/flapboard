@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
+import { MemoryRouter } from 'react-router-dom'
 import { TicketDetail, TicketState } from './TicketPage'
 import {
   activeView,
@@ -33,6 +34,13 @@ import {
 const meta = {
   title: 'Pages/Ticket',
   component: TicketDetail,
+  decorators: [
+    (Story) => (
+      <MemoryRouter initialEntries={['/tickets/FLAP-14']}>
+        <Story />
+      </MemoryRouter>
+    ),
+  ],
   args: { view: activeView },
 } satisfies Meta<typeof TicketDetail>
 
@@ -98,6 +106,7 @@ export const ShellDarkTheme: StoryObj<typeof TicketState> = {
     <TicketState
       id="FLAP-14"
       load={{ state: 'ready', view: shellActiveView }}
+      live="LIVE"
       initialTheme="dark"
     />
   ),
@@ -107,6 +116,7 @@ export const ShellLightTheme: StoryObj<typeof TicketState> = {
     <TicketState
       id="FLAP-14"
       load={{ state: 'ready', view: shellActiveView }}
+      live="LIVE"
       initialTheme="light"
     />
   ),

@@ -12,12 +12,13 @@ Last reconciled December 19, 2026. Read top to bottom for priority, not delivery
 3. [Acknowledge only what the reader saw](design/revision-bound-attention-ack.md) (`FLAPBOARD-32-revision-bound-attention-ack`). Test a reply arriving between reading and acknowledging a thread. Neither an acknowledgment nor a response should hide the unseen reply.
 4. **Notify subscribers of releases and tags** so they can follow upstream versions without tracking every commit.
 5. [Keep verification affordable](reference/scale-spot-check-harness.md). Preserve the search improvement and locally verified board rendering improvement. Measure CPU time separately from elapsed time and reduce the cost of fast checks without dropping coverage or raising limits. Settled in [verification-cpu-cost.md](design/verification-cpu-cost.md) as two parts that ship separately; build plan in [verification-cpu-cost-plan.md](design/verification-cpu-cost-plan.md).
+6. **Adopt the portfolio testing floor and Playwright real-browser visual regression tests in CI** (`FLAPBOARD-49-add-playwright-e2e-and-testing-floor`). Add `playwright.config.*`, real `*.spec.ts` Playwright E2E tests driving headless Chromium across both Light and Dark themes and key Web UI views (Concourse board, ticket detail, dependency graph / DAG, and outbox) to verify computed styles (including `:visited` links, buttons, and inputs), contrast floors, layout and overflow bounds, split-flap brand/logo presence, and visual snapshots so CSS and theme regressions cannot ship past jsdom-only tests. Wire the Playwright/E2E recipe into `Justfile` and `.github/workflows/ci.yml`, alongside `coverage` (70% default threshold) and `mutate` (`gremlins` / `go-mutesting`) recipes in `Justfile`.
 
 ## Outstanding ticket follow-through
 
 These are follow-ups, not instructions to deploy, approve a change or merge a pull request.
 
-6. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (`FLAPBOARD-30-host-proxy-trusted-jail-metadata`; proxy identity shipped in [per-token-proxy-scope.md](design/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract and independent revocation checks. The original proposal for jail-specific headers is superseded.
+7. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (`FLAPBOARD-30-host-proxy-trusted-jail-metadata`; proxy identity shipped in [per-token-proxy-scope.md](design/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract and independent revocation checks. The original proposal for jail-specific headers is superseded.
 
 ## Recently shipped
 

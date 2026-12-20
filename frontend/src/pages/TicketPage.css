@@ -18,10 +18,31 @@
 
 .ticket-inspector {
   position: sticky;
-  top: 12px;
+  top: 56px;
   align-self: start;
   display: grid;
   gap: 12px;
+  padding: var(--s-4);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.ticket-inspector h2,
+.ticket-inspector .inspector-h {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.inspector-section {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  gap: 8px;
 }
 
 .ticket-header h1 {
@@ -106,6 +127,67 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  margin-top: 4px;
+}
+
+.ext-btn,
+.ds-shell a.ext-btn,
+.ds-shell a.ext-btn:visited {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-3);
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.ext-btn:hover,
+.ds-shell a.ext-btn:hover {
+  border-color: var(--amber);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.external-badge,
+.ds-shell a.external-badge,
+.ds-shell a.external-badge:visited {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--blue);
+  background: var(--chip-bg);
+  color: var(--blue);
+  font-family: var(--mono);
+  font-size: 11px;
+  text-decoration: none;
+}
+
+.survey-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--amber);
+  background: var(--amber-dim);
+  color: var(--amber-ink);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.chip,
+.ds-shell a.chip,
+.ds-shell a.chip:visited {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--chip-bg);
+  color: var(--text-secondary);
+  font-size: 11px;
+  text-decoration: none;
 }
 
 .survey-bucket {
@@ -173,12 +255,32 @@
   align-items: center;
 }
 
+.ticket-crumbs {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ticket-crumbs a,
+.ticket-crumbs a:visited {
+  color: var(--text-secondary);
+}
+
+.ticket-crumbs a:hover {
+  color: var(--text);
+}
+
+.ticket-crumbs strong {
+  color: var(--text);
+  font-family: var(--mono);
+}
+
 .link-mode-badge {
   font-size: 11px;
-  padding: 1px 6px;
-  border: 1px solid var(--border-strong);
-  border-radius: 3px;
-  color: var(--text-secondary);
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--chip-bg);
+  color: var(--muted);
   white-space: nowrap;
 }
 

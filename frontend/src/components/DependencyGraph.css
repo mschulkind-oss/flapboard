@@ -29,14 +29,38 @@
 
 .dependency-graph .dep-group-toggle,
 .dependency-graph .dep-node {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   font: inherit;
-  color: inherit;
-  background: var(--panel);
-  border: 1px solid var(--border);
+  color: var(--text);
+  background: var(--panel-alt);
+  border: 1px solid var(--border-strong);
   border-radius: 4px;
-  padding: var(--s-1) var(--s-2);
+  padding: 4px 9px;
   text-align: left;
   cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.dependency-graph .dep-group-toggle {
+  font-weight: 600;
+  font-size: 12px;
+  background: var(--chip-bg);
+}
+
+.dependency-graph .dep-group-toggle:hover,
+.dependency-graph .dep-node:hover {
+  border-color: var(--amber);
+  background: var(--panel);
+}
+
+.dependency-graph .dep-id {
+  font-family: var(--mono);
+  font-weight: 600;
 }
 
 .dependency-graph .dep-group-toggle:focus-visible,
@@ -84,6 +108,8 @@
 .dependency-graph .dep-fallback {
   font-size: 0.85em;
   color: var(--muted);
+  padding-top: var(--s-2);
+  border-top: 1px solid var(--border);
 }
 
 .dependency-graph .dep-fallback li {

@@ -310,6 +310,19 @@ describe('AppShell', () => {
     expect(root().getAttribute('data-theme')).toBe('light')
   })
 
+  it('renders the split-flap brand logo and groups live indicator with theme controls', () => {
+    const { container } = render(shell({ station: { live: 'LIVE', dev: true } }))
+    const logo = screen.getByRole('link', { name: 'Flapboard — Concourse' })
+    expect(logo).toHaveAttribute('href', '/')
+    expect(logo.querySelector('svg.ds-brand-icon')).not.toBeNull()
+    const flaps = Array.from(logo.querySelectorAll('.ds-flap')).map((el) => el.textContent)
+    expect(flaps.join('')).toBe('FLAPBOARD')
+    const right = container.querySelector('.ds-topbar-right') as HTMLElement
+    expect(right).not.toBeNull()
+    expect(right.querySelector('.ds-live[data-live="LIVE"] .ds-live-dot')).not.toBeNull()
+    expect(within(right).getByRole('group', { name: 'Theme' })).toBeInTheDocument()
+  })
+
   it('isCurrentDestination treats a project line as current only for that project', () => {
     expect(
       isCurrentDestination('/?project=alpha', { pathname: '/', search: '?project=alpha' }),
@@ -322,14 +335,49 @@ describe('AppShell', () => {
   })
 })
 
-describe('tokens.css light theme', () => {
-  it('re-declares surface semantic tokens inside [data-theme="light"]', () => {
-    const css = readFileSync(resolve(__dirname, 'tokens.css'), 'utf8')
+describe('tokens.css regressions', () => {
+  const css = readFileSync(resolve(__dirname, 'tokens.css'), 'utf8')
+
+  it('re-declares surface and split-flap logo tokens inside [data-theme="light"]', () => {
     const match = css.match(/\[data-theme=['"]light['"]\]\s*\{([^}]*)\}/)
     expect(match).not.toBeNull()
     const lightBlock = match![1]
-    for (const token of ['--bg:', '--sidebar-bg:', '--panel:', '--panel-alt:']) {
+    for (const token of [
+      '--bg:',
+      '--sidebar-bg:',
+      '--panel:',
+      '--panel-alt:',
+      '--flap-logo-bg:',
+      '--flap-logo-border:',
+      '--flap-id:',
+    ]) {
       expect(lightBlock).toContain(token)
+    }
+  })
+
+  it('explicitly styles :visited anchors so visited links never revert to browser purple', () => {
+    for (const selector of [
+      ':where(a, a:visited)',
+      '.ds-shell a:visited',
+      '.ds-sidebar li a:visited',
+      '.ds-shell a.ds-btn:visited',
+      '.ds-shell a.ds-logo:visited',
+    ]) {
+      expect(css).toContain(selector)
+    }
+  })
+
+  it('styles split-flap brand tiles, live status dots, segmented theme control, and form controls', () => {
+    for (const selector of [
+      '.ds-flap',
+      '.ds-brand-icon',
+      'grid-template-rows: auto minmax(0, 1fr)',
+      ".ds-live[data-live='LIVE' i]",
+      '.ds-theme .ds-btn[aria-pressed=',
+      '.ds-filter-bar input',
+      '.ds-filter-bar select',
+    ]) {
+      expect(css).toContain(selector)
     }
   })
 })

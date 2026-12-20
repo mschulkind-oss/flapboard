@@ -28,6 +28,7 @@ export type ThemePref = 'auto' | 'light' | 'dark'
 
 const THEME_PREFS: ThemePref[] = ['auto', 'light', 'dark']
 const THEME_LABEL: Record<ThemePref, string> = { auto: 'Auto', light: 'Light', dark: 'Dark' }
+const BRAND_LETTERS = ['F', 'L', 'A', 'P', 'B', 'O', 'A', 'R', 'D'] as const
 
 /** Station header indicators: DEV, READ-ONLY, human-auth status, and the live SSE state. */
 export interface StationIndicators {
@@ -252,32 +253,62 @@ export function AppShell({
   return (
     <div className="ds-shell" data-theme={theme}>
       <header className="ds-topbar">
-        <strong>Flapboard</strong>
-        {station?.dev ? <span className="ds-station-badge dev-badge">DEV</span> : null}
-        {station?.readOnly ? <span className="ds-station-badge ro-badge">READ-ONLY</span> : null}
-        {station?.humanAuth ? <span className="ds-station-badge">{station.humanAuth}</span> : null}
-        {station?.live ? (
-          <span
-            className="ds-live"
-            data-live={station.live}
-            role="status"
-            aria-label="Live connection"
-          >
-            {station.live}
-          </span>
-        ) : null}
-        <div className="ds-theme" role="group" aria-label="Theme">
-          {THEME_PREFS.map((p) => (
-            <button
-              key={p}
-              type="button"
-              className="ds-btn"
-              aria-pressed={pref === p}
-              onClick={() => choose(p)}
+        <div className="ds-topbar-brand">
+          <Link to="/" className="ds-logo" aria-label="Flapboard — Concourse">
+            <svg
+              className="ds-brand-icon"
+              viewBox="0 0 24 24"
+              width="20"
+              height="20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
             >
-              {THEME_LABEL[p]}
-            </button>
-          ))}
+              <rect x="4" y="3" width="16" height="14" rx="3" />
+              <path d="M4 11h16" />
+              <path d="M12 3v8" />
+              <circle cx="8.5" cy="14" r="1" fill="currentColor" />
+              <circle cx="15.5" cy="14" r="1" fill="currentColor" />
+              <path d="M8 17l-2.5 4M16 17l2.5 4M6.5 19.5h11" />
+            </svg>
+            {BRAND_LETTERS.map((ch, i) => (
+              <span key={i} className="ds-flap" aria-hidden="true">
+                {ch}
+              </span>
+            ))}
+          </Link>
+          {station?.dev ? <span className="ds-station-badge dev-badge">DEV</span> : null}
+          {station?.readOnly ? <span className="ds-station-badge ro-badge">READ-ONLY</span> : null}
+          {station?.humanAuth ? <span className="ds-station-badge">{station.humanAuth}</span> : null}
+        </div>
+        <div className="ds-topbar-right">
+          {station?.live ? (
+            <span
+              className="ds-live"
+              data-live={station.live}
+              role="status"
+              aria-label="Live connection"
+            >
+              <span className="ds-live-dot" aria-hidden="true" />
+              <span>{station.live}</span>
+            </span>
+          ) : null}
+          <div className="ds-theme" role="group" aria-label="Theme">
+            {THEME_PREFS.map((p) => (
+              <button
+                key={p}
+                type="button"
+                className="ds-btn"
+                aria-pressed={pref === p}
+                onClick={() => choose(p)}
+              >
+                {THEME_LABEL[p]}
+              </button>
+            ))}
+          </div>
         </div>
       </header>
       <nav className="ds-sidebar" aria-label="primary">
