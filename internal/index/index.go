@@ -1178,44 +1178,34 @@ func (idx *Index) FindTicketByExternalRef(adapter, key string) (model.Ticket, er
 // (when non-empty) external_ref.kind, ordered by ticket ID.
 func (idx *Index) ListTicketsByExternalRef(adapter, kind string) ([]model.Ticket, error) {
 	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	// One query scans the matching rows directly. Comments are not loaded, and each row is
+	// scanned once rather than re-read by ID through GetTicket.
 	rows, err := idx.db.Query(`
-		SELECT id FROM tickets
+		SELECT id, slug, aliases_json, project, kind, title, body, status, priority, proposed_priority, severity, proposed_severity,
+		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, duplicate_of, draft, survey_pinged_at, target_pinged_at_json,
+		       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, context_json, external_ref_json,
+		       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json,
+		       created_at, updated_at
+		FROM tickets
 		WHERE external_ref_json != ''
 		  AND json_extract(external_ref_json, '$.adapter') = ?
 		  AND (? = '' OR json_extract(external_ref_json, '$.kind') = ?)
 		ORDER BY id`, adapter, kind, kind)
 	if err != nil {
-		idx.mu.RUnlock()
 		return nil, err
 	}
-	var ids []string
+	defer func() { _ = rows.Close() }()
+	out := []model.Ticket{}
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			idx.mu.RUnlock()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		idx.mu.RUnlock()
-		return nil, err
-	}
-	_ = rows.Close()
-	idx.mu.RUnlock()
-
-	out := make([]model.Ticket, 0, len(ids))
-	for _, id := range ids {
-		t, _, err := idx.GetTicket(id)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
+		t, err := scanTicket(rows)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

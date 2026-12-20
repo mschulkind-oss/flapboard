@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -705,6 +706,43 @@ func TestListTicketsByExternalRef(t *testing.T) {
 	}
 	if len(allGH) != 3 || allGH[0].ID != "P-1" || allGH[1].ID != "P-2" || allGH[2].ID != "P-3" {
 		t.Fatalf("ListTicketsByExternalRef(github, '') = %+v, want [P-1, P-2, P-3]", allGH)
+	}
+}
+
+func TestListTicketsByExternalRefMatchesGetTicket(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	tk := model.Ticket{
+		ID: "P-1", Project: "p", Kind: "pr", Title: "PR ticket", Status: "open", Labels: []string{"deps"},
+		Priority: "normal", Reporter: "a", CreatedAt: now, UpdatedAt: now,
+		ExternalRef: &model.ExternalRef{Adapter: "github", Key: "o/r#1", Kind: "pr", State: "open"},
+	}
+	if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "p", TicketID: tk.ID}, ""); err != nil {
+		t.Fatal(err)
+	}
+	c := model.Comment{ID: "c1", TicketID: tk.ID, Author: "a", Body: "b", CreatedAt: now}
+	if _, err := idx.AddCommentAndEvent(tk, c, model.Event{Type: "comment.added", Project: "p", TicketID: tk.ID, Actor: "a"}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := idx.ListTicketsByExternalRef("github", "pr")
+	if err != nil {
+		t.Fatalf("ListTicketsByExternalRef: %v", err)
+	}
+	got, _, err := idx.GetTicket("P-1")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if len(listed) != 1 || !reflect.DeepEqual(listed[0], got) {
+		t.Fatalf("ListTicketsByExternalRef = %+v, want exactly GetTicket's %+v", listed, got)
+	}
+	if none, err := idx.ListTicketsByExternalRef("jira", "pr"); err != nil || len(none) != 0 {
+		t.Fatalf("no-match = %+v, %v; want empty", none, err)
 	}
 }
 
