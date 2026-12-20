@@ -65,6 +65,40 @@ jobs:
       - name: Run quality gate
         run: just check-ci
 
+  e2e:
+    name: Linux (Playwright e2e)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.sha || '' }}
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && 0 || 1 }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: extractions/setup-just@v2
+      - name: Install podman
+        run: command -v podman >/dev/null || (sudo apt-get update && sudo apt-get install -y podman)
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build web bundle and binary
+        run: just build
+      - name: Run Playwright e2e
+        run: just e2e
+      - name: Upload Playwright artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts
+          path: |
+            frontend/playwright-report/
+            frontend/test-results/
+
   macos:
     name: macOS (build & test)
     runs-on: macos-latest

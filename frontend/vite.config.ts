@@ -1,5 +1,5 @@
-/// <reference types="vitest/config" />
 import { defineConfig } from 'vite'
+import { configDefaults } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 
 // `vite build` writes to frontend/dist. `just web-sync` mirrors that output
@@ -24,5 +24,7 @@ export default defineConfig({
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
     css: false,
+    // Playwright specs run under `just e2e`, never under Vitest.
+    exclude: [...configDefaults.exclude, 'e2e/**'],
   },
 })

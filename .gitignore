@@ -9,6 +9,7 @@
 *.db-shm
 *.db-wal
 .dev-store/
+.e2e-store/
 .flapboard-dev/
 .tillr/
 
@@ -27,6 +28,8 @@ node_modules/
 frontend/dist/
 frontend/storybook-static/
 frontend/.tmp/
+frontend/playwright-report/
+frontend/test-results/
 web/dist/*
 !web/dist/.gitkeep
 

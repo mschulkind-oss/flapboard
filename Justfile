@@ -219,6 +219,16 @@ frontend-check:
     @if [ ! -x node_modules/.bin/prettier ]; then npm ci; fi
     npm run check -w frontend
 
+# Real-browser Playwright checks (frontend/e2e). Runs only inside the pinned Playwright image, locally and in CI.
+# Pass --update-snapshots to write new visual baselines.
+e2e *args: web-sync
+    #!/usr/bin/env bash
+    set -euo pipefail
+    CGO_ENABLED=0 go build -trimpath -o flapboard ./cmd/flapboard
+    ver="$(node -p 'require("./node_modules/@playwright/test/package.json").version')"
+    podman run --rm --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo/frontend \
+        "mcr.microsoft.com/playwright:v${ver}-noble" /repo/node_modules/.bin/playwright test {{args}}
+
 check-fast: lint-ci
     go test -short -race ./...
 
