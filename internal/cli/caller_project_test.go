@@ -162,3 +162,32 @@ func TestClientCallerProjectDerivedFromProjectActor(t *testing.T) {
 		t.Fatalf("proxy mode derived caller project = %q, want empty", got)
 	}
 }
+
+func TestClientCallerProjectActorBeforeConfigDefault(t *testing.T) {
+	cfg := &config.Config{DefaultProject: "sysadmin"}
+	t.Setenv("FLAPBOARD_CALLER_PROJECT", "")
+	if got := resolveClientCallerProject("", "project:yolo-mac/agent", cfg, false); got != "yolo-mac" {
+		t.Fatalf("--as project actor caller = %q, want yolo-mac (actor must precede config default)", got)
+	}
+	if got := resolveClientCallerProject("", "human:matt", cfg, false); got != "sysadmin" {
+		t.Fatalf("human actor caller = %q, want config default sysadmin", got)
+	}
+}
+
+func TestClientCallerProjectExplicitEnvWinsOverActor(t *testing.T) {
+	cfg := &config.Config{DefaultProject: "sysadmin"}
+	t.Setenv("FLAPBOARD_CALLER_PROJECT", "explicit-ws")
+	if got := resolveClientCallerProject("", "project:yolo-mac/agent", cfg, false); got != "explicit-ws" {
+		t.Fatalf("caller = %q, want explicit FLAPBOARD_CALLER_PROJECT explicit-ws", got)
+	}
+	if got := resolveClientCallerProject("flag-ws", "project:yolo-mac/agent", cfg, false); got != "flag-ws" {
+		t.Fatalf("caller = %q, want --caller-project flag-ws", got)
+	}
+}
+
+func TestNextStepsScopeHintNamesCallerProjectEnv(t *testing.T) {
+	scope := nextSteps(&httpStatusError{statusCode: http.StatusForbidden, code: "project_out_of_scope", msg: "x"}, "file")
+	if j := strings.Join(scope, "\n"); !strings.Contains(j, "FLAPBOARD_CALLER_PROJECT") {
+		t.Fatalf("403 project_out_of_scope hint should name FLAPBOARD_CALLER_PROJECT: %q", j)
+	}
+}

@@ -238,7 +238,7 @@ func nextSteps(err error, cmd string) []string {
 			}
 		case http.StatusForbidden:
 			if hs.code == "project_out_of_scope" {
-				steps = append(steps, "owner handoff: your token is not bound to this project; ask the hub owner to add it to your token's scope")
+				steps = append(steps, "owner handoff: your token is not bound to this project; ask the hub owner to add it to your token's scope, or set FLAPBOARD_CALLER_PROJECT to a project your token is bound to")
 			} else if hs.code == "read_only" {
 				steps = append(steps, "owner handoff: the hub runs in read-only mode; ask the host admin to restart it without --read-only")
 			} else {
@@ -4936,17 +4936,17 @@ func resolveClientCallerProject(flagVal, actor string, cfg *config.Config, proxy
 			return v
 		}
 	}
-	if cfg != nil {
-		if v := strings.ToLower(strings.TrimSpace(cfg.DefaultProject)); v != "" {
-			return v
-		}
-	}
-	// Fallback: derive from an explicit project:<slug> or project:<slug>/... actor.
+	// Derive from an explicit project:<slug> or project:<slug>/... actor before config default_project.
 	a := strings.ToLower(strings.TrimSpace(actor))
 	if rest, ok := strings.CutPrefix(a, "project:"); ok {
 		slug, _, _ := strings.Cut(rest, "/")
 		if slug != "" && model.ValidateProjectSlug(slug) == nil {
 			return slug
+		}
+	}
+	if cfg != nil {
+		if v := strings.ToLower(strings.TrimSpace(cfg.DefaultProject)); v != "" {
+			return v
 		}
 	}
 	return ""

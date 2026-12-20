@@ -161,8 +161,8 @@ Host machines running `flapboard` directly with a `kind: proxy` token (not behin
 1. **Proxy mode omission:** When `FLAPBOARD_AUTH=proxy`, returns `""` immediately (omitting both `Authorization` and `X-Caller-Project`).
 2. **Leading global flag:** `--caller-project <slug>` (or `--caller-project=<slug>`) before the subcommand (temporarily populates `FLAPBOARD_CALLER_PROJECT` for the invocation; a blank value exits with code `2`).
 3. **Environment variable:** `FLAPBOARD_CALLER_PROJECT`.
-4. **Config default:** `default_project` in `config.yaml` (`Config.DefaultProject`).
-5. **Project actor fallback:** If `FLAPBOARD_ACTOR` has the form `project:<slug>` or `project:<slug>/...` and `<slug>` passes `model.ValidateProjectSlug`, derives `<slug>`. Human actors (e.g. `human:matt`) yield `""`. (This direct-host fallback keeps `model.ValidateProjectSlug` rather than `proxyCallerNameRe` and is unused in `FLAPBOARD_AUTH=proxy` jail mode.)
+4. **Project actor fallback:** If `FLAPBOARD_ACTOR` has the form `project:<slug>` or `project:<slug>/...` and `<slug>` passes `model.ValidateProjectSlug`, derives `<slug>`. Human actors (e.g. `human:matt`) yield `""`. (This direct-host fallback keeps `model.ValidateProjectSlug` rather than `proxyCallerNameRe` and is unused in `FLAPBOARD_AUTH=proxy` jail mode.)
+5. **Config default:** `default_project` in `config.yaml` (`Config.DefaultProject`).
 
 `(*apiClient).applyAuthHeaders` attaches `X-Caller-Project` whenever the resolved value is non-empty, covering ordinary JSON requests as well as `watch` attention and SSE reconnect requests. `doctorClientChecks` (`flapboard doctor --client`) sends the header on its auth probe and reports a passing `caller_project` check line whenever a caller project is resolved.
 
