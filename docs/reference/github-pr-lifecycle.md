@@ -45,7 +45,7 @@ Flapboard tracks incoming, outgoing, and review-requested GitHub Pull Requests (
 | GitHub polling, rate-limit budget, and mutations | `internal/sync/github` (`Syncer`, `Governor`, `Publisher` / `hub.PRMutator`) |
 | HTTP API, Web UI, and CLI | `internal/server` (`handleProposePRAction`, `handleTrackPR`), `internal/web` (`PRActionCard`), `internal/cli` (`cmdPR`) |
 
-**Reads with:** [`github-sync.md`](./github-sync.md) (shared polling, live-quota `Governor`, org discovery, Gate 1 quarantine, comment `/outbox`), [`external-lifecycle.sm`](../design/external-lifecycle.sm) (verified state machine), [`policy-and-external-lifecycle.md`](../design/policy-and-external-lifecycle.md) (policy engine and host-only human auth), [`scoped-docs-and-roadmaps.md`](../design/scoped-docs-and-roadmaps.md) (compartment boundaries).
+**Reads with:** [`github-sync.md`](./github-sync.md) (shared polling, live-quota `Governor`, org discovery, Gate 1 quarantine, comment `/outbox`), [`external-lifecycle.sm`](../design/external-lifecycle.sm) (verified state machine), [`policy-and-external-lifecycle.md`](../design/policy-and-external-lifecycle.md) (policy engine and host-only human auth), [`scoped-docs-and-roadmaps/compartments-and-visibility.md`](./scoped-docs-and-roadmaps/compartments-and-visibility.md) (compartment boundaries).
 
 ---
 

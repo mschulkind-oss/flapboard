@@ -95,7 +95,7 @@ Both `cmdDocs` and `cmdSchema` use `flag.ContinueOnError` directed to `stderr` a
 ## What CLI Discovery Is Not
 
 - **Not a flag-level JSON schema:** `docsOutput` lists commands, groups, summaries, and example strings; individual subcommand flag definitions remain owned by each command's `flag.FlagSet` (`flapboard <cmd> --help`).
-- **Not a scoped repository-docs sync command (bare `flapboard docs`):** Bare `flapboard docs` (and `--output json` / `--json`) is strictly side-effect-free CLI self-discovery; only the explicit `flapboard docs sync` sub-action dispatches to `cmdDocsSync` to push registered project Markdown documentation (see [`scoped-docs-and-roadmaps.md`](../../design/scoped-docs-and-roadmaps.md)).
+- **Not a scoped repository-docs sync command (bare `flapboard docs`):** Bare `flapboard docs` (and `--output json` / `--json`) is strictly side-effect-free CLI self-discovery; only the explicit `flapboard docs sync` sub-action dispatches to `cmdDocsSync` to push registered project Markdown documentation (see [`scoped-docs-and-roadmaps/snapshot-sync-and-materialization.md`](../scoped-docs-and-roadmaps/snapshot-sync-and-materialization.md)).
 - **Not a Level 3 runtime probe runner:** `goldfish.json` carries an empty `probes` array, and the repository's Go test suite validates Level 1–2 contracts in-process rather than invoking an external `goldfish` binary.
 
 ## What a Designer Can Change Here

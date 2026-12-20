@@ -17,10 +17,6 @@ This roadmap orders active design documents and companion build plans by priorit
 
 1. [Policy Engine, Host-Only Human Auth, Provenance, and Verified External Lifecycle](../design/policy-and-external-lifecycle.md) ([build plan](../design/policy-and-external-lifecycle-plan.md), [state machine](../design/external-lifecycle.sm)) — finishes pending Outbox approval completeness, enforces project visibility and per-project role isolation everywhere, and applies configurable action decisions and attributable trust changes to external reports.
 
-## Milestone 2: Shared Planning — Scoped Docs and Roadmaps
-
-2. [Scoped Docs and Roadmaps](../design/scoped-docs-and-roadmaps.md) ([build plan](../design/scoped-docs-and-roadmaps-plan.md)) — exposes roadmaps, charters, and registered docs through authenticated compartment-scoped requests with named readers, bounded hub bridges, and web/CLI views (`dr-1` through `dr-6` landed; `dr-7` CLI verbs remain).
-
 ## Milestone 3: Ticket Dependency Graphs and Human Requests
 
 3. [Ticket Dependency Graphs](../design/ticket-dependency-graphs.md) ([build plan](../design/ticket-dependency-graphs-plan.md)) — makes ticket dependencies reliable across moves with cycle prevention, fulfillment notifications, human-request attribution, and an interactive dependency diagram.

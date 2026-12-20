@@ -11,7 +11,7 @@ summary: Any ticket can anchor a cross-project dependency diagram that includes 
 
 **Needs your ruling:** None. Implementation authorized; the diagram remains in scope.
 
-**Reads with:** [Implementation notes](ticket-dependency-graphs-plan.md) and [project visibility](scoped-docs-and-roadmaps.md).
+**Reads with:** [Implementation notes](ticket-dependency-graphs-plan.md) and [project visibility](../reference/scoped-docs-and-roadmaps/compartments-and-visibility.md).
 
 ## A ticket is the outcome at the end of its own plan
 
@@ -315,7 +315,7 @@ subscriptions:
 
 Do not release cross-project graphs or new notifications until the same visibility checks cover every way to read them. Existing direct links are not proof of that coverage.
 
-Apply the [read and discovery rules](scoped-docs-and-roadmaps.md#31-compartments-and-read--discover-policy) before exposing tickets, link attribution, paths, notifications or counts. Do not connect two visible tickets through a hidden one or reveal a hidden project's existence through a placeholder. If the viewer may know a requirement exists but not its contents, show only the permitted fact. Otherwise describe results as covering visible work only. Recheck access on delivery and replay, including after ownership changes.
+Apply the [read and discovery rules](../reference/scoped-docs-and-roadmaps/compartments-and-visibility.md) before exposing tickets, link attribution, paths, notifications or counts. Do not connect two visible tickets through a hidden one or reveal a hidden project's existence through a placeholder. If the viewer may know a requirement exists but not its contents, show only the permitted fact. Otherwise describe results as covering visible work only. Recheck access on delivery and replay, including after ownership changes.
 
 Keep tickets and durable relationship facts in canonical Markdown. SQLite remains a rebuildable index. Existing `depends_on` lists remain readable; older records need no conversion. New metadata must survive supported older writers or remain disabled until a compatible rollout. If indexing fails after a canonical write, recover from the recorded links rather than accepting a second conflicting edit against stale data.
 
@@ -323,7 +323,7 @@ Keep tickets and durable relationship facts in canonical Markdown. SQLite remain
 
 These are designer decisions the owner may overturn. They apply to [existing read surfaces](ticket-dependency-graphs-plan.md#task-tg-1a-apply-read-and-discovery-decisions-to-existing-surfaces) before graph exposure.
 
-**Disclosure inputs.** Evaluate discovery against the candidate project and ticket reads against the current owner after alias resolution. Use each project's effective boundary. Projects and ordinary tickets default fail-closed to the [private default](scoped-docs-and-roadmaps.md#OQ-DR1) with no audience tags unless an additive project `visibility` (or roadmap entry visibility and audience tags for `kind: roadmap` tickets) is configured. A compartment grant alone cannot disclose a private resource. Showing a ticket requires both project discovery and ticket read permission.
+**Disclosure inputs.** Evaluate discovery against the candidate project and ticket reads against the current owner after alias resolution. Use each project's effective boundary. Projects and ordinary tickets default fail-closed to the [private default](../reference/scoped-docs-and-roadmaps/compartments-and-visibility.md#compartments-and-fail-closed-visibility) with no audience tags unless an additive project `visibility` (or roadmap entry visibility and audience tags for `kind: roadmap` tickets) is configured. A compartment grant alone cannot disclose a private resource. Showing a ticket requires both project discovery and ticket read permission.
 
 **Web reads.** An explicit authorization header requires a valid bearer. Without that header, a valid web token cookie carries the same limits as its bearer. A stale cookie establishes no identity or scope and cannot block a verified human session. Only that session supplies human authority. Accepted Tailscale logins and auth-disabled local access supply non-human hub identities for reads only. Preserve trusted scope restrictions throughout; never retry a policy denial under another identity.
 

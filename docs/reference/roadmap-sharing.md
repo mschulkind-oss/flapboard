@@ -2,7 +2,7 @@
 
 This guide covers how a hub administrator and a project owner share a project's charter and roadmap with audiences: the `sharing.yaml` file, the charter and roadmap commands, the owner publish and approval workflow, verification and refresh, the owner listing, how to roll back to a pre-`tg-5` hub, and public roadmap retrieval with its rollback to a pre-`tg-6` hub.
 
-Design sources: [Charters, repositories and approved audience versions](../design/scoped-docs-and-roadmaps.md#charters-repositories-and-approved-audience-versions) (D8) and the [tg-5 split](../design/ticket-dependency-graphs-plan.md#task-tg-5-serve-independent-charters-and-approved-roadmap-versions).
+Architecture reference: [Charters, audience versions, and public GitHub retrieval](./scoped-docs-and-roadmaps/charters-audiences-and-public-retrieval.md) and the [tg-5 split](../design/ticket-dependency-graphs-plan.md#task-tg-5-serve-independent-charters-and-approved-roadmap-versions).
 
 ## 1. `sharing.yaml`
 
