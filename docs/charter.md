@@ -22,3 +22,29 @@ Flapboard's own workflow patterns — like multi-tool project registration, cros
 - **Local-first and human-readable:** Canonical state is plain YAML-frontmatter Markdown on disk; SQLite is strictly ephemeral and rebuildable.
 - **Multiplayer-clean:** Flapboard lives in the operator's environment/pack, not as a forced dependency inside target repositories.
 - **Explicit ownership, zero clutter:** Projects self-adopt with searchable metadata; untargeted requests land in `inbox` until claimed; every ticket uses a human-readable `<ID>-<slug>`.
+
+## State and Storage
+
+- **Canonical state is Markdown in Local Mode.** In Local Mode (the v1 default), each ticket is a YAML-frontmatter Markdown file at `<store>/<project>/<ID>-<slug>/ticket.md`, with comments under `comments/`. These files are the single source of truth and are written atomically (temp file + `rename`). In External-Tracker Mode, the external tracker is the durable source of truth instead; that mode is [Decided] but built incrementally ([founding.md §5.2](design/founding.md)).
+- **SQLite is ephemeral.** `flapboard.db` holds the index, FTS5 search, event log, and idempotency cache. Deleting it loses only transient watch cursors and idempotency cache entries; `flapboard reindex` rebuilds the rest. See [founding.md §5.2](design/founding.md).
+- **Projects are explicitly adopted.** Each project has a `project.yaml`; filing never creates one implicitly. See [AGENTS.md](../AGENTS.md).
+
+## Non-Goals
+
+- Rich authorization or per-actor ACLs inside `flapboard`; boundary enforcement belongs to an optional gateway in front of the hub ([founding.md §2](design/founding.md)).
+- Receiving-side gating, triage policy, or escalation ladders in v1 ([founding.md §2](design/founding.md)).
+- A multi-machine peer-to-peer mesh; one hub per trust boundary, reached over HTTP or synced through Git ([founding.md §2](design/founding.md)).
+- An interactive web editor or binary attachment hosting; the Web UI is read-only and repros stay inline in Markdown ([founding.md §2](design/founding.md)).
+- A Jira-style workflow engine: no custom state-machine builders, sprints, story points, or burndown charts ([founding.md §2 Anti-Goals](design/founding.md)).
+
+## What Stays Out
+
+Flapboard sits beside these tools and layers and does not replace them.
+
+| Adjacent tool or layer | Its job | Boundary with Flapboard |
+| --- | --- | --- |
+| `tillr` | Downstream execution queues and lanes | Consumes Flapboard tickets through the seam; the Tillr bridge is tracked as roadmap item 9 |
+| GitHub Issues and PRs | External two-way trackers and code review | Mirrored through the GitHub sync adapter ([github-sync.md](reference/github-sync.md)); not the canonical store for Local Mode projects. For an externally backed project, the tracker is the source of truth ([founding.md §5.2](design/founding.md)) |
+| An authorization gateway | Boundary enforcement, grant language, routing | Sits in front of the hub; Flapboard keeps only bearer-token scope ([founding.md §2](design/founding.md)) |
+| `swarf` / Git | Private companion sync of canonical files | Moves Markdown between sessions; Flapboard never writes into a target OSS repository ([founding.md §2](design/founding.md)) |
+| Jira-style trackers | Sprint planning and workflow states | Out of scope ([founding.md §2 Anti-Goals](design/founding.md)) |

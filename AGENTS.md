@@ -2,6 +2,8 @@
 
 Repo-specific guidance only. Portfolio-wide standards live in user-level agent config and the OSS playbook.
 
+Docs: [charter](./docs/charter.md) · [operating principles](./docs/operating-principles.md) · [roadmap](./docs/roadmap.md) · [glossary](./docs/glossary.md) · [founding design](./docs/design/founding.md)
+
 ## Architecture & Invariants
 
 - **Canonical / ephemeral split:** Markdown files with YAML frontmatter in `<store>/<project>/<ID>-<slug>/ticket.md` (and `comments/<timestamp>-<ulid>.md`) are the single source of truth. SQLite (`flapboard.db`) is strictly ephemeral (index, FTS5, event log, idempotency cache) and must always be rebuildable via `flapboard reindex` without data loss.
@@ -30,7 +32,7 @@ Repo-specific guidance only. Portfolio-wide standards live in user-level agent c
 - `internal/web/`: Go view-model builders for `/v1/ui/*` (board, ticket, external, surveys, roadmap, outbox, feedback). `Render*` methods hand a view model to a sink and return `ErrHTMLRenderingRetired` when none is set. Also embeds `static/favicon.svg`.
 - `frontend/`: Vite + React SPA source (`src/`), built into `web/dist/`.
 - `internal/cli/`: Subcommands (`init`, `serve`, `adopt`, `projects`, `file`, `move`, `comment`, `show`, `list`, `search`, `update`, `watch`, `reindex`, `doctor`).
-- `docs/design/founding.md`: Founding design document.
+- [`docs/design/founding.md`](./docs/design/founding.md): Founding design document.
 
 ## Commands
 
