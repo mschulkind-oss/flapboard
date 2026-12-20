@@ -18,10 +18,10 @@ Last reconciled December 19, 2026. Read top to bottom for priority, not delivery
 These are follow-ups, not instructions to deploy, approve a change or merge a pull request.
 
 6. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (`FLAPBOARD-30-host-proxy-trusted-jail-metadata`; proxy identity shipped in [per-token-proxy-scope.md](design/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract and independent revocation checks. The original proposal for jail-specific headers is superseded.
-7. [Notify watchers of branch changes](design/branch-change-watch-events.md) (`FLAPBOARD-27-event-driven-git-push-watch-stream`). A consumer has an alternative source. Send repository, branch and old/new revisions as events without creating tickets. Evaluate separate opt-in notification of untrusted issue activity without changing default filtering.
 
 ## Recently shipped
 
+- [Branch-change watch events without tickets](design/branch-change-watch-events.md). Added `POST /v1/branch-events`, `flapboard branch-event`, and default watch-stream filtering so `branch.updated` events reach opt-in `--type branch.updated` watchers without creating tickets.
 - [Permission-filtered inbox routing suggestions](design/inbox-routing-suggestions-filter.md) (`c976bed`). Added `GET /v1/projects?can_file=true` backed by the shared `judgeFiling` predicate and CLI preflight filtering with old-hub compatibility warning.
 
 - [Unified Web UI AppShell & CLI action boundaries](design/web-ui-persona-flow-decisions.md) (`edeefe0`, `634cd29`, `7ce8b80`). Converged all seven SPA routes onto one unified `AppShell` (deleting `TicketShell`), kept router-root SSE alive across sidebar clicks, added calm read-only `CmdCopy` hints on `/surveys`, `/roadmap`, and `/`, and aligned the four canonical operator personas.

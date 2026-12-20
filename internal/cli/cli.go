@@ -136,6 +136,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdUnwatch(rest, stdout, stderr)
 	case "watch":
 		err = cmdWatch(rest, stdout, stderr)
+	case "branch-event":
+		err = cmdBranchEvent(rest, stdout, stderr)
 	case "graph":
 		err = cmdGraph(rest, stdout, stderr)
 	case "subscribe":
@@ -4572,6 +4574,16 @@ func watchEventActionable(ev model.Event) bool {
 	return true
 }
 
+// branchOrDisplayID names a branch event's repository and branch in place of the empty ticket ID.
+func branchOrDisplayID(ev model.Event) string {
+	if ev.Type != index.BranchUpdatedEventType {
+		return ev.DisplayID
+	}
+	repo, _ := ev.Payload["repository"].(string)
+	branch, _ := ev.Payload["branch"].(string)
+	return repo + " " + branch
+}
+
 // formatCompactEvent renders one event as a single line: "<display id> · <what> by <actor> (seq N)".
 func formatCompactEvent(ev model.Event) string {
 	id := ev.DisplayID
@@ -4593,6 +4605,14 @@ func formatCompactEvent(ev model.Event) string {
 			to = ev.Status
 		}
 		what = fmt.Sprintf("status %s -> %s", from, to)
+	}
+	if ev.Type == index.BranchUpdatedEventType {
+		repo, _ := ev.Payload["repository"].(string)
+		branch, _ := ev.Payload["branch"].(string)
+		oldRev, _ := ev.Payload["old_revision"].(string)
+		newRev, _ := ev.Payload["new_revision"].(string)
+		id = fmt.Sprintf("%s %s", repo, branch)
+		what = fmt.Sprintf("%s %s..%s", ev.Type, shortRev(oldRev), shortRev(newRev))
 	}
 	return fmt.Sprintf("%s · %s by %s (seq %d)", id, what, ev.Actor, ev.Seq)
 }
@@ -4748,7 +4768,7 @@ func consumeSSEStreamBatch(body io.Reader, r watchRender, once bool, excludedAct
 					_, werr = fmt.Fprintln(stdout, formatCompactEvent(ev))
 				} else if hasEvent {
 					_, werr = fmt.Fprintf(stdout, "%s  %-22s  %s  (%s by %s)\n",
-						ev.Cursor(), ev.Type, ev.DisplayID, ev.Status, ev.Actor)
+						ev.Cursor(), ev.Type, branchOrDisplayID(ev), ev.Status, ev.Actor)
 				} else {
 					_, werr = fmt.Fprintln(stdout, dataLine)
 				}

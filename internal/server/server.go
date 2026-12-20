@@ -289,6 +289,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/projects", s.requireAuth(http.HandlerFunc(s.handleAdoptProject)))
 	s.mux.Handle("PATCH /v1/projects/{slug}", s.requireAuth(http.HandlerFunc(s.handleUpdateProject)))
 	s.mux.Handle("POST /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleCreateTicket)))
+	s.mux.Handle("POST /v1/branch-events", s.requireAuth(http.HandlerFunc(s.handleBranchEvent)))
 	s.mux.Handle("GET /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleListTickets)))
 	s.mux.Handle("GET /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleGetTicket)))
 	s.mux.Handle("GET /v1/tickets/{id}/graph", s.requireAuth(http.HandlerFunc(s.handleGetTicketGraph)))

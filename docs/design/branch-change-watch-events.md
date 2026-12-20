@@ -1,8 +1,7 @@
 ---
 status: accepted
-stage: DECIDED
+stage: BUILT
 owner: mschulkind
-next: "Build the items in §5 under go test -race ./internal/index ./internal/hub ./internal/server ./internal/cli"
 ---
 
 # Branch-Change Events for Watchers, Without Tickets

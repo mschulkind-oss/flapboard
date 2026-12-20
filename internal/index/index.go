@@ -39,6 +39,9 @@ type ListFilter struct {
 	Limit           int
 }
 
+// BranchUpdatedEventType is the event type for a branch change posted by a caller (no ticket is created).
+const BranchUpdatedEventType = "branch.updated"
+
 // EventFilter narrows event replay and live pub/sub subscriptions.
 type EventFilter struct {
 	ForProjects   []string
@@ -61,6 +64,10 @@ func (f EventFilter) Matches(ev model.Event) bool {
 		return false
 	}
 	if len(f.ScopeProjects) > 0 && !slices.Contains(f.ScopeProjects, ev.Project) {
+		return false
+	}
+	// Branch changes reach only subscriptions that name the type (design: branch-change-watch-events D-BE4).
+	if ev.Type == BranchUpdatedEventType && !slices.Contains(f.Types, BranchUpdatedEventType) {
 		return false
 	}
 	if ev.Type == "store.reindexed" && len(f.ForProjects) == 0 && len(f.Projects) == 0 && len(f.Watchers) == 0 && len(f.Topics) == 0 {
