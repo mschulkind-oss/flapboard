@@ -11,8 +11,8 @@ Last reconciled December 20, 2026. Read top to bottom for priority, not delivery
 
 ## Approvals and project visibility
 
-5. [Keep each approved role tied to its project](design/policy-and-external-lifecycle.md). Representing several projects must not transfer permissions between them. Permission to speak for a project is separate from permission to share its data.
-6. [Authorize actions on external reports](design/policy-and-external-lifecycle-plan.md). Allow investigation without routine admission. Make scoped fixes for independently reproduced bugs configurable, and require approval before substantial feature work. Record who changed ticket or comment trust, what changed and why. Admission, trust and publication remain separate decisions.
+5. **Shipped: [keep each approved role tied to its project](reference/policy-and-external-lifecycle.md).** Binding a token to several projects must not transfer permissions between them, and permission to speak for a project remains separate from permission to share its data.
+6. [Finish the external-report workflow and trust history](reference/policy-and-external-lifecycle.md#3-data-provenance-trust-and-sensitivity-layer). Investigation, `gate:build` and `gate:design` policy decisions, independent defect verification, and separate publication gates are shipped. Still pending: wire the hub to consume `triage_complete`, route Gate 3 outcomes, and let an agent request human judgment; also record who changed ticket or comment trust, the old and new levels, source, reason, and time in canonical history that survives reindex.
 
 ## GitHub, notifications and maintenance
 
@@ -29,7 +29,7 @@ Last reconciled December 20, 2026. Read top to bottom for priority, not delivery
 
 These are follow-ups, not instructions to deploy, approve a change or merge a pull request.
 
-12. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (proxy identity shipped in [per-token-proxy-scope.md](reference/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract, independent revocation checks, and the outstanding [live host-launcher verification](reference/per-token-proxy-scope.md#live-host-launcher-verification-unmeasured) (`{workspace_name}` expansion and client-sent `X-Actor` precedence on a host launcher before grant cutover; checklist in [per-project-auth-migration.md](reference/per-project-auth-migration.md#per-workspace-identity-through-a-proxy-token)). The original proposal for jail-specific headers is superseded.
+12. [Confirm the participant contract with consumers](reference/policy-and-external-lifecycle.md) (proxy identity shipped in [per-token-proxy-scope.md](reference/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract, independent revocation checks, and the outstanding [live host-launcher verification](reference/per-token-proxy-scope.md#live-host-launcher-verification-unmeasured) (`{workspace_name}` expansion and client-sent `X-Actor` precedence on a host launcher before grant cutover; checklist in [per-project-auth-migration.md](reference/per-project-auth-migration.md#per-workspace-identity-through-a-proxy-token)). The original proposal for jail-specific headers is superseded.
 
 ## Recently shipped
 

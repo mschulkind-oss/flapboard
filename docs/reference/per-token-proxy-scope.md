@@ -36,7 +36,7 @@ A single host-held bearer token configured with `kind: proxy` in `config.yaml` l
 | Host proxy header injection manifest and pack test | [`loopholes/flapboard/loophole.toml`](../../loopholes/flapboard/loophole.toml) (`[http_proxy.inject_headers]`), [`pack_test.go`](../../pack_test.go) (`TestFlapboardLoopholeTOML`) |
 | Rollout, rollback, and host-launcher verification checklist | [`per-project-auth-migration.md`](./per-project-auth-migration.md#per-workspace-identity-through-a-proxy-token) |
 
-**Reads with:** [`per-project-auth-migration.md`](./per-project-auth-migration.md) (rollout, rollback, and host-launcher verification), [`client-auth-without-token-file.md`](./client-auth-without-token-file.md) (client `FLAPBOARD_AUTH=proxy` mode vs bearer token resolution), [`policy-bindings.md`](./policy-bindings.md) (policy principals and bindings), [`policy-and-external-lifecycle.md`](../design/policy-and-external-lifecycle.md#2-host-only-human-authentication) (host-only human gates), [`founding.md`](../design/founding.md#5-the-design) (trusted-proxy `--trust-actor-header` seam).
+**Reads with:** [`per-project-auth-migration.md`](./per-project-auth-migration.md) (rollout, rollback, and host-launcher verification), [`client-auth-without-token-file.md`](./client-auth-without-token-file.md) (client `FLAPBOARD_AUTH=proxy` mode vs bearer token resolution), [`policy-bindings.md`](./policy-bindings.md) (policy principals and bindings), [`policy-and-external-lifecycle.md`](./policy-and-external-lifecycle.md#2-host-only-human-authentication) (host-only human gates), [`founding.md`](../design/founding.md#5-the-design) (trusted-proxy `--trust-actor-header` seam).
 
 ---
 
@@ -48,7 +48,7 @@ A single host-held bearer token configured with `kind: proxy` in `config.yaml` l
 - **Workspace cap** *(coined here)*: Optional `project` or `projects` fields on a `kind: proxy` token entry limiting which project slugs `X-Caller-Project` may assert, without confining cross-project reach.
 - **Transport confinement (`X-Scope-Project`)**: Hard single-project request isolation read only under `flapboard serve --trust-actor-header`, defined in [`founding.md`](../design/founding.md#5-the-design).
 - **Policy principal (`policy.Principal`)**: The server-derived identity evaluated by the policy engine, defined alongside binding principals in [`policy-bindings.md`](./policy-bindings.md#identity).
-- **Human gate (`human_approval_required`)**: A host-only human-authenticated action that no bearer token or proxy header may ever authorize, defined in [`policy-and-external-lifecycle.md`](../design/policy-and-external-lifecycle.md#2-host-only-human-authentication).
+- **Human gate (`human_approval_required`)**: A host-only human-authenticated action that no bearer token or proxy header may ever authorize, defined in [`policy-and-external-lifecycle.md`](./policy-and-external-lifecycle.md#2-host-only-human-authentication).
 
 ---
 

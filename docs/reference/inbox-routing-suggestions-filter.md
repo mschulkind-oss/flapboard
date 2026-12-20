@@ -25,7 +25,7 @@ When `flapboard file` runs its pre-file check without `--project`, it fetches pr
 | Server predicate and HTTP parity tests | [`internal/server/projects_can_file_test.go`](../../internal/server/projects_can_file_test.go) (`TestProjectsCanFileFilter`, `TestJudgeFilingPredicate`) |
 | CLI pre-file and old-hub compatibility tests | [`internal/cli/cli_test.go`](../../internal/cli/cli_test.go) (`TestCLIPreflightFileCheck`) |
 
-**Reads with:** [`policy-bindings.md`](./policy-bindings.md) (binding token identity and `ticket:file` enforcement), [`policy-and-external-lifecycle.md`](../design/policy-and-external-lifecycle.md) (policy engine).
+**Reads with:** [`policy-bindings.md`](./policy-bindings.md) (binding token identity and `ticket:file` enforcement), [`policy-and-external-lifecycle.md`](./policy-and-external-lifecycle.md) (policy engine).
 
 ---
 

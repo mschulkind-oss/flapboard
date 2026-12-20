@@ -1,6 +1,6 @@
 # Policy bindings: approved `(project, role)` pairs
 
-Reference for tokens that carry approved `(project, role)` bindings (plan item tg-2, design decision D-PE7 in [`docs/design/policy-and-external-lifecycle.md`](../design/policy-and-external-lifecycle.md)).
+Reference for tokens that carry approved `(project, role)` bindings (plan item tg-2, design decision D-PE7 in [`docs/reference/policy-and-external-lifecycle.md`](./policy-and-external-lifecycle.md)).
 
 ## Roles
 
