@@ -1,10 +1,12 @@
 ---
 status: accepted
 stage: CURRENT
-verified: 2026-12-16
-verified_commit: 0550f62
+verified: 2026-12-20
+verified_commit: b1e3f61
 covers:
   - internal/server/scale_test.go
+  - internal/server/cputime_unix_test.go
+  - internal/server/cputime_other_test.go
   - internal/server/server.go
   - internal/index/index.go
   - internal/hub/hub.go
@@ -18,13 +20,13 @@ tags:
 
 # Opt-In Multi-Tier Scale Spot-Check Harness
 
-**Status:** Verified 2026-12-16 against `0550f62`.
+**Status:** Verified 2026-12-20 against `b1e3f61`.
 
 Flapboard provides an opt-in Go scale spot-check harness (`TestScaleSpotCheck`, invoked via `just scale-check`) that seeds ephemeral SQLite directly at `10k`, `100k`, and `1m` tickets alongside four non-volume scaling subtests (deep comment threads, project and survey fan-out, concurrent Server-Sent Events (SSE) event-filter fan-out, and on-disk Markdown reindexing), paired with scoped SQLite/Web queries and covering indexes that keep duty catch-up, flow metrics, and Concourse board/survey rendering off linear full-table scans.
 
 | Component | Lives in |
 | :--- | :--- |
-| Tier parser, volume seeding, probes, and non-volume subtests | `internal/server/scale_test.go` (`parseScaleTier`, `TestParseScaleTier`, `seedScaleIndex`, `TestScaleSpotCheck`) |
+| Tier parser, volume seeding, probes, and non-volume subtests | `internal/server/scale_test.go` (`parseScaleTier`, `TestParseScaleTier`, `seedScaleIndex`, `TestScaleSpotCheck`, `formatScaleTable`, `TestFormatScaleTableCPUColumns`); per-run process CPU time (`processCPUTime`) in `internal/server/cputime_unix_test.go` (`TestProcessCPUTimeAdvances`) and `internal/server/cputime_other_test.go` (non-unix stub) |
 | Opt-in `just` recipe | `Justfile` (`scale-check`) |
 | Continuous integration (CI) 1,000-ticket Markdown performance baseline | `internal/server/perf_test.go` (`seedLargeHub`, `TestWebScale1000Tickets`, `writeTicketMD`) |
 | Ephemeral schema, covering/partial indexes, scoped attention, cached/windowed flow stats, scoped comment counts | `internal/index/index.go` (`initSchema`, `attentionTicketsQuery`, `ListAttention`, `FlowStats`, `statusCounts`, `reporterCounts`, `CommentCountsForTickets`, `Rebuild`) |
@@ -55,7 +57,7 @@ Flapboard provides an opt-in Go scale spot-check harness (`TestScaleSpotCheck`, 
 ## Invariants
 
 - **Opt-in execution with unconditional compilation and parser coverage.** `TestScaleSpotCheck` (`internal/server/scale_test.go`) has no Go build tag (verified via `rg -n '^//go:build|^// \+build' internal/server/scale_test.go`, 0 matches), so `go vet`, `staticcheck`, and `go test ./...` always compile-check it, while calling `t.Skipf` immediately when `FLAPBOARD_SCALE` is unset or whitespace-only. Unrecognized non-empty values fail fast with an error listing all valid tiers (`10k`, `100k`, `1m`), and `TestParseScaleTier` tests unset, valid, and invalid inputs unconditionally. Neither `just check-ci` nor any gate check enables `FLAPBOARD_SCALE` (verified across `Justfile` and `tools/gate/` via `rg -n 'FLAPBOARD_SCALE' Justfile tools/gate`: 1 match, exclusively in the opt-in `scale-check` recipe in `Justfile`, and 0 matches under `tools/gate/`).
-- **Diagnostic-only timing output.** `TestScaleSpotCheck` prints tabular latency, `Server-Timing`, and payload-byte measurements and logs a `CLIFF?` diagnostic line when a `>= 100k` volume probe's median exceeds `250 ms`; it never fails CI on wall-clock timing variance (verified in `internal/server/scale_test.go` via `rg -n 'CLIFF\?|t\.Fatal|t\.Error' internal/server/scale_test.go`: 40 matches, consisting of 39 functional/error/count checks and 1 `t.Logf("CLIFF? ...")` diagnostic line, with 0 timing-based test failures).
+- **Diagnostic-only timing output.** `TestScaleSpotCheck` prints tabular latency, `Server-Timing`, and payload-byte measurements and logs a `CLIFF?` diagnostic line when a `>= 100k` volume probe's median exceeds `250 ms`; it never fails CI on wall-clock timing variance (verified in `internal/server/scale_test.go` via `rg -n 'CLIFF\?|t\.Fatal|t\.Error' internal/server/scale_test.go`: 42 matches, consisting of 41 functional/error/count checks (including the two `t.Fatalf` calls in `TestFormatScaleTableCPUColumns`) and 1 `t.Logf("CLIFF? ...")` diagnostic line, with 0 timing-based test failures). The CPU columns (`cpu_best`, `cpu_median`) are diagnostic only: they never fail a test and do not change the `CLIFF?` line or the D-5 wall-clock bar. `TestProcessCPUTimeAdvances` lives in `cputime_unix_test.go`, so `scale_test.go` itself still carries no build tag.
 - **Canonical Markdown layout preserved; volume tier stays ephemeral-only.** Canonical storage remains `<store>/<project>/<ID>-<slug>/ticket.md` (verified in `internal/store/store.go` via `rg -n 'ticketDir :=|t\.DisplayID\(\)|ticket\.md|LoadAll scans|ReadDir\(s\.root\)|readTicketDir' internal/store/store.go`: `CreateTicket` writes `filepath.Join(s.root, t.Project, t.DisplayID(), "ticket.md")` and `LoadAll` reads `<project>/<ticketdir>/ticket.md` for reindexing). In `internal/server/scale_test.go`, `seedScaleIndex` and the `volume` subtest seed directly into ephemeral SQLite without calling `MarkdownStore` ticket creation (verified across `internal/server/scale_test.go` via `rg -n 'MarkdownStore|\.CreateTicket\(' internal/server/scale_test.go`: 5 matches — the `newScaleHub` fixture setup plus `h.CreateTicket` in the separate `deep_comments` and `project_survey_fanout` subtests, with 0 calls in `seedScaleIndex` or `volume`).
 - **No background rollup daemons or persistent cache files outside `flapboard.db`.** All query optimizations rely on SQLite secondary indexes, scoped queries, and an in-memory aggregate cache keyed on SQLite's `total_changes()` and `PRAGMA data_version` inside `Index`. Verified across non-test Go source in `internal/index/` via `rg -n --glob '*.go' --glob '!**/*_test.go' 'os\.WriteFile|os\.Create\(|os\.OpenFile|time\.NewTicker|go func' internal/index` (0 matches; `Index.Open` creates only `filepath.Dir(dbPath)` with `os.MkdirAll` and opens `dbPath` via `sql.Open("sqlite", dbPath)`), and across `internal/index internal/hub internal/server internal/store` with the same command (4 non-test matches total: 1 SSE event-filtering goroutine in `internal/hub/hub.go`, 2 heartbeat tickers and 1 dev-asset watcher goroutine in `internal/server/server.go`, and 0 rollup daemons or external cache file writers).
 - **Ephemeral schema rebuild on index Data Definition Language (DDL) changes.** `(*Index).initSchema()` (`internal/index/index.go`) checks `meta.schema_version` against `targetSchemaVersion` and drops/recreates ephemeral SQLite tables on mismatch so rolling upgrades never carry ambiguous index sets under a shared schema version.
@@ -89,7 +91,7 @@ The recipe runs `FLAPBOARD_SCALE={{tier}} go test -v -count=1 -timeout 30m ./int
 `seedScaleIndex` (`internal/server/scale_test.go`) upserts 25 adopted projects (`proj01`–`proj25`) and bulk-loads `n` synthetic tickets directly into a temporary `flapboard.db` using `PRAGMA synchronous=OFF` in transactions of `5,000` rows:
 
 - **Corpus mix:** 5% active (`i % 20 == 0`, cycling `open`, `triaged`, `in_progress`, `needs_info`) and 95% terminal (`resolved`, `closed`), spaced evenly across the preceding 365 days with UTC [RFC 3339](https://datatracker.ietf.org/doc/html/rfc3339) timestamps, `["scale"]` labels, cross-project `project:<slug>/agent` reporters (`i % 7 == 0`), comments (`i % 5 == 0`), [FTS5](#vocabulary) rows in `tickets_fts`, `events` rows, and `ticket_dependencies` edges (`i > 0 && i % 10 == 0`).
-- **Measurement:** `scaleMeasure` executes one warm-up call followed by `5` timed runs, sorting durations to report `best` and `median`, parsing `db;dur` and `render;dur` from W3C [Server-Timing](#vocabulary) headers via `serverTimingRe`, and recording response payload bytes. Before the table, the subtest logs seed duration and combined `flapboard.db` + [WAL](#vocabulary) (`flapboard.db-wal`) size in MiB.
+- **Measurement:** `scaleMeasure` executes one warm-up call followed by `5` timed runs, sorting durations to report `best` and `median`; each timed run also records process CPU time (user+sys from `getrusage(RUSAGE_SELF)`, whole process including GC and probe goroutines), reported as `cpu_best`/`cpu_median` after `median` (`-` where unavailable), and `markdown_reindex` reports the same `cpu_best`/`cpu_median` pair after each step's wall time (with one sample per step the two values are equal); parsing `db;dur` and `render;dur` from W3C [Server-Timing](#vocabulary) headers via `serverTimingRe`, and recording response payload bytes. Before the table, the subtest logs seed duration and combined `flapboard.db` + [WAL](#vocabulary) (`flapboard.db-wal`) size in MiB.
 - **Volume-tier probes (14 total):**
   - HTTP Web UI view routes (the `/v1/ui/*` JSON view models the React SPA reads): `GET /v1/ui/board`, `GET /v1/ui/board?project=proj01`, `GET /v1/ui/board?q=latency`, `GET /v1/ui/tickets/<ID>`, `GET /v1/ui/surveys`.
   - Direct `Index` queries: `Index.ListAttention` (`proj01`), `Index.FlowStats` (`6h`, `24h`, `7d`), `Index.ListProjectSummaries`, `Index.OutgoingCounts`, `Index.DependencySummaries`, `Index.DependentTickets`, and `Index.SearchTickets` (`"latency"`, `Limit: 50`).
@@ -134,7 +136,7 @@ Every `TestScaleSpotCheck` run executes four orthogonal subtests in addition to 
 
 ## Current Values
 
-Verified at `0550f62`.
+Verified at `b1e3f61`.
 
 | Setting / Constant | Value | Where |
 | :--- | :--- | :--- |
@@ -149,6 +151,7 @@ Verified at `0550f62`.
 | SQLite `IN (...)` batch size | `900` (`sqlInChunk`) | `internal/index/index.go` |
 | Web board row caps | `200` main rows, `12` recently cleared, `200` filed-by rows | `handleWebBoard` (`internal/server/server.go`) |
 | `FlowStats` windows | `6h` (`12 × 30m`), `24h` (`24 × 1h`, default), `7d` (`7 × 1d`) | `FlowStats` (`internal/index/index.go`) |
+| CPU time source | `getrusage(RUSAGE_SELF)` user+sys per timed run; `-` on non-unix | `processCPUTime` (`internal/server/cputime_unix_test.go`) |
 | Ephemeral SQLite schema version | `"19"` (`targetSchemaVersion`) | `initSchema` (`internal/index/index.go`) |
 
 ---
@@ -164,3 +167,4 @@ All decisions below originated from operator request or designer decisions and m
 | <a id="D-3"></a>[D-3](#D-3) | Scope `Index.ListAttention` comment/event/blocker queries to candidate ticket IDs, aggregate `Index.FlowStats` in SQL with window-bounded timestamp scans, scope `handleWebBoard` comment counts to displayed rows via `CommentCountsForTickets`, and always emit `Server-Timing` on `handleWebSurveys` | 2026-12-10 | [Query Optimizations, Schema Indexes, and Instrumentation](#query-optimizations-schema-indexes-and-instrumentation) (`ListAttention`, `FlowStats`, `CommentCountsForTickets` in `internal/index/index.go`; `handleWebBoard`, `fillCommentCounts`, `handleWebSurveys` in `internal/server/server.go`) |
 | <a id="D-4"></a>[D-4](#D-4) | Bump `targetSchemaVersion` in `(*Index).initSchema()` whenever secondary indexes are added (originally `"11"` → `"12"`, currently `"19"`) so ephemeral SQLite rebuilds cleanly on open rather than running unversioned DDL or incremental SQL migrations | 2026-12-10 | [Invariants](#invariants), [Ephemeral SQLite secondary indexes (`internal/index/index.go`)](#ephemeral-sqlite-secondary-indexes-internalindexindexgo) (`initSchema` in `internal/index/index.go`) |
 | <a id="D-5"></a>[D-5](#D-5) | Define an observable `O(N)` cliff bar for on-demand `10k` vs. `100k` volume-tier comparison (`100k` median `<= 250 ms`, and `100k / 10k` ratio `<= 5.0x` whenever `100k` median `>= 50 ms`, excluding seeding and Markdown reindex) | 2026-12-10 | [Vocabulary](#vocabulary), [Current Values](#current-values) (`TestScaleSpotCheck` in `internal/server/scale_test.go`) |
+| <a id="D-6"></a>[D-6](#D-6) | Report per-run process CPU time (`getrusage(RUSAGE_SELF)` user+sys) as diagnostic `cpu_best`/`cpu_median` columns beside wall time; the D-5 bar and `CLIFF?` stay wall-clock | 2026-12-20 | [VC-2](../design/verification-cpu-cost.md#VC-2), [VC-3](../design/verification-cpu-cost.md#VC-3) (`processCPUTime` in `internal/server/cputime_unix_test.go`, `formatScaleTable` and `scaleMeasure` in `internal/server/scale_test.go`) |

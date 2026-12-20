@@ -75,13 +75,48 @@ func TestParseScaleTier(t *testing.T) {
 	}
 }
 
+func TestFormatScaleTableCPUColumns(t *testing.T) {
+	rows := []scaleRow{
+		{name: "with-cpu", best: 2 * time.Millisecond, median: 3 * time.Millisecond,
+			cpuBest: 4 * time.Millisecond, cpuMedian: 5 * time.Millisecond, cpuOK: true,
+			db: "-", render: "-", bytes: 7},
+		{name: "no-cpu", best: time.Millisecond, median: time.Millisecond, db: "-", render: "-"},
+	}
+	lines := strings.Split(strings.TrimSpace(formatScaleTable("title", rows)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("got %d lines, want 4:\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+	want := [][]string{
+		{"title"},
+		{"probe", "best", "median", "cpu_best", "cpu_median", "db_ms", "render_ms", "bytes"},
+		{"with-cpu", "2ms", "3ms", "4ms", "5ms", "-", "-", "7"},
+		{"no-cpu", "1ms", "1ms", "-", "-", "-", "-", "0"},
+	}
+	for i, w := range want {
+		if got := strings.Fields(lines[i]); strings.Join(got, "|") != strings.Join(w, "|") {
+			t.Fatalf("line %d = %q, want fields %q", i, lines[i], w)
+		}
+	}
+}
+
 type scaleRow struct {
-	name   string
-	best   time.Duration
-	median time.Duration
-	db     string
-	render string
-	bytes  int
+	name      string
+	best      time.Duration
+	median    time.Duration
+	cpuBest   time.Duration
+	cpuMedian time.Duration
+	cpuOK     bool
+	db        string
+	render    string
+	bytes     int
+}
+
+// cpuCell renders a CPU reading, or "-" when the platform cannot report one.
+func cpuCell(d time.Duration, ok bool) string {
+	if !ok {
+		return "-"
+	}
+	return d.String()
 }
 
 var serverTimingRe = regexp.MustCompile(`(db|render);dur=([0-9.]+)`)
@@ -89,11 +124,19 @@ var serverTimingRe = regexp.MustCompile(`(db|render);dur=([0-9.]+)`)
 func scaleMeasure(name string, runs int, fn func() (string, int)) scaleRow {
 	fn() // warm-up
 	durs := make([]time.Duration, 0, runs)
-	row := scaleRow{name: name, db: "-", render: "-"}
+	cpus := make([]time.Duration, 0, runs)
+	row := scaleRow{name: name, db: "-", render: "-", cpuOK: true}
 	for i := 0; i < runs; i++ {
+		cpuStart, okStart := processCPUTime()
 		start := time.Now()
 		hdr, n := fn()
 		durs = append(durs, time.Since(start))
+		cpuEnd, okEnd := processCPUTime()
+		if okStart && okEnd {
+			cpus = append(cpus, cpuEnd-cpuStart)
+		} else {
+			row.cpuOK = false
+		}
 		row.bytes = n
 		for _, m := range serverTimingRe.FindAllStringSubmatch(hdr, -1) {
 			if m[1] == "db" {
@@ -105,17 +148,28 @@ func scaleMeasure(name string, runs int, fn func() (string, int)) scaleRow {
 	}
 	sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
 	row.best, row.median = durs[0], durs[len(durs)/2]
+	if row.cpuOK && len(cpus) == runs {
+		sort.Slice(cpus, func(i, j int) bool { return cpus[i] < cpus[j] })
+		row.cpuBest, row.cpuMedian = cpus[0], cpus[len(cpus)/2]
+	} else {
+		row.cpuOK = false
+	}
 	return row
+}
+
+func formatScaleTable(title string, rows []scaleRow) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n%s\n%-34s %12s %12s %12s %12s %9s %10s %10s\n", title, "probe", "best", "median", "cpu_best", "cpu_median", "db_ms", "render_ms", "bytes")
+	for _, r := range rows {
+		fmt.Fprintf(&b, "%-34s %12v %12v %12s %12s %9s %10s %10d\n", r.name, r.best, r.median,
+			cpuCell(r.cpuBest, r.cpuOK), cpuCell(r.cpuMedian, r.cpuOK), r.db, r.render, r.bytes)
+	}
+	return b.String()
 }
 
 func logScaleTable(t *testing.T, title string, rows []scaleRow) {
 	t.Helper()
-	var b strings.Builder
-	fmt.Fprintf(&b, "\n%s\n%-34s %12s %12s %9s %10s %10s\n", title, "probe", "best", "median", "db_ms", "render_ms", "bytes")
-	for _, r := range rows {
-		fmt.Fprintf(&b, "%-34s %12v %12v %9s %10s %10d\n", r.name, r.best, r.median, r.db, r.render, r.bytes)
-	}
-	t.Log(b.String())
+	t.Log(formatScaleTable(title, rows))
 }
 
 // seedScaleIndex bulk-loads n synthetic tickets directly into the ephemeral SQLite index.
@@ -483,9 +537,11 @@ func TestScaleSpotCheck(t *testing.T) {
 			}, "reindex body")
 		}
 		var loadDur, rebuildDur time.Duration
+		cpuStart, cpuOK0 := processCPUTime()
 		start := time.Now()
 		bundles, err := st.LoadAll()
 		loadDur = time.Since(start)
+		cpuMid, cpuOK1 := processCPUTime()
 		if err != nil {
 			t.Fatalf("LoadAll: %v", err)
 		}
@@ -493,15 +549,22 @@ func TestScaleSpotCheck(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListProjects: %v", err)
 		}
+		cpuStart2, cpuOK2 := processCPUTime()
 		start = time.Now()
 		_, count, err := idx.Rebuild(projects, bundles)
 		rebuildDur = time.Since(start)
+		cpuEnd, cpuOK3 := processCPUTime()
 		if err != nil {
 			t.Fatalf("Rebuild: %v", err)
 		}
 		if count != files || len(bundles) != files {
 			t.Fatalf("reindexed %d (bundles %d), want %d", count, len(bundles), files)
 		}
-		t.Logf("markdown reindex %d files: LoadAll=%v Rebuild=%v", files, loadDur.Round(time.Millisecond), rebuildDur.Round(time.Millisecond))
+		loadCPU, loadOK := cpuMid-cpuStart, cpuOK0 && cpuOK1
+		rebuildCPU, rebuildOK := cpuEnd-cpuStart2, cpuOK2 && cpuOK3
+		t.Logf("markdown reindex %d files: LoadAll=%v cpu_best=%s cpu_median=%s Rebuild=%v cpu_best=%s cpu_median=%s",
+			files,
+			loadDur.Round(time.Millisecond), cpuCell(loadCPU.Round(time.Millisecond), loadOK), cpuCell(loadCPU.Round(time.Millisecond), loadOK),
+			rebuildDur.Round(time.Millisecond), cpuCell(rebuildCPU.Round(time.Millisecond), rebuildOK), cpuCell(rebuildCPU.Round(time.Millisecond), rebuildOK))
 	})
 }
