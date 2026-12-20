@@ -54,7 +54,7 @@ On broadcast surveys and multi-watcher threads (`len(watcherProjs) >= 4` or unwa
 - **Gate 1 quarantine suppression:** Events with `lifecycle_state == "quarantined"` never wake `watch --for`.
 - **Self-suppression:** Events whose `actor` canonicalizes to a project in `ForProjects` are suppressed unless `IncludeSelf` is set.
 - **No-op metadata suppression:** `ticket.acked` and `ticket.watchers_changed` events do not wake `watch --for` unless explicitly requested in `Types`.
-- **Branch change suppression:** `branch.updated` events (posted by `POST /v1/branch-events` or `flapboard branch-event`, and carrying no ticket) reach only filters whose `Types` name `branch.updated`. Default `watch --for` never sees them. Rolling a hub back needs the purge step in [the branch-change design §4.4](../design/branch-change-watch-events.md#44-rolling-the-hub-back).
+- **Branch change suppression:** `branch.updated` events (posted by `POST /v1/branch-events` or `flapboard branch-event`, and carrying no ticket) reach only filters whose `Types` name `branch.updated`. Default `watch --for` never sees them. Rolling a hub back needs the purge step in [the branch-change reference](./branch-change-watch-events.md#rolling-the-hub-back).
 - **Targeted comment routing:** On `comment.created`, if `to` targets are set, only the ticket's owning project, matching `to` targets, or the `parent_author`'s project are woken. On multi-watcher broadcast threads (`distinctWatcherProjects(ev.Watchers) >= 4` or explicit `Targets`), non-owning watchers are woken only when targeted via `to` or `parent_author`.
 
 ## Acknowledgment Lifecycle
