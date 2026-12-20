@@ -282,7 +282,9 @@ export function AppShell({
           </Link>
           {station?.dev ? <span className="ds-station-badge dev-badge">DEV</span> : null}
           {station?.readOnly ? <span className="ds-station-badge ro-badge">READ-ONLY</span> : null}
-          {station?.humanAuth ? <span className="ds-station-badge">{station.humanAuth}</span> : null}
+          {station?.humanAuth ? (
+            <span className="ds-station-badge">{station.humanAuth}</span>
+          ) : null}
         </div>
         <div className="ds-topbar-right">
           {station?.live ? (
