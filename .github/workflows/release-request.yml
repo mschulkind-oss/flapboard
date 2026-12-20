@@ -135,7 +135,7 @@ jobs:
       # The bundle is built only when minting a new tag. Resuming an existing tag needs
       # none, and a tag created before tags carried the bundle points at a SHA that may
       # predate the frontend (no package-lock.json, no `just web-sync`).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: needs.eligibility.outputs.tag_exists != 'true'
         with:
           node-version: 24
