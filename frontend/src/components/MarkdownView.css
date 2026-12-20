@@ -114,3 +114,9 @@
 .mention-card-desc {
   opacity: 0.9;
 }
+
+.project-ref {
+  font-family: var(--mono);
+  color: var(--blue);
+  font-weight: 600;
+}

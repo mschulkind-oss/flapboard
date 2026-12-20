@@ -1,7 +1,7 @@
 #!/bin/sh
-# Playwright webServer: seeds a throwaway store, starts flapboard serve, and adds two dependency
-# edges: ACME-1 depends on ACME-2, and ACME-3 depends on ACME-1 (so ACME-1 blocks ACME-3).
-# Then stays in the foreground until stopped.
+# Playwright webServer: seeds a throwaway store, starts flapboard serve, and enriches it with
+# dependency edges, a siding ticket, a live survey, and a Markdown-formatted comment so every
+# Web UI route renders real populated data during E2E tests.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../.."
@@ -23,6 +23,16 @@ until node -e "fetch('http://127.0.0.1:$port/v1/health').then((r) => process.exi
   fi
   sleep 0.25
 done
-FLAPBOARD_TOKEN_FILE="$store/token" ./flapboard update ACME-1 --url "http://127.0.0.1:$port" --as e2e --depends-on ACME-2
-FLAPBOARD_TOKEN_FILE="$store/token" ./flapboard update ACME-3 --url "http://127.0.0.1:$port" --as e2e --depends-on ACME-1
+url="http://127.0.0.1:$port"
+FLAPBOARD_TOKEN_FILE="$store/token" ./flapboard update ACME-1 --url "$url" --as e2e --depends-on ACME-2
+FLAPBOARD_TOKEN_FILE="$store/token" ./flapboard update ACME-3 --url "$url" --as e2e --depends-on ACME-1
+FLAPBOARD_TOKEN_FILE="$store/token" ./flapboard file --siding sqlite --kind bug --title "WAL checkpoint stalls under concurrent readers" --body "Observed under heavy read bursts." --url "$url" --as e2e
+FLAPBOARD_TOKEN_FILE="$store/token" ./flapboard survey --project acme-api --to acme-api,beacon-cli,orbit-ui --title "Q4 webhook deprecation readiness" --body "Confirm readiness for v2 webhooks." --url "$url" --as e2e
+FLAPBOARD_TOKEN_FILE="$store/token" ./flapboard comment ACME-1 --url "$url" --as e2e --body '**Confirmed** in `internal/webhooks/deliver.go`:
+
+```go
+req.Header.Set("X-Acme-Signature", sig)
+```
+
+cc @acme-api'
 wait "$pid"

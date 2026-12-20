@@ -110,3 +110,45 @@
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
+
+.comment-id {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--blue);
+  font-weight: 600;
+}
+
+.comment-author {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.comment-body {
+  margin-top: var(--s-1);
+  color: var(--text);
+}
+
+.comment-to,
+.comment-resolved-by,
+.comment-empty {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.source-ref {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--chip-bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 5px;
+}
+
+.outbox-edit-label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+  font-size: 12px;
+  color: var(--text-secondary);
+}

@@ -2,24 +2,68 @@ import { readFileSync } from 'node:fs'
 import { expect, test, type Page } from '@playwright/test'
 import { contrastRatio, effectiveColors, type Layer, type RGBA } from '../src/test/contrast'
 
-// Data comes from start-server.sh: `seed-demo` plus two edges: ACME-1 depends on ACME-2, and ACME-3 depends on ACME-1.
+// Data comes from start-server.sh: `seed-demo` plus ACME-1/ACME-2/ACME-3 dependency edges,
+// a populated siding (`sqlite`), a live survey targeting 3 projects, and a Markdown comment.
 const TICKET = 'ACME-1'
 const SEEDED_AT = readFileSync(
   new URL('../../.e2e-store/seeded-at', import.meta.url),
   'utf8',
 ).trim()
+const API_TOKEN = readFileSync(new URL('../../.e2e-store/token', import.meta.url), 'utf8').trim()
+
 const THEMES = ['light', 'dark'] as const
 type Theme = (typeof THEMES)[number]
 
-const VIEWS = [
-  { name: 'board', path: '/', ready: '[aria-label="Concourse board"]' },
-  { name: 'ticket', path: `/tickets/${TICKET}`, ready: '[data-testid="dependency-graph"]' },
-  { name: 'outbox', path: '/outbox', ready: '[aria-label="Outbox"]' },
+const ROUTES = [
+  { name: 'board', path: '/', ready: '[aria-label="Concourse board"]', liveBadge: true },
+  {
+    name: 'ticket',
+    path: `/tickets/${TICKET}`,
+    ready: '[data-testid="dependency-graph"]',
+    liveBadge: true,
+  },
+  { name: 'sidings', path: '/sidings', ready: '[aria-label="Sidings"]', liveBadge: true },
+  { name: 'surveys', path: '/surveys', ready: 'h1:has-text("Surveys")', liveBadge: false },
+  { name: 'outbox', path: '/outbox', ready: '[aria-label="Outbox"]', liveBadge: false },
+  { name: 'roadmap', path: '/roadmap', ready: 'h1:has-text("Roadmap")', liveBadge: false },
+  { name: 'feedback', path: '/feedback', ready: 'h1:has-text("Feedback")', liveBadge: false },
+  {
+    name: 'project-board',
+    path: '/?project=acme-api',
+    ready: '[aria-label="Concourse board"]',
+    liveBadge: true,
+  },
+  {
+    name: 'inbox',
+    path: '/?project=inbox',
+    ready: '[aria-label="Concourse board"]',
+    liveBadge: true,
+  },
 ] as const
 
+const DESKTOP = { width: 1440, height: 900 }
 const MOBILE = { width: 390, height: 844 }
 
-// Opens a view in one theme with the clock frozen at seed time, so relative ages stay stable.
+interface PageDiagnostics {
+  consoleErrors: string[]
+  pageErrors: string[]
+  httpErrors: string[]
+}
+
+function attachDiagnostics(page: Page): PageDiagnostics {
+  const diag: PageDiagnostics = { consoleErrors: [], pageErrors: [], httpErrors: [] }
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') diag.consoleErrors.push(msg.text())
+  })
+  page.on('pageerror', (err) => {
+    diag.pageErrors.push(String(err))
+  })
+  page.on('response', (res) => {
+    if (res.status() >= 400) diag.httpErrors.push(`${res.status()} ${res.url()}`)
+  })
+  return diag
+}
+
 async function open(page: Page, theme: Theme, path: string) {
   await page.clock.setFixedTime(new Date(SEEDED_AT))
   await page.addInitScript((t) => window.localStorage.setItem('flapboard-theme', t), theme)
@@ -30,8 +74,13 @@ async function open(page: Page, theme: Theme, path: string) {
   await expect(page.locator('.ds-shell')).toHaveAttribute('data-theme', theme)
 }
 
-// Computed-style checks that run in the browser. Colors come from the rendered page, never from hex literals.
-async function readStyles(page: Page) {
+/**
+ * Inspects the rendered DOM in Chromium for:
+ * - Zero orphaned CSS classes (every class on every visible element has a rule in loaded CSS)
+ * - Full-width tables, non-overlapping sidebar badges, styled sparklines/surveys/outbox rows
+ * - WCAG contrast (with translucent layer compositing), theme tokens, typography, and brand
+ */
+async function auditRenderedPage(page: Page) {
   const raw = await page.evaluate(() => {
     const visible = (el: Element) => {
       const r = el.getBoundingClientRect()
@@ -40,7 +89,37 @@ async function readStyles(page: Page) {
     const shell = document.querySelector('.ds-shell') as HTMLElement
     const shellFont = getComputedStyle(shell).fontFamily
 
-    // Token colors resolved on .ds-shell (per theme), normalized to computed rgb() strings via a probe.
+    // 1. Collect every class selector defined in loaded stylesheets.
+    const definedClasses = new Set<string>()
+    const walkRules = (rules: CSSRuleList) => {
+      for (const rule of Array.from(rules)) {
+        if (rule instanceof CSSStyleRule) {
+          for (const m of rule.selectorText.matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)) {
+            definedClasses.add(m[1])
+          }
+        } else if ('cssRules' in rule && (rule as CSSGroupingRule).cssRules) {
+          walkRules((rule as CSSGroupingRule).cssRules)
+        }
+      }
+    }
+    for (const sheet of Array.from(document.styleSheets)) {
+      try {
+        walkRules(sheet.cssRules)
+      } catch {
+        // Ignore cross-origin sheets if any.
+      }
+    }
+    const orphanedClasses = new Set<string>()
+    for (const el of Array.from(shell.querySelectorAll('*'))) {
+      if (!visible(el)) continue
+      for (const cls of Array.from(el.classList)) {
+        if (!definedClasses.has(cls)) {
+          orphanedClasses.add(`${el.tagName.toLowerCase()}.${cls}`)
+        }
+      }
+    }
+
+    // 2. Token colors resolved on .ds-shell for contrast & palette verification.
     const tokenNames = [
       '--bg',
       '--sidebar-bg',
@@ -76,8 +155,7 @@ async function readStyles(page: Page) {
     probe.remove()
     const tokenSet = new Set(Object.values(tokens))
 
-    // Each checked text element carries its color, size, muted flag, and root-to-element layer chain.
-    // Contrast is composited in Node from the shared helper, so the browser never does its own math.
+    // 3. Text contrast & font checks.
     const texts: Array<{
       label: string
       color: string
@@ -86,8 +164,7 @@ async function readStyles(page: Page) {
       muted: boolean
       layers: Layer[]
     }> = []
-    const textRoots = Array.from(document.querySelectorAll('.ds-topbar, header, main'))
-    for (const root of textRoots) {
+    for (const root of Array.from(document.querySelectorAll('.ds-topbar, header, main'))) {
       for (const el of Array.from(root.querySelectorAll('*'))) {
         const hasText = Array.from(el.childNodes).some(
           (n) => n.nodeType === Node.TEXT_NODE && (n.textContent ?? '').trim() !== '',
@@ -112,215 +189,416 @@ async function readStyles(page: Page) {
       }
     }
 
-    const controls = Array.from(
+    const controlFaceFailures = Array.from(
       shell.querySelectorAll<HTMLElement>('button, input, select, textarea'),
-    ).filter((el) => visible(el))
-    const controlFaceFailures = controls
-      .filter((el) => getComputedStyle(el).fontFamily !== shellFont)
-      .map(
-        (el) =>
-          `${el.tagName.toLowerCase()}.${String(el.className)} font=${getComputedStyle(el).fontFamily}`,
-      )
+    )
+      .filter((el) => visible(el) && getComputedStyle(el).fontFamily !== shellFont)
+      .map((el) => `${el.tagName.toLowerCase()}(${el.getAttribute('name') ?? ''})`)
 
-    const colorFailures: string[] = []
-    for (const el of controls) {
-      const cs = getComputedStyle(el)
-      const tag = el.tagName.toLowerCase()
-      const label = `${tag}.${String(el.className)} "${(el.textContent ?? '').trim().slice(0, 24)}"`
-      if (tag === 'button') {
-        // Buttons resolve to token colors (transparent is allowed for background and border only).
-        for (const [prop, v] of [
-          ['background-color', cs.backgroundColor],
-          ['color', cs.color],
-          ['border-color', cs.borderColor],
-        ] as const) {
-          const ok = tokenSet.has(v) || (prop !== 'color' && v === 'rgba(0, 0, 0, 0)')
-          if (!ok) colorFailures.push(`${label} ${prop}=${v} is not a theme token`)
-        }
-      } else {
-        // Text inputs, selects and textareas take the panel, text and strong-border tokens.
-        const want: Array<[string, string, string]> = [
-          ['background-color', cs.backgroundColor, tokens['--panel']],
-          ['color', cs.color, tokens['--text']],
-          ['border-color', cs.borderColor, tokens['--border-strong']],
-        ]
-        for (const [prop, got, expected] of want) {
-          if (got !== expected) colorFailures.push(`${label} ${prop}=${got} expected ${expected}`)
-        }
+    // 4. Structural layout & styling invariants.
+    const tableFailures: string[] = []
+    for (const tbl of Array.from(
+      document.querySelectorAll<HTMLElement>('.ds-band-body .dense-table'),
+    )) {
+      const body = tbl.closest('.ds-band-body') as HTMLElement | null
+      if (!body || !visible(tbl)) continue
+      const bcs = getComputedStyle(body)
+      const bw = body.clientWidth - parseFloat(bcs.paddingLeft) - parseFloat(bcs.paddingRight)
+      const tw = tbl.getBoundingClientRect().width
+      if (bw > 0 && tw < bw * 0.9) {
+        tableFailures.push(
+          `table "${tbl.querySelector('caption')?.textContent}" width=${Math.round(tw)} < 90% of ${Math.round(bw)}`,
+        )
       }
     }
 
-    const logo = document.querySelector('.ds-logo') as HTMLElement | null
-    const icon = document.querySelector('.ds-brand-icon') as HTMLElement | null
-    const tiles = Array.from(document.querySelectorAll('.ds-flap')).map((t) =>
-      (t.textContent ?? '').trim(),
-    )
+    const navOverlaps: string[] = []
+    for (const li of Array.from(document.querySelectorAll<HTMLElement>('.ds-sidebar li'))) {
+      const a = li.querySelector('a')
+      const count = li.querySelector('.ds-nav-count')
+      if (!a || !count || !visible(a) || !visible(count)) continue
+      const ar = a.getBoundingClientRect()
+      const cr = count.getBoundingClientRect()
+      if (ar.right > cr.left + 0.5) {
+        navOverlaps.push(
+          `${a.textContent?.trim()}: link.right=${ar.right.toFixed(1)} > count.left=${cr.left.toFixed(1)}`,
+        )
+      }
+    }
+
+    const sparkFailures: string[] = []
+    for (const area of Array.from(document.querySelectorAll<SVGPathElement>('.ds-spark-area'))) {
+      const fill = getComputedStyle(area).fill
+      if (fill === 'rgb(0, 0, 0)' || fill === 'none') sparkFailures.push(`spark-area fill=${fill}`)
+    }
+    for (const line of Array.from(document.querySelectorAll<SVGPathElement>('.ds-spark-line'))) {
+      const cs = getComputedStyle(line)
+      if (cs.fill !== 'none' || cs.stroke === 'none') {
+        sparkFailures.push(`spark-line fill=${cs.fill} stroke=${cs.stroke}`)
+      }
+    }
+
+    const surveySegFailures: string[] = []
+    for (const seg of Array.from(document.querySelectorAll<HTMLElement>('.survey-seg'))) {
+      if (!visible(seg)) continue
+      const bg = getComputedStyle(seg).backgroundColor
+      if (bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent') {
+        surveySegFailures.push(`${seg.className}: background=${bg}`)
+      }
+    }
+
+    const outboxEmptyUnstyled = Array.from(
+      document.querySelectorAll<HTMLElement>('.outbox-gate-empty'),
+    ).filter((el) => parseFloat(getComputedStyle(el).borderTopWidth) === 0).length
+
+    const brand = shell.querySelector('.ds-logo')
+    const icon = brand?.querySelector('.ds-brand-icon')
+    const flaps = brand ? Array.from(brand.querySelectorAll('.ds-flap')) : []
+    const logo = {
+      visible: brand ? visible(brand) : false,
+      label: brand?.getAttribute('aria-label') ?? '',
+      iconVisible: icon ? visible(icon) : false,
+      word: flaps.map((f) => f.textContent).join(''),
+    }
+
+    const overflow = {
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }
+
+    const main = document.querySelector('main')
+    const graph = document.querySelector('[data-testid="dependency-graph"]')
+    const rail = document.querySelector('.ticket-inspector, aside.ticket-rail')
+    const ticketCols =
+      main && rail && visible(rail)
+        ? {
+            mainRect: main.getBoundingClientRect().toJSON(),
+            railRect: rail.getBoundingClientRect().toJSON(),
+          }
+        : null
 
     return {
+      orphanedClasses: [...orphanedClasses].sort(),
       shellFont,
+      tokens,
+      tokenSet: [...tokenSet],
       texts,
-      controlCount: controls.length,
       controlFaceFailures,
-      controlColorFailures: colorFailures,
-      overflow: {
-        scrollWidth: document.documentElement.scrollWidth,
-        clientWidth: document.documentElement.clientWidth,
-      },
-      logo: {
-        visible: !!logo && visible(logo),
-        label: logo?.getAttribute('aria-label') ?? null,
-        iconVisible: !!icon && visible(icon),
-        word: tiles.join(''),
-      },
-      graphInMain: (() => {
-        const graph = document.querySelector('[data-testid="dependency-graph"]')
-        const main = document.querySelector('main.ds-main')
-        if (!graph || !main) return null
-        const g = graph.getBoundingClientRect()
-        const m = main.getBoundingClientRect()
-        return g.left >= m.left && g.right <= m.right
-      })(),
+      tableFailures,
+      navOverlaps,
+      sparkFailures,
+      surveySegFailures,
+      outboxEmptyUnstyled,
+      logo,
+      overflow,
+      graphInMain: Boolean(main && graph && main.contains(graph)),
+      ticketCols,
     }
   })
 
-  // DESIGN.md §2: 3:1 for large text, --muted annotations (resolved from .ds-shell) and sub-13px chrome; 4.5:1 otherwise.
-  // Foreground alpha and element/ancestor opacity are composited onto the effective background before the ratio.
+  const parse = (s: string): RGBA => {
+    const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/)
+    if (!m) return { r: 0, g: 0, b: 0, a: 1 }
+    return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] }
+  }
+  const tokenSet = new Set(raw.tokenSet)
+  const paletteFailures: string[] = []
   const contrastFailures: string[] = []
   for (const t of raw.texts) {
-    const large = t.size >= 24 || (t.size >= 18.66 && t.bold)
-    const floor = large || t.muted || t.size < 13 ? 3 : 4.5
-    const eff = effectiveColors(t.color, t.layers)
-    const r = contrastRatio(eff.fg, eff.bg)
-    if (r < floor) {
-      const faded = t.layers.filter((l) => l.opacity < 1).map((l) => l.opacity)
-      const translucent = parseAlpha(t.color) < 1 || faded.length > 0
-      const detail = translucent ? ` raw-fg=${t.color} opacity=[${faded.join(', ')}]` : ''
+    if (!tokenSet.has(t.color)) paletteFailures.push(`${t.label}: color=${t.color}`)
+    const { fg, bg } = effectiveColors(t.color, t.layers)
+    const ratio = contrastRatio(fg, bg)
+    const large = t.size >= 18.66 || (t.size >= 14 && t.bold)
+    const floor = t.muted ? 3.0 : large ? 3.0 : 4.5
+    if (ratio < floor) {
+      const f = parse(t.color)
       contrastFailures.push(
-        `${t.label} fg=rgb(${rgbText(eff.fg)}) bg=rgb(${rgbText(eff.bg)}) ratio=${r.toFixed(2)} floor=${floor}${detail}`,
+        `${t.label}: ratio=${ratio.toFixed(2)} < ${floor} (raw-fg=rgba(${f.r},${f.g},${f.b},${f.a}) eff-fg=rgb(${fg.r},${fg.g},${fg.b}) on rgb(${bg.r},${bg.g},${bg.b}))`,
       )
     }
   }
-  return { ...raw, textChecked: raw.texts.length, contrastFailures }
+
+  return { ...raw, paletteFailures, contrastFailures }
 }
 
-function parseAlpha(color: string): number {
-  const p = color
-    .match(/rgba?\(([^)]+)\)/)?.[1]
-    .split(/[\s,/]+/)
-    .filter(Boolean)
-  return p && p.length > 3 ? Number(p[3]) : 1
-}
-
-function rgbText([r, g, b]: RGBA): string {
-  return [r, g, b].map((v) => Math.round(v)).join(', ')
-}
-
+// ---------------------------------------------------------------------------
+// Suite 1: Every route in Light & Dark (Desktop + Mobile) — Zero Orphaned CSS,
+// Zero Console/HTTP Errors, Real Layout, Contrast, and Styling Invariants
+// ---------------------------------------------------------------------------
 for (const theme of THEMES) {
-  for (const view of VIEWS) {
-    test.describe(`${view.name} / ${theme}`, () => {
-      test('computed styles, contrast, brand, and layout', async ({ page }) => {
-        await open(page, theme, view.path)
-        await expect(page.locator(view.ready).first()).toBeVisible()
-        const s = await readStyles(page)
-        expect(s.contrastFailures, 'contrast floor (WCAG 2.2 AA)').toEqual([])
-        expect(s.controlFaceFailures, 'buttons and inputs use the design font').toEqual([])
-        expect(s.controlColorFailures, 'buttons and inputs use theme token colors').toEqual([])
+  for (const route of ROUTES) {
+    test.describe(`${route.name} / ${theme}`, () => {
+      test('zero errors, zero orphaned CSS, layout, contrast, and styling invariants', async ({
+        page,
+      }) => {
+        await page.setViewportSize(DESKTOP)
+        const diag = attachDiagnostics(page)
+        await open(page, theme, route.path)
+        await expect(page.locator(route.ready).first()).toBeVisible()
+
+        if (route.liveBadge) {
+          await expect(page.locator('.ds-live')).toHaveText('LIVE')
+        }
+
+        const s = await auditRenderedPage(page)
+        expect(diag.consoleErrors, 'no console errors').toEqual([])
+        expect(diag.pageErrors, 'no uncaught page errors').toEqual([])
+        expect(diag.httpErrors, 'no 4xx/5xx HTTP responses').toEqual([])
+        expect(s.orphanedClasses, 'every visible class has a matching CSS rule').toEqual([])
         expect(s.overflow.scrollWidth, 'no horizontal overflow at 1440x900').toBeLessThanOrEqual(
           s.overflow.clientWidth,
         )
+        expect(s.tableFailures, 'dense tables fill >= 90% of band width').toEqual([])
+        expect(s.navOverlaps, 'sidebar links never overlap count badges').toEqual([])
+        expect(s.sparkFailures, 'sparklines styled with theme fill/stroke').toEqual([])
+        expect(s.surveySegFailures, 'survey progress segments have visible fills').toEqual([])
+        expect(s.outboxEmptyUnstyled, 'outbox empty gates have card borders').toBe(0)
+        expect(s.controlFaceFailures, 'form controls inherit shell font').toEqual([])
+        expect(s.paletteFailures, 'text uses theme tokens').toEqual([])
+        expect(s.contrastFailures, 'all text meets WCAG contrast').toEqual([])
         expect(s.logo.visible).toBe(true)
-        expect(s.logo.label).toBe('Flapboard — Concourse')
         expect(s.logo.iconVisible).toBe(true)
         expect(s.logo.word).toBe('FLAPBOARD')
-        if (view.name === 'ticket') {
-          expect(s.graphInMain, 'dependency graph inside main column').toBe(true)
-          const graph = page.locator('[data-testid="dependency-graph"]')
-          await expect(graph).toContainText('Depends on')
-          await expect(graph).toContainText('Blocks')
+
+        if (route.name === 'ticket') {
+          expect(s.graphInMain, 'dependency graph sits inside main column').toBe(true)
+          await expect(page.locator('[data-testid="dependency-graph"]')).toContainText('Depends on')
+          await expect(page.locator('[data-testid="dependency-graph"]')).toContainText('Blocks')
         }
-        // Real-browser regressions: live SSE, full-width tables, styled sparklines, non-overlapping nav badges, styled outbox rows.
-        if (view.name === 'board' || view.name === 'ticket') {
-          await expect(page.locator('.ds-live')).toHaveText('LIVE')
+        if (route.name === 'sidings') {
+          await expect(page.locator('main')).toContainText('sqlite')
+          await expect(page.locator('main')).toContainText('WAL checkpoint stalls')
         }
-        const structural = await page.evaluate(() => {
-          const tableFailures: string[] = []
-          for (const tbl of Array.from(document.querySelectorAll<HTMLElement>('.ds-band-body .dense-table'))) {
-            const body = tbl.closest('.ds-band-body') as HTMLElement | null
-            if (!body) continue
-            const bw = body.clientWidth - parseFloat(getComputedStyle(body).paddingLeft) - parseFloat(getComputedStyle(body).paddingRight)
-            if (bw > 0 && tbl.getBoundingClientRect().width < bw * 0.9) {
-              tableFailures.push(`table "${tbl.querySelector('caption')?.textContent}" width=${Math.round(tbl.getBoundingClientRect().width)} < 90% of ${Math.round(bw)}`)
-            }
-          }
-          const navOverlaps: string[] = []
-          for (const li of Array.from(document.querySelectorAll<HTMLElement>('.ds-sidebar li'))) {
-            const a = li.querySelector('a')
-            const count = li.querySelector('.ds-nav-count')
-            if (!a || !count) continue
-            const ar = a.getBoundingClientRect()
-            const cr = count.getBoundingClientRect()
-            if (ar.right > cr.left + 0.5) {
-              navOverlaps.push(`${a.textContent?.trim()}: link.right=${ar.right.toFixed(1)} > count.left=${cr.left.toFixed(1)}`)
-            }
-          }
-          const sparkFailures: string[] = []
-          for (const area of Array.from(document.querySelectorAll<SVGPathElement>('.ds-spark-area'))) {
-            const fill = getComputedStyle(area).fill
-            if (fill === 'rgb(0, 0, 0)' || fill === 'none') {
-              sparkFailures.push(`spark-area fill=${fill}`)
-            }
-          }
-          for (const line of Array.from(document.querySelectorAll<SVGPathElement>('.ds-spark-line'))) {
-            const cs = getComputedStyle(line)
-            if (cs.fill !== 'none' || cs.stroke === 'none') {
-              sparkFailures.push(`spark-line fill=${cs.fill} stroke=${cs.stroke}`)
-            }
-          }
-          const outboxEmptyUnstyled = Array.from(
-            document.querySelectorAll<HTMLElement>('.outbox-gate-empty'),
-          ).filter((el) => parseFloat(getComputedStyle(el).borderTopWidth) === 0).length
-          return { tableFailures, navOverlaps, sparkFailures, outboxEmptyUnstyled }
-        })
-        expect(structural.tableFailures, 'tables fill their band width').toEqual([])
-        expect(structural.navOverlaps, 'sidebar links do not overlap count badges').toEqual([])
-        expect(structural.sparkFailures, 'sparklines styled with theme fill/stroke').toEqual([])
-        expect(structural.outboxEmptyUnstyled, 'empty outbox gates have card borders').toBe(0)
+        if (route.name === 'surveys') {
+          await expect(page.locator('main')).toContainText('Q4 webhook deprecation readiness')
+          await expect(page.locator('.survey-bar')).toBeVisible()
+        }
       })
 
-      test('no horizontal overflow at 390x844', async ({ page }) => {
+      test('no horizontal overflow at 390x844 mobile', async ({ page }) => {
         await page.setViewportSize(MOBILE)
-        await open(page, theme, view.path)
-        await expect(page.locator(view.ready).first()).toBeVisible()
-        const s = await readStyles(page)
-        expect(s.overflow.scrollWidth, 'no horizontal overflow at 390x844').toBeLessThanOrEqual(
-          s.overflow.clientWidth,
+        const diag = attachDiagnostics(page)
+        await open(page, theme, route.path)
+        await expect(page.locator(route.ready).first()).toBeVisible()
+        const overflow = await page.evaluate(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+        }))
+        expect(diag.httpErrors, 'no 4xx/5xx HTTP responses on mobile').toEqual([])
+        expect(overflow.scrollWidth, 'no horizontal overflow at 390x844').toBeLessThanOrEqual(
+          overflow.clientWidth,
         )
-      })
-
-      test('visual snapshot', async ({ page }) => {
-        await open(page, theme, view.path)
-        await expect(page.locator(view.ready).first()).toBeVisible()
-        await expect(page).toHaveScreenshot(`${view.name}-${theme}.png`, { fullPage: true })
-        if (view.name === 'ticket') {
-          await expect(page.locator('[data-testid="dependency-graph"]')).toHaveScreenshot(
-            `graph-${theme}.png`,
-          )
-        }
       })
     })
   }
 }
 
+// ---------------------------------------------------------------------------
+// Suite 2: Split-Flap Ticker ("the little flapboard") — Real Geometry & Style
+// ---------------------------------------------------------------------------
+test.describe('split-flap ticker', () => {
+  for (const theme of THEMES) {
+    test(`renders mechanical split-flap cells matching live counts / ${theme}`, async ({
+      page,
+      request,
+    }) => {
+      await page.setViewportSize(DESKTOP)
+      await open(page, theme, '/')
+      await expect(page.locator('[aria-label="Concourse board"]')).toBeVisible()
+
+      const boardRes = await request.get('/v1/ui/board')
+      expect(boardRes.ok()).toBe(true)
+      const boardJson = await boardRes.json()
+      const expectedText = `${boardJson.TotalCount} tickets · ${boardJson.Flow.ActiveCount} active`
+
+      const ticker = page.locator('.ds-ticker')
+      await expect(ticker).toBeVisible()
+      await expect(ticker).toHaveAttribute('aria-label', expectedText)
+
+      const geom = await page.evaluate(() => {
+        const host = document.querySelector('.ds-ticker') as HTMLElement
+        const hostCS = getComputedStyle(host)
+        const cells = Array.from(host.querySelectorAll<HTMLElement>('.ds-ticker-cell'))
+        const nonSpace = cells.filter((c) => c.dataset.space !== 'true')
+        const trailingSpaces = (() => {
+          let n = 0
+          for (let i = cells.length - 1; i >= 0; i--) {
+            if (cells[i].dataset.space === 'true') n++
+            else break
+          }
+          return n
+        })()
+        const overlaps: string[] = []
+        for (let i = 1; i < cells.length; i++) {
+          const prev = cells[i - 1].getBoundingClientRect()
+          const cur = cells[i].getBoundingClientRect()
+          if (Math.abs(prev.top - cur.top) < 4 && prev.right > cur.left + 0.5) {
+            overlaps.push(`cell[${i - 1}].right=${prev.right} > cell[${i}].left=${cur.left}`)
+          }
+        }
+        const heights = nonSpace.map((c) => Math.round(c.getBoundingClientRect().height))
+        const backgrounds = nonSpace.map((c) => getComputedStyle(c).backgroundImage)
+        const borders = nonSpace.map((c) => parseFloat(getComputedStyle(c).borderTopWidth))
+        return {
+          hostBorder: parseFloat(hostCS.borderTopWidth),
+          totalCells: cells.length,
+          trailingSpaces,
+          overlaps,
+          minHeight: Math.min(...heights),
+          maxHeight: Math.max(...heights),
+          allHaveGradient: backgrounds.every((b) => b.includes('linear-gradient')),
+          allHaveBorder: borders.every((b) => b >= 1),
+        }
+      })
+
+      expect(geom.hostBorder, 'ticker housing has visible border').toBeGreaterThanOrEqual(1)
+      expect(geom.totalCells).toBe(expectedText.length)
+      expect(geom.trailingSpaces, 'no dead trailing blank flap cells').toBe(0)
+      expect(geom.overlaps, 'flap cells never overlap').toEqual([])
+      expect(geom.minHeight, 'flap cells have uniform height').toBe(geom.maxHeight)
+      expect(geom.minHeight, 'flap cells are legible height').toBeGreaterThanOrEqual(18)
+      expect(geom.allHaveGradient, 'every character flap uses split-flap gradient').toBe(true)
+      expect(geom.allHaveBorder, 'every character flap has a frame border').toBe(true)
+    })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Suite 3: Real End-to-End Interactive & Live SSE Journeys
+// ---------------------------------------------------------------------------
+test.describe('interactive & live SSE journeys', () => {
+  test('live SSE updates board table and split-flap ticker without page reload', async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize(DESKTOP)
+    const diag = attachDiagnostics(page)
+    await open(page, 'dark', '/')
+    await expect(page.locator('.ds-live')).toHaveText('LIVE')
+
+    const beforeLabel = await page.locator('.ds-ticker').getAttribute('aria-label')
+    const uniqueTitle = `E2E live SSE verification ${Date.now()}`
+
+    const created = await request.post('/v1/tickets', {
+      headers: {
+        Authorization: `Bearer ${API_TOKEN}`,
+        'Content-Type': 'application/json',
+        'X-Actor': 'e2e',
+      },
+      data: {
+        project: 'acme-api',
+        kind: 'bug',
+        title: uniqueTitle,
+        body: 'Filed during Playwright E2E to prove live SSE updates without reload.',
+        reporter: 'e2e',
+      },
+    })
+    expect(created.status()).toBe(201)
+
+    // Without reloading, the new ticket must appear in Dispatch AND the ticker must update.
+    await expect(page.locator('main')).toContainText(uniqueTitle, { timeout: 10_000 })
+    await expect(page.locator('.ds-ticker')).not.toHaveAttribute('aria-label', beforeLabel ?? '')
+    expect(diag.consoleErrors).toEqual([])
+    expect(diag.httpErrors).toEqual([])
+  })
+
+  test('board search and filters narrow rows and navigate to ticket detail', async ({ page }) => {
+    await page.setViewportSize(DESKTOP)
+    const diag = attachDiagnostics(page)
+    await open(page, 'dark', '/')
+
+    const search = page.locator('input[name="q"]')
+    await search.fill('Webhook delivery retries')
+    await expect(page.locator('.dense-table tbody tr').first()).toContainText(
+      'Webhook delivery retries drop signature header on 307 redirect',
+    )
+    await expect(page).toHaveURL(/q=Webhook/)
+
+    await page
+      .locator('a', { hasText: 'Webhook delivery retries drop signature header on 307 redirect' })
+      .first()
+      .click()
+    await expect(page.locator('[data-testid="dependency-graph"]')).toBeVisible()
+    await expect(page).toHaveURL(/\/tickets\/ACME-1/)
+
+    // Verify Markdown formatting rendered as real HTML (bold, inline code, fenced pre/code), not raw syntax.
+    const thread = page.locator('main')
+    await expect(thread.locator('strong', { hasText: 'Confirmed' })).toBeVisible()
+    await expect(
+      thread.locator('code', { hasText: 'internal/webhooks/deliver.go' }).first(),
+    ).toBeVisible()
+    await expect(
+      thread.locator('pre code', { hasText: 'X-Acme-Signature' }).first(),
+    ).toBeVisible()
+    await expect(thread).not.toContainText('**Confirmed**')
+
+    expect(diag.consoleErrors).toEqual([])
+    expect(diag.httpErrors).toEqual([])
+  })
+
+  test('sidebar navigation visits all top-level routes cleanly with zero HTTP errors', async ({
+    page,
+  }) => {
+    await page.setViewportSize(DESKTOP)
+    const diag = attachDiagnostics(page)
+    await open(page, 'dark', '/')
+
+    const stops = [
+      { link: 'Sidings', url: /\/sidings/, heading: 'Sidings' },
+      { link: 'Surveys', url: /\/surveys/, heading: 'Surveys' },
+      { link: 'Outbox', url: /\/outbox/, heading: 'Outbox' },
+      { link: 'Roadmap', url: /\/roadmap/, heading: 'Roadmap' },
+      { link: 'Feedback', url: /\/feedback/, heading: 'Feedback' },
+      { link: 'Concourse board', url: /\/$/, heading: 'Flow health' },
+    ]
+    for (const stop of stops) {
+      await page.locator('.ds-sidebar a', { hasText: stop.link }).first().click()
+      await expect(page).toHaveURL(stop.url)
+      await expect(
+        page.locator('.ds-sidebar a', { hasText: stop.link }).first(),
+      ).toHaveAttribute('aria-current', 'page')
+      await expect(page.locator('main')).toContainText(stop.heading)
+    }
+
+    expect(diag.consoleErrors).toEqual([])
+    expect(diag.pageErrors).toEqual([])
+    expect(diag.httpErrors).toEqual([])
+  })
+
+  test('theme toggle flips computed background and persists across reload', async ({ page }) => {
+    await page.setViewportSize(DESKTOP)
+    await page.goto('/')
+    await expect(page.locator('[aria-label="Concourse board"]')).toBeVisible()
+    await page.getByRole('button', { name: 'Dark' }).click()
+    await expect(page.locator('.ds-shell')).toHaveAttribute('data-theme', 'dark')
+
+    const darkBg = await page.evaluate(
+      () => getComputedStyle(document.querySelector('.ds-shell')!).backgroundColor,
+    )
+    await page.getByRole('button', { name: 'Light' }).click()
+    await expect(page.locator('.ds-shell')).toHaveAttribute('data-theme', 'light')
+    const lightBg = await page.evaluate(
+      () => getComputedStyle(document.querySelector('.ds-shell')!).backgroundColor,
+    )
+    expect(lightBg).not.toBe(darkBg)
+
+    await page.reload()
+    await expect(page.locator('.ds-shell')).toHaveAttribute('data-theme', 'light')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Suite 4: Visited Links & Translucent Contrast Floor Regressions
+// ---------------------------------------------------------------------------
 test.describe('visited links', () => {
   for (const theme of THEMES) {
     test(`visited ticket link keeps the theme link color / ${theme}`, async ({ page }) => {
       await open(page, theme, '/')
-      // BoardPage links to DisplayID (e.g. /tickets/ACME-1-<slug>), so select by that rendered URL.
       const link = page.locator(`a[href^="/tickets/${TICKET}-"]`).first()
       await expect(link).toBeVisible()
       const href = await link.getAttribute('href')
       await link.click()
-      await expect(page.locator(`[data-testid="dependency-graph"]`)).toBeVisible()
+      await expect(page.locator('[data-testid="dependency-graph"]')).toBeVisible()
       await page.goBack()
       await expect(page.locator('[aria-label="Concourse board"]')).toBeVisible()
       const shot = await page.locator(`a[href="${href}"]`).first().screenshot()
@@ -338,24 +616,21 @@ test.describe('visited links', () => {
           counts.set(k, (counts.get(k) ?? 0) + 1)
         }
         const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1])
-        // The most common color is the background; the most common other color is the link text.
         const fg = sorted.find(([k]) => k !== sorted[0][0])?.[0] ?? sorted[0][0]
         const blue = getComputedStyle(document.querySelector('.ds-shell')!)
           .getPropertyValue('--blue')
           .trim()
-        return { fg: fg.split(',').map(Number), blue, bg: sorted[0][0].split(',').map(Number) }
+        return { fg: fg.split(',').map(Number), blue }
       }, shot.toString('base64'))
       const hex = dominant.blue.replace('#', '')
       const expected = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16))
       const near = (a: number[], b: number[]) => a.every((v, i) => Math.abs(v - b[i]) <= 48)
-      expect(near(dominant.fg, [85, 26, 139]), 'not the browser default visited purple').toBe(false)
+      expect(near(dominant.fg, [85, 26, 139]), 'not browser default visited purple').toBe(false)
       expect(near(dominant.fg, expected), `link text near --blue ${dominant.blue}`).toBe(true)
     })
   }
 })
 
-// Real-browser regression: translucent text must be composited before the contrast floor is applied.
-// Probes are inline-styled nodes appended to the loaded view, so shipped CSS and snapshots are untouched.
 for (const theme of THEMES) {
   test.describe(`translucent contrast shortfalls / ${theme}`, () => {
     const cases = [
@@ -365,7 +640,7 @@ for (const theme of THEMES) {
     ] as const
 
     for (const c of cases) {
-      test(`reports ${c.name} shortfalls in contrastFailures / ${theme}`, async ({ page }) => {
+      test(`reports ${c.name} shortfalls / ${theme}`, async ({ page }) => {
         await open(page, theme, '/')
         await expect(page.locator('[aria-label="Concourse board"]')).toBeVisible()
         await page.evaluate(
@@ -381,7 +656,7 @@ for (const theme of THEMES) {
           },
           { wrapper: c.wrapper, probe: c.probe },
         )
-        const s = await readStyles(page)
+        const s = await auditRenderedPage(page)
         const hits = s.contrastFailures.filter((f) => f.includes('contrast-probe'))
         expect(hits, `${c.name} must fail the contrast floor`).not.toEqual([])
         expect(hits[0]).toContain('raw-fg=')

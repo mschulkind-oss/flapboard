@@ -75,7 +75,7 @@
   --amber: #a86800;
   --amber-ink: #8a5600;
   --amber-dim: rgba(168, 104, 0, 0.12);
-  --green: #16794d;
+  --green: #146c43;
   --blue: #1a5eb5;
   --purple: #6b3eb8;
   --teal: #0c756b;
@@ -96,6 +96,13 @@
 :where(a, a:visited) {
   color: inherit;
   text-decoration: none;
+}
+
+.ds-shell button,
+.ds-shell input,
+.ds-shell select,
+.ds-shell textarea {
+  font-family: inherit;
 }
 
 .ds-frame {
@@ -599,7 +606,9 @@
   text-decoration: none;
 }
 .ds-sidebar li a[aria-current='page'],
-.ds-sidebar li a[aria-current='page']:visited {
+.ds-sidebar li a[aria-current='page']:visited,
+.ds-sidebar li a.ds-nav-current,
+.ds-sidebar li a.ds-nav-current:visited {
   color: var(--text);
   background: var(--panel-alt);
   font-weight: 600;
@@ -837,20 +846,94 @@ body {
 .ds-ticker {
   display: inline-flex;
   flex-wrap: wrap;
+  align-items: center;
   max-width: 100%;
-  gap: 2px;
+  gap: 3px;
+  padding: 4px 6px;
+  background: var(--code-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
 }
 .ds-ticker-cell {
-  display: inline-block;
-  min-width: 1.2em;
-  text-align: center;
-  padding: 2px 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.5em;
+  padding: 3px 4px;
+  background: var(--flap-logo-bg);
+  border: 1px solid var(--flap-logo-border);
+  border-radius: 3px;
+  color: var(--flap-id);
+  font-weight: 700;
+  font-size: 12px;
+  line-height: 1.1;
+}
+.ds-ticker-cell[data-space='true'] {
+  min-width: 0.6em;
+  padding: 3px 0;
+  background: transparent;
+  border-color: transparent;
+}
+.ds-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+}
+.ds-bar-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+.ds-cli-hint {
+  margin: var(--s-2) 0 var(--s-3);
+  color: var(--text-secondary);
+  font-size: 13px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+}
+.ds-summary {
+  margin: var(--s-2) 0 var(--s-3);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.num {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.rel-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.survey-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+  margin-top: var(--s-2);
+}
+.survey-bar > div {
   background: var(--panel-alt);
-  border: 1px solid var(--border-strong);
-  border-radius: 2px;
-  color: var(--amber-ink);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.survey-seg {
+  display: block;
+}
+.survey-seg-responded {
+  background: var(--green);
+}
+.survey-seg-acked {
+  background: var(--blue);
+}
+.survey-seg-pending {
+  background: var(--border-strong);
 }
 
 .ds-stale {

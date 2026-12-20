@@ -66,3 +66,17 @@
   border: 1px solid var(--border, currentColor);
   font-size: 11px;
 }
+
+.pc-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pc-type-project,
+.pc-type-external,
+.pc-type-siding,
+.pc-type-inbox {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}

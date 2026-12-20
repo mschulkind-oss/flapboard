@@ -104,7 +104,7 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
   return (
     <div className="ds-page" aria-label="Concourse board">
       <header className="ds-page-head">
-        <SplitFlapTicker text={ticker} cells={32} />
+        <SplitFlapTicker text={ticker} />
         <span className="ds-live" data-live={live} role="status">
           {live}
         </span>

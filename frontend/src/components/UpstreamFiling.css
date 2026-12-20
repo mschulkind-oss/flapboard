@@ -43,3 +43,156 @@
   gap: 0.5rem;
   align-items: center;
 }
+
+.badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  background: var(--chip-bg);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.band-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 var(--s-2);
+}
+
+.file-on-github,
+.fog,
+.fog-direct,
+.fog-open {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.fog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  align-items: center;
+}
+
+.fog-lede,
+.fog-direct-lede,
+.fog-direct-note,
+.fog-direct-reassure,
+.fog-hint,
+.github-recheck-msg {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.fog-trigger,
+.fog-gh-create,
+.github-recheck-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-1);
+  padding: 4px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel-alt);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.outbox-section,
+.pr-actions-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  margin-bottom: var(--s-4);
+}
+
+.outbox-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.outbox-card,
+.pr-action-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: var(--s-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.outbox-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s-2);
+}
+
+.outbox-card-title {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.outbox-author,
+.outbox-preview,
+.pr-action-meta,
+.pr-action-source,
+.pr-action-source-ref,
+.pr-absent {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.outbox-action-form {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.pr-meta-row,
+.pr-micro {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  align-items: center;
+}
+
+.pr-micro-cell {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--s-1);
+  font-size: 12px;
+}
+
+.pr-micro-val,
+.pr-head-sha,
+.pr-source-ref {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.pr-direction,
+.pr-direction-incoming,
+.pr-direction-outgoing {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--chip-bg);
+  color: var(--text-secondary);
+}

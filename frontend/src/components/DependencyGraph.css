@@ -115,3 +115,25 @@
 .dependency-graph .dep-fallback li {
   margin-top: var(--s-1);
 }
+
+.dep-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+
+.dep-project-name {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.dep-title {
+  color: var(--text);
+}
+
+.dep-restricted {
+  color: var(--muted);
+  font-style: italic;
+}
