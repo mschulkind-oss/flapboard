@@ -302,6 +302,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets/{id}/ack", s.requireAuth(http.HandlerFunc(s.handleAckTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
+	s.mux.Handle("POST /v1/tickets/{id}/changes", s.requireAuth(http.HandlerFunc(s.handleTicketChanges)))
 	s.mux.Handle("POST /v1/requests", s.requireAuth(http.HandlerFunc(s.handleCreateRequest)))
 	s.mux.Handle("POST /v1/tickets/{id}/responses", s.requireAuth(http.HandlerFunc(s.handleAddResponse)))
 	s.mux.Handle("POST /v1/tickets/{id}/defect-verification", s.requireAuth(http.HandlerFunc(s.handleRecordDefectVerification)))
@@ -2214,7 +2215,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	// Invalidate the caller's projected state before Subscribe so a later audience re-entry bumps gen.
 	s.invalidateProjectedSeq(p, bound)
-	sub, err := s.hub.Subscribe(r.Context(), ef, sinceEpoch, sinceSeq, hasSince)
+	sub, err := s.hub.SubscribeGroups(r.Context(), ef, sinceEpoch, sinceSeq, hasSince)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "subscribe_failed", err.Error())
 		return
@@ -2248,26 +2249,35 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	if len(sub.Replay) > 0 || !sub.ResyncRequired {
-		for i, ev := range sub.Replay {
-			if s.sseBeforeReplayEvent != nil {
-				s.sseBeforeReplayEvent(i)
+		i := 0
+		for _, run := range batchRuns(sub.Replay) {
+			var survivors []model.Event
+			for _, ev := range run {
+				if s.sseBeforeReplayEvent != nil {
+					s.sseBeforeReplayEvent(i)
+				}
+				i++
+				// Rebuild the gate per replayed event so a withdrawal or opt-out mid-replay applies
+				// immediately, as it does for live events; a cached verification decision never persists.
+				live := s.buildReadGate(p, bound)
+				if live.loadErr || live.anyAudienceView() {
+					flusher.Flush()
+					return
+				}
+				if !s.eventReadable(live, ev) {
+					continue
+				}
+				out := live.sanitizeEvent(ev)
+				if !typeRequested(requestedTypes, ev, out) {
+					continue
+				}
+				survivors = append(survivors, out)
 			}
-			// Rebuild the gate per replayed event so a withdrawal or opt-out mid-replay applies
-			// immediately, as it does for live events; a cached verification decision never persists.
-			live := s.buildReadGate(p, bound)
-			if live.loadErr || live.anyAudienceView() {
-				flusher.Flush()
-				return
-			}
-			if !s.eventReadable(live, ev) {
-				continue
-			}
-			out := live.sanitizeEvent(ev)
-			if !typeRequested(requestedTypes, ev, out) {
-				continue
-			}
-			writeSSEEvent(w, out)
+			writeSSEBatch(w, survivors)
 		}
+		// End of replay: no replayed event follows this comment, so a watcher holding
+		// an open batch can close it here. Older clients skip comment lines.
+		writeSSEKeepalive(w)
 		flusher.Flush()
 	}
 
@@ -2281,27 +2291,36 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
-		case ev, open := <-sub.Live:
+		case group, open := <-sub.Live:
 			if !open {
 				return
 			}
-			if s.sseBeforeLiveGate != nil {
-				s.sseBeforeLiveGate()
+			// A group is one published unit (a composite update's batch, or one event).
+			// Check every event before writing any, so a fail-closed check never splits it.
+			var survivors []model.Event
+			for _, ev := range group {
+				if s.sseBeforeLiveGate != nil {
+					s.sseBeforeLiveGate()
+				}
+				// Rebuild the gate for each live event so policy and visibility revocations apply mid-stream.
+				live := s.buildReadGate(p, bound)
+				if live.loadErr || live.anyAudienceView() {
+					return
+				}
+				s.invalidateProjectedSeq(p, bound)
+				if !s.eventReadable(live, ev) {
+					continue
+				}
+				out := live.sanitizeEvent(ev)
+				if !typeRequested(requestedTypes, ev, out) {
+					continue
+				}
+				survivors = append(survivors, out)
 			}
-			// Rebuild the gate for each live event so policy and visibility revocations apply mid-stream.
-			live := s.buildReadGate(p, bound)
-			if live.loadErr || live.anyAudienceView() {
-				return
-			}
-			s.invalidateProjectedSeq(p, bound)
-			if !s.eventReadable(live, ev) {
+			if len(survivors) == 0 {
 				continue
 			}
-			out := live.sanitizeEvent(ev)
-			if !typeRequested(requestedTypes, ev, out) {
-				continue
-			}
-			writeSSEEvent(w, out)
+			writeSSEBatch(w, survivors)
 			flusher.Flush()
 		}
 	}
@@ -4361,9 +4380,54 @@ func parseSince(raw string) (epoch string, seq int64, hasSince bool, err error) 
 	return "", n, true, nil
 }
 
-func writeSSEEvent(w http.ResponseWriter, ev model.Event) {
+// writeSSEEventMore writes one event frame. With more set, the event carries the
+// additive top-level "batch_more": true, meaning another event of its batch
+// follows on this stream.
+func writeSSEEventMore(w http.ResponseWriter, ev model.Event, more bool) {
 	data, _ := json.Marshal(ev)
+	if more && len(data) > 1 && data[len(data)-1] == '}' {
+		data = append(data[:len(data)-1], []byte(`,"batch_more":true}`)...)
+	}
 	_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.Cursor(), ev.Type, data)
+}
+
+// writeSSEBatch writes the surviving events of one group or replay run in order,
+// marking every event but the last with batch_more when they share a batch.
+func writeSSEBatch(w http.ResponseWriter, evs []model.Event) {
+	for i, ev := range evs {
+		id := eventBatchID(ev)
+		more := i < len(evs)-1 && id != "" && id == eventBatchID(evs[i+1])
+		writeSSEEventMore(w, ev, more)
+	}
+}
+
+func writeSSEKeepalive(w http.ResponseWriter) {
+	_, _ = fmt.Fprint(w, ": keepalive\n\n")
+}
+
+// eventBatchID returns payload.batch.id, or "" for an event outside any batch.
+func eventBatchID(ev model.Event) string {
+	b, ok := ev.Payload["batch"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	id, _ := b["id"].(string)
+	return id
+}
+
+// batchRuns splits a replay list into runs: consecutive events sharing a
+// payload.batch.id form one run, and every other event is its own run.
+func batchRuns(evs []model.Event) [][]model.Event {
+	var runs [][]model.Event
+	for _, ev := range evs {
+		id := eventBatchID(ev)
+		if n := len(runs); n > 0 && id != "" && eventBatchID(runs[n-1][0]) == id {
+			runs[n-1] = append(runs[n-1], ev)
+			continue
+		}
+		runs = append(runs, []model.Event{ev})
+	}
+	return runs
 }
 
 func ticketResponse(t model.Ticket) map[string]any {

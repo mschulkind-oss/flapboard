@@ -53,7 +53,7 @@ func (h *Hub) EditComment(ticketID, commentID string, in EditCommentInput) (mode
 		return model.Ticket{}, model.Comment{}, err
 	}
 
-	ev, err := h.index.UpdateCommentAndEvent(updated, comment, model.Event{
+	_, err = h.index.UpdateCommentAndEvent(updated, comment, model.Event{
 		Type:      "comment.updated",
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -71,7 +71,6 @@ func (h *Hub) EditComment(ticketID, commentID string, in EditCommentInput) (mode
 	if err != nil {
 		return updated, comment, fmt.Errorf("index comment after disk write (run reindex): %w", err)
 	}
-	h.bus.TryPub(ev, eventTopic)
 	return updated, comment, nil
 }
 
@@ -244,7 +243,7 @@ func (h *Hub) transitionLifecycle(ctx context.Context, ticketID string, event li
 		return model.Ticket{}, err
 	}
 
-	ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+	_, err = h.index.UpsertTicketAndEvent(updated, model.Event{
 		Type:      eventType,
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -263,11 +262,10 @@ func (h *Hub) transitionLifecycle(ctx context.Context, ticketID string, event li
 	if err != nil {
 		return updated, fmt.Errorf("index ticket after disk write (run reindex): %w", err)
 	}
-	h.bus.TryPub(ev, eventTopic)
 	if updated.Status != oldStatus {
 		payload := map[string]any{"from": oldStatus, "to": updated.Status}
 		h.enrichStatusChangePayload(payload, updated, oldStatus, oldReq)
-		sev, serr := h.index.AppendEvent(model.Event{
+		_, _ = h.index.AppendEvent(model.Event{
 			Type:           "ticket.status_changed",
 			Project:        updated.Project,
 			TicketID:       updated.ID,
@@ -280,9 +278,6 @@ func (h *Hub) transitionLifecycle(ctx context.Context, ticketID string, event li
 			Topics:         updated.Topics,
 			Payload:        payload,
 		})
-		if serr == nil {
-			h.bus.TryPub(sev, eventTopic)
-		}
 		h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, oldReq), model.DependencyFulfillment(updated), actor)
 	}
 	return updated, nil
@@ -368,7 +363,7 @@ func (h *Hub) CreatePolicyProposal(in CreatePolicyProposalInput) (model.PolicyPr
 	if err != nil {
 		return model.PolicyProposal{}, err
 	}
-	h.bus.TryPub(model.Event{
+	h.publish(model.Event{
 		Type:    "policy.proposal.created",
 		Project: p.Project,
 		Actor:   p.ProposedBy,
@@ -377,7 +372,7 @@ func (h *Hub) CreatePolicyProposal(in CreatePolicyProposalInput) (model.PolicyPr
 			"title":       p.Title,
 			"status":      p.Status,
 		},
-	}, eventTopic)
+	})
 	return p, nil
 }
 
@@ -405,7 +400,7 @@ func (h *Hub) ApprovePolicyProposal(pid, actor string) (model.PolicyProposal, er
 	if err != nil {
 		return model.PolicyProposal{}, err
 	}
-	h.bus.TryPub(model.Event{
+	h.publish(model.Event{
 		Type:    "policy.proposal.approved",
 		Project: p.Project,
 		Actor:   actor,
@@ -413,7 +408,7 @@ func (h *Hub) ApprovePolicyProposal(pid, actor string) (model.PolicyProposal, er
 			"proposal_id": p.ID,
 			"status":      p.Status,
 		},
-	}, eventTopic)
+	})
 	return p, nil
 }
 
@@ -436,7 +431,7 @@ func (h *Hub) RejectPolicyProposal(pid, actor string) (model.PolicyProposal, err
 	if err != nil {
 		return model.PolicyProposal{}, err
 	}
-	h.bus.TryPub(model.Event{
+	h.publish(model.Event{
 		Type:    "policy.proposal.rejected",
 		Project: p.Project,
 		Actor:   actor,
@@ -444,6 +439,6 @@ func (h *Hub) RejectPolicyProposal(pid, actor string) (model.PolicyProposal, err
 			"proposal_id": p.ID,
 			"status":      p.Status,
 		},
-	}, eventTopic)
+	})
 	return p, nil
 }

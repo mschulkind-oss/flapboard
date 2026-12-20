@@ -338,7 +338,7 @@ func (h *Hub) ApprovePRAction(ctx context.Context, actionID string, in ApprovePR
 			return nil
 		})
 		if tkErr == nil {
-			if ev, ierr := h.index.UpsertTicketAndEvent(updatedTk, model.Event{
+			_, _ = h.index.UpsertTicketAndEvent(updatedTk, model.Event{
 				Type:      "ticket.updated",
 				Project:   updatedTk.Project,
 				TicketID:  updatedTk.ID,
@@ -352,9 +352,7 @@ func (h *Hub) ApprovePRAction(ctx context.Context, actionID string, in ApprovePR
 					"pr_url": createRes.URL,
 					"pr_key": createRes.Key,
 				},
-			}, ""); ierr == nil {
-				h.bus.TryPub(ev, eventTopic)
-			}
+			}, "")
 			ticket = updatedTk
 		}
 	}
@@ -453,7 +451,7 @@ func (h *Hub) emitPRActionEvent(evType string, ticket model.Ticket, action model
 	if action.Error != "" {
 		payload["error"] = action.Error
 	}
-	ev, err := h.index.AppendEvent(model.Event{
+	_, _ = h.index.AppendEvent(model.Event{
 		Type:      evType,
 		Project:   ticket.Project,
 		TicketID:  ticket.ID,
@@ -465,9 +463,6 @@ func (h *Hub) emitPRActionEvent(evType string, ticket model.Ticket, action model
 		Topics:    ticket.Topics,
 		Payload:   payload,
 	})
-	if err == nil {
-		h.bus.TryPub(ev, eventTopic)
-	}
 }
 
 // ListPRActions returns persisted PRActions filtered by ticket and status (empty means any),

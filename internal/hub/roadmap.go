@@ -429,6 +429,17 @@ func (h *Hub) markSnapshotPublicRetrieved(project string) error {
 	return nil
 }
 
+// roadmapUpsertTicketAndEvent indexes a roadmap recovery or materialization event.
+// The caller holds h.roadmapMu; when a composite update set h.roadmapBatch, the write
+// joins that batch (published when the composite releases it) instead of taking the
+// event lock again.
+func (h *Hub) roadmapUpsertTicketAndEvent(t model.Ticket, ev model.Event, key string) (model.Event, error) {
+	if h.roadmapBatch != nil {
+		return h.roadmapBatch.UpsertTicketAndEvent(t, ev, key)
+	}
+	return h.index.UpsertTicketAndEvent(t, ev, key)
+}
+
 // Recovery runs before hash no-op and materialization. Markdown and its durable
 // recovery record survive reindex; SQLite is repaired only after canonical files.
 func (h *Hub) recoverRoadmapSync(project string) error {
@@ -437,7 +448,7 @@ func (h *Hub) recoverRoadmapSync(project string) error {
 		return err
 	}
 	for _, tk := range tickets {
-		ev, err := h.index.UpsertTicketAndEvent(tk, model.Event{
+		_, err = h.roadmapUpsertTicketAndEvent(tk, model.Event{
 			Type: "ticket.updated", Project: project, TicketID: tk.ID,
 			DisplayID: tk.DisplayID(), Status: tk.Status, Kind: tk.Kind,
 			Actor: "system", Watchers: dedupeStrings(append(tk.Watchers, "project:"+project)),
@@ -447,7 +458,6 @@ func (h *Hub) recoverRoadmapSync(project string) error {
 		if err != nil {
 			return err
 		}
-		h.bus.TryPub(ev, eventTopic)
 	}
 	if snap, err := h.store.LoadRoadmapSnapshot(project); err == nil {
 		if err := h.index.UpsertRoadmapSnapshot(snap); err != nil {
@@ -542,19 +552,49 @@ type MaterializeRoadmapInput struct {
 // MaterializeRoadmapEntry atomically creates a kind:roadmap ticket bound to source_ref on first interaction,
 // or returns the existing materialized ticket (created=false) on subsequent calls.
 func (h *Hub) MaterializeRoadmapEntry(in MaterializeRoadmapInput) (model.Ticket, bool, error) {
-	project := strings.TrimSpace(in.Project)
-	repoKey := strings.TrimSpace(in.RepoKey)
-	if project == "" || repoKey == "" {
-		return model.Ticket{}, false, fmt.Errorf("project and repo_key are required")
-	}
-	actor := strings.TrimSpace(in.Actor)
-	if actor == "" {
-		actor = "system"
+	project, repoKey, actor, err := normalizeMaterializeInput(in)
+	if err != nil {
+		return model.Ticket{}, false, err
 	}
 
 	h.roadmapMu.Lock()
 	defer h.roadmapMu.Unlock()
+	return h.materializeRoadmapEntryLocked(in, project, repoKey, actor)
+}
 
+func normalizeMaterializeInput(in MaterializeRoadmapInput) (project, repoKey, actor string, err error) {
+	project = strings.TrimSpace(in.Project)
+	repoKey = strings.TrimSpace(in.RepoKey)
+	if project == "" || repoKey == "" {
+		return "", "", "", fmt.Errorf("project and repo_key are required")
+	}
+	actor = strings.TrimSpace(in.Actor)
+	if actor == "" {
+		actor = "system"
+	}
+	return project, repoKey, actor, nil
+}
+
+// materializeRoadmapEntryFor materializes through the composite's held locks when
+// cs is set, and through MaterializeRoadmapEntry otherwise.
+func (h *Hub) materializeRoadmapEntryFor(cs *compositeUpdate, in MaterializeRoadmapInput) (model.Ticket, bool, error) {
+	if cs == nil {
+		return h.MaterializeRoadmapEntry(in)
+	}
+	if !cs.roadmapHeld {
+		return model.Ticket{}, false, errors.New("composite update: roadmap materialization without the roadmap lock")
+	}
+	project, repoKey, actor, err := normalizeMaterializeInput(in)
+	if err != nil {
+		return model.Ticket{}, false, err
+	}
+	return h.materializeRoadmapEntryLocked(in, project, repoKey, actor)
+}
+
+// materializeRoadmapEntryLocked is MaterializeRoadmapEntry for callers that hold
+// h.roadmapMu. When a composite update holds it, h.roadmapBatch routes event writes
+// through the composite's event batch.
+func (h *Hub) materializeRoadmapEntryLocked(in MaterializeRoadmapInput, project, repoKey, actor string) (model.Ticket, bool, error) {
 	if err := h.recoverRoadmapSync(project); err != nil {
 		return model.Ticket{}, false, err
 	}
@@ -591,11 +631,10 @@ func (h *Hub) MaterializeRoadmapEntry(in MaterializeRoadmapInput) (model.Ticket,
 		if tk.Project != project || tk.Kind != model.KindRoadmap || (tk.SourceRef != repoKey && !(tk.Context["needs_rebind"] == "true" && tk.Context["suspected_new_key"] == repoKey)) {
 			continue
 		}
-		ev, err := h.index.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: project, TicketID: tk.ID, DisplayID: tk.DisplayID(), Status: tk.Status, Kind: tk.Kind, Actor: tk.Reporter, Watchers: tk.Watchers, Targets: []string{project}, SourceRef: tk.SourceRef}, "")
+		_, err = h.roadmapUpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: project, TicketID: tk.ID, DisplayID: tk.DisplayID(), Status: tk.Status, Kind: tk.Kind, Actor: tk.Reporter, Watchers: tk.Watchers, Targets: []string{project}, SourceRef: tk.SourceRef}, "")
 		if err != nil {
 			return model.Ticket{}, false, err
 		}
-		h.bus.TryPub(ev, eventTopic)
 		if err := h.index.SetRoadmapEntryMaterialized(project, repoKey, tk.ID, tk.SourceRef != repoKey); err != nil {
 			return model.Ticket{}, false, err
 		}
@@ -643,7 +682,7 @@ func (h *Hub) MaterializeRoadmapEntry(in MaterializeRoadmapInput) (model.Ticket,
 		return model.Ticket{}, false, err
 	}
 
-	ev, err := h.index.UpsertTicketAndEvent(created, model.Event{
+	_, err = h.roadmapUpsertTicketAndEvent(created, model.Event{
 		Type:      "ticket.created",
 		Project:   project,
 		TicketID:  created.ID,
@@ -664,7 +703,6 @@ func (h *Hub) MaterializeRoadmapEntry(in MaterializeRoadmapInput) (model.Ticket,
 	}
 
 	// The creation event is committed independently of the repairable binding.
-	h.bus.TryPub(ev, eventTopic)
 	if err := h.index.SetRoadmapEntryMaterialized(project, entry.RepoKey, created.ID, false); err != nil {
 		return model.Ticket{}, false, err
 	}
@@ -847,7 +885,7 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 			h.enrichStatusChangePayload(payload, updated, oldStatus, tk.Request)
 		}
 		watchers := dedupeStrings(append(updated.Watchers, "project:"+project))
-		ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+		_, err = h.index.UpsertTicketAndEvent(updated, model.Event{
 			Type:      evType,
 			Project:   project,
 			TicketID:  updated.ID,
@@ -863,7 +901,6 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 		if err != nil {
 			return err
 		}
-		h.bus.TryPub(ev, eventTopic)
 		if updated.Status != oldStatus {
 			h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, tk.Request), model.DependencyFulfillment(updated), "system")
 		}
@@ -886,7 +923,7 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 			return err
 		}
 		watchers := dedupeStrings(append(updated.Watchers, "project:"+project))
-		updateEv, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+		_, err = h.index.UpsertTicketAndEvent(updated, model.Event{
 			Type:      "ticket.updated",
 			Project:   project,
 			TicketID:  updated.ID,
@@ -901,8 +938,7 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 		if err != nil {
 			return err
 		}
-		h.bus.TryPub(updateEv, eventTopic)
-		wakeEv, err := h.index.AppendEvent(model.Event{
+		_, err = h.index.AppendEvent(model.Event{
 			Type:      "roadmap.rename_suspected",
 			Project:   project,
 			TicketID:  updated.ID,
@@ -922,7 +958,6 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 		if err != nil {
 			return err
 		}
-		h.bus.TryPub(wakeEv, eventTopic)
 	}
 
 	for _, rem := range diff.Removed {
@@ -956,7 +991,7 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 		if eventType == "ticket.status_changed" {
 			h.enrichStatusChangePayload(vanishPayload, updated, oldStatus, tk.Request)
 		}
-		statusEv, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+		_, err = h.index.UpsertTicketAndEvent(updated, model.Event{
 			Type:      eventType,
 			Project:   project,
 			TicketID:  updated.ID,
@@ -972,12 +1007,11 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 		if err != nil {
 			return err
 		}
-		h.bus.TryPub(statusEv, eventTopic)
 		if eventType == "ticket.status_changed" {
 			h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, tk.Request), model.DependencyFulfillment(updated), "system")
 		}
 
-		wakeEv, err := h.index.AppendEvent(model.Event{
+		_, err = h.index.AppendEvent(model.Event{
 			Type:      "roadmap.key_vanished",
 			Project:   project,
 			TicketID:  updated.ID,
@@ -995,7 +1029,6 @@ func (h *Hub) reconcileMaterializedRoadmapDiff(
 		if err != nil {
 			return err
 		}
-		h.bus.TryPub(wakeEv, eventTopic)
 	}
 
 	return nil

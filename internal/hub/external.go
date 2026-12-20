@@ -111,7 +111,7 @@ func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, 
 	if err != nil {
 		return model.Ticket{}, false, false, err
 	}
-	ev, err := h.index.UpsertTicketAndEvent(created, model.Event{
+	_, err = h.index.UpsertTicketAndEvent(created, model.Event{
 		Type:      "ticket.created",
 		Project:   created.Project,
 		TicketID:  created.ID,
@@ -129,7 +129,6 @@ func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, 
 	if err != nil {
 		return model.Ticket{}, false, false, fmt.Errorf("index ticket after disk write (run reindex): %w", err)
 	}
-	h.bus.TryPub(ev, eventTopic)
 	return created, true, true, nil
 }
 
@@ -211,7 +210,7 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 		payload["old_head_sha"] = oldHeadSHA
 		payload["head_sha"] = newRef.HeadSHA
 	}
-	ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+	_, err = h.index.UpsertTicketAndEvent(updated, model.Event{
 		Type:      "ticket.updated",
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -226,7 +225,6 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 	if err != nil {
 		return model.Ticket{}, false, false, fmt.Errorf("index update after disk write (run reindex): %w", err)
 	}
-	h.bus.TryPub(ev, eventTopic)
 	return updated, false, true, nil
 }
 
@@ -304,7 +302,7 @@ func (h *Hub) ImportExternalComment(ticketID string, in ExternalCommentInput) (m
 		return model.Comment{}, false, err
 	}
 	all := append(append([]model.Comment{}, comments...), comment)
-	ev, err := h.index.AddCommentAndEvent(updated, comment, model.Event{
+	_, err = h.index.AddCommentAndEvent(updated, comment, model.Event{
 		Type:      "comment.created",
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -323,7 +321,6 @@ func (h *Hub) ImportExternalComment(ticketID string, in ExternalCommentInput) (m
 	if err != nil {
 		return model.Comment{}, false, fmt.Errorf("index comment after disk write (run reindex): %w", err)
 	}
-	h.bus.TryPub(ev, eventTopic)
 	return comment, true, nil
 }
 
@@ -405,7 +402,7 @@ func (h *Hub) PromoteQuarantinedTrustedTickets(project, actor string) (int, erro
 		if updated.ExternalRef != nil && updated.ExternalRef.Key != "" {
 			payload["external_key"] = updated.ExternalRef.Key
 		}
-		ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+		_, err = h.index.UpsertTicketAndEvent(updated, model.Event{
 			Type:      "ticket.updated",
 			Project:   updated.Project,
 			TicketID:  updated.ID,
@@ -420,7 +417,6 @@ func (h *Hub) PromoteQuarantinedTrustedTickets(project, actor string) (int, erro
 		if err != nil {
 			return promoted, fmt.Errorf("index ticket after disk write (run reindex): %w", err)
 		}
-		h.bus.TryPub(ev, eventTopic)
 		promoted++
 	}
 	return promoted, nil
@@ -600,12 +596,9 @@ func (h *Hub) ClearDefectVerification(id string, p policy.Principal) error {
 func (h *Hub) emitDefectVerificationEvent(evType string, t model.Ticket, actor string) {
 	// Append the event only. The sidecar write touches no ticket state, so rewriting the ticket
 	// row from a snapshot could overwrite a concurrent update or re-index a moved ticket's old ID.
-	ev, err := h.index.AppendEvent(model.Event{
+	_, _ = h.index.AppendEvent(model.Event{
 		Type: evType, Project: t.Project, TicketID: t.ID, DisplayID: t.DisplayID(),
 		Status: t.Status, Kind: t.Kind, Actor: actor,
 		Payload: map[string]any{"verified_by": actor},
 	})
-	if err == nil {
-		h.bus.TryPub(ev, eventTopic)
-	}
 }

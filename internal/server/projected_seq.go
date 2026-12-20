@@ -233,7 +233,7 @@ func (s *Server) streamProjectedEvents(w http.ResponseWriter, r *http.Request, f
 	}
 
 	// Subscribe before reading the log so events appended in between are seen live (deduplicated by lastGlobalSeq).
-	sub, err := s.hub.Subscribe(r.Context(), index.EventFilter{}, "", 0, false)
+	sub, err := s.hub.SubscribeGroups(r.Context(), index.EventFilter{}, "", 0, false)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "subscribe_failed", err.Error())
 		return
@@ -257,7 +257,13 @@ func (s *Server) streamProjectedEvents(w http.ResponseWriter, r *http.Request, f
 
 	curEpoch := log.BaseEpoch
 	streamEpoch := log.Epoch
-	lastGlobalSeq := log.LastGlobalSeq
+	// With a cursor, replay comes from this log, so live events it already counted are
+	// skipped. Without one there is no replay, so every live event after Subscribe is
+	// delivered (a batch committed before this read would otherwise be lost to both).
+	var lastGlobalSeq int64
+	if hasSince {
+		lastGlobalSeq = log.LastGlobalSeq
+	}
 
 	resyncRequired := false
 	var replay []model.Event
@@ -277,23 +283,31 @@ func (s *Server) streamProjectedEvents(w http.ResponseWriter, r *http.Request, f
 	if resyncRequired {
 		writeSSEResync(w, streamEpoch, log.VisibleHead)
 	}
-	for i, ev := range replay {
-		if s.sseBeforeReplayEvent != nil {
-			s.sseBeforeReplayEvent(i)
+	i := 0
+	for _, run := range batchRuns(replay) {
+		var survivors []model.Event
+		for _, ev := range run {
+			if s.sseBeforeReplayEvent != nil {
+				s.sseBeforeReplayEvent(i)
+			}
+			i++
+			// Re-check visibility for every replayed event. A withdrawal, opt-out, or verification change bumps
+			// the projected epoch, so the stream closes here instead of sending events its first gate admitted.
+			now, err := s.projectedEventLog(p, bound, false)
+			if err != nil || now.LoadErr || now.NotProjected || now.Epoch != streamEpoch || !s.eventReadable(now.Gate, ev) {
+				flusher.Flush()
+				return
+			}
+			out := now.Gate.sanitizeEvent(ev)
+			if !typeRequested(requestedTypes, ev, out) {
+				continue
+			}
+			survivors = append(survivors, out)
 		}
-		// Re-check visibility for every replayed event. A withdrawal, opt-out, or verification change bumps
-		// the projected epoch, so the stream closes here instead of sending events its first gate admitted.
-		now, err := s.projectedEventLog(p, bound, false)
-		if err != nil || now.LoadErr || now.NotProjected || now.Epoch != streamEpoch || !s.eventReadable(now.Gate, ev) {
-			flusher.Flush()
-			return
-		}
-		out := now.Gate.sanitizeEvent(ev)
-		if !typeRequested(requestedTypes, ev, out) {
-			continue
-		}
-		writeSSEEvent(w, out)
+		writeSSEBatch(w, survivors)
 	}
+	// End of replay (see handleEvents).
+	writeSSEKeepalive(w)
 	flusher.Flush()
 
 	ticker := time.NewTicker(s.opts.HeartbeatInterval)
@@ -306,16 +320,70 @@ func (s *Server) streamProjectedEvents(w http.ResponseWriter, r *http.Request, f
 		case <-ticker.C:
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
-		case ev, open := <-sub.Live:
+		case group, open := <-sub.Live:
 			if !open {
 				return
 			}
-			if ev.Seq == 0 {
-				// Unpersisted control events carry no global sequence; they are relayed with Seq 0.
-				if ev.Epoch != "" && ev.Epoch != curEpoch && ev.Epoch == s.hub.Epoch() {
+			// Check every event of a published group before writing any of it, and write a
+			// pending resync once, ahead of the group's surviving events.
+			var survivors []model.Event
+			var resync *projectedResync
+			for _, ev := range group {
+				if ev.Seq == 0 {
+					// Unpersisted control events carry no global sequence; they are relayed with Seq 0.
+					if ev.Epoch != "" && ev.Epoch != curEpoch && ev.Epoch == s.hub.Epoch() {
+						curEpoch = ev.Epoch
+						lastGlobalSeq = 0
+					}
+					if !ef.Matches(ev) {
+						if !s.checkProjectedStreamMode(p, bound) {
+							return
+						}
+						continue
+					}
+					logNow, err := s.projectedEventLog(p, bound, false)
+					if err != nil || logNow.LoadErr || logNow.NotProjected {
+						return
+					}
+					if logNow.BaseEpoch != curEpoch {
+						curEpoch = logNow.BaseEpoch
+						lastGlobalSeq = 0
+					}
+					if !s.eventReadable(logNow.Gate, ev) {
+						continue
+					}
+					out := logNow.Gate.sanitizeEvent(ev)
+					out.Epoch = logNow.Epoch
+					out.Seq = 0
+					if !typeRequested(requestedTypes, ev, out) {
+						continue
+					}
+					if logNow.Epoch != streamEpoch {
+						resync = &projectedResync{epoch: logNow.Epoch, head: logNow.VisibleHead}
+						streamEpoch = logNow.Epoch
+					}
+					survivors = append(survivors, out)
+					continue
+				}
+
+				if ev.Epoch != curEpoch {
+					if ev.Epoch != s.hub.Epoch() {
+						// Stale pre-reindex event: the mode check decides whether the stream may continue.
+						if !s.checkProjectedStreamMode(p, bound) {
+							return
+						}
+						continue
+					}
 					curEpoch = ev.Epoch
 					lastGlobalSeq = 0
+				} else if ev.Seq <= lastGlobalSeq {
+					// Already counted in the projected log (queued between Subscribe and the log read).
+					if !s.checkProjectedStreamMode(p, bound) {
+						return
+					}
+					continue
 				}
+				lastGlobalSeq = ev.Seq
 				if !ef.Matches(ev) {
 					if !s.checkProjectedStreamMode(p, bound) {
 						return
@@ -323,77 +391,41 @@ func (s *Server) streamProjectedEvents(w http.ResponseWriter, r *http.Request, f
 					continue
 				}
 				logNow, err := s.projectedEventLog(p, bound, false)
-				if err != nil || logNow.LoadErr || logNow.NotProjected {
+				if err != nil || logNow.LoadErr || logNow.NotProjected || logNow.BaseEpoch != ev.Epoch {
 					return
 				}
-				if logNow.BaseEpoch != curEpoch {
-					curEpoch = logNow.BaseEpoch
-					lastGlobalSeq = 0
-				}
-				if !s.eventReadable(logNow.Gate, ev) {
+				evSeq, ok := logNow.ProjectedSeqByGlobal[ev.Seq]
+				if !ok {
 					continue
 				}
 				out := logNow.Gate.sanitizeEvent(ev)
 				out.Epoch = logNow.Epoch
-				out.Seq = 0
+				out.Seq = evSeq
 				if !typeRequested(requestedTypes, ev, out) {
 					continue
 				}
 				if logNow.Epoch != streamEpoch {
-					writeSSEResync(w, logNow.Epoch, logNow.VisibleHead)
+					resync = &projectedResync{epoch: logNow.Epoch, head: logNow.VisibleHead}
 					streamEpoch = logNow.Epoch
 				}
-				writeSSEEvent(w, out)
-				flusher.Flush()
+				survivors = append(survivors, out)
+			}
+			if resync != nil {
+				writeSSEResync(w, resync.epoch, resync.head)
+			}
+			if resync == nil && len(survivors) == 0 {
 				continue
 			}
-
-			if ev.Epoch != curEpoch {
-				if ev.Epoch != s.hub.Epoch() {
-					// Stale pre-reindex event: the mode check decides whether the stream may continue.
-					if !s.checkProjectedStreamMode(p, bound) {
-						return
-					}
-					continue
-				}
-				curEpoch = ev.Epoch
-				lastGlobalSeq = 0
-			} else if ev.Seq <= lastGlobalSeq {
-				// Already counted in the projected log (queued between Subscribe and the log read).
-				if !s.checkProjectedStreamMode(p, bound) {
-					return
-				}
-				continue
-			}
-			lastGlobalSeq = ev.Seq
-			if !ef.Matches(ev) {
-				if !s.checkProjectedStreamMode(p, bound) {
-					return
-				}
-				continue
-			}
-			logNow, err := s.projectedEventLog(p, bound, false)
-			if err != nil || logNow.LoadErr || logNow.NotProjected || logNow.BaseEpoch != ev.Epoch {
-				return
-			}
-			evSeq, ok := logNow.ProjectedSeqByGlobal[ev.Seq]
-			if !ok {
-				continue
-			}
-			out := logNow.Gate.sanitizeEvent(ev)
-			out.Epoch = logNow.Epoch
-			out.Seq = evSeq
-			if !typeRequested(requestedTypes, ev, out) {
-				continue
-			}
-			if logNow.Epoch != streamEpoch {
-				writeSSEResync(w, logNow.Epoch, logNow.VisibleHead)
-				streamEpoch = logNow.Epoch
-			}
-			writeSSEEvent(w, out)
+			writeSSEBatch(w, survivors)
 			flusher.Flush()
 		}
 	}
+}
+
+// projectedResync is a resync_required frame held until a live group is checked.
+type projectedResync struct {
+	epoch string
+	head  int64
 }
 
 // filterProjectedReplay returns readable events with projected Seq > afterSeq that match the filter.

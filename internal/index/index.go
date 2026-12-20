@@ -180,6 +180,12 @@ type Index struct {
 	mu    sync.RWMutex
 	epoch string
 
+	// eventMu orders every events-table write, its bus publication, and every
+	// events-table read. Lock order: eventMu before mu. Ordinary ticket, comment,
+	// and subscription reads do not take it.
+	eventMu   sync.RWMutex
+	publisher func(evs ...model.Event)
+
 	writesSinceCheckpoint int
 	checkpointInterval    int
 
@@ -372,6 +378,12 @@ func (idx *Index) Epoch() string {
 
 // HeadSeq returns the latest event sequence number (0 if no events).
 func (idx *Index) HeadSeq() (int64, error) {
+	idx.eventMu.RLock()
+	defer idx.eventMu.RUnlock()
+	return idx.headSeq()
+}
+
+func (idx *Index) headSeq() (int64, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
@@ -699,6 +711,8 @@ func (idx *Index) initSchema() error {
 
 // Rebuild wipes all cached tables, assigns a fresh epoch UUID, and re-indexes every project & bundle.
 func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle) (string, int, error) {
+	idx.eventMu.Lock()
+	defer idx.eventMu.Unlock()
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -793,6 +807,16 @@ func (idx *Index) UpsertProject(p model.Project) error {
 
 // MoveTicketAndEvent removes oldID's rows, indexes the moved ticket + comments + aliases, and appends an event.
 func (idx *Index) MoveTicketAndEvent(oldID string, moved model.Ticket, comments []model.Comment, ev model.Event) (model.Event, error) {
+	idx.eventMu.Lock()
+	defer idx.eventMu.Unlock()
+	ev, err := idx.moveTicketAndEvent(oldID, moved, comments, ev)
+	if err == nil {
+		idx.publish(ev)
+	}
+	return ev, err
+}
+
+func (idx *Index) moveTicketAndEvent(oldID string, moved model.Ticket, comments []model.Comment, ev model.Event) (model.Event, error) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -866,6 +890,16 @@ func (idx *Index) MoveTicketAndEvent(oldID string, moved model.Ticket, comments 
 
 // UpsertTicketAndEvent writes a ticket update, refreshes its FTS5 row, and appends an event atomically.
 func (idx *Index) UpsertTicketAndEvent(t model.Ticket, ev model.Event, idempotencyKey string) (model.Event, error) {
+	idx.eventMu.Lock()
+	defer idx.eventMu.Unlock()
+	ev, err := idx.upsertTicketAndEvent(t, ev, idempotencyKey)
+	if err == nil {
+		idx.publish(ev)
+	}
+	return ev, err
+}
+
+func (idx *Index) upsertTicketAndEvent(t model.Ticket, ev model.Event, idempotencyKey string) (model.Event, error) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -924,6 +958,16 @@ func populateEventProvenance(ev *model.Event, t model.Ticket) {
 
 // AddCommentAndEvent writes a comment + updated ticket timestamp, refreshes FTS5, and appends an event.
 func (idx *Index) AddCommentAndEvent(t model.Ticket, c model.Comment, ev model.Event, idempotencyKey string) (model.Event, error) {
+	idx.eventMu.Lock()
+	defer idx.eventMu.Unlock()
+	ev, err := idx.addCommentAndEvent(t, c, ev, idempotencyKey)
+	if err == nil {
+		idx.publish(ev)
+	}
+	return ev, err
+}
+
+func (idx *Index) addCommentAndEvent(t model.Ticket, c model.Comment, ev model.Event, idempotencyKey string) (model.Event, error) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -980,6 +1024,16 @@ func (idx *Index) AddCommentAndEvent(t model.Ticket, c model.Comment, ev model.E
 // UpdateCommentAndEvent updates a comment (e.g. resolved state, outbox state, or body) + ticket updated_at,
 // refreshes FTS5, and appends an event.
 func (idx *Index) UpdateCommentAndEvent(t model.Ticket, c model.Comment, ev model.Event) (model.Event, error) {
+	idx.eventMu.Lock()
+	defer idx.eventMu.Unlock()
+	ev, err := idx.updateCommentAndEvent(t, c, ev)
+	if err == nil {
+		idx.publish(ev)
+	}
+	return ev, err
+}
+
+func (idx *Index) updateCommentAndEvent(t model.Ticket, c model.Comment, ev model.Event) (model.Event, error) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -1398,6 +1452,12 @@ func chunkInt64s(v []int64, n int) [][]int64 {
 
 // EventsSince returns stored events with seq > since matching f.
 func (idx *Index) EventsSince(since int64, f EventFilter) ([]model.Event, error) {
+	idx.eventMu.RLock()
+	defer idx.eventMu.RUnlock()
+	return idx.eventsSince(since, f)
+}
+
+func (idx *Index) eventsSince(since int64, f EventFilter) ([]model.Event, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
@@ -3294,6 +3354,16 @@ func (idx *Index) DependentTickets(blockerID string) ([]model.Ticket, error) {
 
 // AppendEvent appends a standalone event (e.g. a dependency unblock notification) to the SQLite event log.
 func (idx *Index) AppendEvent(ev model.Event) (model.Event, error) {
+	idx.eventMu.Lock()
+	defer idx.eventMu.Unlock()
+	ev, err := idx.appendEvent(ev)
+	if err == nil {
+		idx.publish(ev)
+	}
+	return ev, err
+}
+
+func (idx *Index) appendEvent(ev model.Event) (model.Event, error) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -4399,6 +4469,8 @@ type attnDepSeq struct {
 
 // loadBlockerAttentionInputs reads all attention inputs under the index read lock and returns without holding it.
 func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved bool) (blockerAttentionInputs, error) {
+	idx.eventMu.RLock()
+	defer idx.eventMu.RUnlock()
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	var zero blockerAttentionInputs

@@ -322,11 +322,14 @@ type MoveTicketInput struct {
 
 // Hub coordinates canonical Markdown storage, ephemeral SQLite indexing, and live pub/sub.
 type Hub struct {
-	cfgMu           sync.RWMutex
-	cfg             *config.Config
-	store           *store.MarkdownStore
-	index           *index.Index
-	bus             *pubsub.PubSub[string, model.Event]
+	cfgMu sync.RWMutex
+	cfg   *config.Config
+	store *store.MarkdownStore
+	index *index.Index
+	bus   *pubsub.PubSub[string, []model.Event]
+	// roadmapBatch is set only while a composite update holds roadmapMu and its
+	// index event batch; read and written only under roadmapMu.
+	roadmapBatch    *index.EventBatch
 	busMu           sync.Mutex
 	closed          bool
 	pubMu           sync.RWMutex
@@ -440,8 +443,9 @@ func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, e
 		cfg:   cfg,
 		store: st,
 		index: idx,
-		bus:   pubsub.New[string, model.Event](64),
+		bus:   pubsub.New[string, []model.Event](64),
 	}
+	idx.SetEventPublisher(h.publish)
 
 	count, err := idx.TicketCount()
 	if err != nil {
@@ -477,6 +481,22 @@ func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, e
 		return nil, fmt.Errorf("promote quarantined trusted tickets: %w", err)
 	}
 	return h, nil
+}
+
+// publish delivers evs to bus subscribers as one group. Indexed events reach it
+// through the Index post-commit publisher, which runs under the index event lock so
+// publication order matches events.seq order.
+func (h *Hub) publish(evs ...model.Event) {
+	if len(evs) == 0 {
+		return
+	}
+	h.busMu.Lock()
+	closed := h.closed
+	h.busMu.Unlock()
+	if closed {
+		return
+	}
+	h.bus.TryPub(append([]model.Event(nil), evs...), eventTopic)
 }
 
 // Close shuts down the pub/sub broker and SQLite index.
@@ -695,7 +715,7 @@ func (h *Hub) createTicket(in CreateTicketInput, req *model.HumanRequest) (model
 		eventTargets = nil
 	}
 
-	ev, err := h.index.UpsertTicketAndEvent(created, model.Event{
+	_, err = h.index.UpsertTicketAndEvent(created, model.Event{
 		Type:      "ticket.created",
 		Project:   created.Project,
 		TicketID:  created.ID,
@@ -715,7 +735,6 @@ func (h *Hub) createTicket(in CreateTicketInput, req *model.HumanRequest) (model
 		return model.Ticket{}, false, fmt.Errorf("index ticket after disk write (run reindex): %w", err)
 	}
 
-	h.bus.TryPub(ev, eventTopic)
 	return created, false, nil
 }
 
@@ -861,6 +880,13 @@ func (h *Hub) normalizeFollowUpOf(raw string) string {
 
 // UpdateTicket mutates canonical Markdown first, updates SQLite + FTS5, and publishes an event.
 func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error) {
+	return h.updateTicket(id, in, nil)
+}
+
+// updateTicket is the shared body of UpdateTicket and the composite update. With a
+// non-nil cs it indexes through the composite's event batch (tagging the batch pair)
+// and defers post-publish work to cs.after.
+func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate) (model.Ticket, error) {
 	if strings.TrimSpace(in.Actor) == "" {
 		return model.Ticket{}, fmt.Errorf("actor is required")
 	}
@@ -905,7 +931,7 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 				if _, err := h.planDependencies(rmProj+":"+rmEntry.RepoKey, rmProj, in.ScopeProject, nil, in.AddDependsOn); err != nil {
 					return model.Ticket{}, err
 				}
-				matTk, _, merr := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{
+				matTk, _, merr := h.materializeRoadmapEntryFor(cs, MaterializeRoadmapInput{
 					Project: rmProj,
 					RepoKey: rmEntry.RepoKey,
 					Actor:   in.Actor,
@@ -935,7 +961,7 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 	removeTokens := splitDependencyTokens(in.RemoveDependsOn)
 	if len(addTokens) > 0 {
 		var derr error
-		addItems, derr = h.resolveDependencyIDs(existing.ID, existing.Project, in.ScopeProject, nil, in.Actor, in.AddDependsOn)
+		addItems, derr = h.resolveDependencyIDsFor(cs, existing.ID, existing.Project, in.ScopeProject, nil, in.Actor, in.AddDependsOn)
 		if derr != nil {
 			return model.Ticket{}, derr
 		}
@@ -1147,7 +1173,7 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		}
 	}
 
-	ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+	evTmpl := model.Event{
 		Type:      evType,
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -1159,17 +1185,27 @@ func (h *Hub) UpdateTicket(id string, in UpdateTicketInput) (model.Ticket, error
 		Topics:    eventTopics,
 		Targets:   eventTargets,
 		Payload:   payload,
-	}, "")
+	}
+	if cs != nil {
+		err = cs.commitUpdate(updated, evTmpl)
+	} else {
+		_, err = h.index.UpsertTicketAndEvent(updated, evTmpl, "")
+	}
 	if err != nil {
 		return model.Ticket{}, fmt.Errorf("index update after disk write (run reindex): %w", err)
 	}
 
-	h.bus.TryPub(ev, eventTopic)
-
 	// When a blocker ticket transitions to a terminal status, wake downstream dependent
 	// tickets' owning projects without requiring them to watch the blocker's noisy thread.
 	if updated.Status != oldStatus {
-		h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, oldReq), model.DependencyFulfillment(updated), in.Actor)
+		notify := func() {
+			h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, oldReq), model.DependencyFulfillment(updated), in.Actor)
+		}
+		if cs != nil {
+			cs.after = notify
+		} else {
+			notify()
+		}
 	}
 
 	return updated, nil
@@ -1245,6 +1281,10 @@ func (h *Hub) planDependencies(selfID, defaultProject, scopeProject string, scop
 // resolveDependencyIDs validates raw tokens and materializes roadmap targets. The returned
 // lookups are re-resolved under the store lock by the checked write.
 func (h *Hub) resolveDependencyIDs(selfID, defaultProject, scopeProject string, scopeProjects []string, actor string, raw []string) ([]preparedDependency, error) {
+	return h.resolveDependencyIDsFor(nil, selfID, defaultProject, scopeProject, scopeProjects, actor, raw)
+}
+
+func (h *Hub) resolveDependencyIDsFor(cs *compositeUpdate, selfID, defaultProject, scopeProject string, scopeProjects []string, actor string, raw []string) ([]preparedDependency, error) {
 	pending, err := h.planDependencies(selfID, defaultProject, scopeProject, scopeProjects, raw)
 	if err != nil {
 		return nil, err
@@ -1255,7 +1295,7 @@ func (h *Hub) resolveDependencyIDs(selfID, defaultProject, scopeProject string, 
 			out = append(out, preparedDependency{raw: dep.raw, lookup: dep.raw})
 			continue
 		}
-		tk, _, err := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{Project: dep.project, RepoKey: dep.key, Actor: actor})
+		tk, _, err := h.materializeRoadmapEntryFor(cs, MaterializeRoadmapInput{Project: dep.project, RepoKey: dep.key, Actor: actor})
 		if err != nil {
 			return nil, err
 		}
@@ -1468,7 +1508,7 @@ func (h *Hub) notifyDependentsFulfillmentChanged(updated model.Ticket, oldFul, n
 		default:
 			evType = "ticket.dependency_unfulfilled"
 		}
-		depEv, aerr := h.index.AppendEvent(model.Event{
+		_, _ = h.index.AppendEvent(model.Event{
 			Type:           evType,
 			Project:        dep.Project,
 			TicketID:       dep.ID,
@@ -1481,9 +1521,6 @@ func (h *Hub) notifyDependentsFulfillmentChanged(updated model.Ticket, oldFul, n
 			Topics:         dep.Topics,
 			Payload:        payload,
 		})
-		if aerr == nil {
-			h.bus.TryPub(depEv, eventTopic)
-		}
 	}
 }
 
@@ -1537,24 +1574,35 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	return h.addComment(id, in, nil)
 }
 
-// addComment is the shared body of AddComment and RecordResponse. A non-nil resp
-// is written as the comment's response record.
-func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestResponse) (model.Ticket, model.Comment, bool, error) {
+// preparedComment is a comment written to canonical Markdown but not yet indexed.
+type preparedComment struct {
+	updated model.Ticket
+	comment model.Comment
+	ev      model.Event
+	vis     string
+	// replay is set when an idempotency key matched an existing comment.
+	replay *model.Comment
+	ticket model.Ticket
+}
+
+// prepareComment runs addComment's checks and canonical write, and builds the
+// comment.created event without indexing or publishing it.
+func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestResponse) (preparedComment, error) {
 	if strings.TrimSpace(in.Actor) == "" {
-		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("actor is required")
+		return preparedComment{}, fmt.Errorf("actor is required")
 	}
 	if strings.TrimSpace(in.Body) == "" {
-		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("comment body is required")
+		return preparedComment{}, fmt.Errorf("comment body is required")
 	}
 	if len(in.Body) > model.MaxBodyBytes {
-		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("comment body exceeds %d bytes", model.MaxBodyBytes)
+		return preparedComment{}, fmt.Errorf("comment body exceeds %d bytes", model.MaxBodyBytes)
 	}
 	vis := strings.TrimSpace(in.Visibility)
 	if vis == "" {
 		vis = model.VisibilityInternal
 	}
 	if vis != model.VisibilityInternal && vis != model.VisibilityPublic {
-		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("invalid visibility %q (must be %q or %q)", in.Visibility, model.VisibilityInternal, model.VisibilityPublic)
+		return preparedComment{}, fmt.Errorf("invalid visibility %q (must be %q or %q)", in.Visibility, model.VisibilityInternal, model.VisibilityPublic)
 	}
 
 	existing, existingComments, err := h.GetTicket(id, in.ScopeProject)
@@ -1562,14 +1610,14 @@ func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestRespo
 		if errors.Is(err, store.ErrNotFound) {
 			if rmProj, rmEntry, rerr := h.index.FindRoadmapEntry(in.ScopeProject, id); rerr == nil {
 				if in.ScopeProject != "" && in.ScopeProject != rmProj {
-					return model.Ticket{}, model.Comment{}, false, store.ErrNotFound
+					return preparedComment{}, store.ErrNotFound
 				}
 				if _, exists := h.findMaterializedRoadmapTicket(rmProj, rmEntry.RepoKey); !exists {
 					if in.ParentID != "" {
-						return model.Ticket{}, model.Comment{}, false, fmt.Errorf("parent comment %q not found", in.ParentID)
+						return preparedComment{}, fmt.Errorf("parent comment %q not found", in.ParentID)
 					}
 					if in.CloseIssue || vis == model.VisibilityPublic {
-						return model.Ticket{}, model.Comment{}, false, errors.New("public comments are only supported on GitHub-sourced tickets")
+						return preparedComment{}, errors.New("public comments are only supported on GitHub-sourced tickets")
 					}
 				}
 				matTk, _, merr := h.MaterializeRoadmapEntry(MaterializeRoadmapInput{
@@ -1578,37 +1626,37 @@ func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestRespo
 					Actor:   in.Actor,
 				})
 				if merr != nil {
-					return model.Ticket{}, model.Comment{}, false, merr
+					return preparedComment{}, merr
 				}
 				existing, existingComments, err = h.GetTicket(matTk.ID, in.ScopeProject)
 			}
 		}
 		if err != nil {
-			return model.Ticket{}, model.Comment{}, false, err
+			return preparedComment{}, err
 		}
 	}
 
 	if in.IdempotencyKey != "" {
 		resType, resID, ok, err := h.index.LookupIdempotency(in.IdempotencyKey)
 		if err != nil {
-			return model.Ticket{}, model.Comment{}, false, err
+			return preparedComment{}, err
 		}
 		if ok && resType == "comment" {
 			c, err := h.index.GetComment(existing.ID, resID)
 			if err == nil && c.TicketID == existing.ID {
 				if (c.Response != nil) != (resp != nil) {
-					return model.Ticket{}, model.Comment{}, false, idempotencyKindConflict(in.IdempotencyKey)
+					return preparedComment{}, idempotencyKindConflict(in.IdempotencyKey)
 				}
-				return existing, c, true, nil
+				return preparedComment{replay: &c, ticket: existing}, nil
 			}
 		}
 	}
 
 	if in.CloseIssue && vis != model.VisibilityPublic {
-		return model.Ticket{}, model.Comment{}, false, errors.New("close_issue requires visibility=public")
+		return preparedComment{}, errors.New("close_issue requires visibility=public")
 	}
 	if vis == model.VisibilityPublic && !existing.IsGitHub() {
-		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("public comments are only supported on GitHub-sourced tickets")
+		return preparedComment{}, fmt.Errorf("public comments are only supported on GitHub-sourced tickets")
 	}
 
 	// Merge explicit --to targets with inline @<project> mentions that match adopted projects.
@@ -1683,7 +1731,7 @@ func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestRespo
 	}
 	updated, comment, err := h.store.AddCommentRecord(existing.ID, tmpl, autoWatch, extraWatchers)
 	if err != nil {
-		return model.Ticket{}, model.Comment{}, false, err
+		return preparedComment{}, err
 	}
 
 	allComments := append(append([]model.Comment{}, existingComments...), comment)
@@ -1711,7 +1759,7 @@ func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestRespo
 		payload["external_state"] = comment.ExternalState
 	}
 
-	ev, err := h.index.AddCommentAndEvent(updated, comment, model.Event{
+	return preparedComment{updated: updated, comment: comment, vis: vis, ev: model.Event{
 		Type:      "comment.created",
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -1722,12 +1770,24 @@ func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestRespo
 		Watchers:  updated.Watchers,
 		Topics:    updated.Topics,
 		Payload:   payload,
-	}, in.IdempotencyKey)
+	}}, nil
+}
+
+// addComment is the shared body of AddComment and RecordResponse. A non-nil resp
+// is written as the comment's response record.
+func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestResponse) (model.Ticket, model.Comment, bool, error) {
+	prep, err := h.prepareComment(id, in, resp)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, false, err
+	}
+	if prep.replay != nil {
+		return prep.ticket, *prep.replay, true, nil
+	}
+	updated, comment, vis := prep.updated, prep.comment, prep.vis
+	_, err = h.index.AddCommentAndEvent(updated, comment, prep.ev, in.IdempotencyKey)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("index comment after disk write (run reindex): %w", err)
 	}
-
-	h.bus.TryPub(ev, eventTopic)
 
 	if vis == model.VisibilityPublic && !h.requireHumanApproval(updated.Project) {
 		if pub := h.commentPublisher(); pub != nil {
@@ -1852,7 +1912,7 @@ func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, com
 		if actor == "" {
 			actor = comment.Author
 		}
-		ev, ierr := h.index.UpdateCommentAndEvent(updated, updatedComment, model.Event{
+		_, ierr := h.index.UpdateCommentAndEvent(updated, updatedComment, model.Event{
 			Type:      "comment.publish_failed",
 			Project:   updated.Project,
 			TicketID:  updated.ID,
@@ -1871,7 +1931,6 @@ func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, com
 		if ierr != nil {
 			return updated, updatedComment, fmt.Errorf("index comment after disk write (run reindex): %w", ierr)
 		}
-		h.bus.TryPub(ev, eventTopic)
 		return updated, updatedComment, fmt.Errorf("publish comment: %w", pubErr)
 	}
 
@@ -1900,7 +1959,7 @@ func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, com
 	if actor == "" {
 		actor = comment.Author
 	}
-	ev, ierr := h.index.UpdateCommentAndEvent(updated, updatedComment, model.Event{
+	_, ierr := h.index.UpdateCommentAndEvent(updated, updatedComment, model.Event{
 		Type:      "comment.published",
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -1921,7 +1980,6 @@ func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, com
 	if ierr != nil {
 		return updated, updatedComment, fmt.Errorf("index comment after disk write (run reindex): %w", ierr)
 	}
-	h.bus.TryPub(ev, eventTopic)
 
 	if closeIssue && updated.ExternalRef != nil {
 		closer := h.issueCloserOrNil()
@@ -1945,7 +2003,7 @@ func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, com
 			return nil
 		}); uerr == nil {
 			updated = closedTk
-			if ev, ierr := h.index.UpsertTicketAndEvent(updated, model.Event{
+			_, _ = h.index.UpsertTicketAndEvent(updated, model.Event{
 				Type:      "ticket.updated",
 				Project:   updated.Project,
 				TicketID:  updated.ID,
@@ -1956,9 +2014,7 @@ func (h *Hub) publishOutboxComment(ctx context.Context, ticket model.Ticket, com
 				Watchers:  updated.Watchers,
 				Topics:    updated.Topics,
 				Payload:   map[string]any{"external_state": "closed"},
-			}, ""); ierr == nil {
-				h.bus.TryPub(ev, eventTopic)
-			}
+			}, "")
 		}
 	}
 
@@ -2014,7 +2070,7 @@ func (h *Hub) RejectOutboxComment(ticketID, commentID string, in RejectOutboxCom
 		return model.Ticket{}, model.Comment{}, err
 	}
 
-	ev, err := h.index.UpdateCommentAndEvent(updated, updatedComment, model.Event{
+	_, err = h.index.UpdateCommentAndEvent(updated, updatedComment, model.Event{
 		Type:      "comment.rejected",
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -2033,7 +2089,6 @@ func (h *Hub) RejectOutboxComment(ticketID, commentID string, in RejectOutboxCom
 	if err != nil {
 		return updated, updatedComment, fmt.Errorf("index comment after disk write (run reindex): %w", err)
 	}
-	h.bus.TryPub(ev, eventTopic)
 	return updated, updatedComment, nil
 }
 
@@ -2071,7 +2126,7 @@ func (h *Hub) SetCommentResolved(ticketID, commentID string, in ResolveCommentIn
 		payload["parent_id"] = comment.ParentID
 	}
 
-	ev, err := h.index.UpdateCommentAndEvent(updated, comment, model.Event{
+	_, err = h.index.UpdateCommentAndEvent(updated, comment, model.Event{
 		Type:      evType,
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -2087,7 +2142,6 @@ func (h *Hub) SetCommentResolved(ticketID, commentID string, in ResolveCommentIn
 		return model.Ticket{}, model.Comment{}, fmt.Errorf("index comment update after disk write (run reindex): %w", err)
 	}
 
-	h.bus.TryPub(ev, eventTopic)
 	return updated, comment, nil
 }
 
@@ -2221,7 +2275,7 @@ func (h *Hub) AckTicket(id, actor, scopeProject string) (model.Ticket, error) {
 	if err != nil {
 		return model.Ticket{}, err
 	}
-	ev, err := h.index.UpsertTicketAndEvent(updated, model.Event{
+	_, err = h.index.UpsertTicketAndEvent(updated, model.Event{
 		Type:      "ticket.acked",
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -2236,7 +2290,6 @@ func (h *Hub) AckTicket(id, actor, scopeProject string) (model.Ticket, error) {
 	if err != nil {
 		return model.Ticket{}, fmt.Errorf("index ack after disk write (run reindex): %w", err)
 	}
-	h.bus.TryPub(ev, eventTopic)
 	return updated, nil
 }
 
@@ -2297,14 +2350,14 @@ func (h *Hub) AdoptProject(in AdoptProjectInput) (model.Project, []model.Ticket,
 	if actor == "" {
 		actor = "system:adopt"
 	}
-	h.bus.TryPub(model.Event{
+	h.publish(model.Event{
 		Epoch:     epoch,
 		Type:      "project.adopted",
 		Project:   adopted.Slug,
 		Actor:     actor,
 		Timestamp: time.Now().UTC(),
 		Payload:   map[string]any{"slug": adopted.Slug, "display_name": adopted.DisplayName},
-	}, eventTopic)
+	})
 
 	var moved []model.Ticket
 	if len(candidates) == 0 {
@@ -2422,14 +2475,14 @@ func (h *Hub) UpdateProject(slug string, in UpdateProjectInput) (model.Project, 
 		return model.Project{}, fmt.Errorf("index updated project after disk write (run reindex): %w", err)
 	}
 	epoch := h.index.Epoch()
-	h.bus.TryPub(model.Event{
+	h.publish(model.Event{
 		Epoch:     epoch,
 		Type:      "project.updated",
 		Project:   updated.Slug,
 		Actor:     strings.TrimSpace(in.Actor),
 		Timestamp: time.Now().UTC(),
 		Payload:   map[string]any{"slug": updated.Slug, "display_name": updated.DisplayName},
-	}, eventTopic)
+	})
 	return updated, nil
 }
 
@@ -2479,7 +2532,7 @@ func (h *Hub) moveTicket(id string, in MoveTicketInput, allow func(model.Ticket,
 		return oldID, moved, nil
 	}
 
-	ev, err := h.index.MoveTicketAndEvent(oldID, moved, comments, model.Event{
+	_, err = h.index.MoveTicketAndEvent(oldID, moved, comments, model.Event{
 		Type:      "ticket.moved",
 		Project:   moved.Project,
 		TicketID:  moved.ID,
@@ -2499,7 +2552,6 @@ func (h *Hub) moveTicket(id string, in MoveTicketInput, allow func(model.Ticket,
 	if err != nil {
 		return "", model.Ticket{}, fmt.Errorf("index moved ticket after disk write (run reindex): %w", err)
 	}
-	h.bus.TryPub(ev, eventTopic)
 	return oldID, moved, nil
 }
 
@@ -2553,12 +2605,12 @@ func (h *Hub) NotifyExternalChange() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	h.bus.TryPub(model.Event{
+	h.publish(model.Event{
 		Epoch:     epoch,
 		Type:      "store.reindexed",
 		Timestamp: time.Now().UTC(),
 		Payload:   map[string]any{"tickets": count},
-	}, eventTopic)
+	})
 	return count, nil
 }
 
@@ -2573,50 +2625,106 @@ type Subscription struct {
 }
 
 // Subscribe performs gapless catch-up: subscribes to pub/sub first, then queries SQLite events.
+// Live delivers events one at a time; a published group (such as a composite update's
+// batch) arrives as consecutive events in seq order.
 func (h *Hub) Subscribe(ctx context.Context, f index.EventFilter, sinceEpoch string, sinceSeq int64, hasSince bool) (*Subscription, error) {
+	gs, err := h.SubscribeGroups(ctx, f, sinceEpoch, sinceSeq, hasSince)
+	if err != nil {
+		return nil, err
+	}
+	outCh := make(chan model.Event, 64)
+	stop := make(chan struct{})
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			close(stop)
+			gs.Cancel()
+		})
+	}
+	go func() {
+		defer close(outCh)
+		for g := range gs.Live {
+			for _, ev := range g {
+				select {
+				case outCh <- ev:
+				case <-ctx.Done():
+					return
+				case <-stop:
+					return
+				}
+			}
+		}
+	}()
+	return &Subscription{
+		Replay:         gs.Replay,
+		ResyncRequired: gs.ResyncRequired,
+		Epoch:          gs.Epoch,
+		HeadSeq:        gs.HeadSeq,
+		Live:           outCh,
+		Cancel:         cancel,
+	}, nil
+}
+
+// GroupSubscription is a Subscription whose live channel carries published groups:
+// every ordinary event is a one-event group, and a composite update's batch is one
+// group. Empty groups (every event filtered out) are never sent.
+type GroupSubscription struct {
+	Replay         []model.Event
+	ResyncRequired bool
+	Epoch          string
+	HeadSeq        int64
+	Live           <-chan []model.Event
+	Cancel         func()
+}
+
+// SubscribeGroups is Subscribe for writers that need to see batch boundaries. It
+// reads the epoch, head seq, and replay under one hold of the index event lock.
+func (h *Hub) SubscribeGroups(ctx context.Context, f index.EventFilter, sinceEpoch string, sinceSeq int64, hasSince bool) (*GroupSubscription, error) {
 	if len(f.ForProjects) > 0 {
 		if subTopics, err := h.index.SubscribedTopics(f.ForProjects); err == nil && len(subTopics) > 0 {
 			f.ForTopics = dedupeStrings(append(f.ForTopics, subTopics...))
 		}
 	}
 	rawCh := h.bus.Sub(eventTopic)
-	outCh := make(chan model.Event, 64)
-
-	curEpoch := h.index.Epoch()
-	headSeq, err := h.index.HeadSeq()
-	if err != nil {
-		h.bus.Unsub(rawCh, eventTopic)
-		return nil, err
-	}
+	outCh := make(chan []model.Event, 64)
 
 	var replay []model.Event
 	resyncRequired := false
 	maxReplayedSeq := sinceSeq
 
-	if hasSince {
-		if sinceEpoch != "" && sinceEpoch != curEpoch {
+	snap, err := h.index.ReadEventSnapshot(func(snap index.EventSnapshot, eventsSince func(int64, index.EventFilter) ([]model.Event, error)) error {
+		if !hasSince {
+			return nil
+		}
+		if sinceEpoch != "" && sinceEpoch != snap.Epoch {
 			resyncRequired = true
-			maxReplayedSeq = headSeq
-		} else {
-			if sinceEpoch == "" && sinceSeq > headSeq {
-				// Bare cursor beyond the current head: the hub was rebuilt/restarted into a
-				// new epoch, so replay from 0 instead of silently dropping events 1..sinceSeq.
-				resyncRequired = true
-				sinceSeq = 0
-				maxReplayedSeq = 0
-			}
-			replay, err = h.index.EventsSince(sinceSeq, f)
-			if err != nil {
-				h.bus.Unsub(rawCh, eventTopic)
-				return nil, err
-			}
-			for _, ev := range replay {
-				if ev.Seq > maxReplayedSeq {
-					maxReplayedSeq = ev.Seq
-				}
+			maxReplayedSeq = snap.HeadSeq
+			return nil
+		}
+		if sinceEpoch == "" && sinceSeq > snap.HeadSeq {
+			// Bare cursor beyond the current head: the hub was rebuilt/restarted into a
+			// new epoch, so replay from 0 instead of silently dropping events 1..sinceSeq.
+			resyncRequired = true
+			sinceSeq = 0
+			maxReplayedSeq = 0
+		}
+		var err error
+		replay, err = eventsSince(sinceSeq, f)
+		if err != nil {
+			return err
+		}
+		for _, ev := range replay {
+			if ev.Seq > maxReplayedSeq {
+				maxReplayedSeq = ev.Seq
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		h.bus.Unsub(rawCh, eventTopic)
+		return nil, err
 	}
+	curEpoch := snap.Epoch
 
 	done := make(chan struct{})
 	go func() {
@@ -2627,18 +2735,25 @@ func (h *Hub) Subscribe(ctx context.Context, f index.EventFilter, sinceEpoch str
 				return
 			case <-done:
 				return
-			case ev, ok := <-rawCh:
+			case group, ok := <-rawCh:
 				if !ok {
 					return
 				}
-				if hasSince && ev.Epoch == curEpoch && ev.Seq <= maxReplayedSeq {
-					continue
+				var kept []model.Event
+				for _, ev := range group {
+					if hasSince && ev.Epoch == curEpoch && ev.Seq <= maxReplayedSeq {
+						continue
+					}
+					if !f.Matches(ev) {
+						continue
+					}
+					kept = append(kept, ev)
 				}
-				if !f.Matches(ev) {
+				if len(kept) == 0 {
 					continue
 				}
 				select {
-				case outCh <- ev:
+				case outCh <- kept:
 				case <-ctx.Done():
 					return
 				case <-done:
@@ -2661,11 +2776,11 @@ func (h *Hub) Subscribe(ctx context.Context, f index.EventFilter, sinceEpoch str
 		})
 	}
 
-	return &Subscription{
+	return &GroupSubscription{
 		Replay:         replay,
 		ResyncRequired: resyncRequired,
 		Epoch:          curEpoch,
-		HeadSeq:        headSeq,
+		HeadSeq:        snap.HeadSeq,
 		Live:           outCh,
 		Cancel:         cancel,
 	}, nil
@@ -2817,7 +2932,7 @@ func (h *Hub) UpstreamTicket(ctx context.Context, ticketID string, in UpstreamTi
 		return model.Ticket{}, model.Comment{}, err
 	}
 
-	ev, err := h.index.AddCommentAndEvent(updated, auditComment, model.Event{
+	_, err = h.index.AddCommentAndEvent(updated, auditComment, model.Event{
 		Type:      "ticket.upstreamed",
 		Project:   updated.Project,
 		TicketID:  updated.ID,
@@ -2839,11 +2954,10 @@ func (h *Hub) UpstreamTicket(ctx context.Context, ticketID string, in UpstreamTi
 	if err != nil {
 		return updated, auditComment, fmt.Errorf("index upstreamed ticket after disk write (run reindex): %w", err)
 	}
-	h.bus.TryPub(ev, eventTopic)
 	if updated.Status != oldStatus {
 		payload := map[string]any{"from": oldStatus, "to": updated.Status}
 		h.enrichStatusChangePayload(payload, updated, oldStatus, oldReq)
-		sev, serr := h.index.AppendEvent(model.Event{
+		_, _ = h.index.AppendEvent(model.Event{
 			Type:           "ticket.status_changed",
 			Project:        updated.Project,
 			TicketID:       updated.ID,
@@ -2856,9 +2970,6 @@ func (h *Hub) UpstreamTicket(ctx context.Context, ticketID string, in UpstreamTi
 			Topics:         updated.Topics,
 			Payload:        payload,
 		})
-		if serr == nil {
-			h.bus.TryPub(sev, eventTopic)
-		}
 		h.notifyDependentsFulfillmentChanged(updated, model.StatusFulfillment(oldStatus, oldReq), model.DependencyFulfillment(updated), approvedBy)
 	}
 	return updated, auditComment, nil

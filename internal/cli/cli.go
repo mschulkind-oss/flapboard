@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -2960,15 +2961,33 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(commentText) != "" {
-		var commentOut map[string]any
-		if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/comments", map[string]any{"body": commentText}, "", &commentOut); err != nil {
+	var out map[string]any
+	composite := len(payload) > 0 && strings.TrimSpace(commentText) != ""
+	if composite {
+		// One request, so the hub writes the comment and the update as one batch and
+		// watchers wake once.
+		changes := maps.Clone(payload)
+		changes["comment"] = commentText
+		err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/changes", changes, "", &out)
+		var se *httpStatusError
+		if errors.As(err, &se) && se.statusCode == http.StatusNotFound && se.code == "" {
+			// The hub predates the route and wrote nothing: use the two-request path.
+			_, _ = fmt.Fprintln(stderr, "note: the hub does not support composite updates; posting the comment and the update separately (watchers get two events)")
+			composite = false
+		} else if err != nil {
 			return err
 		}
 	}
-	var out map[string]any
-	if err := c.doJSON(http.MethodPatch, "/v1/tickets/"+url.PathEscape(id), payload, "", &out); err != nil {
-		return err
+	if !composite {
+		if strings.TrimSpace(commentText) != "" {
+			var commentOut map[string]any
+			if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/comments", map[string]any{"body": commentText}, "", &commentOut); err != nil {
+				return err
+			}
+		}
+		if err := c.doJSON(http.MethodPatch, "/v1/tickets/"+url.PathEscape(id), payload, "", &out); err != nil {
+			return err
+		}
 	}
 	if !*asJSON && strings.TrimSpace(*slug) != "" {
 		if returnedSlug, _ := out["slug"].(string); returnedSlug != "" {
@@ -4220,6 +4239,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 	backoff := initialBackoff
 	lastCursor := strings.TrimSpace(cfg.since)
 	printed := false
+	var openBatch watchBatch
 	httpClient := newWatchHTTPClient()
 	readTimeout := cfg.idleTimeout
 	if readTimeout <= 0 {
@@ -4268,7 +4288,8 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 
 		// Forced attention catch-up on every initial connect AND reconnect (e.g. after hub restart),
 		// unless --skip-pending is set.
-		if len(cfg.forProjects) > 0 && !cfg.skipPending {
+		// A reconnect that finishes an open batch skips the attention catch-up.
+		if len(cfg.forProjects) > 0 && !cfg.skipPending && openBatch.open == "" {
 			aq := url.Values{}
 			for _, p := range cfg.forProjects {
 				aq.Add("for", p)
@@ -4484,7 +4505,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			continue
 		}
 
-		gotEvent, werr := consumeSSEStreamRender(wd.reader(resp.Body), watchRender{asJSON: cfg.asJSON, actionable: cfg.actionable, compact: cfg.compact}, cfg.once, excluded, &lastCursor, &printed, stdout, cursorObserver)
+		gotEvent, werr := consumeSSEStreamBatch(wd.reader(resp.Body), watchRender{asJSON: cfg.asJSON, actionable: cfg.actionable, compact: cfg.compact}, cfg.once, excluded, &lastCursor, &printed, stdout, cursorObserver, &openBatch)
 		wd.stop()
 		if werr != nil {
 			return werr
@@ -4493,7 +4514,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			_, _ = fmt.Fprintf(cfg.stderr, "flapboard watch: no data from hub for %s (stream presumed dead); reconnecting from cursor %q\n", readTimeout, lastCursor)
 		}
 		_ = resp.Body.Close()
-		if cfg.once && printed {
+		if cfg.once && printed && openBatch.open == "" {
 			return nil
 		}
 		if gotEvent {
@@ -4585,6 +4606,27 @@ func consumeSSEStream(body io.Reader, asJSON, once bool, excludedActors map[stri
 }
 
 func consumeSSEStreamRender(body io.Reader, r watchRender, once bool, excludedActors map[string]struct{}, lastCursor *string, printed *bool, stdout io.Writer, onCursor func(epoch string, seq int64) error) (bool, error) {
+	return consumeSSEStreamBatch(body, r, once, excludedActors, lastCursor, printed, stdout, onCursor, &watchBatch{})
+}
+
+// watchBatch tracks the batch a `watch --once` run holds open: the payload.batch.id
+// of a printed event that carried batch_more, or "" when none is open. While a batch
+// is open the run keeps reading, across reconnects, until a frame closes it.
+type watchBatch struct {
+	open string
+}
+
+// sseBatchFields reads the additive batch markers from an event frame.
+type sseBatchFields struct {
+	BatchMore bool `json:"batch_more"`
+	Payload   struct {
+		Batch struct {
+			ID string `json:"id"`
+		} `json:"batch"`
+	} `json:"payload"`
+}
+
+func consumeSSEStreamBatch(body io.Reader, r watchRender, once bool, excludedActors map[string]struct{}, lastCursor *string, printed *bool, stdout io.Writer, onCursor func(epoch string, seq int64) error, batch *watchBatch) (bool, error) {
 	asJSON := r.asJSON
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -4593,6 +4635,11 @@ func consumeSSEStreamRender(body io.Reader, r watchRender, once bool, excludedAc
 	for sc.Scan() {
 		line := sc.Text()
 		if strings.HasPrefix(line, ":") {
+			// A comment (keepalive, or the end of a replay) closes an open batch.
+			if once && batch.open != "" {
+				batch.open = ""
+				return gotEvent, nil
+			}
 			continue
 		}
 		if strings.HasPrefix(line, "id:") {
@@ -4609,6 +4656,26 @@ func consumeSSEStreamRender(body io.Reader, r watchRender, once bool, excludedAc
 		}
 		if line == "" && dataLine != "" {
 			gotEvent = true
+			var marks sseBatchFields
+			if eventName != "resync_required" {
+				_ = json.Unmarshal([]byte(dataLine), &marks)
+			}
+			inOpenBatch := false
+			if once && batch.open != "" && eventName != "resync_required" {
+				if marks.Payload.Batch.ID != batch.open {
+					// Not part of this wake: exit without printing it or moving the cursor
+					// past it, so the next run receives it as its own wake.
+					batch.open = ""
+					return gotEvent, nil
+				}
+				inOpenBatch = true
+				if !marks.BatchMore {
+					batch.open = ""
+				}
+			}
+			if eventName == "resync_required" {
+				batch.open = ""
+			}
 			if eventID != "" {
 				*lastCursor = eventID
 			}
@@ -4647,6 +4714,9 @@ func consumeSSEStreamRender(body io.Reader, r watchRender, once bool, excludedAc
 						eventID = ""
 						eventName = ""
 						dataLine = ""
+						if inOpenBatch && batch.open == "" {
+							return gotEvent, nil
+						}
 						continue
 					}
 				}
@@ -4660,6 +4730,9 @@ func consumeSSEStreamRender(body io.Reader, r watchRender, once bool, excludedAc
 					eventID = ""
 					eventName = ""
 					dataLine = ""
+					if inOpenBatch && batch.open == "" {
+						return gotEvent, nil
+					}
 					continue
 				}
 				var werr error
@@ -4684,10 +4757,14 @@ func consumeSSEStreamRender(body io.Reader, r watchRender, once bool, excludedAc
 				}
 			}
 			*printed = true
+			if once && !inOpenBatch && eventName != "resync_required" && marks.BatchMore && marks.Payload.Batch.ID != "" {
+				// The rest of this batch follows: keep reading so it joins this wake.
+				batch.open = marks.Payload.Batch.ID
+			}
 			eventID = ""
 			eventName = ""
 			dataLine = ""
-			if once {
+			if once && batch.open == "" {
 				return gotEvent, nil
 			}
 		}
