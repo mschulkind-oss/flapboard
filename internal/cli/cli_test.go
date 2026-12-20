@@ -2647,6 +2647,36 @@ func TestCLISeedDemo(t *testing.T) {
 	}
 }
 
+func TestCLISeedDemoProfileAndAt(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, ".dev-store", "config.yaml")
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"seed-demo", "--config", cfgPath, "--profile", "bogus"}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("unknown --profile accepted: out=%s", out.String())
+	} else if !strings.Contains(errBuf.String(), "unknown --profile") {
+		t.Fatalf("unknown --profile error = %q", errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"seed-demo", "--config", cfgPath, "--at", "not-a-time"}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("invalid --at accepted: out=%s", out.String())
+	} else if !strings.Contains(errBuf.String(), "invalid --at") {
+		t.Fatalf("invalid --at error = %q", errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code := Run([]string{"seed-demo", "--config", cfgPath, "--init-if-missing", "--profile", "stress", "--at", "2026-12-20T12:00:00Z"}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("seed-demo stress failed (%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Seeded demo dataset") || !strings.Contains(out.String(), "41 projects") {
+		t.Fatalf("unexpected stress seed output: %q", out.String())
+	}
+}
+
 // waitForStoreReindex waits on watcher notifications, not elapsed time.
 func waitForStoreReindex(ctx context.Context, events <-chan model.Event, ready func() error) error {
 	var lastState error

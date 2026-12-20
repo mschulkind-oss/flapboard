@@ -1069,8 +1069,23 @@ func cmdSeedDemo(args []string, stdout, stderr io.Writer) error {
 	storeDirOverride := fs.String("store-dir", "", "override canonical store directory")
 	dbPathOverride := fs.String("db-path", "", "override ephemeral SQLite DB path")
 	initIfMissing := fs.Bool("init-if-missing", false, "initialize config and dev store if config file does not exist")
+	profile := fs.String("profile", "demo", "demo dataset profile: demo or stress")
+	atFlag := fs.String("at", "", "reference time for seeded timestamps (RFC 3339); default is now")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	switch *profile {
+	case "demo", "stress":
+	default:
+		return fmt.Errorf("seed-demo: unknown --profile %q (want demo or stress)", *profile)
+	}
+	var seedAt *time.Time
+	if *atFlag != "" {
+		parsed, err := time.Parse(time.RFC3339, *atFlag)
+		if err != nil {
+			return fmt.Errorf("seed-demo: invalid --at %q: %w", *atFlag, err)
+		}
+		seedAt = &parsed
 	}
 
 	resolvedCfg := *cfgPath
@@ -1129,8 +1144,19 @@ func cmdSeedDemo(args []string, stdout, stderr io.Writer) error {
 	}
 	defer func() { _ = h.Close() }()
 
-	if err := demo.Seed(h); err != nil {
-		return err
+	var seedErr error
+	switch {
+	case *profile == "stress" && seedAt != nil:
+		seedErr = demo.SeedStressAt(h, *seedAt)
+	case *profile == "stress":
+		seedErr = demo.SeedStress(h)
+	case seedAt != nil:
+		seedErr = demo.SeedAt(h, *seedAt)
+	default:
+		seedErr = demo.Seed(h)
+	}
+	if seedErr != nil {
+		return seedErr
 	}
 
 	projects, err := st.ListProjects()
