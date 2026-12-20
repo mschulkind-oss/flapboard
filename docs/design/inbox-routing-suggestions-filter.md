@@ -1,6 +1,6 @@
 ---
 status: accepted
-stage: DECIDED
+stage: BUILT
 ---
 
 # Inbox Routing Suggestions Come Only from Projects the Sender May File Into
