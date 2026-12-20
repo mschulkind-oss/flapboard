@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { AppShell } from './AppShell'
-import { THEME_STORAGE_KEY, filterNavLines } from './AppShell'
+import { MemoryRouter } from 'react-router-dom'
+import { AppShell, THEME_STORAGE_KEY, filterNavLines, isCurrentDestination } from './AppShell'
+import type { SidebarData } from '../pages/uiTypes'
 import { CmdCopy, HonestValue, BarInline, ReplyPill } from './Primitives'
 import { DenseTable, type DenseColumn } from './DenseTable'
 import { StateCluster } from './StateCluster'
@@ -152,6 +153,13 @@ describe('AppShell', () => {
     { label: 'Sidings', href: '/sidings' },
     { label: 'Surveys', href: '/surveys' },
   ]
+  const shell = (props: Partial<Parameters<typeof AppShell>[0]> = {}, path = '/') => (
+    <MemoryRouter initialEntries={[path]}>
+      <AppShell lines={lines} {...props}>
+        <p>body</p>
+      </AppShell>
+    </MemoryRouter>
+  )
 
   beforeEach(() => {
     window.localStorage.clear()
@@ -165,57 +173,131 @@ describe('AppShell', () => {
   })
 
   it('filters sidebar lines as the operator types', () => {
-    render(
-      <AppShell lines={lines}>
-        <p>body</p>
-      </AppShell>,
-    )
+    render(shell())
     fireEvent.change(screen.getByLabelText('Filter lines'), { target: { value: 'surv' } })
     expect(screen.getByRole('link', { name: 'Surveys' })).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Sidings' })).toBeNull()
   })
 
-  it('defaults to dark and persists the toggled theme on the shell only', () => {
-    const { container } = render(
-      <AppShell lines={lines}>
-        <p>body</p>
-      </AppShell>,
+  it('renders router links and marks only the current destination aria-current', () => {
+    render(shell({}, '/sidings'))
+    expect(screen.getByRole('link', { name: 'Sidings' })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('link', { name: 'Surveys' })).not.toHaveAttribute('aria-current')
+    expect(screen.getByRole('link', { name: 'Concourse board' })).not.toHaveAttribute(
+      'aria-current',
     )
-    const shell = container.querySelector('.ds-shell') as HTMLElement
-    expect(shell.getAttribute('data-theme')).toBe('dark')
-    fireEvent.click(screen.getByRole('button', { name: 'Light theme' }))
-    expect(shell.getAttribute('data-theme')).toBe('light')
+  })
+
+  it('defaults to auto (dark without a color-scheme query) and persists the chosen preference', () => {
+    const { container } = render(shell())
+    const root = container.querySelector('.ds-shell') as HTMLElement
+    expect(root.getAttribute('data-theme')).toBe('dark')
+    expect(screen.getByRole('button', { name: 'Auto' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: 'Light' }))
+    expect(root.getAttribute('data-theme')).toBe('light')
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light')
     // The shell must never write the document root (would leak into other stories/pages).
     expect(document.documentElement.getAttribute('data-theme')).toBeNull()
   })
 
-  it('restores a persisted light theme on mount', () => {
-    window.localStorage.setItem(THEME_STORAGE_KEY, 'light')
-    const { container } = render(
-      <AppShell lines={lines}>
-        <p>body</p>
-      </AppShell>,
-    )
-    expect(screen.getByRole('button', { name: 'Dark theme' })).toBeInTheDocument()
+  it('reads the legacy flapboard.theme key when flapboard-theme is unset', () => {
+    window.localStorage.setItem('flapboard.theme', 'light')
+    const { container } = render(shell())
     expect((container.querySelector('.ds-shell') as HTMLElement).getAttribute('data-theme')).toBe(
       'light',
     )
+    expect(screen.getByRole('button', { name: 'Light' })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('prefers flapboard-theme over the legacy key', () => {
+    window.localStorage.setItem('flapboard.theme', 'light')
+    window.localStorage.setItem(THEME_STORAGE_KEY, 'dark')
+    const { container } = render(shell())
+    expect((container.querySelector('.ds-shell') as HTMLElement).getAttribute('data-theme')).toBe(
+      'dark',
+    )
+  })
+
+  it('follows prefers-color-scheme only in auto mode', () => {
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn((query: string) => ({
+        matches: query.includes('light'),
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    )
+    try {
+      const { container } = render(shell())
+      const root = () => container.querySelector('.ds-shell') as HTMLElement
+      expect(root().getAttribute('data-theme')).toBe('light')
+      fireEvent.click(screen.getByRole('button', { name: 'Dark' }))
+      expect(root().getAttribute('data-theme')).toBe('dark')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('renders live project and Outbox counts from the sidebar data', () => {
+    const sidebar: SidebarData = {
+      OutboxCount: 7,
+      ActiveSurveyCount: 2,
+      TopProjects: [{ Slug: 'alpha', DisplayName: 'Alpha', OpenCount: 3, TotalCount: 9 }],
+      OtherProjects: [{ Slug: 'beta', OpenCount: 0, TotalCount: 1 }],
+    }
+    const routed = [
+      { label: 'Outbox', href: '/outbox' },
+      { label: 'Surveys', href: '/surveys' },
+    ]
+    render(shell({ lines: routed, sidebar }))
+    expect(screen.getByRole('link', { name: 'Outbox' }).parentElement).toHaveTextContent('7')
+    expect(screen.getByRole('link', { name: 'Surveys' }).parentElement).toHaveTextContent('2')
+    expect(screen.getByRole('link', { name: 'Alpha' })).toHaveTextContent('Alpha')
+    expect(screen.getByText('3/9')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'beta' })).toBeInTheDocument()
+  })
+
+  it('shows the honest "no data" mark when a count read failed', () => {
+    render(
+      shell({
+        lines: [{ label: 'Outbox', href: '/outbox' }],
+        sidebar: {
+          OutboxUnavailable: true,
+          OpenUnavailable: true,
+          InboxItem: { Slug: 'inbox', DisplayName: 'Inbox', OpenCount: 4, TotalCount: 9 },
+          TopProjects: [{ Slug: 'alpha', DisplayName: 'Alpha', OpenCount: 2, TotalCount: 7 }],
+        },
+      }),
+    )
+    expect(screen.getByRole('link', { name: 'Outbox' }).parentElement).toHaveTextContent('—')
+    expect(screen.getByRole('link', { name: 'Inbox' }).parentElement).toHaveTextContent('—')
+    expect(screen.getByRole('link', { name: 'Alpha' }).parentElement).toHaveTextContent('—')
+    expect(screen.getByRole('link', { name: 'Alpha' }).parentElement).not.toHaveTextContent('2/7')
   })
 
   it('follows an explicit initialTheme (Storybook toolbar) when it changes', () => {
-    const { container, rerender } = render(
-      <AppShell lines={lines} initialTheme="dark">
-        <p>body</p>
-      </AppShell>,
-    )
-    const shell = () => container.querySelector('.ds-shell') as HTMLElement
-    expect(shell().getAttribute('data-theme')).toBe('dark')
+    const { container, rerender } = render(shell({ initialTheme: 'dark' }))
+    const root = () => container.querySelector('.ds-shell') as HTMLElement
+    expect(root().getAttribute('data-theme')).toBe('dark')
     rerender(
-      <AppShell lines={lines} initialTheme="light">
-        <p>body</p>
-      </AppShell>,
+      <MemoryRouter>
+        <AppShell lines={lines} initialTheme="light">
+          <p>body</p>
+        </AppShell>
+      </MemoryRouter>,
     )
-    expect(shell().getAttribute('data-theme')).toBe('light')
+    expect(root().getAttribute('data-theme')).toBe('light')
+  })
+
+  it('isCurrentDestination treats a project line as current only for that project', () => {
+    expect(
+      isCurrentDestination('/?project=alpha', { pathname: '/', search: '?project=alpha' }),
+    ).toBe(true)
+    expect(
+      isCurrentDestination('/?project=beta', { pathname: '/', search: '?project=alpha' }),
+    ).toBe(false)
+    expect(isCurrentDestination('/', { pathname: '/', search: '?project=alpha' })).toBe(false)
+    expect(isCurrentDestination('/external', { pathname: '/sidings', search: '' })).toBe(true)
   })
 })

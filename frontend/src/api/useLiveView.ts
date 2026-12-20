@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { useEventStream, type LiveStatus } from './sse'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { SidebarContext } from '../design-system/SidebarContext'
+import type { SidebarData } from '../pages/uiTypes'
+import { useRouteEvents } from './liveEvents'
+import type { LiveStatus } from './sseProtocol'
 
 export interface LiveViewState<T> {
   data: T | null
@@ -21,7 +24,9 @@ interface Run {
 
 /**
  * Load a JSON view model, reload it whenever /v1/events delivers a message or the stream
- * reconnects, and expose the LIVE/RECONNECTING status. `load` must be stable per query.
+ * reconnects, and expose the LIVE/RECONNECTING status. Under a LiveEventsProvider the events come
+ * from the router-root stream; otherwise the hook opens its own connection. The view's Sidebar,
+ * when present, is published to the shell. `load` must be stable per query.
  *
  * Loads are single-flight: a refresh never aborts an in-flight request. Refreshes that arrive
  * while one is running collapse into a single follow-up load that starts once it settles, so
@@ -105,11 +110,19 @@ export function useLiveView<T>(
     [],
   )
 
-  const live = useEventStream({
+  // Join the router-root stream when mounted under it; otherwise this hook's own connection.
+  const live = useRouteEvents({
     onEvent: bump,
     onReconnect: bump,
     eventSourceFactory: opts.eventSourceFactory,
   })
+
+  // Publish the view's sidebar counts so the shell on every route stays current.
+  const publish = useContext(SidebarContext)?.publish
+  useEffect(() => {
+    const sidebar = (data as { Sidebar?: SidebarData } | null)?.Sidebar
+    if (sidebar && publish) publish(sidebar)
+  }, [data, publish])
 
   const reload = useCallback(() => setTick((n) => n + 1), [])
   return { data, error, loading, live, reload }

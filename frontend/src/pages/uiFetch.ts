@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useLiveView } from '../api/useLiveView'
 
 /** Error raised for a non-2xx response from the Flapboard JSON API. */
 export class UIError extends Error {
@@ -62,31 +62,14 @@ export interface UIViewState<T> {
   reload: () => void
 }
 
-/** Load a /v1/ui/* view model. The path may change; reload refetches the current one. */
+/**
+ * Load a /v1/ui/* view model. The path may change; reload refetches the current one. The view
+ * reloads on router-root /v1/events and publishes its Sidebar, exactly like useLiveView.
+ */
 export function useUIView<T>(path: string): UIViewState<T> {
-  const [data, setData] = useState<T | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [tick, setTick] = useState(0)
-
-  useEffect(() => {
-    const ctrl = new AbortController()
-    setLoading(true)
-    getUIView<T>(path, ctrl.signal)
-      .then((v) => {
-        setData(v)
-        setError(null)
-      })
-      .catch((e: unknown) => {
-        if (ctrl.signal.aborted) return
-        setError(e instanceof Error ? e.message : 'request failed')
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setLoading(false)
-      })
-    return () => ctrl.abort()
-  }, [path, tick])
-
-  const reload = useCallback(() => setTick((t) => t + 1), [])
+  const { data, error, loading, reload } = useLiveView<T>(
+    (signal) => getUIView<T>(path, signal),
+    [path],
+  )
   return { data, error, loading, reload }
 }

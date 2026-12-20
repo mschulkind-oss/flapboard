@@ -26,6 +26,8 @@ export interface EventStreamOptions {
   storage?: SharedStreamOptions['storage']
   /** Shared mode only: injectable clock for lease expiry in tests. */
   now?: SharedStreamOptions['now']
+  /** Set false to skip connecting entirely (a consumer that joins a router-root stream instead). */
+  enabled?: boolean
 }
 
 /**
@@ -37,8 +39,10 @@ export function useEventStream(opts: EventStreamOptions): LiveStatus {
   const [status, setStatus] = useState<LiveStatus>('CONNECTING')
   const optsRef = useRef(opts)
   optsRef.current = opts
+  const enabled = opts.enabled ?? true
 
   useEffect(() => {
+    if (!enabled) return
     const o = optsRef.current
     if (o.shared) {
       return subscribeSharedStream(
@@ -108,7 +112,7 @@ export function useEventStream(opts: EventStreamOptions): LiveStatus {
       if (timer) clearTimeout(timer)
       source?.close()
     }
-  }, [])
+  }, [enabled])
 
   return status
 }

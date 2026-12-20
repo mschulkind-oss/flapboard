@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import App from './App'
@@ -126,5 +126,137 @@ describe('loading states', () => {
     await waitFor(() => expect(container.querySelector('[aria-busy="true"]')).toBeNull())
     expect(container.querySelector('.ds-shell[data-theme]')).not.toBeNull()
     expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+})
+
+describe('router-root live stream', () => {
+  interface FakeSource {
+    url: string
+    onmessage: ((ev: MessageEvent) => void) | null
+    close: () => void
+  }
+  let sources: FakeSource[]
+
+  let closeCalls = 0
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    sources = []
+    closeCalls = 0
+    vi.stubGlobal(
+      'EventSource',
+      class {
+        url: string
+        onmessage: ((ev: MessageEvent) => void) | null = null
+        onopen: (() => void) | null = null
+        onerror: (() => void) | null = null
+        constructor(url: string) {
+          this.url = url
+          sources.push(this)
+        }
+        close() {
+          closeCalls += 1
+        }
+        addEventListener() {}
+        removeEventListener() {}
+      },
+    )
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('keeps one /v1/events connection from Concourse to Surveys without closing and refreshes counts on events', async () => {
+    let outboxPending = 2
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith('/v1/ui/board'))
+        return new Response(
+          JSON.stringify({
+            ...BOARD_VIEW,
+            OutboxCount: outboxPending,
+            Sidebar: { OutboxCount: outboxPending },
+          }),
+          { status: 200 },
+        )
+      if (url.startsWith('/v1/ui/surveys'))
+        return new Response(
+          JSON.stringify({ ...surveysPopulated, Sidebar: { OutboxCount: outboxPending } }),
+          {
+            status: 200,
+          },
+        )
+      return new Response('{}', { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <App />
+      </MemoryRouter>,
+    )
+    const outboxCount = () => screen.getByRole('link', { name: 'Outbox' }).parentElement
+    await waitFor(() => expect(outboxCount()).toHaveTextContent('2'))
+
+    fireEvent.click(screen.getByRole('link', { name: 'Surveys' }))
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([u]) => String(u).startsWith('/v1/ui/surveys'))).toBe(true),
+    )
+    expect(screen.getByRole('link', { name: 'Surveys' })).toHaveAttribute('aria-current', 'page')
+
+    // Navigation keeps the one router-root connection; original EventSource.close() was never called.
+    expect(sources).toHaveLength(1)
+    expect(sources[0]?.url).toBe('/v1/events')
+    expect(closeCalls).toBe(0)
+
+    outboxPending = 5
+    act(() => {
+      sources[0]?.onmessage?.({ data: JSON.stringify({ type: 'ticket.updated' }) } as MessageEvent)
+    })
+    await waitFor(() => expect(outboxCount()).toHaveTextContent('5'))
+    expect(sources).toHaveLength(1)
+    expect(closeCalls).toBe(0)
+  })
+
+  it('keeps one /v1/events connection across sidebar navigation and refreshes counts on events', async () => {
+    let outboxPending = 1
+    const sidebar = () => ({ ...outboxPopulated, Sidebar: { OutboxCount: outboxPending } })
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith('/v1/ui/outbox'))
+        return new Response(JSON.stringify(sidebar()), { status: 200 })
+      if (url.startsWith('/v1/ui/surveys'))
+        return new Response(
+          JSON.stringify({ ...surveysPopulated, Sidebar: { OutboxCount: outboxPending } }),
+          {
+            status: 200,
+          },
+        )
+      return new Response('{}', { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(
+      <MemoryRouter initialEntries={['/outbox']}>
+        <App />
+      </MemoryRouter>,
+    )
+    const outboxCount = () => screen.getByRole('link', { name: 'Outbox' }).parentElement
+    await waitFor(() => expect(outboxCount()).toHaveTextContent('1'))
+
+    fireEvent.click(screen.getByRole('link', { name: 'Surveys' }))
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([u]) => String(u).startsWith('/v1/ui/surveys'))).toBe(true),
+    )
+    expect(screen.getByRole('link', { name: 'Surveys' })).toHaveAttribute('aria-current', 'page')
+
+    // Navigation keeps the one router-root connection; no per-route source was opened.
+    expect(sources).toHaveLength(1)
+    expect(sources[0]?.url).toBe('/v1/events')
+
+    outboxPending = 5
+    act(() => {
+      sources[0]?.onmessage?.({ data: JSON.stringify({ type: 'ticket.updated' }) } as MessageEvent)
+    })
+    await waitFor(() => expect(outboxCount()).toHaveTextContent('5'))
+    expect(sources).toHaveLength(1)
   })
 })

@@ -238,3 +238,40 @@ export interface FeedbackView {
   Kinds: string[] | null
   ReadOnly: boolean
 }
+
+/** One project line in the sidebar (web.ProjectNavItem; counts are filed-for and filed-by). */
+export interface ProjectNavItem {
+  Slug: string
+  DisplayName?: string
+  OpenCount: number
+  TotalCount: number
+  OutgoingOpenCount?: number
+  OutgoingTotalCount?: number
+}
+
+/**
+ * The sidebar every /v1/ui/* view model carries (web.SidebarData). Fields are optional because
+ * the rail renders only what a payload provides; an `…Unavailable` flag means "no data", not 0.
+ */
+export interface SidebarData {
+  InboxItem?: ProjectNavItem | null
+  AdoptedProjects?: ProjectNavItem[] | null
+  TopProjects?: ProjectNavItem[] | null
+  OtherProjects?: ProjectNavItem[] | null
+  AllOpenCount?: number
+  AllTotalCount?: number
+  OpenUnavailable?: boolean
+  ActiveSurveyCount?: number
+  ActiveSurveyUnavailable?: boolean
+  OutboxCount?: number
+  OutboxUnavailable?: boolean
+  RoadmapCount?: number
+  RoadmapUnavailable?: boolean
+  SurveysActive?: boolean
+  OutboxActive?: boolean
+  RoadmapActive?: boolean
+  SelectedProj?: string
+  VantageActive?: boolean
+  HumanAuthenticated?: boolean
+  HumanAuthOrigin?: string
+}
