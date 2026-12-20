@@ -299,6 +299,7 @@ func buildTicketGraph(gate *readGate, rawID, direction string, limit int, cursor
 			Title:              t.Title,
 			Kind:               t.Kind,
 			Status:             t.Status,
+			DuplicateOf:        t.DuplicateOf,
 			Fulfillment:        model.DependencyFulfillment(t),
 			UpstreamCount:      upC,
 			DownstreamCount:    downC,

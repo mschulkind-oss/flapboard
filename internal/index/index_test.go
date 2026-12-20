@@ -600,8 +600,8 @@ func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "22" {
-		t.Fatalf("schema_version = %q err=%v, want 22", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "23" {
+		t.Fatalf("schema_version = %q err=%v, want 23", ver, err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	tk := model.Ticket{
@@ -2077,8 +2077,8 @@ func TestSchemaVersion18SnapshotsAndRoadmapQueueExclusion(t *testing.T) {
 	defer func() { _ = idx.Close() }()
 
 	var ver string
-	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "22" {
-		t.Fatalf("schema_version = %q err=%v, want 22", ver, err)
+	if err := idx.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&ver); err != nil || ver != "23" {
+		t.Fatalf("schema_version = %q err=%v, want 23", ver, err)
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)

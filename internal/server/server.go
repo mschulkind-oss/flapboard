@@ -302,6 +302,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/attention", s.requireAuth(http.HandlerFunc(s.handleAttention)))
 	s.mux.Handle("POST /v1/tickets/{id}/ack", s.requireAuth(http.HandlerFunc(s.handleAckTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
+	s.mux.Handle("POST /v1/tickets/{id}/merge", s.requireAuth(http.HandlerFunc(s.handleMergeTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
 	s.mux.Handle("POST /v1/tickets/{id}/changes", s.requireAuth(http.HandlerFunc(s.handleTicketChanges)))
 	s.mux.Handle("POST /v1/requests", s.requireAuth(http.HandlerFunc(s.handleCreateRequest)))
@@ -4608,6 +4609,9 @@ func ticketResponse(t model.Ticket) map[string]any {
 	}
 	if t.FollowUpOf != "" {
 		resp["follow_up_of"] = t.FollowUpOf
+	}
+	if t.DuplicateOf != "" {
+		resp["duplicate_of"] = t.DuplicateOf
 	}
 	if t.Draft {
 		resp["draft"] = true

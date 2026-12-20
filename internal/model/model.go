@@ -533,6 +533,7 @@ type Ticket struct {
 	Targets          []string             `yaml:"targets,omitempty" json:"targets,omitempty"`
 	ExcludedTargets  []string             `yaml:"excluded_targets,omitempty" json:"excluded_targets,omitempty"`
 	FollowUpOf       string               `yaml:"follow_up_of,omitempty" json:"follow_up_of,omitempty"`
+	DuplicateOf      string               `yaml:"duplicate_of,omitempty" json:"duplicate_of,omitempty"`
 	Draft            bool                 `yaml:"draft,omitempty" json:"draft,omitempty"`
 	SurveyPingedAt   *time.Time           `yaml:"survey_pinged_at,omitempty" json:"survey_pinged_at,omitempty"`
 	TargetPingedAt   map[string]time.Time `yaml:"target_pinged_at,omitempty" json:"target_pinged_at,omitempty"`
@@ -2487,6 +2488,7 @@ type GraphNode struct {
 	Title              string `json:"title"`
 	Kind               string `json:"kind"`
 	Status             string `json:"status"`
+	DuplicateOf        string `json:"duplicate_of,omitempty"`
 	Fulfillment        string `json:"fulfillment"`
 	Request            any    `json:"request,omitempty"`
 	UpstreamCount      int    `json:"upstream_count"`

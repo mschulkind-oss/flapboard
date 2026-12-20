@@ -128,6 +128,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdUpdate(rest, stdin, stdout, stderr)
 	case "move":
 		err = cmdMove(rest, stdout, stderr)
+	case "merge":
+		err = cmdMerge(rest, stdout, stderr)
 	case "attention":
 		err = cmdAttention(rest, stdout, stderr)
 	case "ack":
@@ -285,6 +287,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   search     Full-text search across tickets and comments (FTS5)
   update     Update ticket status, priority, severity, labels, or title
   move       Move a ticket to another adopted project
+  merge      Merge duplicate ticket(s) into a canonical target ticket
   attention  Show persistent unanswered tickets & replies waiting on your project(s) (--for)
   ack        Acknowledge one or more tickets' latest activity without posting a comment (--as)
   unwatch    Remove your project from a ticket's watchers and ack (alias: mute)
@@ -2537,6 +2540,9 @@ func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComment
 	}
 	_, _ = fmt.Fprintf(stdout, "Project:  %s\n", detail.Project)
 	_, _ = fmt.Fprintf(stdout, "Reporter: %s\n", detail.Reporter)
+	if detail.DuplicateOf != "" {
+		_, _ = fmt.Fprintf(stdout, "Duplicate: %s\n", detail.DuplicateOf)
+	}
 	if len(detail.Watchers) > 0 {
 		_, _ = fmt.Fprintf(stdout, "Watchers: %s\n", strings.Join(detail.Watchers, ", "))
 	}
@@ -2797,6 +2803,9 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 		if badge := compactProvenanceBadge(tk.Ticket); badge != "" {
 			title += " " + badge
 		}
+		if tk.DuplicateOf != "" {
+			title += " [duplicate of " + tk.DuplicateOf + "]"
+		}
 		if tk.Request != nil {
 			title += " [request: " + requestSummary(tk.Ticket) + "]"
 		}
@@ -2860,7 +2869,11 @@ func cmdSearch(args []string, stdout, stderr io.Writer) error {
 	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "TICKET\tSTATUS\tKIND\tTITLE\tSNIPPET")
 	for _, r := range resp.Results {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.DisplayID, r.Status, r.Kind, r.Title, strings.ReplaceAll(r.Snippet, "\n", " "))
+		title := r.Title
+		if r.DuplicateOf != "" {
+			title += " [duplicate of " + r.DuplicateOf + "]"
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.DisplayID, r.Status, r.Kind, title, strings.ReplaceAll(r.Snippet, "\n", " "))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -2893,6 +2906,7 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	bodyFile := fs.String("body-file", "", "read new body from file ('-' for stdin)")
 	comment := fs.String("comment", "", "optional comment to post alongside this update")
 	commentFile := fs.String("comment-file", "", "read optional comment from file ('-' for stdin)")
+	duplicateOf := fs.String("duplicate-of", "", "merge this ticket as duplicate of target ticket ID")
 	asJSON := fs.Bool("json", false, "output JSON")
 	var addLabels, rmLabels, addTopics, rmTopics, addWatchers, rmWatchers, addDeps, rmDeps stringSlice
 	fs.Var(&addLabels, "add-label", "label to add (repeatable)")
@@ -2910,6 +2924,29 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
 	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(*duplicateOf) != "" {
+		mergeArgs := []string{id, "--into", strings.TrimSpace(*duplicateOf)}
+		if *baseURL != "" {
+			mergeArgs = append(mergeArgs, "--url", *baseURL)
+		}
+		if *token != "" {
+			mergeArgs = append(mergeArgs, "--token", *token)
+		}
+		if *actor != "" {
+			mergeArgs = append(mergeArgs, "--as", *actor)
+		}
+		if *comment != "" || *commentFile != "" {
+			reasonText, rerr := resolveBody(*comment, *commentFile, stdin)
+			if rerr != nil {
+				return rerr
+			}
+			mergeArgs = append(mergeArgs, "--reason", reasonText)
+		}
+		if *asJSON {
+			mergeArgs = append(mergeArgs, "--json")
+		}
+		return cmdMerge(mergeArgs, stdout, stderr)
 	}
 
 	payload := map[string]any{}
@@ -3589,6 +3626,9 @@ func graphNodeLabel(nodes map[string]model.GraphNode, id string) string {
 	name := n.DisplayID
 	if name == "" {
 		name = n.ID
+	}
+	if n.DuplicateOf != "" {
+		return fmt.Sprintf("%s (%s, duplicate of %s, %s)", name, n.Status, n.DuplicateOf, n.Fulfillment)
 	}
 	return fmt.Sprintf("%s (%s, %s)", name, n.Status, n.Fulfillment)
 }
