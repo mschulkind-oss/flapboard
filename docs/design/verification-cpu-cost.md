@@ -17,6 +17,8 @@ next: "Build part cpu-measure (§3) and part fast-cpu (§4); each lands on its o
 
 **Reads with:** [`scale-spot-check-harness.md`](../reference/scale-spot-check-harness.md) (the harness, its probes, and its wall-clock bar D-5).
 
+**Build plan:** [`verification-cpu-cost-plan.md`](verification-cpu-cost-plan.md) (Task cm-1 for part `cpu-measure`, Task fc-1 for part `fast-cpu`).
+
 ---
 
 ## 1. What exists today
