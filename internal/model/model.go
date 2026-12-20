@@ -229,10 +229,13 @@ type ProjectSyncConfig struct {
 
 // GitHubSyncConfig configures opt-in GitHub Issues and Pull Requests sync.
 type GitHubSyncConfig struct {
-	Enabled              bool   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	Repo                 string `yaml:"repo,omitempty" json:"repo,omitempty"`
-	Issues               bool   `yaml:"issues,omitempty" json:"issues,omitempty"`
-	PullRequests         bool   `yaml:"pull_requests,omitempty" json:"pull_requests,omitempty"`
+	Enabled      bool   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Repo         string `yaml:"repo,omitempty" json:"repo,omitempty"`
+	Issues       bool   `yaml:"issues,omitempty" json:"issues,omitempty"`
+	PullRequests bool   `yaml:"pull_requests,omitempty" json:"pull_requests,omitempty"`
+	// Releases opts the project into polling the repository's releases and tags as version
+	// markers (release-and-tag-watch-events §4). Default false; older project.yaml lacks the key.
+	Releases             bool   `yaml:"releases,omitempty" json:"releases,omitempty"`
 	PollInterval         string `yaml:"poll_interval,omitempty" json:"poll_interval,omitempty"`
 	RequireHumanApproval *bool  `yaml:"require_human_approval,omitempty" json:"require_human_approval,omitempty"`
 }

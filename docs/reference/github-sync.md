@@ -57,6 +57,7 @@ Each adopted project (`project.yaml`) can declare `sync.github`:
 - `repo`: `"owner/repo"` (or derived from `project.yaml` `repo` field).
 - `poll_interval`: Go duration string (defaults to `DefaultGitHubPollInterval`, `60s`).
 - `issues` / `pull_requests`: booleans controlling whether issues and PRs are synced.
+- `releases`: boolean, default `false`. When `true`, the poller lists the repository's published releases and tags and records a `release.published` or `tag.created` event for each marker it has not seen before (see the Release and Tag Markers section below). A project can enable `releases` alone; with `issues`, `pull_requests`, and `releases` all false the config is rejected.
 - `labels`: optional label filter.
 - `trusted_authors`: optional per-project GitHub login allowlist for Gate 1 auto-admission (`policy.trusted_authors` at hub level also applies).
 
@@ -65,6 +66,15 @@ Each adopted project (`project.yaml`) can declare `sync.github`:
 Hub config (`config.yaml`) supports `GitHubOrgSyncConfig` (`github_sync.orgs`), disabled when empty:
 - Periodically discovers repositories in each enabled `GitHubOrgConfig` (`DefaultGitHubOrgDiscoveryInterval`, `15m`; `DefaultGitHubOrgPollInterval`, `60s`), skipping archived repos unless `include_archived: true`.
 - Matches discovered repos to adopted projects by normalized `owner/repo`, or routes unmatched repos to `fallback_project` when configured.
+
+### Release and Tag Markers (`sync.github.releases`)
+
+With `releases: true`, each poll lists every page of `repos/{repo}/releases` and `repos/{repo}/tags` (`per_page=100`, conditional requests per page). The hub records:
+
+- `tag.created` for each tag name not seen before, with `repository` set to `owner/repo` and `revision` from the tag's commit SHA.
+- `release.published` for each published (non-draft) release not seen before, with `repository`, `tag`, `name`, `url`, and `prerelease`, and no `revision`. Releases are recorded oldest to newest.
+
+Seen tags and release IDs are grow-only per project, so deleting a release or tag never re-announces an existing marker. A draft is announced once it is published. The first complete listing after the hub starts, after `releases` is turned on, or after the effective repository changes is silent and logs one `baseline` line: versions created while the hub was not polling are not announced. A listing that fails part way writes nothing and is retried in full on the next poll. Events are recorded through the same path as `POST /v1/release-events` with `source: "github"`.
 
 ## Gate 1 Admission and Provenance
 

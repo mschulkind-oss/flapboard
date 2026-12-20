@@ -3227,7 +3227,7 @@ func TestProjectsShow(t *testing.T) {
 			"Keywords:    synth, audio",
 			"Topics:      midi, usb",
 			"Metadata:    arch=arm64, lang=rust",
-			"GitHub Sync: enabled=true repo=https://example.com/polyclav issues=true prs=false",
+			"GitHub Sync: enabled=true repo=https://example.com/polyclav issues=true prs=false releases=false",
 			"Created:     2026-12-01T10:00:00Z",
 			"Updated:     2026-12-02T12:30:00Z",
 		} {

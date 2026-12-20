@@ -3272,8 +3272,8 @@ func cmdProjectShow(args []string, stdout, stderr io.Writer) error {
 	}
 	if found.Sync != nil && found.Sync.GitHub != nil {
 		gh := found.Sync.GitHub
-		_, _ = fmt.Fprintf(stdout, "GitHub Sync: enabled=%v repo=%s issues=%v prs=%v\n",
-			gh.Enabled, gh.EffectiveRepo(found.Repo), gh.Issues, gh.PullRequests)
+		_, _ = fmt.Fprintf(stdout, "GitHub Sync: enabled=%v repo=%s issues=%v prs=%v releases=%v\n",
+			gh.Enabled, gh.EffectiveRepo(found.Repo), gh.Issues, gh.PullRequests, gh.Releases)
 	}
 	if found.BuiltIn {
 		_, _ = fmt.Fprintf(stdout, "Built-in:    true\n")

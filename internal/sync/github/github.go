@@ -102,6 +102,14 @@ type projectState struct {
 	// bodies caches the last 200 body per CI/review endpoint so a conditional request that
 	// answers 304 (free) can reuse it; the matching ETag lives in etags.
 	bodies map[string][]byte
+
+	// Version-marker baseline (release-and-tag-watch-events §4.2). seenTagNames and
+	// seenReleaseIDs are grow-only for versionBaselineRepo (lowercase owner/repo) and are only
+	// meaningful while versionBaselineReady is true. See versions.go.
+	versionBaselineRepo  string
+	versionBaselineReady bool
+	seenTagNames         map[string]bool
+	seenReleaseIDs       map[int64]bool
 }
 
 // prTrack is the poller's memory of one open or recently seen pull request.
@@ -261,9 +269,11 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 			return
 		}
 		if !p.GitHubSyncEnabled() {
+			s.resetVersionBaselineIfOff(p)
 			s.runDuePublicRoadmap(ctx, p)
 			continue
 		}
+		s.resetVersionBaselineIfOff(p)
 		interval, err := validate(p)
 		if err != nil {
 			if warned[p.Slug] != err.Error() {
@@ -273,7 +283,7 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 			continue
 		}
 		delete(warned, p.Slug)
-		if repo := strings.ToLower(strings.TrimSpace(p.Sync.GitHub.EffectiveRepo(p.Repo))); repo != "" {
+		if repo := strings.ToLower(strings.TrimSpace(p.Sync.GitHub.EffectiveRepo(p.Repo))); repo != "" && (p.Sync.GitHub.Issues || p.Sync.GitHub.PullRequests) {
 			coveredRepos[repo] = true
 			if p.Sync.GitHub.PullRequests {
 				coveredPRRepos[repo] = true
@@ -697,8 +707,8 @@ func validate(p model.Project) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	if !cfg.Issues && !cfg.PullRequests {
-		return 0, errors.New("both issues and pull_requests are disabled")
+	if !cfg.Issues && !cfg.PullRequests && !cfg.Releases {
+		return 0, errors.New("issues, pull_requests and releases are all disabled")
 	}
 	return interval, nil
 }
@@ -783,6 +793,7 @@ type ghRepo struct {
 
 // SyncProject runs one poll cycle for p. Cycles for the same project are serialized.
 func (s *Syncer) SyncProject(ctx context.Context, p model.Project) error {
+	s.resetVersionBaselineIfOff(p) // before validate, which rejects an all-disabled config
 	if !p.GitHubSyncEnabled() {
 		return fmt.Errorf("project %s: github sync not enabled", p.Slug)
 	}
@@ -799,9 +810,30 @@ func (s *Syncer) SyncProject(ctx context.Context, p model.Project) error {
 			s.logf("project %s: promote quarantined trusted tickets: %v", p.Slug, err)
 		}
 	}
-	err := s.syncRepo(ctx, p, repo, cfg.Issues, cfg.PullRequests, st)
+	var errs []error
+	changed := false
+	listed := true
+	if cfg.Issues || cfg.PullRequests {
+		c, ok, err := s.syncRepoPass(ctx, p, repo, cfg.Issues, cfg.PullRequests, st)
+		changed, listed = changed || c, ok
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if cfg.Releases {
+		c, err := s.syncVersionMarkers(ctx, p, repo, st)
+		changed = changed || c
+		if err != nil {
+			errs = append(errs, fmt.Errorf("releases and tags: %w", err))
+		}
+	}
+	// One combined quiet update for every enabled GitHub sync pass (design §4.2 step 5). A failed
+	// pass leaves quiet untouched so rate-limit backoff in runDue applies.
+	if len(errs) == 0 && listed {
+		applyQuiet(st, changed)
+	}
 	s.retrievePublicRoadmap(ctx, p.Slug, st)
-	return err
+	return errors.Join(errs...)
 }
 
 // retrievePublicRoadmap runs public roadmap retrieval for an opted-in project on the project's
@@ -823,10 +855,33 @@ func (s *Syncer) retrievePublicRoadmap(ctx context.Context, slug string, st *pro
 	}
 }
 
+// syncRepo runs the issue and pull request pass for an org-discovered repository and keeps its own
+// quiet accounting (runDueOrgs). SyncProject uses syncRepoPass and one combined update instead.
 func (s *Syncer) syncRepo(ctx context.Context, p model.Project, repo string, issues, prs bool, st *projectState) error {
+	changed, listed, err := s.syncRepoPass(ctx, p, repo, issues, prs, st)
+	if listed {
+		applyQuiet(st, changed)
+	}
+	return err
+}
+
+// applyQuiet updates the idle counter after a cycle in which every GitHub pass succeeded.
+func applyQuiet(st *projectState, changed bool) {
+	if changed || st.hasUnsettledPRs() {
+		st.quiet = min(st.quiet, 1)
+		if changed {
+			st.quiet = 0
+		}
+	} else {
+		st.quiet++
+	}
+}
+
+// syncRepoPass runs the listings and comments. listed reports that both listings succeeded (the
+// point at which the original code updated quiet); it does not touch st.quiet.
+func (s *Syncer) syncRepoPass(ctx context.Context, p model.Project, repo string, issues, prs bool, st *projectState) (changed bool, listed bool, err error) {
 	started := s.now().UTC()
 	var errs []error
-	changed := false
 	if issues {
 		c, err := s.syncIssues(ctx, p, repo, st)
 		changed = changed || c
@@ -841,7 +896,8 @@ func (s *Syncer) syncRepo(ctx context.Context, p model.Project, repo string, iss
 			errs = append(errs, fmt.Errorf("pull requests: %w", err))
 		}
 	}
-	if len(errs) == 0 {
+	listed = len(errs) == 0
+	if listed {
 		// Commenting on an issue or PR bumps its updated_at, which changes a listing's ETag.
 		// So when both listings answered 304 there is nothing new to fetch, and the comment
 		// endpoints (which cannot use ETags because their since= watermark moves) are
@@ -860,16 +916,8 @@ func (s *Syncer) syncRepo(ctx context.Context, p model.Project, repo string, iss
 				st.commentsSweepAt = started.Add(commentsSweepEvery)
 			}
 		}
-		if changed || st.hasUnsettledPRs() {
-			st.quiet = min(st.quiet, 1)
-			if changed {
-				st.quiet = 0
-			}
-		} else {
-			st.quiet++
-		}
 	}
-	return errors.Join(errs...)
+	return changed, listed, errors.Join(errs...)
 }
 
 // hasUnsettledPRs reports whether any open PR still has CI that has not finished, which
