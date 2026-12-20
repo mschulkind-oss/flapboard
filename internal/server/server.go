@@ -594,10 +594,31 @@ func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, tok c
 	}, true
 }
 
+// proxyCallerNameRe is the workspace caller name grammar (PX-D13 in
+// docs/design/per-token-proxy-scope.md), applied after normalizeProxyCallerSlug: one or
+// more runs of ASCII letters and digits joined by single '-', '_', '.' or space. Unlike
+// model.ValidateProjectSlug it accepts digit-leading segments and separators, because a
+// caller name never becomes a project, ticket prefix, or store path.
+var proxyCallerNameRe = regexp.MustCompile(`^[a-z0-9]+(?:[-_. ][a-z0-9]+)*$`)
+
+// proxyRefusalHint returns the next step for a refused proxy identity or web request.
+func proxyRefusalHint(code string) string {
+	switch code {
+	case "caller_project_required":
+		return "the workspace's flapboard pack revision must inject X-Caller-Project ([http_proxy.inject_headers] in loopholes/flapboard/loophole.toml)"
+	case "invalid_caller_project":
+		return "the yolo-jail proxy sends the workspace directory's basename; accepted names are letter/digit segments joined by a single '-', '_', '.' or space (e.g. 2fa-service, foo_bar, foo.bar); rename the workspace directory if its basename is refused"
+	case "caller_project_out_of_scope":
+		return "the proxy token's project list does not include this workspace name; only the hub owner can widen it"
+	default:
+		return "send X-Caller-Project with the workspace slug this request acts for, and a matching X-Actor or none"
+	}
+}
+
 // normalizeProxyCallerSlug normalizes a workspace basename sent in X-Caller-Project.
 // Dotdir workspaces (e.g. /home/matt/.dotfiles -> ".dotfiles") strip one leading dot
 // so they map cleanly to their project slug ("dotfiles"), while ".", "..", multi-dot,
-// and path-traversal strings stay invalid for ValidateProjectSlug to reject.
+// and path-traversal strings stay invalid for proxyCallerNameRe to reject.
 func normalizeProxyCallerSlug(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if strings.HasPrefix(s, ".") && !strings.HasPrefix(s, "..") && len(s) > 1 {
@@ -632,7 +653,7 @@ func proxyIdentity(r *http.Request, tok config.ResolvedToken) (caller, code, msg
 		return "", "caller_project_required", "X-Caller-Project header is required on proxy tokens"
 	}
 	raw := normalizeProxyCallerSlug(rawHeader)
-	if err := model.ValidateProjectSlug(raw); err != nil {
+	if !proxyCallerNameRe.MatchString(raw) {
 		return "", "invalid_caller_project", fmt.Sprintf("X-Caller-Project %q is not a valid project slug", rawHeader)
 	}
 	if len(tok.Projects) > 0 && !slices.Contains(tok.Projects, raw) {
@@ -665,7 +686,7 @@ func proxyCaller(r *http.Request, tok config.ResolvedToken) string {
 func (s *Server) enforceProxyScope(w http.ResponseWriter, r *http.Request, tok config.ResolvedToken) (tokenScope, bool) {
 	caller, code, msg := proxyIdentity(r, tok)
 	if code != "" {
-		writeErrorHint(w, http.StatusForbidden, code, msg, "send X-Caller-Project with the workspace slug this request acts for, or ask the hub owner to widen the proxy token's projects")
+		writeErrorHint(w, http.StatusForbidden, code, msg, proxyRefusalHint(code))
 		return tokenScope{}, false
 	}
 	if len(r.Header.Values("X-Actor")) == 0 {
@@ -767,7 +788,7 @@ func (s *Server) refuseProxyWebRequest(w http.ResponseWriter, r *http.Request) b
 	if code == "" {
 		return false
 	}
-	writeErrorHint(w, http.StatusForbidden, code, msg, "send X-Caller-Project with the workspace slug this request acts for, and a matching X-Actor or none")
+	writeErrorHint(w, http.StatusForbidden, code, msg, proxyRefusalHint(code))
 	return true
 }
 
