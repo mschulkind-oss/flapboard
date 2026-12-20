@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
 import { RoadmapPage } from './RoadmapPage'
 import { roadmapEmpty, roadmapPopulated } from './fixtures'
+import type { RoadmapView } from './uiTypes'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -198,5 +199,27 @@ describe('RoadmapPage publication metadata and landmarks', () => {
     await screen.findByText('Ship Storybook workbench')
     expect(screen.getAllByRole('main')).toHaveLength(1)
     expect(container.querySelector('main .ds-page')).not.toBeNull()
+  })
+})
+
+describe('RoadmapPage empty-entries CLI snippet', () => {
+  function emptyEntriesView(slugs: string[]): RoadmapView {
+    const base = roadmapPopulated.Sections?.[0]
+    return {
+      ...roadmapPopulated,
+      Sections: slugs.map((slug) => ({ ...base, Slug: slug, DisplayName: slug, Entries: [] })),
+    } as RoadmapView
+  }
+
+  it('pre-fills each section with its own project slug in a copyable command', () => {
+    render(<RoadmapPage view={emptyEntriesView(['gamma', 'delta'])} />)
+    expect(screen.getByText('flapboard roadmap sync --project gamma')).toBeInTheDocument()
+    expect(screen.getByText('flapboard roadmap sync --project delta')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Copy' })).toHaveLength(4)
+  })
+
+  it('never shows the hardcoded alpha example for a non-alpha section', () => {
+    const { container } = render(<RoadmapPage view={emptyEntriesView(['gamma'])} />)
+    expect(container.textContent).not.toContain('--project alpha')
   })
 })

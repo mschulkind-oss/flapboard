@@ -9,6 +9,11 @@ export interface RoadmapPageProps {
   view: RoadmapView
 }
 
+/** The CLI command that fills an empty roadmap section, pre-filled with that section's project slug. */
+export function emptyEntriesCommand(slug: string): string {
+  return `flapboard roadmap sync --project ${slug}`
+}
+
 function verificationTone(status: string): 'ok' | 'danger' | 'neutral' {
   if (status === 'verified') return 'ok'
   if (status === 'failed') return 'danger'
@@ -66,7 +71,10 @@ function SectionCard({ section }: { section: RoadmapSectionView }) {
       </dl>
       {section.EntriesUnavailable ? <Notice tone="warn">Entries unavailable.</Notice> : null}
       {entries.length === 0 ? (
-        <EmptyState title="No roadmap entries" />
+        <EmptyState title="No roadmap entries">
+          Sync this project&apos;s roadmap from its checkout:{' '}
+          <CmdCopy command={emptyEntriesCommand(section.Slug)} />
+        </EmptyState>
       ) : (
         <ul>
           {entries.map((e, i) => (
