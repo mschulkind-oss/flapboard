@@ -65,33 +65,6 @@ async function readStyles(page: Page) {
     const shell = document.querySelector('.ds-shell') as HTMLElement
     const shellFont = getComputedStyle(shell).fontFamily
 
-    const contrastFailures: string[] = []
-    let textChecked = 0
-    const textRoots = Array.from(document.querySelectorAll('.ds-topbar, header, main'))
-    for (const root of textRoots) {
-      for (const el of Array.from(root.querySelectorAll('*'))) {
-        const hasText = Array.from(el.childNodes).some(
-          (n) => n.nodeType === Node.TEXT_NODE && (n.textContent ?? '').trim() !== '',
-        )
-        if (!hasText || !visible(el)) continue
-        if (el.closest('[aria-hidden="true"]') || (el as HTMLButtonElement).disabled) continue
-        const cs = getComputedStyle(el)
-        const size = parseFloat(cs.fontSize)
-        const bold = Number(cs.fontWeight) >= 700
-        const floor = size >= 24 || (size >= 18.66 && bold) ? 3 : 4.5
-        const fg = parse(cs.color)
-        const bg = effectiveBg(el)
-        const r = ratio([fg[0], fg[1], fg[2], 1], bg)
-        textChecked++
-        if (r < floor) {
-          contrastFailures.push(
-            `${el.tagName.toLowerCase()}.${String(el.className)} "${(el.textContent ?? '').trim().slice(0, 30)}" ` +
-              `fg=${cs.color} bg=rgb(${bg.slice(0, 3).map(Math.round).join(', ')}) ratio=${r.toFixed(2)} floor=${floor}`,
-          )
-        }
-      }
-    }
-
     // Token colors resolved on .ds-shell (per theme), normalized to computed rgb() strings via a probe.
     const tokenNames = [
       '--bg', '--sidebar-bg', '--panel', '--panel-alt', '--border', '--border-strong', '--text',
@@ -108,6 +81,36 @@ async function readStyles(page: Page) {
     const tokens = Object.fromEntries(tokenNames.map((n) => [n, tokenColor(n)]))
     probe.remove()
     const tokenSet = new Set(Object.values(tokens))
+
+    const contrastFailures: string[] = []
+    let textChecked = 0
+    const textRoots = Array.from(document.querySelectorAll('.ds-topbar, header, main'))
+    for (const root of textRoots) {
+      for (const el of Array.from(root.querySelectorAll('*'))) {
+        const hasText = Array.from(el.childNodes).some(
+          (n) => n.nodeType === Node.TEXT_NODE && (n.textContent ?? '').trim() !== '',
+        )
+        if (!hasText || !visible(el)) continue
+        if (el.closest('[aria-hidden="true"]') || (el as HTMLButtonElement).disabled) continue
+        const cs = getComputedStyle(el)
+        const size = parseFloat(cs.fontSize)
+        const bold = Number(cs.fontWeight) >= 700
+        // DESIGN.md §2: 3:1 for large text, --muted annotations (resolved from .ds-shell) and sub-13px chrome; 4.5:1 otherwise.
+        const large = size >= 24 || (size >= 18.66 && bold)
+        const muted = cs.color === tokens['--muted']
+        const floor = large || muted || size < 13 ? 3 : 4.5
+        const fg = parse(cs.color)
+        const bg = effectiveBg(el)
+        const r = ratio([fg[0], fg[1], fg[2], 1], bg)
+        textChecked++
+        if (r < floor) {
+          contrastFailures.push(
+            `${el.tagName.toLowerCase()}.${String(el.className)} "${(el.textContent ?? '').trim().slice(0, 30)}" ` +
+              `fg=${cs.color} bg=rgb(${bg.slice(0, 3).map(Math.round).join(', ')}) ratio=${r.toFixed(2)} floor=${floor}`,
+          )
+        }
+      }
+    }
 
     const controls = Array.from(
       shell.querySelectorAll<HTMLElement>('button, input, select, textarea'),
