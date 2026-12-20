@@ -6,7 +6,14 @@ import { useLiveView } from '../api/useLiveView'
 import { DenseTable, type DenseColumn } from '../design-system/DenseTable'
 import { SplitFlapTicker } from '../design-system/SplitFlapTicker'
 import { Band } from '../design-system/Band'
-import { Badge, CmdCopy, EmptyState, HonestValue, type Tone } from '../design-system/Primitives'
+import {
+  Badge,
+  CmdCopy,
+  Disclosure,
+  EmptyState,
+  HonestValue,
+  type Tone,
+} from '../design-system/Primitives'
 import { RelativeTime } from '../components/RelativeTime'
 import { nextParams, paramOr, Spark, StaleBanner, type FilterParams } from './viewUtil'
 import { AppShell } from '../design-system/AppShell'
@@ -285,6 +292,16 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
             caption="Dispatch tickets"
           />
         )}
+        {rows.length > 0 ? (
+          <Disclosure summary="Add a project or file a ticket on the CLI">
+            <p>
+              <CmdCopy command="flapboard adopt <slug>" />
+            </p>
+            <p>
+              <CmdCopy command={'flapboard file --project <slug> --title "..."'} />
+            </p>
+          </Disclosure>
+        ) : null}
       </Band>
 
       <Band title="Recently cleared">

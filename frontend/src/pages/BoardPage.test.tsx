@@ -48,6 +48,15 @@ function renderAt(path: string) {
 }
 
 describe('BoardPage', () => {
+  it('keeps a collapsed CLI hint with adopt and file commands on a populated board', async () => {
+    renderAt('/')
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    expect(screen.getByText('Add a project or file a ticket on the CLI')).toBeInTheDocument()
+    expect(screen.getByText('flapboard adopt <slug>')).toBeInTheDocument()
+    expect(screen.getByText('flapboard file --project <slug> --title "..."')).toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: /title/i })).not.toBeInTheDocument()
+  })
+
   it('loads /v1/ui/board and renders dispatch rows and the live status', async () => {
     renderAt('/')
     expect(await screen.findByText('Board refresh stalls after reconnect')).toBeInTheDocument()

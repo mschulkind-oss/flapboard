@@ -22,6 +22,8 @@ type Story = StoryObj<typeof meta>
 export const Active: Story = {}
 export const ReadOnly: Story = { args: { view: { ...surveysPopulated, ReadOnly: true } } }
 export const Empty: Story = { args: { view: surveysEmpty } }
+export const Dark: Story = { globals: { theme: 'dark' } }
+export const Light: Story = { globals: { theme: 'light' } }
 export const Unavailable: Story = {
   args: { view: { ...surveysPopulated, CommentsUnavailable: true, Surveys: null } },
 }

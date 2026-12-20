@@ -14,3 +14,5 @@ type Story = StoryObj<typeof meta>
 export const Published: Story = {}
 export const ReadOnly: Story = { args: { view: { ...roadmapPopulated, ReadOnly: true } } }
 export const Empty: Story = { args: { view: roadmapEmpty } }
+export const Dark: Story = { globals: { theme: 'dark' } }
+export const Light: Story = { globals: { theme: 'light' } }

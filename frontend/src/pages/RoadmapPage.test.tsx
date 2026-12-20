@@ -17,6 +17,13 @@ function jsonResponse(body: unknown, status = 200) {
 }
 
 describe('RoadmapPage document selection', () => {
+  it('shows copyable CLI verify and publish commands without browser approval controls', () => {
+    render(<RoadmapPage view={roadmapPopulated} />)
+    expect(screen.getByText('flapboard roadmap-version verify')).toBeInTheDocument()
+    expect(screen.getByText('flapboard roadmap-version publish')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /approve|publish/i })).not.toBeInTheDocument()
+  })
+
   it('lists the registered docs and starts with no document selected', () => {
     render(<RoadmapPage view={roadmapPopulated} />)
     expect(screen.getByRole('button', { name: 'Web UI design' })).toHaveAttribute(

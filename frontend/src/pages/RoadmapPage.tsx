@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
-import { AppShell, Band, Badge, EmptyState, Notice } from '../design-system'
+import { AppShell, Band, Badge, CmdCopy, EmptyState, Notice } from '../design-system'
 import { NAV_LINES } from './nav'
 import { useUIView } from './uiFetch'
 import type { RoadmapDoc, RoadmapProjectNav, RoadmapSectionView, RoadmapView } from './uiTypes'
@@ -152,6 +152,11 @@ export function RoadmapPage({ view }: RoadmapPageProps) {
     <div className="ds-page" aria-label="Roadmap">
       <h1>Roadmap{view.ProjectSlug ? ` · ${view.ProjectSlug}` : ''}</h1>
       <ProjectPicker current={view.ProjectSlug ?? ''} sidebar={view.Sidebar} />
+      <p className="ds-cli-hint">
+        Review roadmaps here; approve and publish them on the CLI:{' '}
+        <CmdCopy command="flapboard roadmap-version verify" />{' '}
+        <CmdCopy command="flapboard roadmap-version publish" />
+      </p>
       {view.ReadOnly ? (
         <Notice tone="warn">Read-only mode: roadmaps cannot be changed here.</Notice>
       ) : null}

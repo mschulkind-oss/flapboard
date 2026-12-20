@@ -1,8 +1,12 @@
-import { AppShell, Band, Badge, EmptyState, Notice } from '../design-system'
+import { AppShell, Band, Badge, CmdCopy, EmptyState, Notice } from '../design-system'
 import { NAV_LINES } from './nav'
 import { useUIView } from './uiFetch'
 import type { SurveyListItemView, SurveysView } from './uiTypes'
 import { Link, useSearchParams } from 'react-router-dom'
+
+/** Survey responses stay on the CLI (OQ-1); this is the copyable command shown read-only. */
+export const SURVEY_RESPOND_COMMAND =
+  'flapboard comment <ID> --as project:<slug>/agent --body "..."'
 
 export interface SurveysPageProps {
   view: SurveysView
@@ -79,6 +83,10 @@ export function SurveysPage({ view }: SurveysPageProps) {
           })}
         </ul>
       </nav>
+      <p className="ds-cli-hint">
+        Survey responses are submitted on the CLI, not in the browser:{' '}
+        <CmdCopy command={SURVEY_RESPOND_COMMAND} />
+      </p>
       <Band title="Surveys">
         {surveys.length === 0 ? (
           <EmptyState title="No surveys in this view">Surveys appear here once filed.</EmptyState>

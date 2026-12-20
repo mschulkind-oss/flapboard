@@ -25,6 +25,15 @@ function renderPage(view = surveysPopulated) {
 }
 
 describe('SurveysPage progress and responses', () => {
+  it('shows a read-only CLI hint with a copyable comment command and no response form', () => {
+    renderPage()
+    expect(screen.getByText(/Survey responses are submitted on the CLI/)).toBeInTheDocument()
+    expect(
+      screen.getByText('flapboard comment <ID> --as project:<slug>/agent --body "..."'),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+  })
+
   it('renders the survey heading, status tabs, and progress summary', () => {
     renderPage()
     expect(screen.getByRole('heading', { name: /Which sync backend/ })).toBeInTheDocument()
