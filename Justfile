@@ -227,7 +227,11 @@ e2e *args: web-sync
     if [ ! -x node_modules/.bin/playwright ]; then npm ci; fi
     CGO_ENABLED=0 go build -trimpath -o flapboard ./cmd/flapboard
     ver="$(node -p 'require("./node_modules/@playwright/test/package.json").version')"
-    podman run --rm --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo/frontend \
+    userns_flags=()
+    if [ "$(id -u)" -ne 0 ]; then
+        userns_flags=(--userns=keep-id)
+    fi
+    podman run --rm --ipc=host "${userns_flags[@]}" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo/frontend \
         "mcr.microsoft.com/playwright:v${ver}-noble" /repo/node_modules/.bin/playwright test {{args}}
 
 check-fast: lint-ci
