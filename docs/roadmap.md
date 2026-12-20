@@ -37,7 +37,7 @@ These are follow-ups, not instructions to deploy, approve a change or merge a pu
 - [Portfolio testing floor and Playwright real-browser E2E suite](design/testing-floor-and-playwright-e2e.md) (`7d2a44d`, `02735df`, `2e61402`, `966ef61`, `68953dd`). Added `just coverage` (70% threshold), report-only `just mutate`, `frontend/playwright.config.ts`, real-browser behavioral and invariant Playwright tests via `just e2e`, and the `Linux (Playwright e2e)` CI job.
 
 - [Branch-change watch events without tickets](design/branch-change-watch-events.md). Added `POST /v1/branch-events`, `flapboard branch-event`, and default watch-stream filtering so `branch.updated` events reach opt-in `--type branch.updated` watchers without creating tickets.
-- [Permission-filtered inbox routing suggestions](design/inbox-routing-suggestions-filter.md) (`c976bed`). Added `GET /v1/projects?can_file=true` backed by the shared `judgeFiling` predicate and CLI preflight filtering with old-hub compatibility warning.
+- [Permission-filtered inbox routing suggestions](reference/inbox-routing-suggestions-filter.md) (`c976bed`). Added `GET /v1/projects?can_file=true` backed by the shared `judgeFiling` predicate and CLI preflight filtering with old-hub compatibility warning.
 
 - [Unified Web UI AppShell & CLI action boundaries](design/web-ui-persona-flow-decisions.md) (`edeefe0`, `634cd29`, `7ce8b80`). Converged all seven SPA routes onto one unified `AppShell` (deleting `TicketShell`), kept router-root SSE alive across sidebar clicks, added calm read-only `CmdCopy` hints on `/surveys`, `/roadmap`, and `/`, and aligned the four canonical operator personas.
 

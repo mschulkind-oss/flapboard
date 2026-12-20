@@ -69,6 +69,8 @@ Ordering: the existing token scope check runs first, then the ticket is resolved
 
 Legacy (non-binding) tokens keep their existing checks and are not evaluated by this policy path.
 
+For how `GET /v1/projects?can_file=true` reuses `POST /v1/tickets`'s `ticket:file` authorization predicate for CLI pre-file routing suggestions, see [`inbox-routing-suggestions-filter.md`](./inbox-routing-suggestions-filter.md).
+
 ## Evaluation
 
 Each `(project, role)` pair is evaluated independently against `(action, resource)`. A pair grants only on its own project. Precedence:
