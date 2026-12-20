@@ -24,7 +24,7 @@
   "devDependencies": {
     "@eslint/js": "^9.27.0",
     "@playwright/test": "1.66.1",
-    "@storybook/react-vite": "^9.1.22",
+    "@storybook/react-vite": "^11.0.7",
     "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.0",
     "@types/node": "^26.6.12",
