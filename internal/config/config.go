@@ -538,7 +538,7 @@ type TokenEntry struct {
 }
 
 // TokenKindProxy marks the host proxy token (yolo-jail). Its requests must carry the
-// workspace identity in X-Caller-Project; see docs/design/per-token-proxy-scope.md.
+// workspace identity in X-Caller-Project; see docs/reference/per-token-proxy-scope.md.
 const TokenKindProxy = "proxy"
 
 // IsProxyKind reports whether a token kind is TokenKindProxy.
