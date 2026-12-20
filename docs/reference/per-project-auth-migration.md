@@ -18,7 +18,7 @@ This guide moves a live hub from the single shared token `hub:default` (`~/.conf
 ### Prerequisites outside this repository
 
 - **Hub restart.** `server.New` calls `ResolveTokenScopes` once at startup and caches the values. Any change to `tokens:` or to a token file's contents needs a hub restart. Restarts briefly interrupt connections.
-- **`yolo-jail` grant takes one token file.** The bundled pack's loophole (`loopholes/flapboard/loophole.toml`) has a single user-scope `token_file` setting. This repository has no mechanism that gives each workspace a different token file. Per-jail principals need either one grant per project or a `yolo-jail` change. See open decision 4 in section 6.
+- **`yolo-jail` grant takes one token file.** The bundled pack's loophole (`loopholes/flapboard/loophole.toml`) has a single user-scope `token_file` setting. To give each workspace its own `project:<caller>` principal over that single grant, use a `kind: proxy` token with `[http_proxy.inject_headers]` (see [Per-token proxy identity](per-token-proxy-scope.md) and [Per-workspace identity through a proxy token](#per-workspace-identity-through-a-proxy-token)).
 - **Launcher version.** The proxy manifest uses `[http_proxy.client_env]`, so the launcher must support it. Run `yolo pack lint .` on the proposed pack revision before switching. See the [README `yolo-jail` section](../../README.md#2-wire-into-yolo-jail-workspaces-pack).
 
 ## 2. `config.yaml` syntax
@@ -169,7 +169,7 @@ on_request = ["read"]
 
 Set `allowed_methods = ["GET", "HEAD"]` in that table for a read-only client. The workspace requests the grant in its `yolo-jail.toml` (`[requests."mschulkind-oss/flapboard"]` with `read = true`), and the launcher approval flow must approve it.
 
-Which file a given workspace receives depends on open decision 4 in section 6. After migrating, test a fresh, isolated workspace with the grant approved and no `FLAPBOARD_URL`, `FLAPBOARD_TOKEN`, or `FLAPBOARD_TOKEN_FILE` overrides. Confirm the proxy started, then run `flapboard policy rules | head -1` from the jail. It should report `project:beacon-cli`.
+For a single shared host grant serving multiple workspaces, point `token_file` at a `kind: proxy` token and follow [Per-workspace identity through a proxy token](#per-workspace-identity-through-a-proxy-token) (full contract in [Per-token proxy identity](per-token-proxy-scope.md)). After migrating, test a fresh, isolated workspace with the grant approved and no `FLAPBOARD_URL`, `FLAPBOARD_TOKEN`, or `FLAPBOARD_TOKEN_FILE` overrides. Confirm the proxy started, then run `flapboard policy rules | head -1` from the jail. It should report `project:<workspace>`.
 
 ### Step 6: confirm no caller still uses `hub:default`
 
@@ -224,7 +224,8 @@ env -u FLAPBOARD_TOKEN -u FLAPBOARD_AUTH FLAPBOARD_TOKEN_FILE=~/.config/flapboar
 
 ### Per-workspace identity through a proxy token
 
-A `kind: proxy` entry in `config.yaml` is the one token for the `yolo-jail` proxy. The
+A `kind: proxy` entry in `config.yaml` is the one token for the `yolo-jail` proxy (full
+contract in [Per-token proxy identity](per-token-proxy-scope.md)). The
 proxy requires an `X-Caller-Project` header and acts as `project:<caller>` with hub-level
 reach. The pack injects `X-Caller-Project` and `X-Actor` from `{workspace_name}` through
 `[http_proxy.inject_headers]`. A proxy token refuses a request without a valid caller
@@ -301,6 +302,6 @@ This guide does not settle these. Each needs an owner decision.
 1. **Which projects each client receives.** Should `hs-mbp` get one per-project token or a multi-project token? A multi-project token's principal is its first bound project. Options: one token per project, or one multi-project token per client.
 2. **Whether `hub:default` is retired or kept.** Options: (a) remove it and keep only per-project tokens; (b) keep an unscoped break-glass token, governed separately, since it has full hub access.
 3. **Whether any token gets `allow_cross_project_file: true`.** It widens filing scope. Options: keep the default `false`, or enable it for a named token after review.
-4. **How `yolo-jail` selects a per-workspace token.** This repository has no such mechanism (section 1). Options: (a) one host grant per project, each with its own `token_file`; (b) a `yolo-jail` change that delivers per-jail tokens, to be requested through [`docs/yolo-jail-http-broker-request.md`](../yolo-jail-http-broker-request.md).
+4. **How `yolo-jail` selects a per-workspace identity (resolved).** Settled by `kind: proxy` tokens with `X-Caller-Project` and `X-Actor` header injection in `loopholes/flapboard/loophole.toml` — see [Per-token proxy identity](per-token-proxy-scope.md) and [Per-workspace identity through a proxy token](#per-workspace-identity-through-a-proxy-token). Separate per-jail token files remain unnecessary unless an operator wants one host grant per project.
 
-Related: [Host and jail client authentication](client-auth-without-token-file.md) and the [README `tokens:` example](../../README.md#1-initialize-and-run-the-host-daemon).
+Related: [Per-token proxy identity](per-token-proxy-scope.md), [Host and jail client authentication](client-auth-without-token-file.md), and the [README `tokens:` example](../../README.md#1-initialize-and-run-the-host-daemon).
