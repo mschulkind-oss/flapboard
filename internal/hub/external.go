@@ -2,10 +2,12 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -132,64 +134,100 @@ func (h *Hub) UpsertExternalTicket(in ExternalTicketInput) (model.Ticket, bool, 
 	return created, true, true, nil
 }
 
+// errRefreshNoChange is returned from the refresh mutator when canonical ticket.md already
+// holds the merged external_ref and context, so nothing is written and no event is emitted.
+var errRefreshNoChange = errors.New("external ticket already up to date")
+
+// refreshExternalTicket merges an inbound external sample onto the canonical ticket. The merge,
+// the no-op check, and the transition comparison all run inside Store.UpdateTicket's mutator,
+// under the store mutex, against canonical ticket.md (never the index snapshot the caller read),
+// so a concurrent refresh cannot roll back a baseline written after that snapshot.
 func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInput) (model.Ticket, bool, bool, error) {
-	newRef := in.Ref
-	if existing.ExternalRef != nil {
-		if newRef.Kind == "" {
-			newRef.Kind = existing.ExternalRef.Kind
-		}
-		if newRef.State == "" {
-			newRef.State = existing.ExternalRef.State
-		}
-		if newRef.Direction == "" {
-			newRef.Direction = existing.ExternalRef.Direction
-		}
-	}
-	if newRef.Kind == "pr" && newRef.Direction == "" {
-		newRef.Direction = model.PRDirectionIncoming
-	}
-	oldHeadSHA := ""
-	if existing.ExternalRef != nil {
-		oldHeadSHA = existing.ExternalRef.HeadSHA
-	}
-	headSHAChanged := oldHeadSHA != "" && newRef.HeadSHA != "" && oldHeadSHA != newRef.HeadSHA
-	// SyncedAt changes on every poll; compare everything else to avoid noisy rewrites.
-	same := existing.ExternalRef != nil
-	if same {
-		a, b := *existing.ExternalRef, newRef
-		a.SyncedAt, b.SyncedAt = "", ""
-		same = a == b
-	}
-	mergedCtx := map[string]string{}
-	for k, v := range existing.Context {
-		mergedCtx[k] = v
-	}
-	for k, v := range in.Context {
-		mergedCtx[k] = v
-	}
 	promoteAdmitted := false
 	if existing.LifecycleState == model.LifecycleQuarantined {
 		if proj, err := h.store.GetProject(existing.Project); err == nil {
-			if h.externalReleaseAllowed(proj, existing.Kind, in.Actor, mergedCtx["author"], existing.Provenance, existing.Trust) {
+			author, ok := in.Context["author"]
+			if !ok {
+				author = existing.Context["author"]
+			}
+			if h.externalReleaseAllowed(proj, existing.Kind, in.Actor, author, existing.Provenance, existing.Trust) {
 				promoteAdmitted = true
 			}
 		}
 	}
-	if same && !promoteAdmitted && (len(mergedCtx) == len(existing.Context)) && reflect.DeepEqual(nonNil(existing.Context), mergedCtx) {
-		return existing, false, false, nil
-	}
-	oldStatus := existing.Status
+	var (
+		oldStatus      string
+		oldHeadSHA     string
+		headSHAChanged bool
+		finalRef       model.ExternalRef
+		transitions    []map[string]any
+	)
 	updated, err := h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
+		newRef := in.Ref
+		if t.ExternalRef != nil {
+			if newRef.Kind == "" {
+				newRef.Kind = t.ExternalRef.Kind
+			}
+			if newRef.State == "" {
+				newRef.State = t.ExternalRef.State
+			}
+			if newRef.Direction == "" {
+				newRef.Direction = t.ExternalRef.Direction
+			}
+		}
+		if newRef.Kind == "pr" && newRef.Direction == "" {
+			newRef.Direction = model.PRDirectionIncoming
+		}
+		oldHead := ""
+		if t.ExternalRef != nil {
+			oldHead = t.ExternalRef.HeadSHA
+		}
+		// SyncedAt changes on every poll; compare everything else to avoid noisy rewrites.
+		same := t.ExternalRef != nil
+		if same {
+			a, b := *t.ExternalRef, newRef
+			a.SyncedAt, b.SyncedAt = "", ""
+			same = a == b
+		}
+		merged := map[string]string{}
+		for k, v := range t.Context {
+			merged[k] = v
+		}
+		for k, v := range in.Context {
+			merged[k] = v
+		}
+		promote := promoteAdmitted && t.LifecycleState == model.LifecycleQuarantined
+		if same && !promote && len(merged) == len(t.Context) && reflect.DeepEqual(nonNil(t.Context), merged) {
+			return errRefreshNoChange
+		}
+		oldState := ""
+		if t.ExternalRef != nil {
+			oldState = t.ExternalRef.State
+		}
+		if newRef.Kind == "pr" {
+			transitions = prTransitions(t.Context, oldState, merged, newRef.State)
+		}
+		oldStatus = t.Status
+		oldHeadSHA = oldHead
+		headSHAChanged = oldHead != "" && newRef.HeadSHA != "" && oldHead != newRef.HeadSHA
+		finalRef = newRef
 		r := newRef
 		t.ExternalRef = &r
-		if len(mergedCtx) > 0 {
-			t.Context = mergedCtx
+		if len(merged) > 0 {
+			t.Context = merged
 		}
-		if promoteAdmitted {
+		if promote {
 			t.LifecycleState = model.LifecycleAdmitted
 		}
 		return nil
 	})
+	if errors.Is(err, errRefreshNoChange) {
+		canonical, _, gerr := h.store.GetTicket(existing.ID)
+		if gerr != nil {
+			return existing, false, false, nil
+		}
+		return canonical, false, false, nil
+	}
 	if err != nil {
 		return model.Ticket{}, false, false, err
 	}
@@ -204,11 +242,14 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 			}
 		}
 	}
-	payload := map[string]any{"title": updated.Title, "external_key": newRef.Key, "status": oldStatus}
+	payload := map[string]any{"title": updated.Title, "external_key": finalRef.Key, "status": oldStatus}
 	if headSHAChanged {
 		payload["reason"] = "head_sha_changed"
 		payload["old_head_sha"] = oldHeadSHA
-		payload["head_sha"] = newRef.HeadSHA
+		payload["head_sha"] = finalRef.HeadSHA
+	}
+	if len(transitions) > 0 {
+		payload["pr_transitions"] = transitions
 	}
 	_, err = h.index.UpsertTicketAndEvent(updated, model.Event{
 		Type:      "ticket.updated",
@@ -226,6 +267,114 @@ func (h *Hub) refreshExternalTicket(existing model.Ticket, in ExternalTicketInpu
 		return model.Ticket{}, false, false, fmt.Errorf("index update after disk write (run reindex): %w", err)
 	}
 	return updated, false, true, nil
+}
+
+// prTransitions names what changed between the stored PR baselines and a newer successful
+// sample: CI checks first (by key), then reviews (by reviewer), then merge or close.
+func prTransitions(oldCtx map[string]string, oldState string, newCtx map[string]string, newState string) []map[string]any {
+	var out []map[string]any
+	out = append(out, ciTransitions(oldCtx["ci_checks"], newCtx["ci_checks"])...)
+	out = append(out, reviewTransitions(oldCtx["pr_reviews"], newCtx["pr_reviews"])...)
+	if oldState == "open" {
+		switch newState {
+		case "merged":
+			out = append(out, map[string]any{"type": "pr_merged", "previous_state": "open"})
+		case "closed":
+			out = append(out, map[string]any{"type": "pr_closed", "previous_state": "open"})
+		}
+	}
+	return out
+}
+
+// ciTransitions compares two ci_checks baselines. A missing stored baseline records silently.
+// A check on the same head sha is a transition when it becomes success or failure from any
+// other state; on a new head sha every check already success or failure is one.
+func ciTransitions(oldRaw, newRaw string) []map[string]any {
+	if oldRaw == "" || newRaw == "" {
+		return nil
+	}
+	var oldB, newB struct {
+		SHA    string            `json:"sha"`
+		Checks map[string]string `json:"checks"`
+	}
+	if json.Unmarshal([]byte(oldRaw), &oldB) != nil || json.Unmarshal([]byte(newRaw), &newB) != nil {
+		return nil
+	}
+	keys := make([]string, 0, len(newB.Checks))
+	for k := range newB.Checks {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var out []map[string]any
+	for _, k := range keys {
+		state := newB.Checks[k]
+		if state != "success" && state != "failure" {
+			continue
+		}
+		prev := ""
+		if oldB.SHA == newB.SHA {
+			prev = oldB.Checks[k]
+		}
+		if prev == state {
+			continue
+		}
+		typ := "ci_check_passed"
+		if state == "failure" {
+			typ = "ci_check_failed"
+		}
+		source, name, _ := strings.Cut(k, ":")
+		out = append(out, map[string]any{"type": typ, "check": name, "source": source, "head_sha": newB.SHA, "previous": prev})
+	}
+	return out
+}
+
+// reviewTransitions reports each reviewer whose decisive review is new (no stored entry) or has
+// a strictly newer review id. A missing stored baseline records silently.
+func reviewTransitions(oldRaw, newRaw string) []map[string]any {
+	if oldRaw == "" || newRaw == "" {
+		return nil
+	}
+	var oldM, newM map[string]string
+	if json.Unmarshal([]byte(oldRaw), &oldM) != nil || json.Unmarshal([]byte(newRaw), &newM) != nil {
+		return nil
+	}
+	logins := make([]string, 0, len(newM))
+	for k := range newM {
+		logins = append(logins, k)
+	}
+	slices.Sort(logins)
+	var out []map[string]any
+	for _, reviewer := range logins {
+		state, newID, ok := parseReviewBaseline(newM[reviewer])
+		if !ok || (state != "APPROVED" && state != "CHANGES_REQUESTED") {
+			continue
+		}
+		if old, had := oldM[reviewer]; had {
+			_, oldID, _ := parseReviewBaseline(old)
+			if newID <= oldID {
+				continue
+			}
+		}
+		typ := "review_approved"
+		if state == "CHANGES_REQUESTED" {
+			typ = "review_changes_requested"
+		}
+		out = append(out, map[string]any{"type": typ, "reviewer": reviewer, "review_id": newID})
+	}
+	return out
+}
+
+// parseReviewBaseline splits a "<STATE>@<review id>" baseline value.
+func parseReviewBaseline(v string) (string, int64, bool) {
+	state, idStr, ok := strings.Cut(v, "@")
+	if !ok {
+		return "", 0, false
+	}
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		return state, 0, false
+	}
+	return state, id, true
 }
 
 // ExternalCommentInput describes an inbound comment mirrored from an external tracker.

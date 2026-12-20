@@ -1174,16 +1174,22 @@ func (s *Syncer) upsertPullFull(ctx context.Context, p model.Project, repo strin
 // and leave the keys unset (so a previously stored value is not clobbered by a guess).
 func (s *Syncer) prChecks(ctx context.Context, repo string, it ghPull, cx map[string]string, st *projectState) {
 	if it.Head.SHA != "" {
-		if v, err := s.ciStatus(ctx, repo, it.Head.SHA, st); err != nil {
+		if v, checks, err := s.ciStatus(ctx, repo, it.Head.SHA, st); err != nil {
 			s.logf("%s#%d ci status: %v", repo, it.Number, err)
 		} else {
 			cx["ci_status"] = v
+			if b, err := json.Marshal(map[string]any{"sha": it.Head.SHA, "checks": checks}); err == nil {
+				cx["ci_checks"] = string(b)
+			}
 		}
 	}
-	if v, err := s.reviewDecision(ctx, repo, it.Number, st); err != nil {
+	if v, reviews, err := s.reviewDecision(ctx, repo, it.Number, st); err != nil {
 		s.logf("%s#%d reviews: %v", repo, it.Number, err)
 	} else {
 		cx["review_decision"] = v
+		if b, err := json.Marshal(reviews); err == nil {
+			cx["pr_reviews"] = string(b)
+		}
 	}
 }
 
@@ -1255,25 +1261,44 @@ func (s *Syncer) getJSONCondStatus(ctx context.Context, st *projectState, path s
 
 // ciStatus combines check runs and legacy commit statuses into one of
 // failure | pending | success | none.
-func (s *Syncer) ciStatus(ctx context.Context, repo, sha string, st *projectState) (string, error) {
+//
+// It also returns the per-check baseline (keys "check_run:<name>" and "status:<context>",
+// values success | failure | pending) that transition events compare between samples.
+func (s *Syncer) ciStatus(ctx context.Context, repo, sha string, st *projectState) (string, map[string]string, error) {
 	var runs struct {
 		CheckRuns []struct {
+			Name       string `json:"name"`
 			Status     string `json:"status"`
 			Conclusion string `json:"conclusion"`
 		} `json:"check_runs"`
 	}
 	if err := s.getJSONCond(ctx, st, fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", repo, sha), &runs); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var status struct {
 		State      string `json:"state"`
 		TotalCount int    `json:"total_count"`
+		Statuses   []struct {
+			Context string `json:"context"`
+			State   string `json:"state"`
+		} `json:"statuses"`
 	}
 	if err := s.getJSONCond(ctx, st, fmt.Sprintf("repos/%s/commits/%s/status", repo, sha), &status); err != nil {
-		return "", err
+		return "", nil, err
 	}
+	checks := map[string]string{}
 	failed, pending, passed := false, false, false
 	for _, r := range runs.CheckRuns {
+		state := "failure"
+		switch {
+		case r.Status != "completed":
+			state = "pending"
+		case r.Conclusion == "success", r.Conclusion == "neutral", r.Conclusion == "skipped":
+			state = "success"
+		}
+		if r.Name != "" {
+			checks["check_run:"+r.Name] = state
+		}
 		if r.Status != "completed" {
 			pending = true
 			continue
@@ -1283,6 +1308,22 @@ func (s *Syncer) ciStatus(ctx context.Context, repo, sha string, st *projectStat
 			passed = true
 		default:
 			failed = true
+		}
+	}
+	for _, e := range status.Statuses {
+		var state string
+		switch e.State {
+		case "success":
+			state = "success"
+		case "failure", "error":
+			state = "failure"
+		case "pending":
+			state = "pending"
+		default:
+			continue
+		}
+		if e.Context != "" {
+			checks["status:"+e.Context] = state
 		}
 	}
 	if status.TotalCount > 0 {
@@ -1297,45 +1338,59 @@ func (s *Syncer) ciStatus(ctx context.Context, repo, sha string, st *projectStat
 	}
 	switch {
 	case failed:
-		return "failure", nil
+		return "failure", checks, nil
 	case pending:
-		return "pending", nil
+		return "pending", checks, nil
 	case passed:
-		return "success", nil
+		return "success", checks, nil
 	}
-	return "none", nil
+	return "none", checks, nil
 }
 
 // reviewDecision reduces each reviewer's latest decisive review to approved |
 // changes_requested | review_required.
-func (s *Syncer) reviewDecision(ctx context.Context, repo string, number int, st *projectState) (string, error) {
+//
+// It also returns the pr_reviews baseline: "github:<login>" to "<STATE>@<review id>" for each
+// reviewer whose latest decisive review is in effect.
+func (s *Syncer) reviewDecision(ctx context.Context, repo string, number int, st *projectState) (string, map[string]string, error) {
 	var reviews []struct {
+		ID    int64  `json:"id"`
 		State string `json:"state"`
 		User  ghUser `json:"user"`
 	}
 	if err := s.getJSONCond(ctx, st, fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", repo, number), &reviews); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	latest := map[string]string{}
+	ids := map[string]int64{}
 	for _, r := range reviews { // chronological
 		switch r.State {
 		case "APPROVED", "CHANGES_REQUESTED":
 			latest[r.User.Login] = r.State
+			ids[r.User.Login] = r.ID
 		case "DISMISSED":
 			delete(latest, r.User.Login)
+			delete(ids, r.User.Login)
 		}
+	}
+	baseline := map[string]string{}
+	for login, state := range latest {
+		if login == "" {
+			continue
+		}
+		baseline["github:"+login] = fmt.Sprintf("%s@%d", state, ids[login])
 	}
 	approved := false
 	for _, st := range latest {
 		if st == "CHANGES_REQUESTED" {
-			return "changes_requested", nil
+			return "changes_requested", baseline, nil
 		}
 		approved = true
 	}
 	if approved {
-		return "approved", nil
+		return "approved", baseline, nil
 	}
-	return "review_required", nil
+	return "review_required", baseline, nil
 }
 
 func (s *Syncer) upsert(p model.Project, repo, refKind string, number int, url, title, body string, labels []string, status, extState string, created time.Time, ctxMap map[string]string, kind string) error {
