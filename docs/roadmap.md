@@ -1,6 +1,6 @@
 # Flapboard roadmap
 
-Last reconciled December 19, 2026. Read top to bottom for priority, not delivery dates. Fix missing approvals first, then protect project information before sharing it. A change verified locally is not necessarily available on a running hub.
+Last reconciled December 20, 2026. Read top to bottom for priority, not delivery dates. Fix missing approvals first, then protect project information before sharing it. A change verified locally is not necessarily available on a running hub.
 
 ## Approvals and project visibility
 
@@ -13,12 +13,18 @@ Last reconciled December 19, 2026. Read top to bottom for priority, not delivery
 4. **Notify subscribers of releases and tags** so they can follow upstream versions without tracking every commit.
 5. [Keep verification affordable](reference/scale-spot-check-harness.md). Preserve the search improvement and locally verified board rendering improvement. Measure CPU time separately from elapsed time and reduce the cost of fast checks without dropping coverage or raising limits. Settled in [verification-cpu-cost.md](design/verification-cpu-cost.md) as two parts that ship separately; build plan in [verification-cpu-cost-plan.md](design/verification-cpu-cost-plan.md).
 6. **Adopt the portfolio testing floor and Playwright real-browser visual regression tests in CI** (`FLAPBOARD-49-add-playwright-e2e-and-testing-floor`). Add `playwright.config.*`, real `*.spec.ts` Playwright E2E tests driving headless Chromium across both Light and Dark themes and key Web UI views (Concourse board, ticket detail, dependency graph / DAG, and outbox) to verify computed styles (including `:visited` links, buttons, and inputs), contrast floors, layout and overflow bounds, split-flap brand/logo presence, and visual snapshots so CSS and theme regressions cannot ship past jsdom-only tests. Wire the Playwright/E2E recipe into `Justfile` and `.github/workflows/ci.yml`, alongside `coverage` (70% default threshold) and `mutate` (`gremlins` / `go-mutesting`) recipes in `Justfile`.
+7. **Emit GitHub-driven push/ref-update watch events and opt-in untrusted watch filtering** (`FLAPBOARD-27-event-driven-git-push-watch-stream`). Building on shipped `POST /v1/branch-events`, emit stateless `git.push` / branch ref-update pass-through events on `flapboard watch` without creating tickets when tracked default branches advance, and consider an explicit opt-in watch flag (e.g., `--include-untrusted`) for quarantined GitHub items so triage runners do not have to poll.
+
+## Project spine and cross-project DAG
+
+8. **Adopt the four-doc project spine** (`FLAPBOARD-47-adopt-four-doc-project-spine`, in progress). Tighten `docs/charter.md`, author `docs/operating-principles.md` and `docs/glossary.md`, verify `docs/roadmap.md`, and add the 1-line `Docs:` pointer near the top of `AGENTS.md` via `project-charter`. Acceptance: `uvx vantage-check` passes cleanly on all four docs and `repo-audit --checks spine flapboard` passes `5/5`.
+9. **Design human-gated DAG tasks, revisit no-self-filing, and define the Tillr bridge** (`FLAPBOARD-48-human-gated-dag-tasks-and-self-filing`, blocked on `FLAPBOARD-47-adopt-four-doc-project-spine` and `TILLR-287-adopt-four-doc-project-spine`). Define how human-gated / human-interrupt tasks are represented in the cross-project DAG, whether and how to relax the no-self-filing rule without leaking internal execution clutter or violating ephemerality, and Flapboard's side of the Tillr bridge contract (`TILLR-288-connect-flapboard-dag-and-human-gates`).
 
 ## Outstanding ticket follow-through
 
 These are follow-ups, not instructions to deploy, approve a change or merge a pull request.
 
-7. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (`FLAPBOARD-30-host-proxy-trusted-jail-metadata`; proxy identity shipped in [per-token-proxy-scope.md](design/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract and independent revocation checks. The original proposal for jail-specific headers is superseded.
+10. [Confirm the participant contract with consumers](design/policy-and-external-lifecycle.md) (`FLAPBOARD-30-host-proxy-trusted-jail-metadata`; proxy identity shipped in [per-token-proxy-scope.md](design/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract and independent revocation checks. The original proposal for jail-specific headers is superseded.
 
 ## Recently shipped
 
