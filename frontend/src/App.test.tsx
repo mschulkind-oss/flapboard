@@ -205,7 +205,7 @@ describe('router-root live stream', () => {
 
     // Navigation keeps the one router-root connection; original EventSource.close() was never called.
     expect(sources).toHaveLength(1)
-    expect(sources[0]?.url).toBe('/v1/events')
+    expect(sources[0]?.url).toBe('/ui/events')
     expect(closeCalls).toBe(0)
 
     outboxPending = 5
@@ -250,7 +250,7 @@ describe('router-root live stream', () => {
 
     // Navigation keeps the one router-root connection; no per-route source was opened.
     expect(sources).toHaveLength(1)
-    expect(sources[0]?.url).toBe('/v1/events')
+    expect(sources[0]?.url).toBe('/ui/events')
 
     outboxPending = 5
     act(() => {

@@ -63,7 +63,7 @@ describe('useEventStream', () => {
   it('goes LIVE on open and passes parsed messages to onEvent', () => {
     const onEvent = vi.fn()
     const { result } = renderHook(() => useEventStream({ onEvent, eventSourceFactory: factory }))
-    expect(FakeEventSource.instances[0].url).toBe('/v1/events')
+    expect(FakeEventSource.instances[0].url).toBe('/ui/events')
     act(() => FakeEventSource.instances[0].open())
     expect(result.current).toBe('LIVE')
     act(() => FakeEventSource.instances[0].message({ type: 'ticket.created' }))

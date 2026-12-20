@@ -34,7 +34,7 @@ export function DenseTable<T>({
       <table
         className="dense-table"
         data-wrap={wrap ? 'true' : 'false'}
-        style={{ tableLayout: 'fixed', width: `${total}px`, maxWidth: '100%' }}
+        style={{ tableLayout: 'fixed', width: '100%', minWidth: `${total}px` }}
       >
         <caption style={{ textAlign: 'left', color: 'var(--muted)' }}>{caption}</caption>
         <colgroup>

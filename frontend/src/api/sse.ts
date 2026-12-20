@@ -11,7 +11,7 @@ export interface EventStreamOptions {
   onEvent: (data: unknown) => void
   /** Called on every successful open (first connect and reconnects) to refresh what may be missed. */
   onReconnect?: () => void
-  /** Stream path, default /v1/events. */
+  /** Stream path, default /ui/events (browser-authenticated SSE endpoint). */
   path?: string
   /** Injectable for tests; defaults to the global EventSource. */
   eventSourceFactory?: (url: string) => EventSource
@@ -78,7 +78,7 @@ export function useEventStream(opts: EventStreamOptions): LiveStatus {
       if (closed) return
       // No EventSource (old browsers, jsdom without a stub): stay CONNECTING and skip the stream.
       if (!optsRef.current.eventSourceFactory && typeof EventSource === 'undefined') return
-      source = make(API_BASE + (optsRef.current.path ?? '/v1/events'))
+      source = make(API_BASE + (optsRef.current.path ?? '/ui/events'))
       source.onopen = () => {
         attempt = 0
         setStatus('LIVE')

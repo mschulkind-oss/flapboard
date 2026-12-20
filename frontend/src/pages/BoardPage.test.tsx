@@ -108,7 +108,7 @@ describe('BoardPage', () => {
     renderAt('/')
     await screen.findByText('Board refresh stalls after reconnect')
     const es = FakeES.instances[0]
-    expect(es.url).toBe('/v1/events')
+    expect(es.url).toBe('/ui/events')
     act(() => es.onopen?.(new Event('open')))
     expect(screen.getByText('LIVE')).toBeInTheDocument()
     // The first open reconciles the snapshot (it may predate the subscription).

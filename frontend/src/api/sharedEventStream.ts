@@ -33,7 +33,7 @@ export interface SharedStreamOptions {
   /** Defaults to window.localStorage; `null` (or a throwing store) means unusable. */
   storage?: StorageLike | null
   now?: () => number
-  /** Stream path, default /v1/events. */
+  /** Stream path, default /ui/events. */
   path?: string
 }
 
@@ -117,7 +117,7 @@ export class SharedEventStream {
 
   constructor(private readonly opts: SharedStreamOptions = {}) {
     this.now = opts.now ?? Date.now
-    this.path = opts.path ?? '/v1/events'
+    this.path = opts.path ?? '/ui/events'
     // Without EventSource the coordinator stays CONNECTING and never opens a stream.
     if (!opts.eventSourceFactory && typeof EventSource === 'undefined') return
     const storage = probeStorage(opts.storage === undefined ? defaultStorage() : opts.storage)

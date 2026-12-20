@@ -99,7 +99,8 @@ describe('DenseTable', () => {
     expect(table.style.tableLayout).toBe('fixed')
     const cols = Array.from(container.querySelectorAll('colgroup col')) as HTMLTableColElement[]
     expect(cols.map((c) => c.style.width)).toEqual(['120px', '240px'])
-    expect(table.style.width).toBe('360px')
+    expect(table.style.width).toBe('100%')
+    expect(table.style.minWidth).toBe('360px')
   })
 
   it('renders honest absence inside cells', () => {

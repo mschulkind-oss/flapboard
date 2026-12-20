@@ -139,7 +139,7 @@ describe('shared /v1/events stream across tabs', () => {
     a.subscribe(subscriber())
     b.subscribe(subscriber())
     expect(FakeEventSource.instances).toHaveLength(1)
-    expect(FakeEventSource.instances[0].url).toBe('/v1/events')
+    expect(FakeEventSource.instances[0].url).toBe('/ui/events')
   })
 
   it('relays events from the leader to a follower onEvent', () => {

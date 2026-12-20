@@ -238,6 +238,53 @@ for (const theme of THEMES) {
           await expect(graph).toContainText('Depends on')
           await expect(graph).toContainText('Blocks')
         }
+        // Real-browser regressions: live SSE, full-width tables, styled sparklines, non-overlapping nav badges, styled outbox rows.
+        if (view.name === 'board' || view.name === 'ticket') {
+          await expect(page.locator('.ds-live')).toHaveText('LIVE')
+        }
+        const structural = await page.evaluate(() => {
+          const tableFailures: string[] = []
+          for (const tbl of Array.from(document.querySelectorAll<HTMLElement>('.ds-band-body .dense-table'))) {
+            const body = tbl.closest('.ds-band-body') as HTMLElement | null
+            if (!body) continue
+            const bw = body.clientWidth - parseFloat(getComputedStyle(body).paddingLeft) - parseFloat(getComputedStyle(body).paddingRight)
+            if (bw > 0 && tbl.getBoundingClientRect().width < bw * 0.9) {
+              tableFailures.push(`table "${tbl.querySelector('caption')?.textContent}" width=${Math.round(tbl.getBoundingClientRect().width)} < 90% of ${Math.round(bw)}`)
+            }
+          }
+          const navOverlaps: string[] = []
+          for (const li of Array.from(document.querySelectorAll<HTMLElement>('.ds-sidebar li'))) {
+            const a = li.querySelector('a')
+            const count = li.querySelector('.ds-nav-count')
+            if (!a || !count) continue
+            const ar = a.getBoundingClientRect()
+            const cr = count.getBoundingClientRect()
+            if (ar.right > cr.left + 0.5) {
+              navOverlaps.push(`${a.textContent?.trim()}: link.right=${ar.right.toFixed(1)} > count.left=${cr.left.toFixed(1)}`)
+            }
+          }
+          const sparkFailures: string[] = []
+          for (const area of Array.from(document.querySelectorAll<SVGPathElement>('.ds-spark-area'))) {
+            const fill = getComputedStyle(area).fill
+            if (fill === 'rgb(0, 0, 0)' || fill === 'none') {
+              sparkFailures.push(`spark-area fill=${fill}`)
+            }
+          }
+          for (const line of Array.from(document.querySelectorAll<SVGPathElement>('.ds-spark-line'))) {
+            const cs = getComputedStyle(line)
+            if (cs.fill !== 'none' || cs.stroke === 'none') {
+              sparkFailures.push(`spark-line fill=${cs.fill} stroke=${cs.stroke}`)
+            }
+          }
+          const outboxEmptyUnstyled = Array.from(
+            document.querySelectorAll<HTMLElement>('.outbox-gate-empty'),
+          ).filter((el) => parseFloat(getComputedStyle(el).borderTopWidth) === 0).length
+          return { tableFailures, navOverlaps, sparkFailures, outboxEmptyUnstyled }
+        })
+        expect(structural.tableFailures, 'tables fill their band width').toEqual([])
+        expect(structural.navOverlaps, 'sidebar links do not overlap count badges').toEqual([])
+        expect(structural.sparkFailures, 'sparklines styled with theme fill/stroke').toEqual([])
+        expect(structural.outboxEmptyUnstyled, 'empty outbox gates have card borders').toBe(0)
       })
 
       test('no horizontal overflow at 390x844', async ({ page }) => {
