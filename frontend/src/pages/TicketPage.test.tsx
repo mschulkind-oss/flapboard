@@ -79,11 +79,12 @@ describe('TicketDetail: states', () => {
 
   it('renders relationships, follow-ups, context and project links', () => {
     render(<TicketDetail view={linkedView} />)
-    const rel = screen.getByRole('table', { name: 'Relationships' })
+    const rel = screen.getByRole('list', { name: 'Relationships' })
     expect(within(rel).getByText('From Survey')).toBeInTheDocument()
     expect(within(rel).getByText('Depends on')).toBeInTheDocument()
     expect(within(rel).getByText('Blocks')).toBeInTheDocument()
-    expect(within(rel).getAllByRole('row').length).toBe(5)
+    expect(within(rel).getAllByRole('listitem').length).toBe(4)
+    expect(rel.querySelectorAll('.inspector-rel-title[title]').length).toBe(4)
     expect(screen.getByRole('link', { name: 'Open in Vantage ↗' })).toHaveAttribute(
       'href',
       'https://vantage.example/flapboard',

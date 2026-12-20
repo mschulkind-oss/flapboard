@@ -426,30 +426,36 @@ function toGraphNodes(refs: DependencyRefData[] | null, relation: GraphNode['rel
   return (refs ?? []).map<GraphNode>((r) => ({ ...r, relation, restricted: r.id === '' }))
 }
 
-function RelRow({
+function RelItem({
   rel,
   ref_,
 }: {
   rel: string
   ref_: { id: string; display_id: string; status: string; title: string }
 }) {
+  const fullId = ref_.display_id || ref_.id
+  const shortId = ref_.id || ref_.display_id
   return (
-    <tr>
-      <td className="rel-kind">{rel}</td>
-      <td className="code-col">
-        {ref_.display_id ? (
-          <a href={`/tickets/${encodeURIComponent(ref_.display_id)}`}>{ref_.id}</a>
+    <li className="inspector-rel-item">
+      <div className="inspector-rel-head">
+        <span className="inspector-rel-kind">{rel}</span>
+        {ref_.id && ref_.display_id ? (
+          <a
+            className="inspector-rel-id"
+            href={`/tickets/${encodeURIComponent(fullId)}`}
+            title={fullId}
+          >
+            {shortId}
+          </a>
         ) : (
-          'hidden'
+          <span className="muted">hidden</span>
         )}
-      </td>
-      <td>
         <Badge tone={statusTone(ref_.status)}>{ref_.status || 'no status'}</Badge>
-      </td>
-      <td className="title-cell" title={ref_.title}>
-        {ref_.title}
-      </td>
-    </tr>
+      </div>
+      <div className="inspector-rel-title" title={ref_.title || undefined}>
+        {ref_.title || 'untitled'}
+      </div>
+    </li>
   )
 }
 
@@ -599,47 +605,37 @@ function RelationshipsAndContext({ view }: { view: TicketView }) {
         <Notice tone="warn">Follow-up data unavailable (partial).</Notice>
       )}
       {hasRel && (
-        <table className="dense-table inspector-rel-table" aria-label="Relationships">
-          <thead>
-            <tr>
-              <th>REL</th>
-              <th>ID</th>
-              <th>STATUS</th>
-              <th>TITLE</th>
-            </tr>
-          </thead>
-          <tbody>
-            {view.FromSurvey && (
-              <RelRow
-                rel="From Survey"
-                ref_={{
-                  id: view.FromSurvey.ID,
-                  display_id: view.FromSurvey.DisplayID,
-                  status: view.FromSurvey.Status,
-                  title: view.FromSurvey.Title,
-                }}
-              />
-            )}
-            {deps.map((d) => (
-              <RelRow key={`dep-${d.id}`} rel="Depends on" ref_={d} />
-            ))}
-            {blocks.map((b) => (
-              <RelRow key={`blk-${b.id}`} rel="Blocks" ref_={b} />
-            ))}
-            {followups.map((f) => (
-              <RelRow
-                key={`fu-${f.Ticket.id}`}
-                rel="Follow-up"
-                ref_={{
-                  id: f.Ticket.id,
-                  display_id: f.DisplayID,
-                  status: f.Ticket.status,
-                  title: f.Ticket.title,
-                }}
-              />
-            ))}
-          </tbody>
-        </table>
+        <ul className="inspector-rel-list" aria-label="Relationships">
+          {view.FromSurvey && (
+            <RelItem
+              rel="From Survey"
+              ref_={{
+                id: view.FromSurvey.ID,
+                display_id: view.FromSurvey.DisplayID,
+                status: view.FromSurvey.Status,
+                title: view.FromSurvey.Title,
+              }}
+            />
+          )}
+          {deps.map((d) => (
+            <RelItem key={`dep-${d.id}`} rel="Depends on" ref_={d} />
+          ))}
+          {blocks.map((b) => (
+            <RelItem key={`blk-${b.id}`} rel="Blocks" ref_={b} />
+          ))}
+          {followups.map((f) => (
+            <RelItem
+              key={`fu-${f.Ticket.id}`}
+              rel="Follow-up"
+              ref_={{
+                id: f.Ticket.id,
+                display_id: f.DisplayID,
+                status: f.Ticket.status,
+                title: f.Ticket.title,
+              }}
+            />
+          ))}
+        </ul>
       )}
       {ctxKeys.length > 0 && (
         <dl className="inspector-dl inspector-ctx">
