@@ -3369,29 +3369,244 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 	gate := s.newWebReadGateForRequest(r)
 	wa := s.newWebAggregates(gate)
 
+	data := s.outboxPageData(wa)
+	sidebar, _ := s.buildUnifiedSidebarFor(r, "", gate, wa)
+	sidebar.OutboxActive = true
+	data.Sidebar = sidebar
+	data.CommentsUnavailable = data.CommentsUnavailable || sidebar.OutboxUnavailable
+	data.HumanAuthenticated = sidebar.HumanAuthenticated
+
+	dbDur := time.Since(tDB)
+	tRender := time.Now()
+	var buf bytes.Buffer
+	if err := s.rendererFor(r).RenderOutbox(&buf, data); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	renderDur := time.Since(tRender)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, time.Since(totalStart)))
+	_, _ = w.Write(buf.Bytes())
+}
+
+// outboxGateLifecycleStates are the lifecycle states that create an Outbox gate decision.
+var outboxGateLifecycleStates = []string{"quarantined", "awaiting_build_approval", "awaiting_outbox"}
+
+// outboxSelection is the set of pending Outbox decisions readable by one request. It is selected
+// once per request (memoized on webAggregates) and shared by the Outbox page and the sidebar badge,
+// so both always count the same decisions. It holds records only: no markup is rendered here.
+// Gate tickets are selected by lifecycle state in the index before any limit, so terminal or
+// unrelated tickets cannot push a pending decision out of view.
+type outboxSelection struct {
+	comments     []model.Comment
+	parents      map[string]model.Ticket
+	commentsErr  error
+	summaries    map[string]model.ProjectSummary
+	summariesErr error
+
+	quarantined   []model.Ticket
+	buildApproval []model.Ticket
+	skipOutbox    []model.Ticket
+	ticketsErr    error
+
+	proposals    []model.PolicyProposal
+	proposalsErr error
+
+	bridge    []web.OutboxBridgeItem
+	bridgeErr error
+
+	prActions    []web.PRActionCard
+	prActionsErr error
+}
+
+// pendingCount is the number of pending decisions the Outbox page lists.
+func (sel *outboxSelection) pendingCount() int {
+	return len(sel.comments) + len(sel.quarantined) + len(sel.buildApproval) + len(sel.skipOutbox) +
+		len(sel.proposals) + len(sel.bridge) + len(sel.prActions)
+}
+
+// outboxSelectionFor returns the request's pending Outbox selection, computing it once.
+func (s *Server) outboxSelectionFor(wa *webAggregates) *outboxSelection {
+	if wa.outbox != nil {
+		return wa.outbox
+	}
+	gate := wa.gate
+	sel := &outboxSelection{
+		proposals: []model.PolicyProposal{},
+		bridge:    []web.OutboxBridgeItem{},
+		prActions: []web.PRActionCard{},
+	}
+
 	outboxComments, parents, commentsErr := s.webOutboxCommentsChecked(wa)
 	if commentsErr != nil {
 		s.warnSidebar("outbox comments", commentsErr)
+	}
+	sel.commentsErr = commentsErr
+	sel.parents = parents
+	for _, c := range outboxComments {
+		if _, ok := parents[c.TicketID]; ok {
+			sel.comments = append(sel.comments, c)
+		}
 	}
 
 	allSummaries, summariesErr := s.hub.ListProjectSummaries()
 	if summariesErr != nil {
 		s.warnSidebar("project summaries", summariesErr)
 	}
-	summaryBySlug := make(map[string]model.ProjectSummary, len(allSummaries))
+	sel.summariesErr = summariesErr
+	sel.summaries = make(map[string]model.ProjectSummary, len(allSummaries))
 	for _, ps := range wa.projectSummaries(allSummaries) {
-		summaryBySlug[ps.Slug] = ps
+		sel.summaries[ps.Slug] = ps
 	}
 
-	items := make([]web.OutboxItem, 0, len(outboxComments))
-	for _, c := range outboxComments {
-		tk, ok := parents[c.TicketID]
-		if !ok {
+	// Gate tickets are drawn from the ticket-read candidate set before any cap, so conditional
+	// rules cannot starve readable tickets behind hidden ones.
+	var allTickets []model.Ticket
+	var ticketsErr error
+	if wa.ok && len(wa.allowed) > 0 {
+		if wa.hasConditional {
+			if wa.ready() {
+				for _, tk := range wa.permittedTickets() {
+					if tk.Kind != model.KindRoadmap {
+						allTickets = append(allTickets, tk)
+					}
+				}
+			} else {
+				ticketsErr = errors.New("conditional outbox ticket query failed")
+			}
+		} else {
+			allTickets, ticketsErr = s.hub.ListTickets(index.ListFilter{Projects: wa.allowed, LifecycleStates: outboxGateLifecycleStates})
+		}
+	} else if gate != nil && gate.loadErr {
+		ticketsErr = errors.New("outbox read policy unavailable")
+	}
+	sel.ticketsErr = ticketsErr
+	if ticketsErr != nil {
+		s.warnSidebar("outbox gate tickets", ticketsErr)
+	} else {
+		outboxCommentTickets := make(map[string]bool, len(sel.comments))
+		for _, c := range sel.comments {
+			outboxCommentTickets[sel.parents[c.TicketID].ID] = true
+		}
+		for _, tk := range allTickets {
+			if !gate.allowsTicket(tk) {
+				continue
+			}
+			tk = gate.sanitizeTicket(tk)
+			switch tk.LifecycleState {
+			case "quarantined":
+				if !model.IsTerminalStatus(tk.Status) {
+					sel.quarantined = append(sel.quarantined, tk)
+				}
+			case "awaiting_build_approval":
+				sel.buildApproval = append(sel.buildApproval, tk)
+			case "awaiting_outbox":
+				if !outboxCommentTickets[tk.ID] {
+					sel.skipOutbox = append(sel.skipOutbox, tk)
+				}
+			}
+		}
+	}
+
+	rawProposals, proposalsErr := s.hub.ListPolicyProposals(model.PolicyProposalPending)
+	if proposalsErr != nil {
+		s.warnSidebar("policy proposals", proposalsErr)
+	}
+	sel.proposalsErr = proposalsErr
+	for _, p := range rawProposals {
+		if !gate.proposalReadable(p.Project) || (p.Project == "" && gate.bound != nil) {
 			continue
 		}
+		sel.proposals = append(sel.proposals, p)
+	}
+
+	rawBridge, bridgeErr := s.hub.ListBridgeOutbox("")
+	if bridgeErr != nil {
+		s.warnSidebar("bridge outbox", bridgeErr)
+	} else {
+		for _, it := range rawBridge {
+			if it.Status != model.BridgeOutboxPending && it.Status != model.BridgeOutboxFailed {
+				continue
+			}
+			locals, ok := s.bridgeOutboxVisible(gate, it)
+			if !ok {
+				continue
+			}
+			payloadReadable := true
+			for _, payloadTicket := range it.Payload.Tickets {
+				tk, _, err := s.hub.GetTicket(payloadTicket.RemoteID, "")
+				if err != nil || !gate.allowsTicket(tk) {
+					payloadReadable = false
+					break
+				}
+			}
+			if !payloadReadable {
+				continue
+			}
+			sel.bridge = append(sel.bridge, web.OutboxBridgeItem{
+				Item:          it,
+				LocalProjects: locals,
+				TicketCount:   len(it.Payload.Tickets),
+			})
+		}
+	}
+	sel.bridgeErr = bridgeErr
+
+	allPRActions, prActionsErr := s.openPRActionCardsChecked("")
+	if prActionsErr != nil {
+		s.warnSidebar("PR actions", prActionsErr)
+	}
+	sel.prActionsErr = prActionsErr
+	for _, card := range allPRActions {
+		if gate.ticketIDReadable(card.TicketID) {
+			sel.prActions = append(sel.prActions, card)
+		}
+	}
+
+	wa.outbox = sel
+	return sel
+}
+
+// outboxGateTicket renders one gate ticket card for the Outbox page.
+func (s *Server) outboxGateTicket(sel *outboxSelection, tk model.Ticket) web.OutboxGateTicket {
+	var repo string
+	var meta map[string]string
+	if ps, ok := sel.summaries[tk.Project]; ok {
+		repo = ps.Repo
+		meta = ps.Metadata
+	}
+	lctx := web.ResolveLinkContext(tk.Project, repo, meta, s.opts.LinkConfig)
+	var extKey, extURL, extKind string
+	if tk.ExternalRef != nil {
+		extKey = tk.ExternalRef.Key
+		extURL = tk.ExternalRef.URL
+		switch strings.ToLower(strings.TrimSpace(tk.ExternalRef.Kind)) {
+		case "pr":
+			extKind = "PR"
+		case "issue":
+			extKind = "Issue"
+		}
+	}
+	return web.OutboxGateTicket{
+		Ticket:       tk,
+		DisplayID:    tk.DisplayID(),
+		BodyHTML:     s.web.RenderMarkdown(tk.Body, lctx),
+		ExternalKey:  extKey,
+		ExternalURL:  extURL,
+		ExternalKind: extKind,
+	}
+}
+
+// outboxPageData renders the Outbox page's cards from the shared pending selection.
+func (s *Server) outboxPageData(wa *webAggregates) web.OutboxData {
+	sel := s.outboxSelectionFor(wa)
+
+	items := make([]web.OutboxItem, 0, len(sel.comments))
+	for _, c := range sel.comments {
+		tk := sel.parents[c.TicketID]
 		var repo string
 		var meta map[string]string
-		if ps, ok := summaryBySlug[tk.Project]; ok {
+		if ps, ok := sel.summaries[tk.Project]; ok {
 			repo = ps.Repo
 			meta = ps.Metadata
 		}
@@ -3424,95 +3639,16 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	outboxCommentTickets := make(map[string]bool, len(items))
-	for _, it := range items {
-		outboxCommentTickets[it.Ticket.ID] = true
+	gateCards := func(tks []model.Ticket) []web.OutboxGateTicket {
+		var out []web.OutboxGateTicket
+		for _, tk := range tks {
+			out = append(out, s.outboxGateTicket(sel, tk))
+		}
+		return out
 	}
 
-	// Gate tickets are drawn from the ticket-read candidate set before any cap, so conditional
-	// rules cannot starve readable tickets behind hidden ones.
-	var quarantinedItems, buildApprovalItems, skipOutboxItems []web.OutboxGateTicket
-	var allTickets []model.Ticket
-	var ticketsErr error
-	if wa.ok && len(wa.allowed) > 0 {
-		if wa.hasConditional {
-			if wa.ready() {
-				for _, tk := range wa.permittedTickets() {
-					if tk.Kind != model.KindRoadmap {
-						allTickets = append(allTickets, tk)
-					}
-				}
-			} else {
-				ticketsErr = errors.New("conditional outbox ticket query failed")
-			}
-		} else {
-			allTickets, ticketsErr = s.hub.ListTickets(index.ListFilter{Projects: wa.allowed, Limit: 200})
-		}
-	} else if wa.gate != nil && wa.gate.loadErr {
-		ticketsErr = errors.New("outbox read policy unavailable")
-	}
-	if ticketsErr != nil {
-		s.warnSidebar("outbox gate tickets", ticketsErr)
-	} else {
-		if len(allTickets) > 200 {
-			allTickets = allTickets[:200]
-		}
-		for _, tk := range allTickets {
-			if !gate.allowsTicket(tk) {
-				continue
-			}
-			tk = gate.sanitizeTicket(tk)
-
-			var repo string
-			var meta map[string]string
-			if ps, ok := summaryBySlug[tk.Project]; ok {
-				repo = ps.Repo
-				meta = ps.Metadata
-			}
-			lctx := web.ResolveLinkContext(tk.Project, repo, meta, s.opts.LinkConfig)
-			var extKey, extURL, extKind string
-			if tk.ExternalRef != nil {
-				extKey = tk.ExternalRef.Key
-				extURL = tk.ExternalRef.URL
-				switch strings.ToLower(strings.TrimSpace(tk.ExternalRef.Kind)) {
-				case "pr":
-					extKind = "PR"
-				case "issue":
-					extKind = "Issue"
-				}
-			}
-			gt := web.OutboxGateTicket{
-				Ticket:       tk,
-				DisplayID:    tk.DisplayID(),
-				BodyHTML:     s.web.RenderMarkdown(tk.Body, lctx),
-				ExternalKey:  extKey,
-				ExternalURL:  extURL,
-				ExternalKind: extKind,
-			}
-			switch tk.LifecycleState {
-			case "quarantined":
-				if !model.IsTerminalStatus(tk.Status) {
-					quarantinedItems = append(quarantinedItems, gt)
-				}
-			case "awaiting_build_approval":
-				buildApprovalItems = append(buildApprovalItems, gt)
-			case "awaiting_outbox":
-				if !outboxCommentTickets[tk.ID] {
-					skipOutboxItems = append(skipOutboxItems, gt)
-				}
-			}
-		}
-	}
-
-	rawProposals, proposalsErr := s.hub.ListPolicyProposals(model.PolicyProposalPending)
-	if proposalsErr != nil {
-		s.warnSidebar("policy proposals", proposalsErr)
-	}
-	proposals := make([]web.OutboxProposalItem, 0, len(rawProposals))
-	for _, p := range rawProposals {
-		if !gate.proposalReadable(p.Project) || (p.Project == "" && gate.bound != nil) {
-			continue
-		}
+	proposals := make([]web.OutboxProposalItem, 0, len(sel.proposals))
+	for _, p := range sel.proposals {
 		var changesJSON string
 		if len(p.Changes) > 0 {
 			if b, jerr := json.MarshalIndent(p.Changes, "", "  "); jerr == nil {
@@ -3525,81 +3661,21 @@ func (s *Server) handleWebOutbox(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	bridgeItems := make([]web.OutboxBridgeItem, 0)
-	rawBridge, bridgeErr := s.hub.ListBridgeOutbox("")
-	if bridgeErr != nil {
-		s.warnSidebar("bridge outbox", bridgeErr)
-	} else {
-		for _, it := range rawBridge {
-			if it.Status != model.BridgeOutboxPending && it.Status != model.BridgeOutboxFailed {
-				continue
-			}
-			locals, ok := s.bridgeOutboxVisible(gate, it)
-			if !ok {
-				continue
-			}
-			payloadReadable := true
-			for _, payloadTicket := range it.Payload.Tickets {
-				tk, _, err := s.hub.GetTicket(payloadTicket.RemoteID, "")
-				if err != nil || !gate.allowsTicket(tk) {
-					payloadReadable = false
-					break
-				}
-			}
-			if !payloadReadable {
-				continue
-			}
-			bridgeItems = append(bridgeItems, web.OutboxBridgeItem{
-				Item:          it,
-				LocalProjects: locals,
-				TicketCount:   len(it.Payload.Tickets),
-			})
-		}
-	}
-
-	totalPending := len(items) + len(quarantinedItems) + len(buildApprovalItems) + len(skipOutboxItems) + len(proposals) + len(bridgeItems)
-	allPRActions, prActionsErr := s.openPRActionCardsChecked("")
-	if prActionsErr != nil {
-		s.warnSidebar("PR actions", prActionsErr)
-	}
-	prActions := make([]web.PRActionCard, 0, len(allPRActions))
-	for _, card := range allPRActions {
-		if gate.ticketIDReadable(card.TicketID) {
-			prActions = append(prActions, card)
-		}
-	}
-	totalPending += len(prActions)
-
-	sidebar, _ := s.buildUnifiedSidebarFor(r, "", gate, wa)
-	sidebar.OutboxActive = true
-
-	dbDur := time.Since(tDB)
-	tRender := time.Now()
-	var buf bytes.Buffer
-	if err := s.rendererFor(r).RenderOutbox(&buf, web.OutboxData{
-		Sidebar:              sidebar,
-		CommentsUnavailable:  commentsErr != nil || sidebar.OutboxUnavailable,
-		TicketsUnavailable:   ticketsErr != nil || summariesErr != nil,
-		ProposalsUnavailable: proposalsErr != nil,
-		BridgeUnavailable:    bridgeErr != nil,
-		PRActionsUnavailable: prActionsErr != nil,
-		HumanAuthenticated:   sidebar.HumanAuthenticated,
+	return web.OutboxData{
+		CommentsUnavailable:  sel.commentsErr != nil,
+		TicketsUnavailable:   sel.ticketsErr != nil || sel.summariesErr != nil,
+		ProposalsUnavailable: sel.proposalsErr != nil,
+		BridgeUnavailable:    sel.bridgeErr != nil,
+		PRActionsUnavailable: sel.prActionsErr != nil,
 		Items:                items,
-		QuarantinedItems:     quarantinedItems,
-		BuildApprovalItems:   buildApprovalItems,
-		SkipOutboxItems:      skipOutboxItems,
+		QuarantinedItems:     gateCards(sel.quarantined),
+		BuildApprovalItems:   gateCards(sel.buildApproval),
+		SkipOutboxItems:      gateCards(sel.skipOutbox),
 		PolicyProposals:      proposals,
-		BridgeOutboxItems:    bridgeItems,
-		PRActions:            prActions,
-		TotalPending:         totalPending,
-	}); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		BridgeOutboxItems:    sel.bridge,
+		PRActions:            sel.prActions,
+		TotalPending:         sel.pendingCount(),
 	}
-	renderDur := time.Since(tRender)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Server-Timing", formatServerTiming(dbDur, renderDur, time.Since(totalStart)))
-	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *Server) handleWebOutboxApprove(w http.ResponseWriter, r *http.Request) {
@@ -4618,23 +4694,23 @@ func (s *Server) buildUnifiedSidebarFor(r *http.Request, selected string, gate *
 		} else {
 			sb.ActiveSurveyCount = n
 		}
-		comments, _, commentsErr := s.webOutboxCommentsChecked(wa)
-		if commentsErr != nil {
-			s.warnSidebar("outbox count", commentsErr)
+		sel := s.outboxSelectionFor(wa)
+		if sel.commentsErr != nil {
+			s.warnSidebar("outbox count", sel.commentsErr)
 			sb.OutboxUnavailable = true
 		} else {
-			sb.OutboxCount = len(comments)
+			sb.OutboxCount = sel.pendingCount()
 		}
 	} else {
 		sb.ActiveSurveyCount = wa.activeSurveyCount()
 		sb.ActiveSurveyUnavailable = conditionalErr != nil
-		_, _, commentsErr := s.webOutboxCommentsChecked(wa)
-		commentsErr = errors.Join(commentsErr, conditionalErr)
+		sel := s.outboxSelectionFor(wa)
+		commentsErr := errors.Join(sel.commentsErr, conditionalErr)
 		if commentsErr != nil {
 			s.warnSidebar("outbox count", commentsErr)
 			sb.OutboxUnavailable = true
 		} else {
-			sb.OutboxCount = wa.outboxCount()
+			sb.OutboxCount = sel.pendingCount()
 		}
 	}
 	if n, err := s.roadmapReadableCountChecked(gate, wa.discoverable); err != nil {

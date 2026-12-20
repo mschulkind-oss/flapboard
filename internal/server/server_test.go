@@ -5702,6 +5702,117 @@ func TestOutboxConditionalRoadmapsDoNotConsumeGateTicketCap(t *testing.T) {
 	}
 }
 
+// TestOutboxPendingDecisionsSurviveTicketCapAndCountInSidebar pins two regressions: a gate ticket
+// older than 200 newer tickets must stay listed (selection happens before any limit), and the
+// sidebar Outbox count must cover every pending decision, not only outgoing comments. Publishing a
+// reply afterwards must not hide the gate ticket again.
+func TestOutboxPendingDecisionsSurviveTicketCapAndCountInSidebar(t *testing.T) {
+	t.Parallel()
+	for _, conditional := range []bool{false, true} {
+		name := "fast-path"
+		if conditional {
+			name = "conditional-path"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ts, _, h := newPolicyTestServer(t, true)
+			gate, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+				Project: "alpha", Actor: "test", Kind: "task", Title: "PENDING GATE BEYOND CAP",
+				Ref:        model.ExternalRef{Adapter: "github", Key: "pending/issue#1", Kind: "issue", State: "open", URL: "https://example.test/pending-1"},
+				Provenance: "github:pending/issue", Trust: model.TrustUntrusted, Sensitivity: model.SensitivityPublic,
+				LifecycleState: "quarantined",
+			})
+			if err != nil {
+				t.Fatalf("UpsertExternalTicket(gate): %v", err)
+			}
+			// Newer ordinary tickets push the gate ticket out of the 200 most recently updated rows.
+			for i := 0; i < 205; i++ {
+				created, err := h.Store().CreateTicket(model.Ticket{
+					Project: "alpha", Kind: "task", Title: fmt.Sprintf("NEWER TASK %03d", i),
+					Status: "open", Priority: "normal", Reporter: "test",
+				})
+				if err != nil {
+					t.Fatalf("Store.CreateTicket(task %d): %v", i, err)
+				}
+				if _, err := h.Index().UpsertTicketAndEvent(created, model.Event{
+					Type: "ticket.created", Project: created.Project, TicketID: created.ID, DisplayID: created.DisplayID(), Status: created.Status, Kind: created.Kind,
+				}, ""); err != nil {
+					t.Fatalf("Index.UpsertTicketAndEvent(task %d): %v", i, err)
+				}
+			}
+			if conditional {
+				h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+					ID: "conditional-pending-cap", Actions: []string{policy.ActionTicketRead}, Kinds: []string{"bug"}, Effect: "forbid",
+				})
+			}
+			requireGate := func(view web.OutboxData, wantCount int) {
+				t.Helper()
+				listed := false
+				for _, q := range view.QuarantinedItems {
+					listed = listed || q.Ticket.ID == gate.ID
+				}
+				if !listed {
+					t.Fatalf("gate ticket %s hidden by the ticket cap", gate.ID)
+				}
+				if view.Sidebar.OutboxCount != wantCount || view.TotalPending != wantCount {
+					t.Fatalf("OutboxCount = %d, TotalPending = %d, want %d", view.Sidebar.OutboxCount, view.TotalPending, wantCount)
+				}
+			}
+			code, view, _ := webGetOutboxView(t, ts, "tok-alpha", "")
+			if code != http.StatusOK {
+				t.Fatalf("GET /v1/ui/outbox = %d, want 200", code)
+			}
+			requireGate(view, 1)
+
+			parent, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+				Project: "alpha", Actor: "test", Kind: "task", Title: "REPLY PARENT",
+				Ref:        model.ExternalRef{Adapter: "github", Key: "pending/issue#2", Kind: "issue", State: "open", URL: "https://example.test/pending-2"},
+				Provenance: "github:pending/issue", Trust: model.TrustUntrusted, Sensitivity: model.SensitivityPublic,
+			})
+			if err != nil {
+				t.Fatalf("UpsertExternalTicket(parent): %v", err)
+			}
+			_, reply, _, err := h.AddComment(parent.ID, hub.AddCommentInput{Body: "published reply", Visibility: model.VisibilityPublic, Actor: "agent"})
+			if err != nil {
+				t.Fatalf("AddComment: %v", err)
+			}
+			listsReply := func(v web.OutboxData) bool {
+				for _, it := range v.Items {
+					if it.Comment.ID == reply.ID {
+						return true
+					}
+				}
+				return false
+			}
+			code, view, _ = webGetOutboxView(t, ts, "tok-alpha", "")
+			if code != http.StatusOK {
+				t.Fatalf("GET /v1/ui/outbox after reply = %d, want 200", code)
+			}
+			requireGate(view, 2)
+			if !listsReply(view) {
+				t.Fatalf("queued reply %s not listed as pending", reply.ID)
+			}
+
+			// Publish the reply through the approval path. It must leave the pending set, and the gate
+			// ticket that was hidden by the cap must stay visible with the count back to one.
+			h.SetCommentPublisher(hub.PublishCommentFunc(func(_ context.Context, _ model.ExternalRef, _ string) (hub.ExternalPublishResult, error) {
+				return hub.ExternalPublishResult{ExternalID: "1", ExternalURL: "https://example.test/pending-2#1"}, nil
+			}))
+			if _, _, err := h.ApproveOutboxComment(context.Background(), parent.ID, reply.ID, hub.ApproveOutboxCommentInput{Actor: "human"}); err != nil {
+				t.Fatalf("ApproveOutboxComment: %v", err)
+			}
+			code, view, _ = webGetOutboxView(t, ts, "tok-alpha", "")
+			if code != http.StatusOK {
+				t.Fatalf("GET /v1/ui/outbox after approve = %d, want 200", code)
+			}
+			requireGate(view, 1)
+			if listsReply(view) {
+				t.Fatalf("published reply %s still listed as pending", reply.ID)
+			}
+		})
+	}
+}
+
 func TestWebOutboxReadFailureIsUnavailableNotEmpty(t *testing.T) {
 	t.Parallel()
 	_, srv, h := newPolicyTestServer(t, true)

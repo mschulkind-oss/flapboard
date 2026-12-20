@@ -28,6 +28,9 @@ type webAggregates struct {
 
 	permittedLoaded bool
 	permitted       []model.Ticket
+
+	// outbox memoizes the request's pending Outbox selection, shared by the page and sidebar.
+	outbox *outboxSelection
 }
 
 // newWebAggregates captures the request's discovery and ticket-read candidate sets once.
