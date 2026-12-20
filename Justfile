@@ -224,6 +224,7 @@ frontend-check:
 e2e *args: web-sync
     #!/usr/bin/env bash
     set -euo pipefail
+    if [ ! -x node_modules/.bin/playwright ]; then npm ci; fi
     CGO_ENABLED=0 go build -trimpath -o flapboard ./cmd/flapboard
     ver="$(node -p 'require("./node_modules/@playwright/test/package.json").version')"
     podman run --rm --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo/frontend \
@@ -256,16 +257,27 @@ lint-ci:
     statemap gen --go --check --out internal/lifecycle/lifecycle.go docs/design/external-lifecycle.sm
     sh scripts/test-changelog-section.sh
     sh scripts/release-tag-matches_test.sh
+    sh scripts/testing-floor-recipes_test.sh
 
 test *args:
     go test -race ./... {{args}}
 
 # Go statement coverage over ./...; fails when the total is below threshold (not part of check-ci or CI).
 coverage threshold="70":
+    #!/usr/bin/env bash
+    set -euo pipefail
     go test -race -covermode=atomic -coverprofile=coverage.out ./...
     total="$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}')"
+    num="${total%\%}"
+    if ! printf '%s\n' "$num" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+        echo "coverage: no parseable 'total:' line in go tool cover -func=coverage.out (got '${total}'); failing closed" >&2
+        exit 1
+    fi
     echo "total statement coverage: ${total} (threshold: {{threshold}}%)"
-    awk -v t="$total" -v th="{{threshold}}" 'BEGIN { exit !(t+0 >= th+0) }'
+    if ! awk -v t="$num" -v th="{{threshold}}" 'BEGIN { exit !(t+0 >= th+0) }'; then
+        echo "coverage: ${total} is below the {{threshold}}% threshold" >&2
+        exit 1
+    fi
 
 fuzz time="5s":
     go test -run=^$ -fuzz=^FuzzParseTicketID$ -fuzztime={{time}} ./internal/model
