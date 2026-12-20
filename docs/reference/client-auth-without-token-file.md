@@ -21,7 +21,7 @@ tags: [cli, auth, proxy, doctor]
 | Client-mode health and auth diagnostics | `internal/cli` (`doctorClientChecks`) |
 | Config path and `config.yaml` token resolution | `internal/config` (`DefaultConfigPath`, `(*Config).ResolveTokens`) |
 
-**Reads with:** [`client-doctor-and-watch-actor-scope.md`](../design/client-doctor-and-watch-actor-scope.md) (client-mode `flapboard doctor` check sequence), [`founding.md`](../design/founding.md) (hub bearer authentication and `--trust-actor-header` reverse-proxy handling).
+**Reads with:** [`client-doctor-and-watch-actor-scope.md`](./client-doctor-and-watch-actor-scope.md) (client-mode `flapboard doctor` check sequence and `watch` actor scope inference), [`founding.md`](../design/founding.md) (hub bearer authentication and `--trust-actor-header` reverse-proxy handling).
 
 ---
 

@@ -58,7 +58,7 @@ When any subcommand returns an error other than `flag.ErrHelp`, `Run` writes `er
 
 ## `flapboard doctor` Mode Selection and Repairs
 
-`cmdDoctor` inspects either the host installation or a remote client connection, chosen by `doctorMode`: explicit `--server` or `--client` wins (passing both fails), followed by any non-empty `--url` / `FLAPBOARD_URL`, followed by a config declaring `client_url` without `store_dir`; everything else defaults to server mode.
+`cmdDoctor` inspects either the host installation or a remote client connection, chosen by `doctorMode`: explicit `--server` or `--client` wins (passing both fails), followed by any non-empty `--url` / `FLAPBOARD_URL`, followed by a config declaring `client_url` without `store_dir`; everything else defaults to server mode (see [`client-doctor-and-watch-actor-scope.md`](../client-doctor-and-watch-actor-scope.md) for the full client-mode probe sequence and `--json` envelope).
 
 Every probe produces a `doctorCheck` (`name`, `ok`, `detail`, optional `hint`). Passing checks leave `hint` empty (`omitempty`). Every failing check calls `doctorRepair(name, err, detail)` so both human output (`fix:` indented under `✗ <name>`) and `--json` output carry a concrete next step:
 

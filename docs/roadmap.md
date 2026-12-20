@@ -33,6 +33,7 @@ These are follow-ups, not instructions to deploy, approve a change or merge a pu
 
 ## Recently shipped
 
+- [Client-only `flapboard doctor` and `watch` actor scope inference](reference/client-doctor-and-watch-actor-scope.md) (`07d4107`, `473c948`). Shipped client-mode auto-detection and remote health/auth probes without creating `flapboard.db`, unified `--json` output across client and server modes, and `FLAPBOARD_ACTOR` default `--for` scope inference in `flapboard watch`.
 - **Four-doc project spine** (`4579a9e`). Finalized [charter.md](charter.md), [operating-principles.md](operating-principles.md), [glossary.md](glossary.md), and reconciled [roadmap.md](roadmap.md) with the 1-line `Docs:` pointer in `AGENTS.md`.
 - [Portfolio testing floor and Playwright real-browser E2E suite](design/testing-floor-and-playwright-e2e.md) (`7d2a44d`, `02735df`, `2e61402`, `966ef61`, `68953dd`). Added `just coverage` (70% threshold), report-only `just mutate`, `frontend/playwright.config.ts`, real-browser behavioral and invariant Playwright tests via `just e2e`, and the `Linux (Playwright e2e)` CI job.
 
