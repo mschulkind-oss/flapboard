@@ -3,7 +3,7 @@ title: "Unified Web UI AppShell and CLI-Boundary Hints — Companion Build Plan"
 status: accepted
 stage: DECIDED
 planning-actions: none
-next: "Execute Tasks ws-1, ws-2, and ws-3 in order (OQ-6 persona alignment is already landed in docs/design/user-stories-first-time-and-boards.md)."
+next: "Execute Tasks ws-1, ws-2, and ws-3 in order (OQ-6 persona alignment is already landed in docs/reference/multi-project-boards-and-onboarding.md)."
 depends-on:
   - ./web-ui-persona-flow-decisions.md
 tags: [plan, web-ui, frontend, ux, personas]
@@ -15,7 +15,7 @@ summary: "Build plan for converging all seven React SPA routes onto one unified 
 **Status:** 2026-12-20. Implementation authorized against `main` at `55405fe`.
 **Design:** [`web-ui-persona-flow-decisions.md`](web-ui-persona-flow-decisions.md) ([`OQ-1`](web-ui-persona-flow-decisions.md#OQ-1) through [`OQ-6`](web-ui-persona-flow-decisions.md#OQ-6); audit findings `F-8`, `F-9`, `F-18`, `F-19`).
 
-> **Precedence.** [`web-ui-persona-flow-decisions.md`](web-ui-persona-flow-decisions.md) owns all product decisions ([`OQ-1`](web-ui-persona-flow-decisions.md#OQ-1)–[`OQ-6`](web-ui-persona-flow-decisions.md#OQ-6)). Persona alignment ([`OQ-6`](web-ui-persona-flow-decisions.md#OQ-6)) is already complete in [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md); the tasks below (`ws-1` through `ws-3`) cover the React SPA implementation exclusively. Never edit `docs/` from a `build` seat.
+> **Precedence.** [`web-ui-persona-flow-decisions.md`](web-ui-persona-flow-decisions.md) owns all product decisions ([`OQ-1`](web-ui-persona-flow-decisions.md#OQ-1)–[`OQ-6`](web-ui-persona-flow-decisions.md#OQ-6)). Persona alignment ([`OQ-6`](web-ui-persona-flow-decisions.md#OQ-6)) is already complete in [`multi-project-boards-and-onboarding.md`](../reference/multi-project-boards-and-onboarding.md#canonical-personas-and-reference-workflows); the tasks below (`ws-1` through `ws-3`) cover the React SPA implementation exclusively. Never edit `docs/` from a `build` seat.
 
 ## Build Boundaries
 

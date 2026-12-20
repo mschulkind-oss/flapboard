@@ -8,7 +8,7 @@ summary: "Settles six post-cutover React SPA product decisions: one unified AppS
 
 # Flapboard Web UI stays a read-and-approve board with one unified AppShell
 
-**Status:** 2026-12-20. All six rulings accepted; [`OQ-6`](#OQ-6) persona alignment is complete in [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md), and frontend convergence ([`OQ-1`](#OQ-1)–[`OQ-5`](#OQ-5)) is tracked in [`web-ui-persona-flow-decisions-plan.md`](web-ui-persona-flow-decisions-plan.md). Verified against `main` at `55405fe`.
+**Status:** 2026-12-20. All six rulings accepted; [`OQ-6`](#OQ-6) persona alignment is complete in [`multi-project-boards-and-onboarding.md`](../reference/multi-project-boards-and-onboarding.md#canonical-personas-and-reference-workflows), and frontend convergence ([`OQ-1`](#OQ-1)–[`OQ-5`](#OQ-5)) is tracked in [`web-ui-persona-flow-decisions-plan.md`](web-ui-persona-flow-decisions-plan.md). Verified against `main` at `55405fe`.
 
 > **In short.** All seven React SPA routes converge on one unified `AppShell` (deleting `TicketShell`). Browser mutations remain narrowly scoped to `/outbox` (plus existing `/feedback` and siding GitHub filing), while surveys, roadmap approvals, and general ticket filing stay on the CLI with copyable `CmdCopy` hints.
 
@@ -22,7 +22,7 @@ summary: "Settles six post-cutover React SPA product decisions: one unified AppS
 
 **Needs your ruling:** None (0 open questions).
 
-**Reads with:** [`web-ui-persona-flow-decisions-plan.md`](web-ui-persona-flow-decisions-plan.md) (companion build plan: Tasks `ws-1`–`ws-3`), [`web-ui-persona-flow-audit.md`](../audits/web-ui-persona-flow-audit.md) (source walkthrough of all seven React SPA routes), [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md) (canonical four-persona definitions and dense-operator contracts), [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) (narrative workflows aligned to the four operator personas).
+**Reads with:** [`web-ui-persona-flow-decisions-plan.md`](web-ui-persona-flow-decisions-plan.md) (companion build plan: Tasks `ws-1`–`ws-3`), [`web-ui-persona-flow-audit.md`](../audits/web-ui-persona-flow-audit.md) (source walkthrough of all seven React SPA routes), [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md) (canonical four-persona definitions and dense-operator contracts), [`multi-project-boards-and-onboarding.md`](../reference/multi-project-boards-and-onboarding.md#canonical-personas-and-reference-workflows) (graduated multi-project board reference aligned to the four canonical personas).
 
 ---
 
@@ -52,14 +52,14 @@ Browser mutations remain concentrated in `/outbox` (host-signed human approval s
 ## 3. Layout Gate & Canonical Personas
 
 - **Primary above-the-fold acceptance gate (`1280×800`):** Above-the-fold placement—including 3–5 pending Outbox approval rows and prominent Dependencies visibility—is gated at `1280×800` ([OQ-5](#OQ-5)), while `0px` horizontal overflow remains enforced across `1280×800`, `1440×900`, `1920×1080`, and `390×844` in Dark and Light themes.
-- **Canonical four-persona cast:** [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md#persona-definitions) defines the canonical four personas—Maya (Fleet Operator), Sam (Project Maintainer), Priya (Host Human Approver), and Derek (Scoped Consumer & Reader)—and [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) is aligned to match them ([OQ-6](#OQ-6)).
+- **Canonical four-persona cast:** [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md#persona-definitions) defines the canonical four personas—Maya (Fleet Operator), Sam (Project Maintainer), Priya (Host Human Approver), and Derek (Scoped Consumer & Reader)—and [`multi-project-boards-and-onboarding.md`](../reference/multi-project-boards-and-onboarding.md#canonical-personas-and-reference-workflows) aligns Maya and Priya to match them ([OQ-6](#OQ-6)).
 
 ## 4. What Done Looks Like
 
 1. `TicketShell` is deleted; all seven routes render inside unified `AppShell` with live sidebar counts, `aria-current="page"`, React Router links, and a 3-state `auto`/`light`/`dark` toggle (`just frontend-check` + `just storybook-build` pass).
 2. `/surveys`, `/roadmap`, and `/` clearly identify their CLI-only write paths with copyable `CmdCopy` commands.
 3. `1280×800` renders Outbox pending approvals and Ticket Dependencies above the fold with `0px` overflow across all 56 route×viewport×theme checks.
-4. [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) aligns Maya and Priya to [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md#persona-definitions).
+4. [`multi-project-boards-and-onboarding.md`](../reference/multi-project-boards-and-onboarding.md#canonical-personas-and-reference-workflows) aligns Maya and Priya to [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md#persona-definitions) (graduated from the original user-stories doc).
 
 ---
 

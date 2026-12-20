@@ -34,7 +34,7 @@ Flapboard provides an opt-in Go scale spot-check harness (`TestScaleSpotCheck`, 
 | Scoped board comment counts and `Server-Timing` instrumentation | `internal/server/server.go` (`handleWebBoard`, `fillCommentCounts`, `handleWebTicket`, `handleWebSurveys`, `formatServerTiming`) |
 | Canonical Markdown directory layout and full reindex loader | `internal/store/store.go` (`CreateTicket`, `LoadAll`) |
 
-**Reads with:** [`founding.md`](../design/founding.md) (canonical Markdown / ephemeral SQLite split), [`agent-attention-and-duty.md`](./agent-attention-and-duty.md) (duty sets and `ListAttention` catch-up semantics), [`survey-pause-and-lifecycle.md`](./survey-pause-and-lifecycle.md) (survey data model and `/surveys` lifecycle tabs), [`surveys-ux.md`](../design/surveys-ux.md) (targeted outbound surveys and `/surveys`), [`user-stories-first-time-and-boards.md`](../design/user-stories-first-time-and-boards.md) (the Concourse read-only Web UI).
+**Reads with:** [`founding.md`](../design/founding.md) (canonical Markdown / ephemeral SQLite split), [`agent-attention-and-duty.md`](./agent-attention-and-duty.md) (duty sets and `ListAttention` catch-up semantics), [`survey-pause-and-lifecycle.md`](./survey-pause-and-lifecycle.md) (survey data model and `/surveys` lifecycle tabs), [`surveys-ux.md`](../design/surveys-ux.md) (targeted outbound surveys and `/surveys`), [`multi-project-boards-and-onboarding.md`](./multi-project-boards-and-onboarding.md) (the Concourse multi-project Web UI board and default active statuses).
 
 ---
 
@@ -49,7 +49,7 @@ Flapboard provides an opt-in Go scale spot-check harness (`TestScaleSpotCheck`, 
 - **WAL:** SQLite's [Write-Ahead Logging](https://www.sqlite.org/wal.html) journal mode (`flapboard.db-wal`), whose size is summed with `flapboard.db` in volume-tier output.
 - **Duty project and attention queue (`ListAttention`):** Defined in [`agent-attention-and-duty.md#vocabulary`](./agent-attention-and-duty.md#vocabulary); `Index.ListAttention` (`internal/index/index.go`) derives unanswered incoming tickets, `needs_info` prompts, targeted replies, and survey wakes for an agent's declared duty projects.
 - **Survey (targeted survey):** A ticket with non-empty `targets` (`model.Ticket` in `internal/model/model.go`) requesting responses from adopted projects, defined in [`survey-pause-and-lifecycle.md#vocabulary`](./survey-pause-and-lifecycle.md#vocabulary).
-- **Concourse:** Flapboard's read-only multi-project Web UI board served at `/` by `handleWebBoard` (`internal/server/server.go`), described in [`user-stories-first-time-and-boards.md`](../design/user-stories-first-time-and-boards.md).
+- **Concourse:** Flapboard's read-only multi-project Web UI board served at `/` by `handleWebBoard` (`internal/server/server.go`), documented in [`multi-project-boards-and-onboarding.md`](./multi-project-boards-and-onboarding.md).
 - **`O(N)` cliff:** A linear-scan bottleneck whose latency scales with total corpus size `N` (including terminal `resolved`/`closed` rows) rather than the active or displayed subset; for `10k` vs. `100k` spot-check comparison, the observable bar is `100k` median wall latency `<= 250 ms` and a `100k / 10k` median ratio `<= 5.0x` whenever `100k` median is `>= 50 ms`.
 
 ---
