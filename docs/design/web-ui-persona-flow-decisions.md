@@ -1,8 +1,7 @@
 ---
 title: "Flapboard Web UI stays a read-and-approve board with one unified AppShell"
 status: accepted
-stage: DECIDED
-next: "Unify AppShell (deleting TicketShell), add CLI command hints on /surveys and /roadmap, and align user-stories personas."
+stage: BUILT
 tags: [design, web-ui, ux, personas]
 summary: "Settles six post-cutover React SPA product decisions: one unified AppShell with live counts and 3-state theme, CLI-only writes for surveys/roadmaps/ticket filing, 1280x800 above-the-fold acceptance gate, and canonical four-persona alignment."
 ---
