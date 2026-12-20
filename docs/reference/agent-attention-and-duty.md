@@ -55,6 +55,7 @@ On broadcast surveys and multi-watcher threads (`len(watcherProjs) >= 4` or unwa
 - **Self-suppression:** Events whose `actor` canonicalizes to a project in `ForProjects` are suppressed unless `IncludeSelf` is set.
 - **No-op metadata suppression:** `ticket.acked` and `ticket.watchers_changed` events do not wake `watch --for` unless explicitly requested in `Types`.
 - **Branch change suppression:** `branch.updated` events (posted by `POST /v1/branch-events` or `flapboard branch-event`, and carrying no ticket) reach only filters whose `Types` name `branch.updated`. Default `watch --for` never sees them. Rolling a hub back needs the purge step in [the branch-change reference](./branch-change-watch-events.md#rolling-the-hub-back).
+- **Release and tag suppression:** `tag.created` and `release.published` events (posted by `POST /v1/release-events` or `flapboard release-event`, and carrying no ticket) reach only filters whose `Types` name that exact type. `watch --project <slug> --type release.published` receives that project's releases; naming `tag.created` does not admit `release.published` or `branch.updated`. Default `watch --for` never sees them. Rolling a hub back needs the same purge step as branch events, in [the branch-change reference](./branch-change-watch-events.md#rolling-the-hub-back), because the older filter would otherwise replay retained release and tag rows.
 - **Targeted comment routing:** On `comment.created`, if `to` targets are set, only the ticket's owning project, matching `to` targets, or the `parent_author`'s project are woken. On multi-watcher broadcast threads (`distinctWatcherProjects(ev.Watchers) >= 4` or explicit `Targets`), non-owning watchers are woken only when targeted via `to` or `parent_author`.
 
 ## Acknowledgment Lifecycle
@@ -77,6 +78,7 @@ On broadcast surveys and multi-watcher threads (`len(watcherProjs) >= 4` or unwa
 | Broadcast distinct-watcher threshold | `>= 4` distinct watcher projects | `EventFilter.Matches`, `Index.ListAttention` (`internal/index`) |
 | Suppressed passive event types | `ticket.acked`, `ticket.watchers_changed` | `EventFilter.Matches` (`internal/index`) |
 | Branch events suppressed unless typed | `branch.updated` | `EventFilter.Matches` (`internal/index`) |
+| Release and tag events suppressed unless typed | `tag.created`, `release.published` | `EventFilter.Matches` (`internal/index`) |
 | Quarantined lifecycle state | `"quarantined"` | `model.LifecycleQuarantined` (`internal/model`) |
 
 ## Settled Design Decisions

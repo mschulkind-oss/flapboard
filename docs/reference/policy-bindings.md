@@ -61,6 +61,7 @@ Write routes evaluate their action against the authoritative principal, using th
 | `POST /v1/tickets/{id}/move` | `ticket:move` on the source and on the destination project |
 | `POST /v1/projects`, `PATCH /v1/projects/{slug}` | `ticket:update` on the project |
 | `POST /v1/branch-events` | `ticket:update` on the project (records a `branch.updated` event; creates no ticket — see [`branch-change-watch-events.md`](./branch-change-watch-events.md)) |
+| `POST /v1/release-events` | `ticket:update` on the project (records a `tag.created` or `release.published` event; creates no ticket; see [the release and tag design](../design/release-and-tag-watch-events.md)) |
 
 Ordering: the existing token scope check runs first, then the ticket is resolved. A missing ticket returns `404` before any policy decision. A denial returns `403` with:
 

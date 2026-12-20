@@ -42,6 +42,22 @@ type ListFilter struct {
 // BranchUpdatedEventType is the event type for a branch change posted by a caller (no ticket is created).
 const BranchUpdatedEventType = "branch.updated"
 
+// TagCreatedEventType is the event type for a newly observed tag in a repository (no ticket is created).
+const TagCreatedEventType = "tag.created"
+
+// ReleasePublishedEventType is the event type for a newly observed published release (no ticket is created).
+const ReleasePublishedEventType = "release.published"
+
+// isOptInEventType reports whether a type reaches only subscriptions that name it in Types
+// (design: branch-change-watch-events D-BE4, release-and-tag-watch-events D-RT2).
+func isOptInEventType(t string) bool {
+	switch t {
+	case BranchUpdatedEventType, TagCreatedEventType, ReleasePublishedEventType:
+		return true
+	}
+	return false
+}
+
 // EventFilter narrows event replay and live pub/sub subscriptions.
 type EventFilter struct {
 	ForProjects   []string
@@ -66,8 +82,8 @@ func (f EventFilter) Matches(ev model.Event) bool {
 	if len(f.ScopeProjects) > 0 && !slices.Contains(f.ScopeProjects, ev.Project) {
 		return false
 	}
-	// Branch changes reach only subscriptions that name the type (design: branch-change-watch-events D-BE4).
-	if ev.Type == BranchUpdatedEventType && !slices.Contains(f.Types, BranchUpdatedEventType) {
+	// Opt-in version and branch events reach only subscriptions that name their exact type.
+	if isOptInEventType(ev.Type) && !slices.Contains(f.Types, ev.Type) {
 		return false
 	}
 	if ev.Type == "store.reindexed" && len(f.ForProjects) == 0 && len(f.Projects) == 0 && len(f.Watchers) == 0 && len(f.Topics) == 0 {
