@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
@@ -317,5 +319,17 @@ describe('AppShell', () => {
     ).toBe(false)
     expect(isCurrentDestination('/', { pathname: '/', search: '?project=alpha' })).toBe(false)
     expect(isCurrentDestination('/external', { pathname: '/sidings', search: '' })).toBe(true)
+  })
+})
+
+describe('tokens.css light theme', () => {
+  it('re-declares surface semantic tokens inside [data-theme="light"]', () => {
+    const css = readFileSync(resolve(__dirname, 'tokens.css'), 'utf8')
+    const match = css.match(/\[data-theme=['"]light['"]\]\s*\{([^}]*)\}/)
+    expect(match).not.toBeNull()
+    const lightBlock = match![1]
+    for (const token of ['--bg:', '--sidebar-bg:', '--panel:', '--panel-alt:']) {
+      expect(lightBlock).toContain(token)
+    }
   })
 })

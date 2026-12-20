@@ -56,6 +56,11 @@
   --surface-2: #faf8f4;
   --surface-3: #ede9e0;
 
+  --bg: var(--surface-1);
+  --sidebar-bg: var(--surface-0);
+  --panel: var(--surface-2);
+  --panel-alt: var(--surface-3);
+
   --border: rgba(28, 32, 40, 0.1);
   --border-strong: rgba(28, 32, 40, 0.18);
 
@@ -223,6 +228,12 @@
   color: var(--text);
   cursor: pointer;
 }
+.ds-btn[aria-pressed='true'] {
+  background: var(--amber-dim);
+  border-color: var(--amber);
+  color: var(--amber-ink);
+  font-weight: 600;
+}
 
 .ds-bar {
   position: relative;
@@ -277,15 +288,35 @@
 .ds-shell {
   display: grid;
   grid-template-columns: 200px minmax(0, 1fr);
-  min-height: 100%;
+  min-height: 100vh;
   background: var(--bg);
   color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.ds-shell a {
+  color: var(--blue);
+  text-decoration: none;
+}
+.ds-shell a:hover {
+  text-decoration: underline;
+}
+.ds-shell code {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.ds-theme {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
 }
 .ds-topbar {
   grid-column: 1 / -1;
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
   padding: var(--s-2) var(--s-3);
   background: var(--surface-0);
   border-bottom: 1px solid var(--border);
@@ -311,10 +342,42 @@
   margin: 0;
   padding: 0;
 }
+.ds-sidebar li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
 .ds-sidebar li a {
   color: var(--text-secondary);
   display: block;
-  padding: 2px 0;
+  padding: 3px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.ds-sidebar li a:hover,
+.ds-sidebar li a[aria-current='page'] {
+  color: var(--text);
+  font-weight: 600;
+}
+.ds-nav-label {
+  margin: 10px 0 4px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.ds-nav-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 .ds-main {
   padding: var(--s-3);
