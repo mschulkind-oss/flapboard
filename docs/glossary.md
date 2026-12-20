@@ -4,7 +4,7 @@ Canonical definitions for Flapboard domain terms. Each term must survive substit
 
 - **Hub** — The single canonical `flapboard serve` daemon and host store that owns ticket state, indexing, policy checks, and the SSE event stream for one human operator across their workspaces and machines.
   - *Does not include:* Managed Git repositories, client CLI packs, or multi-human SaaS deployments.
-- **Line (Project)** — An explicitly adopted namespace registered via `<store>/<project>/project.yaml` (`flapboard adopt`), owning a sequential ID prefix (e.g., `FLAPBOARD-47`), optional `repo`/`keywords`/`metadata`, and its own triage cadence and `feedback_style`.
+- **Line (Project)** — An explicitly adopted namespace registered via `<store>/<project>/project.yaml` (`flapboard adopt`), owning a sequential ID prefix (e.g., `PROJ-12`), optional `repo`/`keywords`/`metadata`, and its own triage cadence and `feedback_style`.
   - *Does not include:* Auto-created ad-hoc tags or external un-adopted repositories (see **Siding** and **Inbox**).
 - **Siding** — A tracked external upstream dependency or feedback destination (e.g., an external repository or tool whose lifecycle is monitored via a permissioned bridge) kept distinct from managed local lines.
   - *Does not include:* Managed first-party projects owned directly by the operator's workspaces.

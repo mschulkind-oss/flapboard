@@ -23,7 +23,7 @@ Last reconciled December 20, 2026. Read top to bottom for priority, not delivery
 
 ## Cross-project DAG
 
-11. **Design human-gated DAG tasks, revisit no-self-filing, and define the orchestrator bridge.** Define how human-gated / human-interrupt tasks are represented in the cross-project DAG, whether and how to relax the no-self-filing rule without leaking internal execution clutter or violating ephemerality, and Flapboard's side of the orchestrator bridge contract. Blocked on the execution orchestrator adopting its own four-doc project spine.
+11. [Human-gated DAG tasks, self-filing, and orchestrator bridge](design/human-gated-dag-and-bridge.md) (seed plan: [human-gated-dag-and-bridge-plan.md](design/human-gated-dag-and-bridge-plan.md)). Settled `DECIDED`: self-filed `decision | approval | action` requests on the owning project's line, atomic response-plus-status transitions, cross-project and project-scoped **Needs You** strips with priority and within-priority ordering, and an orchestrator-agnostic bridge contract keeping external item links strictly in the orchestrator's machine-local store. Ready for plan expansion and build.
 
 ## Outstanding follow-through
 

@@ -43,6 +43,8 @@ When two valid engineering goals conflict, apply these tie-breakers in order:
 
 ## Standing Rulings
 
+- **2026-12-20 — Self-filing is permitted for human-gated and cross-boundary DAG tickets; design OQs stay in tracked repo docs.** Human-gated tasks live on the owning project's own line as `decision | approval | action` requests (never on a personal `human` line), with orchestrator links kept strictly in the orchestrator's machine-local store.
+  - **Enforced by:** [human-gated-dag-and-bridge.md](design/human-gated-dag-and-bridge.md).
 - **2026-12-20 — Single human operator, one canonical hub.** Multi-machine setups connect to one canonical hub rather than replicating canonical stores. Multi-human team workflows belong in upstream trackers, not Flapboard.
   - **Enforced by:** [charter.md](charter.md) and single-store `internal/hub` architecture.
 - **2026-12-20 — Auto-poll all tracked GitHub PRs without allowlists.** Any ticket tracking a GitHub PR is automatically polled for lifecycle events without requiring a separate allowlist step (`d232636`).
