@@ -1157,6 +1157,52 @@ func (idx *Index) FindTicketByExternalRef(adapter, key string) (model.Ticket, er
 	return t, err
 }
 
+// ListTicketsByExternalRef returns all tickets whose external_ref matches adapter and
+// (when non-empty) external_ref.kind, ordered by ticket ID.
+func (idx *Index) ListTicketsByExternalRef(adapter, kind string) ([]model.Ticket, error) {
+	idx.mu.RLock()
+	rows, err := idx.db.Query(`
+		SELECT id FROM tickets
+		WHERE external_ref_json != ''
+		  AND json_extract(external_ref_json, '$.adapter') = ?
+		  AND (? = '' OR json_extract(external_ref_json, '$.kind') = ?)
+		ORDER BY id`, adapter, kind, kind)
+	if err != nil {
+		idx.mu.RUnlock()
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			idx.mu.RUnlock()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		idx.mu.RUnlock()
+		return nil, err
+	}
+	_ = rows.Close()
+	idx.mu.RUnlock()
+
+	out := make([]model.Ticket, 0, len(ids))
+	for _, id := range ids {
+		t, _, err := idx.GetTicket(id)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
 // GetComment fetches a single comment on ticketID by its comment ID.
 func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) {
 	idx.mu.RLock()

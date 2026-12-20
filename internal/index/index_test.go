@@ -651,6 +651,63 @@ func TestSchemaV12CommentColumnsAndExternalRefLookup(t *testing.T) {
 	}
 }
 
+func TestListTicketsByExternalRef(t *testing.T) {
+	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	fixtures := []model.Ticket{
+		{
+			ID: "P-1", Project: "p", Kind: "pr", Title: "PR ticket", Status: "open",
+			Priority: "normal", Reporter: "a", CreatedAt: now, UpdatedAt: now,
+			ExternalRef: &model.ExternalRef{Adapter: "github", Key: "o/r#1", Kind: "pr", State: "open"},
+		},
+		{
+			ID: "P-2", Project: "p", Kind: "task", Title: "Task with PR", Status: "in_progress",
+			Priority: "normal", Reporter: "a", CreatedAt: now, UpdatedAt: now,
+			ExternalRef: &model.ExternalRef{Adapter: "github", Key: "o/r#2", Kind: "pr", State: "open"},
+		},
+		{
+			ID: "P-3", Project: "p", Kind: "bug", Title: "GitHub issue", Status: "open",
+			Priority: "normal", Reporter: "a", CreatedAt: now, UpdatedAt: now,
+			ExternalRef: &model.ExternalRef{Adapter: "github", Key: "o/r#3", Kind: "issue", State: "open"},
+		},
+		{
+			ID: "P-4", Project: "p", Kind: "task", Title: "Other adapter PR", Status: "open",
+			Priority: "normal", Reporter: "a", CreatedAt: now, UpdatedAt: now,
+			ExternalRef: &model.ExternalRef{Adapter: "jira", Key: "J-1", Kind: "pr", State: "open"},
+		},
+		{
+			ID: "P-5", Project: "p", Kind: "task", Title: "No external ref", Status: "open",
+			Priority: "normal", Reporter: "a", CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	for _, tk := range fixtures {
+		if _, err := idx.UpsertTicketAndEvent(tk, model.Event{Type: "ticket.created", Project: "p", TicketID: tk.ID}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	prs, err := idx.ListTicketsByExternalRef("github", "pr")
+	if err != nil {
+		t.Fatalf("ListTicketsByExternalRef(github, pr): %v", err)
+	}
+	if len(prs) != 2 || prs[0].ID != "P-1" || prs[1].ID != "P-2" {
+		t.Fatalf("ListTicketsByExternalRef(github, pr) = %+v, want [P-1, P-2]", prs)
+	}
+
+	allGH, err := idx.ListTicketsByExternalRef("github", "")
+	if err != nil {
+		t.Fatalf("ListTicketsByExternalRef(github, ''): %v", err)
+	}
+	if len(allGH) != 3 || allGH[0].ID != "P-1" || allGH[1].ID != "P-2" || allGH[2].ID != "P-3" {
+		t.Fatalf("ListTicketsByExternalRef(github, '') = %+v, want [P-1, P-2, P-3]", allGH)
+	}
+}
+
 func TestCommentCountsForTicketsScoped(t *testing.T) {
 	idx, err := Open(filepath.Join(t.TempDir(), "flapboard.db"))
 	if err != nil {

@@ -118,6 +118,9 @@ const (
 	// settledRecheckEvery re-checks a PR whose CI is final: a new push changes the pulls
 	// listing, so this is only a safety net.
 	settledRecheckEvery = 30 * time.Minute
+	// trackedPRPollInterval is the base poll interval for individually tracked GitHub PR
+	// tickets whose repository is not already polled by project/org PR sync.
+	trackedPRPollInterval = 60 * time.Second
 )
 
 var _ hub.PRFetcher = (*Syncer)(nil)
@@ -252,6 +255,7 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 		return
 	}
 	coveredRepos := map[string]bool{}
+	coveredPRRepos := map[string]bool{}
 	for _, p := range projects {
 		if ctx.Err() != nil {
 			return
@@ -271,6 +275,9 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 		delete(warned, p.Slug)
 		if repo := strings.ToLower(strings.TrimSpace(p.Sync.GitHub.EffectiveRepo(p.Repo))); repo != "" {
 			coveredRepos[repo] = true
+			if p.Sync.GitHub.PullRequests {
+				coveredPRRepos[repo] = true
+			}
 		}
 		st := s.state(p.Slug)
 		if s.now().Before(st.nextAt) {
@@ -288,8 +295,9 @@ func (s *Syncer) runDue(ctx context.Context, warned map[string]string) {
 		}
 		st.nextAt = s.now().Add(adaptiveInterval(interval, st.quiet))
 	}
-	s.runDueOrgs(ctx, projects, coveredRepos, warned)
+	s.runDueOrgs(ctx, projects, coveredRepos, coveredPRRepos, warned)
 	s.runDuePRSearch(ctx, warned)
+	s.runDueTrackedPRs(ctx, projects, coveredPRRepos)
 }
 
 // runDuePublicRoadmap retrieves the public roadmap of a project that has GitHub sync disabled but
@@ -309,7 +317,7 @@ func (s *Syncer) runDuePublicRoadmap(ctx context.Context, p model.Project) {
 	st.nextAt = s.now().Add(adaptiveInterval(config.DefaultGitHubOrgPollInterval, st.quiet))
 }
 
-func (s *Syncer) runDueOrgs(ctx context.Context, projects []model.Project, coveredRepos map[string]bool, warned map[string]string) {
+func (s *Syncer) runDueOrgs(ctx context.Context, projects []model.Project, coveredRepos, coveredPRRepos map[string]bool, warned map[string]string) {
 	if s.Hub == nil || s.Hub.Config() == nil {
 		return
 	}
@@ -356,6 +364,9 @@ func (s *Syncer) runDueOrgs(ctx context.Context, projects []model.Project, cover
 				continue
 			}
 			coveredRepos[repoKey] = true
+			if orgCfg.EffectivePullRequests() {
+				coveredPRRepos[repoKey] = true
+			}
 
 			targetProj, ok := matchOrgRepoProject(projects, repo)
 			if !ok {
@@ -427,6 +438,125 @@ func (s *Syncer) runDuePRSearch(ctx context.Context, warned map[string]string) {
 		s.logf("pr discovery: %v (will retry in %s)", err, interval)
 	}
 	st.nextAt = s.now().Add(interval)
+}
+
+func (s *Syncer) runDueTrackedPRs(ctx context.Context, projects []model.Project, coveredPRRepos map[string]bool) {
+	if s.Hub == nil || s.Hub.Index() == nil {
+		return
+	}
+	projBySlug := make(map[string]model.Project, len(projects))
+	for _, p := range projects {
+		projBySlug[p.Slug] = p
+	}
+	tickets, err := s.Hub.Index().ListTicketsByExternalRef(Adapter, "pr")
+	if err != nil {
+		s.logf("list tracked prs: %v", err)
+		return
+	}
+	for _, t := range tickets {
+		if ctx.Err() != nil {
+			return
+		}
+		proj, ok := projBySlug[t.Project]
+		if !ok || model.IsTerminalStatusForType(proj.EffectiveType(), t.Status) || t.ExternalRef == nil {
+			continue
+		}
+		repo, num, _, err := parsePRRef(*t.ExternalRef)
+		if err != nil {
+			continue
+		}
+		if coveredPRRepos[strings.ToLower(repo)] {
+			continue
+		}
+		st := s.state(fmt.Sprintf("pr:%s#%d", strings.ToLower(repo), num))
+		if s.now().Before(st.nextAt) {
+			continue
+		}
+		st.mu.Lock()
+		err = s.syncTrackedPR(ctx, proj, repo, num, t.ID, st)
+		st.mu.Unlock()
+		if err != nil && ctx.Err() == nil {
+			if d, ok := rateLimitBackoff(err, trackedPRPollInterval); ok {
+				if !isShortCircuit(err) {
+					s.logf("tracked pr %s#%d rate-limited: %v (backing off %s)", repo, num, err, d)
+				}
+				st.nextAt = s.now().Add(d)
+				continue
+			}
+			s.logf("tracked pr %s#%d: %v (will retry in %s)", repo, num, err, trackedPRPollInterval)
+			st.nextAt = s.now().Add(trackedPRPollInterval)
+			continue
+		}
+		st.nextAt = s.now().Add(adaptiveInterval(trackedPRPollInterval, st.quiet))
+	}
+}
+
+func (s *Syncer) syncTrackedPR(ctx context.Context, p model.Project, repo string, number int, ticketID string, st *projectState) error {
+	started := s.now().UTC()
+	if st.prSeen == nil {
+		st.prSeen = map[int]*prTrack{}
+	}
+	var it ghPull
+	notModified, err := s.getJSONCondStatus(ctx, st, fmt.Sprintf("repos/%s/pulls/%d", repo, number), &it)
+	if err != nil {
+		return err
+	}
+	if it.Number == 0 {
+		it.Number = number
+	}
+	changed := !notModified
+	if changed {
+		ci, err := s.upsertPullTracked(ctx, p, repo, it, st, true)
+		if err != nil {
+			return err
+		}
+		st.prSeen[number] = &prTrack{updatedAt: it.UpdatedAt, ci: ci, checkedAt: started}
+	} else if pullStatus(it) == "" {
+		tr := st.prSeen[number]
+		recheck := tr == nil
+		if tr != nil {
+			age := started.Sub(tr.checkedAt)
+			settled := tr.ci == "success" || tr.ci == "failure"
+			recheck = (settled && age >= settledRecheckEvery) || (!settled && age >= pendingRecheckEvery)
+		}
+		if recheck {
+			ci, err := s.upsertPullTracked(ctx, p, repo, it, st, false)
+			if err != nil {
+				return err
+			}
+			if tr == nil {
+				tr = &prTrack{updatedAt: it.UpdatedAt}
+				st.prSeen[number] = tr
+			}
+			tr.ci, tr.checkedAt = ci, started
+		}
+	}
+
+	var errs []error
+	sweep := st.since == "" || !started.Before(st.commentsSweepAt)
+	if changed || sweep {
+		if err := s.syncTrackedPRIssueComments(ctx, repo, number, ticketID, st, started); err != nil {
+			errs = append(errs, fmt.Errorf("comments: %w", err))
+		}
+		if err := s.syncTrackedPRReviewComments(ctx, repo, number, ticketID, st, started); err != nil {
+			errs = append(errs, fmt.Errorf("pr comments: %w", err))
+		}
+		if len(errs) == 0 {
+			st.commentsSweepAt = started.Add(commentsSweepEvery)
+		}
+	}
+	if len(errs) == 0 {
+		tr := st.prSeen[number]
+		unsettled := pullStatus(it) == "" && (tr == nil || (tr.ci != "success" && tr.ci != "failure"))
+		if changed {
+			st.quiet = 0
+		} else if unsettled {
+			st.quiet = min(st.quiet, 1)
+		} else {
+			st.quiet++
+		}
+	}
+	return errors.Join(errs...)
 }
 
 type ghSearchItem struct {
@@ -1031,8 +1161,13 @@ func (s *Syncer) getJSON(ctx context.Context, path string, v any) error {
 // calls send If-None-Match and a 304 reuses the cached body at no quota cost. With a nil
 // st it is a plain getJSON.
 func (s *Syncer) getJSONCond(ctx context.Context, st *projectState, path string, v any) error {
+	_, err := s.getJSONCondStatus(ctx, st, path, v)
+	return err
+}
+
+func (s *Syncer) getJSONCondStatus(ctx context.Context, st *projectState, path string, v any) (bool, error) {
 	if st == nil {
-		return s.getJSON(ctx, path, v)
+		return false, s.getJSON(ctx, path, v)
 	}
 	if st.bodies == nil {
 		st.bodies = map[string][]byte{}
@@ -1046,28 +1181,28 @@ func (s *Syncer) getJSONCond(ctx context.Context, st *projectState, path string,
 	out, err := s.run(ctx, args...)
 	resp, perr := parseResponseAt(out, s.now())
 	if perr == nil && resp.status == 304 && haveBody {
-		return json.Unmarshal(cached, v)
+		return true, json.Unmarshal(cached, v)
 	}
 	if perr == nil && resp.isRateLimited() {
-		return &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.limitDelay(s.now())), reason: limitReason(resp)}
+		return false, &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.limitDelay(s.now())), reason: limitReason(resp)}
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if perr != nil {
-		return perr
+		return false, perr
 	}
 	if resp.status < 200 || resp.status > 299 {
-		return fmt.Errorf("GET %s: HTTP %d", path, resp.status)
+		return false, fmt.Errorf("GET %s: HTTP %d", path, resp.status)
 	}
 	if err := json.Unmarshal(resp.body, v); err != nil {
-		return err
+		return false, err
 	}
 	if resp.etag != "" {
 		st.etags[path] = resp.etag
 		st.bodies[path] = resp.body
 	}
-	return nil
+	return false, nil
 }
 
 // ciStatus combines check runs and legacy commit statuses into one of
@@ -1198,6 +1333,54 @@ func (s *Syncer) upsertWithRef(p model.Project, repo string, number int, ref mod
 
 var issueNumRe = regexp.MustCompile(`/(\d+)$`)
 
+func (s *Syncer) importIssueComment(repo, ticketID, numStr string, c ghComment) error {
+	if _, _, err := s.Hub.ImportExternalComment(ticketID, hub.ExternalCommentInput{
+		Actor:       s.actor(),
+		Author:      "github:" + c.User.Login,
+		Body:        c.Body,
+		ExternalID:  strconv.FormatInt(c.ID, 10),
+		ExternalURL: c.HTMLURL,
+		Provenance:  "github:" + repo,
+		Trust:       model.TrustUntrusted,
+		Sensitivity: model.SensitivityPublic,
+		SourceRef:   fmt.Sprintf("%s#%s", repo, numStr),
+		CreatedAt:   c.CreatedAt,
+	}); err != nil {
+		return fmt.Errorf("comment %d: %w", c.ID, err)
+	}
+	return nil
+}
+
+func (s *Syncer) importPullReviewComment(repo, ticketID, numStr string, c ghPullReviewComment) error {
+	line := c.Line
+	if line <= 0 {
+		line = c.OriginalLine
+	}
+	sourceRef := fmt.Sprintf("%s#%s", repo, numStr)
+	if c.Path != "" {
+		if line > 0 {
+			sourceRef = fmt.Sprintf("%s:%d", c.Path, line)
+		} else {
+			sourceRef = c.Path
+		}
+	}
+	if _, _, err := s.Hub.ImportExternalComment(ticketID, hub.ExternalCommentInput{
+		Actor:       s.actor(),
+		Author:      "github:" + c.User.Login,
+		Body:        c.Body,
+		ExternalID:  "pr-comment:" + strconv.FormatInt(c.ID, 10),
+		ExternalURL: c.HTMLURL,
+		Provenance:  "github:" + repo,
+		Trust:       model.TrustUntrusted,
+		Sensitivity: model.SensitivityPublic,
+		SourceRef:   sourceRef,
+		CreatedAt:   c.CreatedAt,
+	}); err != nil {
+		return fmt.Errorf("pr comment %d: %w", c.ID, err)
+	}
+	return nil
+}
+
 func (s *Syncer) syncComments(ctx context.Context, p model.Project, repo string, st *projectState, started time.Time) error {
 	path := fmt.Sprintf("repos/%s/issues/comments?per_page=100&sort=created&direction=asc", repo)
 	if st.since != "" {
@@ -1217,19 +1400,8 @@ func (s *Syncer) syncComments(ctx context.Context, p model.Project, repo string,
 			if err != nil {
 				continue // ticket not mirrored (e.g. PRs disabled); skip
 			}
-			if _, _, err := s.Hub.ImportExternalComment(t.ID, hub.ExternalCommentInput{
-				Actor:       s.actor(),
-				Author:      "github:" + c.User.Login,
-				Body:        c.Body,
-				ExternalID:  strconv.FormatInt(c.ID, 10),
-				ExternalURL: c.HTMLURL,
-				Provenance:  "github:" + repo,
-				Trust:       model.TrustUntrusted,
-				Sensitivity: model.SensitivityPublic,
-				SourceRef:   fmt.Sprintf("%s#%s", repo, m[1]),
-				CreatedAt:   c.CreatedAt,
-			}); err != nil {
-				return fmt.Errorf("comment %d: %w", c.ID, err)
+			if err := s.importIssueComment(repo, t.ID, m[1], c); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -1261,31 +1433,66 @@ func (s *Syncer) syncPullReviewComments(ctx context.Context, repo string, st *pr
 			if err != nil {
 				continue // PR ticket not mirrored; skip
 			}
-			line := c.Line
-			if line <= 0 {
-				line = c.OriginalLine
+			if err := s.importPullReviewComment(repo, t.ID, m[1], c); err != nil {
+				return err
 			}
-			sourceRef := fmt.Sprintf("%s#%s", repo, m[1])
-			if c.Path != "" {
-				if line > 0 {
-					sourceRef = fmt.Sprintf("%s:%d", c.Path, line)
-				} else {
-					sourceRef = c.Path
-				}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	st.prCommentsSince = started.Add(-time.Minute).Format(time.RFC3339)
+	return nil
+}
+
+func (s *Syncer) syncTrackedPRIssueComments(ctx context.Context, repo string, number int, ticketID string, st *projectState, started time.Time) error {
+	path := fmt.Sprintf("repos/%s/issues/%d/comments?per_page=100&sort=created&direction=asc", repo, number)
+	if st.since != "" {
+		path += "&since=" + st.since
+	}
+	numStr := strconv.Itoa(number)
+	// Never use conditional ETags on ascending comment streams.
+	_, err := s.pages(ctx, st, path, false, func(body []byte) error {
+		var items []ghComment
+		if err := json.Unmarshal(body, &items); err != nil {
+			return fmt.Errorf("decode comments: %w", err)
+		}
+		for _, c := range items {
+			if strings.TrimSpace(c.Body) == "" {
+				continue
 			}
-			if _, _, err := s.Hub.ImportExternalComment(t.ID, hub.ExternalCommentInput{
-				Actor:       s.actor(),
-				Author:      "github:" + c.User.Login,
-				Body:        c.Body,
-				ExternalID:  "pr-comment:" + strconv.FormatInt(c.ID, 10),
-				ExternalURL: c.HTMLURL,
-				Provenance:  "github:" + repo,
-				Trust:       model.TrustUntrusted,
-				Sensitivity: model.SensitivityPublic,
-				SourceRef:   sourceRef,
-				CreatedAt:   c.CreatedAt,
-			}); err != nil {
-				return fmt.Errorf("pr comment %d: %w", c.ID, err)
+			if err := s.importIssueComment(repo, ticketID, numStr, c); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	st.since = started.Add(-time.Minute).Format(time.RFC3339)
+	return nil
+}
+
+func (s *Syncer) syncTrackedPRReviewComments(ctx context.Context, repo string, number int, ticketID string, st *projectState, started time.Time) error {
+	path := fmt.Sprintf("repos/%s/pulls/%d/comments?per_page=100&sort=created&direction=asc", repo, number)
+	if st.prCommentsSince != "" {
+		path += "&since=" + st.prCommentsSince
+	}
+	numStr := strconv.Itoa(number)
+	// Never use conditional ETags on ascending comment streams.
+	_, err := s.pages(ctx, st, path, false, func(body []byte) error {
+		var items []ghPullReviewComment
+		if err := json.Unmarshal(body, &items); err != nil {
+			return fmt.Errorf("decode pr comments: %w", err)
+		}
+		for _, c := range items {
+			if strings.TrimSpace(c.Body) == "" {
+				continue
+			}
+			if err := s.importPullReviewComment(repo, ticketID, numStr, c); err != nil {
+				return err
 			}
 		}
 		return nil

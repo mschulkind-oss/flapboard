@@ -2056,3 +2056,318 @@ func TestRunDueRetrievesPublicRoadmapWithGitHubSync(t *testing.T) {
 		t.Fatalf("public roadmap fetches after nextAt = %d, want 2", up.count())
 	}
 }
+
+func TestRunDuePollsTrackedPRWithoutAllowlistOrProjectSync(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "backplane", DisplayName: "backplane"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a kind: task ticket with an attached outgoing PR ref (matching create_pr outbox flow),
+	// with NO sync.github on the project and NO pr_discovery.allowlist in config.
+	tk, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "backplane",
+		Actor:   "matt",
+		Ref: model.ExternalRef{
+			Adapter:   Adapter,
+			Key:       "music-assistant/server#42",
+			URL:       "https://github.com/music-assistant/server/pull/42",
+			Kind:      "pr",
+			State:     "open",
+			HeadSHA:   "sha1",
+			Direction: model.PRDirectionOutgoing,
+		},
+		Kind:       "task",
+		Title:      "Fix music assistant sync",
+		Provenance: "github:music-assistant/server",
+		Trust:      model.TrustTrusted,
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket: %v", err)
+	}
+
+	initEvs, err := idx.EventsSince(0, index.EventFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seqBefore int64
+	if len(initEvs) > 0 {
+		seqBefore = initEvs[len(initEvs)-1].Seq
+	}
+
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	prState := "initial"
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/music-assistant/server/pulls/42/reviews": func([]string) ([]byte, error) {
+			return ok(`"rev42"`, "", `[{"id":901,"state":"APPROVED","body":"LGTM!","html_url":"https://github.com/music-assistant/server/pull/42#pullrequestreview-901","user":{"login":"reviewer"},"submitted_at":"2026-12-19T11:55:00Z"}]`), nil
+		},
+		"repos/music-assistant/server/pulls/42/comments": func([]string) ([]byte, error) {
+			return ok(`"prc42"`, "", `[{"id":801,"body":"Nit on line 12","html_url":"https://github.com/music-assistant/server/pull/42#discussion_r801","pull_request_url":"https://api.github.com/repos/music-assistant/server/pulls/42","path":"server/sync.py","line":12,"user":{"login":"reviewer"},"created_at":"2026-12-19T11:56:00Z"}]`), nil
+		},
+		"repos/music-assistant/server/issues/42/comments": func([]string) ([]byte, error) {
+			return ok(`"ic42"`, "", `[{"id":701,"body":"Thanks for the PR!","html_url":"https://github.com/music-assistant/server/pull/42#issuecomment-701","issue_url":"https://api.github.com/repos/music-assistant/server/issues/42","user":{"login":"maintainer"},"created_at":"2026-12-19T11:57:00Z"}]`), nil
+		},
+		"repos/music-assistant/server/pulls/42": func(args []string) ([]byte, error) {
+			switch prState {
+			case "initial":
+				return ok(`"pr42-v1"`, "", `{"number":42,"updated_at":"2026-12-19T11:58:00Z","title":"Fix music assistant sync","body":"details","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/music-assistant/server/pull/42","user":{"login":"matt"},"labels":[],"created_at":"2026-12-19T11:00:00Z","head":{"ref":"fix","sha":"sha2"},"base":{"ref":"main"}}`), nil
+			case "304":
+				if hasHeader(args, `If-None-Match: "pr42-v1"`) {
+					return []byte("HTTP/2.0 304 Not Modified\r\n\r\n"), nil
+				}
+				return ok(`"pr42-v1"`, "", `{"number":42,"updated_at":"2026-12-19T11:58:00Z","title":"Fix music assistant sync","body":"details","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/music-assistant/server/pull/42","user":{"login":"matt"},"labels":[],"created_at":"2026-12-19T11:00:00Z","head":{"ref":"fix","sha":"sha2"},"base":{"ref":"main"}}`), nil
+			default:
+				return ok(`"pr42-v2"`, "", `{"number":42,"updated_at":"2026-12-19T12:35:00Z","title":"Fix music assistant sync","body":"details","state":"closed","draft":false,"merged_at":"2026-12-19T12:35:00Z","html_url":"https://github.com/music-assistant/server/pull/42","user":{"login":"matt"},"labels":[],"created_at":"2026-12-19T11:00:00Z","head":{"ref":"fix","sha":"sha2"},"base":{"ref":"main"}}`), nil
+			}
+		},
+		"repos/music-assistant/server/commits/sha2/check-runs": func([]string) ([]byte, error) {
+			return ok(`"cr42"`, "", `{"check_runs":[{"status":"completed","conclusion":"success"}]}`), nil
+		},
+		"repos/music-assistant/server/commits/sha2/status": func([]string) ([]byte, error) {
+			return ok(`"st42"`, "", `{"state":"success","total_count":1}`), nil
+		},
+	}}
+
+	s := &Syncer{Hub: h, Runner: r, Now: func() time.Time { return now }}
+	warned := map[string]string{}
+	s.runDue(context.Background(), warned)
+
+	got, comments, err := h.GetTicket(tk.ID, "")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if got.ExternalRef == nil {
+		t.Fatal("expected ExternalRef")
+	}
+	if got.ExternalRef.HeadSHA != "sha2" {
+		t.Fatalf("HeadSHA = %q, want sha2", got.ExternalRef.HeadSHA)
+	}
+	if got.ExternalRef.Direction != model.PRDirectionOutgoing {
+		t.Fatalf("Direction = %q, want %q", got.ExternalRef.Direction, model.PRDirectionOutgoing)
+	}
+	if got.Context["ci_status"] != "success" {
+		t.Fatalf("ci_status = %q, want success", got.Context["ci_status"])
+	}
+	if got.Context["review_decision"] != "approved" {
+		t.Fatalf("review_decision = %q, want approved", got.Context["review_decision"])
+	}
+	if len(comments) != 3 {
+		t.Fatalf("comments len = %d, want 3 (review body, inline review comment, issue comment): %+v", len(comments), comments)
+	}
+	var sawInline, sawIssue, sawReview bool
+	for _, c := range comments {
+		switch {
+		case c.ExternalID == "pr-comment:801":
+			sawInline = true
+			if c.SourceRef != "server/sync.py:12" {
+				t.Fatalf("inline comment SourceRef = %q, want server/sync.py:12", c.SourceRef)
+			}
+		case c.ExternalID == "701":
+			sawIssue = true
+		case c.ExternalID == "pr-review:901":
+			sawReview = true
+		}
+	}
+	if !sawInline || !sawIssue || !sawReview {
+		t.Fatalf("missing expected comments: inline=%v issue=%v review=%v", sawInline, sawIssue, sawReview)
+	}
+
+	evs, err := idx.EventsSince(seqBefore, index.EventFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqAfterFirst := seqBefore
+	if len(evs) > 0 {
+		seqAfterFirst = evs[len(evs)-1].Seq
+	}
+	var sawTicketUpdated, sawCommentCreated bool
+	for _, ev := range evs {
+		if ev.Type == "ticket.updated" && ev.TicketID == tk.ID {
+			sawTicketUpdated = true
+		}
+		if ev.Type == "comment.created" && ev.TicketID == tk.ID {
+			sawCommentCreated = true
+		}
+	}
+	if !sawTicketUpdated || !sawCommentCreated {
+		t.Fatalf("expected ticket.updated and comment.created events, got %+v", evs)
+	}
+
+	// Second poll with 304 Not Modified before commentsSweepEvery should NOT re-fetch comments.
+	prState = "304"
+	now = now.Add(60 * time.Second)
+	s.runDue(context.Background(), warned)
+	if len(r.callsTo("repos/music-assistant/server/issues/42/comments")) != 1 {
+		t.Fatalf("expected issue comments not to be re-fetched on 304 before sweep, calls=%d", len(r.callsTo("repos/music-assistant/server/issues/42/comments")))
+	}
+	if len(r.callsTo("repos/music-assistant/server/pulls/42/comments")) != 1 {
+		t.Fatalf("expected pull comments not to be re-fetched on 304 before sweep, calls=%d", len(r.callsTo("repos/music-assistant/server/pulls/42/comments")))
+	}
+
+	// Third poll after advancing past adaptive interval & merged_at set updates ExternalRef.State to merged.
+	prState = "merged"
+	now = now.Add(35 * time.Minute)
+	s.runDue(context.Background(), warned)
+	gotMerged, _, err := h.GetTicket(tk.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMerged.ExternalRef.State != "merged" {
+		t.Fatalf("ExternalRef.State = %q, want merged", gotMerged.ExternalRef.State)
+	}
+	evsMerged, err := idx.EventsSince(seqAfterFirst, index.EventFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawMergedEvent bool
+	for _, ev := range evsMerged {
+		if ev.Type == "ticket.updated" && ev.TicketID == tk.ID {
+			sawMergedEvent = true
+		}
+	}
+	if !sawMergedEvent {
+		t.Fatalf("expected ticket.updated event on merge, got %+v", evsMerged)
+	}
+}
+
+func TestRunDueTrackedPRSkipsTerminalAndCoveredRepos(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "db")}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	// Project with pull_requests: true (covered for PRs)
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "covered", DisplayName: "covered", Repo: "o/covered"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateProject("covered", func(p *model.Project) error {
+		p.Sync = &model.ProjectSyncConfig{GitHub: &model.GitHubSyncConfig{Enabled: true, Repo: "o/covered", PullRequests: true}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Project with issues: true, pull_requests: false (NOT covered for PRs)
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "issuesonly", DisplayName: "issuesonly", Repo: "o/issuesonly"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateProject("issuesonly", func(p *model.Project) error {
+		p.Sync = &model.ProjectSyncConfig{GitHub: &model.GitHubSyncConfig{Enabled: true, Repo: "o/issuesonly", Issues: true, PullRequests: false}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Project with no sync
+	if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: "plain", DisplayName: "plain"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Covered repo PR: should NOT be polled via /pulls/10
+	if _, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "covered", Actor: "matt", Kind: "pr", Title: "Covered PR",
+		Ref: model.ExternalRef{Adapter: Adapter, Key: "o/covered#10", Kind: "pr", State: "open"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Issues-only repo PR: SHOULD be polled via /pulls/20
+	if _, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "issuesonly", Actor: "matt", Kind: "pr", Title: "IssuesOnly PR",
+		Ref: model.ExternalRef{Adapter: Adapter, Key: "o/issuesonly#20", Kind: "pr", State: "open"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 3. Terminal PRs in plain project: should NOT be polled
+	for i, status := range []string{"resolved", "closed", "wontfix"} {
+		if _, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+			Project: "plain", Actor: "matt", Kind: "pr", Title: "Terminal PR", Status: status,
+			Ref: model.ExternalRef{Adapter: Adapter, Key: fmt.Sprintf("o/term#%d", 30+i), Kind: "pr", State: "closed"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := &fakeRunner{resp: map[string]func([]string) ([]byte, error){
+		"repos/o/covered/pulls?": func([]string) ([]byte, error) {
+			return ok(`"cov-p"`, "", `[]`), nil
+		},
+		"repos/o/covered/issues/comments": func([]string) ([]byte, error) {
+			return ok(`"cov-ic"`, "", `[]`), nil
+		},
+		"repos/o/covered/pulls/comments": func([]string) ([]byte, error) {
+			return ok(`"cov-prc"`, "", `[]`), nil
+		},
+		"repos/o/issuesonly/issues?": func([]string) ([]byte, error) {
+			return ok(`"io-i"`, "", `[]`), nil
+		},
+		"repos/o/issuesonly/issues/comments": func([]string) ([]byte, error) {
+			return ok(`"io-ic"`, "", `[]`), nil
+		},
+		"repos/o/issuesonly/pulls/20/reviews": func([]string) ([]byte, error) {
+			return ok(`"io-rev"`, "", `[]`), nil
+		},
+		"repos/o/issuesonly/pulls/20/comments": func([]string) ([]byte, error) {
+			return ok(`"io-prc"`, "", `[]`), nil
+		},
+		"repos/o/issuesonly/issues/20/comments": func([]string) ([]byte, error) {
+			return ok(`"io-ic20"`, "", `[]`), nil
+		},
+		"repos/o/issuesonly/pulls/20": func([]string) ([]byte, error) {
+			return ok(`"io-p20"`, "", `{"number":20,"updated_at":"2026-12-19T12:00:00Z","title":"IssuesOnly PR","state":"open","draft":false,"merged_at":null,"html_url":"https://github.com/o/issuesonly/pull/20","user":{"login":"matt"},"created_at":"2026-12-19T11:00:00Z","head":{"ref":"f","sha":"sha20"},"base":{"ref":"main"}}`), nil
+		},
+		"repos/o/issuesonly/commits/sha20/": func([]string) ([]byte, error) {
+			return ok(`"io-ci"`, "", `{"check_runs":[],"state":"success","total_count":0}`), nil
+		},
+	}}
+
+	s := &Syncer{Hub: h, Runner: r}
+	s.runDue(context.Background(), map[string]string{})
+
+	exactCalls := func(path string) int {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		n := 0
+		for _, c := range r.calls {
+			if c[len(c)-1] == path {
+				n++
+			}
+		}
+		return n
+	}
+
+	if n := exactCalls("repos/o/covered/pulls/10"); n != 0 {
+		t.Fatalf("covered repo PR should not be double-polled, got %d calls", n)
+	}
+	if n := exactCalls("repos/o/issuesonly/pulls/20"); n != 1 {
+		t.Fatalf("issues-only repo PR should be polled once, got %d calls", n)
+	}
+	if n := len(r.callsTo("repos/o/term/")); n != 0 {
+		t.Fatalf("terminal PRs should not be polled, got %d calls", n)
+	}
+}
