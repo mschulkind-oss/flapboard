@@ -24,3 +24,7 @@ This roadmap orders active design documents and companion build plans by priorit
 ## Milestone 3: Ticket Dependency Graphs and Human Requests
 
 3. [Ticket Dependency Graphs](../design/ticket-dependency-graphs.md) ([build plan](../design/ticket-dependency-graphs-plan.md)) — makes ticket dependencies reliable across moves with cycle prevention, fulfillment notifications, human-request attribution, and an interactive dependency diagram.
+
+## Milestone 4: Unified Web UI AppShell and Persona Flow Alignment
+
+4. [Flapboard Web UI stays a read-and-approve board with one unified AppShell](../design/web-ui-persona-flow-decisions.md) ([build plan](../design/web-ui-persona-flow-decisions-plan.md)) — converges all seven React SPA routes onto one unified `AppShell` (live project and pending Outbox counts, `aria-current="page"`, React Router `<Link>` navigation keeping SSE alive, and 3-state `auto`/`light`/`dark` theme under `flapboard-theme`), deletes `TicketShell`, surfaces calm CLI-only `CmdCopy` hints on `/surveys`, `/roadmap`, and `/`, and aligns [`user-stories-first-time-and-boards.md`](../design/user-stories-first-time-and-boards.md) to the canonical four operator personas.

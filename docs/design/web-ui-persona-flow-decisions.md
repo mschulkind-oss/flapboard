@@ -9,7 +9,7 @@ summary: "Settles six post-cutover React SPA product decisions: one unified AppS
 
 # Flapboard Web UI stays a read-and-approve board with one unified AppShell
 
-**Status:** 2026-12-19. All six rulings accepted; implementation not yet built. Verified against `main` at `5ff5589`.
+**Status:** 2026-12-20. All six rulings accepted; [`OQ-6`](#OQ-6) persona alignment is complete in [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md), and frontend convergence ([`OQ-1`](#OQ-1)–[`OQ-5`](#OQ-5)) is tracked in [`web-ui-persona-flow-decisions-plan.md`](web-ui-persona-flow-decisions-plan.md). Verified against `main` at `55405fe`.
 
 > **In short.** All seven React SPA routes converge on one unified `AppShell` (deleting `TicketShell`). Browser mutations remain narrowly scoped to `/outbox` (plus existing `/feedback` and siding GitHub filing), while surveys, roadmap approvals, and general ticket filing stay on the CLI with copyable `CmdCopy` hints.
 
@@ -23,7 +23,7 @@ summary: "Settles six post-cutover React SPA product decisions: one unified AppS
 
 **Needs your ruling:** None (0 open questions).
 
-**Reads with:** [`web-ui-persona-flow-audit.md`](../audits/web-ui-persona-flow-audit.md) (source walkthrough of all seven React SPA routes), [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md) (canonical four-persona definitions and dense-operator contracts), [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) (narrative workflows to align to the four operator personas).
+**Reads with:** [`web-ui-persona-flow-decisions-plan.md`](web-ui-persona-flow-decisions-plan.md) (companion build plan: Tasks `ws-1`–`ws-3`), [`web-ui-persona-flow-audit.md`](../audits/web-ui-persona-flow-audit.md) (source walkthrough of all seven React SPA routes), [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md) (canonical four-persona definitions and dense-operator contracts), [`user-stories-first-time-and-boards.md`](user-stories-first-time-and-boards.md) (narrative workflows aligned to the four operator personas).
 
 ---
 
@@ -32,7 +32,8 @@ summary: "Settles six post-cutover React SPA product decisions: one unified AppS
 All seven SPA routes (`/`, `/tickets/:id`, `/sidings`, `/surveys`, `/outbox`, `/roadmap`, `/feedback`) render inside a single unified `AppShell` component, and `TicketShell` is deleted ([OQ-2](#OQ-2)):
 
 - **Live sidebar state:** `AppShell` displays per-project open/total counts and the pending Outbox badge count on every route.
-- **Client-side routing:** Sidebar navigation links use React Router `<Link>` components with `aria-current="page"` on the active route so switching pages never drops the `/v1/events` SSE stream.
+- **Client-side routing:** Every sidebar destination (Concourse `/`, each project line, Inbox, Sidings, Surveys, Outbox, Roadmap, and Feedback) is a React Router `<Link>` and carries `aria-current="page"` when it names the current view, including the Inbox line selected by its query string.
+- **Router-root stream ownership:** A `<Link>` avoids a document reload, but it does not by itself keep the SSE (server-sent events) stream open: today every connection belongs to a page and closes when that page unmounts. `TicketPage` joins the shared `/v1/events` stream (`subscribeSharedStream` in `frontend/src/api/sharedEventStream.ts`), which is disposed when its last subscriber leaves; `BoardPage` and `SidingsPage` each open their own unshared `EventSource` through `useLiveView` (`frontend/src/api/useLiveView.ts`); and `/surveys`, `/outbox`, `/roadmap`, and `/feedback` load once through `useUIView` with no stream at all. So the router root (`frontend/src/App.tsx`, above `<Routes>`) holds one persistent shared subscription for the life of the tab and publishes change events to the routes beneath it. `useLiveView` joins that shared stream instead of opening its own connection, and `useUIView` routes reload their view model on its events, so every route's sidebar counts stay current. This mechanism is the design seat's decision (2026-12-20), not an owner ruling; the owner may overturn it.
 - **Consistent 3-state theme control:** `AppShell` owns the `auto` / `light` / `dark` selector persisted under `flapboard-theme`, eliminating the Light-on-ticket / Dark-elsewhere split.
 - **Single `<main>` landmark:** `AppShell` provides the sole `<main className="ds-main">` landmark; page components render `<div className="ds-page">` inside it.
 
@@ -73,3 +74,4 @@ Browser mutations remain concentrated in `/outbox` (host-signed human approval s
 | **OQ-4** | **A — Keep general ticket filing on the CLI.** Preserves workspace attribution and keeps `/` pure triage chrome with copyable `flapboard adopt`/`file` commands. | 2026-12-19 | [§2 Browser Write Boundaries vs. CLI Workflows](#2-browser-write-boundaries-vs-cli-workflows) |
 | **OQ-5** | **A — Gate above-the-fold placement at `1280×800`.** Matches [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md) and guarantees 13-inch laptop operators never scroll past static summaries. | 2026-12-19 | [§3 Layout Gate & Canonical Personas](#3-layout-gate--canonical-personas) |
 | **OQ-6** | **A — Align user stories to the dense-operator personas.** Maya, Sam, Priya, and Derek from [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md#persona-definitions) are the single canonical cast. | 2026-12-19 | [§3 Layout Gate & Canonical Personas](#3-layout-gate--canonical-personas) |
+| **D-7** | **Router-root SSE ownership (design seat, 2026-12-20; the owner may overturn).** `App.tsx` holds one persistent shared `/v1/events` subscription so route changes never close it; `useLiveView` joins it instead of opening a per-page connection, and `useUIView` routes reload on its events. Required because `<Link>` alone cannot keep the stream alive while every connection belongs to a page. | 2026-12-20 | [§1 Unified Navigation Shell](#1-unified-navigation-shell) |

@@ -10,11 +10,13 @@ depends-on:
 
 This document explores what happens when humans and agents encounter `flapboard` for the first time—installing it, filing tickets across projects that have never used `flapboard` before, searching before filing, and reading the split-flap board. The lens is **discovering where zero-ceremony design shines and where missing affordances trip up new users**.
 
+> **Canonical personas ([OQ-6](web-ui-persona-flow-decisions.md#OQ-6)).** The four human operator personas in this document—**Maya** (Fleet Operator), **Sam** (Project Maintainer), **Derek** (Scoped Consumer & Reader), and **Priya** (Host Human Approver)—are aligned to the single canonical cast defined in [`dense-operator-web-ui/README.md`](../reference/dense-operator-web-ui/README.md#persona-definitions). **Kai** is an autonomous coding agent persona acting inside a consumer sandbox.
+
 ---
 
-## 1. Maya — Maintainer Filing Feature Requests Across 4 Projects (3 Known, 1 Brand-New)
+## 1. Maya — Fleet Operator Filing Feature Requests Across 4 Projects (3 Known, 1 Brand-New)
 
-**Context:** Maya maintains 4 Go/Rust CLI tools (`tillr`, `swarf`, `vantage`, and `polyclav`). Three of them (`tillr`, `swarf`, `vantage`) already have tickets on her local `flapboard` hub (`~/.local/share/flapboard/store/`). `polyclav` has never touched `flapboard` before—there is no `polyclav` directory in the store and no entry in `~/.config/flapboard/config.yaml`. Maya wants to file 4 related feature requests in one sitting.
+**Context:** Maya is a **Fleet Operator** who runs 4 Go/Rust CLI tool workspaces (`tillr`, `swarf`, `vantage`, and `polyclav`) on one local `flapboard` hub (`~/.local/share/flapboard/store/`). Three of them (`tillr`, `swarf`, `vantage`) already have tickets on her hub. `polyclav` has never touched `flapboard` before—there is no `polyclav` directory in the store and no entry in `~/.config/flapboard/config.yaml`. Maya wants to file 4 related cross-workspace feature requests in one sitting.
 
 **What happens:**
 
@@ -58,9 +60,9 @@ This document explores what happens when humans and agents encounter `flapboard`
 
 ---
 
-## 2. Sam — First 10 Minutes Installing on Host + Wiring a Sandbox
+## 2. Sam — Project Maintainer: First 10 Minutes Installing on Host + Wiring a Sandbox
 
-**Context:** Sam runs 3 coding-agent sandboxes via `yolo-jail` on Linux. He just cloned `flapboard` and wants his host daemon running and one sandbox filing tickets in under 10 minutes.
+**Context:** Sam is a **Project Maintainer** running 3 coding-agent sandboxes via `yolo-jail` on Linux for his project lines. He just cloned `flapboard` and wants his host daemon running and one sandbox filing tickets into his line in under 10 minutes.
 
 **First 10 minutes:**
 
@@ -159,9 +161,9 @@ This document explores what happens when humans and agents encounter `flapboard`
 
 ---
 
-## 4. Derek — Just the Simple Local Issue Board (No Agents, No Jails)
+## 4. Derek — Scoped Consumer & Reader: Lightweight Board and Read-Only Inspection
 
-**Context:** Derek is a solo developer who doesn't use `yolo-jail` or autonomous agents yet. He just wants a lightweight local Markdown issue tracker for two side projects (`notes-cli` and `home-scripts`) with a clean browser view.
+**Context:** Derek is a **Scoped Consumer & Reader** (a `v2` consumer or `--read-only` viewer who inspects boards, roadmaps, and ticket progress without host admin privileges or agent sandboxes). In this first-time scenario he wants a lightweight local Markdown issue board for two side projects (`notes-cli` and `home-scripts`) with a clean read-only browser view.
 
 **The minimal workflow:**
 
@@ -185,32 +187,32 @@ This document explores what happens when humans and agents encounter `flapboard`
 
 ---
 
-## 5. Priya — Upstream Maintainer Agent + Human STT Triage
+## 5. Priya — Host Human Approver Reviewing Live Triage and Gates with an Upstream Agent
 
-**Context:** Priya is an upstream maintainer agent for `tillr`. Her human partner monitors `http://127.0.0.1:8311/` on a second monitor and gives short spoken instructions via speech-to-text (STT).
+**Context:** Priya is the **Host Human Approver** who monitors `http://127.0.0.1:8311/` on a second monitor, holds the host-signed browser session for irreversible approval gates (`/outbox` and inline `/tickets/:id` controls), and gives short spoken instructions via speech-to-text (STT) to her upstream maintainer agent (`upstream/agent`) for `tillr`.
 
 **What happens:**
 
-1. Priya runs a persistent watcher for new incoming work:
+1. Priya's upstream maintainer agent runs a persistent watcher for new incoming work:
    ```bash
    flapboard watch --project tillr --status open --json
    ```
-   A consumer files `TILLR-14-sse-reconnect-drops-buffered-events`. Priya's watcher receives `ticket.created` immediately, and she summarizes it in chat using its full display ID (`TILLR-14-sse-reconnect-drops-buffered-events`).
+   A consumer files `TILLR-14-sse-reconnect-drops-buffered-events`. The watcher receives `ticket.created` immediately, and the agent summarizes it in chat using its full display ID (`TILLR-14-sse-reconnect-drops-buffered-events`).
 
-2. Her human partner glances at the summary—immediately knowing what `TILLR-14` is about from the slug—and speaks into STT:
-   *"Mark tillr 14 triaged and assign it to you."*
+2. Priya glances at the summary—immediately knowing what `TILLR-14` is about from the slug—and speaks into STT:
+   *"Mark tillr 14 triaged and watch it."*
 
-3. Priya runs:
+3. Her upstream agent runs:
    ```bash
-   flapboard update tillr-14 --status triaged --assignee upstream/agent --as upstream/agent
+   flapboard update tillr-14 --status triaged --add-watcher upstream/agent --as upstream/agent
    # TILLR-14-sse-reconnect-drops-buffered-events -> triaged
    ```
    Forgiving lookup accepts `tillr-14` (lowercase, no slug) and updates `TILLR-14-sse-reconnect-drops-buffered-events/ticket.md`.
 
-4. The browser board at `http://127.0.0.1:8311/` receives the `/ui/events` SSE `change` event and reloads automatically, flipping `TILLR-14`'s badge from `OPEN` to `TRIAGED`.
+4. Priya's browser board at `http://127.0.0.1:8311/` receives a message on its `/v1/events` SSE (server-sent events) stream and refetches its board view model in place, without reloading the page, showing `TILLR-14`'s status change from `open` to `triaged` while Priya stays ready to approve any outbound gate in `/outbox`.
 
 **What would trip them up:**
-- Because `/ui/events` triggers `window.location.reload()`, if the human was mid-scroll or reading a filtered search on `GET /` when a background agent comments on an unrelated ticket, the page reloads (preserving query params, but resetting scroll position).
+- Every `/v1/events` message refetches the whole board view model, even one about an unrelated ticket (refreshes are throttled to at most one per 150 ms). The page keeps its filters and does not reload, but rows Priya is reading can change under her when the refetched list differs.
 
 **What makes this work:**
 - Combining sequential canonical IDs (`TILLR-14`) with auto-generated slugs (`TILLR-14-sse-reconnect-drops`) gives humans instant context when reading and effortless short IDs when speaking or typing.
