@@ -77,7 +77,7 @@ describe('StateCluster', () => {
   })
 })
 
-describe('DenseTable', () => {
+describe('DenseTable (rectangular fixed-width family)', () => {
   interface Row {
     id: string
     note: string | null
@@ -91,7 +91,7 @@ describe('DenseTable', () => {
     { id: 'FB-2', note: null },
   ]
 
-  it('emits an explicit px width for every column via colgroup under fixed layout', () => {
+  it('scopes fixed-width colgroup to the rectangular DenseTable family: explicit px width per column under fixed layout', () => {
     const { container } = render(
       <DenseTable columns={columns} rows={rows} rowKey={(r) => r.id} caption="Rows" />,
     )
