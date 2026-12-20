@@ -6,12 +6,12 @@ updated: 2026-12-20
 summary: "Retires the blanket no-self-filing rule for human-gated and cross-boundary DAG work, adds the 'action' request type alongside 'decision' and 'approval' with unified ticket-status transitions, specifies the cross-project Needs You queue with priority and within-priority ordering, and defines Flapboard's orchestrator-agnostic bridge contract."
 next: "Expand human-gated-dag-and-bridge-plan.md against the tree and implement."
 depends-on:
-  - ticket-dependency-graphs.md
+  - ../reference/ticket-dependency-graphs/README.md
 ---
 
 # Human-gated DAG tasks live as self-filed project tickets, never on a personal line
 
-**Status:** 2026-12-20. Nothing built beyond the base request/response records in [`ticket-dependency-graphs.md`](ticket-dependency-graphs.md).
+**Status:** 2026-12-20. Nothing built beyond the base request/response records in [`ticket-dependency-graphs/human-requests.md`](../reference/ticket-dependency-graphs/human-requests.md).
 
 > **In short.** A human-gated task is an ordinary self-filed ticket on the owning project's own line with an immutable `request.yaml` record (`decision | approval | action`), unified with ordinary ticket status (`open` / `resolved` / `wontfix`), surfaced in a cross-project **Needs You** queue, and linked from any execution orchestrator strictly inside that orchestrator's own machine-local store.
 
@@ -25,7 +25,7 @@ depends-on:
 
 **Needs your ruling:** None.
 
-**Reads with:** [`human-gated-dag-and-bridge-plan.md`](human-gated-dag-and-bridge-plan.md) (the implementation plan seed — incomplete until expanded by a planner against the current tree), [`ticket-dependency-graphs.md`](ticket-dependency-graphs.md) (the existing DAG, declaration, and base `request.yaml` contract).
+**Reads with:** [`human-gated-dag-and-bridge-plan.md`](human-gated-dag-and-bridge-plan.md) (the implementation plan seed — incomplete until expanded by a planner against the current tree), [`ticket-dependency-graphs/README.md`](../reference/ticket-dependency-graphs/README.md) (the existing DAG, declaration, and base `request.yaml` contract).
 
 ---
 
@@ -89,7 +89,7 @@ To prevent Flapboard from going stale when a human responds (either in the Web U
 
 - **Non-request ticket:** Posting a response to a ticket without `request.yaml` fails with `400` naming `POST /v1/tickets/{id}/responses` preconditions.
 - **Concurrent double-click or race:** Serialized by the store mutex. If two responses arrive back-to-back, the higher comment sequence number wins `latest_outcome`; if status is already `resolved` or `wontfix`, recording an additional response preserves the history and only updates status when transitioning from a different state.
-- **Crash mid-write:** Writing `responses/<ulid>.yaml` before the comment file preserves the existing [`ticket-dependency-graphs.md`](./ticket-dependency-graphs.md) orphan-safety invariant; readers ignore orphan response records whose ULID matches no comment file.
+- **Crash mid-write:** Writing `responses/<ulid>.yaml` before the comment file preserves the existing [`human-requests.md`](../reference/ticket-dependency-graphs/human-requests.md) orphan-safety invariant; readers ignore orphan response records whose ULID matches no comment file.
 - **Existing `decision`/`approval` records:** All existing `request.yaml` and `responses/*.yaml` files remain valid with zero migration.
 
 ## 4. Cross-Project Human Queue and Project Views
@@ -110,7 +110,7 @@ Flapboard stays strictly orchestrator-agnostic (`HGD-D5`). An external execution
 - **Additive read fields on ticket and graph JSON:**
   - `self_filed` (`bool`): `true` when requester/reporter project matches ticket project.
   - `request`: existing block (`type`, `requester`, `filed_at`, `latest_outcome`) with `type` now including `action`.
-  - `all_dependencies_fulfilled` (`bool`): derived using the exact [`ticket-dependency-graphs.md`](./ticket-dependency-graphs.md) fulfillment classifier (`true` only when every direct dependency resolves and classifies as `fulfilled`; empty dependency set is `true`).
+  - `all_dependencies_fulfilled` (`bool`): derived using the exact [`fulfillment-events-and-subscriptions.md`](../reference/ticket-dependency-graphs/fulfillment-events-and-subscriptions.md) fulfillment classifier (`true` only when every direct dependency resolves and classifies as `fulfilled`; empty dependency set is `true`).
 - **Additive SSE event:** `ticket.response_recorded` carrying `ticket_id`, `display_id`, `project`, `request_type`, `outcome`, `comment_id`, and resulting `status`. Emitted alongside existing `ticket.status_changed` and dependency events.
 - **Outbound human-gate flow:** When an orchestrator drain hits a non-`OQ` human gate, its bridge calls `POST /v1/requests` (`type: decision | approval | action`) on the owning project's line, links the returned ticket ID in its local store, and pauses the item until Flapboard emits fulfillment (`ticket.status_changed` → `resolved` / `ticket.all_dependencies_resolved`) or decline (`ticket.dependency_declined` / `wontfix`).
 

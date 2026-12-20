@@ -85,13 +85,13 @@ Explicit rules may use `binding:<project>:<role>` and `role:<role>` selectors. B
 
 ## Request maintenance
 
-`request:maintain` lets a requester maintain their own human request. It is a policy action, not a route: the HTTP fallback that evaluates it is planned for `tg-9d` and is not yet shipped.
+`request:maintain` lets a requester maintain their own human request (see [`human-requests.md`](./ticket-dependency-graphs/human-requests.md#request-maintenance-requestmaintain)).
 
 - **Eligibility gate:** the action is granted only by a `reporter` or `maintainer` pair on the ticket's project, for a principal whose ID equals a non-empty `Resource.Requester`. Without such a pair, or with an empty or different requester, the request is refused before any rule effect is weighed. This includes a `require_human` match for a principal with `IsHuman` set.
 - **Rules:** no `allow` rule, whatever action it names (`request:maintain`, `ticket:update` or `*`), and no built-in default grants it. A `deny` rule, or a `require_human` rule, naming `ticket:update` also constrains `request:maintain`. A `deny` or `require_human` rule naming `request:maintain` directly works the same way.
 - **Precedence after eligibility:** an eligible request follows the usual order. A winning `deny` refuses it. A winning `require_human` refuses it unless the principal has `IsHuman` set.
 - **Alias:** `maintain_request` normalizes to `request:maintain`.
-- **Planned for `tg-9d` (not shipped):** `PATCH /v1/tickets/{id}` will try `ticket:update` first and fall back to `request:maintain` (with `Resource.Requester` set to the ticket's requester) only after `ticket:update` refuses. The fallback applies only when the caller is a binding principal whose ID equals the ticket's requester, and every top-level body key is a request field (`title`, `slug`, `body`, `status`, `priority`, `severity`, `add_labels`, `remove_labels`, `add_topics`, `remove_topics`).
+- **HTTP fallback (`PATCH /v1/tickets/{id}`):** `enforceUpdateTicketPolicy` tries `ticket:update` first and falls back to `request:maintain` (with `Resource.Requester` set to the ticket's requester) only after `ticket:update` refuses. The fallback applies only when the caller is a binding principal whose ID equals the ticket's requester, the body has at least one top-level key, and every present top-level body key is a request field (`title`, `slug`, `body`, `status`, `priority`, `severity`, `add_labels`, `remove_labels`, `add_topics`, `remove_topics`).
 
 ## Explain and audit
 

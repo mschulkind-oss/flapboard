@@ -17,10 +17,6 @@ This roadmap orders active design documents and companion build plans by priorit
 
 1. [Policy Engine, Host-Only Human Auth, Provenance, and Verified External Lifecycle](../design/policy-and-external-lifecycle.md) ([build plan](../design/policy-and-external-lifecycle-plan.md), [state machine](../design/external-lifecycle.sm)) — finishes pending Outbox approval completeness, enforces project visibility and per-project role isolation everywhere, and applies configurable action decisions and attributable trust changes to external reports.
 
-## Milestone 3: Ticket Dependency Graphs and Human Requests
+## Milestone 2: Unified Web UI AppShell and Persona Flow Alignment
 
-3. [Ticket Dependency Graphs](../design/ticket-dependency-graphs.md) ([build plan](../design/ticket-dependency-graphs-plan.md)) — makes ticket dependencies reliable across moves with cycle prevention, fulfillment notifications, human-request attribution, and an interactive dependency diagram.
-
-## Milestone 4: Unified Web UI AppShell and Persona Flow Alignment
-
-4. [Flapboard Web UI stays a read-and-approve board with one unified AppShell](../design/web-ui-persona-flow-decisions.md) ([build plan](../design/web-ui-persona-flow-decisions-plan.md)) — converges all seven React SPA routes onto one unified `AppShell` (live project and pending Outbox counts, `aria-current="page"`, React Router `<Link>` navigation keeping SSE alive, and 3-state `auto`/`light`/`dark` theme under `flapboard-theme`), deletes `TicketShell`, surfaces calm CLI-only `CmdCopy` hints on `/surveys`, `/roadmap`, and `/`, and aligns [`multi-project-boards-and-onboarding.md`](../reference/multi-project-boards-and-onboarding.md#canonical-personas-and-reference-workflows) to the canonical four operator personas.
+2. [Flapboard Web UI stays a read-and-approve board with one unified AppShell](../design/web-ui-persona-flow-decisions.md) ([build plan](../design/web-ui-persona-flow-decisions-plan.md)) — converges all seven React SPA routes onto one unified `AppShell` (live project and pending Outbox counts, `aria-current="page"`, React Router `<Link>` navigation keeping SSE alive, and 3-state `auto`/`light`/`dark` theme under `flapboard-theme`), deletes `TicketShell`, surfaces calm CLI-only `CmdCopy` hints on `/surveys`, `/roadmap`, and `/`, and aligns [`multi-project-boards-and-onboarding.md`](../reference/multi-project-boards-and-onboarding.md#canonical-personas-and-reference-workflows) to the canonical four operator personas.

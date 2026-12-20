@@ -72,11 +72,11 @@ These are editable recommendations. Authorized operators can adjust hub and proj
 
 Provenance stays immutable. A person, an authorized agent or a named automatic rule can change trust on an individual ticket or comment. Persist the old and new levels, source reference, authenticated actor or rule identity, reason and time in canonical history, surviving reindex. Notify eligible subscribers without exposing restricted content. Considering, replying or fixing does not silently promote trust. A rule for a known dependency bot need not extend to other commenters.
 
-The [implementation plan](ticket-dependency-graphs-plan.md) covers these changes alongside human participation. Existing approval queues must query eligible items before applying limits. A comment update must not be necessary to reveal an older request.
+The shipped action defaults and role bindings are documented in [policy-action-defaults.md](../reference/policy-action-defaults.md) and [policy-bindings.md](../reference/policy-bindings.md); attributable trust history remains unshipped under [policy-and-external-lifecycle-plan.md](policy-and-external-lifecycle-plan.md). Existing approval queues must query eligible items before applying limits. A comment update must not be necessary to reveal an older request.
 
 #### Action-default settings and defect verification
 
-These are designer decisions the owner may overturn ([D-PE8](#7-decision-ledger)). They are scheduled for [Task tg-3](ticket-dependency-graphs-plan.md#task-tg-3-apply-configurable-action-defaults-to-external-contributions) and are not yet shipped. Today's trunk still quarantines untrusted external items by default and auto-builds an untrusted `bug` on its kind alone.
+These are designer decisions the owner may overturn ([D-PE8](#7-decision-ledger)). The shipped implementation is documented in [policy-action-defaults.md](../reference/policy-action-defaults.md).
 
 **Why settings, not rules.** In `Engine.Evaluate`, a built-in `require_human` outranks an explicit `allow` rule. An operator therefore cannot loosen a built-in gate with a `PolicyRule`. The defaults below are settings that feed the built-in gate checks, the same way `trusted_authors` and `auto_build_kinds` work today. Explicit `PolicyRule` entries with `deny` or `require_human` still tighten any default.
 
@@ -175,7 +175,7 @@ Older binaries ignore hub `policy.external_defaults` and fall back to the legacy
 
 ### Approved `(project, role)` bindings
 
-These are designer decisions the owner may overturn (scheduled for implementation in [Task tg-2](ticket-dependency-graphs-plan.md#task-tg-2-preserve-independently-approved-project-and-role-pairs); not yet shipped on trunk).
+These are designer decisions the owner may overturn (shipped and documented in [policy-bindings.md](../reference/policy-bindings.md)).
 
 - **Role vocabulary (`internal/model`):** Three canonical roles, validated fail-closed (`model.NormalizeBindingRole` rejects empty or unknown values with no silent fallback):
   - `viewer`: read-only observer on the bound project (`project:discover`, `ticket:read`, `doc:read`, `roadmap:read`).
