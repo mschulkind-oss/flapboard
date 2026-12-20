@@ -1,9 +1,13 @@
 import { readFileSync } from 'node:fs'
 import { expect, test, type Page } from '@playwright/test'
+import { contrastRatio, effectiveColors, type Layer, type RGBA } from '../src/test/contrast'
 
 // Data comes from start-server.sh: `seed-demo` plus two edges: ACME-1 depends on ACME-2, and ACME-3 depends on ACME-1.
 const TICKET = 'ACME-1'
-const SEEDED_AT = readFileSync(new URL('../../.e2e-store/seeded-at', import.meta.url), 'utf8').trim()
+const SEEDED_AT = readFileSync(
+  new URL('../../.e2e-store/seeded-at', import.meta.url),
+  'utf8',
+).trim()
 const THEMES = ['light', 'dark'] as const
 type Theme = (typeof THEMES)[number]
 
@@ -28,36 +32,7 @@ async function open(page: Page, theme: Theme, path: string) {
 
 // Computed-style checks that run in the browser. Colors come from the rendered page, never from hex literals.
 async function readStyles(page: Page) {
-  return page.evaluate(() => {
-    type RGBA = [number, number, number, number]
-    const parse = (c: string): RGBA => {
-      const m = c.match(/rgba?\(([^)]+)\)/)
-      if (!m) return [0, 0, 0, 0]
-      const p = m[1].split(/[ ,/]+/).filter(Boolean).map(Number)
-      return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1]
-    }
-    const lum = ([r, g, b]: RGBA) => {
-      const f = (v: number) => {
-        const s = v / 255
-        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
-      }
-      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
-    }
-    const ratio = (a: RGBA, b: RGBA) => {
-      const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x)
-      return (hi + 0.05) / (lo + 0.05)
-    }
-    // Composite background layers from the root down to the element; transparent layers add nothing.
-    const effectiveBg = (el: Element): RGBA => {
-      const chain: Element[] = []
-      for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e)
-      let base: RGBA = [255, 255, 255, 1]
-      for (const e of chain) {
-        const [r, g, b, a] = parse(getComputedStyle(e).backgroundColor)
-        if (a > 0) base = [r * a + base[0] * (1 - a), g * a + base[1] * (1 - a), b * a + base[2] * (1 - a), 1]
-      }
-      return base
-    }
+  const raw = await page.evaluate(() => {
     const visible = (el: Element) => {
       const r = el.getBoundingClientRect()
       return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'
@@ -67,9 +42,28 @@ async function readStyles(page: Page) {
 
     // Token colors resolved on .ds-shell (per theme), normalized to computed rgb() strings via a probe.
     const tokenNames = [
-      '--bg', '--sidebar-bg', '--panel', '--panel-alt', '--border', '--border-strong', '--text',
-      '--text-secondary', '--muted', '--amber', '--amber-ink', '--green', '--blue', '--purple',
-      '--teal', '--red', '--chip-bg', '--head-bg', '--code-bg', '--label-bg', '--label-text', '--btn-ink',
+      '--bg',
+      '--sidebar-bg',
+      '--panel',
+      '--panel-alt',
+      '--border',
+      '--border-strong',
+      '--text',
+      '--text-secondary',
+      '--muted',
+      '--amber',
+      '--amber-ink',
+      '--green',
+      '--blue',
+      '--purple',
+      '--teal',
+      '--red',
+      '--chip-bg',
+      '--head-bg',
+      '--code-bg',
+      '--label-bg',
+      '--label-text',
+      '--btn-ink',
     ]
     const probe = document.createElement('span')
     shell.appendChild(probe)
@@ -82,8 +76,16 @@ async function readStyles(page: Page) {
     probe.remove()
     const tokenSet = new Set(Object.values(tokens))
 
-    const contrastFailures: string[] = []
-    let textChecked = 0
+    // Each checked text element carries its color, size, muted flag, and root-to-element layer chain.
+    // Contrast is composited in Node from the shared helper, so the browser never does its own math.
+    const texts: Array<{
+      label: string
+      color: string
+      size: number
+      bold: boolean
+      muted: boolean
+      layers: Layer[]
+    }> = []
     const textRoots = Array.from(document.querySelectorAll('.ds-topbar, header, main'))
     for (const root of textRoots) {
       for (const el of Array.from(root.querySelectorAll('*'))) {
@@ -93,22 +95,20 @@ async function readStyles(page: Page) {
         if (!hasText || !visible(el)) continue
         if (el.closest('[aria-hidden="true"]') || (el as HTMLButtonElement).disabled) continue
         const cs = getComputedStyle(el)
-        const size = parseFloat(cs.fontSize)
-        const bold = Number(cs.fontWeight) >= 700
-        // DESIGN.md §2: 3:1 for large text, --muted annotations (resolved from .ds-shell) and sub-13px chrome; 4.5:1 otherwise.
-        const large = size >= 24 || (size >= 18.66 && bold)
-        const muted = cs.color === tokens['--muted']
-        const floor = large || muted || size < 13 ? 3 : 4.5
-        const fg = parse(cs.color)
-        const bg = effectiveBg(el)
-        const r = ratio([fg[0], fg[1], fg[2], 1], bg)
-        textChecked++
-        if (r < floor) {
-          contrastFailures.push(
-            `${el.tagName.toLowerCase()}.${String(el.className)} "${(el.textContent ?? '').trim().slice(0, 30)}" ` +
-              `fg=${cs.color} bg=rgb(${bg.slice(0, 3).map(Math.round).join(', ')}) ratio=${r.toFixed(2)} floor=${floor}`,
-          )
-        }
+        const chain: Element[] = []
+        for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e)
+        const layers = chain.map((e) => {
+          const ecs = getComputedStyle(e)
+          return { bg: ecs.backgroundColor, opacity: Number(ecs.opacity) }
+        })
+        texts.push({
+          label: `${el.tagName.toLowerCase()}.${String(el.className)} "${(el.textContent ?? '').trim().slice(0, 30)}"`,
+          color: cs.color,
+          size: parseFloat(cs.fontSize),
+          bold: Number(cs.fontWeight) >= 700,
+          muted: cs.color === tokens['--muted'],
+          layers,
+        })
       }
     }
 
@@ -117,7 +117,10 @@ async function readStyles(page: Page) {
     ).filter((el) => visible(el))
     const controlFaceFailures = controls
       .filter((el) => getComputedStyle(el).fontFamily !== shellFont)
-      .map((el) => `${el.tagName.toLowerCase()}.${String(el.className)} font=${getComputedStyle(el).fontFamily}`)
+      .map(
+        (el) =>
+          `${el.tagName.toLowerCase()}.${String(el.className)} font=${getComputedStyle(el).fontFamily}`,
+      )
 
     const colorFailures: string[] = []
     for (const el of controls) {
@@ -126,7 +129,11 @@ async function readStyles(page: Page) {
       const label = `${tag}.${String(el.className)} "${(el.textContent ?? '').trim().slice(0, 24)}"`
       if (tag === 'button') {
         // Buttons resolve to token colors (transparent is allowed for background and border only).
-        for (const [prop, v] of [['background-color', cs.backgroundColor], ['color', cs.color], ['border-color', cs.borderColor]] as const) {
+        for (const [prop, v] of [
+          ['background-color', cs.backgroundColor],
+          ['color', cs.color],
+          ['border-color', cs.borderColor],
+        ] as const) {
           const ok = tokenSet.has(v) || (prop !== 'color' && v === 'rgba(0, 0, 0, 0)')
           if (!ok) colorFailures.push(`${label} ${prop}=${v} is not a theme token`)
         }
@@ -145,12 +152,13 @@ async function readStyles(page: Page) {
 
     const logo = document.querySelector('.ds-logo') as HTMLElement | null
     const icon = document.querySelector('.ds-brand-icon') as HTMLElement | null
-    const tiles = Array.from(document.querySelectorAll('.ds-flap')).map((t) => (t.textContent ?? '').trim())
+    const tiles = Array.from(document.querySelectorAll('.ds-flap')).map((t) =>
+      (t.textContent ?? '').trim(),
+    )
 
     return {
       shellFont,
-      textChecked,
-      contrastFailures,
+      texts,
       controlCount: controls.length,
       controlFaceFailures,
       controlColorFailures: colorFailures,
@@ -174,6 +182,37 @@ async function readStyles(page: Page) {
       })(),
     }
   })
+
+  // DESIGN.md §2: 3:1 for large text, --muted annotations (resolved from .ds-shell) and sub-13px chrome; 4.5:1 otherwise.
+  // Foreground alpha and element/ancestor opacity are composited onto the effective background before the ratio.
+  const contrastFailures: string[] = []
+  for (const t of raw.texts) {
+    const large = t.size >= 24 || (t.size >= 18.66 && t.bold)
+    const floor = large || t.muted || t.size < 13 ? 3 : 4.5
+    const eff = effectiveColors(t.color, t.layers)
+    const r = contrastRatio(eff.fg, eff.bg)
+    if (r < floor) {
+      const faded = t.layers.filter((l) => l.opacity < 1).map((l) => l.opacity)
+      const translucent = parseAlpha(t.color) < 1 || faded.length > 0
+      const detail = translucent ? ` raw-fg=${t.color} opacity=[${faded.join(', ')}]` : ''
+      contrastFailures.push(
+        `${t.label} fg=rgb(${rgbText(eff.fg)}) bg=rgb(${rgbText(eff.bg)}) ratio=${r.toFixed(2)} floor=${floor}${detail}`,
+      )
+    }
+  }
+  return { ...raw, textChecked: raw.texts.length, contrastFailures }
+}
+
+function parseAlpha(color: string): number {
+  const p = color
+    .match(/rgba?\(([^)]+)\)/)?.[1]
+    .split(/[\s,/]+/)
+    .filter(Boolean)
+  return p && p.length > 3 ? Number(p[3]) : 1
+}
+
+function rgbText([r, g, b]: RGBA): string {
+  return [r, g, b].map((v) => Math.round(v)).join(', ')
 }
 
 for (const theme of THEMES) {
@@ -186,7 +225,9 @@ for (const theme of THEMES) {
         expect(s.contrastFailures, 'contrast floor (WCAG 2.2 AA)').toEqual([])
         expect(s.controlFaceFailures, 'buttons and inputs use the design font').toEqual([])
         expect(s.controlColorFailures, 'buttons and inputs use theme token colors').toEqual([])
-        expect(s.overflow.scrollWidth, 'no horizontal overflow at 1440x900').toBeLessThanOrEqual(s.overflow.clientWidth)
+        expect(s.overflow.scrollWidth, 'no horizontal overflow at 1440x900').toBeLessThanOrEqual(
+          s.overflow.clientWidth,
+        )
         expect(s.logo.visible).toBe(true)
         expect(s.logo.label).toBe('Flapboard — Concourse')
         expect(s.logo.iconVisible).toBe(true)
@@ -204,7 +245,9 @@ for (const theme of THEMES) {
         await open(page, theme, view.path)
         await expect(page.locator(view.ready).first()).toBeVisible()
         const s = await readStyles(page)
-        expect(s.overflow.scrollWidth, 'no horizontal overflow at 390x844').toBeLessThanOrEqual(s.overflow.clientWidth)
+        expect(s.overflow.scrollWidth, 'no horizontal overflow at 390x844').toBeLessThanOrEqual(
+          s.overflow.clientWidth,
+        )
       })
 
       test('visual snapshot', async ({ page }) => {
@@ -212,7 +255,9 @@ for (const theme of THEMES) {
         await expect(page.locator(view.ready).first()).toBeVisible()
         await expect(page).toHaveScreenshot(`${view.name}-${theme}.png`, { fullPage: true })
         if (view.name === 'ticket') {
-          await expect(page.locator('[data-testid="dependency-graph"]')).toHaveScreenshot(`graph-${theme}.png`)
+          await expect(page.locator('[data-testid="dependency-graph"]')).toHaveScreenshot(
+            `graph-${theme}.png`,
+          )
         }
       })
     })
@@ -248,7 +293,9 @@ test.describe('visited links', () => {
         const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1])
         // The most common color is the background; the most common other color is the link text.
         const fg = sorted.find(([k]) => k !== sorted[0][0])?.[0] ?? sorted[0][0]
-        const blue = getComputedStyle(document.querySelector('.ds-shell')!).getPropertyValue('--blue').trim()
+        const blue = getComputedStyle(document.querySelector('.ds-shell')!)
+          .getPropertyValue('--blue')
+          .trim()
         return { fg: fg.split(',').map(Number), blue, bg: sorted[0][0].split(',').map(Number) }
       }, shot.toString('base64'))
       const hex = dominant.blue.replace('#', '')
@@ -259,3 +306,39 @@ test.describe('visited links', () => {
     })
   }
 })
+
+// Real-browser regression: translucent text must be composited before the contrast floor is applied.
+// Probes are inline-styled nodes appended to the loaded view, so shipped CSS and snapshots are untouched.
+for (const theme of THEMES) {
+  test.describe(`translucent contrast shortfalls / ${theme}`, () => {
+    const cases = [
+      { name: 'rgba foreground alpha', wrapper: '', probe: 'color: rgba(0, 0, 0, 0.1)' },
+      { name: 'element opacity', wrapper: '', probe: 'color: rgb(0, 0, 0); opacity: 0.2' },
+      { name: 'ancestor opacity', wrapper: 'opacity: 0.2', probe: 'color: rgb(0, 0, 0)' },
+    ] as const
+
+    for (const c of cases) {
+      test(`reports ${c.name} shortfalls in contrastFailures / ${theme}`, async ({ page }) => {
+        await open(page, theme, '/')
+        await expect(page.locator('[aria-label="Concourse board"]')).toBeVisible()
+        await page.evaluate(
+          ({ wrapper, probe }) => {
+            const host = document.createElement('div')
+            if (wrapper) host.setAttribute('style', wrapper)
+            const span = document.createElement('span')
+            span.className = 'contrast-probe'
+            span.setAttribute('style', `${probe}; font-size: 14px; display: inline-block`)
+            span.textContent = 'translucent probe'
+            host.appendChild(span)
+            document.querySelector('main')!.appendChild(host)
+          },
+          { wrapper: c.wrapper, probe: c.probe },
+        )
+        const s = await readStyles(page)
+        const hits = s.contrastFailures.filter((f) => f.includes('contrast-probe'))
+        expect(hits, `${c.name} must fail the contrast floor`).not.toEqual([])
+        expect(hits[0]).toContain('raw-fg=')
+      })
+    }
+  })
+}
