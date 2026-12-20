@@ -14,6 +14,7 @@ import (
 )
 
 func TestTrackPRByURL(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),

@@ -153,6 +153,7 @@ func TestDefectVerificationSurvivesLifecycle(t *testing.T) {
 // TestDefectVerificationReindexFromCanonicalStore rebuilds the index from disk into a new database
 // and checks the sidecar is still readable from the canonical store.
 func TestDefectVerificationReindexFromCanonicalStore(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	storeDir := filepath.Join(dir, "store")
 	st, err := store.NewMarkdownStore(storeDir)

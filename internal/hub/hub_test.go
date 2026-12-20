@@ -21,6 +21,7 @@ import (
 )
 
 func TestHubPubSubIdempotencyAndReindex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -152,6 +153,7 @@ func TestHubPubSubIdempotencyAndReindex(t *testing.T) {
 }
 
 func TestHubThreadedCommentsAndProjectMetadata(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -244,6 +246,7 @@ func TestHubThreadedCommentsAndProjectMetadata(t *testing.T) {
 }
 
 func TestHubWatchersAutoWatchAndExplicitUpdate(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -323,6 +326,7 @@ func TestHubWatchersAutoWatchAndExplicitUpdate(t *testing.T) {
 }
 
 func TestProposedPriorityAndSeverityImmutability(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -422,6 +426,7 @@ func TestProposedPriorityAndSeverityImmutability(t *testing.T) {
 }
 
 func TestProjectAdoptAndUpdatePublishEvents(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -483,6 +488,7 @@ func TestProjectAdoptAndUpdatePublishEvents(t *testing.T) {
 }
 
 func TestAttentionDutyInlineMentionsAndReindex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -675,6 +681,7 @@ func TestAttentionDutyInlineMentionsAndReindex(t *testing.T) {
 }
 
 func TestExternalBoardTypeIsolationLifecycleAndReindex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -767,6 +774,7 @@ func TestExternalBoardTypeIsolationLifecycleAndReindex(t *testing.T) {
 }
 
 func TestAdoptPromotesExternalBoardToManaged(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -862,6 +870,7 @@ func TestAdoptPromotesExternalBoardToManaged(t *testing.T) {
 }
 
 func TestListAttentionIncludesTargetedCommentOnResolvedTicket(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -945,6 +954,7 @@ func TestListAttentionIncludesTargetedCommentOnResolvedTicket(t *testing.T) {
 }
 
 func TestCrossProjectTopicSubscriptionsFanOutAndReindex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -1048,6 +1058,7 @@ func TestCrossProjectTopicSubscriptionsFanOutAndReindex(t *testing.T) {
 }
 
 func TestUpdateTicketWatchersOnlyEmitsPassiveEventAndSkipsDutyWake(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -1141,6 +1152,7 @@ func TestUpdateTicketWatchersOnlyEmitsPassiveEventAndSkipsDutyWake(t *testing.T)
 }
 
 func TestSurveyDefaultStatusAndFollowups(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -1236,6 +1248,7 @@ func TestSurveyDefaultStatusAndFollowups(t *testing.T) {
 }
 
 func TestTicketDependenciesAndUnblockWake(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -1827,6 +1840,7 @@ func TestAddCommentAutoPublishAcquiresOutboxLock(t *testing.T) {
 }
 
 func TestCreateTicketPersistsRepoOnExistingSiding(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -1896,6 +1910,7 @@ func TestCreateTicketPersistsRepoOnExistingSiding(t *testing.T) {
 }
 
 func TestHubUpstreamTicket(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -2043,6 +2058,7 @@ func TestHubUpstreamTicket(t *testing.T) {
 }
 
 func TestSubscribeBareCursorBeyondHeadIsEpochReset(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
@@ -2094,6 +2110,7 @@ func TestSubscribeBareCursorBeyondHeadIsEpochReset(t *testing.T) {
 }
 
 func TestSurveyLifecyclePauseResumeRepingAndReindex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -2314,6 +2331,7 @@ func TestSurveyLifecyclePauseResumeRepingAndReindex(t *testing.T) {
 }
 
 func TestSurveyLifecycleSSEEvents(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -2542,6 +2560,7 @@ func TestDraftCommentProposedCloseIssueAndReindex(t *testing.T) {
 }
 
 func TestAllowedKindsIncludesPRForOrgSync(t *testing.T) {
+	t.Parallel()
 	newHub := func(orgs []config.GitHubOrgConfig) *Hub {
 		t.Helper()
 		dir := t.TempDir()
@@ -2606,6 +2625,7 @@ func TestAllowedKindsIncludesPRForOrgSync(t *testing.T) {
 }
 
 func TestAddComment_BroadcastDoesNotAutoWatchAndSetsParentAuthor(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -2684,6 +2704,7 @@ func TestAddComment_BroadcastDoesNotAutoWatchAndSetsParentAuthor(t *testing.T) {
 // TestHubUpstreamTicketPerSidingOptIn checks that a siding listed in github_upstream.sidings
 // may file upstream while the legacy global flag stays off, and other sidings stay refused.
 func TestHubUpstreamTicketPerSidingOptIn(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -2739,6 +2760,7 @@ func TestHubUpstreamTicketPerSidingOptIn(t *testing.T) {
 }
 
 func TestHubUpstreamTicketNormalizesFullGitHubURLRepo(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir:       filepath.Join(dir, "store"),
@@ -2783,6 +2805,7 @@ func TestHubUpstreamTicketNormalizesFullGitHubURLRepo(t *testing.T) {
 }
 
 func TestForProjectsAggregatesHonorAllowlist(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -2864,6 +2887,7 @@ func TestForProjectsAggregatesHonorAllowlist(t *testing.T) {
 }
 
 func TestResolveTicketVisibilityBranches(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -2945,6 +2969,7 @@ func TestResolveTicketVisibilityBranches(t *testing.T) {
 }
 
 func TestForProjectsWrappersHonorAllowlist(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		StoreDir: filepath.Join(dir, "store"),
@@ -3887,6 +3912,7 @@ func TestDependencyDeclarationLifecycleAcrossMovesAndAliases(t *testing.T) {
 // A close that is not a fulfillment (open->closed) must not announce dependency fulfillment,
 // and the dependent keeps its status (no downstream status change).
 func TestDependencyFulfillmentNotAnnouncedOnPlainClose(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
@@ -3947,6 +3973,7 @@ func TestDependencyFulfillmentNotAnnouncedOnPlainClose(t *testing.T) {
 // A hidden blocker's decline must not move the dependent's attention watermark, because the viewer
 // never receives that dependency event on SSE.
 func TestAttentionWatermarkIgnoresHiddenBlockerEvents(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
@@ -4003,6 +4030,7 @@ func TestAttentionWatermarkIgnoresHiddenBlockerEvents(t *testing.T) {
 // empty snapshot; while a sibling is still open the event is ticket.dependency_resolved listing it.
 // Declining a prerequisite emits ticket.dependency_declined and never changes the dependent.
 func TestDependencyFulfillmentSnapshotAndDecline(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
@@ -4116,6 +4144,7 @@ func snapshotIDs(v any) []string {
 }
 
 func TestStatusChangedCarriesFulfillmentOnUpdate(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
@@ -4224,6 +4253,7 @@ func TestDeclineQuarantinedPublishesFulfillmentDecline(t *testing.T) {
 // enriched ticket.status_changed on the blocker, but no fulfillment event on its dependent, and
 // leaves the dependent's status unchanged.
 func TestUpstreamTicketPublishesNoFulfillment(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{StoreDir: filepath.Join(dir, "store"), DBPath: filepath.Join(dir, "flapboard.db")}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)

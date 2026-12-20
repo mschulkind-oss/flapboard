@@ -269,6 +269,7 @@ func TestRefreshExternalTicketHeadSHAChangeStalesPRActionsAndEmitsReason(t *test
 }
 
 func TestStartupPromotesQuarantinedTrustedTickets(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	storeDir := filepath.Join(dir, "store")
 	dbPath := filepath.Join(dir, "flapboard.db")
@@ -404,6 +405,7 @@ func TestStartupPromotesQuarantinedTrustedTickets(t *testing.T) {
 // TestIntakeAdmitRuleHonorsTicketKind guards the kind-scoped regression: intake must pass the
 // ticket Kind into the gate:admit decision, so a rule limited to kind task refuses a task but admits a bug.
 func TestIntakeAdmitRuleHonorsTicketKind(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
 	if err != nil {

@@ -101,6 +101,7 @@ func TestRoadmapDiffPure(t *testing.T) {
 }
 
 func TestSyncRoadmapAndDocsPersistence(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := store.NewMarkdownStore(dir)
 	if err != nil {
@@ -225,6 +226,7 @@ func TestSyncRoadmapAndDocsPersistence(t *testing.T) {
 }
 
 func TestSyncRoadmapAndDocsFallbackHashNoOpAndReindex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := store.NewMarkdownStore(dir)
 	if err != nil {
@@ -1617,6 +1619,7 @@ func TestRoadmapDuplicateCanonicalTicketRecoversIntermediateWriteAfterReindex(t 
 }
 
 func TestRoadmapSidecarVisibilityResolution(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := store.NewMarkdownStore(dir)
 	if err != nil {
