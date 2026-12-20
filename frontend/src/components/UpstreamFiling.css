@@ -19,7 +19,7 @@
 .upstream-comment-list {
   display: grid;
   gap: 0.25rem;
-  border: 1px solid var(--ds-border, #ccc);
+  border: 1px solid var(--border);
   padding: 0.5rem;
 }
 

@@ -105,23 +105,6 @@
   font-family: inherit;
 }
 
-.ds-frame {
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--sans);
-  font-size: 13px;
-  line-height: 1.5;
-  padding: var(--s-4);
-  box-sizing: border-box;
-  overflow: auto;
-}
-
-.ds-mono,
-.ds-frame code {
-  font-family: var(--mono);
-  font-variant-numeric: tabular-nums;
-}
-
 .ds-num {
   font-variant-numeric: tabular-nums;
   text-align: right;
