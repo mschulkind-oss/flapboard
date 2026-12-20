@@ -1031,6 +1031,15 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	if typeFilterRaw != "" {
 		typeFilter = model.NormalizeBoardType(typeFilterRaw)
 	}
+	canFile := false
+	switch strings.TrimSpace(r.URL.Query().Get("can_file")) {
+	case "", "false":
+	case "true":
+		canFile = true
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_can_file", "query parameter 'can_file' must be true or false")
+		return
+	}
 	summaries, err := s.hub.SearchProjectSummaries(q)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "list_projects_failed", err.Error())
@@ -1061,6 +1070,18 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	summaries = filtered
 	if summaries == nil {
 		summaries = []model.ProjectSummary{}
+	}
+	if canFile {
+		filtered = make([]model.ProjectSummary, 0, len(summaries))
+		for _, p := range summaries {
+			j := s.judgeFiling(r, p.Slug)
+			if j.refusalCode == "" && (!j.judged || j.decision.Allowed) {
+				filtered = append(filtered, p)
+			}
+		}
+		summaries = filtered
+		writeJSON(w, http.StatusOK, map[string]any{"projects": summaries, "can_file": true})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"projects": summaries})
 }
@@ -1302,22 +1323,59 @@ func (s *Server) createTicketInput(r *http.Request, req createTicketReq, actor s
 // enforceCreateScope applies the bound-project filing rules and ticket:file to a create body, which
 // it may complete with the single bound project. It writes the refusal and returns false when denied.
 func (s *Server) enforceCreateScope(w http.ResponseWriter, r *http.Request, req *createTicketReq) bool {
-	if bound := s.boundProjects(r); len(bound) > 0 {
+	if bound := s.boundProjects(r); len(bound) > 0 && strings.TrimSpace(req.Project) == "" {
 		ts, _ := r.Context().Value(tokenScopeKey).(tokenScope)
-		if strings.TrimSpace(req.Project) == "" {
-			if len(bound) == 1 {
-				req.Project = bound[0]
-			} else if !ts.allowCrossProjectFile {
-				writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project is required for token bound to projects: %s", strings.Join(bound, ", ")))
-				return false
-			}
-		} else if !ts.allowCrossProjectFile && !slices.Contains(bound, strings.ToLower(strings.TrimSpace(req.Project))) {
-			writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", req.Project, strings.Join(bound, ", ")))
+		if len(bound) == 1 {
+			req.Project = bound[0]
+		} else if !ts.allowCrossProjectFile {
+			writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project is required for token bound to projects: %s", strings.Join(bound, ", ")))
 			return false
 		}
 	}
-	_, ok := s.enforceActionPolicy(w, r, policy.ActionTicketFile, policy.Resource{Project: filingDestination(req.Project)})
-	return ok
+	j := s.judgeFiling(r, req.Project)
+	if j.refusalCode != "" {
+		writeError(w, http.StatusForbidden, j.refusalCode, j.refusalMessage)
+		return false
+	}
+	if !j.judged {
+		return true
+	}
+	addAuditDecision(r, j.principal.ID, j.decision.RelevantBinding)
+	if !j.decision.Allowed {
+		writeActionDenied(w, j.principal, policy.ActionTicketFile, policy.Resource{Project: filingDestination(req.Project)}, j.decision)
+		return false
+	}
+	return true
+}
+
+// filingJudgement is the non-writing answer for one destination project: a bound-project refusal, or
+// the ticket:file decision for the authoritative principal. Legacy tokens are not judged by policy.
+type filingJudgement struct {
+	refusalCode    string
+	refusalMessage string
+	judged         bool
+	principal      policy.Principal
+	decision       policy.Decision
+}
+
+// judgeFiling decides whether the request's credentials may file into project. It writes nothing and
+// records no audit decision, so the create route and the filtered project list share one answer.
+func (s *Server) judgeFiling(r *http.Request, project string) filingJudgement {
+	if bound := s.boundProjects(r); len(bound) > 0 && strings.TrimSpace(project) != "" {
+		ts, _ := r.Context().Value(tokenScopeKey).(tokenScope)
+		if !ts.allowCrossProjectFile && !slices.Contains(bound, strings.ToLower(strings.TrimSpace(project))) {
+			return filingJudgement{
+				refusalCode:    "project_out_of_scope",
+				refusalMessage: fmt.Sprintf("project %q is outside token bound project(s): %s", project, strings.Join(bound, ", ")),
+			}
+		}
+	}
+	p := s.principalFromRequest(r)
+	if len(p.Bindings) == 0 && p.Kind != policy.PrincipalParticipant && !p.Proxy {
+		return filingJudgement{principal: p, decision: policy.Decision{Allowed: true}}
+	}
+	dec := s.policyEngine().Evaluate(r.Context(), policy.Request{Principal: p, Action: policy.ActionTicketFile, Resource: policy.Resource{Project: filingDestination(project)}})
+	return filingJudgement{judged: true, principal: p, decision: dec}
 }
 
 // filingDestination names the project a create body files into: the hub files an omitted project

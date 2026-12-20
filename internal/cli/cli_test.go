@@ -1135,6 +1135,80 @@ func TestCLIPreflightFileCheck(t *testing.T) {
 	if !strings.HasPrefix(tid3, "INBOX-1-") {
 		t.Fatalf("unexpected id3 %q", tid3)
 	}
+
+	// 6. Preflight requests can_file=true and suggests only destinations returned as fileable;
+	// an older hub that omits can_file:true preserves suggestions and prints the compatibility note.
+	var sawCanFileQuery bool
+	oldHubMode := false
+	mockTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/projects":
+			if r.URL.Query().Get("can_file") == "true" {
+				sawCanFileQuery = true
+			}
+			if oldHubMode {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"projects": []model.ProjectSummary{
+						{Project: model.Project{Slug: "denied-proj", Type: model.BoardTypeManaged, Description: "Viewer only", Keywords: []string{"mcp-auth"}}},
+						{Project: model.Project{Slug: "allowed-proj", Type: model.BoardTypeManaged, Description: "Reporter allowed", Keywords: []string{"mcp-auth"}}},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"can_file": true,
+				"projects": []model.ProjectSummary{
+					{Project: model.Project{Slug: "allowed-proj", Type: model.BoardTypeManaged, Description: "Reporter allowed", Keywords: []string{"mcp-auth"}}},
+				},
+			})
+		case "/v1/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tickets": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockTS.Close()
+
+	runMockCLI := func(args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		full := append(args, "--url", mockTS.URL, "--token", tokens[0])
+		rc := Run(full, strings.NewReader(""), &out, &errBuf)
+		return strings.TrimSpace(out.String()), errBuf.String(), rc
+	}
+
+	_, errOut, rc = runMockCLI("file", "--kind", "question",
+		"--title", "How does mcp-auth rotate tokens?",
+		"--as", "project:other/agent")
+	if rc == 0 {
+		t.Fatalf("expected filtered preflight suggestion to pause filing")
+	}
+	if !sawCanFileQuery {
+		t.Fatalf("expected preflight to request /v1/projects?can_file=true")
+	}
+	if !strings.Contains(errOut, "allowed-proj") || !strings.Contains(errOut, "--project allowed-proj") {
+		t.Fatalf("expected allowed-proj suggestion and next-step command, got:\n%s", errOut)
+	}
+	if strings.Contains(errOut, "denied-proj") {
+		t.Fatalf("must not suggest denied-proj when hub filters can_file=true:\n%s", errOut)
+	}
+	if strings.Contains(errOut, "does not filter suggestions by filing permission") {
+		t.Fatalf("must not print old-hub compatibility warning when hub returns can_file:true:\n%s", errOut)
+	}
+
+	oldHubMode = true
+	_, errOut, rc = runMockCLI("file", "--kind", "question",
+		"--title", "How does mcp-auth rotate tokens?",
+		"--as", "project:other/agent")
+	if rc == 0 {
+		t.Fatalf("expected old-hub preflight suggestion to pause filing")
+	}
+	if !strings.Contains(errOut, "denied-proj") || !strings.Contains(errOut, "allowed-proj") {
+		t.Fatalf("old-hub response must preserve suggestions:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "does not filter suggestions by filing permission") {
+		t.Fatalf("old-hub response must print compatibility warning:\n%s", errOut)
+	}
 }
 
 func TestCLIPreflightBodyOnlyOverlapAndTitleRanking(t *testing.T) {

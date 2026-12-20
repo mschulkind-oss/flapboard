@@ -1861,11 +1861,14 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 		reason string
 	}
 	var matchedProjects []projectMatch
+	var hubIgnoresFileFilter bool
 	if targetProject == "" {
 		var projResp struct {
 			Projects []model.ProjectSummary `json:"projects"`
+			CanFile  bool                   `json:"can_file"`
 		}
-		if err := c.doJSON(http.MethodGet, "/v1/projects", nil, "", &projResp); err == nil {
+		if err := c.doJSON(http.MethodGet, "/v1/projects?can_file=true", nil, "", &projResp); err == nil {
+			hubIgnoresFileFilter = !projResp.CanFile
 			extLower := strings.ToLower(extSource)
 			for _, p := range projResp.Projects {
 				if p.Slug == model.InboxProject {
@@ -1905,6 +1908,9 @@ func preflightFileCheck(c *apiClient, targetProject, extSource, title string, st
 	}
 	if len(matchedProjects) > 0 {
 		_, _ = fmt.Fprintln(stderr, "\nMatching projects:")
+		if hubIgnoresFileFilter {
+			_, _ = fmt.Fprintln(stderr, "note: this hub does not filter suggestions by filing permission; a suggested project may refuse the ticket")
+		}
 		for _, m := range matchedProjects {
 			_, _ = fmt.Fprintf(stderr, "  %-24s  (%s)  %s  (matched: %s)\n", m.proj.Slug, m.proj.EffectiveType(), m.proj.Description, m.reason)
 		}
