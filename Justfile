@@ -278,6 +278,16 @@ fuzz time="5s":
     go test -run=^$ -fuzz=^FuzzParseGitHubOutputs$ -fuzztime={{time}} ./internal/sync/github
     go test -run=^$ -fuzz=^FuzzPolicyEvaluate$ -fuzztime={{time}} ./internal/policy
 
+# Report-only Go mutation testing (go-mutesting, pinned; run via go run, go.mod unchanged).
+# Prints the mutation score and survivors; fails only when the tool itself fails.
+# Not part of check-ci, the landing gate or CI. Default packages: model, policy, lifecycle.
+mutate *pkgs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    targets="{{pkgs}}"
+    if [ -z "$targets" ]; then targets="./internal/model/... ./internal/policy/... ./internal/lifecycle/..."; fi
+    go run github.com/avito-tech/go-mutesting/cmd/go-mutesting@v0.0.0-20251224154403-466f39c6965a $targets
+
 done: check-ci
     git status --short
 
