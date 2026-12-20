@@ -250,6 +250,13 @@ lint-ci:
 test *args:
     go test -race ./... {{args}}
 
+# Go statement coverage over ./...; fails when the total is below threshold (not part of check-ci or CI).
+coverage threshold="70":
+    go test -race -covermode=atomic -coverprofile=coverage.out ./...
+    total="$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}')"
+    echo "total statement coverage: ${total} (threshold: {{threshold}}%)"
+    awk -v t="$total" -v th="{{threshold}}" 'BEGIN { exit !(t+0 >= th+0) }'
+
 fuzz time="5s":
     go test -run=^$ -fuzz=^FuzzParseTicketID$ -fuzztime={{time}} ./internal/model
     go test -run=^$ -fuzz=^FuzzNormalizeAndValidateTopic$ -fuzztime={{time}} ./internal/model

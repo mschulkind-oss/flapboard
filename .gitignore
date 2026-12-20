@@ -29,3 +29,6 @@ frontend/storybook-static/
 frontend/.tmp/
 web/dist/*
 !web/dist/.gitkeep
+
+# Go statement coverage profile written by `just coverage`.
+coverage.out
