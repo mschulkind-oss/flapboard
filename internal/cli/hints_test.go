@@ -78,11 +78,13 @@ func extractFlapboardHints(text string) [][]string {
 // actionDispatchers lists commands that require an action word after the subcommand
 // (`flapboard github enable`). After any other command a bare word is a positional argument.
 var actionDispatchers = map[string][]string{
-	"auth":     {"browser"},
-	"github":   {"status", "enable", "disable"},
-	"policy":   {"explain", "rules"},
-	"projects": {"show", "update"},
-	"pr":       {"track", "review", "merge", "close", "approve-ci", "create"},
+	"auth":            {"browser"},
+	"github":          {"status", "enable", "disable"},
+	"policy":          {"explain", "rules"},
+	"projects":        {"show", "update"},
+	"pr":              {"track", "review", "merge", "close", "approve-ci", "create"},
+	"roadmap":         {"sync"},
+	"roadmap-version": {"list", "publish", "refresh", "verify"},
 }
 
 // liveFlagsFor returns the flag names a command path accepts, read from its live --help.
