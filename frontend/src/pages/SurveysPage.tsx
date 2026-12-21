@@ -1,4 +1,5 @@
-import { AppShell, Band, Badge, CmdCopy, EmptyState, Notice } from '../design-system'
+import { AppShell, Band, Badge, CmdCopy, DenseTable, EmptyState, Notice } from '../design-system'
+import type { DenseColumn } from '../design-system'
 import { NAV_LINES } from './nav'
 import { useUIView } from './uiFetch'
 import type { SurveyListItemView, SurveysView } from './uiTypes'
@@ -7,6 +8,9 @@ import { Link, useSearchParams } from 'react-router-dom'
 /** Survey responses stay on the CLI (OQ-1); this is the copyable command shown read-only. */
 export const SURVEY_RESPOND_COMMAND =
   'flapboard comment <ID> --as project:<slug>/agent --body "..."'
+
+/** Filing a survey stays on the CLI; this is the copyable starting command for the empty state. */
+export const SURVEY_FILE_COMMAND = 'flapboard survey --title "..." --to <slug> --body "..."'
 
 export interface SurveysPageProps {
   view: SurveysView
@@ -89,61 +93,107 @@ export function SurveysPage({ view }: SurveysPageProps) {
       </p>
       <Band title="Surveys">
         {surveys.length === 0 ? (
-          <EmptyState title="No surveys in this view">Surveys appear here once filed.</EmptyState>
+          <EmptyState title="No surveys in this view">
+            Surveys appear here once filed. To file one, run{' '}
+            <CmdCopy command={SURVEY_FILE_COMMAND} /> on the CLI.
+          </EmptyState>
         ) : (
-          <ul style={{ listStyle: 'none', padding: 0 }}>
-            {surveys.map((s) => (
-              <li key={s.Ticket.id} style={{ marginBottom: 16 }}>
-                <h3 style={{ overflowWrap: 'anywhere' }}>
-                  {s.DisplayID}{' '}
-                  <Link to={`/tickets/${s.DisplayID || s.Ticket.id}`}>{s.Ticket.title}</Link>
-                </h3>
-                <p>
-                  <Badge tone="info">{s.Ticket.status}</Badge> {s.Ticket.project}
-                </p>
-                <SegmentedBar survey={s} />
-                {s.PreviewTargets && s.PreviewTargets.length > 0 ? (
-                  <p>
-                    Targets: {s.PreviewTargets.join(', ')}
-                    {s.RemainingTargets > 0 ? ` +${s.RemainingTargets} more` : ''}
-                  </p>
-                ) : null}
-                {s.SurveyStatus ? (
-                  <details>
-                    <summary>Responses</summary>
-                    <table style={{ tableLayout: 'fixed', width: '100%' }}>
-                      <caption>Responses for {s.DisplayID}</caption>
-                      <thead>
-                        <tr>
-                          <th scope="col">State</th>
-                          <th scope="col">Targets</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <tr>
-                          <td>responded</td>
-                          <td>{(s.SurveyStatus.responded ?? []).join(', ') || '—'}</td>
-                        </tr>
-                        <tr>
-                          <td>acked</td>
-                          <td>{(s.SurveyStatus.acked ?? []).join(', ') || '—'}</td>
-                        </tr>
-                        <tr>
-                          <td>pending</td>
-                          <td>{(s.SurveyStatus.pending ?? []).join(', ') || '—'}</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </details>
-                ) : null}
-              </li>
-            ))}
-          </ul>
+          <DenseTable<SurveyListItemView>
+            caption="Fleet surveys"
+            rows={surveys}
+            rowKey={(s) => s.Ticket.id}
+            wrap
+            columns={SURVEY_COLUMNS}
+          />
         )}
       </Band>
     </div>
   )
 }
+
+function countCell(n: number | undefined) {
+  return <span className="ds-num">{n ?? 0}</span>
+}
+
+const SURVEY_COLUMNS: DenseColumn<SurveyListItemView>[] = [
+  {
+    key: 'id',
+    header: 'ID',
+    width: 96,
+    render: (s) => <Link to={`/tickets/${s.DisplayID || s.Ticket.id}`}>{s.Ticket.id}</Link>,
+  },
+  {
+    key: 'sponsor',
+    header: 'SPONSOR',
+    width: 130,
+    render: (s) => (
+      <Link to={`/?project=${encodeURIComponent(s.Ticket.project)}`}>{s.Ticket.project}</Link>
+    ),
+  },
+  {
+    key: 'status',
+    header: 'STATUS',
+    width: 110,
+    render: (s) => <Badge tone="info">{s.Ticket.status}</Badge>,
+  },
+  {
+    key: 'survey',
+    header: 'SURVEY',
+    width: 300,
+    render: (s) => (
+      <div>
+        <h3 style={{ margin: 0, fontSize: 'inherit' }}>
+          <Link to={`/tickets/${s.DisplayID || s.Ticket.id}`}>{s.Ticket.title}</Link>
+        </h3>
+        {s.PreviewTargets && s.PreviewTargets.length > 0 ? (
+          <p>
+            Targets: {s.PreviewTargets.join(', ')}
+            {s.RemainingTargets > 0 ? ` +${s.RemainingTargets} more` : ''}
+          </p>
+        ) : null}
+        {s.SurveyStatus ? (
+          <details>
+            <summary>Responses</summary>
+            <table style={{ tableLayout: 'fixed', width: '100%' }}>
+              <caption>Responses for {s.DisplayID}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">State</th>
+                  <th scope="col">Targets</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>responded</td>
+                  <td>{(s.SurveyStatus.responded ?? []).join(', ') || '—'}</td>
+                </tr>
+                <tr>
+                  <td>acked</td>
+                  <td>{(s.SurveyStatus.acked ?? []).join(', ') || '—'}</td>
+                </tr>
+                <tr>
+                  <td>pending</td>
+                  <td>{(s.SurveyStatus.pending ?? []).join(', ') || '—'}</td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
+        ) : null}
+      </div>
+    ),
+  },
+  { key: 'resp', header: 'RESP', width: 64, render: (s) => countCell(s.Progress.RespondedCount) },
+  { key: 'ack', header: 'ACK', width: 64, render: (s) => countCell(s.Progress.AckedCount) },
+  { key: 'pend', header: 'PEND', width: 64, render: (s) => countCell(s.Progress.PendingCount) },
+  { key: 'skip', header: 'SKIP', width: 64, render: (s) => countCell(s.Progress.SkippedCount) },
+  { key: 'progress', header: 'PROGRESS', width: 220, render: (s) => <SegmentedBar survey={s} /> },
+  {
+    key: 'updated',
+    header: 'UPDATED',
+    width: 150,
+    render: (s) => <span className="ds-num">{s.Ticket.updated_at || 'no data'}</span>,
+  },
+]
 
 /** Route container: reads ?status= and loads /v1/ui/surveys for it. */
 export function SurveysRoute() {

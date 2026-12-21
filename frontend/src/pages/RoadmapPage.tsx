@@ -1,9 +1,34 @@
 import { useState } from 'react'
-import { useParams, useSearchParams } from 'react-router-dom'
-import { AppShell, Band, Badge, CmdCopy, EmptyState, Notice } from '../design-system'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { AppShell, Band, Badge, CmdCopy, DenseTable, EmptyState, Notice } from '../design-system'
+import type { DenseColumn } from '../design-system'
 import { NAV_LINES } from './nav'
 import { useUIView } from './uiFetch'
-import type { RoadmapDoc, RoadmapProjectNav, RoadmapSectionView, RoadmapView } from './uiTypes'
+import type {
+  RoadmapDoc,
+  RoadmapEntry,
+  RoadmapProjectNav,
+  RoadmapSectionView,
+  RoadmapView,
+} from './uiTypes'
+import './RoadmapPage.css'
+
+/** Entry fields the server adds beyond the shared `RoadmapEntry` shape (source tickets the reader may read). */
+type RoadmapEntryView = RoadmapEntry & { OriginatingTicketIDs?: string[] | null }
+
+/** Audience version card fields (pending versions; present only for owners with an admin session). */
+interface RoadmapAudienceCardView {
+  Slug: string
+  Audience: string
+  ContentHash: string
+  PublishedAt: string
+}
+
+/** Section fields the server adds beyond the shared `RoadmapSectionView` shape. */
+type RoadmapSectionExtras = {
+  ViewLabel?: string
+  AudienceCards?: RoadmapAudienceCardView[] | null
+}
 
 export interface RoadmapPageProps {
   view: RoadmapView
@@ -37,16 +62,113 @@ function DocsViewer({ doc }: { doc: RoadmapDoc | null }) {
   )
 }
 
-function SectionCard({ section }: { section: RoadmapSectionView }) {
+interface EntryRow {
+  key: string
+  entry: RoadmapEntryView
+}
+
+interface DocRow {
+  doc: RoadmapDoc
+  selected: boolean
+  onSelect: () => void
+}
+
+const ENTRY_COLUMNS: DenseColumn<EntryRow>[] = [
+  {
+    key: 'title',
+    header: 'ENTRY',
+    width: 220,
+    render: ({ entry: e }) =>
+      e.TicketID ? <Link to={`/tickets/${e.TicketID}`}>{e.Title}</Link> : <span>{e.Title}</span>,
+  },
+  {
+    key: 'status',
+    header: 'STATUS',
+    width: 110,
+    render: ({ entry: e }) => <Badge>{e.Status || 'no data'}</Badge>,
+  },
+  { key: 'section', header: 'SECTION', width: 120, render: ({ entry: e }) => e.Section || '—' },
+  {
+    key: 'milestone',
+    header: 'MILESTONE',
+    width: 120,
+    render: ({ entry: e }) => e.Milestone || '—',
+  },
+  { key: 'priority', header: 'PRIORITY', width: 90, render: ({ entry: e }) => e.Priority || '—' },
+  {
+    key: 'origin',
+    header: 'ORIGIN',
+    width: 140,
+    render: ({ entry: e }) =>
+      (e.OriginatingTicketIDs ?? []).length > 0 ? (
+        <span>
+          {(e.OriginatingTicketIDs ?? []).map((id) => (
+            <Link key={id} to={`/tickets/${id}`}>
+              from {id}
+            </Link>
+          ))}
+        </span>
+      ) : (
+        '—'
+      ),
+  },
+  {
+    key: 'visibility',
+    header: 'VISIBILITY',
+    width: 100,
+    render: ({ entry: e }) => e.Visibility || '—',
+  },
+]
+
+function docColumns(): DenseColumn<DocRow>[] {
+  return [
+    {
+      key: 'title',
+      header: 'DOCUMENT',
+      width: 200,
+      render: ({ doc, selected, onSelect }) => (
+        <button type="button" aria-pressed={selected} onClick={onSelect}>
+          {doc.Title || doc.RepoPath}
+        </button>
+      ),
+    },
+    {
+      key: 'path',
+      header: 'PATH',
+      width: 220,
+      render: ({ doc }) => <code>{doc.RepoPath}</code>,
+    },
+    {
+      key: 'visibility',
+      header: 'VISIBILITY',
+      width: 100,
+      render: ({ doc }) => doc.Visibility || 'no data',
+    },
+  ]
+}
+
+function SectionCard({ section: base }: { section: RoadmapSectionView }) {
+  const section = base as RoadmapSectionView & RoadmapSectionExtras
   const docs = section.Docs ?? []
   const entries = section.Entries ?? []
   const [selected, setSelected] = useState<string | null>(null)
   const doc = docs.find((d) => d.RepoPath === selected) ?? null
   const v = section.Verification
+  const audiences = section.AudienceCards ?? []
+  const entryRows: EntryRow[] = entries.map((entry, i) => ({
+    key: `${entry.Title}-${i}`,
+    entry,
+  }))
+  const docRows: DocRow[] = docs.map((d) => ({
+    doc: d,
+    selected: d.RepoPath === selected,
+    onSelect: () => setSelected(d.RepoPath),
+  }))
   return (
     <section aria-label={`Roadmap ${section.DisplayName || section.Slug}`}>
       <h2>{section.DisplayName || section.Slug}</h2>
-      <dl style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '4px 16px' }}>
+      {section.ViewLabel ? <p className="ds-cli-hint">Viewing: {section.ViewLabel}</p> : null}
+      <dl className="roadmap-strip">
         <dt>Published</dt>
         <dd>{section.PublishedAt ?? 'no data'}</dd>
         <dt>Content hash</dt>
@@ -69,47 +191,53 @@ function SectionCard({ section }: { section: RoadmapSectionView }) {
           {v.Reason ? ` ${v.Reason}` : ''}
         </dd>
       </dl>
-      {section.EntriesUnavailable ? <Notice tone="warn">Entries unavailable.</Notice> : null}
-      {entries.length === 0 ? (
-        <EmptyState title="No roadmap entries">
-          Sync this project&apos;s roadmap from its checkout:{' '}
-          <CmdCopy command={emptyEntriesCommand(section.Slug)} />
-        </EmptyState>
-      ) : (
-        <ul>
-          {entries.map((e, i) => (
-            <li key={`${e.Title}-${i}`} style={{ overflowWrap: 'anywhere' }}>
-              {e.TicketID ? (
-                <a href={`/tickets/${e.TicketID}`}>{e.Title}</a>
-              ) : (
-                <span>{e.Title}</span>
-              )}{' '}
-              <Badge>{e.Status || 'no data'}</Badge> {e.Milestone}
-            </li>
-          ))}
-        </ul>
-      )}
-      <Band title="Registered docs">
-        {section.DocsUnavailable ? <Notice tone="warn">Docs unavailable.</Notice> : null}
-        {docs.length === 0 ? (
-          <EmptyState title="No registered docs" />
-        ) : (
-          <ul>
-            {docs.map((d) => (
-              <li key={d.RepoPath}>
-                <button
-                  type="button"
-                  aria-pressed={selected === d.RepoPath}
-                  onClick={() => setSelected(d.RepoPath)}
-                >
-                  {d.Title || d.RepoPath}
-                </button>
+      {audiences.length > 0 ? (
+        <Band title="Pending audience versions">
+          <ul className="roadmap-audiences">
+            {audiences.map((c) => (
+              <li key={`${c.Slug}-${c.Audience}-${c.ContentHash}`}>
+                <Badge>{c.Audience}</Badge> <code>{c.ContentHash}</code> {c.PublishedAt}
               </li>
             ))}
           </ul>
-        )}
-        <DocsViewer doc={doc} />
-      </Band>
+          <p className="ds-cli-hint">Approve audience versions on the CLI (see above).</p>
+        </Band>
+      ) : null}
+      <div className="roadmap-tables">
+        <div>
+          <h3>Entries</h3>
+          {section.EntriesUnavailable ? <Notice tone="warn">Entries unavailable.</Notice> : null}
+          {entries.length === 0 ? (
+            <EmptyState title="No roadmap entries">
+              Sync this project&apos;s roadmap from its checkout:{' '}
+              <CmdCopy command={emptyEntriesCommand(section.Slug)} />
+            </EmptyState>
+          ) : (
+            <DenseTable<EntryRow>
+              caption={`Roadmap entries for ${section.DisplayName || section.Slug}`}
+              rows={entryRows}
+              rowKey={(r) => r.key}
+              columns={ENTRY_COLUMNS}
+              wrap
+            />
+          )}
+        </div>
+        <Band title="Registered docs">
+          {section.DocsUnavailable ? <Notice tone="warn">Docs unavailable.</Notice> : null}
+          {docs.length === 0 ? (
+            <EmptyState title="No registered docs" />
+          ) : (
+            <DenseTable<DocRow>
+              caption={`Registered docs for ${section.DisplayName || section.Slug}`}
+              rows={docRows}
+              rowKey={(r) => r.doc.RepoPath}
+              columns={docColumns()}
+              wrap
+            />
+          )}
+          <DocsViewer doc={doc} />
+        </Band>
+      </div>
     </section>
   )
 }
@@ -131,18 +259,18 @@ function ProjectPicker({ current, sidebar }: { current: string; sidebar: Roadmap
     <nav aria-label="Roadmap projects">
       <ul>
         <li>
-          <a href="/roadmap" aria-current={current === '' ? 'page' : undefined}>
+          <Link to="/roadmap" aria-current={current === '' ? 'page' : undefined}>
             All projects
-          </a>
+          </Link>
         </li>
         {projects.map((p) => (
           <li key={p.Slug}>
-            <a
-              href={`/projects/${encodeURIComponent(p.Slug)}/roadmap`}
+            <Link
+              to={`/projects/${encodeURIComponent(p.Slug)}/roadmap`}
               aria-current={p.Slug === current ? 'page' : undefined}
             >
               {p.DisplayName || p.Slug}
-            </a>
+            </Link>
           </li>
         ))}
       </ul>

@@ -1,4 +1,5 @@
 import { render, screen, fireEvent, within } from '@testing-library/react'
+import type { ReactElement } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
@@ -10,6 +11,11 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+/** RoadmapPage links are router Links, so every bare render needs a Router. */
+function renderPage(ui: ReactElement) {
+  return render(<MemoryRouter>{ui}</MemoryRouter>)
+}
+
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -19,14 +25,14 @@ function jsonResponse(body: unknown, status = 200) {
 
 describe('RoadmapPage document selection', () => {
   it('shows copyable CLI verify and publish commands without browser approval controls', () => {
-    render(<RoadmapPage view={roadmapPopulated} />)
+    renderPage(<RoadmapPage view={roadmapPopulated} />)
     expect(screen.getByText('flapboard roadmap-version verify')).toBeInTheDocument()
     expect(screen.getByText('flapboard roadmap-version publish')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /approve|publish/i })).not.toBeInTheDocument()
   })
 
   it('lists the registered docs and starts with no document selected', () => {
-    render(<RoadmapPage view={roadmapPopulated} />)
+    renderPage(<RoadmapPage view={roadmapPopulated} />)
     expect(screen.getByRole('button', { name: 'Web UI design' })).toHaveAttribute(
       'aria-pressed',
       'false',
@@ -36,7 +42,7 @@ describe('RoadmapPage document selection', () => {
   })
 
   it('selecting a doc button updates the document viewer', () => {
-    render(<RoadmapPage view={roadmapPopulated} />)
+    renderPage(<RoadmapPage view={roadmapPopulated} />)
     const surveysDoc = screen.getByRole('button', { name: 'Surveys UX' })
     fireEvent.click(surveysDoc)
     expect(surveysDoc).toHaveAttribute('aria-pressed', 'true')
@@ -58,12 +64,12 @@ describe('RoadmapPage document selection', () => {
   })
 
   it('shows the read-only notice for a read-only roadmap', () => {
-    render(<RoadmapPage view={{ ...roadmapPopulated, ReadOnly: true }} />)
+    renderPage(<RoadmapPage view={{ ...roadmapPopulated, ReadOnly: true }} />)
     expect(screen.getByText('Read-only mode: roadmaps cannot be changed here.')).toBeInTheDocument()
   })
 
   it('shows the empty state when no roadmaps are published', () => {
-    render(<RoadmapPage view={roadmapEmpty} />)
+    renderPage(<RoadmapPage view={roadmapEmpty} />)
     expect(screen.getByText('No published roadmaps')).toBeInTheDocument()
   })
 })
@@ -98,7 +104,7 @@ describe('RoadmapPage verification display', () => {
   }
 
   it('omits the verified date when no verification time was recorded', () => {
-    const { container } = render(
+    const { container } = renderPage(
       <RoadmapPage
         view={withVerification({ Status: 'unverified', VerifiedAt: null, Reason: '' })}
       />,
@@ -108,7 +114,7 @@ describe('RoadmapPage verification display', () => {
   })
 
   it('shows the verified date and source link only for a verified record', () => {
-    const { container } = render(
+    const { container } = renderPage(
       <RoadmapPage
         view={withVerification({
           Status: 'verified',
@@ -128,20 +134,20 @@ describe('RoadmapPage verification display', () => {
 
 describe('RoadmapPage document body and project picker', () => {
   it('shows the indexed body of the selected doc', () => {
-    render(<RoadmapPage view={roadmapPopulated} />)
+    renderPage(<RoadmapPage view={roadmapPopulated} />)
     fireEvent.click(screen.getByRole('button', { name: 'Web UI design' }))
     const viewer = screen.getByRole('article', { name: 'Document viewer' })
     expect(within(viewer).getByText(/The SPA renders JSON view models/)).toBeInTheDocument()
   })
 
   it('says when a doc has no indexed body', () => {
-    render(<RoadmapPage view={roadmapPopulated} />)
+    renderPage(<RoadmapPage view={roadmapPopulated} />)
     fireEvent.click(screen.getByRole('button', { name: 'Surveys UX' }))
     expect(screen.getByText('No document body is indexed for this file.')).toBeInTheDocument()
   })
 
   it('links each visible project to its roadmap and marks the current one', () => {
-    render(
+    renderPage(
       <RoadmapPage
         view={{
           ...roadmapPopulated,
@@ -181,7 +187,7 @@ describe('RoadmapPage document body and project picker', () => {
 
 describe('RoadmapPage publication metadata and landmarks', () => {
   it('renders publication metadata as a definition list', () => {
-    render(<RoadmapPage view={roadmapPopulated} />)
+    renderPage(<RoadmapPage view={roadmapPopulated} />)
     const dl = document.querySelector('dl')
     expect(dl).not.toBeNull()
     expect(within(dl as HTMLElement).getByText('Published').tagName).toBe('DT')
@@ -212,14 +218,93 @@ describe('RoadmapPage empty-entries CLI snippet', () => {
   }
 
   it('pre-fills each section with its own project slug in a copyable command', () => {
-    render(<RoadmapPage view={emptyEntriesView(['gamma', 'delta'])} />)
+    renderPage(<RoadmapPage view={emptyEntriesView(['gamma', 'delta'])} />)
     expect(screen.getByText('flapboard roadmap sync --project gamma')).toBeInTheDocument()
     expect(screen.getByText('flapboard roadmap sync --project delta')).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: 'Copy' })).toHaveLength(4)
   })
 
   it('never shows the hardcoded alpha example for a non-alpha section', () => {
-    const { container } = render(<RoadmapPage view={emptyEntriesView(['gamma'])} />)
+    const { container } = renderPage(<RoadmapPage view={emptyEntriesView(['gamma'])} />)
     expect(container.textContent).not.toContain('--project alpha')
+  })
+})
+
+describe('RoadmapPage entries and docs tables', () => {
+  it('renders entries and registered docs as adjacent tables', () => {
+    renderPage(<RoadmapPage view={roadmapPopulated} />)
+    expect(screen.getByRole('table', { name: /Roadmap entries for/ })).toBeInTheDocument()
+    expect(screen.getByRole('table', { name: /Registered docs for/ })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'ENTRY' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'DOCUMENT' })).toBeInTheDocument()
+  })
+
+  it('shows the view label and read-only audience cards when present', () => {
+    const base = roadmapPopulated.Sections?.[0]
+    // Server-only section fields sit outside the shared literal so the fixture stays type-checked.
+    const serverFields = {
+      ViewLabel: 'Partners view',
+      AudienceCards: [
+        {
+          Slug: 'flapboard',
+          Audience: 'partners',
+          ContentHash: 'abc123',
+          PublishedAt: '2026-05-02T00:00:00Z',
+        },
+      ],
+    }
+    const view = {
+      ...roadmapPopulated,
+      Sections: [{ ...base, ...serverFields }],
+    } as RoadmapView
+    renderPage(<RoadmapPage view={view} />)
+    expect(screen.getByText('Viewing: Partners view')).toBeInTheDocument()
+    expect(screen.getByText('Pending audience versions')).toBeInTheDocument()
+    expect(screen.getByText('partners')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /approve/i })).not.toBeInTheDocument()
+  })
+
+  it('omits the view label and audience band when the section carries neither', () => {
+    renderPage(<RoadmapPage view={roadmapPopulated} />)
+    expect(screen.queryByText(/Viewing:/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Pending audience versions')).not.toBeInTheDocument()
+  })
+})
+
+describe('RoadmapPage origin links', () => {
+  it('renders authorized originating ticket links and a dash when there are none', () => {
+    const base = roadmapPopulated.Sections?.[0]
+    const entries = base?.Entries ?? []
+    const originEntries = [
+      { ...entries[0], OriginatingTicketIDs: ['TILLR-7', 'TILLR-9'] },
+      { ...entries[0], Title: 'No origins', OriginatingTicketIDs: [] },
+    ]
+    const view = {
+      ...roadmapPopulated,
+      Sections: [{ ...base, Entries: originEntries }],
+    } as RoadmapView
+    renderPage(<RoadmapPage view={view} />)
+    expect(screen.getByRole('link', { name: 'from TILLR-7' })).toHaveAttribute(
+      'href',
+      '/tickets/TILLR-7',
+    )
+    expect(screen.getByRole('link', { name: 'from TILLR-9' })).toHaveAttribute(
+      'href',
+      '/tickets/TILLR-9',
+    )
+    expect(screen.getByRole('columnheader', { name: 'ORIGIN' })).toBeInTheDocument()
+  })
+
+  it('navigates to an origin ticket in-app without a full-page navigation', () => {
+    const base = roadmapPopulated.Sections?.[0]
+    const originEntries = [{ ...base?.Entries?.[0], OriginatingTicketIDs: ['TILLR-7'] }]
+    const view = {
+      ...roadmapPopulated,
+      Sections: [{ ...base, Entries: originEntries }],
+    } as RoadmapView
+    renderPage(<RoadmapPage view={view} />)
+    // A plain anchor leaves the default navigation in place; a router Link calls preventDefault.
+    const notPrevented = fireEvent.click(screen.getByRole('link', { name: 'from TILLR-7' }))
+    expect(notPrevented).toBe(false)
   })
 })

@@ -80,6 +80,13 @@ describe('SurveysPage progress and responses', () => {
     expect(screen.getByText('No surveys in this view')).toBeInTheDocument()
   })
 
+  it('gives the empty view a next step that points at the CLI filing command', () => {
+    renderPage(surveysEmpty)
+    expect(
+      screen.getByText('flapboard survey --title "..." --to <slug> --body "..."'),
+    ).toBeInTheDocument()
+  })
+
   it('leaves AppShell as the only main landmark', () => {
     renderPage()
     expect(screen.queryAllByRole('main')).toHaveLength(0)
@@ -130,5 +137,37 @@ describe('routes load live data', () => {
     )
     expect(await screen.findByText('No surveys in this view')).toBeInTheDocument()
     expect(fetchMock.mock.calls[0][0]).toBe('/v1/ui/surveys?status=paused')
+  })
+})
+
+describe('SurveysPage fleet comparison table', () => {
+  it('renders one fleet row per survey with sponsor, counts, and canonical ID', () => {
+    renderPage()
+    const table = screen.getByRole('table', { name: 'Fleet surveys' })
+    const headers = within(table)
+      .getAllByRole('columnheader')
+      .map((th) => th.textContent)
+      .slice(0, 10) // nested Responses tables add their own headers after the fleet row headers
+    expect(headers).toEqual([
+      'ID',
+      'SPONSOR',
+      'STATUS',
+      'SURVEY',
+      'RESP',
+      'ACK',
+      'PEND',
+      'SKIP',
+      'PROGRESS',
+      'UPDATED',
+    ])
+    // Only direct body rows: nested Responses tables add their own rows.
+    const rows = Array.from(table.querySelectorAll(':scope > tbody > tr')) as HTMLElement[]
+    expect(rows).toHaveLength((surveysPopulated.Surveys ?? []).length)
+    const first = rows[0]
+    expect(within(first).getByRole('link', { name: 'SV-1' })).toHaveAttribute(
+      'href',
+      '/tickets/SV-1',
+    )
+    expect(within(first).getByRole('link', { name: 'flapboard' })).toBeInTheDocument()
   })
 })

@@ -1,10 +1,18 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
+import { MemoryRouter } from 'react-router-dom'
 import { RoadmapPage } from './RoadmapPage'
 import { roadmapEmpty, roadmapPopulated } from './fixtures'
 
 const meta = {
   title: 'Pages/Roadmap',
   component: RoadmapPage,
+  decorators: [
+    (Story) => (
+      <MemoryRouter>
+        <Story />
+      </MemoryRouter>
+    ),
+  ],
   args: { view: roadmapPopulated },
 } satisfies Meta<typeof RoadmapPage>
 
