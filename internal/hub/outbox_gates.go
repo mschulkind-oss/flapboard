@@ -9,6 +9,8 @@ import (
 
 	"github.com/mschulkind-oss/flapboard/internal/lifecycle"
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
+	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
 // EditComment edits an existing comment's body in place, appending the prior body,
@@ -441,4 +443,186 @@ func (h *Hub) RejectPolicyProposal(pid, actor string) (model.PolicyProposal, err
 		},
 	})
 	return p, nil
+}
+
+// ErrTriageDenied marks a triage outcome that gate:build denied. The ticket stays in investigation
+// and nothing is written. Callers receive it wrapped in a *TriageDeniedError.
+var ErrTriageDenied = errors.New("triage denied: ticket stays in investigation")
+
+// TriageDeniedError carries the unchanged ticket and the deciding gate:build decision.
+type TriageDeniedError struct {
+	Ticket   model.Ticket
+	Decision policy.Decision
+}
+
+func (e *TriageDeniedError) Error() string {
+	return fmt.Sprintf("%v: %s", ErrTriageDenied, e.Decision.Rationale)
+}
+
+// Is makes errors.Is(err, ErrTriageDenied) match.
+func (e *TriageDeniedError) Is(target error) bool { return target == ErrTriageDenied }
+
+// TriageCompleteResult reports a completed triage transition and the policy decision that routed it.
+type TriageCompleteResult struct {
+	Ticket   model.Ticket
+	Decision policy.Decision
+	From     string
+	To       string
+}
+
+// triagePolicyEngine builds the same engine the server uses for policy explain and enforcement.
+func (h *Hub) triagePolicyEngine() *policy.Engine {
+	var hubPolicy model.PolicyConfig
+	if cfg := h.Config(); cfg != nil {
+		hubPolicy = cfg.Policy
+	}
+	var projects []model.Project
+	if ps, err := h.store.ListProjects(); err == nil {
+		projects = ps
+	}
+	return policy.NewEngine(hubPolicy, projects)
+}
+
+// triageResource derives the gate:build Resource from canonical ticket attributes only, mirroring
+// the server's ticket-backed explain mapping.
+func (h *Hub) triageResource(t model.Ticket, defectVerified bool) policy.Resource {
+	res := policy.Resource{
+		Project:     t.Project,
+		Kind:        t.Kind,
+		TicketID:    t.ID,
+		Provenance:  t.Provenance,
+		Trust:       t.EffectiveTrust(),
+		Sensitivity: t.EffectiveSensitivity(),
+		SourceRef:   t.SourceRef,
+	}
+	if t.ExternalRef != nil {
+		if res.Provenance == "" && t.ExternalRef.Adapter != "" {
+			if t.ExternalRef.Kind != "" {
+				res.Provenance = t.ExternalRef.Adapter + ":" + t.ExternalRef.Kind
+			} else {
+				res.Provenance = t.ExternalRef.Adapter
+			}
+		}
+		if res.Trust == "" {
+			res.Trust = model.TrustUntrusted
+		}
+		if res.SourceRef == "" {
+			res.SourceRef = t.ExternalRef.Key
+			if res.SourceRef == "" {
+				res.SourceRef = t.ExternalRef.URL
+			}
+		}
+	}
+	res.Visibility, res.AudienceTags = h.ResolveTicketVisibility(t)
+	if proj, err := h.store.GetProject(t.Project); err == nil {
+		res.TargetBoundary = proj.EffectiveBoundary()
+	}
+	res.GitHubAuthor = strings.TrimSpace(t.Context["author"])
+	res.DefectVerified = defectVerified
+	return res
+}
+
+// CompleteTriage is the sole writer for the triage_complete lifecycle transition. It routes an
+// external ticket out of investigation by the gate:build decision, keyed strictly on Decision.Effect:
+// allow -> building, require_human -> awaiting_build_approval, deny -> no write and ErrTriageDenied.
+func (h *Hub) CompleteTriage(ctx context.Context, ticketID string, p policy.Principal, scopeProject string) (TriageCompleteResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Read the canonical ticket: the index can lag a direct store write, and this path must decide on disk state.
+	existing, _, err := h.store.GetTicket(ticketID)
+	if err != nil {
+		return TriageCompleteResult{}, err
+	}
+	if scopeProject != "" && existing.Project != scopeProject {
+		return TriageCompleteResult{}, store.ErrNotFound
+	}
+	if model.IsTerminalStatus(existing.Status) {
+		return TriageCompleteResult{}, fmt.Errorf("%w: ticket %s is terminal (%s)", ErrOutboxConflict, existing.ID, existing.Status)
+	}
+	prior := existing.LifecycleState
+	switch {
+	case prior == string(lifecycle.StateTriaging), prior == model.LifecycleAdmitted:
+	case prior == "" && existing.ExternalRef != nil:
+	default:
+		return TriageCompleteResult{}, fmt.Errorf("%w: lifecycle %q is not eligible for triage_complete", ErrOutboxConflict, prior)
+	}
+
+	// A malformed sidecar returns an error here and fails closed; it is never treated as absent.
+	dv, err := h.GetDefectVerification(existing.ID)
+	if err != nil {
+		return TriageCompleteResult{}, fmt.Errorf("defect verification for %s: %w", existing.ID, err)
+	}
+	dec := h.triagePolicyEngine().Evaluate(ctx, policy.Request{
+		Principal: p,
+		Action:    policy.ActionGateBuild,
+		Resource:  h.triageResource(existing, dv != nil),
+	})
+
+	var autoBuild bool
+	switch dec.Effect {
+	case policy.EffectAllow:
+		autoBuild = true
+	case policy.EffectRequireHuman:
+		autoBuild = false
+	case policy.EffectDeny:
+		return TriageCompleteResult{}, &TriageDeniedError{Ticket: existing, Decision: dec}
+	default:
+		return TriageCompleteResult{}, fmt.Errorf("gate:build returned unknown effect %q", dec.Effect)
+	}
+
+	// Normalize eligible start states for the state machine; the prior value is kept for the event.
+	step, err := lifecycle.Step(ctx, lifecycle.StateTriaging, lifecycle.EventTriageComplete, lifecycle.TriageCompleteInput{
+		TicketID:  existing.ID,
+		Kind:      existing.Kind,
+		AutoBuild: autoBuild,
+	}, hubLifecycleHandlers{})
+	if err != nil {
+		if errors.Is(err, lifecycle.ErrUndeclaredTransition) {
+			return TriageCompleteResult{}, fmt.Errorf("%w: %v", ErrOutboxConflict, err)
+		}
+		return TriageCompleteResult{}, err
+	}
+
+	// Canonical write first, under the store mutex; re-check that nothing moved since the read.
+	updated, err := h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
+		if t.LifecycleState != prior || model.IsTerminalStatus(t.Status) {
+			return fmt.Errorf("%w: ticket %s changed while triage was deciding", ErrOutboxConflict, existing.ID)
+		}
+		t.LifecycleState = string(step.To)
+		return nil
+	})
+	if err != nil {
+		return TriageCompleteResult{}, err
+	}
+
+	matched := make([]string, 0, len(dec.MatchedRules))
+	for _, m := range dec.MatchedRules {
+		matched = append(matched, m.ID)
+	}
+	_, err = h.index.UpsertTicketAndEvent(updated, model.Event{
+		Type:           "ticket.triage_completed",
+		Project:        updated.Project,
+		TicketID:       updated.ID,
+		DisplayID:      updated.DisplayID(),
+		Status:         updated.Status,
+		Kind:           updated.Kind,
+		Actor:          p.ID,
+		LifecycleState: updated.LifecycleState,
+		Watchers:       updated.Watchers,
+		Topics:         updated.Topics,
+		Payload: map[string]any{
+			"from_lifecycle":  prior,
+			"to_lifecycle":    string(step.To),
+			"lifecycle_event": string(step.Event),
+			"policy_effect":   string(dec.Effect),
+			"matched_rules":   matched,
+			"origin":          dec.Origin,
+		},
+	}, "")
+	out := TriageCompleteResult{Ticket: updated, Decision: dec, From: prior, To: string(step.To)}
+	if err != nil {
+		return out, fmt.Errorf("index ticket after disk write (run reindex): %w", err)
+	}
+	return out, nil
 }
