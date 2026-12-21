@@ -106,8 +106,8 @@ summary: "Build plan for canonical ticket/comment trust-change sidecars, policy,
 - **Seat:** build
 - **Waits on questions:** none
 - **Criteria:**
-  - **c1:** Add hub ticket/comment trust-change methods plus `Hub.ApplyTicketTrustRule` and `Hub.ApplyCommentTrustRule`. Authoritative actor fields come from the method's principal/rule seam; hub methods overwrite or reject caller-supplied identity fields.
-  - **c2:** Person/token/rule entry points derive attribution exactly as design §4.3. Hub-internal rule methods are not exposed through request structs and require a non-empty rule ID; HTTP request bodies cannot set `actor_kind`, `actor`, `rule_id`, `source_ref`, or `provenance`.
+  - **c1:** Add hub ticket/comment trust-change methods plus `Hub.ApplyTicketTrustRule` and `Hub.ApplyCommentTrustRule`. Authoritative actor fields come from the method's principal/rule seam; caller-supplied identity or source fields never become attribution inputs.
+  - **c2:** Person/token/rule entry points derive attribution exactly as design §4.3. Hub-internal rule methods are not exposed through request structs and require a non-empty rule ID. If a request body or internal API shape carries `actor_kind`, `actor`, `rule_id`, `source_ref`, or `provenance`, the hub overwrites or ignores it before validation and persistence; in particular, ignored HTTP `actor_kind`/`source_ref` spoof values must not be rejected as an invalid request.
   - **c3:** Canonical store write happens before SQLite publication. On store or index error, do not publish; preserve the design's SQLite-recovery-via-reindex behavior for a post-canonical index failure.
   - **c4:** Emit `ticket.trust_changed` / `comment.trust_changed` with all metadata from design §6 and minimal payload only. Never include `reason`, ticket body, or comment body. Quarantined and compartment filtering remains delegated to the existing event pipeline.
   - **c5:** `Hub.ListTrustHistory` delegates to the index and supports the comment filter after alias resolution. No trust changes occur in update, comment edit, admission, refresh, bridge apply, read, reply, resolve, or defect-verification flows.
