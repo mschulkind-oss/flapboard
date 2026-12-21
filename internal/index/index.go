@@ -452,7 +452,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "26"
+	const targetSchemaVersion = "27"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -471,6 +471,7 @@ func (idx *Index) initSchema() error {
 			`DROP TABLE IF EXISTS project_docs`,
 			`DROP TABLE IF EXISTS snapshot_state`,
 			`DROP TABLE IF EXISTS trust_history`,
+			`DROP TABLE IF EXISTS judgment_requests`,
 		} {
 			if _, err := idx.db.Exec(stmt); err != nil {
 				return fmt.Errorf("reset ephemeral schema: %w", err)
@@ -670,6 +671,23 @@ func (idx *Index) initSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_trust_history_ticket ON trust_history(ticket_id, changed_at, id);
 
+	CREATE TABLE IF NOT EXISTS judgment_requests (
+		ticket_id TEXT NOT NULL,
+		id TEXT NOT NULL,
+		project TEXT NOT NULL,
+		action TEXT NOT NULL,
+		status TEXT NOT NULL,
+		requester TEXT NOT NULL DEFAULT '',
+		summary TEXT NOT NULL DEFAULT '',
+		recommendation TEXT NOT NULL DEFAULT '',
+		requested_at TEXT NOT NULL,
+		decided_by TEXT NOT NULL DEFAULT '',
+		decided_at TEXT NOT NULL DEFAULT '',
+		decision_note TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (ticket_id, id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_judgment_requests_pending ON judgment_requests(project, requested_at) WHERE status = 'pending';
+
 	CREATE TABLE IF NOT EXISTS pr_actions (
 		id TEXT PRIMARY KEY,
 		ticket_id TEXT NOT NULL,
@@ -785,6 +803,7 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		`DELETE FROM project_docs`,
 		`DELETE FROM snapshot_state`,
 		`DELETE FROM trust_history`,
+		`DELETE FROM judgment_requests`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return "", 0, fmt.Errorf("clear table: %w", err)
@@ -815,6 +834,9 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 			if err := insertTrustHistoryTx(tx, b.Ticket.ID, rec); err != nil {
 				return "", 0, err
 			}
+		}
+		if err := replaceJudgmentRequestsTx(tx, b.Ticket.ID, b.Ticket.Project, b.JudgmentRequests); err != nil {
+			return "", 0, err
 		}
 		if err := rebuildFTSTx(tx, b.Ticket, b.Comments); err != nil {
 			return "", 0, err
@@ -903,6 +925,9 @@ func (idx *Index) moveTicketAndEvent(oldID string, moved model.Ticket, comments 
 		return model.Event{}, err
 	}
 	if _, err := tx.Exec(`UPDATE ticket_lifecycle_subscriptions SET ticket_id = ? WHERE ticket_id = ?`, moved.ID, oldID); err != nil {
+		return model.Event{}, err
+	}
+	if err := rekeyJudgmentRequestsTx(tx, oldID, moved); err != nil {
 		return model.Event{}, err
 	}
 	names := append([]string{oldID, moved.ID}, moved.Aliases...)

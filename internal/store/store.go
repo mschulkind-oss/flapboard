@@ -1307,6 +1307,8 @@ type TicketBundle struct {
 	Comments      []model.Comment
 	Subscriptions []model.LifecycleSubscription
 	TrustHistory  []model.TrustChange
+	// JudgmentRequests is the canonical judgment-requests.yaml history, oldest-first.
+	JudgmentRequests []model.JudgmentRequest
 }
 
 // LoadAll scans the entire canonical store directory for reindexing.
@@ -1352,7 +1354,11 @@ func (s *MarkdownStore) LoadAll() ([]TicketBundle, error) {
 			if err != nil {
 				return nil, fmt.Errorf("read trust history %s: %w", tDir, err)
 			}
-			bundles = append(bundles, TicketBundle{Ticket: t, Comments: comments, Subscriptions: subs, TrustHistory: trust})
+			judgments, err := readJudgmentRequestsFile(tDir)
+			if err != nil {
+				return nil, fmt.Errorf("read judgment requests %s: %w", tDir, err)
+			}
+			bundles = append(bundles, TicketBundle{Ticket: t, Comments: comments, Subscriptions: subs, TrustHistory: trust, JudgmentRequests: judgments})
 		}
 	}
 
