@@ -426,6 +426,7 @@ export function AppShell({
   sidebar: sidebarProp,
   station: stationProp,
   crumbs: crumbsProp,
+  backLink,
   children,
   initialTheme,
 }: {
@@ -433,6 +434,7 @@ export function AppShell({
   sidebar?: SidebarData | null
   station?: StationIndicators
   crumbs?: BreadcrumbItem[]
+  backLink?: { label: string; href: string }
   children: ReactNode
   initialTheme?: ThemePref
 }) {
@@ -625,11 +627,12 @@ export function AppShell({
             ))}
           </Link>
           {crumbs.length > 0 ? (
-            <nav className="ds-crumbs" aria-label="Station">
+            <nav className="ds-crumbs" aria-label="Breadcrumb">
+              <Link to="/">concourse</Link>
               {crumbs.map((c, idx) => (
                 <span key={`${c.label}-${idx}`}>
-                  {'/ '}
-                  {c.href ? <Link to={c.href}>{c.label}</Link> : c.label}
+                  {' / '}
+                  {c.href ? <Link to={c.href}>{c.label}</Link> : <strong>{c.label}</strong>}
                 </span>
               ))}
             </nav>
@@ -676,6 +679,11 @@ export function AppShell({
               <span className="ds-live-dot" aria-hidden="true" />
               <span>{liveStatus}</span>
             </span>
+          ) : null}
+          {backLink ? (
+            <Link to={backLink.href} className="ds-btn">
+              ← {backLink.label}
+            </Link>
           ) : null}
         </div>
       </header>

@@ -111,6 +111,8 @@ export interface OutboxView {
   PRActionsUnavailable?: boolean
   HumanAuthenticated: boolean
   ReadOnly: boolean
+  DevMode?: boolean
+  Sidebar?: SidebarData | null
   TotalPending: number
   Items: OutboxCommentItem[] | null
   QuarantinedItems: OutboxGateTicket[] | null
@@ -157,6 +159,8 @@ export interface SurveysView {
   AllCount: number
   Surveys: SurveyListItemView[] | null
   ReadOnly: boolean
+  DevMode?: boolean
+  Sidebar?: SidebarData | null
 }
 
 export interface RoadmapEntry {
@@ -200,6 +204,7 @@ export interface RoadmapView {
   ProjectSlug: string
   Sections: RoadmapSectionView[] | null
   ReadOnly: boolean
+  DevMode?: boolean
   /** Sidebar project lists the reader may see; the roadmap project picker reads them. */
   Sidebar?: {
     AdoptedProjects?: RoadmapProjectNav[] | null
@@ -237,6 +242,8 @@ export interface FeedbackView {
   DefaultKind: string
   Kinds: string[] | null
   ReadOnly: boolean
+  DevMode?: boolean
+  Sidebar?: SidebarData | null
 }
 
 /** Build identity reported by the running hub (`internal/buildinfo.Info`). */

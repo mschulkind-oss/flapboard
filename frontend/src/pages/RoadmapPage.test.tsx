@@ -47,7 +47,7 @@ describe('RoadmapPage document selection', () => {
     fireEvent.click(surveysDoc)
     expect(surveysDoc).toHaveAttribute('aria-pressed', 'true')
     const viewer = screen.getByRole('article', { name: 'Document viewer' })
-    expect(within(viewer).getByRole('heading', { name: 'Surveys UX' })).toBeInTheDocument()
+    expect(within(viewer).getAllByRole('heading', { name: 'Surveys UX' }).length).toBeGreaterThan(0)
     expect(within(viewer).getByText('docs/design/surveys-ux.md')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Web UI design' }))
@@ -56,7 +56,10 @@ describe('RoadmapPage document selection', () => {
       'true',
     )
     expect(surveysDoc).toHaveAttribute('aria-pressed', 'false')
-    expect(within(viewer).getByRole('heading', { name: 'Web UI design' })).toBeInTheDocument()
+    expect(
+      within(viewer).getAllByRole('heading', { name: 'Web UI design' }).length,
+    ).toBeGreaterThan(0)
+    expect(within(viewer).getByTestId('markdown-view')).toBeInTheDocument()
     expect(
       within(viewer).getByText('docs/design/vite-react-storybook-web-ui.md'),
     ).toBeInTheDocument()

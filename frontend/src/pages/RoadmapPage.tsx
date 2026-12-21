@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { MarkdownView } from '../components/MarkdownView'
 import { AppShell, Band, Badge, CmdCopy, DenseTable, EmptyState, Notice } from '../design-system'
 import type { DenseColumn } from '../design-system'
 import { NAV_LINES } from './nav'
@@ -48,13 +49,13 @@ function verificationTone(status: string): 'ok' | 'danger' | 'neutral' {
 function DocsViewer({ doc }: { doc: RoadmapDoc | null }) {
   if (!doc) return <EmptyState title="Select a document" />
   return (
-    <article aria-label="Document viewer" style={{ overflowWrap: 'anywhere' }}>
+    <article className="roadmap-doc-viewer" aria-label="Document viewer">
       <h3>{doc.Title || doc.RepoPath}</h3>
       <p>
         <code>{doc.RepoPath}</code> <Badge>{doc.Visibility || 'no data'}</Badge>
       </p>
       {doc.Body ? (
-        <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{doc.Body}</pre>
+        <MarkdownView source={doc.Body} className="markdown-body" />
       ) : (
         <p>No document body is indexed for this file.</p>
       )}
@@ -127,7 +128,12 @@ function docColumns(): DenseColumn<DocRow>[] {
       header: 'DOCUMENT',
       width: 200,
       render: ({ doc, selected, onSelect }) => (
-        <button type="button" aria-pressed={selected} onClick={onSelect}>
+        <button
+          type="button"
+          className={selected ? 'btn btn-primary' : 'btn btn-muted'}
+          aria-pressed={selected}
+          onClick={onSelect}
+        >
           {doc.Title || doc.RepoPath}
         </button>
       ),
@@ -256,24 +262,20 @@ function ProjectPicker({ current, sidebar }: { current: string; sidebar: Roadmap
   })
   if (projects.length === 0) return null
   return (
-    <nav aria-label="Roadmap projects">
-      <ul>
-        <li>
-          <Link to="/roadmap" aria-current={current === '' ? 'page' : undefined}>
-            All projects
-          </Link>
-        </li>
-        {projects.map((p) => (
-          <li key={p.Slug}>
-            <Link
-              to={`/projects/${encodeURIComponent(p.Slug)}/roadmap`}
-              aria-current={p.Slug === current ? 'page' : undefined}
-            >
-              {p.DisplayName || p.Slug}
-            </Link>
-          </li>
-        ))}
-      </ul>
+    <nav aria-label="Roadmap projects" className="seg-bar roadmap-picker">
+      <Link to="/roadmap" className="seg-btn" aria-current={current === '' ? 'page' : undefined}>
+        All projects
+      </Link>
+      {projects.map((p) => (
+        <Link
+          key={p.Slug}
+          to={`/projects/${encodeURIComponent(p.Slug)}/roadmap`}
+          className="seg-btn"
+          aria-current={p.Slug === current ? 'page' : undefined}
+        >
+          {p.DisplayName || p.Slug}
+        </Link>
+      ))}
     </nav>
   )
 }
@@ -317,8 +319,15 @@ export function RoadmapRoute() {
   const project = (params.get('project') ?? '').trim() || (slug ?? '')
   const path = project ? `/v1/ui/roadmap?project=${encodeURIComponent(project)}` : '/v1/ui/roadmap'
   const { data, error, loading } = useUIView<RoadmapView>(path)
+  const crumbs = project
+    ? [{ label: 'roadmap', href: '/roadmap' }, { label: project }]
+    : [{ label: 'roadmap' }]
   return (
-    <AppShell lines={NAV_LINES}>
+    <AppShell
+      lines={NAV_LINES}
+      station={{ dev: data?.DevMode, readOnly: data?.ReadOnly }}
+      crumbs={crumbs}
+    >
       {loading && !data ? (
         <p role="status" aria-busy="true">
           Loading roadmap…

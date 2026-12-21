@@ -172,7 +172,12 @@ export function SidingsContent({ view, filters, onFiltersChange }: SidingsConten
             <p className="sidings-note">Read-only: upstream filing is host-only.</p>
           )}
           {view.FallbackIssueURL ? (
-            <a href={view.FallbackIssueURL} target="_blank" rel="noreferrer">
+            <a
+              href={view.FallbackIssueURL}
+              className="btn btn-muted"
+              target="_blank"
+              rel="noreferrer"
+            >
               Open pre-filled issue in GitHub
             </a>
           ) : (
@@ -187,28 +192,28 @@ export function SidingsContent({ view, filters, onFiltersChange }: SidingsConten
         aria-label="Sidings filters"
         onSubmit={(e) => e.preventDefault()}
       >
-        <div className="sidings-status-segments" role="group" aria-label="Status">
+        <div className="seg-bar sidings-status-segments" role="group" aria-label="Status">
           <button
             type="button"
-            className="ds-btn"
+            className="seg-btn"
             aria-pressed={filters.status === 'open'}
             onClick={() => onFiltersChange({ status: 'open' })}
           >
-            Open <span className="ds-num">{view.Summary.open_count}</span>
+            Open <span className="tab-count ds-num">{view.Summary.open_count}</span>
           </button>
           <button
             type="button"
-            className="ds-btn"
+            className="seg-btn"
             aria-pressed={filters.status === ''}
             onClick={() => onFiltersChange({ status: '' })}
           >
-            All <span className="ds-num">{view.Summary.total_count}</span>
+            All <span className="tab-count ds-num">{view.Summary.total_count}</span>
           </button>
           {statuses.map((s) => (
             <button
               key={s}
               type="button"
-              className="ds-btn"
+              className="seg-btn"
               aria-pressed={filters.status === s}
               onClick={() => onFiltersChange({ status: s })}
             >
@@ -289,6 +294,8 @@ export function SidingsContent({ view, filters, onFiltersChange }: SidingsConten
               caption="Siding tickets"
               rows={rows}
               showLine={!filters.source}
+              lineHeader="SIDING"
+              dispatchHeader="FRICTION & REPRO"
               activeFilters={{ project: filters.source }}
               onFilter={(f) => {
                 if (f.key === 'project') {
@@ -298,7 +305,7 @@ export function SidingsContent({ view, filters, onFiltersChange }: SidingsConten
             />
             <p className="sidings-legend">
               STATE = status + kind + non-normal priority · replies · no data = metric unavailable
-              {filters.source ? ' · LINE hidden when filtered to one siding' : ''}
+              {filters.source ? ' · SIDING hidden when filtered to one siding' : ''}
             </p>
           </>
         )}
@@ -397,7 +404,12 @@ export default function SidingsPage() {
     )
   }
   return (
-    <AppShell lines={NAV_LINES} sidebar={wire?.Sidebar} station={station}>
+    <AppShell
+      lines={NAV_LINES}
+      sidebar={wire?.Sidebar}
+      station={station}
+      crumbs={[{ label: 'sidings' }]}
+    >
       {body}
     </AppShell>
   )

@@ -181,13 +181,13 @@ describe('SidingsPage', () => {
     expect(link).toHaveAttribute('href', `/tickets/${SIDINGS_VIEW.Tickets?.[0].DisplayID}`)
   })
 
-  it('renders DispatchTable with LINE for the unfiltered queue and hides it when scoped', async () => {
+  it('renders DispatchTable with SIDING and FRICTION & REPRO for the unfiltered queue and hides SIDING when scoped', async () => {
     const { unmount } = renderAt('/sidings')
     await screen.findByText('Upstream fails on Node 24')
     const headers = within(screen.getByRole('table', { name: 'Siding tickets' }))
       .getAllByRole('columnheader')
       .map((th) => th.textContent)
-    expect(headers).toEqual(['ID', 'LINE', 'STATE', 'DISPATCH', 'UPDATED', 'REPORTER'])
+    expect(headers).toEqual(['ID', 'SIDING', 'STATE', 'FRICTION & REPRO', 'UPDATED', 'REPORTER'])
     unmount()
 
     renderAt('/sidings?source=partner-api')
@@ -195,7 +195,7 @@ describe('SidingsPage', () => {
     const scoped = within(screen.getByRole('table', { name: 'Siding tickets' }))
       .getAllByRole('columnheader')
       .map((th) => th.textContent)
-    expect(scoped).toEqual(['ID', 'STATE', 'DISPATCH', 'UPDATED', 'REPORTER'])
+    expect(scoped).toEqual(['ID', 'STATE', 'FRICTION & REPRO', 'UPDATED', 'REPORTER'])
   })
 
   it('clicking a LINE chip toggles the siding filter while keeping q and status', async () => {

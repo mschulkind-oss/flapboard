@@ -930,27 +930,6 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
 }
 
 /**
- * TicketChrome is the ticket route's compact back-to-line header inside the shared AppShell
- * (breadcrumbs and HumanAuthControl now live in the unified AppShell topbar).
- */
-function TicketChrome({ ticket }: { ticket: { id: string; project: string } }) {
-  return (
-    <header className="ticket-topbar-page">
-      <nav className="ticket-crumbs" aria-label="Breadcrumb">
-        <a href="/">concourse</a> /{' '}
-        <a href={`/?project=${encodeURIComponent(ticket.project)}`}>{ticket.project}</a> /{' '}
-        <strong>{ticket.id}</strong>
-      </nav>
-      <div className="ticket-topbar-group">
-        <a href={`/?project=${encodeURIComponent(ticket.project)}`} className="ds-btn">
-          ← {ticket.project}
-        </a>
-      </div>
-    </header>
-  )
-}
-
-/**
  * TicketState renders every route state inside the shared AppShell (topbar + Lines rail + the single
  * `<main>`): the ready detail, or the loading, not-found, and error states. The shell's sidebar
  * data comes from the ready view only; the other states fall back to NAV_LINES.
@@ -974,22 +953,17 @@ export function TicketState({
 }) {
   if (load.state === 'ready') {
     const view = load.view
+    const projectHref = `/?project=${encodeURIComponent(view.Ticket.project)}`
     return (
       <AppShell
         lines={NAV_LINES}
         sidebar={view.Sidebar}
         station={{ dev: view.DevMode, readOnly: view.ReadOnly, live }}
-        crumbs={[
-          {
-            label: view.Ticket.project,
-            href: `/?project=${encodeURIComponent(view.Ticket.project)}`,
-          },
-          { label: view.Ticket.id },
-        ]}
+        crumbs={[{ label: view.Ticket.project, href: projectHref }, { label: view.Ticket.id }]}
+        backLink={{ label: view.Ticket.project, href: projectHref }}
         initialTheme={initialTheme}
       >
         <div className="ds-page ticket-page">
-          <TicketChrome ticket={{ id: view.Ticket.id, project: view.Ticket.project }} />
           {refreshError && <StaleBanner error={refreshError} onRetry={() => onChanged?.()} />}
           <TicketDetail view={view} onChanged={onChanged} />
         </div>

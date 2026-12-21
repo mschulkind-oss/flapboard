@@ -21,6 +21,17 @@
   }
 }
 
+.roadmap-picker {
+  margin-bottom: var(--s-2);
+}
+
+.roadmap-doc-viewer {
+  margin-top: var(--s-3);
+  padding-top: var(--s-3);
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
 .roadmap-audiences {
   list-style: none;
   padding: 0;

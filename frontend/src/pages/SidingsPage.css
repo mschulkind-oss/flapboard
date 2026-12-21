@@ -18,19 +18,32 @@
   gap: var(--s-2);
 }
 
+.sidings-paired .ds-disclosure {
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
 .sidings-status-segments {
   display: inline-flex;
-  gap: 0;
+  align-items: center;
 }
 
 .sidings-source-link {
-  background: none;
-  border: 0;
-  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  padding: 1px 4px;
   font: inherit;
-  color: inherit;
+  font-family: var(--mono);
+  font-weight: 600;
+  color: var(--amber-ink);
   text-decoration: underline;
   cursor: pointer;
+}
+.sidings-source-link:hover {
+  border-color: var(--amber);
 }
 
 .sidings-count,

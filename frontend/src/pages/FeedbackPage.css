@@ -27,9 +27,19 @@
   font-size: 12px;
   color: var(--text-secondary);
 }
+.feedback-form input,
+.feedback-form select,
 .feedback-form textarea {
   width: 100%;
   box-sizing: border-box;
+  background: var(--chip-bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.feedback-form textarea {
   resize: vertical;
   font-family: var(--mono);
 }
@@ -65,4 +75,31 @@
   margin-bottom: var(--s-2);
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.delivery-pill {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  background: var(--chip-bg);
+  color: var(--text-secondary);
+}
+.delivery-pill[data-tone='ok'] {
+  color: var(--green);
+  border-color: var(--green);
+  background: rgba(56, 193, 114, 0.12);
+}
+.delivery-pill[data-tone='warn'] {
+  color: var(--amber-ink);
+  border-color: var(--amber);
+  background: var(--amber-dim);
+}
+.delivery-pill[data-tone='danger'] {
+  color: var(--red);
+  border-color: var(--red);
+  background: rgba(232, 111, 111, 0.12);
 }

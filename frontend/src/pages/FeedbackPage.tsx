@@ -26,6 +26,7 @@ interface DeliveryRow {
   key: string
   item: string
   value: string
+  tone?: 'ok' | 'warn' | 'danger' | 'neutral'
 }
 
 /** Destination of self-feedback; the Notice names it when the session cannot see it. */
@@ -71,11 +72,13 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
       key: 'gh',
       item: 'GitHub CLI',
       value: gh ? (gh.gh_installed ? 'installed' : 'not installed') : 'no data',
+      tone: gh ? (gh.gh_installed ? 'ok' : 'danger') : undefined,
     },
     {
       key: 'auth',
       item: 'GitHub auth',
       value: gh ? (gh.gh_authenticated ? 'authenticated' : 'not authenticated') : 'no data',
+      tone: gh ? (gh.gh_authenticated ? 'ok' : 'warn') : undefined,
     },
     {
       key: 'upstream',
@@ -87,6 +90,7 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
             : 'enabled, not ready'
           : 'disabled'
         : 'no data',
+      tone: gh ? (gh.upstream_enabled ? (gh.ready ? 'ok' : 'warn') : 'neutral') : undefined,
     },
     { key: 'target', item: 'Target repo', value: view.TargetRepo || 'no data' },
     { key: 'project', item: 'Feedback project', value: view.FeedbackProject || 'not available' },
@@ -94,11 +98,26 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
       key: 'self',
       item: 'Self-feedback',
       value: view.AllowSelfFeedback ? 'enabled' : 'disabled',
+      tone: view.AllowSelfFeedback ? 'ok' : 'warn',
     },
   ]
   const deliveryColumns: DenseColumn<DeliveryRow>[] = [
     { key: 'item', header: 'Item', width: 170, render: (r) => r.item },
-    { key: 'value', header: 'Status', width: 240, render: (r) => r.value },
+    {
+      key: 'value',
+      header: 'Status',
+      width: 240,
+      render: (r) =>
+        r.tone ? (
+          <span className="delivery-pill" data-tone={r.tone}>
+            {r.value}
+          </span>
+        ) : r.value === 'no data' ? (
+          <span className="ds-absent">{r.value}</span>
+        ) : (
+          <code>{r.value}</code>
+        ),
+    },
   ]
 
   // Readiness checks: the GitHub chain, the feedback project, and self-feedback. Unknown GitHub
@@ -196,7 +215,11 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
                   ? 'Markdown is accepted. Submission goes upstream through the host gh CLI.'
                   : 'Composer disabled for this session.'}
               </span>
-              <button type="submit" disabled={!canSubmit || busy || title.trim() === ''}>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={!canSubmit || busy || title.trim() === ''}
+              >
                 Send feedback
               </button>
             </div>
@@ -229,7 +252,12 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
         </p>
         {view.FallbackIssueURL ? (
           <p>
-            <a href={view.FallbackIssueURL} target="_blank" rel="noreferrer">
+            <a
+              href={view.FallbackIssueURL}
+              className="btn btn-muted"
+              target="_blank"
+              rel="noreferrer"
+            >
               Open a prefilled issue on GitHub
             </a>
           </p>
@@ -255,7 +283,12 @@ export function FeedbackRoute() {
   const path = query ? `/v1/ui/feedback?${query}` : '/v1/ui/feedback'
   const { data, error, loading } = useUIView<FeedbackView>(path)
   return (
-    <AppShell lines={NAV_LINES}>
+    <AppShell
+      lines={NAV_LINES}
+      sidebar={data?.Sidebar}
+      station={{ dev: data?.DevMode, readOnly: data?.ReadOnly }}
+      crumbs={[{ label: 'send feedback' }]}
+    >
       {loading && !data ? (
         <p role="status" aria-busy="true">
           Loading feedback…

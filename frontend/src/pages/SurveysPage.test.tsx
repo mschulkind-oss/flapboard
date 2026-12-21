@@ -37,8 +37,8 @@ describe('SurveysPage progress and responses', () => {
   it('renders the survey heading, status tabs, and progress summary', () => {
     renderPage()
     expect(screen.getByRole('heading', { name: /Which sync backend/ })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Active (2)' })).toHaveAttribute('aria-current', 'page')
-    expect(screen.getByRole('link', { name: 'All (4)' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Active 2' })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('link', { name: 'All 4' })).toBeInTheDocument()
     expect(screen.getByText(/1 responded · 1 acked · 2 pending of 4/)).toBeInTheDocument()
     expect(screen.getByRole('img', { name: '1 of 4 responded' })).toBeInTheDocument()
     expect(screen.getByText(/\+1 more/)).toBeInTheDocument()
@@ -55,7 +55,7 @@ describe('SurveysPage progress and responses', () => {
 
   it('renders status tabs as router links', () => {
     renderPage()
-    expect(screen.getByRole('link', { name: 'Paused (1)' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'Paused 1' })).toHaveAttribute(
       'href',
       '/?status=paused',
     )
@@ -119,13 +119,13 @@ describe('routes load live data', () => {
       </MemoryRouter>,
     )
     await screen.findByRole('heading', { name: /Which sync backend/ })
-    const tab = screen.getByRole('link', { name: 'Paused (1)' })
+    const tab = screen.getByRole('link', { name: 'Paused 1' })
     // A plain anchor leaves the default navigation in place; a router Link calls preventDefault.
     const notPrevented = fireEvent.click(tab)
     expect(notPrevented).toBe(false)
     expect(await screen.findByText('No surveys in this view')).toBeInTheDocument()
     expect(fetchMock.mock.calls[1][0]).toBe('/v1/ui/surveys?status=paused')
-    expect(screen.getByRole('link', { name: 'Paused (0)' })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('link', { name: 'Paused 0' })).toHaveAttribute('aria-current', 'page')
   })
 
   it('passes the status query through to /v1/ui/surveys', async () => {

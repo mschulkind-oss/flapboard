@@ -1,5 +1,6 @@
-import { AppShell, Band, Badge, CmdCopy, DenseTable, EmptyState, Notice } from '../design-system'
+import { AppShell, Band, CmdCopy, DenseTable, EmptyState, Notice } from '../design-system'
 import type { DenseColumn } from '../design-system'
+import { RelativeTime } from '../components/RelativeTime'
 import { NAV_LINES } from './nav'
 import { useUIView } from './uiFetch'
 import type { SurveyListItemView, SurveysView } from './uiTypes'
@@ -70,22 +71,20 @@ export function SurveysPage({ view }: SurveysPageProps) {
       {view.ReadOnly ? (
         <Notice tone="warn">Read-only mode: surveys cannot be changed here.</Notice>
       ) : null}
-      <nav aria-label="Survey status">
-        <ul style={{ display: 'flex', gap: 12, listStyle: 'none', padding: 0 }}>
-          {STATUS_TABS.map((t) => {
-            const current = (view.SelectedStatus ?? '') === t.value
-            return (
-              <li key={t.value || 'all'}>
-                <Link
-                  to={t.value ? `?status=${t.value}` : '?'}
-                  aria-current={current ? 'page' : undefined}
-                >
-                  {t.label} ({t.count(view)})
-                </Link>
-              </li>
-            )
-          })}
-        </ul>
+      <nav aria-label="Survey status" className="seg-bar">
+        {STATUS_TABS.map((t) => {
+          const current = (view.SelectedStatus ?? '') === t.value
+          return (
+            <Link
+              key={t.value || 'all'}
+              to={t.value ? `?status=${t.value}` : '?'}
+              className="seg-btn"
+              aria-current={current ? 'page' : undefined}
+            >
+              {t.label} <span className="tab-count">{t.count(view)}</span>
+            </Link>
+          )
+        })}
       </nav>
       <p className="ds-cli-hint">
         Survey responses are submitted on the CLI, not in the browser:{' '}
@@ -119,22 +118,32 @@ const SURVEY_COLUMNS: DenseColumn<SurveyListItemView>[] = [
   {
     key: 'id',
     header: 'ID',
-    width: 96,
-    render: (s) => <Link to={`/tickets/${s.DisplayID || s.Ticket.id}`}>{s.Ticket.id}</Link>,
+    width: 112,
+    render: (s) => (
+      <Link className="ds-dp-canon" to={`/tickets/${s.DisplayID || s.Ticket.id}`}>
+        {s.Ticket.id}
+      </Link>
+    ),
   },
   {
     key: 'sponsor',
     header: 'SPONSOR',
     width: 130,
     render: (s) => (
-      <Link to={`/?project=${encodeURIComponent(s.Ticket.project)}`}>{s.Ticket.project}</Link>
+      <Link className="ds-dp-chip" to={`/?project=${encodeURIComponent(s.Ticket.project)}`}>
+        {s.Ticket.project}
+      </Link>
     ),
   },
   {
     key: 'status',
     header: 'STATUS',
-    width: 110,
-    render: (s) => <Badge tone="info">{s.Ticket.status}</Badge>,
+    width: 116,
+    render: (s) => (
+      <span className="status-pill" data-status={s.Ticket.status || undefined}>
+        {s.Ticket.status ? s.Ticket.status.toUpperCase() : 'NO DATA'}
+      </span>
+    ),
   },
   {
     key: 'survey',
@@ -143,7 +152,9 @@ const SURVEY_COLUMNS: DenseColumn<SurveyListItemView>[] = [
     render: (s) => (
       <div>
         <h3 style={{ margin: 0, fontSize: 'inherit' }}>
-          <Link to={`/tickets/${s.DisplayID || s.Ticket.id}`}>{s.Ticket.title}</Link>
+          <Link className="ds-dp-title" to={`/tickets/${s.DisplayID || s.Ticket.id}`}>
+            {s.Ticket.title}
+          </Link>
         </h3>
         {s.PreviewTargets && s.PreviewTargets.length > 0 ? (
           <p>
@@ -190,8 +201,13 @@ const SURVEY_COLUMNS: DenseColumn<SurveyListItemView>[] = [
   {
     key: 'updated',
     header: 'UPDATED',
-    width: 150,
-    render: (s) => <span className="ds-num">{s.Ticket.updated_at || 'no data'}</span>,
+    width: 120,
+    render: (s) =>
+      s.Ticket.updated_at ? (
+        <RelativeTime value={s.Ticket.updated_at} />
+      ) : (
+        <span className="ds-absent">no data</span>
+      ),
   },
 ]
 
@@ -202,7 +218,12 @@ export function SurveysRoute() {
   const path = status ? `/v1/ui/surveys?status=${encodeURIComponent(status)}` : '/v1/ui/surveys'
   const { data, error, loading } = useUIView<SurveysView>(path)
   return (
-    <AppShell lines={NAV_LINES}>
+    <AppShell
+      lines={NAV_LINES}
+      sidebar={data?.Sidebar}
+      station={{ dev: data?.DevMode, readOnly: data?.ReadOnly }}
+      crumbs={[{ label: 'surveys' }]}
+    >
       {loading && !data ? (
         <p role="status" aria-busy="true">
           Loading surveys…

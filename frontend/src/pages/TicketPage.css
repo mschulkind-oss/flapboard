@@ -112,8 +112,12 @@
   letter-spacing: 0.03em;
 }
 
-.inspector-rel-id {
+.inspector-rel-id,
+.ds-shell a.inspector-rel-id,
+.ds-shell a.inspector-rel-id:visited {
   font-family: var(--mono);
+  font-weight: 700;
+  color: var(--amber-ink);
   white-space: nowrap;
 }
 
@@ -236,52 +240,6 @@
     max-height: none;
     overflow: visible;
   }
-}
-
-/* Ticket chrome inside the shared AppShell: breadcrumb trail and actions on one row. */
-.ticket-topbar-page {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-.ticket-topbar-page .ticket-topbar-group {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-}
-
-.ticket-crumbs {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.ticket-crumbs a,
-.ticket-crumbs a:visited {
-  color: var(--text-secondary);
-}
-
-.ticket-crumbs a:hover {
-  color: var(--text);
-}
-
-.ticket-crumbs strong {
-  color: var(--text);
-  font-family: var(--mono);
-}
-
-.link-mode-badge {
-  font-size: 11px;
-  padding: 2px 8px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--chip-bg);
-  color: var(--muted);
-  white-space: nowrap;
 }
 
 .ticket-detail {

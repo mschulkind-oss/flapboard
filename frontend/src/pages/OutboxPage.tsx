@@ -139,7 +139,9 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
   }
 
   const ticketLink = (displayID: string, ticketID: string) => (
-    <Link to={`/tickets/${displayID || ticketID}`}>{displayID || ticketID}</Link>
+    <Link className="ds-dp-canon" to={`/tickets/${displayID || ticketID}`}>
+      {displayID || ticketID}
+    </Link>
   )
 
   function actionButtons(opts: {
@@ -154,6 +156,7 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
         {opts.hideApprove ? null : (
           <button
             type="button"
+            className="btn btn-approve"
             disabled={!canAct || busy !== null}
             title={canAct ? undefined : (lockedReason ?? undefined)}
             onClick={() => act(opts.approve)}
@@ -164,6 +167,7 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
         {opts.reject ? (
           <button
             type="button"
+            className="btn btn-reject"
             disabled={!canAct || busy !== null}
             title={canAct ? undefined : (lockedReason ?? undefined)}
             onClick={() => act(opts.reject as string)}
@@ -359,7 +363,11 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
                       Close {c.ExternalKey || 'linked issue'} when posted
                     </label>
                   ) : null}{' '}
-                  <button type="submit" disabled={!canAct || busy !== null}>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={!canAct || busy !== null}
+                  >
                     Edit &amp; Post
                   </button>
                 </form>
@@ -521,7 +529,12 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
 export function OutboxRoute() {
   const { data, error, loading, reload } = useUIView<OutboxView>('/v1/ui/outbox')
   return (
-    <AppShell lines={NAV_LINES}>
+    <AppShell
+      lines={NAV_LINES}
+      sidebar={data?.Sidebar}
+      station={{ dev: data?.DevMode, readOnly: data?.ReadOnly }}
+      crumbs={[{ label: 'outbox' }]}
+    >
       {loading && !data ? (
         <p role="status" aria-busy="true">
           Loading outbox…

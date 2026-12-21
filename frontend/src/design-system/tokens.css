@@ -321,18 +321,30 @@
   border-color: var(--amber);
   text-decoration: none;
 }
+.btn:focus-visible,
+.ds-shell a.btn:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+.btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
 .btn-primary {
-  background: var(--amber-dim);
+  background: var(--amber);
   border-color: var(--amber);
-  color: var(--amber-ink);
+  color: var(--btn-ink);
+}
+[data-theme='light'] .btn-primary {
+  color: #fff;
 }
 .btn-approve {
-  background: var(--panel);
+  background: rgba(56, 193, 114, 0.14);
   border-color: var(--green);
   color: var(--green);
 }
 .btn-reject {
-  background: var(--panel);
+  background: rgba(232, 111, 111, 0.14);
   border-color: var(--red);
   color: var(--red);
 }
@@ -341,6 +353,55 @@
   background: var(--panel);
   border-color: var(--border-strong);
   color: var(--text-secondary);
+}
+
+/* Shared segmented control bar (Sidings, Surveys, Roadmap) — verbatim b5846ed^ */
+.seg-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+}
+.seg-btn,
+.ds-shell a.seg-btn,
+.ds-shell a.seg-btn:visited {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+.seg-btn:hover,
+.ds-shell a.seg-btn:hover {
+  color: var(--text);
+  background: var(--panel);
+  text-decoration: none;
+}
+.seg-btn[aria-pressed='true'],
+.ds-shell a.seg-btn[aria-current='page'] {
+  background: var(--amber);
+  color: #fff;
+  font-weight: 700;
+}
+[data-theme='dark'] .seg-btn[aria-pressed='true'],
+[data-theme='dark'] .ds-shell a.seg-btn[aria-current='page'] {
+  color: var(--btn-ink);
 }
 
 .ds-bar {

@@ -60,7 +60,8 @@
 
 .dependency-graph .dep-id {
   font-family: var(--mono);
-  font-weight: 600;
+  font-weight: 700;
+  color: var(--amber-ink);
 }
 
 .dependency-graph .dep-group-toggle:focus-visible,
