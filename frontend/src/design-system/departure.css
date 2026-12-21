@@ -1,5 +1,7 @@
 /* Solari departure housing: full-width frame, live lamp, flap cells, counter and controls. */
 .ds-departure {
+  flex: 1 1 320px;
+  min-width: 0;
   margin: 0 0 12px;
 }
 .ds-departure-housing {

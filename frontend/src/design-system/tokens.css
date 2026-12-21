@@ -688,7 +688,7 @@ body {
 .ds-health th {
   text-align: left;
   overflow-wrap: anywhere;
-  padding: 6px 8px;
+  padding: 3px 8px;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
 }

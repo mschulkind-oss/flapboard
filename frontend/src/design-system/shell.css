@@ -59,8 +59,18 @@
 @media (max-width: 860px) {
   .ds-nav-toggle {
     display: inline-block;
+    min-height: 32px;
   }
   .ds-sidebar.ds-nav-closed {
     display: none;
+  }
+  /* Touch targets: topbar buttons, segmented controls, chips, and filter fields are at least 28px tall. */
+  .ds-btn,
+  .ds-seg-btn,
+  .ds-chip,
+  .ds-dp-filter,
+  .ds-filter-bar input,
+  .ds-filter-bar select {
+    min-height: 28px;
   }
 }

@@ -180,3 +180,21 @@ describe('CSS hygiene', () => {
     expect(undefinedRefs.sort()).toEqual([])
   })
 })
+
+// Settled design 11.3 mobile geometry: the 390px topbar toggle is at least 32px tall, and the
+// Board flow-window segmented control may wrap instead of forcing horizontal overflow.
+describe('mobile geometry budgets (design 11.3)', () => {
+  const read = (p: string) => readFileSync(join(SRC, 'design-system', p), 'utf8')
+
+  it('keeps the mobile nav toggle at least 32px tall', () => {
+    const shell = read('shell.css')
+    const mobile = shell.slice(shell.indexOf('@media (max-width: 860px)'))
+    expect(mobile).toMatch(/\.ds-nav-toggle\s*\{[^}]*min-height:\s*32px/)
+  })
+
+  it('lets segmented controls wrap at mobile widths', () => {
+    const dispatch = read('dispatch.css')
+    const mobile = dispatch.slice(dispatch.indexOf('@media (max-width: 860px)'))
+    expect(mobile).toMatch(/\.ds-seg\s*\{[^}]*flex-wrap:\s*wrap/)
+  })
+})

@@ -153,6 +153,16 @@
     padding: 2px 0;
   }
 }
+@media (max-width: 860px) {
+  .ds-dispatch .ds-spark,
+  .ds-spark {
+    max-width: 100%;
+  }
+  .ds-seg {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+}
 .ds-dp-snippet {
   margin: 2px 0 0;
   font-size: 12px;
