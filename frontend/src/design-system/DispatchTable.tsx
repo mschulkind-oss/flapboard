@@ -125,7 +125,7 @@ export function DispatchTable({
           const labels = t.labels ?? []
           const topics = t.topics ?? []
           const replies = row.CommentCount
-          const flags = Boolean(t.severity) || Boolean(row.ExternalShortRef)
+          const flags = Boolean(t.severity) || Boolean(row.ExternalShortRef) || row.SurveyTotal > 0
           return (
             <tr key={t.id}>
               <td className="ds-dp-id">
@@ -171,6 +171,7 @@ export function DispatchTable({
                 <Link className="ds-dp-title" to={ticketHref(row)}>
                   {t.title}
                 </Link>
+                {row.Snippet ? <p className="ds-dp-snippet">{row.Snippet}</p> : null}
                 {labels.length + topics.length > 0 ? (
                   <span className="ds-dp-labels">
                     {labels.map((l) => (
@@ -212,6 +213,9 @@ export function DispatchTable({
                       >
                         {t.severity}
                       </MetaChip>
+                    ) : null}
+                    {row.SurveyTotal > 0 ? (
+                      <span className="ds-dp-survey">{`${row.SurveyResponded}/${row.SurveyTotal} survey`}</span>
                     ) : null}
                     {row.ExternalShortRef ? (
                       <span className="ds-dp-external">{row.ExternalShortRef}</span>

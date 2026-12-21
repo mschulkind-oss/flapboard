@@ -12,9 +12,10 @@ import { SidebarProvider } from '../design-system/SidebarContext'
  *
  * Source: the deleted `TestBoardDenseLayoutAndDeletionPass` (b5846ed^:internal/web/embed_test.go,
  * lines 1591-1655) plus the docs/audits/web-ui-parity-recovery-audit.md §8 Layer 1 board
- * assertions. Each is `it.fails`: it must fail against the current SPA (the cutover regression
- * the audit describes), so `vitest run` stays green. When Delivery 2 satisfies a contract the
- * assertion passes, `it.fails` turns red, and the owner of that change must promote it to `it`.
+ * assertions. Every contract is a plain `it` that must pass against the SPA. Field-mutation
+ * positive controls (`describe('field-mutation positive controls')`) render a populated fixture,
+ * then mutate or clear one rich field and assert the rendered output changes, so a silent drop
+ * of that field cannot pass.
  */
 
 class FakeES {
@@ -170,5 +171,181 @@ describe('Concourse board parity contract (recovered TestBoardDenseLayoutAndDele
     const line = within(nav).getByRole('link', { name: /alpha/ })
     expect(line).toHaveTextContent(/↓\s*3/)
     expect(line).toHaveTextContent(/↑\s*2/)
+  })
+})
+
+function renderWith(view: BoardView, path = '/') {
+  cleanup()
+  return renderAt(path, view)
+}
+
+function withRow(
+  over: Parameters<typeof row>[1],
+  t = ticket({ id: 'ALPHA-5', title: 'Rich row' }),
+) {
+  return { ...BOARD_VIEW, Tickets: [row(t, over)] } as BoardView
+}
+
+describe('Board Layer 1 semantic parity (rich BoardRow fields)', () => {
+  it('Snippet renders beneath the title inside the DISPATCH cell', async () => {
+    renderWith(withRow({ Snippet: 'Search hit: reconnect loop in SSE' }))
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    const snippet = document.querySelector('.ds-dp-snippet') as HTMLElement
+    expect(snippet).toHaveTextContent('Search hit: reconnect loop in SSE')
+    expect(snippet.closest('td')).toHaveClass('ds-dp-dispatch')
+  })
+
+  it('SurveyResponded/SurveyTotal render as survey progress inside .dispatch-flags', async () => {
+    renderWith(withRow({ SurveyResponded: 1, SurveyTotal: 3 }))
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    const flags = document.querySelector('.dispatch-flags') as HTMLElement
+    expect(flags).toHaveTextContent('1/3 survey')
+  })
+
+  it('labels and topics render as metadata chips', async () => {
+    renderWith(
+      withRow(
+        {},
+        ticket({
+          id: 'ALPHA-6',
+          title: 'Tagged',
+          labels: ['cross-line'],
+          topics: ['api-contract'],
+        }),
+      ),
+    )
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    expect(screen.getByRole('button', { name: 'Filter label: cross-line' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Filter topic: api-contract' })).toBeInTheDocument()
+  })
+
+  it('severity, ExternalShortRef, and ReporterDisplay render in their cells', async () => {
+    renderWith(
+      withRow(
+        { ExternalShortRef: 'GH-42', ReporterDisplay: 'mschulkind' },
+        ticket({ id: 'ALPHA-7', title: 'Flagged', severity: 'blocker' }),
+      ),
+    )
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    expect(document.querySelector('.ds-dp-severity')).toHaveTextContent('blocker')
+    expect(document.querySelector('.ds-dp-external')).toHaveTextContent('GH-42')
+    expect(document.querySelector('tbody .ds-dp-reporter')).toHaveTextContent('mschulkind')
+  })
+
+  it('non-normal priority renders; normal priority is omitted', async () => {
+    renderWith(withRow({}, ticket({ id: 'ALPHA-8', title: 'Urgent one', priority: 'urgent' })))
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    expect(document.querySelector('.ds-dp-prio')).toHaveTextContent('urgent')
+    cleanup()
+    renderWith(withRow({}, ticket({ id: 'ALPHA-9', title: 'Normal one', priority: 'normal' })))
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    expect(document.querySelector('.ds-dp-prio')).toBeNull()
+  })
+
+  it('Flow Health shows In Transit and Friction values with their percentages', async () => {
+    renderAt('/')
+    const health = await screen.findByRole('table', { name: /Flow health/ })
+    const transit = within(health).getByRole('rowheader', { name: 'In Transit' }).closest('tr')!
+    expect(transit).toHaveTextContent('2')
+    expect(transit).toHaveTextContent('50%')
+    const friction = within(health).getByRole('rowheader', { name: 'Friction' }).closest('tr')!
+    expect(friction).toHaveTextContent('0%')
+  })
+
+  it('Waiting and Cleared rows each render a sparkline trend', async () => {
+    renderAt('/')
+    const health = await screen.findByRole('table', { name: /Flow health/ })
+    for (const state of ['Waiting', 'Cleared']) {
+      const tr = within(health).getByRole('rowheader', { name: state }).closest('tr')!
+      expect(tr.querySelector('svg')).not.toBeNull()
+    }
+  })
+
+  it('single-project outgoing view labels the outgoing band TARGET LINE', async () => {
+    renderAt('/?project=alpha')
+    const out = await screen.findByRole('table', { name: 'Outgoing dispatches' })
+    expect(headers(out)).toContain('TARGET LINE')
+  })
+
+  it('clickable chip filter updates the /v1/ui/board query', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(BOARD_VIEW), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    render(
+      <SidebarProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route path="/" element={<BoardPage />} />
+          </Routes>
+        </MemoryRouter>
+      </SidebarProvider>,
+    )
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    screen.getAllByRole('button', { name: 'Filter kind: task' })[0]!.click()
+    await vi.waitFor(() => {
+      const urls = fetchMock.mock.calls.map((c) => String((c as unknown[])[0]))
+      expect(urls.some((u) => u.includes('kind=task'))).toBe(true)
+    })
+  })
+
+  it('Solari ticker Next moves selection, and an SSE refresh keeps the canonical ID', async () => {
+    renderAt('/')
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    screen.getByRole('button', { name: 'Next' }).click()
+    const label = () =>
+      (document.querySelector('.ds-ticker') as HTMLElement).getAttribute('aria-label') ?? ''
+    await vi.waitFor(() => expect(label()).toContain('ALPHA-2'))
+    FakeES.instances.at(0)?.onmessage?.({ data: '{}' } as MessageEvent)
+    await vi.waitFor(() => expect(label()).toContain('ALPHA-2'))
+  })
+})
+
+describe('Board field-mutation positive controls', () => {
+  /** Renders the board and returns its dispatch-table text, so a mutated field changes the output. */
+  async function dispatchText(
+    over: Parameters<typeof row>[1],
+    t = ticket({ id: 'ALPHA-5', title: 'Rich row' }),
+  ) {
+    renderWith(withRow(over, t))
+    const table = await screen.findByRole('table', { name: 'Dispatch tickets' })
+    return table.textContent ?? ''
+  }
+
+  it('dropping Snippet changes the rendered row', async () => {
+    expect(await dispatchText({ Snippet: 'Rich snippet text' })).not.toBe(await dispatchText({}))
+  })
+
+  it('dropping survey progress changes the rendered row', async () => {
+    expect(await dispatchText({ SurveyResponded: 2, SurveyTotal: 4 })).not.toBe(
+      await dispatchText({}),
+    )
+  })
+
+  it('dropping CommentCount changes the rendered row', async () => {
+    expect(await dispatchText({ CommentCount: 2 })).not.toBe(await dispatchText({}))
+  })
+
+  it('dropping ExternalShortRef changes the rendered row', async () => {
+    expect(await dispatchText({ ExternalShortRef: 'GH-9' })).not.toBe(await dispatchText({}))
+  })
+
+  it('dropping ReporterDisplay changes the rendered row', async () => {
+    expect(await dispatchText({ ReporterDisplay: 'someone-else' })).not.toBe(await dispatchText({}))
+  })
+
+  it('dropping labels, topics, and severity changes the rendered row', async () => {
+    const rich = ticket({
+      id: 'ALPHA-5',
+      title: 'Rich row',
+      labels: ['l1'],
+      topics: ['t1'],
+      severity: 'major',
+    })
+    const plain = ticket({ id: 'ALPHA-5', title: 'Rich row' })
+    expect(await dispatchText({}, rich)).not.toBe(await dispatchText({}, plain))
+  })
+
+  it('dropping a non-normal priority changes the rendered row', async () => {
+    const urgent = ticket({ id: 'ALPHA-5', title: 'Rich row', priority: 'urgent' })
+    expect(await dispatchText({}, urgent)).not.toBe(await dispatchText({}))
   })
 })
