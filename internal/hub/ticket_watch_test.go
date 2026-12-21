@@ -3,6 +3,8 @@ package hub
 import (
 	"context"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,21 +179,292 @@ func TestSecondaryWatchAllEventsKeepsPrimaryDuplicate(t *testing.T) {
 	}
 }
 
-// TestSecondaryWatchMultiProjectPrimaryGetsCopyFromUnsuppressedDuty proves a primary watching two
-// projects is suppressed only when every named project has a secondary for the ticket.
+// TestSecondaryWatchMultiProjectPrimaryGetsCopyFromUnsuppressedDuty proves a multi-project primary
+// is suppressed only for events no uncovered watched project makes eligible.
 func TestSecondaryWatchMultiProjectPrimaryGetsCopyFromUnsuppressedDuty(t *testing.T) {
 	h, tk, _ := newSecondaryHub(t)
 	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
 	defer release()
-	ev := model.Event{TicketID: tk.ID, Project: "beta", Type: "comment.created"}
-	if h.TicketWatchSuppresses(index.EventFilter{ForProjects: []string{"alpha", "gamma"}}, ev) {
-		t.Fatal("gamma has no secondary, so the multi-project primary must not be suppressed")
+	multi := index.EventFilter{ForProjects: []string{"alpha", "gamma"}}
+	// Ineligible for uncovered gamma: only covered alpha's duty matches, so suppressed.
+	ineligible := model.Event{TicketID: tk.ID, Project: "beta", Type: "comment.created"}
+	if !h.TicketWatchSuppresses(multi, ineligible) {
+		t.Fatal("event eligible only for covered alpha must be suppressed for the multi-project primary")
 	}
-	if !h.TicketWatchSuppresses(index.EventFilter{ForProjects: []string{"alpha"}}, ev) {
-		t.Fatal("alpha has a live secondary, so its primary must be suppressed")
+	// Eligible for uncovered gamma through Targets: the primary gets it.
+	eligible := model.Event{TicketID: tk.ID, Project: "beta", Type: "ticket.updated", Targets: []string{"gamma"}}
+	if h.TicketWatchSuppresses(multi, eligible) {
+		t.Fatal("uncovered gamma makes the event eligible, so the multi-project primary must receive it")
 	}
-	if h.TicketWatchSuppresses(index.EventFilter{Tickets: []string{tk.ID}, ForProjects: []string{"alpha"}}, ev) {
+	if !h.TicketWatchSuppresses(index.EventFilter{ForProjects: []string{"alpha"}}, eligible) {
+		t.Fatal("alpha has a live secondary, so its single-project primary must be suppressed")
+	}
+	if h.TicketWatchSuppresses(index.EventFilter{Tickets: []string{tk.ID}, ForProjects: []string{"alpha"}}, ineligible) {
 		t.Fatal("a ticket-scoped stream is a secondary and must never be suppressed")
+	}
+}
+
+// TestSecondaryWatchPartialDutyDeliversUncoveredOnce drives the partial-duty case through live
+// delivery: a reply that alpha's secondary covers is withheld from the alpha+gamma primary, and a
+// reply eligible for uncovered gamma reaches that primary exactly once.
+func TestSecondaryWatchPartialDutyDeliversUncoveredOnce(t *testing.T) {
+	h, tk, _ := newSecondaryHub(t)
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	defer release()
+	primary := subscribeTest(t, h, index.EventFilter{ForProjects: []string{"alpha", "gamma"}})
+
+	replyToAlpha(t, h, tk, "alpha only")
+	if _, _, _, err := h.AddComment(tk.ID, AddCommentInput{Body: "for gamma", Actor: "project:beta/agent", To: []string{"gamma"}}); err != nil {
+		t.Fatal(err)
+	}
+	evs := sentinel(t, h, primary)
+	var bodies []string
+	for _, ev := range evs {
+		if ev.TicketID == tk.ID && ev.Type == "comment.created" {
+			bodies = append(bodies, ev.Type)
+			if !slices.Contains(payloadStrings(ev.Payload, "to"), "gamma") {
+				t.Fatalf("alpha-only reply leaked to the multi-project primary: %+v", ev)
+			}
+		}
+	}
+	if len(bodies) != 1 {
+		t.Fatalf("multi-project primary got %d comment events for %s (%v), want exactly the gamma reply", len(bodies), tk.ID, bodies)
+	}
+}
+
+// TestSecondaryWatchMovedAliasRegistersCanonicalKey proves a ticket registered under its moved-from
+// alias resolves to the canonical ID and suppresses that ticket's live delivery for the owner.
+func TestSecondaryWatchMovedAliasRegistersCanonicalKey(t *testing.T) {
+	h, tk, _ := newSecondaryHub(t)
+	oldID := tk.ID
+	_, moved, err := h.MoveTicket(oldID, MoveTicketInput{TargetProject: "alpha", Actor: "human"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved.ID == oldID || !strings.HasPrefix(moved.ID, "ALPHA-") {
+		t.Fatalf("moved ticket ID = %q, want a new canonical ALPHA ID", moved.ID)
+	}
+	release := h.OpenTicketWatch("alpha", []string{oldID}, DefaultTicketWatchGrace)
+	defer release()
+	h.tw.mu.Lock()
+	_, ok := h.tw.entries[ticketWatchKey{project: "alpha", ticket: moved.ID}]
+	n := len(h.tw.entries)
+	h.tw.mu.Unlock()
+	if !ok || n != 1 {
+		t.Fatalf("alias registration: entries=%d canonical present=%v, want one canonical entry", n, ok)
+	}
+	ev := model.Event{TicketID: moved.ID, Project: "alpha", Type: "comment.created"}
+	if !h.TicketWatchSuppresses(primaryFilter(), ev) {
+		t.Fatal("alias-registered secondary did not suppress the canonical ticket for the primary")
+	}
+}
+
+// TestSecondaryWatchDirectSubscribeAndAllEvents covers the non-group Subscribe path: a registered
+// secondary suppresses the duty stream, and AllEvents lifts suppression on the same stream.
+func TestSecondaryWatchDirectSubscribeAndAllEvents(t *testing.T) {
+	h, tk, _ := newSecondaryHub(t)
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	plain, err := h.Subscribe(ctx, primaryFilter(), "", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Cancel()
+	all := primaryFilter()
+	all.AllEvents = true
+	open, err := h.Subscribe(ctx, all, "", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Cancel()
+	replyToAlpha(t, h, tk, "direct")
+	sent, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Kind: "task", Title: "direct sentinel", Actor: "human"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	var openGot, plainDone, openDone bool
+	for !(plainDone && openDone) {
+		select {
+		case ev := <-open.Live:
+			if ev.TicketID == tk.ID && ev.Type == "comment.created" {
+				openGot = true
+			}
+			if ev.TicketID == sent.ID && ev.Type == "ticket.created" {
+				openDone = true
+			}
+		case ev := <-plain.Live:
+			if ev.TicketID == tk.ID {
+				t.Fatalf("suppressed direct Subscribe received %s", ev.Type)
+			}
+			if ev.TicketID == sent.ID && ev.Type == "ticket.created" {
+				plainDone = true
+			}
+		case <-deadline:
+			t.Fatal("direct subscribers did not reach the sentinel")
+		}
+	}
+	if !openGot {
+		t.Fatal("AllEvents direct subscriber did not receive the duplicate")
+	}
+}
+
+// TestSecondaryWatchGammaPrimaryDeliveredWhileAlphaLeased proves a different primary whose project is
+// not covered still receives an event eligible for it while alpha's secondary holds a lease.
+func TestSecondaryWatchGammaPrimaryDeliveredWhileAlphaLeased(t *testing.T) {
+	h, tk, _ := newSecondaryHub(t)
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	defer release()
+	gamma := subscribeTest(t, h, index.EventFilter{ForProjects: []string{"gamma"}})
+	if _, _, _, err := h.AddComment(tk.ID, AddCommentInput{Body: "for gamma", Actor: "project:beta/agent", To: []string{"gamma"}}); err != nil {
+		t.Fatal(err)
+	}
+	sent, _, err := h.CreateTicket(CreateTicketInput{Project: "gamma", Kind: "task", Title: "gamma sentinel", Actor: "human"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got int
+	deadline := time.After(5 * time.Second)
+	for done := false; !done; {
+		select {
+		case group := <-gamma:
+			for _, ev := range group {
+				if ev.TicketID == tk.ID && ev.Type == "comment.created" {
+					got++
+				}
+				if ev.TicketID == sent.ID && ev.Type == "ticket.created" {
+					done = true
+				}
+			}
+		case <-deadline:
+			t.Fatal("gamma primary did not reach the sentinel")
+		}
+	}
+	if got != 1 {
+		t.Fatalf("gamma primary received %d copies of the eligible reply, want exactly 1", got)
+	}
+}
+
+// TestSecondaryWatchReplayStaysGaplessWhileConnected proves replay is not suppressed: a resuming
+// primary with a secondary connected still sees the ticket's events in ascending seq order.
+func TestSecondaryWatchReplayStaysGaplessWhileConnected(t *testing.T) {
+	h, tk, _ := newSecondaryHub(t)
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	defer release()
+	replyToAlpha(t, h, tk, "replayed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub, err := h.SubscribeGroups(ctx, primaryFilter(), "", 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Cancel()
+	var last int64
+	found := false
+	for _, ev := range sub.Replay {
+		if ev.Seq <= last {
+			t.Fatalf("replay not ascending: seq %d after %d", ev.Seq, last)
+		}
+		last = ev.Seq
+		found = found || (ev.TicketID == tk.ID && ev.Type == "comment.created")
+	}
+	if !found {
+		t.Fatal("replay withheld the secondary-covered ticket event")
+	}
+}
+
+// TestSecondaryWatchBatchCoalescingPreservesBoundaries publishes composite groups directly: an
+// all-suppressed group is never emitted, and a mixed group keeps only its survivor in one group.
+func TestSecondaryWatchBatchCoalescingPreservesBoundaries(t *testing.T) {
+	h, tk, _ := newSecondaryHub(t)
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub, err := h.SubscribeGroups(ctx, primaryFilter(), "", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Cancel()
+	covered := model.Event{TicketID: tk.ID, Project: "beta", Type: "ticket.updated", Actor: "human", Targets: []string{"alpha"}}
+	survivor := model.Event{TicketID: "BETA-999", Project: "beta", Type: "ticket.updated", Actor: "human", Targets: []string{"alpha"}}
+	h.publish(covered)
+	h.publish(covered, survivor)
+	s, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Kind: "task", Title: "boundary sentinel", Actor: "human"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var groups [][]model.Event
+	deadline := time.After(5 * time.Second)
+	for done := false; !done; {
+		select {
+		case g := <-sub.Live:
+			if len(g) == 0 {
+				t.Fatal("empty group emitted")
+			}
+			groups = append(groups, g)
+			done = g[0].TicketID == s.ID
+		case <-deadline:
+			t.Fatal("timed out waiting for boundary sentinel")
+		}
+	}
+	if len(groups) != 2 {
+		t.Fatalf("groups = %+v, want the all-suppressed group dropped and the mixed group kept", groups)
+	}
+	if len(groups[0]) != 1 || groups[0][0].TicketID != "BETA-999" {
+		t.Fatalf("mixed group = %+v, want only the survivor in its own group", groups[0])
+	}
+}
+
+// TestSecondaryWatchConcurrentConnectionsHoldUntilLast proves a pair with several connections keeps
+// conns > 0 with no timer, a duplicate release decrements once, and only the last release arms.
+func TestSecondaryWatchConcurrentConnectionsHoldUntilLast(t *testing.T) {
+	h, tk, timers := newSecondaryHub(t)
+	const n = 8
+	releases := make([]func(), n)
+	done := make(chan struct{})
+	for i := range n {
+		go func() {
+			releases[i] = h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+			done <- struct{}{}
+		}()
+	}
+	for range n {
+		<-done
+	}
+	k := ticketWatchKey{project: "alpha", ticket: tk.ID}
+	h.tw.mu.Lock()
+	conns := h.tw.entries[k].conns
+	h.tw.mu.Unlock()
+	if conns != n || len(*timers) != 0 {
+		t.Fatalf("conns=%d timers=%d, want %d connections and no timer", conns, len(*timers), n)
+	}
+	for i := range n - 1 {
+		go releases[i]()
+		releases[i]()
+	}
+	releases[n-1]()
+	h.tw.mu.Lock()
+	conns = h.tw.entries[k].conns
+	h.tw.mu.Unlock()
+	if conns != 0 || len(*timers) != 1 {
+		t.Fatalf("after last release conns=%d timers=%d, want 0 and one timer", conns, len(*timers))
+	}
+}
+
+// TestSecondaryWatchNoCrossTicketOrProjectLeak proves a registration for one pair never suppresses
+// another ticket or another owning project.
+func TestSecondaryWatchNoCrossTicketOrProjectLeak(t *testing.T) {
+	h, tk, _ := newSecondaryHub(t)
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	defer release()
+	if h.TicketWatchSuppresses(primaryFilter(), model.Event{TicketID: "BETA-999", Project: "beta", Type: "comment.created"}) {
+		t.Fatal("a different ticket was suppressed")
+	}
+	if h.TicketWatchSuppresses(index.EventFilter{ForProjects: []string{"gamma"}}, model.Event{TicketID: tk.ID, Project: "beta", Type: "comment.created"}) {
+		t.Fatal("a different owning project was suppressed")
 	}
 }
 
@@ -368,4 +641,20 @@ func TestSecondaryWatchZeroGraceBubblesUpImmediately(t *testing.T) {
 	if !found {
 		t.Fatal("zero grace did not bubble up immediately")
 	}
+}
+
+func payloadStrings(p map[string]any, key string) []string {
+	raw, _ := p[key].([]string)
+	if raw != nil {
+		return raw
+	}
+	var out []string
+	if arr, ok := p[key].([]any); ok {
+		for _, v := range arr {
+			if s, ok := v.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }

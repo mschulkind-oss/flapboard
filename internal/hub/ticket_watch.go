@@ -195,21 +195,40 @@ func (h *Hub) cancelTicketWatchGrace(project, ticketID string) {
 
 // TicketWatchSuppresses reports whether a live event should be withheld from f. Only broad
 // project-duty streams are covered: a stream with ticket filters is a secondary, and the opt-in
-// AllEvents routing flag lifts suppression. Every ForProject must have a registered secondary for the
-// event's ticket, so a multi-project primary still receives an event that another watched project makes eligible.
+// AllEvents routing flag lifts suppression. A project with a registered secondary for the event's
+// ticket is covered. When every ForProject is covered the event is suppressed. When only some are
+// covered, the event is suppressed unless a reduced copy of f limited to the uncovered projects still
+// matches ev, so an uncovered watched project that makes ev eligible still receives it once.
 func (h *Hub) TicketWatchSuppresses(f index.EventFilter, ev model.Event) bool {
 	if h == nil || h.tw == nil || f.AllEvents || len(f.ForProjects) == 0 || len(f.Tickets) > 0 || ev.TicketID == "" {
 		return false
 	}
+	var uncovered []string
 	tw := h.tw
 	tw.mu.Lock()
-	defer tw.mu.Unlock()
 	for _, p := range f.ForProjects {
 		if _, ok := tw.entries[ticketWatchKey{project: p, ticket: ev.TicketID}]; !ok {
-			return false
+			uncovered = append(uncovered, p)
 		}
 	}
-	return true
+	tw.mu.Unlock()
+	if len(uncovered) == len(f.ForProjects) {
+		return false
+	}
+	if len(uncovered) == 0 {
+		return true
+	}
+	// tw.mu is released before any index access so the registry never nests index.mu.
+	reduced := f
+	reduced.ForProjects = uncovered
+	if len(f.ForTopics) > 0 {
+		topics, err := h.index.SubscribedTopics(uncovered)
+		if err != nil {
+			return false
+		}
+		reduced.ForTopics = topics
+	}
+	return !reduced.Matches(ev)
 }
 
 // publishTicketBubbleUp publishes one unpersisted attention.pending event when the ticket still has
