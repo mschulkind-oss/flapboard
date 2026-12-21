@@ -61,6 +61,7 @@ var commandRegistry = []commandDoc{
 	{Name: "subscribe", Group: "Client", Summary: "Subscribe your project to a ticket's lifecycle transitions (--on, --list, --remove)", Examples: []string{"flapboard subscribe <ID> --on fulfilled"}},
 	{Name: "unsubscribe", Group: "Client", Summary: "Remove your project's lifecycle subscription to a ticket", Examples: []string{"flapboard unsubscribe <ID>"}},
 	{Name: "policy", Group: "Client", Summary: "Explain effective policy decisions and visible rules ('policy explain|rules')", Examples: []string{"flapboard policy rules"}},
+	{Name: "trust", Group: "Client", Summary: "Change a ticket or comment trust level ('trust set', --reason required) or show its history ('trust history', --json)", Examples: []string{"flapboard trust set <ID> --trust peer --reason 'maintainer confirmed'", "flapboard trust history <ID> --comment c3 --json"}},
 	{Name: "version", Group: "Discovery", Summary: "Print version", Examples: []string{"flapboard version"}},
 	{Name: "docs", Group: "Discovery", Summary: "List every command grouped by task (--output json or --json for agents); 'docs sync' pushes checkout docs", Examples: []string{"flapboard docs", "flapboard docs --output json", "flapboard docs sync --project flapboard"}},
 	{Name: "roadmap", Group: "Client", Summary: "Sync a checkout roadmap ('roadmap sync') or show a project's synced roadmap ('roadmap <project>', --json)", Examples: []string{"flapboard roadmap sync --project flapboard", "flapboard roadmap flapboard --json"}},

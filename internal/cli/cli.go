@@ -150,6 +150,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdSubscribe(rest, true, stdout, stderr)
 	case "policy":
 		err = cmdPolicy(rest, stdout, stderr)
+	case "trust":
+		err = cmdTrust(rest, stdout, stderr)
 	case "version", "--version", "-v":
 		_, _ = fmt.Fprintf(stdout, "flapboard %s\n", Version)
 		return 0
@@ -298,6 +300,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   subscribe  Subscribe your project to a ticket's lifecycle transitions (--on, --list, --remove)
   unsubscribe Remove your project's lifecycle subscription to a ticket
   policy     Explain effective policy decisions and visible rules ('policy explain|rules')
+  trust      Set or review ticket/comment trust with canonical history ('trust set|history')
   version    Print version
   docs       List every command grouped by task (--output json for agents; 'docs sync' pushes checkout docs)
   roadmap    Sync a checkout roadmap ('roadmap sync') or show a project's roadmap ('roadmap <project>')
