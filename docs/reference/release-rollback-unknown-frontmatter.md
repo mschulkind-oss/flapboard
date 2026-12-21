@@ -91,21 +91,36 @@ gate refuses it until they are recorded.
 
 ## Skew evidence
 
-`internal/store/skew_fixture_test.go` builds the historical binaries from `git archive` into temporary
-directories and runs them on a disposable store only:
+`internal/store/skew_fixture_test.go` builds historical binaries from `git archive` into temporary
+directories and runs them only against disposable stores. The frontmatter is raw YAML a newer binary would
+write, with no decoder mock and no feature model.
 
-- `1bb8b61` (`fd1a287^`, the immediate pre-bridge revision) drops the unknown key `future_scalar` on the first
-  comment. It round-trips the typed `watcher_rules` and `terminal_changed_at` fields it already models.
-  Test: `TestPreBridgeWriterDropsUnknownFrontmatter`.
-- `64260b8` (`e36c4b3^`, the model-less predecessor) drops `watcher_rules` and `terminal_changed_at` on the
-  first comment. Test: `TestModelLessWriterDropsFeatureFrontmatter`.
-- The bridge binary, built with `-tags bridge_only`, preserves all three keys with their original values
-  through comment, ack, update, slug rename, move, and merge. Test:
-  `TestBridgeWriterPreservesFeatureFrontmatterAcrossSkew`.
+Pre-bridge boundaries (the rollback targets a deployed operator can reach):
+
+- `68d8961` (`v0.1.0`, the immediately pre-bridge shipped release) drops `watcher_rules`,
+  `terminal_changed_at`, and `future_scalar` on the first ordinary rewrite (`comment`). No release was cut
+  between `v0.1.0` and the bridge. It predates `merge`, so it runs five ordinary rewrites.
+- `64260b8` (`e36c4b3^`, the last pre-feature commit on `main` before unreleased `al-model` landed) drops
+  the same three keys on the first `comment` and runs all six ordinary rewrites.
+
+Both are tested by `TestPreBridgeWriterDropsFeatureFrontmatter`, with subtests
+`last_released_v0.1.0` and `last_pre_feature_main_64260b8`.
+
+Unreleased trunk (secondary evidence, not a shipped boundary):
+
+- `1bb8b61` (`fd1a287^`) sits atop unreleased `al-model` (`e36c4b3`), so it already models
+  `watcher_rules` and `terminal_changed_at` and does not lose them. It still drops the unknown key
+  `future_scalar` on the first `comment`, which `fd1a287` fixes. Test:
+  `TestUnreleasedPostModelParentDropsUnknownFrontmatter`.
+
+The bridge binary, built with `-tags bridge_only`, preserves all three keys with their original values
+through comment, ack, update, slug rename, move, and merge, and exposes no `watch_on`, `unwatch_on`, or
+`all_events` behavior. Test: `TestBridgeWriterPreservesFeatureFrontmatterAcrossSkew`.
 
 ## Rollback rule
 
 - Before either new field has been written to any ticket, a rollback to a pre-bridge binary is safe.
 - After either field is present, **roll back only to the bridge release**. Never run a saved pre-bridge
-  writer: it silently drops unknown frontmatter on rewrite, which destroys `watcher_rules` and
-  `terminal_changed_at`. The skew fixture (`TestPreBridgeWriterDropsUnknownFrontmatter`) reproduces this loss.
+  writer (`v0.1.0` or `64260b8`): it silently drops `watcher_rules`, `terminal_changed_at`, and any other
+  unknown frontmatter on the first rewrite. `TestPreBridgeWriterDropsFeatureFrontmatter` reproduces this
+  loss.

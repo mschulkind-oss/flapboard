@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,14 +16,23 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// preBridgeRef is the immediate pre-bridge revision (fd1a287^). Its typed writer drops any unknown key,
-// so it is the baseline that proves the rollback hazard for frontmatter a newer binary writes.
-const preBridgeRef = "1bb8b61933da6c85584c29bdd109197cbe1b5b3d"
+// preBridgeRef is the last pre-feature revision on main (e36c4b3^), immediately before unreleased al-model
+// landed. Its writer has no model for watcher_rules or terminal_changed_at, so it drops both on the first
+// ordinary rewrite. It supports all six ordinary rewrites, including merge.
+const preBridgeRef = "64260b80b9265e8ccd913488500516e22e70c588"
 
-// modelLessRef predates the lifecycle model fields entirely (e36c4b3^, the last pre-al-model writer). Its
-// writer drops watcher_rules and terminal_changed_at on the first ordinary rewrite; this is the concrete
-// rollback hazard for the feature.
-const modelLessRef = "64260b80b9265e8ccd913488500516e22e70c588"
+// preBridgeReleaseRef is the tagged release v0.1.0, the immediately pre-bridge shipped binary. No release was
+// cut between v0.1.0 and the bridge, so this is the rollback boundary a deployed operator can reach. It
+// predates merge, so only its five other ordinary rewrites run.
+const preBridgeReleaseRef = "68d89614c20c9597705523860bb8b4844f33c617"
+
+// unreleasedPostModelRef is fd1a287^, an unreleased trunk parent sitting atop unreleased al-model (e36c4b3).
+// It already models watcher_rules and terminal_changed_at, yet still drops unknown frontmatter such as
+// future_scalar until fd1a287 lands. It is never shipped, so it is secondary evidence only.
+const unreleasedPostModelRef = "1bb8b61933da6c85584c29bdd109197cbe1b5b3d"
+
+// featureKeys are the keys a feature binary writes: two modeled fields and one unknown stand-in.
+var featureKeys = []string{"watcher_rules", "terminal_changed_at", "future_scalar"}
 
 // skewFrontmatter is the frontmatter a feature binary would write. It is raw YAML so the fixture does
 // not depend on any model type. future_scalar stands in for a key no shipped binary models.
@@ -184,7 +192,9 @@ type skewStep struct {
 // runSkewRewrites files a ticket, injects feature frontmatter as a newer writer would, then runs each
 // ordinary rewrite path (comment, ack, update, slug rename, move, merge) with bin. After every step it
 // reads ticket.md from disk and calls check with the step name and parsed frontmatter.
-func runSkewRewrites(t *testing.T, bin, dir string, check func(step string, fm map[string]any, raw []byte)) {
+//
+// withMerge false skips the file-merge-source and merge steps, for binaries that predate merge.
+func runSkewRewrites(t *testing.T, bin, dir string, withMerge bool, check func(step string, fm map[string]any, raw []byte)) {
 	t.Helper()
 	stop := skewHub(t, bin, dir, true)
 	skewRun(t, bin, dir, "adopt", "tillr")
@@ -202,6 +212,15 @@ func runSkewRewrites(t *testing.T, bin, dir string, check func(step string, fm m
 	if err := os.WriteFile(ticket, []byte(string(raw)[:cut]+skewFrontmatter+string(raw)[cut:]), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	injected, err := os.ReadFile(ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range featureKeys {
+		if _, ok := frontmatterValues(t, injected)[k]; !ok {
+			t.Fatalf("injected ticket.md lacks %s before any rewrite:\n%s", k, injected)
+		}
+	}
 
 	stop = skewHub(t, bin, dir, false)
 	defer stop()
@@ -215,6 +234,9 @@ func runSkewRewrites(t *testing.T, bin, dir string, check func(step string, fm m
 		{"merge", []string{"merge", "OTHER-2", "--into", "OTHER-1"}, "OTHER-1"},
 	}
 	for _, s := range steps {
+		if !withMerge && (s.name == "file merge source" || s.name == "merge") {
+			continue
+		}
 		if s.id == "" {
 			skewRun(t, bin, dir, s.args...)
 			continue
@@ -228,44 +250,77 @@ func runSkewRewrites(t *testing.T, bin, dir string, check func(step string, fm m
 	}
 }
 
-// TestPreBridgeWriterDropsUnknownFrontmatter runs the immediate pre-bridge binary against a disposable
-// store and proves the concrete loss that makes rollback past the bridge unsafe: an unknown key that a
-// newer binary wrote is gone after the first ordinary rewrite.
-func TestPreBridgeWriterDropsUnknownFrontmatter(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds and runs the pre-bridge binary")
-	}
-	bin := buildSkewBinary(t, preBridgeRef)
-	var dropped bool
-	runSkewRewrites(t, bin, t.TempDir(), func(step string, fm map[string]any, raw []byte) {
-		if _, ok := fm["future_scalar"]; !ok && !dropped {
-			dropped = true
-			t.Logf("pre-bridge writer dropped future_scalar at step %q", step)
-		}
-	})
-	if !dropped {
-		t.Fatal("pre-bridge writer kept future_scalar through every rewrite; the rollback hazard is gone, revisit the release gate")
-	}
-}
-
-// TestModelLessWriterDropsFeatureFrontmatter runs the pre-model writer (64260b8) and proves the feature
-// fields themselves are lost on rewrite, which is why rolling back past the bridge is unsafe.
-func TestModelLessWriterDropsFeatureFrontmatter(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds and runs the model-less binary")
-	}
-	bin := buildSkewBinary(t, modelLessRef)
-	var lost []string
-	runSkewRewrites(t, bin, t.TempDir(), func(step string, fm map[string]any, raw []byte) {
-		for _, k := range []string{"watcher_rules", "terminal_changed_at"} {
-			if _, ok := fm[k]; !ok && !slices.Contains(lost, k) {
-				lost = append(lost, k)
-				t.Logf("model-less writer dropped %s at step %q", k, step)
+// runPreBridgeDropCase runs the pre-bridge binary built from ref against a disposable store and proves that
+// every feature key is dropped by the first ordinary rewrite (comment) and stays absent through every later
+// rewrite. The binary is real (git archive build) and the frontmatter is raw YAML, with no decoder mock.
+func runPreBridgeDropCase(t *testing.T, ref string, withMerge bool) {
+	t.Helper()
+	bin := buildSkewBinary(t, ref)
+	firstSeen := map[string]string{} // key -> step where it was first absent
+	runSkewRewrites(t, bin, t.TempDir(), withMerge, func(step string, fm map[string]any, raw []byte) {
+		for _, k := range featureKeys {
+			_, present := fm[k]
+			if !present {
+				if _, seen := firstSeen[k]; !seen {
+					firstSeen[k] = step
+					t.Logf("pre-bridge writer %s dropped %s at step %q", ref, k, step)
+				}
+				continue
+			}
+			if _, gone := firstSeen[k]; gone {
+				t.Fatalf("%s reappeared at %q after being dropped at %q; raw:\n%s", k, step, firstSeen[k], raw)
 			}
 		}
 	})
-	if len(lost) != 2 {
-		t.Fatalf("model-less writer kept feature fields %v; revisit the release gate", lost)
+	for _, k := range featureKeys {
+		step, ok := firstSeen[k]
+		if !ok {
+			t.Fatalf("pre-bridge writer %s kept %s through every rewrite; the rollback hazard is gone, revisit the release gate", ref, k)
+		}
+		if step != "comment" {
+			t.Fatalf("pre-bridge writer %s dropped %s at %q, want the first ordinary rewrite (comment)", ref, k, step)
+		}
+	}
+}
+
+// TestPreBridgeWriterDropsFeatureFrontmatter proves the concrete loss that makes rollback past the bridge
+// unsafe. Both pre-bridge boundaries drop watcher_rules, terminal_changed_at, and future_scalar on comment:
+// the last pre-feature main revision (all six rewrites) and the immediately pre-bridge shipped release
+// v0.1.0 (five rewrites, since merge postdates it).
+func TestPreBridgeWriterDropsFeatureFrontmatter(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs pre-bridge binaries")
+	}
+	t.Run("last_pre_feature_main_64260b8", func(t *testing.T) {
+		runPreBridgeDropCase(t, preBridgeRef, true)
+	})
+	t.Run("last_released_v0.1.0", func(t *testing.T) {
+		runPreBridgeDropCase(t, preBridgeReleaseRef, false)
+	})
+}
+
+// TestUnreleasedPostModelParentDropsUnknownFrontmatter is secondary evidence on the unreleased fd1a287^ trunk
+// parent (1bb8b61). That commit already models watcher_rules and terminal_changed_at, inherited from
+// unreleased al-model (e36c4b3) ahead of al-bridge, so it is not a loss of those fields. It still drops
+// the unknown key future_scalar on the first comment, which is the defect fd1a287 fixes. It is not a
+// shipped rollback boundary; v0.1.0 and 64260b8 are the pre-bridge boundaries.
+func TestUnreleasedPostModelParentDropsUnknownFrontmatter(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs the unreleased post-model binary")
+	}
+	bin := buildSkewBinary(t, unreleasedPostModelRef)
+	var dropped bool
+	runSkewRewrites(t, bin, t.TempDir(), true, func(step string, fm map[string]any, raw []byte) {
+		if _, ok := fm["future_scalar"]; !ok && !dropped {
+			dropped = true
+			if step != "comment" {
+				t.Fatalf("1bb8b61 dropped future_scalar at %q, want comment", step)
+			}
+			t.Logf("unreleased post-model parent dropped future_scalar at step %q", step)
+		}
+	})
+	if !dropped {
+		t.Fatal("unreleased post-model parent kept future_scalar through every rewrite; fd1a287 may already be in this ref, revisit the pin")
 	}
 }
 
@@ -303,7 +358,7 @@ func TestBridgeWriterPreservesFeatureFrontmatterAcrossSkew(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	runSkewRewrites(t, bin, dir, func(step string, fm map[string]any, raw []byte) {
+	runSkewRewrites(t, bin, dir, true, func(step string, fm map[string]any, raw []byte) {
 		for k, v := range want {
 			if !reflect.DeepEqual(fm[k], v) {
 				t.Fatalf("bridge rewrite at %q changed %s: got %#v, want %#v\n%s", step, k, fm[k], v, raw)
