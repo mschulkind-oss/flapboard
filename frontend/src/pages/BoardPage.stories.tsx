@@ -1,18 +1,13 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
-import { MemoryRouter } from 'react-router-dom'
 import { BoardContent } from './BoardPage'
 import { BOARD_VIEW, BOARD_VIEW_EMPTY, BOARD_VIEW_FRESH } from './boardFixtures'
+import { FLEET_BOARD_VIEW, FLEET_SIDEBAR_UNAVAILABLE } from './fleetStoryFixtures'
+import { withAppShell } from './storyShell'
 
 const meta: Meta<typeof BoardContent> = {
   title: 'Pages/Concourse board',
   component: BoardContent,
-  decorators: [
-    (Story) => (
-      <MemoryRouter>
-        <Story />
-      </MemoryRouter>
-    ),
-  ],
+  decorators: [withAppShell()],
   args: {
     live: 'LIVE',
     filters: {
@@ -89,4 +84,36 @@ export const Dark: Story = {
 
 export const Light: Story = {
   globals: { theme: 'light' },
+}
+
+/** Full shell with fleet-scale fixtures: 12+ station lines, 17 dispatch rows, 12 waiting projects. */
+export const FullShellFleet: Story = {
+  args: { view: FLEET_BOARD_VIEW },
+}
+export const Desktop1280: Story = {
+  args: { view: FLEET_BOARD_VIEW },
+  parameters: { viewport: { defaultViewport: 'desktop1280' } },
+}
+export const Mobile390: Story = {
+  args: { view: FLEET_BOARD_VIEW },
+  parameters: { viewport: { defaultViewport: 'mobile390' } },
+}
+export const FullShellReadOnly: Story = {
+  args: { view: { ...FLEET_BOARD_VIEW, ReadOnly: true } },
+}
+export const FullShellEmpty: Story = {
+  args: { view: { ...BOARD_VIEW_EMPTY, Sidebar: undefined }, live: 'RECONNECTING' },
+}
+/** Every count unavailable: the rail shows lines without numbers, and the board says so. */
+export const FullShellUnavailable: Story = {
+  args: {
+    view: {
+      ...FLEET_BOARD_VIEW,
+      FlowUnavailable: true,
+      ExternalSummaryUnavailable: true,
+      RecentlyClearedUnavailable: true,
+      CommentCountsUnavailable: true,
+    },
+  },
+  parameters: { fullShell: { sidebar: FLEET_SIDEBAR_UNAVAILABLE } },
 }

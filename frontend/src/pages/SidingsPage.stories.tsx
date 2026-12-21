@@ -1,18 +1,13 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
-import { MemoryRouter } from 'react-router-dom'
 import { SidingsContent, type SidingsWireView } from './SidingsPage'
 import { SIDINGS_VIEW, SIDINGS_VIEW_EMPTY } from './boardFixtures'
+import { FLEET_SIDEBAR_UNAVAILABLE, FLEET_SIDINGS_VIEW } from './fleetStoryFixtures'
+import { withAppShell } from './storyShell'
 
 const meta: Meta<typeof SidingsContent> = {
   title: 'Pages/Sidings',
   component: SidingsContent,
-  decorators: [
-    (Story) => (
-      <MemoryRouter>
-        <Story />
-      </MemoryRouter>
-    ),
-  ],
+  decorators: [withAppShell()],
   args: {
     live: 'LIVE',
     filters: { q: '', source: '', status: '' },
@@ -92,5 +87,26 @@ export const Light: Story = {
 }
 
 export const Mobile390: Story = {
-  globals: { viewport: 'mobile390' },
+  parameters: { viewport: { defaultViewport: 'mobile390' } },
+}
+
+/** Full shell with fleet fixtures: 5 sidings (2 missing a repo), 7 queue rows, station rail. */
+export const FullShellFleet: Story = { args: { view: FLEET_SIDINGS_VIEW } }
+export const Desktop1280: Story = {
+  args: { view: FLEET_SIDINGS_VIEW },
+  parameters: { viewport: { defaultViewport: 'desktop1280' } },
+}
+export const FullShellReadOnly: Story = {
+  args: { view: { ...FLEET_SIDINGS_VIEW, ReadOnly: true } },
+}
+export const FullShellUnavailable: Story = {
+  args: {
+    view: {
+      ...FLEET_SIDINGS_VIEW,
+      SourcesUnavailable: true,
+      SummaryUnavailable: true,
+      CommentCountsUnavailable: true,
+    },
+  },
+  parameters: { fullShell: { sidebar: FLEET_SIDEBAR_UNAVAILABLE } },
 }

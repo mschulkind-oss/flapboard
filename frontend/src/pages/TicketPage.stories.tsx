@@ -30,6 +30,7 @@ import {
   shellReadOnlyView,
   shellUnavailableView,
 } from './ticketFixtures'
+import { FLEET_SIDEBAR_UNAVAILABLE, FLEET_TICKET_VIEW } from './fleetStoryFixtures'
 
 const meta = {
   title: 'Pages/Ticket',
@@ -173,4 +174,61 @@ export const Desktop1280LongBodyLight: StoryObj<typeof TicketState> = {
 export const Mobile390LongBody: StoryObj<typeof TicketState> = {
   render: () => <TicketState id="FLAP-14" load={{ state: 'ready', view: longPanelsView }} />,
   parameters: { viewport: { defaultViewport: 'mobile390' } },
+}
+
+/**
+ * Full shell with fleet fixtures: 12+ station lines, long body, dependency edges, threaded comments.
+ * TicketState mounts its own AppShell with the view's sidebar, so it needs no shell decorator.
+ */
+export const FullShellFleet: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState id="FLAP-101" load={{ state: 'ready', view: FLEET_TICKET_VIEW }} live="LIVE" />
+  ),
+}
+export const FullShellDark: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState
+      id="FLAP-101"
+      load={{ state: 'ready', view: FLEET_TICKET_VIEW }}
+      live="LIVE"
+      initialTheme="dark"
+    />
+  ),
+}
+export const FullShellLight: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState
+      id="FLAP-101"
+      load={{ state: 'ready', view: FLEET_TICKET_VIEW }}
+      live="LIVE"
+      initialTheme="light"
+    />
+  ),
+}
+export const FullShellDesktop1280: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState id="FLAP-101" load={{ state: 'ready', view: FLEET_TICKET_VIEW }} live="LIVE" />
+  ),
+  parameters: { viewport: { defaultViewport: 'desktop1280' } },
+}
+export const FullShellMobile390: StoryObj<typeof TicketState> = {
+  render: () => <TicketState id="FLAP-101" load={{ state: 'ready', view: FLEET_TICKET_VIEW }} />,
+  parameters: { viewport: { defaultViewport: 'mobile390' } },
+}
+export const FullShellUnavailable: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState
+      id="FLAP-101"
+      load={{ state: 'ready', view: { ...FLEET_TICKET_VIEW, Sidebar: FLEET_SIDEBAR_UNAVAILABLE } }}
+    />
+  ),
+}
+export const FullShellReadOnly: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState
+      id="FLAP-101"
+      load={{ state: 'ready', view: { ...FLEET_TICKET_VIEW, ReadOnly: true } }}
+      live="LIVE"
+    />
+  ),
 }
