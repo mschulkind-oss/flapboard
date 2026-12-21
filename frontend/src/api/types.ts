@@ -41,6 +41,8 @@ export interface Sparkline {
   LinePath: string
   AreaPath: string
   Peak: number
+  Width?: number
+  Height?: number
   HasAny: boolean
   PointsJSON?: string
 }
@@ -94,13 +96,24 @@ export interface ExternalSummary {
   total_count: number
 }
 
+export interface ActiveSurveyStripItem {
+  Ticket: TicketView
+  DisplayID: string
+  Progress: import('../pages/uiTypes').SurveyProgressView
+  IsSponsor?: boolean
+  TargetState?: string
+  TargetStateClass?: string
+}
+
 export interface BoardView {
   /** The shell sidebar counts; the board publishes them so the rail stays live on this route. */
   Sidebar?: import('../pages/uiTypes').SidebarData | null
   FlowUnavailable: boolean
   ExternalSummaryUnavailable: boolean
+  ActiveSurveysUnavailable?: boolean
   CommentCountsUnavailable: boolean
   RecentlyClearedUnavailable: boolean
+  SelectedDetail?: import('../pages/uiTypes').ProjectNavItem | null
   Flow: FlowOverview
   Projects: string[] | null
   Statuses: string[] | null
@@ -108,13 +121,20 @@ export interface BoardView {
   SelectedProj: string
   SelectedStatus: string
   SelectedKind: string
+  SelectedPriority?: string
+  SelectedSeverity?: string
+  SelectedTopic?: string
+  SelectedLabel?: string
+  SelectedWindow?: string
   Query: string
+  ActiveSurveys?: ActiveSurveyStripItem[] | null
   Tickets: BoardRow[] | null
   RecentlyCleared: BoardRow[] | null
   TickerTickets: BoardRow[] | null
   /** Single-project outgoing dispatches: tickets filed by the selected project into other lines. */
   FiledByTickets: BoardRow[] | null
   FiledByCount: number
+  DevMode?: boolean
   ReadOnly: boolean
   TotalCount: number
   ExternalSummary: ExternalSummary

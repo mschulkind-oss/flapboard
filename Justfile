@@ -35,7 +35,17 @@ build: web-sync build-bin
 
 # Build ./flapboard after ensuring the web bundle exists (reuses an existing bundle).
 build-bin: web-ensure
-    go build -trimpath -o flapboard ./cmd/flapboard
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pkg="github.com/mschulkind-oss/flapboard/internal/buildinfo"
+    ver="${FLAPBOARD_BUILD_VERSION:-$(git describe --tags --exact-match 2>/dev/null || echo dev)}"
+    sha="${FLAPBOARD_BUILD_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}"
+    dirty="false"
+    if [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then dirty="true"; fi
+    btime="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    go build -trimpath \
+        -ldflags "-X ${pkg}.version=${ver} -X ${pkg}.commit=${sha} -X ${pkg}.dirty=${dirty} -X ${pkg}.buildTime=${btime}" \
+        -o flapboard ./cmd/flapboard
 
 # Storybook workbench (frontend/.storybook lands in fe-2).
 storybook:
@@ -73,8 +83,16 @@ install name="flapboard": web-sync
         gobin="$(go env GOPATH)/bin"
     fi
     mkdir -p "$gobin"
-    go build -trimpath -o "$gobin/{{name}}" ./cmd/flapboard
-    echo "Installed $gobin/{{name}}"
+    pkg="github.com/mschulkind-oss/flapboard/internal/buildinfo"
+    ver="${FLAPBOARD_BUILD_VERSION:-$(git describe --tags --exact-match 2>/dev/null || echo dev)}"
+    sha="${FLAPBOARD_BUILD_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}"
+    dirty="false"
+    if [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then dirty="true"; fi
+    btime="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    go build -trimpath \
+        -ldflags "-X ${pkg}.version=${ver} -X ${pkg}.commit=${sha} -X ${pkg}.dirty=${dirty} -X ${pkg}.buildTime=${btime}" \
+        -o "$gobin/{{name}}" ./cmd/flapboard
+    echo "Installed $gobin/{{name}} (${ver} ${sha}${dirty:+ dirty=${dirty}})"
 
 # Install the host binary, initialize config if missing, and install/restart the user systemd service.
 deploy name="flapboard": (install name)
@@ -121,6 +139,24 @@ deploy name="flapboard": (install name)
         if [ "$health_ok" -ne 1 ]; then
             echo "✗ {{name}}.service failed /v1/health verification at $health_url (last response: ${last_health:-none})" >&2
             systemctl --user status "{{name}}.service" --no-pager -n 15 >&2 || true
+            exit 1
+        fi
+        expected_sha="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        live_sha=""
+        if command -v jq >/dev/null 2>&1; then
+            live_sha="$(printf '%s' "$last_health" | jq -r '.commit // empty' 2>/dev/null || true)"
+            live_ver="$(printf '%s' "$last_health" | jq -r '.version // "dev"' 2>/dev/null || true)"
+            live_time="$(printf '%s' "$last_health" | jq -r '.build_time // ""' 2>/dev/null || true)"
+            live_bundle="$(printf '%s' "$last_health" | jq -r '.web_bundle // ""' 2>/dev/null || true)"
+        else
+            live_sha="$(printf '%s' "$last_health" | sed -n 's/.*"commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+            live_ver="$(printf '%s' "$last_health" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+            live_time="$(printf '%s' "$last_health" | sed -n 's/.*"build_time"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+            live_bundle="$(printf '%s' "$last_health" | sed -n 's/.*"web_bundle"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+        fi
+        echo "Live /v1/health: version=${live_ver:-dev} commit=${live_sha:-missing} build_time=${live_time:-unknown} web_bundle=${live_bundle:-none}"
+        if [ "$expected_sha" != "unknown" ] && [ "$live_sha" != "$expected_sha" ]; then
+            echo "✗ {{name}}.service commit mismatch: live=${live_sha:-missing} expected=${expected_sha}" >&2
             exit 1
         fi
         echo "Deployed and restarted {{name}}.service ($health_url)"
@@ -226,7 +262,15 @@ e2e *args: web-sync
     #!/usr/bin/env bash
     set -euo pipefail
     if [ ! -x node_modules/.bin/playwright ]; then npm ci; fi
-    CGO_ENABLED=0 go build -trimpath -o flapboard ./cmd/flapboard
+    pkg="github.com/mschulkind-oss/flapboard/internal/buildinfo"
+    ver="${FLAPBOARD_BUILD_VERSION:-$(git describe --tags --exact-match 2>/dev/null || echo dev)}"
+    sha="${FLAPBOARD_BUILD_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}"
+    dirty="false"
+    if [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then dirty="true"; fi
+    btime="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    CGO_ENABLED=0 go build -trimpath \
+        -ldflags "-X ${pkg}.version=${ver} -X ${pkg}.commit=${sha} -X ${pkg}.dirty=${dirty} -X ${pkg}.buildTime=${btime}" \
+        -o flapboard ./cmd/flapboard
     ver="$(node -p 'require("./node_modules/@playwright/test/package.json").version')"
     userns_flags=()
     if [ "$(id -u)" -ne 0 ]; then

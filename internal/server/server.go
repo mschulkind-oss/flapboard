@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mschulkind-oss/flapboard/internal/buildinfo"
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
@@ -1021,33 +1022,32 @@ func (s *Server) requireActor(w http.ResponseWriter, r *http.Request) (string, b
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	p, bound := s.apiReadContext(r)
 	log, err := s.projectedEventLog(p, bound, true)
+	bi := buildinfo.Current()
+	payload := func(epoch string, headSeq int64) map[string]any {
+		return map[string]any{
+			"status":     "ok",
+			"epoch":      epoch,
+			"head_seq":   headSeq,
+			"store_mode": "local",
+			"version":    bi.Version,
+			"commit":     bi.Commit,
+			"dirty":      bi.Dirty,
+			"build_time": bi.BuildTime,
+			"web_bundle": bi.WebBundleHash,
+		}
+	}
 	switch {
 	case log.LoadErr:
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":     "ok",
-			"epoch":      failClosedEpoch,
-			"head_seq":   int64(0),
-			"store_mode": "local",
-		})
+		writeJSON(w, http.StatusOK, payload(failClosedEpoch, 0))
 	case !log.NotProjected:
 		epoch, headSeq := log.Epoch, log.VisibleHead
 		if err != nil {
 			epoch, headSeq = log.BaseEpoch, 0
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":     "ok",
-			"epoch":      epoch,
-			"head_seq":   headSeq,
-			"store_mode": "local",
-		})
+		writeJSON(w, http.StatusOK, payload(epoch, headSeq))
 	default:
 		headSeq, _ := s.hub.HeadSeq()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":     "ok",
-			"epoch":      s.hub.Epoch(),
-			"head_seq":   headSeq,
-			"store_mode": "local",
-		})
+		writeJSON(w, http.StatusOK, payload(s.hub.Epoch(), headSeq))
 	}
 }
 
@@ -5068,6 +5068,8 @@ func (s *Server) buildUnifiedSidebarFor(r *http.Request, selected string, gate *
 	}
 	sb.ExternalSummary = ext
 	sb.ExternalUnavailable = extErr != nil
+	bi := buildinfo.Current()
+	sb.Build = &bi
 	s.applyHumanAuthSidebar(&sb, r)
 	return sb, bySlug
 }

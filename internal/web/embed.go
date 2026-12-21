@@ -23,6 +23,7 @@ import (
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
 
+	"github.com/mschulkind-oss/flapboard/internal/buildinfo"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 )
@@ -90,6 +91,8 @@ type SidebarData struct {
 	// ExternalSummary is the visible-project external (sidings) summary; ExternalUnavailable marks a failed read.
 	ExternalSummary     model.ExternalSummary
 	ExternalUnavailable bool
+	// Build identifies the running hub binary and embedded web bundle.
+	Build *buildinfo.Info `json:"Build,omitempty"`
 }
 
 // PartitionSidebarProjects keeps small project lists flat and collapses larger lists into

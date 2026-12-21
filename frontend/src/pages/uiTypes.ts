@@ -239,14 +239,33 @@ export interface FeedbackView {
   ReadOnly: boolean
 }
 
+/** Build identity reported by the running hub (`internal/buildinfo.Info`). */
+export interface BuildInfo {
+  version: string
+  commit: string
+  dirty?: boolean
+  build_time?: string
+  web_bundle?: string
+}
+
 /** One project line in the sidebar (web.ProjectNavItem; counts are filed-for and filed-by). */
 export interface ProjectNavItem {
   Slug: string
   DisplayName?: string
+  Description?: string
+  Repo?: string
+  RepoURL?: string
+  VantageURL?: string
+  Keywords?: string[] | null
+  MetaPairs?: Array<{ Key: string; Value: string }> | null
   OpenCount: number
   TotalCount: number
   OutgoingOpenCount?: number
   OutgoingTotalCount?: number
+  FeedbackStyle?: string
+  FeedbackStyleLabel?: string
+  FeedbackStyleDesc?: string
+  IsInbox?: boolean
 }
 
 /**
@@ -261,6 +280,7 @@ export interface SidebarData {
   AllOpenCount?: number
   AllTotalCount?: number
   OpenUnavailable?: boolean
+  OutgoingUnavailable?: boolean
   ActiveSurveyCount?: number
   ActiveSurveyUnavailable?: boolean
   OutboxCount?: number
@@ -274,4 +294,7 @@ export interface SidebarData {
   VantageActive?: boolean
   HumanAuthenticated?: boolean
   HumanAuthOrigin?: string
+  ExternalSummary?: { source_count: number; open_count: number; total_count: number }
+  ExternalUnavailable?: boolean
+  Build?: BuildInfo | null
 }
