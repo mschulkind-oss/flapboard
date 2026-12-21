@@ -212,3 +212,15 @@ func (s *MarkdownStore) UpdateTicketChecked(id string, mutate func(g *Dependency
 	}
 	return s.updateTicketLocked(id, func(t *model.Ticket) error { return mutate(g, t) })
 }
+
+// UpdateTicketCheckedBoard is UpdateTicketChecked whose mutate also receives the ticket's effective
+// board type, resolved under the store lock. It may return ErrNoWrite to skip the write.
+func (s *MarkdownStore) UpdateTicketCheckedBoard(id string, mutate func(g *DependencyGraph, t *model.Ticket, boardType string) error) (model.Ticket, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, err := s.loadDependencyGraphLocked()
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	return s.updateTicketBoardLocked(id, func(t *model.Ticket, bt string) error { return mutate(g, t, bt) })
+}

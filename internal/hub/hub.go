@@ -202,6 +202,8 @@ type CreateTicketInput struct {
 	FollowUpOf      string   // optional parent survey ID
 	Draft           bool     // when true, suppress attention and hide from Active surveys
 	DependsOn       []string // canonical or slugged blocker ticket IDs
+	WatchOn         []string // states the filing actor subscribes to (rule state)
+	UnwatchOn       []string // states the filing actor unsubscribes from (rule state)
 	Context         map[string]string
 	Actor           string
 	IdempotencyKey  string
@@ -224,6 +226,8 @@ type UpdateTicketInput struct {
 	RemoveTopics          []string
 	AddWatchers           []string
 	RemoveWatchers        []string
+	WatchOn               []string // states the actor subscribes to (rule state); never edits watchers
+	UnwatchOn             []string // states the actor unsubscribes from (rule state)
 	AddDependsOn          []string
 	RemoveDependsOn       []string
 	Principal             string // recording principal ID, never taken from Actor
@@ -735,7 +739,11 @@ func (h *Hub) createTicket(in CreateTicketInput, req *model.HumanRequest) (model
 		Context:          in.Context,
 		Request:          req,
 	}
-	created, err := h.createWithDependencies(tmpl, strings.TrimSpace(in.Principal), in.Actor, addItems)
+	prepare := func(boardType string, t *model.Ticket) error {
+		_, err := applyWatchOnRules(t, boardType, in.Actor, in.WatchOn, in.UnwatchOn)
+		return err
+	}
+	created, err := h.createWithDependencies(tmpl, prepare, strings.TrimSpace(in.Principal), in.Actor, addItems)
 	if err != nil {
 		return model.Ticket{}, false, err
 	}
@@ -1004,8 +1012,18 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 	oldStatus := existing.Status
 	oldReq := existing.Request
 	oldDraft := existing.Draft
+	// ruleOnly is a request whose only effect is subscription state; an unchanged one writes nothing.
+	ruleOnly := (len(in.WatchOn) > 0 || len(in.UnwatchOn) > 0) &&
+		in.Status == nil && in.Priority == nil && in.Severity == nil && in.Title == nil &&
+		in.Slug == nil && in.Body == nil && in.Draft == nil && in.FollowUpOf == nil &&
+		!in.Reping && len(in.RepingTargets) == 0 &&
+		len(in.AddLabels) == 0 && len(in.RemoveLabels) == 0 &&
+		len(in.AddTopics) == 0 && len(in.RemoveTopics) == 0 &&
+		len(in.AddExcludedTargets) == 0 && len(in.RemoveExcludedTargets) == 0 &&
+		len(in.AddDependsOn) == 0 && len(in.RemoveDependsOn) == 0 &&
+		len(in.AddWatchers) == 0 && len(in.RemoveWatchers) == 0
 
-	mutate := func(t *model.Ticket) error {
+	mutate := func(t *model.Ticket, boardType string) error {
 		if in.Status != nil {
 			if *in.Status == "resolved" && t.Request != nil && !model.RequestFulfilled(t.Request.Type, t.Request.LatestOutcome) {
 				if t.Request.LatestOutcome == "" {
@@ -1084,6 +1102,13 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 			}
 			t.Watchers = filtered
 		}
+		ruleChanged, err := applyWatchOnRules(t, boardType, in.Actor, in.WatchOn, in.UnwatchOn)
+		if err != nil {
+			return err
+		}
+		if ruleOnly && !ruleChanged {
+			return store.ErrNoWrite
+		}
 		if in.Draft != nil {
 			t.Draft = *in.Draft
 		}
@@ -1121,8 +1146,8 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 	}
 	var updated model.Ticket
 	if len(addTokens) == 0 && len(removeTokens) == 0 {
-		updated, err = h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
-			if merr := mutate(t); merr != nil {
+		updated, err = h.store.UpdateTicketBoard(existing.ID, func(t *model.Ticket, boardType string) error {
+			if merr := mutate(t, boardType); merr != nil {
 				return merr
 			}
 			t.DependencyDeclarations = model.PruneDependencyDeclarations(t.DependsOn, t.DependencyDeclarations)
@@ -1130,12 +1155,16 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 		})
 	} else {
 		principal := strings.TrimSpace(in.Principal)
-		updated, err = h.store.UpdateTicketChecked(existing.ID, func(g *store.DependencyGraph, t *model.Ticket) error {
-			if merr := mutate(t); merr != nil {
+		updated, err = h.store.UpdateTicketCheckedBoard(existing.ID, func(g *store.DependencyGraph, t *model.Ticket, boardType string) error {
+			if merr := mutate(t, boardType); merr != nil {
 				return merr
 			}
 			return applyDependencyEdits(g, t, addItems, removeTokens, principal, in.Actor)
 		})
+	}
+	if errors.Is(err, store.ErrNoWrite) {
+		// A rule-only request that changes no subscription: nothing is written and no event is emitted.
+		return updated, nil
 	}
 	if err != nil {
 		return model.Ticket{}, err
@@ -1148,6 +1177,8 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 		in.Slug == nil &&
 		in.Body == nil &&
 		in.Draft == nil &&
+		len(in.WatchOn) == 0 &&
+		len(in.UnwatchOn) == 0 &&
 		in.FollowUpOf == nil &&
 		!in.Reping &&
 		len(in.RepingTargets) == 0 &&
@@ -1353,11 +1384,11 @@ func splitDependencyTokens(raw []string) []string {
 
 // createWithDependencies creates a ticket. Ordinary creates (no items) never build the graph;
 // otherwise the links are checked under the store lock before anything is written.
-func (h *Hub) createWithDependencies(tmpl model.Ticket, principal, actor string, items []preparedDependency) (model.Ticket, error) {
+func (h *Hub) createWithDependencies(tmpl model.Ticket, prepare func(boardType string, t *model.Ticket) error, principal, actor string, items []preparedDependency) (model.Ticket, error) {
 	if len(items) == 0 {
-		return h.store.CreateTicket(tmpl)
+		return h.store.CreateTicketPrepared(tmpl, prepare, nil)
 	}
-	return h.store.CreateTicketChecked(tmpl, func(g *store.DependencyGraph, t *model.Ticket) error {
+	return h.store.CreateTicketPrepared(tmpl, prepare, func(g *store.DependencyGraph, t *model.Ticket) error {
 		for _, item := range items {
 			targetID, status, _ := g.Resolve(item.lookup)
 			if status != model.ResolutionResolved {

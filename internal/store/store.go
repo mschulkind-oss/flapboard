@@ -382,7 +382,7 @@ func (s *MarkdownStore) CreateTicket(t model.Ticket) (model.Ticket, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.createTicketLocked(t, false, nil)
+	return s.createTicketLocked(t, false, nil, nil)
 }
 
 // CreateTicketChecked is CreateTicket with a TG-D9 dependency check. It always loads the locked
@@ -395,7 +395,23 @@ func (s *MarkdownStore) CreateTicketChecked(t model.Ticket, check func(g *Depend
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.createTicketLocked(t, true, check)
+	return s.createTicketLocked(t, true, check, nil)
+}
+
+// ErrNoWrite is returned by a board-aware mutation that found nothing to change. The ticket is
+// not rewritten and no index or event work should follow.
+var ErrNoWrite = errors.New("store: mutation requires no canonical write")
+
+// CreateTicketPrepared is CreateTicketChecked whose prepare runs under s.mu after the effective
+// board type is resolved and before any canonical write. A prepare error writes nothing.
+func (s *MarkdownStore) CreateTicketPrepared(t model.Ticket, prepare func(boardType string, t *model.Ticket) error, check func(g *DependencyGraph, t *model.Ticket) error) (model.Ticket, error) {
+	t, err := normalizeCreateTicket(t)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.createTicketLocked(t, check != nil, check, prepare)
 }
 
 func normalizeCreateTicket(t model.Ticket) (model.Ticket, error) {
@@ -412,9 +428,17 @@ func normalizeCreateTicket(t model.Ticket) (model.Ticket, error) {
 }
 
 // createTicketLocked requires s.mu. Only a checked create builds the dependency graph.
-func (s *MarkdownStore) createTicketLocked(t model.Ticket, checked bool, check func(g *DependencyGraph, t *model.Ticket) error) (model.Ticket, error) {
+func (s *MarkdownStore) createTicketLocked(t model.Ticket, checked bool, check func(g *DependencyGraph, t *model.Ticket) error, prepare func(boardType string, t *model.Ticket) error) (model.Ticket, error) {
 	proj, err := s.getProjectLocked(t.Project)
 	if err != nil {
+		return model.Ticket{}, err
+	}
+	if prepare != nil {
+		if err := prepare(proj.EffectiveType(), &t); err != nil {
+			return model.Ticket{}, err
+		}
+	}
+	if err := normalizeTicketWatchRules(proj.EffectiveType(), &t); err != nil {
 		return model.Ticket{}, err
 	}
 
@@ -601,7 +625,22 @@ func (s *MarkdownStore) UpdateTicket(id string, mutate func(t *model.Ticket) err
 	return s.updateTicketLocked(id, mutate)
 }
 
+// UpdateTicketBoard is UpdateTicket whose mutate receives the effective board type under s.mu.
+// It may return ErrNoWrite to skip the canonical write, index, and event work.
+func (s *MarkdownStore) UpdateTicketBoard(id string, mutate func(t *model.Ticket, boardType string) error) (model.Ticket, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.updateTicketBoardLocked(id, mutate)
+}
+
 func (s *MarkdownStore) updateTicketLocked(id string, mutate func(t *model.Ticket) error) (model.Ticket, error) {
+	return s.updateTicketBoardLocked(id, func(t *model.Ticket, _ string) error { return mutate(t) })
+}
+
+// updateTicketBoardLocked requires s.mu. mutate receives the ticket's effective board type, read
+// under the lock. Existing watcher rules are preserved verbatim on every write, including after a
+// cross-board move; only states a caller newly requests are validated, by the mutate callback.
+func (s *MarkdownStore) updateTicketBoardLocked(id string, mutate func(t *model.Ticket, boardType string) error) (model.Ticket, error) {
 	canonical, _, _, err := model.ParseTicketID(id)
 	if err != nil {
 		return model.Ticket{}, err
@@ -620,8 +659,20 @@ func (s *MarkdownStore) updateTicketLocked(id string, mutate func(t *model.Ticke
 		return model.Ticket{}, err
 	}
 
+	boardType := model.BoardTypeManaged
+	if proj, perr := s.getProjectLocked(t.Project); perr == nil {
+		boardType = proj.EffectiveType()
+	}
 	oldSlug := t.Slug
-	if err := mutate(&t); err != nil {
+	oldStatus := t.Status
+	beforeRules := snapshotWatchRules(&t)
+	if err := mutate(&t, boardType); err != nil {
+		if errors.Is(err, ErrNoWrite) {
+			return t, err
+		}
+		return model.Ticket{}, err
+	}
+	if err := normalizeChangedWatchRules(boardType, beforeRules, &t); err != nil {
 		return model.Ticket{}, err
 	}
 	if strings.TrimSpace(t.Slug) == "" {
@@ -633,6 +684,7 @@ func (s *MarkdownStore) updateTicketLocked(id string, mutate func(t *model.Ticke
 		return model.Ticket{}, fmt.Errorf("ticket body exceeds %d bytes", model.MaxBodyBytes)
 	}
 	t.UpdatedAt = time.Now().UTC().Truncate(time.Second)
+	stampTerminalTransition(boardType, oldStatus, &t, t.UpdatedAt)
 
 	data, err := marshalTicketMarkdown(t)
 	if err != nil {
