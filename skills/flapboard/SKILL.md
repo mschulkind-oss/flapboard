@@ -81,6 +81,12 @@ When you re-arm with `--after-seq`, the ack and the re-arm can run in parallel, 
 
 A `--once` run cancelled before any event prints nothing and returns a cancellation error rather than completing, so a stopped watcher is not mistaken for a completed wake.
 
+#### Secondary / Design Sessions
+
+This is an extra, independent watcher for a single ticket; it does not replace the one durable primary loop above.
+Secondary and design sessions use the same project identity as the primary, and never run the broad `--for` stream.
+For tickets you care about, run `flapboard watch --ticket <ID> --once --json`, and run `flapboard ack <ID>` when handled.
+
 ### 6. Report Check-In Summary
 
 Summarize using `<ID>-<slug>` references: project status, `inbox` tickets moved, open/pending tickets transitioned, and active watcher status.
