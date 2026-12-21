@@ -10,7 +10,9 @@ Operator reference for the two-stage rollout of `watcher_rules` and `terminal_ch
 - Known fields keep validation and canonical serialization. Preserved keys are never authoritative and
   never appear in JSON or HTTP output.
 - The bridge binary emits **no** `watcher_rules`, no `terminal_changed_at`, and exposes no
-  `watch_on`, `unwatch_on`, or `all_events` behavior.
+  `watch_on`, `unwatch_on`, or `all_events` behavior. It is built with `-tags bridge_only`, which compiles
+  the `bridge_only` file split (`internal/model`, `internal/cli`, `internal/server`, `internal/hub`) and
+  omits the feature fields and flags.
 - Verify with `go test -race ./internal/store -run 'UnknownFrontmatter|BridgeWriter|PreBridge'`.
 
 ## Gate: writer inventory
@@ -28,6 +30,38 @@ The gate is enforced on the feature-release path, fail-closed:
   - A feature-bearing tag therefore cannot publish through `bridge_only`, even if its SHA is listed. The
     regression check is `sh scripts/verify-bridge-only_test.sh`, run by `just lint-ci`.
   - The `goreleaser` job runs only the inventory shape check (`go run ./tools/writer-gate`) on that path.
+- Feature-release path (default, `bridge_only` false): the writer-floor feature gate is fail-closed. The
+  `goreleaser` job runs `go run ./tools/writer-gate -feature` with the default build (no build tags), and a
+  failing gate publishes nothing. The feature release exits non-zero while any admitted writer lacks the
+  bridge capability.
+
+## Build and verification contract: `-tags bridge_only`
+
+A `bridge_only` release builds and verifies the bridge binary, not the default binary, on every
+publication surface:
+
+| Surface | Bridge-only build |
+| --- | --- |
+| Eligibility (`release-request.yml`, `release.yml`) | `scripts/verify-bridge-only.sh <sha>` runs before tagging and before publication. |
+| Pre-tag build (`release-request.yml` `prepare-target`) | `go build -tags bridge_only` and `GOFLAGS=-tags=bridge_only` for `tools/build-wheels`. |
+| GitHub Releases (`release.yml` `goreleaser`) | `GOFLAGS=-tags=bridge_only` is passed to GoReleaser. |
+| Homebrew (`release.yml` `update-homebrew`) | The formula's `go build` passes `"-tags=bridge_only"`. |
+| PyPI wheels (`publish.yml`, dispatched with `bridge_only=true`) | `GOFLAGS=-tags=bridge_only` for `tools/build-wheels`. |
+| Source builds | `just build-bridge` builds `./flapboard-bridge` with `-tags bridge_only`. |
+
+`scripts/verify-bridge-only.sh <sha>` (exit 0 = verified, 1 = refused, 2 = malformed SHA):
+
+- requires `<sha>` to be listed in `config/release/bridge-only-revisions.txt` (read from the trusted workflow
+  commit; an empty or unlisted list is refused);
+- archives `<sha>` and runs `go list -tags bridge_only` over `./internal/...` and `./cmd/...`, refusing if any
+  compiled non-test file mentions `watch_on`, `watch-on`, `unwatch_on`, `unwatch-on`, `all_events`,
+  `all-events`, `watcher_rules`, or `terminal_changed_at`;
+- builds `./cmd/flapboard` with `-tags bridge_only` and refuses if `watch --help` shows `--watch-on`,
+  `--unwatch-on`, or `--all-events`, or if `watch --all-events` is accepted.
+
+Verified revisions: `8863e3b602e1c91cab99577b98c4d94bd8014082` (`bridge-only-build-and-skew`) is listed.
+`fd1a287c1bb448aef01211119a9bd0cb866708b6` is not listed and is refused. The regression cases are run by
+`sh scripts/verify-bridge-only_test.sh` (part of `just lint-ci`).
 - The revision list is empty until an owner records a verified bridge-only revision. While it is empty,
   every `bridge_only` release is refused. Adding a revision is an owner decision: its SHA must be the
   bridge code without the feature exposure.
@@ -60,11 +94,14 @@ gate refuses it until they are recorded.
 `internal/store/skew_fixture_test.go` builds the historical binaries from `git archive` into temporary
 directories and runs them on a disposable store only:
 
-- `e36c4b3` (immediate pre-bridge base) drops the unknown key `future_scalar` on the first comment.
-  It round-trips the typed `watcher_rules` and `terminal_changed_at` fields it already models.
-- `64260b8` (model-less predecessor) drops `watcher_rules` and `terminal_changed_at` on the first comment.
-- The bridge binary preserves all three keys with their original values through comment, ack, update,
-  slug rename, move, and merge.
+- `1bb8b61` (`fd1a287^`, the immediate pre-bridge revision) drops the unknown key `future_scalar` on the first
+  comment. It round-trips the typed `watcher_rules` and `terminal_changed_at` fields it already models.
+  Test: `TestPreBridgeWriterDropsUnknownFrontmatter`.
+- `64260b8` (`e36c4b3^`, the model-less predecessor) drops `watcher_rules` and `terminal_changed_at` on the
+  first comment. Test: `TestModelLessWriterDropsFeatureFrontmatter`.
+- The bridge binary, built with `-tags bridge_only`, preserves all three keys with their original values
+  through comment, ack, update, slug rename, move, and merge. Test:
+  `TestBridgeWriterPreservesFeatureFrontmatterAcrossSkew`.
 
 ## Rollback rule
 

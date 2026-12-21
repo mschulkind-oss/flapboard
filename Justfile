@@ -47,6 +47,10 @@ build-bin: web-ensure
         -ldflags "-X ${pkg}.version=${ver} -X ${pkg}.commit=${sha} -X ${pkg}.dirty=${dirty} -X ${pkg}.buildTime=${btime}" \
         -o flapboard ./cmd/flapboard
 
+# Build ./flapboard-bridge with -tags bridge_only (the bridge-only binary).
+build-bridge: web-ensure
+    go build -trimpath -tags bridge_only -o flapboard-bridge ./cmd/flapboard
+
 # Storybook workbench (frontend/.storybook lands in fe-2).
 storybook:
     #!/usr/bin/env bash

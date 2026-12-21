@@ -52,6 +52,15 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Verify bridge-only revision before tagging (bridge_only releases only)
+        if: inputs.bridge_only == true
+        env:
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          # Fail fast: the revision list and verifier come from this trusted main checkout.
+          sh scripts/verify-bridge-only.sh "$RELEASE_SHA"
+
       - name: Validate trusted source, immutable input, main ancestry, tag state, and regular CI
         id: validate
         env:
@@ -175,6 +184,8 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_SHA: ${{ inputs.sha }}
+          BRIDGE_ONLY: ${{ inputs.bridge_only }}
+          GOFLAGS: ${{ inputs.bridge_only == true && '-tags=bridge_only' || '' }}
         run: |
           set -euo pipefail
           cd target
@@ -185,7 +196,9 @@ jobs:
           fi
           sh scripts/changelog-section.sh "$RELEASE_VERSION" >/dev/null
           # When minting, built after web-sync, so //go:embed all:dist compiles against the bundle the tag will carry.
-          go build -trimpath -ldflags "-s -w -X github.com/mschulkind-oss/flapboard/internal/cli.Version=${RELEASE_VERSION}" -o /dev/null ./cmd/flapboard
+          tags=()
+          if [ "$BRIDGE_ONLY" = true ]; then tags=(-tags bridge_only); fi
+          go build -trimpath "${tags[@]}" -ldflags "-s -w -X github.com/mschulkind-oss/flapboard/internal/cli.Version=${RELEASE_VERSION}" -o /dev/null ./cmd/flapboard
           go run ./tools/build-wheels --version "$RELEASE_VERSION" --output-dir "$RUNNER_TEMP/wheels"
 
   tag-and-release:

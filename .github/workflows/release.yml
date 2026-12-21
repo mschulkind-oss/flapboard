@@ -63,6 +63,12 @@ jobs:
           fi
           sh scripts/changelog-section.sh "$RELEASE_VERSION" >/dev/null
 
+      - uses: actions/setup-go@v5
+        if: inputs.bridge_only == true
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - name: Verify bridge-only revision (bridge_only releases only)
         if: inputs.bridge_only == true
         env:
@@ -123,6 +129,7 @@ jobs:
           args: release --clean --release-notes ${{ runner.temp }}/release-notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOFLAGS: ${{ inputs.bridge_only == true && '-tags=bridge_only' || '' }}
 
   update-homebrew:
     runs-on: ubuntu-latest
@@ -134,9 +141,12 @@ jobs:
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           RELEASE_VERSION: ${{ inputs.version }}
+          BRIDGE_ONLY: ${{ inputs.bridge_only }}
         run: |
           set -euo pipefail
           TAG="v${RELEASE_VERSION}"
+          build_tags=""
+          if [ "$BRIDGE_ONLY" = true ]; then build_tags='"-tags=bridge_only", '; fi
           VERSION="${RELEASE_VERSION}"
           TARBALL="https://github.com/mschulkind-oss/flapboard/archive/refs/tags/${TAG}.tar.gz"
           SHA256=$(curl -sL "$TARBALL" | sha256sum | cut -d' ' -f1)
@@ -156,7 +166,7 @@ jobs:
                 -s -w
                 -X github.com/mschulkind-oss/flapboard/internal/cli.Version=#{version}
               ]
-              system "go", "build", *std_go_args(ldflags:), "./cmd/flapboard"
+              system "go", "build", ${build_tags}*std_go_args(ldflags:), "./cmd/flapboard"
             end
 
             test do
@@ -189,9 +199,11 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_SHA: ${{ inputs.sha }}
           REQUEST_RUN_ID: ${{ inputs.request_run_id }}
+          BRIDGE_ONLY: ${{ inputs.bridge_only }}
           GH_TOKEN: ${{ github.token }}
         run: |
           gh workflow run publish.yml --repo "$GITHUB_REPOSITORY" --ref main \
             -f "version=${RELEASE_VERSION}" \
             -f "sha=${RELEASE_SHA}" \
-            -f "request_run_id=${REQUEST_RUN_ID}"
+            -f "request_run_id=${REQUEST_RUN_ID}" \
+            -f "bridge_only=${BRIDGE_ONLY}"

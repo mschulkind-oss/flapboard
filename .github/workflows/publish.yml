@@ -18,6 +18,11 @@ on:
         description: "Originating release-request.yml run ID"
         required: true
         type: string
+      bridge_only:
+        description: "Bridge-only release: build the wheels with -tags bridge_only. Default false: the default feature build."
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -67,6 +72,7 @@ jobs:
       - name: Build per-platform binary wheels
         env:
           RELEASE_VERSION: ${{ inputs.version }}
+          GOFLAGS: ${{ inputs.bridge_only == true && '-tags=bridge_only' || '' }}
         run: go run ./tools/build-wheels --version "$RELEASE_VERSION" --output-dir dist
 
       - uses: actions/upload-artifact@v7
