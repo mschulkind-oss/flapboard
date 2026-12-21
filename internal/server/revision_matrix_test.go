@@ -2,14 +2,20 @@ package server
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	_ "modernc.org/sqlite"
 )
 
 // doScopedReq is doBindingReq with a trusted X-Scope-Project header.
@@ -248,22 +254,30 @@ func TestReplyThenPatchPreservesSeenComments(t *testing.T) {
 
 // retryRoute is one reply route in the §4.4 matrix. of the §4.4 Idempotency-Key matrix for a reply route.
 type retryRoute struct {
-	name string
-	path string
-	file func(t *testing.T, ts *httptest.Server, actor string) string
-	body func(rev string) map[string]any
+	name       string
+	path       string
+	legacyPath string
+	file       func(t *testing.T, ts *httptest.Server, actor string) string
+	body       func(rev string) map[string]any
+	legacyBody func() map[string]any
 }
 
 var retryRoutes = []retryRoute{
 	{
-		name: "comment-revision",
-		path: "/comment-revision",
-		file: func(t *testing.T, ts *httptest.Server, actor string) string { return fileRevisionTicket(t, ts, actor) },
-		body: func(rev string) map[string]any { return map[string]any{"body": "reply", "revision": rev} },
+		name:       "comment-revision",
+		path:       "/comment-revision",
+		legacyPath: "/comments",
+		legacyBody: func() map[string]any { return map[string]any{"body": "plain"} },
+		file:       func(t *testing.T, ts *httptest.Server, actor string) string { return fileRevisionTicket(t, ts, actor) },
+		body:       func(rev string) map[string]any { return map[string]any{"body": "reply", "revision": rev} },
 	},
 	{
-		name: "response-revision",
-		path: "/response-revision",
+		name:       "response-revision",
+		path:       "/response-revision",
+		legacyPath: "/responses",
+		legacyBody: func() map[string]any {
+			return map[string]any{"body": "answer", "outcome": "answered", "respondent": "human:owner"}
+		},
 		file: func(t *testing.T, ts *httptest.Server, actor string) string { return fileRevisionRequest(t, ts, actor) },
 		body: func(rev string) map[string]any {
 			return map[string]any{"body": "answer", "outcome": "answered", "respondent": "human:owner", "revision": rev}
@@ -293,7 +307,12 @@ func TestIdempotencyKeyRetryMatrix(t *testing.T) {
 				t.Fatalf("ParseTicketRevision: %v", err)
 			}
 			write := func(key string, token string) (int, map[string]any) {
-				return doRevisionKeyReq(t, ts, path+tid+rt.path, tokAdmin, revActorX, key, rt.body(token))
+				before := snapshotReplies(t, h, tid)
+				code, out := doRevisionKeyReq(t, ts, path+tid+rt.path, tokAdmin, revActorX, key, rt.body(token))
+				if code != http.StatusCreated {
+					assertRepliesUnchanged(t, h, tid, before, fmt.Sprintf("key %s with token %q (status %d)", key, token, code))
+				}
+				return code, out
 			}
 			// 1. A fresh key and a valid token write the reply: 201.
 			code, first := write("m-1", rev)
@@ -367,5 +386,292 @@ func TestIdempotencyKeyRetryMatrix(t *testing.T) {
 				t.Fatalf("10 fresh key after set-back = %d %v, want 400", code, out["code"])
 			}
 		})
+	}
+}
+
+// replySnapshot is what a refused or replayed write must leave alone: a ticket's comment count
+// and its seen_comments map.
+type replySnapshot struct {
+	comments int
+	seen     map[string]int
+}
+
+// snapshotReplies reads id's comment count and seen_comments through the hub.
+func snapshotReplies(t *testing.T, h *hub.Hub, id string) replySnapshot {
+	t.Helper()
+	tk, comments, err := h.GetTicket(id, "")
+	if err != nil {
+		t.Fatalf("GetTicket(%s): %v", id, err)
+	}
+	return replySnapshot{comments: len(comments), seen: maps.Clone(tk.SeenComments)}
+}
+
+// assertRepliesUnchanged fails unless id's comment count and seen_comments equal before.
+func assertRepliesUnchanged(t *testing.T, h *hub.Hub, id string, before replySnapshot, label string) {
+	t.Helper()
+	after := snapshotReplies(t, h, id)
+	if after.comments != before.comments {
+		t.Fatalf("%s wrote a comment: count %d -> %d", label, before.comments, after.comments)
+	}
+	if !maps.Equal(after.seen, before.seen) {
+		t.Fatalf("%s changed seen_comments: %v -> %v", label, before.seen, after.seen)
+	}
+}
+
+// ruleFourTicket files the rule-4 ticket for rt with the clock at its current value. The filer
+// variant files it as A; the watcher variant files it as X and adds A as a watcher.
+func ruleFourTicket(t *testing.T, ts *httptest.Server, rt retryRoute, variant string) string {
+	t.Helper()
+	if variant == "filer" {
+		return rt.file(t, ts, revActorA)
+	}
+	id := rt.file(t, ts, revActorX)
+	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+id+"/watchers", tokAdmin, revActorX,
+		map[string]any{"watchers": []string{revActorA}})
+	if code != http.StatusOK {
+		t.Fatalf("add watcher status = %d %v", code, out)
+	}
+	return id
+}
+
+// insertEmptyTicketKey writes an idempotency_keys row for a comment with an empty ticket_id, the
+// shape an older hub could leave behind. Only the test writes it; the hub never does.
+func insertEmptyTicketKey(t *testing.T, dbPath, key, resourceID string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	_, err = db.Exec(`INSERT INTO idempotency_keys (key, resource_type, resource_id, created_at, ticket_id) VALUES (?, 'comment', ?, ?, '')`,
+		key, resourceID, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		t.Fatalf("insert idempotency row: %v", err)
+	}
+}
+
+// TestRetryMatrixLegacyKeyRule4 is §8's rule-4 legacy-key case: a key first used on the plain
+// route is seeded before A's read, B replies one second later, and A submits that key with its
+// read token on the revision route. The refusal writes nothing and B's reply stays listed for A.
+func TestRetryMatrixLegacyKeyRule4(t *testing.T) {
+	t.Parallel()
+	for _, rt := range retryRoutes {
+		for _, variant := range []string{"filer", "watcher"} {
+			t.Run(rt.name+"/"+variant, func(t *testing.T) {
+				ts, h, _ := newRevisionE2EServerAt(t, Options{})
+				id := ruleFourTicket(t, ts, rt, variant)
+				code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+id+rt.legacyPath, tokAdmin, revActorX, "legacy-k", rt.legacyBody())
+				if code != http.StatusCreated {
+					t.Fatalf("legacy seed status = %d %v, want 201", code, out)
+				}
+				rev := readRevision(t, ts, revActorA, id)
+				replyID := postReply(t, ts, revActorB, id, "reply from beta, no mention")
+				before := snapshotReplies(t, h, id)
+				attBefore := attentionFor(t, ts, "alpha", id)
+				code, out = doRevisionKeyReq(t, ts, "/v1/tickets/"+id+rt.path, tokAdmin, revActorA, "legacy-k", rt.body(rev))
+				if code != http.StatusConflict || out["code"] != "idempotency_conflict" {
+					t.Fatalf("legacy key on %s = %d %v, want 409 idempotency_conflict", rt.name, code, out["code"])
+				}
+				assertRepliesUnchanged(t, h, id, before, "refused legacy-key write")
+				if att := attentionFor(t, ts, "alpha", id); !reflect.DeepEqual(att, attBefore) {
+					t.Fatalf("refused write changed alpha's attention for %s (B's reply %s): %v -> %v", id, replyID, attBefore, att)
+				}
+			})
+		}
+	}
+}
+
+// TestRetryMatrixCrossKindKeyConflict: a key first used on comment-revision, submitted to
+// response-revision with the same token, is refused with 409 and writes nothing.
+func TestRetryMatrixCrossKindKeyConflict(t *testing.T) {
+	t.Parallel()
+	ts, h, _ := newRevisionE2EServerAt(t, Options{})
+	id := fileRevisionRequest(t, ts, revActorX)
+	rev := readRevision(t, ts, revActorA, id)
+	code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+id+"/comment-revision", tokAdmin, revActorA, "kind-1",
+		map[string]any{"body": "reply", "revision": rev})
+	if code != http.StatusCreated {
+		t.Fatalf("comment-revision seed = %d %v, want 201", code, out)
+	}
+	before := snapshotReplies(t, h, id)
+	code, out = doRevisionKeyReq(t, ts, "/v1/tickets/"+id+"/response-revision", tokAdmin, revActorA, "kind-1",
+		map[string]any{"body": "answer", "outcome": "answered", "respondent": "human:owner", "revision": rev})
+	if code != http.StatusConflict || out["code"] != "idempotency_conflict" {
+		t.Fatalf("response-revision with comment-revision key = %d %v, want 409 idempotency_conflict", code, out["code"])
+	}
+	assertRepliesUnchanged(t, h, id, before, "cross-kind refused write")
+}
+
+// TestRetryMatrixInvalidTokenLegacyKey: a well-formed token naming another ticket, sent with a key
+// first used on the plain route, is 409 idempotency_conflict and not 400, because the key decides.
+func TestRetryMatrixInvalidTokenLegacyKey(t *testing.T) {
+	t.Parallel()
+	for _, rt := range retryRoutes {
+		t.Run(rt.name, func(t *testing.T) {
+			ts, h, _ := newRevisionE2EServerAt(t, Options{})
+			tid := rt.file(t, ts, revActorX)
+			other := rt.file(t, ts, revActorX)
+			code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+tid+rt.legacyPath, tokAdmin, revActorX, "legacy-c", rt.legacyBody())
+			if code != http.StatusCreated {
+				t.Fatalf("legacy seed = %d %v, want 201", code, out)
+			}
+			otherRev := readRevision(t, ts, revActorA, other)
+			before := snapshotReplies(t, h, tid)
+			code, out = doRevisionKeyReq(t, ts, "/v1/tickets/"+tid+rt.path, tokAdmin, revActorA, "legacy-c", rt.body(otherRev))
+			if code != http.StatusConflict || out["code"] != "idempotency_conflict" {
+				t.Fatalf("other-ticket token with legacy key = %d %v, want 409 idempotency_conflict", code, out["code"])
+			}
+			assertRepliesUnchanged(t, h, tid, before, "refused invalid-token write")
+		})
+	}
+}
+
+// TestRetryMatrixCrossTicketKeyReuse: K creates c1 on X; Y independently has a revision-bound c1
+// with RY and a different key. K with RY on Y is 409 and writes nothing on either ticket.
+func TestRetryMatrixCrossTicketKeyReuse(t *testing.T) {
+	t.Parallel()
+	for _, rt := range retryRoutes {
+		t.Run(rt.name, func(t *testing.T) {
+			ts, h, _ := newRevisionE2EServerAt(t, Options{})
+			x := rt.file(t, ts, revActorX)
+			y := rt.file(t, ts, revActorX)
+			rx := readRevision(t, ts, revActorA, x)
+			if code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+x+rt.path, tokAdmin, revActorA, "cross-k", rt.body(rx)); code != http.StatusCreated {
+				t.Fatalf("X write = %d %v, want 201", code, out)
+			}
+			ry := readRevision(t, ts, revActorA, y)
+			if code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+y+rt.path, tokAdmin, revActorA, "cross-y", rt.body(ry)); code != http.StatusCreated {
+				t.Fatalf("Y write = %d %v, want 201", code, out)
+			}
+			beforeX, beforeY := snapshotReplies(t, h, x), snapshotReplies(t, h, y)
+			code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+y+rt.path, tokAdmin, revActorA, "cross-k", rt.body(ry))
+			if code != http.StatusConflict || out["code"] != "idempotency_conflict" {
+				t.Fatalf("K with RY on Y = %d %v, want 409 idempotency_conflict", code, out["code"])
+			}
+			assertRepliesUnchanged(t, h, y, beforeY, "refused cross-ticket write on Y")
+			assertRepliesUnchanged(t, h, x, beforeX, "refused cross-ticket write, X")
+		})
+	}
+}
+
+// TestRetryMatrixEmptyTicketIDRow: a key row for c1 with an empty ticket_id refuses a matching
+// revision-bound retry with 409, and writes nothing.
+func TestRetryMatrixEmptyTicketIDRow(t *testing.T) {
+	t.Parallel()
+	for _, rt := range retryRoutes {
+		t.Run(rt.name, func(t *testing.T) {
+			ts, h, dbPath := newRevisionE2EServerAt(t, Options{})
+			id := rt.file(t, ts, revActorX)
+			rev := readRevision(t, ts, revActorA, id)
+			if code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+id+rt.path, tokAdmin, revActorA, "empty-real", rt.body(rev)); code != http.StatusCreated {
+				t.Fatalf("seed c1 = %d %v, want 201", code, out)
+			}
+			insertEmptyTicketKey(t, dbPath, "empty-row", "c1")
+			before := snapshotReplies(t, h, id)
+			code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+id+rt.path, tokAdmin, revActorA, "empty-row", rt.body(rev))
+			if code != http.StatusConflict || out["code"] != "idempotency_conflict" {
+				t.Fatalf("empty ticket_id row = %d %v, want 409 idempotency_conflict", code, out["code"])
+			}
+			assertRepliesUnchanged(t, h, id, before, "refused empty-ticket_id write")
+		})
+	}
+}
+
+// TestRetryMatrixRetryAcrossMove: K creates c1 on X; X moves to beta and keeps X as an alias. The
+// same key with the original token on the new ID replays c1 with 200 and writes nothing.
+func TestRetryMatrixRetryAcrossMove(t *testing.T) {
+	t.Parallel()
+	for _, rt := range retryRoutes {
+		t.Run(rt.name, func(t *testing.T) {
+			ts, h, _ := newRevisionE2EServerAt(t, Options{})
+			x := rt.file(t, ts, revActorX)
+			rev := readRevision(t, ts, revActorA, x)
+			code, first := doRevisionKeyReq(t, ts, "/v1/tickets/"+x+rt.path, tokAdmin, revActorA, "move-k", rt.body(rev))
+			if code != http.StatusCreated {
+				t.Fatalf("first write = %d %v, want 201", code, first)
+			}
+			code, moved := doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+x+"/move", tokAdmin, revActorX, map[string]any{"project": "beta"})
+			if code != http.StatusOK {
+				t.Fatalf("move = %d %v, want 200", code, moved)
+			}
+			ticket, _ := moved["ticket"].(map[string]any)
+			newID, _ := ticket["id"].(string)
+			if newID == "" || newID == x {
+				t.Fatalf("move response has no new ID: %v", moved)
+			}
+			before := snapshotReplies(t, h, newID)
+			code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+newID+rt.path, tokAdmin, revActorA, "move-k", rt.body(rev))
+			if code != http.StatusOK || out["id"] != first["id"] {
+				t.Fatalf("retry across move = %d id %v, want 200 replaying %v", code, out["id"], first["id"])
+			}
+			assertRepliesUnchanged(t, h, newID, before, "replay across move")
+		})
+	}
+}
+
+// TestRetryMatrixOlderTokenChangedSinceRead: an older valid token after a reply by B is accepted
+// with 201 and changed_since_read true, and the write sets seen_comments to the read's number.
+func TestRetryMatrixOlderTokenChangedSinceRead(t *testing.T) {
+	t.Parallel()
+	for _, rt := range retryRoutes {
+		t.Run(rt.name, func(t *testing.T) {
+			ts, h, _ := newRevisionE2EServerAt(t, Options{})
+			id := rt.file(t, ts, revActorX)
+			rev := readRevision(t, ts, revActorA, id)
+			parsed, err := model.ParseTicketRevision(rev)
+			if err != nil {
+				t.Fatalf("ParseTicketRevision: %v", err)
+			}
+			postReply(t, ts, revActorB, id, "reply after the read")
+			code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+id+rt.path, tokAdmin, revActorA, "older-k", rt.body(rev))
+			if code != http.StatusCreated {
+				t.Fatalf("older token = %d %v, want 201", code, out)
+			}
+			if out["changed_since_read"] != true {
+				t.Fatalf("older token response changed_since_read = %v, want true", out["changed_since_read"])
+			}
+			if got := snapshotReplies(t, h, id).seen["alpha"]; got != parsed.CommentNum {
+				t.Fatalf("seen_comments[alpha] = %d, want the read's comment number %d", got, parsed.CommentNum)
+			}
+		})
+	}
+}
+
+// TestAckRevisionStatusChangeRepeatRaisesAckedBy: the ticket's updated_at is stamped with real time
+// by the store, so the read token is built from it with read_at two seconds earlier. That token is
+// unchanged (same updated_at, same comment count) yet has a read_at before updated_at, so the ack
+// records updated_at as acked_by. A repeat keeps it, and a token with an earlier read_at does not
+// lower it.
+func TestAckRevisionStatusChangeRepeatRaisesAckedBy(t *testing.T) {
+	t.Parallel()
+	ts, _ := newRevisionE2EServer(t)
+	id := fileRevisionTicket(t, ts, revActorX)
+	if code, out := doBindingReq(t, ts, http.MethodPatch, "/v1/tickets/"+id, tokAdmin, revActorX, map[string]any{"status": "in_progress"}); code != http.StatusOK {
+		t.Fatalf("PATCH status = %d %v, want 200", code, out)
+	}
+	live, err := model.ParseTicketRevision(readRevision(t, ts, revActorA, id))
+	if err != nil {
+		t.Fatalf("ParseTicketRevision: %v", err)
+	}
+	rev := tokenFor(id, live.UpdatedAt, 0, live.UpdatedAt.Add(-2*time.Second))
+	updated := live.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	for i := 0; i < 2; i++ {
+		code, out := ackAs(t, ts, revActorA, id, rev)
+		if code != http.StatusOK {
+			t.Fatalf("ack %d = %d %v, want 200", i, code, out)
+		}
+		ack, _ := out["ack"].(map[string]any)
+		if ack["changed_since_read"] != false || ack["acked_by"] != updated {
+			t.Fatalf("ack %d = %v, want changed_since_read false and acked_by raised to updated_at %s", i, ack, updated)
+		}
+	}
+	earlier := tokenFor(id, live.UpdatedAt, 0, live.UpdatedAt.Add(-5*time.Second))
+	code, out := ackAs(t, ts, revActorA, id, earlier)
+	if code != http.StatusOK {
+		t.Fatalf("ack with earlier read_at = %d %v, want 200", code, out)
+	}
+	ack, _ := out["ack"].(map[string]any)
+	if ack["acked_by"] != updated {
+		t.Fatalf("ack with earlier read_at lowered acked_by: %v, want %s", ack, updated)
 	}
 }

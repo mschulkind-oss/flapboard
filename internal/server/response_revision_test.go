@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
 // doRevisionKeyReq is doBindingReq with an Idempotency-Key header.
@@ -101,7 +103,7 @@ func TestResponseRevisionRule4KeepsInterveningReply(t *testing.T) {
 	t.Parallel()
 	for _, variant := range []string{"filer", "watcher"} {
 		t.Run(variant, func(t *testing.T) {
-			ts, _ := newRevisionE2EServer(t)
+			ts, h := newRevisionE2EServer(t)
 			var id string
 			if variant == "filer" {
 				id = fileRevisionRequest(t, ts, revActorA)
@@ -123,6 +125,17 @@ func TestResponseRevisionRule4KeepsInterveningReply(t *testing.T) {
 			it := attentionFor(t, ts, "alpha", id)
 			if it == nil {
 				t.Fatalf("ticket %s is not in alpha's queue; B's reply %s was hidden by A's response", id, replyID)
+			}
+			parsed, err := model.ParseTicketRevision(rev)
+			if err != nil {
+				t.Fatalf("ParseTicketRevision: %v", err)
+			}
+			tk, _, err := h.GetTicket(id, "")
+			if err != nil {
+				t.Fatalf("GetTicket: %v", err)
+			}
+			if got := tk.SeenComments["alpha"]; got != parsed.CommentNum {
+				t.Fatalf("seen_comments[alpha] = %d, want the read's comment number %d", got, parsed.CommentNum)
 			}
 			if it["reason"] != "unanswered_reply" || it["latest_comment_id"] != replyID {
 				t.Fatalf("attention item = %v, want unanswered_reply naming %s", it, replyID)

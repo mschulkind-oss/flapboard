@@ -30,12 +30,21 @@ func newRevisionE2EServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 // newRevisionE2EServerWith is newRevisionE2EServer with the given server options.
 func newRevisionE2EServerWith(t *testing.T, opts Options) (*httptest.Server, *hub.Hub) {
 	t.Helper()
+	ts, h, _ := newRevisionE2EServerAt(t, opts)
+	return ts, h
+}
+
+// newRevisionE2EServerAt is newRevisionE2EServerWith, and also returns the path of the temp SQLite
+// index so a test can seed idempotency rows the hub would not write.
+func newRevisionE2EServerAt(t *testing.T, opts Options) (*httptest.Server, *hub.Hub, string) {
+	t.Helper()
 	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "flapboard.db")
 	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	idx, err := index.Open(dbPath)
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -60,7 +69,7 @@ func newRevisionE2EServerWith(t *testing.T, opts Options) (*httptest.Server, *hu
 	t.Cleanup(func() { _ = srv.Close() })
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return ts, h
+	return ts, h, dbPath
 }
 
 // fileRevisionTicket files an open task on gamma's board, reported by reporter.
