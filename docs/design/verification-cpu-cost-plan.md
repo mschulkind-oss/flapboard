@@ -13,7 +13,7 @@ summary: "Build plan for the cpu-measure and fast-cpu parts of verification-cpu-
 # CPU Time in the Scale Spot-Check Harness and Duplicate-Work Cuts in `just check-fast` — Companion Build Plan
 
 **Status:** 2026-12-20. Completed against the tree, written against `1557509` and rechecked at `8c3719b` and `b1e3f61` (line numbers, the `rg` count of 40, the `check-fast` recipe line, and the build-tag pair unchanged; no `cputime*` file exists yet).
-**Design:** [`verification-cpu-cost.md`](verification-cpu-cost.md) (parts `cpu-measure` §3 and `fast-cpu` §4, ledger [VC-1](verification-cpu-cost.md#VC-1)–[VC-7](verification-cpu-cost.md#VC-7)).
+**Design:** [`verification-cpu-cost.md`](verification-cpu-cost.md) (parts `cpu-measure` [§3](verification-cpu-cost.md#3-part-cpu-measure) and `fast-cpu` [§4](verification-cpu-cost.md#4-part-fast-cpu), ledger [VC-1](verification-cpu-cost.md#VC-1)–[VC-8](verification-cpu-cost.md#VC-8); [Section 4a](verification-cpu-cost.md#4a-test-only-parallelization-and-sqlite-setup-under-vc-4) / [VC-8](verification-cpu-cost.md#VC-8) covers the separate split `internal/server` test-runtime parts `parallel-tests` and `fast-sqlite` and does not change tasks `cm-1` or `fc-1` below).
 
 > **Precedence.** The design wins on behavior. The tree wins on fact, for cosmetic drift only (a moved line, a renamed helper with the same role): follow the tree and say so in the report and the commit. This plan is advice and is the first thing to be wrong. Never twist the code to match the plan.
 >
