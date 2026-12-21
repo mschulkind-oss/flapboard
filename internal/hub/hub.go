@@ -2293,6 +2293,55 @@ func (h *Hub) AckTicket(id, actor, scopeProject string) (model.Ticket, error) {
 	return updated, nil
 }
 
+// AckTicketRevisionResult is the outcome of a revision-bound acknowledgment.
+type AckTicketRevisionResult struct {
+	Ticket  model.Ticket
+	Outcome model.RevisionOutcome
+}
+
+// AckTicketRevision acknowledges ticket id for actor's canonical project, bound to the revision
+// token the reader saw. The store classifies the token under its lock; an invalid token writes
+// nothing and returns an error wrapping model.ErrInvalidRevision.
+func (h *Hub) AckTicketRevision(id, actor, scopeProject, token string) (AckTicketRevisionResult, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return AckTicketRevisionResult{}, fmt.Errorf("actor is required")
+	}
+	existing, _, err := h.GetTicket(id, scopeProject)
+	if err != nil {
+		return AckTicketRevisionResult{}, err
+	}
+	key := model.CanonicalProject(actor)
+	if key == "" {
+		key = actor
+	}
+	updated, outcome, err := h.store.AckTicketRevision(existing.ID, key, token, time.Now().UTC())
+	if err != nil {
+		return AckTicketRevisionResult{}, err
+	}
+	_, err = h.index.UpsertTicketAndEvent(updated, model.Event{
+		Type:      "ticket.acked",
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     actor,
+		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
+		Payload: map[string]any{
+			"acked_by":           key,
+			"revision":           token,
+			"seen_comments":      updated.SeenComments[key],
+			"changed_since_read": outcome == model.RevisionChanged,
+		},
+	}, "")
+	if err != nil {
+		return AckTicketRevisionResult{}, fmt.Errorf("index ack after disk write (run reindex): %w", err)
+	}
+	return AckTicketRevisionResult{Ticket: updated, Outcome: outcome}, nil
+}
+
 // SearchProjectSummaries filters project summaries by query across slug, name, description, repo, keywords, and metadata.
 func (h *Hub) SearchProjectSummaries(query string) ([]model.ProjectSummary, error) {
 	return h.index.SearchProjectSummaries(query)

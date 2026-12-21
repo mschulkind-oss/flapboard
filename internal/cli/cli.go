@@ -2568,6 +2568,9 @@ func renderTicketDetail(stdout io.Writer, detail model.TicketDetail, showComment
 	}
 	_, _ = fmt.Fprintf(stdout, "Project:  %s\n", detail.Project)
 	_, _ = fmt.Fprintf(stdout, "Reporter: %s\n", detail.Reporter)
+	if detail.Revision != "" {
+		_, _ = fmt.Fprintf(stdout, "Revision: %s\n", detail.Revision)
+	}
 	if detail.DuplicateOf != "" {
 		_, _ = fmt.Fprintf(stdout, "Duplicate: %s\n", detail.DuplicateOf)
 	}
@@ -3554,6 +3557,7 @@ func cmdAck(args []string, stdout, stderr io.Writer) error {
 	token := fs.String("token", "", "bearer token")
 	actor := fs.String("as", "", "actor identity (e.g. project:<slug>/agent)")
 	asJSON := fs.Bool("json", false, "output JSON")
+	revision := fs.String("revision", "", "acknowledge only what was read: the revision token from show")
 	ids, err := parseVariadicFlags(fs, args)
 	if err != nil {
 		return err
@@ -3566,6 +3570,9 @@ func cmdAck(args []string, stdout, stderr io.Writer) error {
 			return errors.New("ticket ID is required")
 		}
 	}
+	if *revision != "" && len(ids) != 1 {
+		return errors.New("--revision takes exactly one ticket ID; acknowledge one ticket per revision")
+	}
 	c, err := newClientWithStderr(*baseURL, *token, *actor, stderr)
 	if err != nil {
 		return err
@@ -3573,7 +3580,12 @@ func cmdAck(args []string, stdout, stderr io.Writer) error {
 	results := make([]map[string]any, 0, len(ids))
 	for _, id := range ids {
 		var out map[string]any
-		if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/ack", nil, "", &out); err != nil {
+		if *revision != "" {
+			route := "/v1/tickets/" + url.PathEscape(id) + "/ack-revision"
+			if err := c.doJSON(http.MethodPost, route, map[string]any{"revision": *revision}, "", &out); err != nil {
+				return dedicatedRouteSkewError(err, "POST "+route)
+			}
+		} else if err := c.doJSON(http.MethodPost, "/v1/tickets/"+url.PathEscape(id)+"/ack", nil, "", &out); err != nil {
 			return err
 		}
 		results = append(results, out)

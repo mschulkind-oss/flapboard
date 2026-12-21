@@ -546,6 +546,7 @@ type Ticket struct {
 	Reporter               string                  `yaml:"reporter" json:"reporter"`
 	Watchers               []string                `yaml:"watchers,omitempty" json:"watchers,omitempty"`
 	AckedBy                map[string]string       `yaml:"acked_by,omitempty" json:"acked_by,omitempty"`
+	SeenComments           map[string]int          `yaml:"seen_comments,omitempty" json:"-"`
 	Context                map[string]string       `yaml:"context,omitempty" json:"context,omitempty"`
 	ExternalRef            *ExternalRef            `yaml:"external_ref,omitempty" json:"external_ref,omitempty"`
 	Provenance             string                  `yaml:"provenance,omitempty" json:"provenance,omitempty"`
@@ -878,6 +879,7 @@ type DependencyRef struct {
 type TicketDetail struct {
 	Ticket
 	DisplayID     string          `json:"display_id"`
+	Revision      string          `json:"revision,omitempty"`
 	Comments      []Comment       `json:"comments"`
 	SurveyStatus  *SurveyStatus   `json:"survey_status,omitempty"`
 	DependsOnRefs []DependencyRef `json:"depends_on_refs,omitempty"`

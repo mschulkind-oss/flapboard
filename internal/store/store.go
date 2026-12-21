@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -775,6 +776,10 @@ func (s *MarkdownStore) AddCommentRecord(ticketID string, tmpl model.Comment, au
 	}
 
 	t.UpdatedAt = now
+	// A revision-less comment drops the author's project seen comment number, as AckTicket does.
+	if key := seenCommentKey(author); key != "" {
+		delete(t.SeenComments, key)
+	}
 	if autoWatch && strings.TrimSpace(author) != "" && !slices.Contains(t.Watchers, author) {
 		t.Watchers = append(t.Watchers, author)
 	}
@@ -830,21 +835,111 @@ func (s *MarkdownStore) AckTicket(id, key string, at time.Time) (model.Ticket, e
 	if t.AckedBy == nil {
 		t.AckedBy = make(map[string]string)
 	}
+	// A revision-less acknowledgment drops the project's seen comment number (revision-bound state).
+	_, hadSeen := t.SeenComments[key]
+	delete(t.SeenComments, key)
 	// Monotonic: never overwrite a newer watermark with an older one.
 	if prevRaw, ok := t.AckedBy[key]; ok {
 		if prevT, err := time.Parse(time.RFC3339Nano, prevRaw); err == nil && !at.After(prevT) {
-			return t, nil
+			if !hadSeen {
+				return t, nil
+			}
+			return t, s.writeTicketFileLocked(ticketPath, t)
 		}
 	}
 	t.AckedBy[key] = watermark
+	return t, s.writeTicketFileLocked(ticketPath, t)
+}
+
+// writeTicketFileLocked marshals and atomically writes ticket.md. The caller holds s.mu.
+func (s *MarkdownStore) writeTicketFileLocked(ticketPath string, t model.Ticket) error {
 	tdata, err := marshalTicketMarkdown(t)
 	if err != nil {
-		return model.Ticket{}, err
+		return err
 	}
-	if err := writeFileAtomic(ticketPath, tdata, 0o644); err != nil {
-		return model.Ticket{}, err
+	return writeFileAtomic(ticketPath, tdata, 0o644)
+}
+
+// seenCommentKey maps an actor to the seen_comments key its canonical project uses, falling back
+// to the trimmed actor, matching Hub.AckTicket and Hub.AckTicketRevision.
+func seenCommentKey(actor string) string {
+	actor = strings.TrimSpace(actor)
+	if key := model.CanonicalProject(actor); key != "" {
+		return key
 	}
-	return t, nil
+	return actor
+}
+
+// AckTicketRevision acknowledges a ticket for key, bound to the revision token the reader saw.
+// It classifies the token under s.mu against the ticket on disk. An invalid token (see
+// model.ClassifyTicketRevision) writes nothing and returns an error wrapping
+// model.ErrInvalidRevision. Otherwise it records seen_comments[key] as the token's comment number,
+// replacing any earlier value, and acked_by[key] as read_at. An unchanged token whose ticket
+// updated_at is later than read_at records the ticket's updated_at instead. The monotonic rule
+// for acked_by still applies.
+func (s *MarkdownStore) AckTicketRevision(id, key, token string, now time.Time) (model.Ticket, model.RevisionOutcome, error) {
+	canonical, _, _, err := model.ParseTicketID(id)
+	if err != nil {
+		return model.Ticket{}, 0, err
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return model.Ticket{}, 0, fmt.Errorf("ack key is required")
+	}
+	rev, err := model.ParseTicketRevision(token)
+	if err != nil {
+		return model.Ticket{}, 0, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ticketDir, err := s.findTicketDirLocked(canonical)
+	if err != nil {
+		return model.Ticket{}, 0, err
+	}
+	ticketPath := filepath.Join(ticketDir, "ticket.md")
+	t, comments, err := readTicketDir(ticketDir)
+	if err != nil {
+		return model.Ticket{}, 0, err
+	}
+	outcome, err := model.ClassifyTicketRevision(rev, t.ID, t.Aliases, t.UpdatedAt, maxCommentNumber(comments), now)
+	if err != nil {
+		return model.Ticket{}, 0, err
+	}
+
+	at := rev.ReadAt
+	if outcome == model.RevisionUnchanged && t.UpdatedAt.After(at) {
+		at = t.UpdatedAt
+	}
+	if t.AckedBy == nil {
+		t.AckedBy = make(map[string]string)
+	}
+	if t.SeenComments == nil {
+		t.SeenComments = make(map[string]int)
+	}
+	t.SeenComments[key] = rev.CommentNum
+	if prevRaw, ok := t.AckedBy[key]; ok {
+		if prevT, err := time.Parse(time.RFC3339Nano, prevRaw); err == nil && !at.After(prevT) {
+			return t, outcome, s.writeTicketFileLocked(ticketPath, t)
+		}
+	}
+	t.AckedBy[key] = at.UTC().Format(time.RFC3339Nano)
+	return t, outcome, s.writeTicketFileLocked(ticketPath, t)
+}
+
+// maxCommentNumber returns the highest numeric c<N> comment ID, or 0 when there are none.
+func maxCommentNumber(comments []model.Comment) int {
+	maxN := 0
+	for _, c := range comments {
+		if n, err := strconv.Atoi(strings.TrimPrefix(c.ID, "c")); err == nil && n > maxN {
+			maxN = n
+		}
+	}
+	return maxN
 }
 
 // SetCommentResolved atomically marks a comment branch as resolved or reopened on disk.

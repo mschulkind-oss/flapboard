@@ -133,6 +133,7 @@ var ticketMutationRoutes = []mutationCall{
 	{"add watchers", http.MethodPost, func(id string) string { return "/v1/tickets/" + id + "/watchers" }, map[string]any{"watchers": []string{"someone"}}},
 	{"remove watchers", http.MethodDelete, func(id string) string { return "/v1/tickets/" + id + "/watchers?watcher=someone" }, nil},
 	{"ack", http.MethodPost, func(id string) string { return "/v1/tickets/" + id + "/ack" }, nil},
+	{"ack-revision", http.MethodPost, func(id string) string { return "/v1/tickets/" + id + "/ack-revision" }, map[string]any{"revision": "x"}},
 	{"pr-action", http.MethodPost, func(id string) string { return "/v1/tickets/" + id + "/pr-actions" }, map[string]any{"type": "merge", "head_sha": strings.Repeat("a", 40)}},
 }
 
@@ -197,7 +198,8 @@ func TestTicketMutationRoutesLegacyTokenUnchanged(t *testing.T) {
 	ts, _, _ := newMutationPolicyServer(t, nil, nil)
 	id := fileMutationTicket(t, ts, tokLegacy, "alpha")
 	for _, rt := range ticketMutationRoutes {
-		if rt.name == "pr-action" {
+		// ack-revision needs a real revision token; TestAckRevisionRouteAcknowledgesReadRevision covers it.
+		if rt.name == "pr-action" || rt.name == "ack-revision" {
 			continue
 		}
 		if code, _ := doBindingReq(t, ts, rt.method, rt.path(id), tokLegacy, "", rt.body); code != http.StatusOK {
@@ -357,5 +359,37 @@ func TestLegacySyncTokenUnchangedByAudit(t *testing.T) {
 	line := findRequestLine(t, logs.String(), "/v1/projects/alpha/roadmap/sync")
 	if strings.Contains(line, "participant=") || strings.Contains(line, "binding=") {
 		t.Fatalf("legacy sync should not record binding audit: %s", line)
+	}
+}
+
+// TestAckRevisionRouteAcknowledgesReadRevision checks the revision-bound ack route: a token read
+// from GET is accepted and returns an ack object; a malformed token is rejected with nothing
+// written; an unknown ticket is a plain 404.
+func TestAckRevisionRouteAcknowledgesReadRevision(t *testing.T) {
+	t.Parallel()
+	ts, _, _ := newMutationPolicyServer(t, nil, nil)
+	id := fileMutationTicket(t, ts, tokLegacy, "alpha")
+	code, detail := doBindingReq(t, ts, http.MethodGet, "/v1/tickets/"+id, tokLegacy, "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", code)
+	}
+	rev, _ := detail["revision"].(string)
+	if rev == "" {
+		t.Fatalf("GET ticket has no revision key: %v", detail)
+	}
+	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+id+"/ack-revision", tokLegacy, "", map[string]any{"revision": rev})
+	if code != http.StatusOK {
+		t.Fatalf("ack-revision status = %d, body %v, want 200", code, out)
+	}
+	if _, ok := out["ack"].(map[string]any); !ok {
+		t.Fatalf("ack-revision response has no ack object: %v", out)
+	}
+	code, out = doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+id+"/ack-revision", tokLegacy, "", map[string]any{"revision": "not-a-token"})
+	if code != http.StatusBadRequest || out["code"] != "invalid_revision" {
+		t.Fatalf("malformed revision status = %d code = %v, want 400 invalid_revision", code, out["code"])
+	}
+	code, _ = doBindingReq(t, ts, http.MethodPost, "/v1/tickets/ALPHA-999/ack-revision", tokLegacy, "", map[string]any{"revision": rev})
+	if code != http.StatusNotFound {
+		t.Fatalf("missing ticket status = %d, want 404", code)
 	}
 }

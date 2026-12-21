@@ -302,6 +302,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("DELETE /v1/tickets/{id}/watchers", s.requireAuth(http.HandlerFunc(s.handleRemoveWatchers)))
 	s.mux.Handle("GET /v1/attention", s.requireAuth(http.HandlerFunc(s.handleAttention)))
 	s.mux.Handle("POST /v1/tickets/{id}/ack", s.requireAuth(http.HandlerFunc(s.handleAckTicket)))
+	s.mux.Handle("POST /v1/tickets/{id}/ack-revision", s.requireAuth(http.HandlerFunc(s.handleAckTicketRevision)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/merge", s.requireAuth(http.HandlerFunc(s.handleMergeTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
@@ -1561,6 +1562,7 @@ func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 	if comments == nil {
 		comments = []model.Comment{}
 	}
+	rawComments := comments
 	gate := s.newReadGateForRequest(r)
 	t = gate.sanitizeTicket(t)
 	for i := range comments {
@@ -1571,11 +1573,29 @@ func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 	blocksRefs = slices.DeleteFunc(blocksRefs, func(ref model.DependencyRef) bool { return !gate.ticketIDReadable(ref.ID) })
 	writeJSON(w, http.StatusOK, model.TicketDetail{
 		Ticket:        t,
+		Revision:      ticketRevisionToken(t, rawComments, time.Now().UTC()),
 		DisplayID:     t.DisplayID(),
 		Comments:      comments,
 		SurveyStatus:  model.ComputeSurveyStatus(t, comments),
 		DependsOnRefs: dependsOnRefs,
 		BlocksRefs:    blocksRefs,
+	})
+}
+
+// ticketRevisionToken formats the revision a reader sees on a GET: the ticket ID, its updated_at,
+// its highest comment number (counting comments the caller cannot read), and the hub's read time.
+func ticketRevisionToken(t model.Ticket, comments []model.Comment, readAt time.Time) string {
+	maxN := 0
+	for _, c := range comments {
+		if n, err := strconv.Atoi(strings.TrimPrefix(c.ID, "c")); err == nil && n > maxN {
+			maxN = n
+		}
+	}
+	return model.FormatTicketRevision(model.TicketRevision{
+		TicketID:   t.ID,
+		UpdatedAt:  t.UpdatedAt,
+		CommentNum: maxN,
+		ReadAt:     readAt,
 	})
 }
 
@@ -2117,6 +2137,58 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 		items = []model.AttentionItem{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "epoch": curEpoch})
+}
+
+// ackRevisionReq is the body of POST /v1/tickets/{id}/ack-revision.
+type ackRevisionReq struct {
+	Revision string `json:"revision"`
+}
+
+// handleAckTicketRevision acknowledges a ticket bound to the revision token the reader saw.
+// It applies the same checks as handleAckTicket before it reads the token.
+func (s *Server) handleAckTicketRevision(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketUpdate, r.PathValue("id")) {
+		return
+	}
+	var req ackRevisionReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "body must be JSON with a revision")
+		return
+	}
+	res, err := s.hub.AckTicketRevision(r.PathValue("id"), actor, scope, req.Revision)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
+	if errors.Is(err, model.ErrInvalidRevision) {
+		writeError(w, http.StatusBadRequest, "invalid_revision", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ack_failed", err.Error())
+		return
+	}
+	body := ticketResponse(s.newReadGateForRequest(r).mutationTicket(res.Ticket))
+	key := model.CanonicalProject(actor)
+	if key == "" {
+		key = strings.TrimSpace(actor)
+	}
+	body["ack"] = map[string]any{
+		"project":            key,
+		"revision":           req.Revision,
+		"acked_by":           res.Ticket.AckedBy[key],
+		"seen_comments":      res.Ticket.SeenComments[key],
+		"changed_since_read": res.Outcome == model.RevisionChanged,
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) handleAckTicket(w http.ResponseWriter, r *http.Request) {
