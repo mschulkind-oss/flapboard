@@ -43,8 +43,33 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.3em;
+  justify-content: space-between;
+  gap: 0.3em 0.8em;
   font-size: 0.9em;
+  padding-bottom: 0.35em;
+  margin-bottom: 0.35em;
+  border-bottom: 1px solid var(--border);
+}
+
+.comment-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3em;
+}
+
+.comment-time {
+  margin-left: auto;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.comment[data-visibility='internal'] {
+  border-left: 3px solid var(--muted);
+}
+
+.comment[data-visibility='public'] {
+  border-left: 3px solid var(--blue);
 }
 
 .comment-depth-note,

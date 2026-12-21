@@ -130,7 +130,7 @@ describe('TicketDetail: states', () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('sync: {github: {issues: true}}'))
   })
 
-  it('keeps trust, sensitivity, provenance and external state out of the header line', () => {
+  it('shows trust and sensitivity in the header, keeps GitHub state in the rail', () => {
     const view = {
       ...sidingView,
       Ticket: { ...sidingView.Ticket, sensitivity: 'internal' },
@@ -140,7 +140,9 @@ describe('TicketDetail: states', () => {
     expect(within(header).getByText(view.DisplayID)).toBeVisible()
     expect(within(header).getByText(view.Ticket.kind)).toHaveClass('ds-badge')
     expect(within(header).getByText(view.Ticket.status)).toHaveClass('ds-badge')
-    expect(header).not.toHaveTextContent(/trust |sensitivity |provenance |GitHub open/)
+    expect(within(header).getByText('trust trusted')).toHaveClass('ds-badge')
+    expect(within(header).getByText('sensitivity internal')).toHaveClass('ds-badge')
+    expect(header).not.toHaveTextContent(/GitHub open/)
     const inspector = screen.getByRole('complementary', { name: 'Ticket info' })
     expect(within(inspector).getByText('trust trusted')).toHaveClass('ds-badge')
     expect(within(inspector).getByText('sensitivity internal')).toHaveClass('ds-badge')
@@ -1615,5 +1617,106 @@ describe('TicketPage fragment arrival', () => {
     await waitFor(() => expect(screen.getByText('Ticket not found')).toBeInTheDocument())
     await sleep(20)
     expect(scrolled).toEqual([])
+  })
+})
+
+describe('TicketDetail Delivery 3a layout (§10.2)', () => {
+  const longBody = Array.from(
+    { length: 8 },
+    (_, i) => `Paragraph ${i + 1}. ${'Lorem ipsum dolor sit amet, consectetur. '.repeat(8)}`,
+  ).join('\n\n')
+
+  function positions(container: HTMLElement) {
+    const graph = screen.getByTestId('dependency-graph')
+    const head = container.querySelector('.detail-head') as HTMLElement
+    const body = container.querySelector('.detail-body') as HTMLElement
+    return { graph, head, body }
+  }
+
+  it('renders dependencies in .ticket-main directly under the header, above PR panels and body', () => {
+    const view: TicketView = {
+      ...prActionsView,
+      Ticket: { ...prActionsView.Ticket, body: longBody },
+      DependsOnRefs: linkedView.DependsOnRefs,
+      BlocksRefs: linkedView.BlocksRefs,
+    }
+    const { container } = render(<TicketDetail view={view} />)
+    const { graph, head, body } = positions(container)
+    expect(graph.closest('.ticket-main')).not.toBeNull()
+    expect(graph.closest('.ticket-inspector')).toBeNull()
+    expect(head.compareDocumentPosition(graph) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(graph.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const pr = container.querySelector(
+      '.ticket-main .pr-actions, .ticket-main [data-testid="pr-actions"]',
+    )
+    if (pr) {
+      expect(graph.compareDocumentPosition(pr) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
+    expect(body).toHaveClass('detail-body')
+    expect(body.querySelector('.markdown-body')).not.toBeNull()
+  })
+
+  it('places unavailable dependencies above the body too', () => {
+    const view: TicketView = {
+      ...baseView,
+      Ticket: { ...baseView.Ticket, body: longBody },
+      DependenciesUnavailable: true,
+    }
+    const { container } = render(<TicketDetail view={view} />)
+    const { graph, body } = positions(container)
+    expect(graph.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('keeps the body first when a ticket has no dependencies', () => {
+    const view: TicketView = {
+      ...baseView,
+      Ticket: { ...baseView.Ticket, body: longBody },
+      DependsOnRefs: [],
+      BlocksRefs: [],
+      DependenciesUnavailable: false,
+    }
+    const { container } = render(<TicketDetail view={view} />)
+    const { graph, body } = positions(container)
+    expect(body.compareDocumentPosition(graph) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('omits inapplicable optional inspector rows instead of rendering empty values', () => {
+    const view: TicketView = {
+      ...baseView,
+      Ticket: {
+        ...baseView.Ticket,
+        trust: undefined,
+        provenance: undefined,
+        sensitivity: undefined,
+        aliases: [],
+        topics: [],
+        labels: [],
+        watchers: [],
+        external_ref: null,
+      },
+    }
+    render(<TicketDetail view={view} />)
+    const inspector = screen.getByRole('complementary', { name: 'Ticket info' })
+    for (const label of [
+      'Trust',
+      'Provenance',
+      'Sensitivity',
+      'Formerly',
+      'Topics',
+      'Labels',
+      'Watchers',
+      'External',
+    ]) {
+      expect(within(inspector).queryByText(label)).toBeNull()
+    }
+    for (const label of ['Project', 'Status', 'Kind', 'Priority', 'Created', 'Updated']) {
+      expect(within(inspector).getByText(label)).toBeInTheDocument()
+    }
+  })
+
+  it('keeps the UpstreamFilingPanel collapsed by default', () => {
+    render(<TicketDetail view={sidingView} />)
+    expect(screen.getByText('File on GitHub…')).toBeInTheDocument()
+    expect(screen.getByText('File on GitHub…').closest('details')).not.toHaveAttribute('open')
   })
 })

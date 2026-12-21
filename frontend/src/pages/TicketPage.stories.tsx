@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
 import { MemoryRouter } from 'react-router-dom'
-import { TicketDetail, TicketState } from './TicketPage'
+import { TicketDetail, TicketState, type TicketView } from './TicketPage'
 import {
   activeView,
   deepThreadedView,
@@ -127,4 +127,50 @@ export const ShellMobile390: StoryObj<typeof TicketState> = {
 }
 export const ShellLoadingFallback: StoryObj<typeof TicketState> = {
   render: () => <TicketState id="FLAP-14" load={{ state: 'loading' }} />,
+}
+
+/**
+ * Delivery 3a placement fixture (§10.2): a long multi-paragraph body with populated PR panels and
+ * dependency edges, so the 1280×800 story proves the graph stays above the fold.
+ */
+const longBody = Array.from(
+  { length: 12 },
+  (_, i) =>
+    `Paragraph ${i + 1}. ${'Lorem ipsum dolor sit amet, consectetur adipiscing elit. '.repeat(6)}`,
+).join('\n\n')
+const longPanelsView: TicketView = {
+  ...prActionsView,
+  Ticket: { ...prActionsView.Ticket, body: longBody },
+  DependsOnRefs: linkedView.DependsOnRefs,
+  BlocksRefs: linkedView.BlocksRefs,
+}
+
+/** 1280×800 long-body + PR panels + dependencies, dark theme: graph sits above the fold. */
+export const Desktop1280LongBodyDark: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState
+      id="FLAP-14"
+      load={{ state: 'ready', view: longPanelsView }}
+      live="LIVE"
+      initialTheme="dark"
+    />
+  ),
+  parameters: { viewport: { defaultViewport: 'desktop1280' } },
+}
+/** 1280×800 long-body + PR panels + dependencies, light theme. */
+export const Desktop1280LongBodyLight: StoryObj<typeof TicketState> = {
+  render: () => (
+    <TicketState
+      id="FLAP-14"
+      load={{ state: 'ready', view: longPanelsView }}
+      live="LIVE"
+      initialTheme="light"
+    />
+  ),
+  parameters: { viewport: { defaultViewport: 'desktop1280' } },
+}
+/** 390×844 long-body + PR panels + dependencies: stacks with no horizontal overflow. */
+export const Mobile390LongBody: StoryObj<typeof TicketState> = {
+  render: () => <TicketState id="FLAP-14" load={{ state: 'ready', view: longPanelsView }} />,
+  parameters: { viewport: { defaultViewport: 'mobile390' } },
 }

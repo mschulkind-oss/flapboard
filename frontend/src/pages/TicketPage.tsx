@@ -725,65 +725,55 @@ function Inspector({
         <Field label="Reporter" title={t.reporter ?? ''}>
           {t.reporter ? <ReporterView t={t} projects={projects} /> : <HonestValue value={null} />}
         </Field>
-        <Field label="Trust">
-          {t.trust ? (
+        {t.trust && (
+          <Field label="Trust">
             <Badge tone="neutral">{`trust ${t.trust}`}</Badge>
-          ) : (
-            <HonestValue value={null} />
-          )}
-        </Field>
-        <Field label="Provenance">
-          {t.provenance ? (
+          </Field>
+        )}
+        {t.provenance && (
+          <Field label="Provenance">
             <Badge tone="neutral">{`provenance ${t.provenance}`}</Badge>
-          ) : (
-            <HonestValue value={null} />
-          )}
-        </Field>
-        <Field label="Sensitivity">
-          {t.sensitivity ? (
+          </Field>
+        )}
+        {t.sensitivity && (
+          <Field label="Sensitivity">
             <Badge tone="warn">{`sensitivity ${t.sensitivity}`}</Badge>
-          ) : (
-            <HonestValue value={null} />
-          )}
-        </Field>
+          </Field>
+        )}
         <Field label="Created">
           <RelativeTime value={t.created_at} />
         </Field>
         <Field label="Updated">
           <RelativeTime value={t.updated_at} />
         </Field>
-        <Field label="Formerly">
-          {t.aliases && t.aliases.length > 0 ? (
-            t.aliases.map((a) => (
+        {t.aliases && t.aliases.length > 0 && (
+          <Field label="Formerly">
+            {t.aliases.map((a) => (
               <span key={a} className="alias-tag">
                 {a}{' '}
               </span>
-            ))
-          ) : (
-            <HonestValue value={null} inapplicable />
-          )}
-        </Field>
-        <Field label="Topics">
-          {t.topics && t.topics.length > 0 ? (
-            t.topics.map((tp) => (
+            ))}
+          </Field>
+        )}
+        {t.topics && t.topics.length > 0 && (
+          <Field label="Topics">
+            {t.topics.map((tp) => (
               <a key={tp} href={`/?topic=${encodeURIComponent(tp)}`} className="topic-chip">
                 <Badge>#{tp}</Badge>
               </a>
-            ))
-          ) : (
-            <HonestValue value={null} inapplicable />
-          )}
-        </Field>
-        <Field label="Labels">
-          {t.labels && t.labels.length > 0 ? (
-            t.labels.map((l) => <Badge key={l}>{l}</Badge>)
-          ) : (
-            <HonestValue value={null} inapplicable />
-          )}
-        </Field>
-        <Field label="Watchers">
-          {t.watchers && t.watchers.length > 0 ? (
-            t.watchers.map((wa, i) => (
+            ))}
+          </Field>
+        )}
+        {t.labels && t.labels.length > 0 && (
+          <Field label="Labels">
+            {t.labels.map((l) => (
+              <Badge key={l}>{l}</Badge>
+            ))}
+          </Field>
+        )}
+        {t.watchers && t.watchers.length > 0 && (
+          <Field label="Watchers">
+            {t.watchers.map((wa, i) => (
               <span key={wa}>
                 {i > 0 && ', '}
                 <ActorLink
@@ -793,28 +783,26 @@ function Inspector({
                   projects={projects}
                 />
               </span>
-            ))
-          ) : (
-            <HonestValue value={null} inapplicable />
-          )}
-        </Field>
-        <Field label="External">
-          {ext?.url ? (
-            <a href={ext.url} target="_blank" rel="noopener noreferrer">
-              {ext.key || 'GitHub'} ↗
-            </a>
-          ) : ext?.key ? (
-            <span>{ext.key}</span>
-          ) : (
-            <HonestValue value={null} inapplicable />
-          )}
-          {ext?.state && (
-            <>
-              {' '}
-              <Badge tone="info">{`GitHub ${ext.state}`}</Badge>
-            </>
-          )}
-        </Field>
+            ))}
+          </Field>
+        )}
+        {(ext?.url || ext?.key) && (
+          <Field label="External">
+            {ext?.url ? (
+              <a href={ext.url} target="_blank" rel="noopener noreferrer">
+                {ext.key || 'GitHub'} ↗
+              </a>
+            ) : (
+              <span>{ext?.key}</span>
+            )}
+            {ext?.state && (
+              <>
+                {' '}
+                <Badge tone="info">{`GitHub ${ext.state}`}</Badge>
+              </>
+            )}
+          </Field>
+        )}
       </dl>
       <RelationshipsAndContext view={view} />
       {view.ShowFileOnGitHubPanel ? (
@@ -834,35 +822,60 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
   const isGitHub = t.external_ref?.adapter === 'github'
   const badge = t.external_ref ? externalBadge(t.external_ref) : ''
   const comments = view.CommentTree ?? []
+  // Dependencies sit directly under the header whenever they exist or are unavailable, so the graph
+  // stays above the 1280×800 fold ahead of PR panels, the body, and the survey scorecard (§10.2).
+  const hasDeps = (view.DependsOnRefs?.length ?? 0) > 0 || (view.BlocksRefs?.length ?? 0) > 0
+  const depsFirst = hasDeps || Boolean(view.DependenciesUnavailable)
+  const deps = (
+    <Band title="Dependencies">
+      <DependencyGraph
+        center={{
+          display_id: view.DisplayID,
+          title: t.title,
+          project: t.project,
+          status: t.status,
+        }}
+        dependsOn={toGraphNodes(view.DependsOnRefs, 'depends_on')}
+        blocks={toGraphNodes(view.BlocksRefs, 'blocks')}
+        unavailable={view.DependenciesUnavailable}
+      />
+    </Band>
+  )
   return (
     <article className="ticket-detail" data-testid="ticket-detail" aria-labelledby="ticket-title">
-      <header className="ticket-header">
-        <p className="ticket-kicker">
-          <code>{view.DisplayID}</code> <Badge tone="neutral">{t.kind}</Badge>{' '}
-          <Badge tone={statusTone(t.status)}>{t.status || 'no status'}</Badge>{' '}
-          {badge && t.external_ref?.url && (
-            <a
-              className="external-badge"
-              href={t.external_ref.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              title={t.external_ref.key || undefined}
-            >
-              {badge}
-            </a>
-          )}
-          {badge && !t.external_ref?.url && (
-            <span className="external-badge" title={t.external_ref?.key || undefined}>
-              {badge}
-            </span>
-          )}{' '}
-          {view.SurveyStatus && <span className="survey-pill">SURVEY</span>}{' '}
-          {t.lifecycle_state === 'quarantined' && <Badge tone="danger">QUARANTINED</Badge>}
-        </p>
-        <h1 id="ticket-title">{t.title}</h1>
-      </header>
       <div className="ticket-layout">
         <div className="ticket-main">
+          <header className="ticket-header detail-head">
+            <p className="ticket-kicker detail-id-row">
+              <code className="detail-id">{t.id}</code>
+              {t.slug && <span className="detail-slug">{t.slug}</span>}
+              <Badge tone={statusTone(t.status)}>{t.status || 'no status'}</Badge>
+              <Badge tone="neutral">{t.kind}</Badge>
+              {badge && t.external_ref?.url && (
+                <a
+                  className="external-badge"
+                  href={t.external_ref.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={t.external_ref.key || undefined}
+                >
+                  {badge}
+                </a>
+              )}
+              {badge && !t.external_ref?.url && (
+                <span className="external-badge" title={t.external_ref?.key || undefined}>
+                  {badge}
+                </span>
+              )}
+              {view.SurveyStatus && <span className="survey-pill">SURVEY</span>}
+              {t.lifecycle_state === 'quarantined' && <Badge tone="danger">QUARANTINED</Badge>}
+              {t.trust && <Badge tone="neutral">{`trust ${t.trust}`}</Badge>}
+              {t.sensitivity && <Badge tone="warn">{`sensitivity ${t.sensitivity}`}</Badge>}
+              {t.provenance && <Badge tone="neutral">{`provenance ${t.provenance}`}</Badge>}
+            </p>
+            <h1 id="ticket-title">{t.title}</h1>
+          </header>
+          {depsFirst && deps}
           <PRMetaStrip
             direction={t.external_ref?.direction}
             headSHA={t.external_ref?.head_sha}
@@ -875,15 +888,16 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
             readOnly={view.ReadOnly}
             onChanged={onChanged ?? (() => undefined)}
           />
-          <Band title="Body">
+          <section className="detail-body" aria-label="Body">
             {t.body && t.body.trim() !== '' ? (
-              <MarkdownView source={t.body} projects={projects} />
+              <MarkdownView source={t.body} projects={projects} className="markdown-body" />
             ) : (
               <p className="muted">
                 <em>No description provided.</em>
               </p>
             )}
-          </Band>
+          </section>
+          {!depsFirst && deps}
           {view.ShowUpstreamSyncTip && (
             <div className="upstream-sync-tip" role="note">
               <strong>Tip:</strong> This issue is linked to GitHub. Enable Phase 1{' '}
@@ -895,19 +909,6 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
             </div>
           )}
           <SurveyScorecard view={view} projects={projects} />
-          <Band title="Dependencies">
-            <DependencyGraph
-              center={{
-                display_id: view.DisplayID,
-                title: t.title,
-                project: t.project,
-                status: t.status,
-              }}
-              dependsOn={toGraphNodes(view.DependsOnRefs, 'depends_on')}
-              blocks={toGraphNodes(view.BlocksRefs, 'blocks')}
-              unavailable={view.DependenciesUnavailable}
-            />
-          </Band>
           <Band title={`Discussion (${view.CommentCount ?? comments.length})`}>
             {isGitHub && (
               <p className="comments-note muted">
@@ -975,12 +976,6 @@ function TicketChrome({
       </nav>
       <div className="ticket-topbar-group">
         <HumanAuthControl sidebar={sidebar} />
-        <a href="/feedback" className="ds-btn">
-          Send Feedback
-        </a>
-        <span className="link-mode-badge" title="Document link target">
-          {sidebar?.VantageActive ? 'Docs: Vantage' : 'Docs: GitHub'}
-        </span>
         <a href={`/?project=${encodeURIComponent(ticket.project)}`} className="ds-btn">
           ← {ticket.project}
         </a>

@@ -460,3 +460,39 @@
 .sev-trivial {
   color: var(--text-secondary);
 }
+
+/* Integrated primary card (§10.2): canonical ID, status, and title share one header; the body
+   sits under a hairline. */
+.detail-id-row {
+  align-items: center;
+}
+
+.detail-id {
+  font-family: var(--mono);
+  font-weight: 700;
+  color: var(--amber-ink);
+}
+
+.detail-slug {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.detail-body {
+  border-top: 1px solid var(--border);
+  padding-top: var(--s-3);
+  min-width: 0;
+}
+
+/* Single integrated header block for the primary card: ID row above the title. */
+.detail-head {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.markdown-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

@@ -207,29 +207,34 @@ function CommentNode({
         className="comment"
         aria-label={`Comment ${c.id} by ${c.author}`}
         data-resolved={c.resolved ? 'true' : 'false'}
+        data-visibility={external || c.visibility ? (isPublic ? 'public' : 'internal') : undefined}
       >
         <header className="comment-head">
-          <a href={`#comment-${c.id}`} id={c.id} className="comment-id">
-            {c.id}
-          </a>{' '}
-          <ActorLink actor={c.author} className="comment-author" projects={projects} />
-          {c.to && c.to.length > 0 && (
-            <span className="comment-to"> → {c.to.map((t) => `@${t}`).join(' ')}</span>
-          )}{' '}
-          <RelativeTime value={c.created_at} />{' '}
-          {c.resolved ? <Badge tone="ok">resolved</Badge> : <Badge tone="warn">open</Badge>}{' '}
-          {c.resolved && c.resolved_by ? (
-            <span className="comment-resolved-by">{`resolved by ${c.resolved_by}`}</span>
-          ) : null}{' '}
-          {external || c.visibility ? (
-            <Badge tone={isPublic ? 'info' : 'neutral'}>{isPublic ? 'public' : 'internal'}</Badge>
-          ) : null}{' '}
-          {node.IsAuthor && <Badge tone="neutral">OP</Badge>}{' '}
-          {node.IsOwner && <Badge tone="neutral">owner</Badge>}
-          {c.trust && <Badge tone="neutral">{`trust ${c.trust}`}</Badge>}{' '}
-          {c.sensitivity && <Badge tone="warn">{`sensitivity ${c.sensitivity}`}</Badge>}
-          {c.external_state && <Badge tone="info">{`GitHub ${c.external_state}`}</Badge>}
-          {depth > MAX_INDENT_DEPTH && <span className="comment-depth-note"> depth {depth}</span>}
+          <span className="comment-meta">
+            <a href={`#comment-${c.id}`} id={c.id} className="comment-id">
+              {c.id}
+            </a>{' '}
+            <ActorLink actor={c.author} className="comment-author" projects={projects} />
+            {c.to && c.to.length > 0 && (
+              <span className="comment-to"> → {c.to.map((t) => `@${t}`).join(' ')}</span>
+            )}{' '}
+            {c.resolved ? <Badge tone="ok">resolved</Badge> : null}{' '}
+            {c.resolved && c.resolved_by ? (
+              <span className="comment-resolved-by">{`resolved by ${c.resolved_by}`}</span>
+            ) : null}{' '}
+            {external || c.visibility ? (
+              <Badge tone={isPublic ? 'info' : 'neutral'}>{isPublic ? 'public' : 'internal'}</Badge>
+            ) : null}{' '}
+            {node.IsAuthor && <Badge tone="neutral">OP</Badge>}{' '}
+            {node.IsOwner && <Badge tone="neutral">owner</Badge>}
+            {c.trust && <Badge tone="neutral">{`trust ${c.trust}`}</Badge>}{' '}
+            {c.sensitivity && <Badge tone="warn">{`sensitivity ${c.sensitivity}`}</Badge>}
+            {c.external_state && <Badge tone="info">{`GitHub ${c.external_state}`}</Badge>}
+            {depth > MAX_INDENT_DEPTH && <span className="comment-depth-note"> depth {depth}</span>}
+          </span>
+          <span className="comment-time">
+            <RelativeTime value={c.created_at} />
+          </span>
         </header>
         <MarkdownView source={c.body} className="comment-body" projects={projects} />
         {c.source_ref && (

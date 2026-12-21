@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CommentThread, MAX_INDENT_DEPTH, type CommentData, type ThreadNode } from './CommentThread'
 import type { ProjectDirectory } from './MarkdownView'
@@ -281,5 +281,39 @@ describe('CommentThread relative timestamps', () => {
   it('keeps rendering without a projects prop', () => {
     const { container } = render(<CommentThread nodes={[node('c1', 0)]} />)
     expect(container.querySelector('.comment-author')).toHaveTextContent('alice')
+  })
+})
+
+describe('CommentThread header split (§10.2)', () => {
+  it('separates left-aligned metadata from a right-aligned timestamp', () => {
+    const { container } = render(
+      <CommentThread
+        nodes={[node('c1', 0, [], { author: 'alice', created_at: '2026-12-18T00:00:00Z' })]}
+      />,
+    )
+    const head = container.querySelector('.comment-head') as HTMLElement
+    const meta = head.querySelector('.comment-meta') as HTMLElement
+    const time = head.querySelector('.comment-time') as HTMLElement
+    expect(meta).toContainElement(head.querySelector('.comment-id') as HTMLElement)
+    expect(meta).not.toContainElement(time)
+    expect(time).toBeInTheDocument()
+  })
+
+  it('distinguishes internal and public comments on GitHub-linked tickets', () => {
+    const { container } = render(
+      <CommentThread
+        external
+        nodes={[
+          node('c1', 0, [], { visibility: 'internal' }),
+          node('c2', 0, [], { visibility: 'public' }),
+        ]}
+      />,
+    )
+    const internal = container.querySelector('#c1')?.closest('.comment')
+    const pub = container.querySelector('#c2')?.closest('.comment')
+    expect(internal).toHaveAttribute('data-visibility', 'internal')
+    expect(pub).toHaveAttribute('data-visibility', 'public')
+    expect(within(internal as HTMLElement).getByText('internal')).toBeInTheDocument()
+    expect(within(pub as HTMLElement).getByText('public')).toBeInTheDocument()
   })
 })
