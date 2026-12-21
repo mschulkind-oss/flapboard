@@ -86,8 +86,8 @@ func TestSecondaryWatchInfersOwnerFromActorWithoutFor(t *testing.T) {
 	}
 }
 
-// TestSecondaryWatchGraceAndAllEventsFlags covers the --grace and --all-events flags: grace reaches
-// the stream, all_events is opt-in, and a bad or misplaced grace is refused before any request.
+// TestSecondaryWatchGraceAndAllEventsFlags covers the --grace flag and the opt-in all_events query: grace reaches
+// the stream, all_events is never set by default, and a bad or misplaced grace is refused before any request.
 func TestSecondaryWatchGraceAndAllEventsFlags(t *testing.T) {
 	q, err := runWatch(t, map[string]string{"FLAPBOARD_FOR": "alpha"}, "--ticket", "BETA-1", "--grace", "30s")
 	if err != nil {
@@ -98,14 +98,6 @@ func TestSecondaryWatchGraceAndAllEventsFlags(t *testing.T) {
 	}
 	if q.Get("all_events") != "" {
 		t.Fatalf("all_events set without --all-events: %v", q)
-	}
-
-	q, err = runWatch(t, map[string]string{"FLAPBOARD_FOR": "alpha"}, "--for", "alpha", "--all-events")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if q.Get("all_events") != "1" {
-		t.Fatalf("all_events = %q, want 1 on a broad --for stream", q.Get("all_events"))
 	}
 
 	if _, err := runWatch(t, nil, "--ticket", "BETA-1", "--grace", "-1s"); err == nil || !strings.Contains(err.Error(), "--grace") {

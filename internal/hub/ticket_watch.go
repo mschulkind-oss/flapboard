@@ -194,9 +194,9 @@ func (h *Hub) cancelTicketWatchGrace(project, ticketID string) {
 }
 
 // TicketWatchSuppresses reports whether a live event should be withheld from f. Only broad
-// project-duty streams are covered: a stream with ticket filters is a secondary, and --all-events
-// opts out. Every ForProject must have a registered secondary for the event's ticket, so a
-// multi-project primary still receives an event that another watched project makes eligible.
+// project-duty streams are covered: a stream with ticket filters is a secondary, and the opt-in
+// AllEvents routing flag lifts suppression. Every ForProject must have a registered secondary for the
+// event's ticket, so a multi-project primary still receives an event that another watched project makes eligible.
 func (h *Hub) TicketWatchSuppresses(f index.EventFilter, ev model.Event) bool {
 	if h == nil || h.tw == nil || f.AllEvents || len(f.ForProjects) == 0 || len(f.Tickets) > 0 || ev.TicketID == "" {
 		return false

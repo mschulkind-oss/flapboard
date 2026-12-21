@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -16,21 +17,23 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// preBridgeRef is the immediate pre-bridge revision: the lane base this bridge commit is built on.
-// Its typed writer round-trips the feature fields it already models but drops any unknown key, so it
-// is the baseline that proves the rollback hazard for frontmatter a newer binary writes.
-const preBridgeRef = "4c7726c6574947bf9411e26c2e1638a2380e1509"
+// preBridgeRef is the immediate pre-bridge revision (fd1a287^). Its typed writer drops any unknown key,
+// so it is the baseline that proves the rollback hazard for frontmatter a newer binary writes.
+const preBridgeRef = "1bb8b61933da6c85584c29bdd109197cbe1b5b3d"
 
-// modelLessRef predates the lifecycle model fields entirely. Its writer drops watcher_rules and
-// terminal_changed_at on the first ordinary rewrite; this is the concrete rollback hazard for the feature.
-const modelLessRef = "64260b8"
+// modelLessRef predates the lifecycle model fields entirely (e36c4b3^, the last pre-al-model writer). Its
+// writer drops watcher_rules and terminal_changed_at on the first ordinary rewrite; this is the concrete
+// rollback hazard for the feature.
+const modelLessRef = "64260b80b9265e8ccd913488500516e22e70c588"
 
 // skewFrontmatter is the frontmatter a feature binary would write. It is raw YAML so the fixture does
 // not depend on any model type. future_scalar stands in for a key no shipped binary models.
 const skewFrontmatter = "watcher_rules:\n  alice:\n    states: [in_progress]\n    metadata: true\n" +
 	"terminal_changed_at: 2026-12-20T09:30:00Z\nfuture_scalar: 7\n"
 
-func buildSkewBinary(t *testing.T, ref string) string {
+// buildSkewBinary builds ./cmd/flapboard from ref (the working tree when ref is empty) with the given
+// build tags, if any.
+func buildSkewBinary(t *testing.T, ref string, tags ...string) string {
 	t.Helper()
 	root, err := filepath.Abs("../..")
 	if err != nil {
@@ -45,7 +48,11 @@ func buildSkewBinary(t *testing.T, ref string) string {
 		}
 	}
 	bin := filepath.Join(t.TempDir(), "flapboard")
-	cmd := exec.Command("go", "build", "-o", bin, "./cmd/flapboard")
+	args := []string{"build", "-o", bin}
+	if len(tags) > 0 {
+		args = append(args, "-tags", strings.Join(tags, ","))
+	}
+	cmd := exec.Command("go", append(args, "./cmd/flapboard")...)
 	cmd.Dir = src
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build (%s): %v\n%s", ref, err, out)
@@ -262,23 +269,68 @@ func TestModelLessWriterDropsFeatureFrontmatter(t *testing.T) {
 	}
 }
 
-// TestBridgeWriterPreservesFeatureFrontmatterAcrossSkew runs the bridge binary through each ordinary
-// rewrite and proves watcher_rules and the terminal-transition field survive exactly, with unknown keys
-// intact, after every step.
+// skewOutput runs one flapboard command against the hub in dir and returns its stdout.
+func skewOutput(t *testing.T, bin, dir string, args ...string) []byte {
+	t.Helper()
+	tok, err := os.ReadFile(filepath.Join(dir, "token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := strings.TrimSpace(readFileOrEmpty(t, filepath.Join(dir, "addr")))
+	cmd := exec.Command(bin, args...)
+	cmd.Env = append(os.Environ(), "FLAPBOARD_URL=http://"+addr,
+		"FLAPBOARD_TOKEN="+strings.TrimSpace(string(tok)), "FLAPBOARD_ACTOR=tillr")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("%s %v: %v\n%s", bin, args, err, stderr.String())
+	}
+	return stdout.Bytes()
+}
+
+// TestBridgeWriterPreservesFeatureFrontmatterAcrossSkew runs the bridge binary (built with -tags
+// bridge_only) through each ordinary rewrite and proves watcher_rules, terminal_changed_at, and the
+// unknown future_scalar survive verbatim after every step. The bridge must also expose none of the
+// feature surface: show --json omits the fields, --all-events is rejected, and watch help names no
+// watch-on, unwatch-on, or all-events.
 func TestBridgeWriterPreservesFeatureFrontmatterAcrossSkew(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the bridge binary")
 	}
-	bin := buildSkewBinary(t, "")
+	bin := buildSkewBinary(t, "", "bridge_only")
 	var want map[string]any
 	if err := yaml.Unmarshal([]byte(skewFrontmatter), &want); err != nil {
 		t.Fatal(err)
 	}
-	runSkewRewrites(t, bin, t.TempDir(), func(step string, fm map[string]any, raw []byte) {
+	dir := t.TempDir()
+	runSkewRewrites(t, bin, dir, func(step string, fm map[string]any, raw []byte) {
 		for k, v := range want {
 			if !reflect.DeepEqual(fm[k], v) {
 				t.Fatalf("bridge rewrite at %q changed %s: got %#v, want %#v\n%s", step, k, fm[k], v, raw)
 			}
 		}
 	})
+
+	stop := skewHub(t, bin, dir, false)
+	defer stop()
+	var shown map[string]any
+	if err := json.Unmarshal(skewOutput(t, bin, dir, "show", "OTHER-1", "--json"), &shown); err != nil {
+		t.Fatalf("show --json: %v", err)
+	}
+	for k := range want {
+		if _, ok := shown[k]; ok {
+			t.Fatalf("bridge show --json emits %s", k)
+		}
+	}
+
+	cmd := exec.Command(bin, "watch", "--for", "tillr", "--all-events", "--once")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("bridge accepted --all-events:\n%s", out)
+	}
+	help, _ := exec.Command(bin, "watch", "-h").CombinedOutput()
+	for _, banned := range []string{"watch-on", "unwatch-on", "all-events"} {
+		if strings.Contains(string(help), banned) {
+			t.Fatalf("bridge watch help mentions %q:\n%s", banned, help)
+		}
+	}
 }

@@ -3992,7 +3992,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	actionable := fs.Bool("actionable", false, "skip passive bookkeeping events (ticket.acked and open -> in_progress status changes); explicit reping wakes, tickets, comments, mentions, attention items, and terminal/needs_info transitions still arrive")
 	compact := fs.Bool("compact", false, "one concise line per event, e.g. 'PROJ-12 · comment c1 by actor (seq 17)' (ignored with --json)")
 	grace := fs.String("grace", "", "with --ticket and no --for, the re-arm grace window before a secondary watcher's un-acked attention bubbles up to the owning project's --for stream (default 15s; 0s disables the window)")
-	allEvents := fs.Bool("all-events", false, "with --for, also deliver live events that a connected secondary --ticket watcher already covers (duplicate delivery)")
+	addAllEvents := registerWatchAllEvents(fs)
 	var forProjs, projects, watchers, topics, tickets, statuses, kinds, types, excludeActors stringSlice
 	fs.Var(&forProjs, "for", "responsible project slug (repeatable, or FLAPBOARD_FOR): catches up on pending attention first, then watches project + cross-project threads without self-echo")
 	fs.Var(&projects, "project", "project filter (repeatable)")
@@ -4080,9 +4080,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	if *includeSelf {
 		q.Set("include_self", "1")
 	}
-	if *allEvents {
-		q.Set("all_events", "1")
-	}
+	addAllEvents(q)
 	if secondary && owner != "" {
 		q.Set("owner", owner)
 		if graceRaw != "" {

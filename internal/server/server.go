@@ -2495,7 +2495,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		Statuses:    q["status"],
 		Kinds:       q["kind"],
 		Types:       q["type"],
-		AllEvents:   q.Get("all_events") == "1" || strings.EqualFold(q.Get("all_events"), "true"),
+		AllEvents:   allEventsRequested(q),
 	}
 	// Dependency fulfillment events are projected after matching (a legacy-resolved event may
 	// become ticket.all_dependencies_resolved only once its visible blockers are known), so the
