@@ -2,7 +2,7 @@
 
 **Status:** 2026-12-20 — Shipped reference. The original design is graduated in [`policy-and-external-lifecycle.md`](../design/policy-and-external-lifecycle.md); its retired companion plan is [`policy-and-external-lifecycle-plan.md`](../design/policy-and-external-lifecycle-plan.md). The verified state machine remains in [`external-lifecycle.sm`](../design/external-lifecycle.sm).
 
-The policy decisions and storage contracts through D-PE8 are shipped. Two follow-ups remain distinct from that core: the hub does not yet consume `triage_complete` to route Gate 3 or let an agent request human judgment, and attributable per-item trust-change history is still unshipped. A current trust value is not evidence of a prior human decision.
+The policy decisions and storage contracts through D-PE8 are shipped. Part 1 of the triage-routing work is also shipped: the hub consumes `triage_complete` through `POST /v1/tickets/{id}/triage-complete` and `flapboard policy triage-complete` (see [Triage completion](#45-triage-completion-shipped-triage-routing)). Two follow-ups remain unshipped: agent requests for human judgment (`judgment-requests.yaml`, `flapboard policy request-judgment`, and the design-approval channel), and attributable per-item trust-change history. A current trust value is not evidence of a prior human decision.
 
 ## 1. Context, Goals, and Related Work
 
@@ -110,7 +110,7 @@ These are designer decisions the owner may overturn ([D-PE8](#7-decision-ledger)
 
 **Intake, attention and legacy holds.** When `gate:admit` allows, intake records `lifecycle_state: admitted` and keeps `trust: untrusted`. The item then reaches `watch --for` and attention like any admitted item, with its existing untrusted labeling. It produces no `/outbox` card. This applies to both external tickets and imported external comments. A ticket that is already `quarantined` stays held until a human admits or declines it in `/outbox`. The refresh path and `PromoteQuarantinedTrustedTickets` release such a ticket only when the winning admit rule is a `trusted-author:` match, never because of `default:consider`. Explicit holds keep working: an explicit `lifecycle_state` passed to intake, bridge cross-trust quarantine, and any `PolicyRule` that sets `gate:admit` to `require_human` or `deny`.
 
-**Lifecycle specification.** The new defaults need no new state, event, transition or guard in [`external-lifecycle.sm`](../design/external-lifecycle.sm). Two existing paths already cover them. `inbound_received → triaging` is taken when `gate:admit` allows, and `inbound_received → quarantined` remains for configured holds. `IngestInput.Trusted` keeps its name and now means "the `gate:admit` decision allowed". Renaming it would force a regeneration and a wire-name change for no behavior change, so the rename is rejected. Only the rationale text for the machine, `quarantined`, `ingest`, `admit` and the `inbound` subsystem changes, to describe a configured hold rather than a default for every untrusted item. An unverified bug takes no transition and stays in investigation. Tg-3 does not wire `triage_complete` into the hub. That leaves Gate 3 routing, and a way for an agent to ask a human for judgment, as follow-up work. The existing Gate 3 card keeps serving tickets that are already in `awaiting_build_approval`.
+**Lifecycle specification.** The new defaults need no new state, event, transition or guard in [`external-lifecycle.sm`](../design/external-lifecycle.sm). Two existing paths already cover them. `inbound_received → triaging` is taken when `gate:admit` allows, and `inbound_received → quarantined` remains for configured holds. `IngestInput.Trusted` keeps its name and now means "the `gate:admit` decision allowed". Renaming it would force a regeneration and a wire-name change for no behavior change, so the rename is rejected. Only the rationale text for the machine, `quarantined`, `ingest`, `admit` and the `inbound` subsystem changes, to describe a configured hold rather than a default for every untrusted item. An unverified bug takes no transition and stays in investigation. Gate 3 routing of `triage_complete` is shipped in the hub (see [§4.5](#45-triage-completion-shipped-triage-routing)). An agent request for human judgment is not yet shipped. The existing Gate 3 card keeps serving tickets that are already in `awaiting_build_approval`.
 
 **Explain and defaults.** `policy.EffectiveDefaults` gains `external_defaults` (with `consider`, `repair`, `design`). `flapboard policy rules` prints it. The setting rows in `RulesForPrincipal` describe the effective `gate:admit`, `gate:build` and `gate:design` defaults. Explain reports the matched rule ID, origin and remedy listed above.
 
@@ -135,12 +135,30 @@ Older binaries ignore hub `policy.external_defaults` and fall back to the legacy
 |---|---|---|
 | **1. Inbound Admit** | External source → agent context | `auto` for consideration with `consider: allow`; configured `hold`, explicit gate rules, legacy holds, and cross-trust quarantine stay human-gated |
 | **2. Triage & Proposal** | Admitted ticket → classification & brief | `auto` (read-only + internal notes only) |
-| **3. Build Authorization** | Triaged ticket → `tillr` build | `auto` for internal tickets; for external tickets, `gate:build` is `auto` only for a kind in `auto_build_kinds` when `repair: label`, or when `repair: verified` and a canonical defect-verification record exists. Other repair work is denied to investigation or requires human judgment by `repair: ask`. Design is a separate `gate:design` decision: `design: ask` requires human authorization even for a verified defect, and verification never authorizes design. The hub-side `triage_complete` routing is not yet wired; this row describes the available decisions, not an end-to-end transition path. |
+| **3. Build Authorization** | Triaged ticket → `tillr` build | `auto` for internal tickets; for external tickets, `gate:build` is `auto` only for a kind in `auto_build_kinds` when `repair: label`, or when `repair: verified` and a canonical defect-verification record exists. Other repair work is denied to investigation or requires human judgment by `repair: ask`. Design is a separate `gate:design` decision: `design: ask` requires human authorization even for a verified defect, and verification never authorizes design. The hub routes `triage_complete` on this decision ([§4.5](#45-triage-completion-shipped-triage-routing)): `allow` → `building`, `require_human` → `awaiting_build_approval` (Gate 3 `/outbox` card), `deny` → stays in investigation. An agent request for human judgment is not yet shipped. |
 | **4. Publish / Push** | Verified build → `origin/main` | `auto` push for authorized builds (configurable to `human` / PR-only) |
 | **5. Outbound Reply** | Local thread → public GitHub comment | `human` (`--public` → `/outbox`) |
 | **6. External State / Close** | Local status → closing GitHub issue | `human` (optional *"Also close GitHub issue"* checkbox in `/outbox`) |
 
 **Key invariant:** A linked ticket that receives an implementation push transitions to `awaiting_outbox` (`human_wait`) rather than silently clearing into `cleared`, ensuring every fixed external ticket surfaces its next human action in `/outbox`.
+
+### 4.5 Triage completion (shipped: triage-routing)
+
+An agent or operator with `gate:triage` on the ticket's project completes triage with:
+
+- **Route:** `POST /v1/tickets/{id}/triage-complete`, with an empty body or `{}` (at most 4 KiB, no other fields; `auto_build`, `kind` and trust overrides are rejected with `400 invalid_json`). Unknown or out-of-scope tickets return `404`.
+- **CLI:** `flapboard policy triage-complete <ticket> [--ticket <id>] [--as <actor>] [--json]`. A bare `404` from an older hub reports version skew and writes nothing.
+- **Authority:** `gate:triage` is checked before the transition. A `viewer` or `reporter` binding gets `403 policy_denied`. The decision is `gate:build` on the stored ticket and its canonical defect verification, and the routing is strictly on `Decision.Effect`:
+
+| `gate:build` effect | Outcome | Response |
+| :--- | :--- | :--- |
+| `allow` (for example `verified-defect:<kind>` or `auto-build-kind:<kind>`) | `triaging` → `building` | `200` with `from_lifecycle`, `to_lifecycle: building` |
+| `require_human` (for example `default:gate3-build-approval`) | `triaging` → `awaiting_build_approval` | `200`; the ticket appears on the `/outbox` Gate 3 card, where a host human approves it |
+| `deny` (for example `default:gate3-unverified`) | none: no canonical write, no event, no `/outbox` entry | `409 triage_denied` with `decision`, rationale and remedy |
+
+- **Eligibility:** `triaging`, `admitted` and empty external lifecycle values are eligible. Quarantined, progressed, terminal and plain internal tickets return `409 lifecycle_conflict`. A concurrent completion that loses the race also returns `409 lifecycle_conflict`, and at most one `ticket.triage_completed` event is emitted.
+- **Human hosts:** a host human session that receives `require_human` still routes to `awaiting_build_approval`. Triage routing never grants build approval itself.
+- **Shipped vs. not shipped:** agent requests for human judgment (`judgment-requests.yaml`, `request-judgment`, and design approval through `/outbox`) and trust-change history are not shipped. Design approval never grants build authority.
 
 ---
 

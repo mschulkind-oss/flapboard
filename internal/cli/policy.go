@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -34,6 +35,8 @@ Inspect effective policy decisions and rules visible to your principal.
 Subcommands:
   explain   Evaluate (Principal, Action, Resource) and explain why it is allowed, human-gated, or denied
   rules     List effective policy rules visible to your caller principal
+  verify-defect    Record (or --clear) a defect verification that repair: verified needs
+  triage-complete  Route a triaged ticket through canonical gate:build (building, Gate 3 approval, or stays in investigation)
 
 Examples:
   flapboard policy explain --action ticket:file --project tillr
@@ -63,11 +66,13 @@ func cmdPolicy(args []string, stdout, stderr io.Writer) error {
 		return cmdPolicyRules(rest, stdout, stderr)
 	case "verify-defect":
 		return cmdPolicyVerifyDefect(rest, stdout, stderr)
+	case "triage-complete":
+		return cmdPolicyTriageComplete(rest, stdout, stderr)
 	case "help", "-h", "--help":
 		printPolicyUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("unknown policy subcommand %q (expected explain, rules, or verify-defect)", sub)
+		return fmt.Errorf("unknown policy subcommand %q (expected explain, rules, verify-defect, or triage-complete)", sub)
 	}
 }
 
@@ -330,4 +335,177 @@ func emptyDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// triageCompleteResponse is the 200 body of POST /v1/tickets/{id}/triage-complete.
+type triageCompleteResponse struct {
+	Ticket struct {
+		ID        string `json:"id"`
+		DisplayID string `json:"display_id"`
+	} `json:"ticket"`
+	Decision       policy.Decision `json:"decision"`
+	FromLifecycle  string          `json:"from_lifecycle"`
+	ToLifecycle    string          `json:"to_lifecycle"`
+	LifecycleEvent string          `json:"lifecycle_event"`
+}
+
+// cmdPolicyTriageComplete asks the hub to route a triaged external ticket through canonical gate:build.
+// The hub decides the outcome; the CLI sends only {} and never supplies policy overrides.
+func cmdPolicyTriageComplete(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("policy triage-complete", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ticket := fs.String("ticket", "", "ticket ID to triage (alternative to the positional ID)")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	baseURL := fs.String("url", "", "hub base URL (overrides FLAPBOARD_URL)")
+	token := fs.String("token", "", "bearer token (overrides FLAPBOARD_TOKEN)")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard policy triage-complete <ticket> [--ticket <id>] [--as <actor>] [--json]")
+		fs.PrintDefaults()
+	}
+	var positional []string
+	rest := args
+	for len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		positional = append(positional, rest[0])
+		rest = rest[1:]
+	}
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	positional = append(positional, fs.Args()...)
+	id := strings.TrimSpace(*ticket)
+	if len(positional) > 1 {
+		return errors.New("expected one ticket ID")
+	}
+	if len(positional) == 1 {
+		if id != "" && id != positional[0] {
+			return errors.New("ticket given both positionally and with --ticket")
+		}
+		id = positional[0]
+	}
+	if id == "" {
+		return errors.New("a ticket ID is required")
+	}
+	c, err := newClientWithStderr(*baseURL, *token, strings.TrimSpace(*actor), stderr)
+	if err != nil {
+		return err
+	}
+	path := "/v1/tickets/" + url.PathEscape(id) + "/triage-complete"
+	status, raw, err := c.postEmptyJSON(path)
+	if err != nil {
+		return err
+	}
+
+	if status == http.StatusOK {
+		var resp triageCompleteResponse
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return fmt.Errorf("decode triage-complete response: %w", err)
+		}
+		if *jsonOut {
+			return writeRawIndentedJSON(stdout, raw)
+		}
+		name := resp.Ticket.DisplayID
+		if name == "" {
+			name = resp.Ticket.ID
+		}
+		from := resp.FromLifecycle
+		if from == "" {
+			from = "(none)"
+		}
+		_, _ = fmt.Fprintf(stdout, "%s: %s -> %s\n", name, from, resp.ToLifecycle)
+		_, _ = fmt.Fprintf(stdout, "rule:   %s (origin %s)\n", matchedRuleIDs(resp.Decision), resp.Decision.Origin)
+		if resp.ToLifecycle == "building" {
+			_, _ = fmt.Fprintln(stdout, "next:   authorized for build; the ticket is now building")
+		} else {
+			_, _ = fmt.Fprintln(stdout, "next:   waiting for Gate 3 human approval; approve the build in /outbox")
+		}
+		return nil
+	}
+
+	if status == http.StatusConflict {
+		var denied struct {
+			Code     string          `json:"code"`
+			Error    string          `json:"error"`
+			Hint     string          `json:"hint"`
+			Decision policy.Decision `json:"decision"`
+		}
+		if json.Unmarshal(raw, &denied) == nil && denied.Code == "triage_denied" {
+			if *jsonOut {
+				_ = writeRawIndentedJSON(stdout, raw)
+			} else {
+				_, _ = fmt.Fprintf(stderr, "triage denied for %s: %s\n", id, denied.Error)
+				if denied.Hint != "" {
+					_, _ = fmt.Fprintf(stderr, "remedy: %s\n", denied.Hint)
+				}
+			}
+			return fmt.Errorf("triage_denied: %s stays in investigation; nothing was written", id)
+		}
+	}
+	return triageHTTPError(status, raw, "POST "+path)
+}
+
+// triageHTTPError maps any other non-2xx response to the same messages doJSON produces, with the
+// older-hub bare-404 skew hint.
+func triageHTTPError(status int, raw []byte, route string) error {
+	var envelope struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+		Hint  string `json:"hint,omitempty"`
+	}
+	se := &httpStatusError{statusCode: status}
+	if json.Unmarshal(raw, &envelope) == nil && envelope.Error != "" {
+		se.code = envelope.Code
+		se.msg = fmt.Sprintf("%s (%d): %s", envelope.Code, status, envelope.Error)
+		se.hint = envelope.Hint
+	} else {
+		se.msg = fmt.Sprintf("HTTP %d: %s", status, strings.TrimSpace(string(raw)))
+	}
+	if status >= 400 {
+		return dedicatedRouteSkewError(se, route)
+	}
+	return se
+}
+
+func matchedRuleIDs(d policy.Decision) string {
+	if len(d.MatchedRules) == 0 {
+		return "(none)"
+	}
+	ids := make([]string, 0, len(d.MatchedRules))
+	for _, m := range d.MatchedRules {
+		ids = append(ids, m.ID)
+	}
+	return strings.Join(ids, ", ")
+}
+
+// postEmptyJSON posts {} and returns the raw status and body, so callers can read structured
+// refusals that doJSON would discard.
+func (c *apiClient) postEmptyJSON(path string) (int, []byte, error) {
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+path, strings.NewReader("{}"))
+	if err != nil {
+		return 0, nil, err
+	}
+	c.applyAuthHeaders(req)
+	req.Header.Set("Content-Type", "application/json")
+	if c.actor != "" {
+		req.Header.Set("X-Actor", c.actor)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, nil, err
+	}
+	return resp.StatusCode, raw, nil
+}
+
+// writeRawIndentedJSON re-indents a response body without changing its fields.
+func writeRawIndentedJSON(w io.Writer, raw []byte) error {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return err
+	}
+	return writeIndentedJSON(w, v)
 }

@@ -12,6 +12,8 @@ Reference for tokens that carry approved `(project, role)` bindings (plan item t
 
 The `reporter` role also grants `request:maintain` (see [Request maintenance](#request-maintenance)); `maintainer` inherits it.
 
+`gate:triage` is a `maintainer` grant on the ticket's project. It authorizes `flapboard policy triage-complete` (`POST /v1/tickets/{id}/triage-complete`) and `flapboard policy verify-defect`. A `viewer` or `reporter` binding receives `403 policy_denied`, and an unbound or out-of-scope ticket returns `404`. Triage completion routes the ticket by `gate:build`: `allow` moves it to `building`, `require_human` moves it to `awaiting_build_approval` for a host human in `/outbox`, and `deny` leaves it in investigation with a `409 triage_denied` response and no write. See [§4.5 of the policy reference](./policy-and-external-lifecycle.md#45-triage-completion-shipped-triage-routing).
+
 Roles are canonical and validated fail-closed: an empty or unknown role is rejected, never defaulted.
 
 ## Configuration
