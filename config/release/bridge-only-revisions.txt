@@ -1,0 +1,5 @@
+# Verified bridge-only revisions: one full commit SHA per line; `#` starts a comment.
+# A revision is listed here only after an owner has verified that it exposes no
+# watch_on, unwatch_on, or all_events behavior. scripts/verify-bridge-only.sh refuses
+# any bridge_only release whose SHA is not listed here or whose tree exposes those names.
+# Empty: no revision is verified yet, so bridge_only releases are refused (fail closed).

@@ -16,6 +16,11 @@ on:
         description: "Originating release-request.yml run ID"
         required: true
         type: string
+      bridge_only:
+        description: "Bridge-only release: publish only a verified bridge-only revision (listed in config/release/bridge-only-revisions.txt, exposing no watch_on, unwatch_on, or all_events) and skip the feature writer gate. Default false: the feature writer gate is mandatory."
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -58,6 +63,18 @@ jobs:
           fi
           sh scripts/changelog-section.sh "$RELEASE_VERSION" >/dev/null
 
+      - name: Verify bridge-only revision (bridge_only releases only)
+        if: inputs.bridge_only == true
+        env:
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          # The revision list and verifier come from the trusted workflow commit on main, never from
+          # the tag's tree, so a release tree cannot list itself as bridge-only.
+          git show "${GITHUB_SHA}:config/release/bridge-only-revisions.txt" > "$RUNNER_TEMP/bridge-only-revisions.txt"
+          git show "${GITHUB_SHA}:scripts/verify-bridge-only.sh" > "$RUNNER_TEMP/verify-bridge-only.sh"
+          BRIDGE_ONLY_REVISIONS="$RUNNER_TEMP/bridge-only-revisions.txt" sh "$RUNNER_TEMP/verify-bridge-only.sh" "$RELEASE_SHA"
+
   goreleaser:
     needs: eligibility
     runs-on: ubuntu-latest
@@ -91,6 +108,14 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Enforce unknown-frontmatter writer gate (feature release)
+        if: inputs.bridge_only != true
+        run: go run ./tools/writer-gate -feature
+
+      - name: Inventory unknown-frontmatter writers (bridge-only release)
+        if: inputs.bridge_only == true
+        run: go run ./tools/writer-gate
 
       - uses: goreleaser/goreleaser-action@v7
         with:

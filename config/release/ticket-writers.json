@@ -1,0 +1,19 @@
+{
+  "bridge_capability": "unknown-frontmatter-preserve/v1",
+  "writers": [
+    {
+      "name": "flapboard-hub",
+      "kind": "hub-daemon",
+      "admitted": true,
+      "capability": "unknown-frontmatter-preserve/v1",
+      "evidence": "store writers in internal/store/store.go route through marshalTicketMarkdown (preserves unknown keys)"
+    },
+    {
+      "name": "flapboard-cli",
+      "kind": "workspace-pack",
+      "admitted": true,
+      "capability": "unknown-frontmatter-preserve/v1",
+      "evidence": "CLI writes only through the hub HTTP API; same store code path"
+    }
+  ]
+}

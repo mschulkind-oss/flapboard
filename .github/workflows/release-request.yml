@@ -17,6 +17,11 @@ on:
         description: "Exact full commit SHA to release; never replaced with latest main"
         required: true
         type: string
+      bridge_only:
+        description: "Bridge-only release: publish a verified bridge-only revision without post-upgrade deployment evidence. Default false: the feature writer gate applies."
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -222,6 +227,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_SHA: ${{ inputs.sha }}
+          BRIDGE_ONLY: ${{ inputs.bridge_only }}
           REQUEST_RUN_ID: ${{ github.run_id }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -265,4 +271,5 @@ jobs:
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main \
             -f "version=${RELEASE_VERSION}" \
             -f "sha=${RELEASE_SHA}" \
+            -f "bridge_only=${BRIDGE_ONLY}" \
             -f "request_run_id=${REQUEST_RUN_ID}"

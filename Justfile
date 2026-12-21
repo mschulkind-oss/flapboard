@@ -330,6 +330,7 @@ lint-ci:
     statemap gen --go --check --out internal/lifecycle/lifecycle.go docs/design/external-lifecycle.sm
     sh scripts/test-changelog-section.sh
     sh scripts/release-tag-matches_test.sh
+    sh scripts/verify-bridge-only_test.sh
     sh scripts/testing-floor-recipes_test.sh
 
 test *args:
@@ -375,6 +376,11 @@ mutate *pkgs:
 
 done: check-ci
     git status --short
+
+# Fail-closed writer gate: every admitted ticket.md writer must be bridge-or-newer before a feature release.
+# See docs/reference/release-rollback-unknown-frontmatter.md. Bare run is the feature floor check.
+writer-gate *args:
+    go run ./tools/writer-gate -feature {{args}}
 
 # Request a release of CHANGELOG.md's newest dated section, for this exact commit.
 # Takes no version argument: renames [Unreleased] -> [X.Y.Z] - YYYY-MM-DD in CHANGELOG.md,
