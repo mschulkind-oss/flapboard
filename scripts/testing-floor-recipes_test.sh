@@ -177,7 +177,8 @@ new_repo
 run_just e2e
 expect_rc want-zero "e2e with missing playwright"
 expect_logged "npm ci" "e2e installs missing playwright via npm ci"
-expect_logged "go build -trimpath -o flapboard ./cmd/flapboard [CGO_ENABLED=0]" "e2e builds ./flapboard with CGO_ENABLED=0"
+expect_logged "go build -trimpath -ldflags" "e2e builds ./flapboard with build stamp"
+expect_logged "flapboard ./cmd/flapboard [CGO_ENABLED=0]" "e2e builds ./flapboard with CGO_ENABLED=0"
 expect_logged "podman run" "e2e invokes podman"
 expect_logged "mcr.microsoft.com/playwright:v1.2.3-noble" "e2e pins the Playwright image to the package version"
 expect_logged "/repo/node_modules/.bin/playwright test" "e2e runs playwright test in the container"

@@ -16,9 +16,9 @@ func TestResolvePrefersLDFlagsOverBuildInfo(t *testing.T) {
 		},
 	}
 	dist := fstest.MapFS{
-		"index.html":          {Data: []byte("<html></html>")},
-		"assets/app-abc.js":   {Data: []byte("console.log(1)")},
-		"assets/app-abc.css":  {Data: []byte("body{}")},
+		"index.html":         {Data: []byte("<html></html>")},
+		"assets/app-abc.js":  {Data: []byte("console.log(1)")},
+		"assets/app-abc.css": {Data: []byte("body{}")},
 	}
 
 	got := resolve(rawFlags{
