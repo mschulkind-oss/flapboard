@@ -1265,6 +1265,7 @@ type createTicketReq struct {
 	Draft           bool              `json:"draft"`
 	DependsOn       []string          `json:"depends_on"`
 	Context         map[string]string `json:"context"`
+	WatchOn         []string          `json:"watch_on"`
 }
 
 func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
@@ -1349,6 +1350,7 @@ func (s *Server) createTicketInput(r *http.Request, req createTicketReq, actor s
 		Draft:           req.Draft,
 		DependsOn:       req.DependsOn,
 		Context:         req.Context,
+		WatchOn:         req.WatchOn,
 		Actor:           actor,
 		Principal:       s.principalFromRequest(r).ID,
 		IdempotencyKey:  strings.TrimSpace(r.Header.Get("Idempotency-Key")),
@@ -1632,6 +1634,8 @@ type updateTicketReq struct {
 	RemoveDependsOn       []string `json:"remove_depends_on"`
 	Reping                bool     `json:"reping"`
 	RepingTargets         []string `json:"reping_targets"`
+	WatchOn               []string `json:"watch_on"`
+	UnwatchOn             []string `json:"unwatch_on"`
 }
 
 func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
@@ -1687,6 +1691,8 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 		RemoveDependsOn:       req.RemoveDependsOn,
 		Reping:                req.Reping,
 		RepingTargets:         req.RepingTargets,
+		WatchOn:               req.WatchOn,
+		UnwatchOn:             req.UnwatchOn,
 		Actor:                 actor,
 		Principal:             s.principalFromRequest(r).ID,
 		ScopeProject:          scope,
@@ -4977,6 +4983,7 @@ func ticketResponse(t model.Ticket) map[string]any {
 	if len(t.Topics) > 0 {
 		resp["topics"] = t.Topics
 	}
+	addWatcherRulesResponse(resp, t)
 	if len(t.Targets) > 0 {
 		resp["targets"] = t.Targets
 	}

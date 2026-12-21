@@ -1296,6 +1296,7 @@ func (g *readGate) sanitizeTicket(t model.Ticket) model.Ticket {
 	out.ExcludedTargets = filterRefs(t.ExcludedTargets, func(s string) bool { return g.refReadable(refProject, s) })
 	out.TargetPingedAt = filterMapKeys(t.TargetPingedAt, func(s string) bool { return g.refReadable(refProject, s) })
 	out.Watchers = filterRefs(t.Watchers, func(s string) bool { return g.refReadable(refActor, s) })
+	g.sanitizeWatcherRules(&out, t)
 	out.AckedBy = filterMapKeys(t.AckedBy, func(s string) bool { return g.refReadable(refActor, s) })
 	if t.Context != nil {
 		out.Context = make(map[string]string, len(t.Context))

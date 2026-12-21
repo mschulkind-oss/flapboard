@@ -27,7 +27,8 @@ func (r updateTicketReq) hasField() bool {
 		len(r.AddLabels) > 0 || len(r.RemoveLabels) > 0 || len(r.AddTopics) > 0 ||
 		len(r.RemoveTopics) > 0 || len(r.AddWatchers) > 0 || len(r.RemoveWatchers) > 0 ||
 		len(r.AddExcludedTargets) > 0 || len(r.RemoveExcludedTargets) > 0 ||
-		len(r.AddDependsOn) > 0 || len(r.RemoveDependsOn) > 0 || r.Reping || len(r.RepingTargets) > 0
+		len(r.AddDependsOn) > 0 || len(r.RemoveDependsOn) > 0 || r.Reping || len(r.RepingTargets) > 0 ||
+		len(r.WatchOn) > 0 || len(r.UnwatchOn) > 0
 }
 
 // heldResponse buffers a refusal written by a check helper so the composite route
@@ -112,6 +113,17 @@ func (s *Server) handleTicketChanges(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "at least one update field is required")
 		return
 	}
+	if len(req.WatchOn) > 0 || len(req.UnwatchOn) > 0 {
+		// Validate before the comment is written: the comment is already on disk when the update runs.
+		if err := s.hub.ValidateWatchOnStates(id, req.WatchOn, req.UnwatchOn); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "not_found", "ticket not found")
+				return
+			}
+			writeError(w, http.StatusBadRequest, "update_failed", err.Error())
+			return
+		}
+	}
 	updateKeys := make(map[string]json.RawMessage, len(keys))
 	for k, v := range keys {
 		if k != "comment" {
@@ -171,6 +183,8 @@ func (s *Server) handleTicketChanges(w http.ResponseWriter, r *http.Request) {
 			RemoveDependsOn:       req.RemoveDependsOn,
 			Reping:                req.Reping,
 			RepingTargets:         req.RepingTargets,
+			WatchOn:               req.WatchOn,
+			UnwatchOn:             req.UnwatchOn,
 			Actor:                 actor,
 			Principal:             s.principalFromRequest(r).ID,
 			ScopeProject:          commentScope,

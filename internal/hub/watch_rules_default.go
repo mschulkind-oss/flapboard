@@ -66,3 +66,25 @@ func cloneWatchRules(in map[string]model.WatcherRule) map[string]model.WatcherRu
 	}
 	return out
 }
+
+// ValidateWatchOnStates checks watch_on/unwatch_on against the ticket's effective board type without
+// writing anything. The composite route calls it before the comment is written, so an invalid state
+// cannot leave a comment behind.
+func (h *Hub) ValidateWatchOnStates(id string, watchOn, unwatchOn []string) error {
+	if len(watchOn) == 0 && len(unwatchOn) == 0 {
+		return nil
+	}
+	t, _, err := h.GetTicket(id, "")
+	if err != nil {
+		return err
+	}
+	btype := model.BoardTypeManaged
+	if proj, perr := h.store.GetProject(t.Project); perr == nil {
+		btype = proj.EffectiveType()
+	}
+	if _, err := model.NormalizeWatcherRule(btype, model.WatcherRule{States: watchOn}); err != nil {
+		return err
+	}
+	_, err = model.NormalizeWatcherRule(btype, model.WatcherRule{States: unwatchOn})
+	return err
+}

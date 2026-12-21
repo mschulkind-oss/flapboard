@@ -17,3 +17,11 @@ func applyWatchOnRules(_ *model.Ticket, _, _ string, watchOn, unwatchOn []string
 	}
 	return false, nil
 }
+
+// ValidateWatchOnStates refuses watch requests in the bridge build, before any comment is written.
+func (h *Hub) ValidateWatchOnStates(_ string, watchOn, unwatchOn []string) error {
+	if len(watchOn) > 0 || len(unwatchOn) > 0 {
+		return errWatchRulesUnsupported
+	}
+	return nil
+}
