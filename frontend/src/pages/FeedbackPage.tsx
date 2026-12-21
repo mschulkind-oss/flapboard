@@ -1,11 +1,20 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { AppShell, Band, DenseTable, Disclosure, HonestValue, Notice } from '../design-system'
+import {
+  AppShell,
+  Band,
+  BarInline,
+  DenseTable,
+  Disclosure,
+  HonestValue,
+  Notice,
+} from '../design-system'
 import type { DenseColumn } from '../design-system'
 import { NAV_LINES } from './nav'
 import { postUIAction, useUIView } from './uiFetch'
 import type { FeedbackView } from './uiTypes'
+import './FeedbackPage.css'
 
 export interface FeedbackPageProps {
   view: FeedbackView
@@ -21,6 +30,9 @@ interface DeliveryRow {
 
 /** Destination of self-feedback; the Notice names it when the session cannot see it. */
 const FEEDBACK_PROJECT = 'flapboard-feedback'
+
+/** Number of readiness checks the bar reports (see the `checks` list in FeedbackPage). */
+const READINESS_CHECKS = 6
 
 /**
  * FeedbackPage: composer, delivery status, and the upstream fallback. Submission is refused
@@ -85,9 +97,21 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
     },
   ]
   const deliveryColumns: DenseColumn<DeliveryRow>[] = [
-    { key: 'item', header: 'Item', width: 200, render: (r) => r.item },
-    { key: 'value', header: 'Status', width: 320, render: (r) => r.value },
+    { key: 'item', header: 'Item', width: 170, render: (r) => r.item },
+    { key: 'value', header: 'Status', width: 240, render: (r) => r.value },
   ]
+
+  // Readiness checks: the GitHub chain, the feedback project, and self-feedback. Unknown GitHub
+  // status reads as "no data" rather than a false count.
+  const checks = [
+    gh?.gh_installed,
+    gh?.gh_authenticated,
+    gh?.upstream_enabled,
+    gh?.ready,
+    Boolean(view.FeedbackProject),
+    view.AllowSelfFeedback,
+  ]
+  const passing = gh ? checks.filter(Boolean).length : null
 
   const ext = view.ExternalSummary
   const extUnavailable = view.ExternalSummaryUnavailable
@@ -101,11 +125,11 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
     {
       key: 'sources',
       header: 'Sources',
-      width: 160,
+      width: 140,
       render: (r) => <HonestValue value={r.sources} />,
     },
-    { key: 'open', header: 'Open', width: 160, render: (r) => <HonestValue value={r.open} /> },
-    { key: 'total', header: 'Total', width: 160, render: (r) => <HonestValue value={r.total} /> },
+    { key: 'open', header: 'Open', width: 140, render: (r) => <HonestValue value={r.open} /> },
+    { key: 'total', header: 'Total', width: 140, render: (r) => <HonestValue value={r.total} /> },
   ]
 
   return (
@@ -126,65 +150,80 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
         <Notice tone={status.tone === 'ok' ? 'info' : 'danger'}>{status.text}</Notice>
       ) : null}
 
-      <Band title="Composer">
-        <form onSubmit={submit} aria-label="Feedback composer">
-          <label>
-            Title
-            <input
-              name="title"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              disabled={!canSubmit || busy}
-              required
-            />
-          </label>
-          <label>
-            Kind
-            <select
-              name="kind"
-              value={kind}
-              onChange={(e) => setKind(e.target.value)}
-              disabled={!canSubmit || busy}
-            >
-              {kinds.map((k) => (
-                <option key={k} value={k}>
-                  {k}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Body
-            <textarea
-              name="body"
-              rows={6}
-              value={body}
-              onChange={(e) => setBody(e.target.value)}
-              disabled={!canSubmit || busy}
-            />
-          </label>
-          <button type="submit" disabled={!canSubmit || busy || title.trim() === ''}>
-            Send feedback
-          </button>
-        </form>
-      </Band>
+      <div className="feedback-pair">
+        <Band title="Composer">
+          <form onSubmit={submit} aria-label="Feedback composer" className="feedback-form">
+            <div className="feedback-meta-row">
+              <label>
+                Title
+                <input
+                  name="title"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  disabled={!canSubmit || busy}
+                  required
+                />
+              </label>
+              <label>
+                Kind
+                <select
+                  name="kind"
+                  value={kind}
+                  onChange={(e) => setKind(e.target.value)}
+                  disabled={!canSubmit || busy}
+                >
+                  {kinds.map((k) => (
+                    <option key={k} value={k}>
+                      {k}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <label>
+              Body
+              <textarea
+                name="body"
+                rows={8}
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+                disabled={!canSubmit || busy}
+              />
+            </label>
+            <div className="feedback-actions">
+              <span className="feedback-hint">
+                {canSubmit
+                  ? 'Markdown is accepted. Submission goes upstream through the host gh CLI.'
+                  : 'Composer disabled for this session.'}
+              </span>
+              <button type="submit" disabled={!canSubmit || busy || title.trim() === ''}>
+                Send feedback
+              </button>
+            </div>
+          </form>
+        </Band>
 
-      <Band title="Delivery status">
-        <DenseTable
-          columns={deliveryColumns}
-          rows={rows}
-          rowKey={(r) => r.key}
-          caption="Delivery status"
-        />
-        <DenseTable
-          columns={extColumns}
-          rows={[extRow]}
-          rowKey={(r) => r.key}
-          caption="External work"
-        />
-      </Band>
+        <Band title="Delivery status">
+          <div className="feedback-readiness">
+            <span>Readiness checks passing</span>
+            <BarInline value={passing} max={READINESS_CHECKS} label="Readiness checks passing" />
+          </div>
+          <DenseTable
+            columns={deliveryColumns}
+            rows={rows}
+            rowKey={(r) => r.key}
+            caption="Delivery status"
+          />
+          <DenseTable
+            columns={extColumns}
+            rows={[extRow]}
+            rowKey={(r) => r.key}
+            caption="External work"
+          />
+        </Band>
+      </div>
 
-      <Disclosure summary="Upstream issue fallback">
+      <Disclosure summary="Upstream issue fallback" defaultOpen={!canSubmit || !gh?.ready}>
         <p>
           Target repository: <code>{view.TargetRepo || 'no data'}</code>
         </p>

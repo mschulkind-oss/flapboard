@@ -214,6 +214,49 @@ describe('OutboxPage: unlocked and writable', () => {
     expect(within(gate5).queryByRole('button', { name: 'Reject' })).toBeNull()
   })
 
+  it('pairs the Session & Safety strip with the 6-Gate Summary and aligns pending rows', () => {
+    const { container } = renderPage(<OutboxPage view={outboxPopulated} />)
+    const pair = container.querySelector('.outbox-pair') as HTMLElement
+    expect(pair).not.toBeNull()
+    expect(within(pair).getByRole('table', { name: 'Gate summary' })).toBeInTheDocument()
+    expect(within(pair).getByLabelText('Session and safety strip')).toBeInTheDocument()
+    const row = screen.getByRole('button', { name: 'Admit to Triage' }).closest('li')
+    expect(row).toHaveClass('outbox-row')
+    expect(row?.querySelector('.outbox-row-target')).not.toBeNull()
+    expect(row?.querySelector('.ds-actions')).not.toBeNull()
+  })
+
+  it('flags a stale pending PR action and offers only dismissal', () => {
+    const view: OutboxView = {
+      ...outboxPopulated,
+      PRActions: [
+        {
+          ID: 'pra-stale',
+          Type: 'reply',
+          Status: 'pending',
+          Body: '',
+          Actor: 'bot',
+          Project: 'flap',
+          TicketID: 't-1',
+          DisplayID: 'FLAP-1',
+          TicketTitle: 'Stale head',
+          ExternalKey: 'PR#9',
+          ExternalURL: '',
+          Direction: 'outbound',
+          HeadSHAShort: 'abc1234',
+          Stale: true,
+          Pending: true,
+        },
+      ],
+    }
+    const { container } = renderPage(<OutboxPage view={view} />)
+    const row = container.querySelector('li.outbox-row-stale') as HTMLElement
+    expect(row).not.toBeNull()
+    expect(within(row).getByRole('status')).toHaveTextContent(/re-propose against the current head/)
+    expect(within(row).queryByRole('button', { name: 'Approve PR Action' })).toBeNull()
+    expect(within(row).getByRole('button', { name: 'Dismiss Stale Action' })).toBeInTheDocument()
+  })
+
   it('renders no nested main landmark', () => {
     const { container } = renderPage(<OutboxPage view={outboxPopulated} />)
     expect(container.querySelector('main')).toBeNull()

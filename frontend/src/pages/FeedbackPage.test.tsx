@@ -93,6 +93,25 @@ describe('routes load live data', () => {
   })
 })
 
+describe('FeedbackPage paired layout', () => {
+  it('pairs the composer with the delivery status and shows a readiness bar', () => {
+    const { container } = render(<FeedbackPage view={feedbackReady} />)
+    const pair = container.querySelector('.feedback-pair') as HTMLElement
+    expect(pair).not.toBeNull()
+    expect(within(pair).getByRole('form', { name: 'Feedback composer' })).toBeInTheDocument()
+    expect(within(pair).getByRole('table', { name: 'Delivery status' })).toBeInTheDocument()
+    expect(within(pair).getByRole('meter')).toHaveAttribute('aria-valuemax', '6')
+  })
+
+  it('keeps the title and kind on one meta row above the full-width body', () => {
+    const { container } = render(<FeedbackPage view={feedbackReady} />)
+    const meta = container.querySelector('.feedback-meta-row') as HTMLElement
+    expect(within(meta).getByLabelText('Title')).toBeInTheDocument()
+    expect(within(meta).getByLabelText('Kind')).toBeInTheDocument()
+    expect(within(meta).queryByLabelText('Body')).toBeNull()
+  })
+})
+
 describe('FeedbackPage self-feedback row', () => {
   it('shows enabled when self-feedback is allowed and disabled when it is not', () => {
     const { unmount } = render(<FeedbackPage view={feedbackReady} />)
@@ -169,5 +188,20 @@ describe('FeedbackPage external work and readiness', () => {
     await screen.findByRole('heading', { name: 'Send Feedback to Flapboard' })
     expect(screen.getAllByRole('main')).toHaveLength(1)
     expect(container.querySelector('main .ds-page')).not.toBeNull()
+  })
+})
+
+describe('FeedbackPage upstream fallback', () => {
+  it('opens the fallback when the composer is unusable even with GitHub ready', () => {
+    const { container } = render(<FeedbackPage view={{ ...feedbackReady, ReadOnly: true }} />)
+    expect(screen.getByLabelText('Title')).toBeDisabled()
+    const details = container.querySelector('details.ds-disclosure') as HTMLDetailsElement
+    expect(details.open).toBe(true)
+  })
+
+  it('keeps the fallback collapsed when the composer is usable and GitHub is ready', () => {
+    const { container } = render(<FeedbackPage view={feedbackReady} />)
+    const details = container.querySelector('details.ds-disclosure') as HTMLDetailsElement
+    expect(details.open).toBe(false)
   })
 })

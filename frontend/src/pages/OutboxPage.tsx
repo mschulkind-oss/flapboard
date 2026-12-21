@@ -6,6 +6,7 @@ import type { DenseColumn } from '../design-system'
 import { NAV_LINES } from './nav'
 import { postUIAction, useUIView } from './uiFetch'
 import type { OutboxCommentItem, OutboxView } from './uiTypes'
+import './OutboxPage.css'
 
 export const AUTH_COMMAND = 'flapboard auth browser'
 
@@ -119,9 +120,9 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
   ]
 
   const safetyColumns: DenseColumn<SafetyRow>[] = [
-    { key: 'item', header: 'Session & Safety', width: 180, render: (r) => r.item },
-    { key: 'state', header: 'State', width: 140, render: (r) => r.state },
-    { key: 'detail', header: 'Detail', width: 560, render: (r) => r.detail },
+    { key: 'item', header: 'Session & Safety', width: 130, render: (r) => r.item },
+    { key: 'state', header: 'State', width: 110, render: (r) => r.state },
+    { key: 'detail', header: 'Detail', width: 260, render: (r) => r.detail },
   ]
 
   async function act(path: string, fields?: Record<string, string>) {
@@ -146,17 +147,20 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
     reject?: string
     approveLabel: string
     rejectLabel?: string
+    hideApprove?: boolean
   }) {
     return (
       <span className="ds-actions">
-        <button
-          type="button"
-          disabled={!canAct || busy !== null}
-          title={canAct ? undefined : (lockedReason ?? undefined)}
-          onClick={() => act(opts.approve)}
-        >
-          {opts.approveLabel}
-        </button>
+        {opts.hideApprove ? null : (
+          <button
+            type="button"
+            disabled={!canAct || busy !== null}
+            title={canAct ? undefined : (lockedReason ?? undefined)}
+            onClick={() => act(opts.approve)}
+          >
+            {opts.approveLabel}
+          </button>
+        )}
         {opts.reject ? (
           <button
             type="button"
@@ -210,13 +214,25 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
           </p>
           <ul>
             {prActions.map((p) => (
-              <li key={p.ID}>
-                <strong>{p.Type}</strong> {p.DisplayID} {p.ExternalKey} <Badge>{p.Status}</Badge>{' '}
+              <li key={p.ID} className={p.Stale ? 'outbox-row outbox-row-stale' : 'outbox-row'}>
+                <span className="outbox-row-target">
+                  <strong>{p.Type}</strong> {p.DisplayID} {p.ExternalKey} <Badge>{p.Status}</Badge>
+                  <span className="outbox-row-detail">
+                    {p.Direction} · head {p.HeadSHAShort || 'no data'}
+                  </span>
+                  {p.Stale ? (
+                    <span className="outbox-stale-notice" role="status">
+                      Stale: the PR head moved since this action was proposed. Dismiss it, then
+                      re-propose against the current head.
+                    </span>
+                  ) : null}
+                </span>
                 {actionButtons({
                   approve: `/v1/ui/outbox/pr-actions/${p.ID}/approve`,
                   reject: `/v1/ui/outbox/pr-actions/${p.ID}/reject`,
                   approveLabel: 'Approve PR Action',
-                  rejectLabel: 'Reject',
+                  rejectLabel: p.Stale ? 'Dismiss Stale Action' : 'Reject',
+                  hideApprove: Boolean(p.Stale),
                 })}
               </li>
             ))}
@@ -237,8 +253,13 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
           </p>
           <ul>
             {quarantined.map((t) => (
-              <li key={t.Ticket.id}>
-                {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}{' '}
+              <li key={t.Ticket.id} className="outbox-row">
+                <span className="outbox-row-target">
+                  {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}
+                  <span className="outbox-row-detail">
+                    {t.Ticket.provenance || t.Ticket.reporter || 'provenance no data'}
+                  </span>
+                </span>
                 {actionButtons({
                   approve: `/v1/ui/outbox/tickets/${t.Ticket.id}/admit`,
                   reject: `/v1/ui/outbox/tickets/${t.Ticket.id}/decline`,
@@ -264,8 +285,13 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
           </p>
           <ul>
             {build.map((t) => (
-              <li key={t.Ticket.id}>
-                {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}{' '}
+              <li key={t.Ticket.id} className="outbox-row">
+                <span className="outbox-row-target">
+                  {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}
+                  <span className="outbox-row-detail">
+                    {t.Ticket.provenance || t.Ticket.reporter || 'provenance no data'}
+                  </span>
+                </span>
                 {actionButtons({
                   approve: `/v1/ui/outbox/tickets/${t.Ticket.id}/approve-build`,
                   reject: `/v1/ui/outbox/tickets/${t.Ticket.id}/decline-build`,
@@ -293,9 +319,14 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
           ) : null}
           <ul>
             {items.map((c) => (
-              <li key={c.Comment.id}>
-                {ticketLink(c.DisplayID, c.Ticket.id)} · {c.Comment.author}: {c.Comment.body}{' '}
-                {c.IsFailed ? <Badge tone="danger">failed</Badge> : null}{' '}
+              <li key={c.Comment.id} className="outbox-row">
+                <span className="outbox-row-target">
+                  {ticketLink(c.DisplayID, c.Ticket.id)} · {c.Comment.author}: {c.Comment.body}{' '}
+                  {c.IsFailed ? <Badge tone="danger">failed</Badge> : null}
+                  <span className="outbox-row-detail">
+                    {c.ExternalKind || 'external'} {c.ExternalKey || 'no linked issue'}
+                  </span>
+                </span>
                 {actionButtons({
                   approve: `/v1/ui/outbox/${c.Ticket.id}/${c.Comment.id}/approve`,
                   reject: `/v1/ui/outbox/${c.Ticket.id}/${c.Comment.id}/reject`,
@@ -335,8 +366,10 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
               </li>
             ))}
             {skip.map((t) => (
-              <li key={t.Ticket.id}>
-                {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}{' '}
+              <li key={t.Ticket.id} className="outbox-row">
+                <span className="outbox-row-target">
+                  {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}
+                </span>
                 {actionButtons({
                   approve: `/v1/ui/outbox/tickets/${t.Ticket.id}/skip`,
                   approveLabel: 'Skip Outbox',
@@ -360,8 +393,15 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
           </p>
           <ul>
             {bridge.map((b) => (
-              <li key={b.Item.id}>
-                {b.Item.bridge} · {b.Item.direction} · {b.TicketCount} tickets{' '}
+              <li key={b.Item.id} className="outbox-row">
+                <span className="outbox-row-target">
+                  {b.Item.bridge} · {b.Item.direction} · {b.TicketCount} tickets
+                  <span className="outbox-row-detail">
+                    {b.LocalProjects && b.LocalProjects.length > 0
+                      ? `local: ${b.LocalProjects.join(', ')}`
+                      : 'local projects no data'}
+                  </span>
+                </span>
                 {actionButtons({
                   approve: `/v1/ui/outbox/bridge/${b.Item.id}/approve`,
                   reject: `/v1/ui/outbox/bridge/${b.Item.id}/reject`,
@@ -387,8 +427,10 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
           </p>
           <ul>
             {proposals.map((p) => (
-              <li key={p.Proposal.id}>
-                {p.Proposal.title} · proposed by {p.Proposal.proposed_by}{' '}
+              <li key={p.Proposal.id} className="outbox-row">
+                <span className="outbox-row-target">
+                  {p.Proposal.title} · proposed by {p.Proposal.proposed_by}
+                </span>
                 {actionButtons({
                   approve: `/v1/ui/outbox/proposals/${p.Proposal.id}/approve`,
                   reject: `/v1/ui/outbox/proposals/${p.Proposal.id}/reject`,
@@ -408,7 +450,6 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
     ...sections.filter((s) => s.count === 0),
   ]
   const compactSafety = view.HumanAuthenticated && !view.ReadOnly
-
   return (
     <div className="ds-page" aria-label="Outbox">
       <h1>Outbox</h1>
@@ -421,7 +462,6 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
         </Badge>{' '}
         <span>{view.TotalPending} pending</span>
       </p>
-
       {!view.HumanAuthenticated ? (
         <Notice tone="warn">
           <strong>Human approval locked:</strong> browser approvals need a host-signed session
@@ -436,7 +476,6 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
         </Notice>
       ) : null}
       {error ? <Notice tone="danger">{error}</Notice> : null}
-
       {pendingFirst.map((s) =>
         s.count > 0 ? (
           <section key={s.id} id={s.id} aria-label={s.label}>
@@ -450,35 +489,34 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
           </section>
         ),
       )}
-
-      {compactSafety ? (
-        <p className="outbox-safety-strip" aria-label="Session and safety strip">
-          <strong>Session &amp; Safety:</strong> <Badge tone="ok">Unlocked</Badge>{' '}
-          <Badge tone="neutral">Writable</Badge> hub accepts outbox actions from this session.
-        </p>
-      ) : (
-        <Band title="Session & Safety">
+      <div className="outbox-pair">
+        {compactSafety ? (
+          <p className="outbox-safety-strip" aria-label="Session and safety strip">
+            <strong>Session &amp; Safety:</strong> <Badge tone="ok">Unlocked</Badge>{' '}
+            <Badge tone="neutral">Writable</Badge> hub accepts outbox actions from this session.
+          </p>
+        ) : (
+          <Band title="Session & Safety">
+            <DenseTable
+              columns={safetyColumns}
+              rows={safetyRows}
+              rowKey={(r) => r.key}
+              caption="Session and safety state"
+            />
+          </Band>
+        )}
+        <Band title="6-Gate Summary">
           <DenseTable
-            columns={safetyColumns}
-            rows={safetyRows}
+            columns={gateColumns}
+            rows={gates}
             rowKey={(r) => r.key}
-            caption="Session and safety state"
+            caption="Gate summary"
           />
         </Band>
-      )}
-
-      <Band title="6-Gate Summary">
-        <DenseTable
-          columns={gateColumns}
-          rows={gates}
-          rowKey={(r) => r.key}
-          caption="Gate summary"
-        />
-      </Band>
+      </div>
     </div>
   )
 }
-
 /** Route container: loads /v1/ui/outbox and posts gate actions, then refetches the view. */
 export function OutboxRoute() {
   const { data, error, loading, reload } = useUIView<OutboxView>('/v1/ui/outbox')
