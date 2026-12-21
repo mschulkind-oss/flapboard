@@ -436,6 +436,9 @@ type Resource struct {
 	Requester      string   `json:"requester,omitempty"`
 	// DefectVerified is set from the canonical defect-verification record, never from a request body.
 	DefectVerified bool `json:"defect_verified,omitempty"`
+	// DesignApproved is set from the canonical judgment-request sidecar (an approved design
+	// judgment), never from a request body. It grants gate:design only.
+	DesignApproved bool `json:"design_approved,omitempty"`
 }
 
 // Request is the input to Engine.Evaluate.
@@ -1036,7 +1039,7 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 					Origin: rOrigin,
 					Effect: EffectDeny,
 					Reason: fmt.Sprintf("external %s has no hub-recorded defect verification, so it stays in investigation (repair: verified)", res.Kind),
-					Remedy: "record a defect verification with 'flapboard policy verify-defect', or ask a human for judgment if the intended behavior is unclear",
+					Remedy: "record a defect verification with 'flapboard policy verify-defect', or file a build judgment with 'flapboard policy request-judgment' if the intended behavior is unclear",
 				}, true
 			}
 			kindLabel := res.Kind
@@ -1062,6 +1065,16 @@ func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRul
 			val, origin, inv := e.externalSetting(res.Project, "design")
 			if inv != nil {
 				return *inv, true
+			}
+			if res.DesignApproved {
+				// An approved design judgment grants gate:design only. Explicit deny and
+				// require_human rules still win by conflict resolution (deny > require_human > allow).
+				return RuleMatch{
+					ID:     "human-approved:design",
+					Origin: "judgment-request",
+					Effect: EffectAllow,
+					Reason: "design work on this untrusted external item was explicitly approved by a human",
+				}, true
 			}
 			if val == model.DesignAllow {
 				return RuleMatch{
@@ -1812,6 +1825,7 @@ func normalizeResource(r Resource) Resource {
 		SourceRef:      strings.TrimSpace(r.SourceRef),
 		Requester:      r.Requester, // compared exactly to the principal ID; never trimmed
 		DefectVerified: r.DefectVerified,
+		DesignApproved: r.DesignApproved,
 	}
 }
 

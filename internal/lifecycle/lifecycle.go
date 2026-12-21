@@ -72,12 +72,14 @@ const (
 	EventHeadShaChanged  Event = "head_sha_changed"
 	EventPrApproveAction Event = "pr_approve_action"
 	EventPrRejectAction  Event = "pr_reject_action"
+	EventRequestJudgment Event = "request_judgment"
+	EventDeferBuild      Event = "defer_build"
 )
 
 // Valid reports whether e is a declared event.
 func (e Event) Valid() bool {
 	switch e {
-	case EventIngest, EventAdmit, EventTriageComplete, EventApproveBuild, EventDecline, EventBuildPushed, EventPublishOutbox, EventSkipOutbox, EventPrEvaluate, EventPrProposeAction, EventHeadShaChanged, EventPrApproveAction, EventPrRejectAction:
+	case EventIngest, EventAdmit, EventTriageComplete, EventApproveBuild, EventDecline, EventBuildPushed, EventPublishOutbox, EventSkipOutbox, EventPrEvaluate, EventPrProposeAction, EventHeadShaChanged, EventPrApproveAction, EventPrRejectAction, EventRequestJudgment, EventDeferBuild:
 		return true
 	default:
 		return false
@@ -219,6 +221,26 @@ type PrRejectActionOutput struct {
 	NextState string
 }
 
+type RequestJudgmentInput struct {
+	TicketID  string
+	RequestID string
+	Requester string
+}
+
+type RequestJudgmentOutput struct {
+	NextState string
+}
+
+type DeferBuildInput struct {
+	TicketID   string
+	HumanActor string
+	Reason     string
+}
+
+type DeferBuildOutput struct {
+	NextState string
+}
+
 // ErrUndeclaredTransition is returned when no declared transition or guard matches (state, event).
 var ErrUndeclaredTransition = errors.New("undeclared transition")
 
@@ -267,8 +289,11 @@ type Handlers interface {
 	DeclineQuarantined(ctx context.Context, in DeclineInput) (DeclineOutput, error)
 	QueueAutoBuild(ctx context.Context, in TriageCompleteInput) (TriageCompleteOutput, error)
 	QueueBuildApproval(ctx context.Context, in TriageCompleteInput) (TriageCompleteOutput, error)
+	QueueBuildJudgment(ctx context.Context, in RequestJudgmentInput) (RequestJudgmentOutput, error)
+	DeclineTriaging(ctx context.Context, in DeclineInput) (DeclineOutput, error)
 	QueueApprovedBuild(ctx context.Context, in ApproveBuildInput) (ApproveBuildOutput, error)
 	DeclineBuild(ctx context.Context, in DeclineInput) (DeclineOutput, error)
+	DeferBuildToTriage(ctx context.Context, in DeferBuildInput) (DeferBuildOutput, error)
 	DraftOutboxReply(ctx context.Context, in BuildPushedInput) (BuildPushedOutput, error)
 	AutoPublishAndClear(ctx context.Context, in BuildPushedInput) (BuildPushedOutput, error)
 	HumanPublishAndClear(ctx context.Context, in PublishOutboxInput) (PublishOutboxOutput, error)
@@ -505,6 +530,40 @@ func asPrRejectActionInput(input any) (PrRejectActionInput, error) {
 	}
 }
 
+func asRequestJudgmentInput(input any) (RequestJudgmentInput, error) {
+	if input == nil {
+		return RequestJudgmentInput{}, nil
+	}
+	switch v := input.(type) {
+	case RequestJudgmentInput:
+		return v, nil
+	case *RequestJudgmentInput:
+		if v == nil {
+			return RequestJudgmentInput{}, nil
+		}
+		return *v, nil
+	default:
+		return RequestJudgmentInput{}, fmt.Errorf("event %q expects RequestJudgmentInput, got %T", EventRequestJudgment, input)
+	}
+}
+
+func asDeferBuildInput(input any) (DeferBuildInput, error) {
+	if input == nil {
+		return DeferBuildInput{}, nil
+	}
+	switch v := input.(type) {
+	case DeferBuildInput:
+		return v, nil
+	case *DeferBuildInput:
+		if v == nil {
+			return DeferBuildInput{}, nil
+		}
+		return *v, nil
+	default:
+		return DeferBuildInput{}, fmt.Errorf("event %q expects DeferBuildInput, got %T", EventDeferBuild, input)
+	}
+}
+
 // Step evaluates declared guards and executes the matching transition for (state, event).
 func Step(ctx context.Context, state State, event Event, input any, h Handlers) (TransitionResult, error) {
 	if h == nil {
@@ -585,6 +644,26 @@ func Step(ctx context.Context, state State, event Event, input any, h Handlers) 
 				}
 				return TransitionResult{From: state, Event: event, To: StateAwaitingBuildApproval, Guard: "RequiresBuildApproval", Effect: "QueueBuildApproval", Actor: "agent", Output: out}, nil
 			}
+		case EventRequestJudgment:
+			in, err := asRequestJudgmentInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			out, err := h.QueueBuildJudgment(ctx, in)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			return TransitionResult{From: state, Event: event, To: StateAwaitingBuildApproval, Guard: "", Effect: "QueueBuildJudgment", Actor: "agent", Output: out}, nil
+		case EventDecline:
+			in, err := asDeclineInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			out, err := h.DeclineTriaging(ctx, in)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			return TransitionResult{From: state, Event: event, To: StateDeclined, Guard: "", Effect: "DeclineTriaging", Actor: "human", Output: out}, nil
 		case EventPrEvaluate:
 			in, err := asPrEvaluateInput(input)
 			if err != nil {
@@ -641,6 +720,16 @@ func Step(ctx context.Context, state State, event Event, input any, h Handlers) 
 				return TransitionResult{}, err
 			}
 			return TransitionResult{From: state, Event: event, To: StateDeclined, Guard: "", Effect: "DeclineBuild", Actor: "human", Output: out}, nil
+		case EventDeferBuild:
+			in, err := asDeferBuildInput(input)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			out, err := h.DeferBuildToTriage(ctx, in)
+			if err != nil {
+				return TransitionResult{}, err
+			}
+			return TransitionResult{From: state, Event: event, To: StateTriaging, Guard: "", Effect: "DeferBuildToTriage", Actor: "human", Output: out}, nil
 		}
 	case StateBuilding:
 		switch event {

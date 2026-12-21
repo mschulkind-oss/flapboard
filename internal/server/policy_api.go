@@ -158,6 +158,13 @@ func (s *Server) handlePolicyExplain(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		res.DefectVerified = dv != nil
+		// design_approved likewise comes only from the canonical judgment sidecar.
+		approved, aerr := s.hub.HasApprovedDesignJudgment(t.ID)
+		if aerr != nil {
+			writeError(w, http.StatusInternalServerError, "get_failed", aerr.Error())
+			return
+		}
+		res.DesignApproved = approved
 	} else {
 		// Hypothetical request without a ticket: the query supplies every resource attribute.
 		res = policy.Resource{
@@ -178,6 +185,14 @@ func (s *Server) handlePolicyExplain(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			res.DefectVerified = b
+		}
+		if v := strings.TrimSpace(q.Get("design_approved")); v != "" {
+			b, perr := strconv.ParseBool(v)
+			if perr != nil {
+				writeError(w, http.StatusBadRequest, "invalid_design_approved", "query parameter 'design_approved' must be a boolean")
+				return
+			}
+			res.DesignApproved = b
 		}
 		if v := strings.TrimSpace(q.Get("visibility")); v != "" {
 			res.Visibility = v

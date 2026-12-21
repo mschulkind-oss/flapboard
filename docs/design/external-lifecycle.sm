@@ -110,6 +110,16 @@ event pr_reject_action
   output { NextState string }
   rationale: Human rejects a pending PR action in /outbox, returning the PR to review_ready.
 
+event request_judgment
+  input  { TicketID string, RequestID string, Requester string }
+  output { NextState string }
+  rationale: Agent files a build judgment request, moving a triaged build proposal into /outbox build approval.
+
+event defer_build
+  input  { TicketID string, HumanActor string, Reason string }
+  output { NextState string }
+  rationale: Human defers a Gate 3 build proposal back to investigation without declining the external source.
+
 subsystem inbound
   rationale: Gate 1 (inbound quarantine) and Gate 2 (read-only classification).
 
@@ -141,6 +151,14 @@ subsystem inbound
     effect QueueBuildApproval
     actor  agent
 
+  from triaging on request_judgment -> awaiting_build_approval
+    effect QueueBuildJudgment
+    actor  agent
+
+  from triaging on decline -> declined
+    effect DeclineTriaging
+    actor  human
+
 subsystem build_gate
   rationale: Gate 3 (build authorization) and Gate 4 (verified push).
 
@@ -150,6 +168,11 @@ subsystem build_gate
 
   from awaiting_build_approval on decline -> declined
     effect DeclineBuild
+    actor  human
+
+  from awaiting_build_approval on defer_build -> triaging
+    witness "build_deferred"
+    effect DeferBuildToTriage
     actor  human
 
   from building on build_pushed -> awaiting_outbox

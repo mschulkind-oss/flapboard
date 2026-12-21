@@ -81,6 +81,21 @@ func (s *stubHandlers) DraftOutboxReply(_ context.Context, _ lifecycle.BuildPush
 	return lifecycle.BuildPushedOutput{NextState: string(lifecycle.StateAwaitingOutbox)}, nil
 }
 
+func (s *stubHandlers) QueueBuildJudgment(_ context.Context, _ lifecycle.RequestJudgmentInput) (lifecycle.RequestJudgmentOutput, error) {
+	s.effects = append(s.effects, "QueueBuildJudgment")
+	return lifecycle.RequestJudgmentOutput{NextState: string(lifecycle.StateAwaitingBuildApproval)}, nil
+}
+
+func (s *stubHandlers) DeclineTriaging(_ context.Context, _ lifecycle.DeclineInput) (lifecycle.DeclineOutput, error) {
+	s.effects = append(s.effects, "DeclineTriaging")
+	return lifecycle.DeclineOutput{NextState: string(lifecycle.StateDeclined)}, nil
+}
+
+func (s *stubHandlers) DeferBuildToTriage(_ context.Context, _ lifecycle.DeferBuildInput) (lifecycle.DeferBuildOutput, error) {
+	s.effects = append(s.effects, "DeferBuildToTriage")
+	return lifecycle.DeferBuildOutput{NextState: string(lifecycle.StateTriaging)}, nil
+}
+
 func (s *stubHandlers) AutoPublishAndClear(_ context.Context, _ lifecycle.BuildPushedInput) (lifecycle.BuildPushedOutput, error) {
 	s.effects = append(s.effects, "AutoPublishAndClear")
 	return lifecycle.BuildPushedOutput{NextState: string(lifecycle.StateCleared)}, nil
@@ -328,4 +343,56 @@ func TestPRLifecycleTransitions(t *testing.T) {
 	if err != nil || res.To != lifecycle.StateCleared {
 		t.Fatalf("pr_approve_action merge: res=%+v err=%v", res, err)
 	}
+}
+
+func TestJudgmentLifecycleTransitions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("build_request_enters_awaiting_build_approval", func(t *testing.T) {
+		h := &stubHandlers{}
+		res, err := lifecycle.Step(ctx, lifecycle.StateTriaging, lifecycle.EventRequestJudgment, lifecycle.RequestJudgmentInput{TicketID: "PROJ-10", RequestID: "JR-1", Requester: "participant:worker"}, h)
+		if err != nil || res.To != lifecycle.StateAwaitingBuildApproval || res.Effect != "QueueBuildJudgment" || res.Actor != "agent" {
+			t.Fatalf("request_judgment: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("request_judgment_only_from_triaging", func(t *testing.T) {
+		h := &stubHandlers{}
+		for _, from := range []lifecycle.State{lifecycle.StateQuarantined, lifecycle.StateAwaitingBuildApproval, lifecycle.StateBuilding, lifecycle.StateDeclined} {
+			_, err := lifecycle.Step(ctx, from, lifecycle.EventRequestJudgment, lifecycle.RequestJudgmentInput{TicketID: "PROJ-10", RequestID: "JR-1"}, h)
+			if !errors.Is(err, lifecycle.ErrUndeclaredTransition) {
+				t.Fatalf("request_judgment from %s: got err=%v, want ErrUndeclaredTransition", from, err)
+			}
+		}
+	})
+
+	t.Run("defer_build_returns_to_triaging", func(t *testing.T) {
+		h := &stubHandlers{}
+		res, err := lifecycle.Step(ctx, lifecycle.StateAwaitingBuildApproval, lifecycle.EventDeferBuild, lifecycle.DeferBuildInput{TicketID: "PROJ-11", HumanActor: "human:matt", Reason: "later"}, h)
+		if err != nil || res.To != lifecycle.StateTriaging || res.Effect != "DeferBuildToTriage" || res.Actor != "human" {
+			t.Fatalf("defer_build: res=%+v err=%v", res, err)
+		}
+		_, err = lifecycle.Step(ctx, lifecycle.StateTriaging, lifecycle.EventDeferBuild, lifecycle.DeferBuildInput{TicketID: "PROJ-11", HumanActor: "human:matt"}, h)
+		if !errors.Is(err, lifecycle.ErrUndeclaredTransition) {
+			t.Fatalf("defer_build from triaging: got err=%v, want ErrUndeclaredTransition", err)
+		}
+	})
+
+	t.Run("decline_from_triaging_is_terminal", func(t *testing.T) {
+		h := &stubHandlers{}
+		res, err := lifecycle.Step(ctx, lifecycle.StateTriaging, lifecycle.EventDecline, lifecycle.DeclineInput{TicketID: "PROJ-12", HumanActor: "human:matt", Reason: "no"}, h)
+		if err != nil || res.To != lifecycle.StateDeclined || !res.To.IsTerminal() || res.Effect != "DeclineTriaging" {
+			t.Fatalf("decline triaging: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("state_set_unchanged", func(t *testing.T) {
+		if n := len([]lifecycle.State{
+			lifecycle.StateInboundReceived, lifecycle.StateQuarantined, lifecycle.StateTriaging, lifecycle.StateAwaitingBuildApproval,
+			lifecycle.StateBuilding, lifecycle.StateAwaitingOutbox, lifecycle.StateCleared, lifecycle.StateDeclined,
+			lifecycle.StateReviewReady, lifecycle.StateWaitingAuthor, lifecycle.StateOutboxPending,
+		}); n != 11 {
+			t.Fatalf("state count = %d", n)
+		}
+	})
 }

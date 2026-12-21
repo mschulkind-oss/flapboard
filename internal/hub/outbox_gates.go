@@ -126,6 +126,18 @@ func (hubLifecycleHandlers) QueueBuildApproval(_ context.Context, _ lifecycle.Tr
 	return lifecycle.TriageCompleteOutput{NextState: string(lifecycle.StateAwaitingBuildApproval)}, nil
 }
 
+func (hubLifecycleHandlers) QueueBuildJudgment(_ context.Context, _ lifecycle.RequestJudgmentInput) (lifecycle.RequestJudgmentOutput, error) {
+	return lifecycle.RequestJudgmentOutput{NextState: string(lifecycle.StateAwaitingBuildApproval)}, nil
+}
+
+func (hubLifecycleHandlers) DeclineTriaging(_ context.Context, _ lifecycle.DeclineInput) (lifecycle.DeclineOutput, error) {
+	return lifecycle.DeclineOutput{NextState: string(lifecycle.StateDeclined)}, nil
+}
+
+func (hubLifecycleHandlers) DeferBuildToTriage(_ context.Context, _ lifecycle.DeferBuildInput) (lifecycle.DeferBuildOutput, error) {
+	return lifecycle.DeferBuildOutput{NextState: string(lifecycle.StateTriaging)}, nil
+}
+
 func (hubLifecycleHandlers) QueueApprovedBuild(_ context.Context, _ lifecycle.ApproveBuildInput) (lifecycle.ApproveBuildOutput, error) {
 	return lifecycle.ApproveBuildOutput{NextState: string(lifecycle.StateBuilding)}, nil
 }
@@ -625,4 +637,19 @@ func (h *Hub) CompleteTriage(ctx context.Context, ticketID string, p policy.Prin
 		return out, fmt.Errorf("index ticket after disk write (run reindex): %w", err)
 	}
 	return out, nil
+}
+
+// HasApprovedDesignJudgment reports whether the ticket's canonical judgment-request sidecar holds
+// an approved design request. Only the store is consulted; callers never supply this bit.
+func (h *Hub) HasApprovedDesignJudgment(id string) (bool, error) {
+	recs, err := h.store.GetJudgmentRequests(id)
+	if err != nil {
+		return false, err
+	}
+	for _, rec := range recs {
+		if rec.Action == model.JudgmentActionDesign && rec.Status == model.JudgmentStatusApproved {
+			return true, nil
+		}
+	}
+	return false, nil
 }

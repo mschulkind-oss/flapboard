@@ -2578,3 +2578,75 @@ func TestTicketGraphUpstreamScanRowBound(t *testing.T) {
 		t.Fatalf("expected complete=false when upstream scan is bounded")
 	}
 }
+
+func TestPolicyExplainDesignApprovedOnlyFromCanonicalJudgment(t *testing.T) {
+	t.Parallel()
+	ts, _, h := newPolicyTestServer(t, false)
+	ticket, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project:    "beta",
+		Actor:      "poller",
+		Ref:        model.ExternalRef{Adapter: "github", Kind: "issue", Key: "o/r#52"},
+		Kind:       "feature",
+		Title:      "add export",
+		Context:    map[string]string{"author": "someone"},
+		Provenance: "github:issue",
+		Trust:      model.TrustUntrusted,
+		CreatedAt:  time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket: %v", err)
+	}
+	id := ticket.ID
+
+	// A query cannot forge a design approval on a ticket-backed explain.
+	forged := explainDecision(t, ts, "action=gate:design&ticket="+id+"&design_approved=true")
+	if forged.Resource.DesignApproved || forged.Decision.Allowed {
+		t.Fatalf("query design_approved must not forge an approval, got %+v", forged)
+	}
+
+	// A pending design request does not grant anything.
+	rec, err := h.Store().CreateJudgmentRequest(id, model.JudgmentRequest{
+		Action: model.JudgmentActionDesign, Requester: "someone", Summary: "design export", RequestedAt: time.Now().UTC(),
+	}, nil)
+	if err != nil {
+		t.Fatalf("CreateJudgmentRequest: %v", err)
+	}
+	pending := explainDecision(t, ts, "action=gate:design&ticket="+id)
+	if pending.Resource.DesignApproved || pending.Decision.Allowed {
+		t.Fatalf("pending design judgment must not grant gate:design, got %+v", pending)
+	}
+
+	// A canonical approved design judgment grants gate:design only.
+	if _, err := h.Store().UpdateJudgmentRequest(id, rec.ID, func(r *model.JudgmentRequest, _ []model.JudgmentRequest) error {
+		r.Status = model.JudgmentStatusApproved
+		r.DecidedBy = "human"
+		r.DecidedAt = time.Now().UTC()
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateJudgmentRequest: %v", err)
+	}
+	approved := explainDecision(t, ts, "action=gate:design&ticket="+id)
+	if !approved.Resource.DesignApproved || !approved.Decision.Allowed || approved.Decision.MatchedRules[0].ID != "human-approved:design" {
+		t.Fatalf("canonical approved design judgment should grant gate:design, got %+v", approved)
+	}
+	// Query false cannot hide the canonical approval.
+	hidden := explainDecision(t, ts, "action=gate:design&ticket="+id+"&design_approved=false")
+	if !hidden.Resource.DesignApproved || !hidden.Decision.Allowed {
+		t.Fatalf("query design_approved=false must not override the canonical approval, got %+v", hidden)
+	}
+	// Build authority is never granted by design approval.
+	build := explainDecision(t, ts, "action=gate:build&ticket="+id)
+	if build.Decision.Allowed || build.Decision.MatchedRules[0].ID == "human-approved:design" {
+		t.Fatalf("design approval must not grant gate:build, got %+v", build)
+	}
+
+	// Hypothetical requests without a ticket honor design_approved.
+	hypo := explainDecision(t, ts, "action=gate:design&project=beta&kind=feature&provenance=github:issue&trust=untrusted&design_approved=true")
+	if !hypo.Resource.DesignApproved || !hypo.Decision.Allowed {
+		t.Fatalf("hypothetical design_approved=true should allow gate:design, got %+v", hypo)
+	}
+	hypoNo := explainDecision(t, ts, "action=gate:design&project=beta&kind=feature&provenance=github:issue&trust=untrusted")
+	if hypoNo.Resource.DesignApproved || hypoNo.Decision.Allowed {
+		t.Fatalf("hypothetical without design_approved must not allow, got %+v", hypoNo)
+	}
+}
