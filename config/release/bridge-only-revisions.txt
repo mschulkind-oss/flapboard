@@ -4,4 +4,5 @@
 # any bridge_only release whose SHA is not listed here or whose tree exposes those names.
 # An empty list refuses every bridge_only release (fail closed).
 # bridge-only-build-and-skew: builds with -tags bridge_only, exposes no watch_on, unwatch_on, or all_events.
-8863e3b602e1c91cab99577b98c4d94bd8014082
+# yaml-merge-key-preservation: supersedes 8863e3b602e1c91cab99577b98c4d94bd8014082 (pre-fix); preserves YAML merge-key unknown frontmatter.
+e7483f511ba05ad15be98e49d0365db4f0b55144

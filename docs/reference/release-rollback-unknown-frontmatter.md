@@ -59,8 +59,9 @@ publication surface:
 - builds `./cmd/flapboard` with `-tags bridge_only` and refuses if `watch --help` shows `--watch-on`,
   `--unwatch-on`, or `--all-events`, or if `watch --all-events` is accepted.
 
-Verified revisions: `8863e3b602e1c91cab99577b98c4d94bd8014082` (`bridge-only-build-and-skew`) is listed.
-`fd1a287c1bb448aef01211119a9bd0cb866708b6` is not listed and is refused. The regression cases are run by
+Verified revisions: `e7483f511ba05ad15be98e49d0365db4f0b55144` (`yaml-merge-key-preservation`, the landed fix)
+is listed and supersedes the pre-fix `8863e3b602e1c91cab99577b98c4d94bd8014082`. `fd1a287c1bb448aef01211119a9bd0cb866708b6`
+and the pre-fix SHA are not listed and are refused. The regression cases are run by
 `sh scripts/verify-bridge-only_test.sh` (part of `just lint-ci`).
 - The revision list is empty until an owner records a verified bridge-only revision. While it is empty,
   every `bridge_only` release is refused. Adding a revision is an owner decision: its SHA must be the
@@ -68,26 +69,52 @@ Verified revisions: `8863e3b602e1c91cab99577b98c4d94bd8014082` (`bridge-only-bui
 - `just writer-gate` runs the feature check by hand.
 
 
-`config/release/ticket-writers.json` lists every admitted ticket.md writer (hub daemon, workspace packs).
-Each admitted writer must carry a `deployed` observation recorded by an operator from the binary that is
-actually running: `version`, `observed_capability` (must equal `bridge_capability`), and `observed_at`
-(RFC 3339). The source-declared `capability` alone is never accepted as proof. Before enabling the feature, run:
+`config/release/ticket-writers.json` is the fleet inventory. It has five parts:
 
-```console
-go run ./tools/writer-gate -feature
-```
+- `required_kinds`: deployment classes that each need at least one admitted deployment. `hub-daemon` and
+  `workspace-pack` are always required, hard-enforced in code; the file may add kinds but cannot drop them.
+- `fleet_enumeration`: `source`, `enumerated_at` (RFC 3339), and `complete`. It attests that the live host
+  and workspace-pack fleet was enumerated completely.
+- `permitted_deployments`: one entry per concrete permitted deployment, with `id`, `kind`, `admitted`,
+  `target`, `capability`, and `evidence`. A `target` must name one deployment. Aggregate or collapsed targets
+  (`*`, `all`, `fleet`, `workspace-fleet`, `flapboard-cli`) are malformed. A retired deployment stays listed
+  with `admitted: false` and does not count toward coverage or the minimum.
+- `observations`: per-deployment runtime observations, one per admitted deployment, with `deployment_id`,
+  `version` (semver), `observed_capability`, and `observed_at` (RFC 3339), recorded from the binary that is
+  actually running. The source-declared capability alone is never accepted as proof.
+- `bridge_min_version` (optional semver floor for the fleet minimum).
 
-- Exit 0: every admitted writer has fresh (at most 14 days old, not future-dated) deployed evidence of the
-  bridge capability; the feature release may proceed.
-- Exit 1: an admitted writer has no deployed evidence, stale or future evidence, a mismatched capability,
-  or a missing version. The feature release is refused and stderr names each writer with its reason.
-- Exit 2: malformed inventory (empty writer list, unknown field, duplicate or missing capability).
+Gate:
 
-Without `-feature` the command checks only the inventory shape and exits 0 when it is well formed; that is
-the bridge-release check and does not require deployed evidence. The bridge release therefore remains
-available before the fleet is upgraded. Operators must update the inventory from the deployed fleet; the gate
-can only check what is recorded there. The committed inventory has no deployed observations, so the feature
-gate refuses it until they are recorded.
+- `go run ./tools/writer-gate` (bare; the `bridge_only` path) checks schema integrity only. It exits 2 on
+  malformed JSON, unknown fields, duplicate deployment IDs or observations, a missing `bridge_capability`,
+  empty `required_kinds`, a collapsed or empty target, a `complete: true` enumeration with no permitted
+  deployments, or an unparseable timestamp. Otherwise it exits 0, including for the checked-in unobserved
+  inventory.
+- `go run ./tools/writer-gate -feature` exits 1 and names every violation unless all of these hold:
+  1. `fleet_enumeration` is `complete: true`, `source` is non-empty, and `enumerated_at` is within `-max-age`
+     (default 14 days) and not future-dated.
+  2. Every mandatory and declared required kind has at least one admitted permitted deployment.
+  3. Every admitted deployment has exactly one observation with a valid semver `version`,
+     `observed_capability` equal to `bridge_capability`, and a fresh, non-future `observed_at`.
+  4. No observation references an uncatalogued `deployment_id`.
+  5. The fleet minimum writer is bridge-or-newer and at least `bridge_min_version` when set.
+- `-permitted <roster.json>` cross-checks an independently exported roster,
+  `{"deployments": [{"id": ..., "kind": ..., "admitted": ...}]}`. Under `-feature`, a roster deployment that is
+  missing from `permitted_deployments` or differs in kind or `admitted` is a violation. So is an admitted
+  deployment that the roster omits, and an admitted roster entry without a fresh observation. A malformed
+  roster exits 2.
+
+Fleet minimum writer under skew: the gate ranks admitted deployments with an observation first by capability
+tier (a non-bridge observed capability sorts below `bridge_capability`), then by semantic version (major,
+minor, patch; a prerelease sorts below its release; build metadata is ignored). It prints the result as
+`fleet minimum writer: <id> ...`. A single pre-bridge workspace pack therefore sets the minimum and blocks
+`-feature`, even when every other writer is bridge-or-newer.
+
+Operators must record the enumeration, the permitted deployments, and the observations from the deployed
+fleet; the gate can only check what is recorded. The committed inventory records no enumeration and no
+permitted deployments, so `-feature` refuses it with exit 1, naming the incomplete `fleet_enumeration` and the
+missing `hub-daemon` and `workspace-pack` classes.
 
 ## Skew evidence
 
