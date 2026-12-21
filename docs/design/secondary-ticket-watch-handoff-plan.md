@@ -75,6 +75,7 @@ summary: "Build plan for runtime ticket-watcher suppression, disconnect handoff,
 
 - **After:** sw-registry, sw-handoff
 - **Seat:** build
+- **Dependency rationale:** `sw-registry` establishes the secondary ownership and suppression decision, while `sw-handoff` supplies the timer callback and synthetic `attention.pending` notification. HTTP delivery and its disconnect-triggered server test therefore must not start before both prerequisites exist.
 - **Waits on questions:** none
 - **Criteria:**
   - **c1:** `GET /v1/events` accepts additive `all_events=true` and `1`, maps it to `EventFilter.AllEvents`, and leaves absent/false/unknown values at the old behavior. The parameter is independent of `type`, `ticket`, `project`, and `for` and cannot weaken any authorization gate.
