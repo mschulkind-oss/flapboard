@@ -313,6 +313,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets/{id}/responses", s.requireAuth(http.HandlerFunc(s.handleAddResponse)))
 	s.mux.Handle("POST /v1/tickets/{id}/defect-verification", s.requireAuth(http.HandlerFunc(s.handleRecordDefectVerification)))
 	s.mux.Handle("DELETE /v1/tickets/{id}/defect-verification", s.requireAuth(http.HandlerFunc(s.handleClearDefectVerification)))
+	s.mux.Handle("POST /v1/tickets/{id}/triage-complete", s.requireAuth(http.HandlerFunc(s.handleTriageComplete)))
 	s.mux.Handle("POST /v1/tickets/{id}/pr-actions", s.requireAuth(http.HandlerFunc(s.handleProposePRAction)))
 	s.mux.Handle("GET /v1/outbox/pr-actions", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListPRActions)))
 	s.mux.Handle("POST /v1/prs/track", s.requireAuth(http.HandlerFunc(s.handleTrackPR)))
