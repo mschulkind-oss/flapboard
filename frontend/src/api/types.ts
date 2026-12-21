@@ -112,6 +112,9 @@ export interface BoardView {
   Tickets: BoardRow[] | null
   RecentlyCleared: BoardRow[] | null
   TickerTickets: BoardRow[] | null
+  /** Single-project outgoing dispatches: tickets filed by the selected project into other lines. */
+  FiledByTickets: BoardRow[] | null
+  FiledByCount: number
   ReadOnly: boolean
   TotalCount: number
   ExternalSummary: ExternalSummary

@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import type { BoardRow } from '../api/types'
 import { RelativeTime } from '../components/RelativeTime'
@@ -18,6 +19,19 @@ export interface DispatchTableProps {
   lineHeader?: 'LINE' | 'TARGET LINE'
   /** Header for the time track: UPDATED on the board, CLEARED in Recently Cleared. */
   timeHeader?: 'UPDATED' | 'CLEARED'
+  /** When set, row metadata chips are buttons that report the filter they stand for. */
+  onFilter?: (filter: DispatchFilter) => void
+  /** The current filter values, used to mark chips whose filter is applied (aria-pressed). */
+  activeFilters?: Partial<Record<DispatchFilterKey, string>>
+}
+
+/** Board filters a row metadata chip can apply or toggle. */
+export type DispatchFilterKey =
+  'project' | 'status' | 'kind' | 'priority' | 'severity' | 'topic' | 'label'
+
+export interface DispatchFilter {
+  key: DispatchFilterKey
+  value: string
 }
 
 const STATUS_TONE: Record<string, Tone> = {
@@ -35,12 +49,49 @@ function ticketHref(row: BoardRow): string {
   return `/tickets/${row.DisplayID || row.Ticket.id}`
 }
 
+interface MetaChipProps {
+  filter: DispatchFilter
+  className: string
+  onFilter?: (filter: DispatchFilter) => void
+  activeFilters?: Partial<Record<DispatchFilterKey, string>>
+  /** Data attribute the stylesheet keys on (data-priority, data-severity). */
+  data?: Record<string, string>
+  children: ReactNode
+}
+
+/** A row metadata chip: a plain element without onFilter, else a button that applies or toggles its filter. */
+function MetaChip({ filter, className, onFilter, activeFilters, data, children }: MetaChipProps) {
+  if (!onFilter) {
+    return (
+      <span className={className} {...data}>
+        {children}
+      </span>
+    )
+  }
+  const active = activeFilters?.[filter.key] === filter.value
+  return (
+    <button
+      type="button"
+      className={`${className} ds-dp-filter`}
+      {...data}
+      aria-pressed={active}
+      aria-label={`Filter ${filter.key}: ${filter.value}`}
+      title={`Filter ${filter.key}: ${filter.value}`}
+      onClick={() => onFilter(filter)}
+    >
+      {children}
+    </button>
+  )
+}
+
 export function DispatchTable({
   caption,
   rows,
   showLine,
   lineHeader = 'LINE',
   timeHeader = 'UPDATED',
+  onFilter,
+  activeFilters,
 }: DispatchTableProps) {
   return (
     <table className="ds-dispatch" aria-label={caption}>
@@ -84,16 +135,36 @@ export function DispatchTable({
               </td>
               {showLine ? (
                 <td className="ds-dp-line">
-                  <span className="ds-dp-chip">{t.project}</span>
+                  <MetaChip
+                    className="ds-dp-chip"
+                    filter={{ key: 'project', value: t.project }}
+                    onFilter={onFilter}
+                    activeFilters={activeFilters}
+                  >
+                    {t.project}
+                  </MetaChip>
                 </td>
               ) : null}
               <td className="ds-dp-state">
                 <Badge tone={STATUS_TONE[t.status] ?? 'neutral'}>{t.status || 'no data'}</Badge>
-                <span className="ds-dp-kind">{t.kind}</span>
+                <MetaChip
+                  className="ds-dp-kind"
+                  filter={{ key: 'kind', value: t.kind }}
+                  onFilter={onFilter}
+                  activeFilters={activeFilters}
+                >
+                  {t.kind}
+                </MetaChip>
                 {t.priority && t.priority !== 'normal' ? (
-                  <span className="ds-dp-prio" data-priority={t.priority}>
+                  <MetaChip
+                    className="ds-dp-prio"
+                    data={{ 'data-priority': t.priority }}
+                    filter={{ key: 'priority', value: t.priority }}
+                    onFilter={onFilter}
+                    activeFilters={activeFilters}
+                  >
                     {t.priority}
-                  </span>
+                  </MetaChip>
                 ) : null}
               </td>
               <td className="ds-dp-dispatch">
@@ -102,10 +173,27 @@ export function DispatchTable({
                 </Link>
                 {labels.length + topics.length > 0 ? (
                   <span className="ds-dp-labels">
-                    {[...labels, ...topics].map((l) => (
-                      <span className="ds-dp-label" key={l}>
+                    {labels.map((l) => (
+                      <MetaChip
+                        key={`label:${l}`}
+                        className="ds-dp-label"
+                        filter={{ key: 'label', value: l }}
+                        onFilter={onFilter}
+                        activeFilters={activeFilters}
+                      >
                         {l}
-                      </span>
+                      </MetaChip>
+                    ))}
+                    {topics.map((tp) => (
+                      <MetaChip
+                        key={`topic:${tp}`}
+                        className="ds-dp-label"
+                        filter={{ key: 'topic', value: tp }}
+                        onFilter={onFilter}
+                        activeFilters={activeFilters}
+                      >
+                        {tp}
+                      </MetaChip>
                     ))}
                   </span>
                 ) : null}
@@ -115,9 +203,15 @@ export function DispatchTable({
                 {flags ? (
                   <span className="dispatch-flags">
                     {t.severity ? (
-                      <span className="ds-dp-severity" data-severity={t.severity}>
+                      <MetaChip
+                        className="ds-dp-severity"
+                        data={{ 'data-severity': t.severity }}
+                        filter={{ key: 'severity', value: t.severity }}
+                        onFilter={onFilter}
+                        activeFilters={activeFilters}
+                      >
                         {t.severity}
-                      </span>
+                      </MetaChip>
                     ) : null}
                     {row.ExternalShortRef ? (
                       <span className="ds-dp-external">{row.ExternalShortRef}</span>

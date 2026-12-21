@@ -319,3 +319,66 @@ describe('BoardPage', () => {
     expect(screen.getByText(/Cleared tickets are listed below/)).toBeInTheDocument()
   })
 })
+
+describe('BoardPage outgoing dispatches and dispatch chips', () => {
+  const lastParams = () =>
+    new URL(String(fetchMock.mock.calls.at(-1)?.[0]), 'http://x').searchParams
+
+  it('reveals #outgoing rows with TARGET LINE when a Waiting on Other Lines chip is clicked', async () => {
+    renderAt('/')
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    expect(screen.queryByRole('table', { name: 'Outgoing dispatches' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('link', { name: /beta: 1 open of 2 filed/ }))
+    const outgoing = await screen.findByRole('table', { name: 'Outgoing dispatches' })
+    expect(within(outgoing).getByRole('columnheader', { name: 'TARGET LINE' })).toBeInTheDocument()
+    expect(
+      within(outgoing).getByRole('link', { name: 'Outgoing request to beta line' }),
+    ).toBeInTheDocument()
+    expect(lastParams().get('project')).toBe('beta')
+  })
+
+  it('applies a dispatch chip filter and keeps unrelated query parameters', async () => {
+    renderAt('/?window=7d')
+    const table = await screen.findByRole('table', { name: 'Dispatch tickets' })
+    fireEvent.click(within(table).getByRole('button', { name: 'Filter kind: feature' }))
+    await waitFor(() => expect(lastParams().get('kind')).toBe('feature'))
+    expect(lastParams().get('window')).toBe('7d')
+    expect(within(table).getByRole('button', { name: 'Filter kind: feature' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+  })
+
+  it('toggles an applied dispatch chip filter off on a second click', async () => {
+    renderAt('/?kind=feature&window=7d')
+    const table = await screen.findByRole('table', { name: 'Dispatch tickets' })
+    fireEvent.click(within(table).getByRole('button', { name: 'Filter kind: feature' }))
+    await waitFor(() => expect(lastParams().get('kind')).toBeNull())
+    expect(lastParams().get('window')).toBe('7d')
+  })
+
+  it('applies priority, label and topic chips from the outgoing table', async () => {
+    renderAt('/?project=beta')
+    const outgoing = await screen.findByRole('table', { name: 'Outgoing dispatches' })
+    fireEvent.click(within(outgoing).getByRole('button', { name: 'Filter priority: urgent' }))
+    await waitFor(() => expect(lastParams().get('priority')).toBe('urgent'))
+    expect(lastParams().get('project')).toBe('beta')
+    fireEvent.click(within(outgoing).getByRole('button', { name: 'Filter label: cross-line' }))
+    await waitFor(() => expect(lastParams().get('label')).toBe('cross-line'))
+    fireEvent.click(within(outgoing).getByRole('button', { name: 'Filter topic: api-contract' }))
+    await waitFor(() => expect(lastParams().get('topic')).toBe('api-contract'))
+    expect(lastParams().get('project')).toBe('beta')
+    expect(lastParams().get('priority')).toBe('urgent')
+  })
+
+  it('applies a severity chip from the dispatch table', async () => {
+    fetchMock.mockImplementation(async () => {
+      const severe = row(ticket({ id: 'ALPHA-8', title: 'Severe crash', severity: 'blocker' }))
+      return new Response(JSON.stringify({ ...BOARD_VIEW, Tickets: [severe] }), { status: 200 })
+    })
+    renderAt('/')
+    const table = await screen.findByRole('table', { name: 'Dispatch tickets' })
+    fireEvent.click(within(table).getByRole('button', { name: 'Filter severity: blocker' }))
+    await waitFor(() => expect(lastParams().get('severity')).toBe('blocker'))
+  })
+})

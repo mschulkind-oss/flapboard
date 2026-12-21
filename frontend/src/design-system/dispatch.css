@@ -37,6 +37,29 @@
   border-radius: 4px;
   background: var(--chip-bg);
 }
+.ds-dp-filter {
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+}
+.ds-dp-chip.ds-dp-filter {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--chip-bg);
+}
+.ds-dp-label.ds-dp-filter {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--label-bg);
+  color: var(--label-text);
+}
+.ds-dp-filter[aria-pressed='true'] {
+  box-shadow: 0 0 0 2px var(--amber-ink);
+}
 .ds-dp-state {
   white-space: nowrap;
 }

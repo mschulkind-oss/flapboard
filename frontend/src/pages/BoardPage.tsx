@@ -5,7 +5,7 @@ import type { BoardView } from '../api/types'
 import type { LiveStatus } from '../api/sse'
 import { useLiveView } from '../api/useLiveView'
 import { DepartureTicker } from '../design-system/DepartureTicker'
-import { DispatchTable } from '../design-system/DispatchTable'
+import { DispatchTable, type DispatchFilter } from '../design-system/DispatchTable'
 import { Band } from '../design-system/Band'
 import { CmdCopy, Disclosure, EmptyState, HonestValue } from '../design-system/Primitives'
 import { SidebarContext } from '../design-system/SidebarContext'
@@ -87,6 +87,15 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
   const clearedPct = flow.TotalCount > 0 ? Math.round((flow.DoneCount / flow.TotalCount) * 100) : 0
   const waitingShown = waiting.slice(0, WAITING_CHIP_LIMIT)
   const waitingRest = waiting.slice(WAITING_CHIP_LIMIT)
+  const outgoing = view.FiledByTickets ?? []
+  const outgoingShown = Boolean(filters.project) && filters.project !== 'inbox'
+
+  /** A clicked row chip applies its filter, or clears it when that filter is already applied. */
+  function toggleFilter(f: DispatchFilter) {
+    const current = filters[f.key]
+    onFiltersChange({ [f.key]: current === f.value ? '' : f.value })
+  }
+  const chipFilters = { onFilter: toggleFilter, activeFilters: filters }
 
   return (
     <div className="ds-page" aria-label="Concourse board">
@@ -346,7 +355,12 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
           )
         ) : (
           <>
-            <DispatchTable caption="Dispatch tickets" rows={rows} showLine={!filters.project} />
+            <DispatchTable
+              caption="Dispatch tickets"
+              rows={rows}
+              showLine={!filters.project}
+              {...chipFilters}
+            />
             <p className="table-legend">
               STATE shows status, kind and priority. Replies and flags sit inside DISPATCH.
             </p>
@@ -364,6 +378,26 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
         ) : null}
       </Band>
 
+      {outgoingShown ? (
+        <div id="outgoing">
+          <Band title="Outgoing dispatches">
+            {outgoing.length === 0 ? (
+              <EmptyState title="No outgoing dispatches">
+                {`${filters.project} has not filed any open tickets into other lines.`}
+              </EmptyState>
+            ) : (
+              <DispatchTable
+                caption="Outgoing dispatches"
+                rows={outgoing}
+                showLine
+                lineHeader="TARGET LINE"
+                {...chipFilters}
+              />
+            )}
+          </Band>
+        </div>
+      ) : null}
+
       <Band title="Recently cleared">
         {view.RecentlyClearedUnavailable ? (
           <EmptyState title="no data">Recently cleared tickets could not be loaded.</EmptyState>
@@ -375,6 +409,7 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
             rows={cleared}
             showLine={!filters.project}
             timeHeader="CLEARED"
+            {...chipFilters}
           />
         )}
       </Band>

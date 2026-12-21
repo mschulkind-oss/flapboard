@@ -84,6 +84,22 @@ export const BOARD_ROWS: BoardRow[] = [
   ),
 ]
 
+/** Outgoing dispatches: tickets the selected project filed into other lines (TARGET LINE). */
+export const FILED_BY_ROWS: BoardRow[] = [
+  row(
+    ticket({
+      id: 'BETA-9',
+      title: 'Outgoing request to beta line',
+      project: 'beta',
+      status: 'open',
+      priority: 'urgent',
+      labels: ['cross-line'],
+      topics: ['api-contract'],
+    }),
+    { ReporterDisplay: 'alpha' },
+  ),
+]
+
 export const CLEARED_ROWS: BoardRow[] = [
   row(ticket({ id: 'ALPHA-0', title: 'Initial scaffold landed', status: 'resolved' })),
 ]
@@ -130,6 +146,8 @@ export const BOARD_VIEW: BoardView = {
   Tickets: BOARD_ROWS,
   RecentlyCleared: CLEARED_ROWS,
   TickerTickets: BOARD_ROWS,
+  FiledByTickets: FILED_BY_ROWS,
+  FiledByCount: FILED_BY_ROWS.length,
   ReadOnly: true,
   TotalCount: 4,
   ExternalSummary: { source_count: 1, open_count: 1, total_count: 2 },
