@@ -374,7 +374,7 @@ func newCharterServer(t *testing.T, webUI bool) (*httptest.Server, *hub.Hub) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -631,7 +631,7 @@ func newProvenanceServerSrv(t *testing.T, pol model.PolicyConfig, sharing string
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -930,6 +930,7 @@ func TestIdenticalPendingPublishKeepsApprovalURL(t *testing.T) {
 // view (state unavailable, no publication, approval or verification) and only public entries, while
 // the owner keeps the source response with no view object.
 func TestAudienceViewListsPublicOnly(t *testing.T) {
+	t.Parallel()
 	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
 	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
 	grant := model.PolicyRule{
@@ -989,6 +990,7 @@ func TestAudienceViewListsPublicOnly(t *testing.T) {
 // audience view exposes exactly the allowlisted view fields, and a private-only source sync leaves the
 // response byte-identical (content_hash and synced_at included).
 func TestAudienceApprovedViewPrivateOnlySyncStable(t *testing.T) {
+	t.Parallel()
 	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
 	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
 	grant := model.PolicyRule{
@@ -1090,6 +1092,7 @@ func TestAudienceApprovedViewPrivateOnlySyncStable(t *testing.T) {
 // it from the audience member, is refused as a dependency of a public unmaterialized target, and the
 // refused PATCH materializes neither the target nor the dependency.
 func TestAudienceDependencyPatchHonorsProjectHint(t *testing.T) {
+	t.Parallel()
 	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
 	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
 	grant := model.PolicyRule{
@@ -1129,6 +1132,7 @@ func TestAudienceDependencyPatchHonorsProjectHint(t *testing.T) {
 // TestAudienceWithheldWriteLooksMissing: a partner that matches the audience cannot watch or
 // depend on a hidden roadmap key, and the refusal is byte-identical to a key that does not exist.
 func TestAudienceWithheldWriteLooksMissing(t *testing.T) {
+	t.Parallel()
 	grant := model.PolicyRule{
 		Effect:       "allow",
 		Actions:      []string{"project:discover", "roadmap:read", "ticket:read", "ticket:comment", "ticket:update", "ticket:file"},
@@ -1169,6 +1173,7 @@ func TestAudienceWithheldWriteLooksMissing(t *testing.T) {
 // every rank 0, hits in updated_at then id order (descending), and the limit applied after
 // ordering, so a limited page is a prefix of the unlimited page.
 func TestAudienceSearchMixedProjectsFollowsD9(t *testing.T) {
+	t.Parallel()
 	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
 	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
 	grant := model.PolicyRule{
@@ -1227,6 +1232,7 @@ func TestAudienceSearchMixedProjectsFollowsD9(t *testing.T) {
 // TestAudiencePrivateOnlySyncKeepsViewStable: a sync that adds only non-public entries leaves an
 // audience member's roadmap response byte-identical, including content_hash and synced_at.
 func TestAudiencePrivateOnlySyncKeepsViewStable(t *testing.T) {
+	t.Parallel()
 	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
 	grant := model.PolicyRule{
 		Effect:       "allow",
@@ -1269,6 +1275,7 @@ func TestAudiencePrivateOnlySyncKeepsViewStable(t *testing.T) {
 // TestAudienceEventReadableWithholding: roadmap-bearing events reach an audience member only when the
 // ticket loads, is allowed, and every carried key is public; a gate with loadErr receives nothing.
 func TestAudienceEventReadableWithholding(t *testing.T) {
+	t.Parallel()
 	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
 	grant := model.PolicyRule{
 		Effect:       "allow",
@@ -1340,6 +1347,7 @@ func TestAudienceEventReadableWithholding(t *testing.T) {
 // TestAnyProjectHasAudienceSharingFalseWithoutAudience: a project with no roadmap audiences gives no
 // audience principal, so the helper stays false for it.
 func TestAnyProjectHasAudienceSharingFalseWithoutAudience(t *testing.T) {
+	t.Parallel()
 	grant := model.PolicyRule{Effect: "allow", Actions: []string{"project:discover"}, Principals: []string{"*"}}
 	_, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{grant}}, "repositories: [acme/beta]\nroadmap_source: acme/beta\n")
 	srv, err := New(h, Options{DisableWebUI: true})
@@ -1354,6 +1362,7 @@ func TestAnyProjectHasAudienceSharingFalseWithoutAudience(t *testing.T) {
 
 // TestAdminSearchKeepsBM25Order: a caller with no audience view gets BM25 ranks and the hub's own order.
 func TestAdminSearchKeepsBM25Order(t *testing.T) {
+	t.Parallel()
 	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
 	ts, h := newProvenanceServerWith(t, model.PolicyConfig{}, partnerSharing)
 	for i := 0; i < 3; i++ {
@@ -1385,6 +1394,7 @@ func TestAdminSearchKeepsBM25Order(t *testing.T) {
 // TestAudienceWithheldBindingClearsRebind: a public entry bound to a ticket the partner cannot read
 // shows no binding and no needs_rebind flag, and its content_hash matches an entry with no binding.
 func TestAudienceWithheldBindingClearsRebind(t *testing.T) {
+	t.Parallel()
 	partnerSharing := "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:partner]\n"
 	grant := model.PolicyRule{
 		Effect:       "allow",
@@ -1465,6 +1475,7 @@ func postKeyed(t *testing.T, client *http.Client, url, token, actor, key string,
 // stored ticket lives in a project it cannot read gets the same 404 as a missing ticket, and the
 // withheld ticket's title is never serialized.
 func TestAudienceCreateReplayWithheld(t *testing.T) {
+	t.Parallel()
 	grant := model.PolicyRule{
 		Effect:       "allow",
 		Actions:      []string{"project:discover", "roadmap:read", "ticket:read", "ticket:file"},
@@ -1494,6 +1505,7 @@ func TestAudienceCreateReplayWithheld(t *testing.T) {
 // without a project scope. A PATCH by an audience member on that key must look like a missing target
 // and must not materialize the withheld entry in either project.
 func TestAudienceWithheldWriteDuplicateKeyScoped(t *testing.T) {
+	t.Parallel()
 	grant := model.PolicyRule{
 		Effect:       "allow",
 		Actions:      []string{"project:discover", "roadmap:read", "ticket:read", "ticket:update"},
@@ -1535,6 +1547,7 @@ func TestAudienceWithheldWriteDuplicateKeyScoped(t *testing.T) {
 // TestAudienceWithheldMoveLooksMissing: an audience caller with ticket:move permission cannot move
 // a withheld roadmap ticket; the response matches a missing ticket and no move occurs.
 func TestAudienceWithheldMoveLooksMissing(t *testing.T) {
+	t.Parallel()
 	partnerID := policy.PrincipalFromToken(config.ResolvedToken{Name: "partner", Kind: "bridge"}, "").ID
 	grant := model.PolicyRule{
 		Effect:       "allow",

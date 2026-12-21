@@ -27,6 +27,7 @@ func compositeFixture(t *testing.T) (string, string, *hub.Hub, string) {
 }
 
 func TestTicketChangesRoute(t *testing.T) {
+	t.Parallel()
 	base, token, h, id := compositeFixture(t)
 	c := http.DefaultClient
 	url := base + "/v1/tickets/" + id + "/changes"
@@ -125,6 +126,7 @@ func openEvents(t *testing.T, ctx context.Context, base, token, query string) *b
 }
 
 func TestEventsStreamMarksBatchMore(t *testing.T) {
+	t.Parallel()
 	base, token, h, id := compositeFixture(t)
 	head, _ := h.Index().HeadSeq()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -177,6 +179,7 @@ func TestEventsStreamMarksBatchMore(t *testing.T) {
 }
 
 func TestBatchRunsGroupsConsecutiveBatchEvents(t *testing.T) {
+	t.Parallel()
 	b := func(id string) model.Event {
 		return model.Event{Payload: map[string]any{"batch": map[string]any{"id": id}}}
 	}

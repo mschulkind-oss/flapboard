@@ -51,7 +51,7 @@ func newProxyTestServer(t *testing.T, o proxyTestOpts) (*httptest.Server, string
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}

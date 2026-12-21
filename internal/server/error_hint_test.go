@@ -46,7 +46,7 @@ func TestHintFieldOnLiveErrorResponses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}

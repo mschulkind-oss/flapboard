@@ -84,6 +84,7 @@ func rmEntryCount(t *testing.T, client *http.Client, base, path, tok, actor stri
 // TestPublicRoadmapWithdrawalLifecycle walks the opt-in, verified, manual-push, restore and opt-out
 // transitions for a non-owner, and checks that an owner keeps read access throughout.
 func TestPublicRoadmapWithdrawalLifecycle(t *testing.T) {
+	t.Parallel()
 	up := &rmFakeUpstream{}
 	client, base, h := newRoadmapWithdrawalServer(t, rmOptIn, up)
 	writeCharterSharing(t, h, "beta", rmOptIn)
@@ -142,6 +143,7 @@ func TestPublicRoadmapWithdrawalLifecycle(t *testing.T) {
 // TestPublicRoadmapRetrieveStatuses covers the retrieve route: 409 when opted out, 502 with the
 // verification record when upstream fails, and an unauthenticated caller is refused.
 func TestPublicRoadmapRetrieveStatuses(t *testing.T) {
+	t.Parallel()
 	up := &rmFakeUpstream{}
 	client, base, h := newRoadmapWithdrawalServer(t, rmOptOut, up)
 	_ = h
@@ -176,6 +178,7 @@ func TestPublicRoadmapRetrieveStatuses(t *testing.T) {
 // TestAudienceVersionListingExposesPublicRoadmapDiagnostics: the owner listing carries the
 // public_roadmap block and its errors, and the supersession flag.
 func TestAudienceVersionListingExposesPublicRoadmapDiagnostics(t *testing.T) {
+	t.Parallel()
 	client, base, _ := newRoadmapWithdrawalServer(t, rmOptIn, &rmFakeUpstream{})
 	code, body := doReq(t, client, "GET", base+"/v1/projects/beta/roadmap/versions", provAdminTok, "human:admin", "", nil)
 	if code != http.StatusOK {
@@ -258,6 +261,7 @@ func TestPublicRoadmapReadBoundToOneSnapshot(t *testing.T) {
 // TestPublicRoadmapWithdrawalCoversTicketReads: a public roadmap-kind ticket is unreadable for a
 // non-owner once the public roadmap is withdrawn, while the owner still reads it.
 func TestPublicRoadmapWithdrawalCoversTicketReads(t *testing.T) {
+	t.Parallel()
 	up := &rmFakeUpstream{}
 	client, base, h := newRoadmapWithdrawalServer(t, rmOptIn, up)
 	writeCharterSharing(t, h, "beta", rmOptIn)
@@ -297,6 +301,7 @@ func TestPublicRoadmapWithdrawalCoversTicketReads(t *testing.T) {
 // TestPublicRoadmapCountUsesOneSnapshot: a gate that already cached a verified state must not count
 // rows read after the snapshot was replaced by an unverified manual push.
 func TestPublicRoadmapCountUsesOneSnapshot(t *testing.T) {
+	t.Parallel()
 	ts, h, srv := newRoadmapWithdrawalServerSrv(t, rmOptIn, &rmFakeUpstream{})
 	_ = ts
 	writeCharterSharing(t, h, "beta", rmOptIn)
@@ -324,6 +329,7 @@ func TestPublicRoadmapCountUsesOneSnapshot(t *testing.T) {
 // TestPublicRoadmapReplayWithdrawsMidStream: opting out between replayed events stops later public
 // roadmap events from being replayed to a non-owner, instead of reusing the first decision.
 func TestPublicRoadmapReplayWithdrawsMidStream(t *testing.T) {
+	t.Parallel()
 	replay := func(optOut bool) int {
 		ts, h, srv := newRoadmapWithdrawalServerSrv(t, rmOptIn, &rmMultiUpstream{})
 		writeCharterSharing(t, h, "beta", rmOptIn)

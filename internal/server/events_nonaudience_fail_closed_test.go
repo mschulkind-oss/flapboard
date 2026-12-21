@@ -59,6 +59,7 @@ func assertNoDataFrames(t *testing.T, ch <-chan sseFrame) {
 // TestEventsNonAudienceCatalogErrAfterSubscribeEmitsNothing: a catalog load error that appears between
 // Subscribe and the replay gate closes the non-audience stream without any replay or global frame.
 func TestEventsNonAudienceCatalogErrAfterSubscribeEmitsNothing(t *testing.T) {
+	t.Parallel()
 	ts, h, srv, _ := nonAudienceFixture(t)
 	breakRoot := breakCatalogRoot(t, h)
 	srv.sseAfterSubscribe = breakRoot
@@ -69,6 +70,7 @@ func TestEventsNonAudienceCatalogErrAfterSubscribeEmitsNothing(t *testing.T) {
 // TestEventsNonAudienceEntryAfterSubscribeEmitsNothing: an audience view that appears between Subscribe
 // and the replay gate closes the non-audience stream without any replay or global frame.
 func TestEventsNonAudienceEntryAfterSubscribeEmitsNothing(t *testing.T) {
+	t.Parallel()
 	ts, h, srv, _ := nonAudienceFixture(t)
 	path := filepath.Join(h.Store().Root(), "beta", store.SharingFileName)
 	srv.sseAfterSubscribe = func() {
@@ -81,6 +83,7 @@ func TestEventsNonAudienceEntryAfterSubscribeEmitsNothing(t *testing.T) {
 // TestEventsNonAudienceOpenStreamCatalogLoadErrSuppressesGlobalSeq: a non-audience stream already open
 // whose live gate hits a catalog load error emits no global-seq frame and closes for reconnect.
 func TestEventsNonAudienceOpenStreamCatalogLoadErrSuppressesGlobalSeq(t *testing.T) {
+	t.Parallel()
 	ts, h, srv, last := nonAudienceFixture(t)
 	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since=0")
 	readProjectedFrames(t, ch, last)

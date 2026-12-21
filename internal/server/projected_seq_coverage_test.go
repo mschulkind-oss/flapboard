@@ -35,6 +35,7 @@ func lastIDOf(frames []sseFrame) string {
 // out-of-filter alpha event, then resyncs into the recomputed projected space before the next visible event.
 // Live, replay, /v1/health, and /v1/attention agree on the recomputed cursor, and the old cursor is rejected.
 func TestEventsAudienceShrinkWithdrawsAndResyncsBeforeVisibleEvent(t *testing.T) {
+	t.Parallel()
 	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{projectedAlphaBetaGrant()}}, projectedPartnerSharing)
 	if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "idea", Title: "withdrawn idea", Actor: "project:alpha/agent"}); err != nil {
 		t.Fatalf("CreateTicket idea: %v", err)
@@ -122,6 +123,7 @@ func TestEventsAudienceShrinkWithdrawsAndResyncsBeforeVisibleEvent(t *testing.T)
 // an alpha event carrying that topic matches the filter but stays hidden. Live and replayed cursors still
 // equal /v1/health and /v1/attention, and the hidden event does not consume a projected sequence.
 func TestEventsAudienceTopicExpansionKeepsCallerWideSeq(t *testing.T) {
+	t.Parallel()
 	ts, h := newProvenanceServerWith(t, model.PolicyConfig{Rules: []model.PolicyRule{projectedPartnerGrant()}}, projectedPartnerSharing)
 	if _, err := h.UpdateProject("beta", hub.UpdateProjectInput{AddTopics: []string{"ops"}, Actor: "human:admin"}); err != nil {
 		t.Fatalf("UpdateProject beta topics: %v", err)
@@ -178,6 +180,7 @@ func TestEventsAudienceTopicExpansionKeepsCallerWideSeq(t *testing.T) {
 // unpersisted control event after reindex sends a projected resync before the control frame, and the control
 // frame carries seq 0 with the projected epoch.
 func TestEventsAudienceOpenStreamReindexControlEventHasSeqZero(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since=0")

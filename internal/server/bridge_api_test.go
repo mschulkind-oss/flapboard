@@ -36,7 +36,7 @@ func newBridgeTestServer(t *testing.T, tokens []config.TokenEntry, consumers []c
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}

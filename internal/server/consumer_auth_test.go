@@ -27,7 +27,7 @@ func newConsumerTestServer(t *testing.T, consumers []config.ConsumerConfig) (*Se
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(dbPath)
+	idx, err := index.Open(dbPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}

@@ -89,7 +89,7 @@ func newTestServer(t *testing.T, trustProxy bool) (*httptest.Server, string, *hu
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -609,7 +609,7 @@ func TestServerVerboseLogging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -663,7 +663,7 @@ func TestServerReadOnlyMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -708,7 +708,7 @@ func TestWebCSSETagAndCacheControl(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewMarkdownStore: %v", err)
 		}
-		idx, err := index.Open(cfg.DBPath)
+		idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 		if err != nil {
 			t.Fatalf("index.Open: %v", err)
 		}
@@ -1474,7 +1474,7 @@ func TestWebUISecurityHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -1626,7 +1626,7 @@ func newTestServerWithWebAuth(t *testing.T, webAuth config.WebAuthConfig, readOn
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -2038,7 +2038,7 @@ func TestHostAllowlistHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -2133,7 +2133,7 @@ func newScopedTestServer(t *testing.T, tokens []config.TokenEntry) (*httptest.Se
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -2624,7 +2624,7 @@ func TestScopedTokenAllowCrossProjectFileRespectsAllowProjects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -2686,7 +2686,7 @@ func TestServerCommentVisibilityAndOutbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2972,7 +2972,7 @@ func TestServerOutboxReadOnlyEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3134,7 +3134,7 @@ func TestGitHubStatusAndUpstreamEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3330,7 +3330,7 @@ func TestWebUIUpstreamHappyPathAndEndToEndSubmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3588,7 +3588,7 @@ func TestWebUISendFeedbackAndSelfFeedbackIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := index.Open(dbPath)
+	idx, err := index.Open(dbPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4533,7 +4533,7 @@ func TestWebUISecurityHeaders_OptInExternalImages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5023,7 +5023,7 @@ func TestWebPolicyLoginCookieStaysScoped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -5929,7 +5929,7 @@ func newRequestBoundaryServer(t *testing.T, logOut io.Writer, rules []model.Poli
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -6408,6 +6408,7 @@ func TestDependencyHTTPExactPrincipalAndActorAcrossTokenKinds(t *testing.T) {
 // expansion (TG-10) never discloses a hidden neighbour, whether reached through a visible prerequisite
 // or requested directly as graph_expand.
 func TestTicketPageGraphExpansionHidesInaccessibleNeighbours(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	hiddenBase, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden base", Kind: "task", Actor: "test"})
 	visible, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "visible mid", Kind: "task", Actor: "test", DependsOn: []string{hiddenBase.ID}})
@@ -6899,6 +6900,7 @@ func readProjectedFrames(t *testing.T, ch <-chan sseFrame, marker string) []sseF
 // TestEventsAudienceStreamProjectsSeqAndHidesGlobals: the partner audience caller sees projected seqs
 // 1..n with the projected epoch on every frame and resync_required, never the global epoch or sequences.
 func TestEventsAudienceStreamProjectsSeqAndHidesGlobals(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	global := h.Epoch()
@@ -6938,6 +6940,7 @@ func TestEventsAudienceStreamProjectsSeqAndHidesGlobals(t *testing.T) {
 
 // TestEventsOwnerKeepsGlobalStream: a hub owner's stream keeps the global epoch and global sequences.
 func TestEventsOwnerKeepsGlobalStream(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	ch := openProjectedEvents(t, ts, provAdminTok, "human:admin", "since=0")
@@ -6952,6 +6955,7 @@ func TestEventsOwnerKeepsGlobalStream(t *testing.T) {
 // TestEventsAudienceFailsClosedOnCatalogLoadErr: with the catalog unreadable, the audience stream closes
 // without emitting any event frame, and only resync_required carrying no global head.
 func TestEventsAudienceFailsClosedOnCatalogLoadErr(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	breakProjectCatalog(t, h)
@@ -6969,6 +6973,7 @@ func TestEventsAudienceFailsClosedOnCatalogLoadErr(t *testing.T) {
 // TestEventsAudienceLiveSeqMatchesHealthAndClosesOnModeSwitch: a live append reaches the audience stream
 // with the projected seq that /v1/health reports as head_seq, and removing the audience closes the stream.
 func TestEventsAudienceLiveSeqMatchesHealthAndClosesOnModeSwitch(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since=0")
@@ -7034,6 +7039,7 @@ func resyncFrameOf(t *testing.T, frames []sseFrame) map[string]any {
 // TestEventsAudienceStaleGlobalCursorResyncsProjectedHead: a raw hub-epoch cursor from the global space
 // resyncs the audience stream into the projected space, reporting the projected head and never global values.
 func TestEventsAudienceStaleGlobalCursorResyncsProjectedHead(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	global := h.Epoch()
@@ -7056,6 +7062,7 @@ func TestEventsAudienceStaleGlobalCursorResyncsProjectedHead(t *testing.T) {
 // TestEventsAudienceCatalogLoadErrStaleCursorResyncsZeroHead: with the catalog unreadable at connection
 // start, a stale cursor gets resync_required with head_seq 0, the stream delivers no events, and it closes.
 func TestEventsAudienceCatalogLoadErrStaleCursorResyncsZeroHead(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	global := h.Epoch()
@@ -7079,6 +7086,7 @@ func TestEventsAudienceCatalogLoadErrStaleCursorResyncsZeroHead(t *testing.T) {
 // TestEventsAudienceReindexResyncsOldProjectedCursor: after a reindex, a projected cursor from before the
 // reindex resyncs into the new projected epoch and the stream replays the readable events.
 func TestEventsAudienceReindexResyncsOldProjectedCursor(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "since=0"), last)
@@ -7111,6 +7119,7 @@ func TestEventsAudienceReindexResyncsOldProjectedCursor(t *testing.T) {
 // TestEventsAudienceModeRoundTripResyncsOldCursor: leaving audience mode (observed by /v1/health) and
 // returning bumps the projected epoch, so a cursor from before the switch resyncs instead of resuming.
 func TestEventsAudienceModeRoundTripResyncsOldCursor(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "since=0"), last)
@@ -7136,6 +7145,7 @@ func TestEventsAudienceModeRoundTripResyncsOldCursor(t *testing.T) {
 // TestEventsNonAudienceStreamClosesOnLiveAudienceEntry: a partner stream open in global mode closes cleanly
 // when an audience appears, and the event filed after entry is never delivered with a global sequence.
 func TestEventsNonAudienceStreamClosesOnLiveAudienceEntry(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	writeCharterSharing(t, h, "beta", projectedNoAudienceSharing)
@@ -7231,6 +7241,7 @@ func healthOf(t *testing.T, ts *httptest.Server, token string) map[string]any {
 // TestEventsAudienceLastEventIDResumesAfterCursor: resuming with Last-Event-ID from the first projected
 // frame replays only the later readable events in the same projected epoch, with no resync.
 func TestEventsAudienceLastEventIDResumesAfterCursor(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "since=0"), last)
@@ -7261,6 +7272,7 @@ func TestEventsAudienceLastEventIDResumesAfterCursor(t *testing.T) {
 // TestEventsAudienceAboveHeadCursorResyncsProjectedHead: a cursor beyond the projected head (projected or
 // bare) resyncs with the projected head, never the global HeadSeq, and replays the readable events.
 func TestEventsAudienceAboveHeadCursorResyncsProjectedHead(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	health := healthOf(t, ts, provPartnerTok)
@@ -7286,6 +7298,7 @@ func TestEventsAudienceAboveHeadCursorResyncsProjectedHead(t *testing.T) {
 // TestEventsAudienceAttentionEpochMatchesStream: the projected stream epoch equals the epoch that
 // /v1/health and /v1/attention report to the same audience caller.
 func TestEventsAudienceAttentionEpochMatchesStream(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "since=0"), last)
@@ -7304,6 +7317,7 @@ func TestEventsAudienceAttentionEpochMatchesStream(t *testing.T) {
 // TestEventsAudienceFilteredStreamUsesCallerWideSeq: a ?project= filtered audience stream carries the
 // same caller-wide projected epoch and sequence numbers as the unfiltered stream and /v1/health.
 func TestEventsAudienceFilteredStreamUsesCallerWideSeq(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provPartnerTok, "", "project=beta&since=0"), last)
@@ -7322,6 +7336,7 @@ func TestEventsAudienceFilteredStreamUsesCallerWideSeq(t *testing.T) {
 // TestEventsOwnerGlobalSeqAndResyncHead: a hub owner keeps the global epoch, global sequence ids, and
 // the global head in resync_required.
 func TestEventsOwnerGlobalSeqAndResyncHead(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	frames := readProjectedFrames(t, openProjectedEvents(t, ts, provAdminTok, "human:admin", "since=0"), last)
@@ -7347,6 +7362,7 @@ func TestEventsOwnerGlobalSeqAndResyncHead(t *testing.T) {
 // TestEventsNonOwnerNonAudienceKeepsGlobalSeq: an authenticated non-owner whose project has no audience
 // sharing keeps the global epoch and global sequence ids.
 func TestEventsNonOwnerNonAudienceKeepsGlobalSeq(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	writeCharterSharing(t, h, "beta", projectedNoAudienceSharing)
@@ -7372,6 +7388,7 @@ func TestEventsNonOwnerNonAudienceKeepsGlobalSeq(t *testing.T) {
 // TestEventsAudienceOpenStreamCatalogLoadErrCloses: a catalog that becomes unreadable while an audience
 // stream is open closes the stream on its next live event; no later frame is delivered.
 func TestEventsAudienceOpenStreamCatalogLoadErrCloses(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	ch := openProjectedEvents(t, ts, provPartnerTok, "", "since=0")

@@ -57,6 +57,7 @@ func assertFailClosedFrames(t *testing.T, frames []sseFrame, rawEpoch string) {
 // TestEventsCatalogErrStaleCursorsGetFailClosedEpoch: with the catalog unreadable at connection time, an
 // audience caller presenting a stale since cursor or Last-Event-ID receives only fail-closed resync frames.
 func TestEventsCatalogErrStaleCursorsGetFailClosedEpoch(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	breakProjectCatalog(t, h)
@@ -80,6 +81,7 @@ func TestEventsCatalogErrStaleCursorsGetFailClosedEpoch(t *testing.T) {
 // TestEventsCatalogErrAfterSubscribeFailClosedEpoch: a catalog break between Subscribe and the replay gate
 // closes a non-audience stream presenting a stale cursor with no raw-epoch or global-sequence frame.
 func TestEventsCatalogErrAfterSubscribeFailClosedEpoch(t *testing.T) {
+	t.Parallel()
 	ts, h, srv, _ := nonAudienceFixture(t)
 	srv.sseAfterSubscribe = breakCatalogRoot(t, h)
 	t.Cleanup(func() { srv.sseAfterSubscribe = nil })
@@ -113,6 +115,7 @@ func TestEventsProjectedCatalogErrLoadErrFailClosedEpoch(t *testing.T) {
 // TestCatalogErrSurfacesAgreeOnFailClosedEpoch: with the catalog unreadable, /v1/health, /v1/attention and a
 // stale-cursor /v1/events resync all report the same fail-closed epoch and never the raw hub epoch.
 func TestCatalogErrSurfacesAgreeOnFailClosedEpoch(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	breakProjectCatalog(t, h)

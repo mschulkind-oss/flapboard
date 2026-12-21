@@ -81,7 +81,7 @@ func TestHumanAuthTokenFileCreation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(dbPath)
+	idx, err := index.Open(dbPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestHumanAuthCodeExchangeRollingCookieAndCSRF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -289,7 +289,7 @@ func TestHumanGatesRejectAgentTokensAndTailscaleHeader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -421,7 +421,7 @@ func TestHumanAuthPrefetchSignedInRedirectAndHTMLRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -657,7 +657,7 @@ func TestWebUIHumanAuthStatusBadge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -772,7 +772,7 @@ func TestHumanApprovalRequiredHTMLForBrowserAndJSONForAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}

@@ -42,6 +42,7 @@ func TestProjectedCallerKeyCanonical(t *testing.T) {
 // TestProjectedStateGenBumpsOnShrinkAndInvalidation: a same-epoch readability change (a previously
 // readable sequence disappears) and an observed mode switch each bump gen, and append-only calls keep it.
 func TestProjectedStateGenBumpsOnShrinkAndInvalidation(t *testing.T) {
+	t.Parallel()
 	_, h := setupProjectedFixture(t)
 	srv, err := New(h, Options{DisableWebUI: true})
 	if err != nil {
@@ -84,6 +85,7 @@ func TestProjectedStateGenBumpsOnShrinkAndInvalidation(t *testing.T) {
 
 // TestProjectedHeadCountsReadableOnly: VisibleHead counts exactly the readable events, stamped 1..n.
 func TestProjectedHeadCountsReadableOnly(t *testing.T) {
+	t.Parallel()
 	_, h := setupProjectedFixture(t)
 	srv, err := New(h, Options{DisableWebUI: true})
 	if err != nil {
@@ -107,6 +109,7 @@ func TestProjectedHeadCountsReadableOnly(t *testing.T) {
 // TestHealthAudienceMemberUsesProjectedEpoch: an audience member's /v1/health reports the projected epoch
 // and visible head, never the global epoch.
 func TestHealthAudienceMemberUsesProjectedEpoch(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provPartnerTok, "", "", nil)
 	if code != http.StatusOK {
@@ -120,6 +123,7 @@ func TestHealthAudienceMemberUsesProjectedEpoch(t *testing.T) {
 
 // TestHealthOwnerKeepsGlobalEpoch: a hub-level owner keeps today's global epoch and head.
 func TestHealthOwnerKeepsGlobalEpoch(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provAdminTok, "human:admin", "", nil)
 	if code != http.StatusOK {
@@ -133,6 +137,7 @@ func TestHealthOwnerKeepsGlobalEpoch(t *testing.T) {
 // TestAttentionProjectedEpochMatchesHealth: /v1/attention keeps its envelope and reports the same projected
 // epoch as /v1/health for the same audience caller, and a bare cursor beyond the projected head resets.
 func TestAttentionProjectedEpochMatchesHealth(t *testing.T) {
+	t.Parallel()
 	ts, _ := setupProjectedFixture(t)
 	client := ts.Client()
 	_, hb := doReq(t, client, http.MethodGet, ts.URL+"/v1/health", provPartnerTok, "", "", nil)
@@ -156,6 +161,7 @@ func TestAttentionProjectedEpochMatchesHealth(t *testing.T) {
 
 // TestAttentionOwnerKeepsGlobalEpoch: a hub-level owner keeps the global epoch on /v1/attention.
 func TestAttentionOwnerKeepsGlobalEpoch(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/attention?for=beta", provAdminTok, "human:admin", "", nil)
 	if code != http.StatusOK {
@@ -281,6 +287,7 @@ func setStoredReadable(srv *Server, key string, seqs []int64) {
 // TestProjectedGenExactBumpsOnReadabilityChanges: same-epoch shrinkage and retroactive insertion before a
 // previously readable event each bump gen by exactly one, while an append-only extension keeps gen.
 func TestProjectedGenExactBumpsOnReadabilityChanges(t *testing.T) {
+	t.Parallel()
 	_, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	srv := newProjectedTestServer(t, h)
@@ -324,6 +331,7 @@ func TestProjectedGenExactBumpsOnReadabilityChanges(t *testing.T) {
 // TestProjectedModeSwitchInvalidationObserved: leaving audience mode is observed by checkProjectedStreamMode
 // and by projectedEventLog (NotProjected), and returning to audience mode gets a new projected epoch.
 func TestProjectedModeSwitchInvalidationObserved(t *testing.T) {
+	t.Parallel()
 	_, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	srv := newProjectedTestServer(t, h)
@@ -422,6 +430,7 @@ func TestHealthRetryExhaustionReportsZeroHead(t *testing.T) {
 // TestProjectedEventLogRacesIndexRebuild: concurrent Index rebuilds never produce a torn view. Every
 // success is internally consistent and in the current caller's projected epoch; failures are epoch errors.
 func TestProjectedEventLogRacesIndexRebuild(t *testing.T) {
+	t.Parallel()
 	_, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	srv := newProjectedTestServer(t, h)
@@ -501,7 +510,7 @@ func newMixedRoleServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -529,6 +538,7 @@ func newMixedRoleServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 // TestMixedRoleCallerUsesProjectedSpaceOnBothEndpoints: a caller that owns alpha and is in beta's audience
 // gets one caller-wide projected epoch and head from /v1/health and the same epoch from /v1/attention.
 func TestMixedRoleCallerUsesProjectedSpaceOnBothEndpoints(t *testing.T) {
+	t.Parallel()
 	ts, h := newMixedRoleServer(t)
 	seedBetaTickets(t, h)
 	client := ts.Client()
@@ -567,6 +577,7 @@ func TestMixedRoleCallerUsesProjectedSpaceOnBothEndpoints(t *testing.T) {
 // TestNonAudienceAttentionKeepsGlobalEpoch: a token with no audience view keeps the global epoch on
 // /v1/attention, and its cursor is still compared against the global epoch.
 func TestNonAudienceAttentionKeepsGlobalEpoch(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	client := ts.Client()
@@ -607,6 +618,7 @@ func breakProjectCatalog(t *testing.T, h *hub.Hub) {
 // TestHealthCatalogLoadErrFailsClosed: with the catalog unreadable, /v1/health reports head_seq 0 for every
 // caller, including the hub owner.
 func TestHealthCatalogLoadErrFailsClosed(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	breakProjectCatalog(t, h)
@@ -628,6 +640,7 @@ func TestHealthCatalogLoadErrFailsClosed(t *testing.T) {
 // TestAttentionCatalogLoadErrFailsClosed: with the catalog unreadable, /v1/attention returns no items and
 // the base epoch, even for a cursor that would otherwise select items.
 func TestAttentionCatalogLoadErrFailsClosed(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	breakProjectCatalog(t, h)
@@ -647,6 +660,7 @@ func TestAttentionCatalogLoadErrFailsClosed(t *testing.T) {
 // TestAttentionPendingItemUsesProjectedSeq: a readable pending item reports the projected sequence of its
 // latest event, agreeing with the health epoch, and a stale-epoch cursor returns every pending item.
 func TestAttentionPendingItemUsesProjectedSeq(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	// A ticket filed into beta by another project is a pending incoming item for beta.
@@ -772,6 +786,7 @@ var anonymousHealthTokens = []struct{ name, tok string }{
 // projected epoch distinct from the global epoch, and head_seq counts only anonymous-readable events, so
 // hidden events never reach it and new hidden events leave it unchanged.
 func TestAnonymousHealthProjectsOnAudienceHub(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	client := ts.Client()
@@ -819,6 +834,7 @@ func TestAnonymousHealthProjectsOnAudienceHub(t *testing.T) {
 // TestAnonymousHealthFailsClosedOnLoadErr: with the catalog unreadable, an anonymous /v1/health reports
 // head_seq 0 and the fail-closed epoch.
 func TestAnonymousHealthFailsClosedOnLoadErr(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	breakProjectCatalog(t, h)
@@ -837,6 +853,7 @@ func TestAnonymousHealthFailsClosedOnLoadErr(t *testing.T) {
 // TestHealthLegacyOwnerExactGlobalValues: a hub-level owner on a hub with non-zero global events gets the
 // exact global epoch and head_seq on /v1/health.
 func TestHealthLegacyOwnerExactGlobalValues(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provAdminTok, "human:admin", "", nil)
@@ -855,6 +872,7 @@ func TestHealthLegacyOwnerExactGlobalValues(t *testing.T) {
 // TestAttentionLegacyOwnerExactGlobalValues: a hub-level owner gets the global epoch, the exact global
 // latest_seq on a readable pending item, and global after_seq cursor filtering and reset.
 func TestAttentionLegacyOwnerExactGlobalValues(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	id := fileIncomingTicket(t, h, "beta", "incoming for owner")
@@ -906,6 +924,7 @@ func TestAttentionLegacyOwnerExactGlobalValues(t *testing.T) {
 // TestHealthNonAudienceCallerGlobalValues: an authenticated principal with no audience view, on a hub with
 // audience sharing elsewhere, gets the exact global epoch and head_seq on /v1/health.
 func TestHealthNonAudienceCallerGlobalValues(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	code, body := doReq(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", provScopedTok, "", "", nil)
@@ -921,6 +940,7 @@ func TestHealthNonAudienceCallerGlobalValues(t *testing.T) {
 // TestNonAudienceAttentionUsesGlobalSeq: an authenticated non-audience principal gets the global epoch, the
 // exact global latest_seq on a readable pending item, and global after_seq cursor filtering and reset.
 func TestNonAudienceAttentionUsesGlobalSeq(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	seedBetaTickets(t, h)
 	id := fileIncomingTicket(t, h, "alpha", "incoming for scoped")
@@ -962,6 +982,7 @@ func TestNonAudienceAttentionUsesGlobalSeq(t *testing.T) {
 // TestAnonymousHealthLegacyNoAudienceExactValues: on a hub with no audience sharing and non-zero events, an
 // unauthenticated /v1/health returns the exact global epoch and head_seq.
 func TestAnonymousHealthLegacyNoAudienceExactValues(t *testing.T) {
+	t.Parallel()
 	ts, h := newProvenanceServerWith(t, model.PolicyConfig{}, projectedNoAudienceSharing)
 	seedBetaTickets(t, h)
 	if globalHeadSeq(t, h) == 0 {

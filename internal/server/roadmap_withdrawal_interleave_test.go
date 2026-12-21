@@ -21,6 +21,7 @@ const rmAudOptOut = rmOptOut + "roadmap_audiences:\n  - name: partners\n    prin
 // TestPublicRoadmapProjectedReplayWithdrawsMidStream: in projected (audience) mode, opting out after the
 // first replayed event stops the replay, so no later withdrawn roadmap event reaches the caller.
 func TestPublicRoadmapProjectedReplayWithdrawsMidStream(t *testing.T) {
+	t.Parallel()
 	replay := func(optOut bool) int {
 		ts, h, srv := newRoadmapWithdrawalServerSrv(t, rmAudOptIn, &rmMultiUpstream{})
 		writeCharterSharing(t, h, "beta", rmAudOptIn)
@@ -116,6 +117,7 @@ func newMaterializeInterleaveServer(t *testing.T, sharing string) (*http.Client,
 // TestRoadmapMaterializeRefusesInterleavedChange: a sync that replaces the key with unverified content,
 // or an opt-out, between authorization and materialization yields a refusal, not the new content.
 func TestRoadmapMaterializeRefusesInterleavedChange(t *testing.T) {
+	t.Parallel()
 	const replacedTitle = "Replaced unverified title"
 	for _, tc := range []struct {
 		name    string

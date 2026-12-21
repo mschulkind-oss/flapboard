@@ -39,7 +39,7 @@ func newMutationPolicyServer(t *testing.T, logOut io.Writer, rules []model.Polic
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}

@@ -40,7 +40,7 @@ func newPolicyTestServerIndexed(t *testing.T, trustProxy bool) (*httptest.Server
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(filepath.Join(dir, "flapboard.db"))
+	idx, err := index.Open(filepath.Join(dir, "flapboard.db") + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -2253,6 +2253,7 @@ func TestTicketGraphHiddenLinksLeaveCallerProjectionIdentical(t *testing.T) {
 // TestTicketGraphVisibleOnlyDirectNeighborsAndHiddenNotDisclosed checks that a hidden prerequisite
 // is neither returned as a node nor counted, and that a visible-only graph stays honest about gaps.
 func TestTicketGraphVisibleOnlyDirectNeighborsAndHiddenNotDisclosed(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	visible, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "visible prereq", Kind: "task", Actor: "test"})
 	hidden, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden prereq", Kind: "task", Actor: "test"})
@@ -2289,6 +2290,7 @@ func TestTicketGraphVisibleOnlyDirectNeighborsAndHiddenNotDisclosed(t *testing.T
 
 // TestTicketGraphEdgeAttributionWithheldWhenPrincipalHidden checks all-or-nothing withheld attribution.
 func TestTicketGraphEdgeAttributionWithheldWhenPrincipalHidden(t *testing.T) {
+	t.Parallel()
 	ts, _, _ := newPolicyTestServer(t, false)
 	// Declarations are recorded only by the HTTP create path, so file the edge over HTTP.
 	_, preBody := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", "tok-alpha", "project:alpha/agent", "", map[string]any{"project": "alpha", "kind": "task", "title": "pre"})
@@ -2312,6 +2314,7 @@ func TestTicketGraphEdgeAttributionWithheldWhenPrincipalHidden(t *testing.T) {
 
 // TestTicketGraphBoundsAndPagination checks invalid query params and cursor paging.
 func TestTicketGraphBoundsAndPagination(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	var pre []string
 	for i := 0; i < 3; i++ {
@@ -2337,6 +2340,7 @@ func TestTicketGraphBoundsAndPagination(t *testing.T) {
 
 // TestTicketGraphHiddenRootUniform404 checks a hidden root answers exactly like a missing ticket.
 func TestTicketGraphHiddenRootUniform404(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	hidden, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Title: "hidden", Kind: "task", Actor: "test"})
 	codeHidden, _, _ := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+hidden.ID+"/graph")
@@ -2382,6 +2386,7 @@ func TestTicketGraphNodeBudgetBoundsDeclinedScan(t *testing.T) {
 // TestTicketGraphShortestDepthNotHiddenByLongBranch checks that a prerequisite two hops from the
 // root is reported even when a 32-hop branch also reaches the intermediate node.
 func TestTicketGraphShortestDepthNotHiddenByLongBranch(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	wontfix := "wontfix"
 	p, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "declined P", Kind: "task", Actor: "test"})
@@ -2417,6 +2422,7 @@ func TestTicketGraphShortestDepthNotHiddenByLongBranch(t *testing.T) {
 // behind a fulfilled ticket is not propagated, reappears when that ticket reopens, and is still
 // reported when the fulfilled ticket itself is the root.
 func TestTicketGraphStopsAtFulfilledBoundaryAndReappearsOnReopen(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	wontfix, resolved, open := "wontfix", "resolved", "open"
 	d, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "declined D", Kind: "task", Actor: "test"})
@@ -2450,6 +2456,7 @@ func TestTicketGraphStopsAtFulfilledBoundaryAndReappearsOnReopen(t *testing.T) {
 // TestTicketGraphDepthBoundReportsTraversalLimit checks that a visible prerequisite beyond the
 // 32-hop bound is never listed and marks the upstream scan incomplete.
 func TestTicketGraphDepthBoundReportsTraversalLimit(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	wontfix := "wontfix"
 	bottom, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "bottom", Kind: "task", Actor: "test"})
@@ -2477,6 +2484,7 @@ func TestTicketGraphDepthBoundReportsTraversalLimit(t *testing.T) {
 // TestTicketGraphContinuationPageIsIncomplete checks that a continuation page whose final neighbor
 // is served after earlier neighbors were omitted never reports itself as complete.
 func TestTicketGraphContinuationPageIsIncomplete(t *testing.T) {
+	t.Parallel()
 	ts, _, h := newPolicyTestServer(t, false)
 	root, _, _ := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: "root", Kind: "task", Actor: "test"})
 	for i := 0; i < 2; i++ {

@@ -35,7 +35,7 @@ func newOutboxGateTestServer(t *testing.T) (*hub.Hub, *Server, *httptest.Server)
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(dbPath)
+	idx, err := index.Open(dbPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}

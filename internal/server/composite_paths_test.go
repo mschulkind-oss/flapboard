@@ -14,6 +14,7 @@ import (
 // The composite route accepts every body and comment the two routes it replaces
 // accept on their own: each keeps its own single-request limit.
 func TestTicketChangesAcceptsBodyAndCommentAtSeparateLimits(t *testing.T) {
+	t.Parallel()
 	base, token, h, id := compositeFixture(t)
 	body := strings.Repeat("b", 160*1024)
 	comment := strings.Repeat("c", 160*1024)
@@ -40,6 +41,7 @@ func TestTicketChangesAcceptsBodyAndCommentAtSeparateLimits(t *testing.T) {
 // A caller allowed to comment but not update gets the comment posted and
 // published untagged, and PATCH's policy refusal for the update.
 func TestTicketChangesPolicyRefusalAfterCommentCommits(t *testing.T) {
+	t.Parallel()
 	ts, h := newBindingTestServer(t, nil)
 	code, id := fileAlpha(t, ts, "tok-rep", "")
 	if code != http.StatusCreated {
@@ -71,6 +73,7 @@ func TestTicketChangesPolicyRefusalAfterCommentCommits(t *testing.T) {
 // on an event whose sibling the same stream actually delivers next, live and in
 // replay.
 func TestProjectedStreamMarksOnlyDeliveredBatchSiblings(t *testing.T) {
+	t.Parallel()
 	ts, h := setupProjectedFixture(t)
 	last := seedBetaTickets(t, h)
 	live := openProjectedEvents(t, ts, provPartnerTok, "", "since=0")

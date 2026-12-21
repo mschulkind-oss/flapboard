@@ -48,7 +48,7 @@ func newSPATestServer(t *testing.T, dist fs.FS, disableWebUI bool) *httptest.Ser
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
 	if err != nil {
 		t.Fatalf("index.Open: %v", err)
 	}
@@ -85,6 +85,7 @@ func spaGet(t *testing.T, ts *httptest.Server, path string) (*http.Response, str
 }
 
 func TestSPAPagesServeShellWithSecurityHeaders(t *testing.T) {
+	t.Parallel()
 	ts := newSPATestServer(t, spaFixture, false)
 	for _, p := range spaPagePatterns {
 		resp, body := spaGet(t, ts, p)
@@ -107,6 +108,7 @@ func TestSPAPagesServeShellWithSecurityHeaders(t *testing.T) {
 }
 
 func TestSPAShellIdenticalForUnknownTicket(t *testing.T) {
+	t.Parallel()
 	ts := newSPATestServer(t, spaFixture, false)
 	_, a := spaGet(t, ts, "/tickets/does-not-exist")
 	_, b := spaGet(t, ts, "/tickets/TST-1")
@@ -116,6 +118,7 @@ func TestSPAShellIdenticalForUnknownTicket(t *testing.T) {
 }
 
 func TestSPAAssets(t *testing.T) {
+	t.Parallel()
 	ts := newSPATestServer(t, spaFixture, false)
 	resp, body := spaGet(t, ts, "/assets/app.js")
 	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "spa") {
@@ -132,6 +135,7 @@ func TestSPAAssets(t *testing.T) {
 }
 
 func TestSPAMissingBundleAnswers503(t *testing.T) {
+	t.Parallel()
 	ts := newSPATestServer(t, fstest.MapFS{}, false)
 	for _, p := range spaPagePatterns {
 		resp, body := spaGet(t, ts, p)
@@ -148,6 +152,7 @@ func TestSPAMissingBundleAnswers503(t *testing.T) {
 }
 
 func TestSPAUnknownAPIPathIsNotShell(t *testing.T) {
+	t.Parallel()
 	ts := newSPATestServer(t, spaFixture, false)
 	resp, body := spaGet(t, ts, "/v1/does-not-exist")
 	if strings.Contains(body, `id="root"`) {
@@ -159,6 +164,7 @@ func TestSPAUnknownAPIPathIsNotShell(t *testing.T) {
 }
 
 func TestSPADisableWebUIRegistersNoRoutes(t *testing.T) {
+	t.Parallel()
 	ts := newSPATestServer(t, spaFixture, true)
 	for _, p := range append([]string{"/assets/app.js"}, spaPagePatterns...) {
 		resp, body := spaGet(t, ts, p)
