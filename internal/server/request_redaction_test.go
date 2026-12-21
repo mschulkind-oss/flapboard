@@ -142,7 +142,7 @@ func TestHiddenRequesterStaysOutOfEventStream(t *testing.T) {
 	ts, h := newBindingTestServer(t, nil)
 	fileHiddenRequest(t, h, "stream target")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events?since=0", nil)
 	req.Header.Set("Authorization", "Bearer tok-alpha")
@@ -151,6 +151,10 @@ func TestHiddenRequesterStaysOutOfEventStream(t *testing.T) {
 		t.Fatalf("GET /v1/events: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// Bound only the body read: the stream never ends on its own, so cut it after a short window
+	// once headers have arrived (headers may be slow under -race load).
+	readTimer := time.AfterFunc(500*time.Millisecond, cancel)
+	defer readTimer.Stop()
 	raw, _ := io.ReadAll(resp.Body)
 	stream := string(raw)
 	if !strings.Contains(stream, "stream target") && !strings.Contains(stream, "ALPHA-") {
