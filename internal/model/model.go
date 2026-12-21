@@ -47,7 +47,10 @@ type BoardType struct {
 	IncludeInConcourseStats bool     `json:"include_in_concourse_stats"`
 	Statuses                []string `json:"statuses"`
 	TerminalStatuses        []string `json:"terminal_statuses"`
-	AutoCreate              bool     `json:"auto_create"`
+	// ActionableFor maps every status in Statuses to the roles (owner | filer | human) that
+	// the stage wakes by default; an empty slice marks an informational or unowned stage.
+	ActionableFor map[string][]string `json:"actionable_for"`
+	AutoCreate    bool                `json:"auto_create"`
 }
 
 var builtinBoardTypes = map[string]BoardType{
@@ -57,7 +60,17 @@ var builtinBoardTypes = map[string]BoardType{
 		IncludeInConcourseStats: true,
 		Statuses:                []string{"open", "triaged", "in_progress", "needs_info", "paused", "resolved", "closed", "wontfix"},
 		TerminalStatuses:        []string{"resolved", "closed", "wontfix"},
-		AutoCreate:              false,
+		ActionableFor: map[string][]string{
+			"open":        {RoleOwner},
+			"triaged":     {},
+			"in_progress": {},
+			"needs_info":  {RoleFiler},
+			"paused":      {},
+			"resolved":    {RoleFiler},
+			"closed":      {RoleFiler},
+			"wontfix":     {RoleFiler},
+		},
+		AutoCreate: false,
 	},
 	BoardTypeExternal: {
 		Name:                    BoardTypeExternal,
@@ -65,7 +78,13 @@ var builtinBoardTypes = map[string]BoardType{
 		IncludeInConcourseStats: false,
 		Statuses:                []string{"open", "upstreamed", "resolved", "dismissed"},
 		TerminalStatuses:        []string{"upstreamed", "resolved", "dismissed"},
-		AutoCreate:              true,
+		ActionableFor: map[string][]string{
+			"open":       {},
+			"upstreamed": {RoleFiler},
+			"resolved":   {RoleFiler},
+			"dismissed":  {RoleFiler},
+		},
+		AutoCreate: true,
 	},
 }
 
@@ -554,8 +573,13 @@ type Ticket struct {
 	Sensitivity            string                  `yaml:"sensitivity,omitempty" json:"sensitivity,omitempty"`
 	SourceRef              string                  `yaml:"source_ref,omitempty" json:"source_ref,omitempty"`
 	LifecycleState         string                  `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
-	CreatedAt              time.Time               `yaml:"created_at" json:"created_at"`
-	UpdatedAt              time.Time               `yaml:"updated_at" json:"updated_at"`
+	// WatcherRules are per-subscriber state/metadata subscriptions (D-AL4); keyed by subscriber.
+	WatcherRules map[string]WatcherRule `yaml:"watcher_rules,omitempty" json:"watcher_rules,omitempty"`
+	// TerminalChangedAt is the canonical time of the latest real transition into a terminal status.
+	// It is never derived from later metadata edits and is omitted for legacy or non-terminal tickets.
+	TerminalChangedAt *time.Time `yaml:"terminal_changed_at,omitempty" json:"terminal_changed_at,omitempty"`
+	CreatedAt         time.Time  `yaml:"created_at" json:"created_at"`
+	UpdatedAt         time.Time  `yaml:"updated_at" json:"updated_at"`
 	// Request is the human request record (request.yaml); never written into ticket.md.
 	Request *HumanRequest `json:"request,omitempty" yaml:"-"`
 }
