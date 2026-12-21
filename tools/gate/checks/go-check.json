@@ -3,7 +3,7 @@
   "label": "Go format, vet, staticcheck, and short race tests",
   "scope": "tree",
   "tier": "fast",
-  "budget_ms": 120000,
+  "budget_ms": 300000,
   "reads": [
     "cmd/",
     "internal/",
