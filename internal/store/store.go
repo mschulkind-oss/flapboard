@@ -1306,6 +1306,7 @@ type TicketBundle struct {
 	Ticket        model.Ticket
 	Comments      []model.Comment
 	Subscriptions []model.LifecycleSubscription
+	TrustHistory  []model.TrustChange
 }
 
 // LoadAll scans the entire canonical store directory for reindexing.
@@ -1347,7 +1348,11 @@ func (s *MarkdownStore) LoadAll() ([]TicketBundle, error) {
 			if err != nil {
 				return nil, fmt.Errorf("read subscriptions %s: %w", tDir, err)
 			}
-			bundles = append(bundles, TicketBundle{Ticket: t, Comments: comments, Subscriptions: subs})
+			trust, err := readTrustHistory(tDir)
+			if err != nil {
+				return nil, fmt.Errorf("read trust history %s: %w", tDir, err)
+			}
+			bundles = append(bundles, TicketBundle{Ticket: t, Comments: comments, Subscriptions: subs, TrustHistory: trust})
 		}
 	}
 
