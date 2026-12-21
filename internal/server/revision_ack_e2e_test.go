@@ -24,6 +24,12 @@ const (
 // The admin token acts for any project; the X-Actor header names the acting project.
 func newRevisionE2EServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 	t.Helper()
+	return newRevisionE2EServerWith(t, Options{})
+}
+
+// newRevisionE2EServerWith is newRevisionE2EServer with the given server options.
+func newRevisionE2EServerWith(t *testing.T, opts Options) (*httptest.Server, *hub.Hub) {
+	t.Helper()
 	dir := t.TempDir()
 	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
 	if err != nil {
@@ -47,7 +53,7 @@ func newRevisionE2EServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 			t.Fatalf("AdoptProject(%s): %v", slug, err)
 		}
 	}
-	srv, err := New(h, Options{})
+	srv, err := New(h, opts)
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}

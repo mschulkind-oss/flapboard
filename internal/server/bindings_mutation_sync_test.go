@@ -198,11 +198,16 @@ func TestTicketMutationRoutesLegacyTokenUnchanged(t *testing.T) {
 	ts, _, _ := newMutationPolicyServer(t, nil, nil)
 	id := fileMutationTicket(t, ts, tokLegacy, "alpha")
 	for _, rt := range ticketMutationRoutes {
-		// ack-revision needs a real revision token; TestAckRevisionRouteAcknowledgesReadRevision covers it.
-		if rt.name == "pr-action" || rt.name == "ack-revision" {
+		if rt.name == "pr-action" {
 			continue
 		}
-		if code, _ := doBindingReq(t, ts, rt.method, rt.path(id), tokLegacy, "", rt.body); code != http.StatusOK {
+		body := rt.body
+		if rt.name == "ack-revision" {
+			// Read a live token first, so the ack is classified against the ticket's current state.
+			_, detail := doBindingReq(t, ts, http.MethodGet, "/v1/tickets/"+id, tokLegacy, "", nil)
+			body = map[string]any{"revision": detail["revision"]}
+		}
+		if code, _ := doBindingReq(t, ts, rt.method, rt.path(id), tokLegacy, "", body); code != http.StatusOK {
 			t.Fatalf("legacy %s status = %d, want 200", rt.name, code)
 		}
 	}

@@ -330,10 +330,13 @@ type MoveTicketInput struct {
 // Hub coordinates canonical Markdown storage, ephemeral SQLite indexing, and live pub/sub.
 type Hub struct {
 	cfgMu sync.RWMutex
-	cfg   *config.Config
-	store *store.MarkdownStore
-	index *index.Index
-	bus   *pubsub.PubSub[string, []model.Event]
+	// clockMu guards clock. A nil clock means the wall clock.
+	clockMu sync.RWMutex
+	clock   func() time.Time
+	cfg     *config.Config
+	store   *store.MarkdownStore
+	index   *index.Index
+	bus     *pubsub.PubSub[string, []model.Event]
 	// roadmapBatch is set only while a composite update holds roadmapMu and its
 	// index event batch; read and written only under roadmapMu.
 	roadmapBatch    *index.EventBatch
@@ -445,6 +448,26 @@ func (h *Hub) releaseOutboxLock(key string) {
 }
 
 // New creates a Hub and automatically populates an empty SQLite index from canonical Markdown files.
+// SetClock replaces the hub's clock, which stamps revision classification (the ack and reply
+// paths compare a token's read_at against it). A nil fn restores the wall clock. It exists so
+// tests can set the clock back without sleeping.
+func (h *Hub) SetClock(fn func() time.Time) {
+	h.clockMu.Lock()
+	defer h.clockMu.Unlock()
+	h.clock = fn
+}
+
+// now returns the hub's current time in UTC.
+func (h *Hub) now() time.Time {
+	h.clockMu.RLock()
+	fn := h.clock
+	h.clockMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
+}
+
 func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, error) {
 	h := &Hub{
 		cfg:   cfg,
@@ -1806,7 +1829,7 @@ func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestR
 	var updated model.Ticket
 	var comment model.Comment
 	if in.Revision != "" {
-		updated, comment, _, err = h.store.AddCommentRevisionRecord(existing.ID, tmpl, in.Revision, autoWatch, extraWatchers, time.Now().UTC())
+		updated, comment, _, err = h.store.AddCommentRevisionRecord(existing.ID, tmpl, in.Revision, autoWatch, extraWatchers, h.now())
 	} else {
 		updated, comment, err = h.store.AddCommentRecord(existing.ID, tmpl, autoWatch, extraWatchers)
 	}
@@ -2395,7 +2418,7 @@ func (h *Hub) AckTicketRevision(id, actor, scopeProject, token string) (AckTicke
 	if key == "" {
 		key = actor
 	}
-	updated, outcome, err := h.store.AckTicketRevision(existing.ID, key, token, time.Now().UTC())
+	updated, outcome, err := h.store.AckTicketRevision(existing.ID, key, token, h.now())
 	if err != nil {
 		return AckTicketRevisionResult{}, err
 	}
