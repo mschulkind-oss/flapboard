@@ -303,6 +303,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/attention", s.requireAuth(http.HandlerFunc(s.handleAttention)))
 	s.mux.Handle("POST /v1/tickets/{id}/ack", s.requireAuth(http.HandlerFunc(s.handleAckTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/ack-revision", s.requireAuth(http.HandlerFunc(s.handleAckTicketRevision)))
+	s.mux.Handle("POST /v1/tickets/{id}/comment-revision", s.requireAuth(http.HandlerFunc(s.handleAddCommentRevision)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/merge", s.requireAuth(http.HandlerFunc(s.handleMergeTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
@@ -1906,6 +1907,90 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 	}
 	writeJSON(w, status, s.newReadGateForRequest(r).redactResponse(comment))
+}
+
+// addCommentRevisionReq is the comment body plus the revision token the author read (§4.3).
+type addCommentRevisionReq struct {
+	addCommentReq
+	Revision string `json:"revision"`
+}
+
+// handleAddCommentRevision posts a plain reply bound to the revision token the author read. It
+// applies handleAddComment's checks before parsing the token and calling the hub. It replays only a
+// retry of the same protected write (docs/design/revision-bound-attention-ack.md §4.4).
+func (s *Server) handleAddCommentRevision(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireActor(w, r)
+	if !ok {
+		return
+	}
+	var req addCommentRevisionReq
+	raw, keys, ok := readBodyKeys(w, r, model.MaxBodyBytes+32*1024)
+	if !ok {
+		return
+	}
+	if !rejectReservedKeys(w, keys, ordinaryReservedHint) {
+		return
+	}
+	if !decodeBody(w, raw, &req) {
+		return
+	}
+	scope, ok := s.checkTicketInScope(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	if !s.enforceTicketPolicy(w, r, policy.ActionTicketComment, r.PathValue("id")) {
+		return
+	}
+	rev, err := model.ParseTicketRevision(req.Revision)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_revision", err.Error())
+		return
+	}
+	_, comment, replayed, err := s.hub.AddCommentRevision(r.PathValue("id"), hub.AddCommentInput{
+		Body:           req.Body,
+		ParentID:       req.ParentID,
+		To:             req.To,
+		NoWatch:        req.NoWatch,
+		Visibility:     req.Visibility,
+		CloseIssue:     req.CloseIssue,
+		Actor:          actor,
+		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+		ScopeProject:   scope,
+		Revision:       req.Revision,
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
+		return
+	}
+	if errors.Is(err, hub.ErrIdempotencyConflict) {
+		writeError(w, http.StatusConflict, "idempotency_conflict", err.Error())
+		return
+	}
+	if errors.Is(err, model.ErrInvalidRevision) {
+		writeError(w, http.StatusBadRequest, "invalid_revision", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "comment_failed", err.Error())
+		return
+	}
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	body, err := json.Marshal(s.newReadGateForRequest(r).redactResponse(comment))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "encode_failed", err.Error())
+		return
+	}
+	out := map[string]any{}
+	if err := json.Unmarshal(body, &out); err != nil {
+		writeError(w, http.StatusInternalServerError, "encode_failed", err.Error())
+		return
+	}
+	out["seen_revision"] = model.FormatTicketRevision(rev)
+	out["changed_since_read"] = !comment.SeenThrough.IsZero()
+	writeJSON(w, status, out)
 }
 
 // addResponseReq is the ordinary comment body plus the response outcome and respondent.

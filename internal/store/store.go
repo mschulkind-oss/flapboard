@@ -677,6 +677,37 @@ func (s *MarkdownStore) AddCommentWithOptions(ticketID, author, body, parentID s
 // AddCommentRecord appends a comment built from tmpl (Author, Body, ParentID, To, and the
 // visibility/external fields; ID, TicketID are allocated, CreatedAt defaults to now).
 func (s *MarkdownStore) AddCommentRecord(ticketID string, tmpl model.Comment, autoWatch bool, extraWatchers []string) (model.Ticket, model.Comment, error) {
+	return s.addCommentRecord(ticketID, tmpl, autoWatch, extraWatchers, nil, time.Time{})
+}
+
+// AddCommentRevisionRecord appends a comment like AddCommentRecord, bound to the revision token
+// the author read (docs/design/revision-bound-attention-ack.md §3.2). It classifies the token under
+// s.mu against the ticket on disk, before the comment ID is assigned. An invalid token writes
+// nothing and returns an error wrapping model.ErrInvalidRevision. A valid token sets
+// seen_comments[author] to its comment number and stores the formatted token as the comment's
+// revision. A changed ticket also stores the token's read_at as the comment's seen_through.
+// It returns the classification with the written ticket and comment.
+func (s *MarkdownStore) AddCommentRevisionRecord(ticketID string, tmpl model.Comment, token string, autoWatch bool, extraWatchers []string, now time.Time) (model.Ticket, model.Comment, model.RevisionOutcome, error) {
+	rev, err := model.ParseTicketRevision(token)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, 0, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	binding := &revisionBinding{rev: rev, token: model.FormatTicketRevision(rev)}
+	t, c, err := s.addCommentRecord(ticketID, tmpl, autoWatch, extraWatchers, binding, now)
+	return t, c, binding.outcome, err
+}
+
+// revisionBinding carries a revision token into addCommentRecord and the outcome it classified.
+type revisionBinding struct {
+	rev     model.TicketRevision
+	token   string
+	outcome model.RevisionOutcome
+}
+
+func (s *MarkdownStore) addCommentRecord(ticketID string, tmpl model.Comment, autoWatch bool, extraWatchers []string, binding *revisionBinding, classifyAt time.Time) (model.Ticket, model.Comment, error) {
 	author, body, parentID := tmpl.Author, tmpl.Body, tmpl.ParentID
 	canonical, _, _, err := model.ParseTicketID(ticketID)
 	if err != nil {
@@ -711,6 +742,14 @@ func (s *MarkdownStore) AddCommentRecord(ticketID string, tmpl model.Comment, au
 		}
 	}
 
+	if binding != nil {
+		outcome, err := model.ClassifyTicketRevision(binding.rev, t.ID, t.Aliases, t.UpdatedAt, maxCommentNumber(existingComments), classifyAt)
+		if err != nil {
+			return model.Ticket{}, model.Comment{}, err
+		}
+		binding.outcome = outcome
+	}
+
 	// Allocate next sequential per-ticket comment ID (c1, c2, ...).
 	maxSeq := 0
 	for _, ec := range existingComments {
@@ -741,6 +780,13 @@ func (s *MarkdownStore) AddCommentRecord(ticketID string, tmpl model.Comment, au
 	now := time.Now().UTC().Truncate(time.Second)
 	c := tmpl
 	c.ID = fmt.Sprintf("c%d", maxSeq+1)
+	if binding != nil {
+		c.Revision = binding.token
+		c.SeenThrough = time.Time{}
+		if binding.outcome == model.RevisionChanged {
+			c.SeenThrough = binding.rev.ReadAt.UTC()
+		}
+	}
 	c.TicketID = t.ID
 	c.ParentID = resolvedParent
 	c.CreatedAt = now
@@ -777,8 +823,16 @@ func (s *MarkdownStore) AddCommentRecord(ticketID string, tmpl model.Comment, au
 
 	t.UpdatedAt = now
 	// A revision-less comment drops the author's project seen comment number, as AckTicket does.
+	// A revision-bound comment replaces it with the token's comment number instead.
 	if key := seenCommentKey(author); key != "" {
-		delete(t.SeenComments, key)
+		if binding != nil {
+			if t.SeenComments == nil {
+				t.SeenComments = make(map[string]int)
+			}
+			t.SeenComments[key] = binding.rev.CommentNum
+		} else {
+			delete(t.SeenComments, key)
+		}
 	}
 	if autoWatch && strings.TrimSpace(author) != "" && !slices.Contains(t.Watchers, author) {
 		t.Watchers = append(t.Watchers, author)

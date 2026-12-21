@@ -248,7 +248,14 @@ type AddCommentInput struct {
 	Actor          string
 	IdempotencyKey string
 	ScopeProject   string
+	// Revision is the raw revision token of a revision-bound reply (POST .../comment-revision).
+	// Empty for an ordinary reply. See docs/design/revision-bound-attention-ack.md §3.2 and §4.4.
+	Revision string
 }
+
+// ErrIdempotencyConflict reports an Idempotency-Key already recorded for a different write.
+// Revision-bound replies return it for any hit that does not replay the same protected comment.
+var ErrIdempotencyConflict = errors.New("idempotency key was already used for a different write")
 
 // ApproveOutboxCommentInput holds parameters for approving (and optionally editing) an outbox comment.
 type ApproveOutboxCommentInput struct {
@@ -1574,6 +1581,47 @@ func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Com
 	return h.addComment(id, in, nil)
 }
 
+// AddCommentRevision appends a plain reply bound to the revision token in in.Revision. The store
+// classifies the token under its lock and sets seen_comments for the author. An idempotent retry
+// replays the recorded comment only when it matches (§4.4). Any other hit returns
+// ErrIdempotencyConflict and writes nothing.
+func (h *Hub) AddCommentRevision(id string, in AddCommentInput) (model.Ticket, model.Comment, bool, error) {
+	if strings.TrimSpace(in.Revision) == "" {
+		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("%w: revision is required", model.ErrInvalidRevision)
+	}
+	return h.addComment(id, in, nil)
+}
+
+// revisionReplayMatches reports whether an idempotency hit may replay for a revision-bound reply
+// (§4.4 step 4): the row names this ticket by canonical ID or an alias, the key is a comment, the
+// comment is a plain comment (no response record) stored on this ticket, and its revision equals
+// the token sent. The stored comment's revision is checked by the caller, which holds it.
+func revisionReplayMatches(existing model.Ticket, rowTicket, resType, resID, token string, idx interface {
+	GetComment(ticketID, commentID string) (model.Comment, error)
+}) bool {
+	if resType != "comment" || rowTicket == "" {
+		return false
+	}
+	if rowTicket != existing.ID && !slicesContainsFold(existing.Aliases, rowTicket) {
+		return false
+	}
+	c, err := idx.GetComment(existing.ID, resID)
+	if err != nil || c.TicketID != existing.ID || c.Response != nil {
+		return false
+	}
+	return c.Revision == token
+}
+
+// slicesContainsFold reports whether want equals an element of list, ignoring case.
+func slicesContainsFold(list []string, want string) bool {
+	for _, v := range list {
+		if strings.EqualFold(v, want) {
+			return true
+		}
+	}
+	return false
+}
+
 // preparedComment is a comment written to canonical Markdown but not yet indexed.
 type preparedComment struct {
 	updated model.Ticket
@@ -1607,7 +1655,9 @@ func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestR
 
 	existing, existingComments, err := h.GetTicket(id, in.ScopeProject)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		// A revision-bound reply never materializes a roadmap entry: a token can only name a
+		// ticket that already exists (§4.4 step 2).
+		if errors.Is(err, store.ErrNotFound) && in.Revision == "" {
 			if rmProj, rmEntry, rerr := h.index.FindRoadmapEntry(in.ScopeProject, id); rerr == nil {
 				if in.ScopeProject != "" && in.ScopeProject != rmProj {
 					return preparedComment{}, store.ErrNotFound
@@ -1636,7 +1686,31 @@ func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestR
 		}
 	}
 
-	if in.IdempotencyKey != "" {
+	var revToken string
+	if in.Revision != "" {
+		rev, err := model.ParseTicketRevision(in.Revision)
+		if err != nil {
+			return preparedComment{}, err
+		}
+		revToken = model.FormatTicketRevision(rev)
+		if in.IdempotencyKey != "" {
+			resType, resID, rowTicket, ok, err := h.index.LookupIdempotencyRecord(in.IdempotencyKey)
+			if err != nil {
+				return preparedComment{}, err
+			}
+			if ok {
+				// On a hit the key decides and the token is not classified (§4.4).
+				if !revisionReplayMatches(existing, rowTicket, resType, resID, revToken, h.index) {
+					return preparedComment{}, ErrIdempotencyConflict
+				}
+				c, err := h.index.GetComment(existing.ID, resID)
+				if err != nil {
+					return preparedComment{}, ErrIdempotencyConflict
+				}
+				return preparedComment{replay: &c, ticket: existing}, nil
+			}
+		}
+	} else if in.IdempotencyKey != "" {
 		resType, resID, ok, err := h.index.LookupIdempotency(in.IdempotencyKey)
 		if err != nil {
 			return preparedComment{}, err
@@ -1729,7 +1803,13 @@ func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestR
 		// Never leak triage notes to a public tracker: GitHub-sourced tickets default to internal.
 		tmpl.Visibility = model.VisibilityInternal
 	}
-	updated, comment, err := h.store.AddCommentRecord(existing.ID, tmpl, autoWatch, extraWatchers)
+	var updated model.Ticket
+	var comment model.Comment
+	if in.Revision != "" {
+		updated, comment, _, err = h.store.AddCommentRevisionRecord(existing.ID, tmpl, in.Revision, autoWatch, extraWatchers, time.Now().UTC())
+	} else {
+		updated, comment, err = h.store.AddCommentRecord(existing.ID, tmpl, autoWatch, extraWatchers)
+	}
 	if err != nil {
 		return preparedComment{}, err
 	}

@@ -595,6 +595,12 @@ type Comment struct {
 	LifecycleState string            `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
 	EditHistory    []CommentRevision `yaml:"edit_history,omitempty" json:"edit_history,omitempty"`
 	CloseIssue     bool              `yaml:"close_issue,omitempty" json:"close_issue,omitempty"`
+	// SeenThrough is the read time a revision-bound reply recorded when the ticket changed since
+	// the read (see docs/design/revision-bound-attention-ack.md §3.2). Zero otherwise.
+	SeenThrough time.Time `yaml:"seen_through,omitempty" json:"seen_through,omitempty"`
+	// Revision is the revision token a revision-bound reply was sent with, as the hub formats it.
+	// Only an idempotent retry reads it.
+	Revision string `yaml:"revision,omitempty" json:"revision,omitempty"`
 	// Response is the request response record (responses/<ULID>.yaml); never written into the comment file.
 	Response *RequestResponse `json:"response,omitempty" yaml:"-"`
 }

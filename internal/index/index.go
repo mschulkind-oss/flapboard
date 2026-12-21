@@ -452,7 +452,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "24"
+	const targetSchemaVersion = "25"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -579,6 +579,8 @@ func (idx *Index) initSchema() error {
 		edit_history_json TEXT NOT NULL DEFAULT '[]',
 		close_issue INTEGER NOT NULL DEFAULT 0,
 		response_json TEXT NOT NULL DEFAULT '',
+		seen_through TEXT NOT NULL DEFAULT '',
+		revision TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (ticket_id, id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_comments_ticket_id ON comments(ticket_id, created_at ASC);
@@ -623,7 +625,8 @@ func (idx *Index) initSchema() error {
 		key TEXT PRIMARY KEY,
 		resource_type TEXT NOT NULL,
 		resource_id TEXT NOT NULL,
-		created_at TEXT NOT NULL
+		created_at TEXT NOT NULL,
+		ticket_id TEXT NOT NULL DEFAULT ''
 	);
 
 	CREATE TABLE IF NOT EXISTS ticket_dependencies (
@@ -952,7 +955,7 @@ func (idx *Index) upsertTicketAndEvent(t model.Ticket, ev model.Event, idempoten
 		return model.Event{}, err
 	}
 	if idempotencyKey != "" {
-		if err := recordIdempotencyTx(tx, idempotencyKey, "ticket", t.ID); err != nil {
+		if err := recordIdempotencyTx(tx, idempotencyKey, "ticket", t.ID, t.ID); err != nil {
 			return model.Event{}, err
 		}
 	}
@@ -1035,7 +1038,7 @@ func (idx *Index) addCommentAndEvent(t model.Ticket, c model.Comment, ev model.E
 		return model.Event{}, err
 	}
 	if idempotencyKey != "" {
-		if err := recordIdempotencyTx(tx, idempotencyKey, "comment", c.ID); err != nil {
+		if err := recordIdempotencyTx(tx, idempotencyKey, "comment", c.ID, t.ID); err != nil {
 			return model.Event{}, err
 		}
 	}
@@ -1220,15 +1223,15 @@ func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) 
 	norm := model.NormalizeCommentID(commentID)
 	var c model.Comment
 	var resolvedInt, closeIssueInt int
-	var toJSON, resolvedAtStr, ts, editHistoryJSON, responseJSON string
+	var toJSON, resolvedAtStr, ts, editHistoryJSON, responseJSON, seenThroughStr string
 	err := idx.db.QueryRow(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 		       visibility, external_state, external_id, external_url, approved_by,
-		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json
+		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json, seen_through, revision
 		FROM comments WHERE ticket_id = ? AND id = ?`, ticketID, norm).
 		Scan(&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body, &resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts,
 			&c.Visibility, &c.ExternalState, &c.ExternalID, &c.ExternalURL, &c.ApprovedBy,
-			&c.Provenance, &c.Trust, &c.Sensitivity, &c.SourceRef, &c.LifecycleState, &editHistoryJSON, &closeIssueInt, &responseJSON)
+			&c.Provenance, &c.Trust, &c.Sensitivity, &c.SourceRef, &c.LifecycleState, &editHistoryJSON, &closeIssueInt, &responseJSON, &seenThroughStr, &c.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Comment{}, store.ErrNotFound
 	}
@@ -1246,6 +1249,7 @@ func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) 
 	}
 	c.Resolved = resolvedInt != 0
 	c.CloseIssue = closeIssueInt != 0
+	c.SeenThrough = parseSeenThrough(seenThroughStr)
 	if resolvedAtStr != "" {
 		if parsed, err := time.Parse(time.RFC3339, resolvedAtStr); err == nil {
 			c.ResolvedAt = &parsed
@@ -1688,21 +1692,28 @@ func (idx *Index) SearchProjectSummaries(query string) ([]model.ProjectSummary, 
 
 // LookupIdempotency checks whether key was already processed in this DB epoch.
 func (idx *Index) LookupIdempotency(key string) (resourceType, resourceID string, ok bool, err error) {
+	resourceType, resourceID, _, ok, err = idx.LookupIdempotencyRecord(key)
+	return resourceType, resourceID, ok, err
+}
+
+// LookupIdempotencyRecord is LookupIdempotency that also returns the canonical ticket ID the key
+// was recorded against ("" for rows written before the ticket_id column).
+func (idx *Index) LookupIdempotencyRecord(key string) (resourceType, resourceID, ticketID string, ok bool, err error) {
 	if key == "" {
-		return "", "", false, nil
+		return "", "", "", false, nil
 	}
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	err = idx.db.QueryRow(`SELECT resource_type, resource_id FROM idempotency_keys WHERE key = ?`, key).
-		Scan(&resourceType, &resourceID)
+	err = idx.db.QueryRow(`SELECT resource_type, resource_id, ticket_id FROM idempotency_keys WHERE key = ?`, key).
+		Scan(&resourceType, &resourceID, &ticketID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", false, nil
+		return "", "", "", false, nil
 	}
 	if err != nil {
-		return "", "", false, err
+		return "", "", "", false, err
 	}
-	return resourceType, resourceID, true, nil
+	return resourceType, resourceID, ticketID, true, nil
 }
 
 func upsertProjectTx(tx *sql.Tx, p model.Project) error {
@@ -1863,12 +1874,13 @@ func insertCommentTx(tx *sql.Tx, c model.Comment) error {
 		INSERT OR REPLACE INTO comments (
 			id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 			visibility, external_state, external_id, external_url, approved_by,
-			provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json, seen_through, revision
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.TicketID, c.ParentID, c.Author, string(toJSON), c.Body, resolvedInt, c.ResolvedBy, resolvedAtStr,
 		c.CreatedAt.UTC().Format(time.RFC3339),
 		c.EffectiveVisibility(), c.ExternalState, c.ExternalID, c.ExternalURL, c.ApprovedBy,
 		c.Provenance, c.Trust, c.Sensitivity, c.SourceRef, c.LifecycleState, editHistoryJSON, closeIssueInt, responseJSON,
+		seenThroughStr(c.SeenThrough), c.Revision,
 	)
 	return err
 }
@@ -1915,20 +1927,40 @@ func appendEventTx(tx *sql.Tx, ev model.Event) (model.Event, error) {
 	return ev, nil
 }
 
-func recordIdempotencyTx(tx *sql.Tx, key, resType, resID string) error {
+func recordIdempotencyTx(tx *sql.Tx, key, resType, resID, ticketID string) error {
 	_, err := tx.Exec(`
-		INSERT OR IGNORE INTO idempotency_keys (key, resource_type, resource_id, created_at)
-		VALUES (?, ?, ?, ?)`,
-		key, resType, resID, time.Now().UTC().Format(time.RFC3339),
+		INSERT OR IGNORE INTO idempotency_keys (key, resource_type, resource_id, created_at, ticket_id)
+		VALUES (?, ?, ?, ?, ?)`,
+		key, resType, resID, time.Now().UTC().Format(time.RFC3339), ticketID,
 	)
 	return err
+}
+
+// seenThroughStr formats a comment's seen_through for SQLite; zero means none.
+func seenThroughStr(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// parseSeenThrough reads a stored seen_through; an empty or malformed value is zero.
+func parseSeenThrough(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }
 
 func loadCommentsTx(tx *sql.Tx, ticketID string) ([]model.Comment, error) {
 	rows, err := tx.Query(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 		       visibility, external_state, external_id, external_url, approved_by,
-		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json
+		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json, seen_through, revision
 		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
@@ -1941,7 +1973,7 @@ func loadCommentsDB(db *sql.DB, ticketID string) ([]model.Comment, error) {
 	rows, err := db.Query(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 		       visibility, external_state, external_id, external_url, approved_by,
-		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json
+		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json, seen_through, revision
 		FROM comments WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`, ticketID)
 	if err != nil {
 		return nil, err
@@ -1955,12 +1987,12 @@ func scanComments(rows *sql.Rows) ([]model.Comment, error) {
 	for rows.Next() {
 		var c model.Comment
 		var resolvedInt, closeIssueInt int
-		var toJSON, resolvedAtStr, ts, editHistoryJSON, responseJSON string
+		var toJSON, resolvedAtStr, ts, editHistoryJSON, responseJSON, seenThroughStr string
 		if err := rows.Scan(
 			&c.ID, &c.TicketID, &c.ParentID, &c.Author, &toJSON, &c.Body,
 			&resolvedInt, &c.ResolvedBy, &resolvedAtStr, &ts,
 			&c.Visibility, &c.ExternalState, &c.ExternalID, &c.ExternalURL, &c.ApprovedBy,
-			&c.Provenance, &c.Trust, &c.Sensitivity, &c.SourceRef, &c.LifecycleState, &editHistoryJSON, &closeIssueInt, &responseJSON,
+			&c.Provenance, &c.Trust, &c.Sensitivity, &c.SourceRef, &c.LifecycleState, &editHistoryJSON, &closeIssueInt, &responseJSON, &seenThroughStr, &c.Revision,
 		); err != nil {
 			return nil, err
 		}
@@ -1975,6 +2007,7 @@ func scanComments(rows *sql.Rows) ([]model.Comment, error) {
 		}
 		c.Resolved = resolvedInt != 0
 		c.CloseIssue = closeIssueInt != 0
+		c.SeenThrough = parseSeenThrough(seenThroughStr)
 		if resolvedAtStr != "" {
 			if parsed, err := time.Parse(time.RFC3339, resolvedAtStr); err == nil {
 				c.ResolvedAt = &parsed
@@ -2840,8 +2873,12 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 		byID[c.ID] = c
 		if model.CanonicalProject(c.Author) == p {
 			participated = true
-			if c.CreatedAt.After(watermark) {
-				watermark = c.CreatedAt
+			at := c.CreatedAt
+			if _, bound := t.SeenComments[p]; bound && !c.SeenThrough.IsZero() {
+				at = c.SeenThrough
+			}
+			if at.After(watermark) {
+				watermark = at
 			}
 		}
 	}
@@ -3100,7 +3137,7 @@ func (idx *Index) ListCommentsForTickets(ticketIDs []string) (map[string][]model
 	query := fmt.Sprintf(`
 		SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 		       visibility, external_state, external_id, external_url, approved_by,
-		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json
+		       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json, seen_through, revision
 		FROM comments
 		WHERE ticket_id IN (%s)
 		ORDER BY created_at ASC, id ASC`, strings.Join(placeholders, ","))
@@ -3135,7 +3172,7 @@ func (idx *Index) ListOutboxCommentsForProjects(scopeProject string, allowed []s
 		SELECT c.id, c.ticket_id, c.parent_id, c.author, c.to_json, c.body,
 		       c.resolved, c.resolved_by, c.resolved_at, c.created_at,
 		       c.visibility, c.external_state, c.external_id, c.external_url, c.approved_by,
-		       c.provenance, c.trust, c.sensitivity, c.source_ref, c.lifecycle_state, c.edit_history_json, c.close_issue, c.response_json
+		       c.provenance, c.trust, c.sensitivity, c.source_ref, c.lifecycle_state, c.edit_history_json, c.close_issue, c.response_json, c.seen_through, c.revision
 		FROM comments c
 		JOIN tickets t ON t.id = c.ticket_id
 		WHERE c.visibility = ? AND c.external_state IN (?, ?)`
@@ -4491,6 +4528,10 @@ func attentionWatermarkFor(t model.Ticket, comments []model.Comment, p string, e
 		if pt, ok := preciseAt[model.NormalizeCommentID(c.ID)]; ok {
 			at = pt
 		}
+		// A revision-bound project's reply contributes its seen_through (read_at) when set.
+		if _, bound := t.SeenComments[p]; bound && !c.SeenThrough.IsZero() {
+			at = c.SeenThrough
+		}
 		if at.After(wm) {
 			wm = at
 		}
@@ -4636,7 +4677,7 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 		cRows, err := idx.db.Query(`
 			SELECT id, ticket_id, parent_id, author, to_json, body, resolved, resolved_by, resolved_at, created_at,
 			       visibility, external_state, external_id, external_url, approved_by,
-			       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json
+			       provenance, trust, sensitivity, source_ref, lifecycle_state, edit_history_json, close_issue, response_json, seen_through, revision
 			FROM comments WHERE ticket_id IN (`+placeholders(len(chunk))+`) ORDER BY created_at ASC, id ASC`, stringArgs(chunk)...)
 		if err != nil {
 			return zero, fmt.Errorf("list attention comments: %w", err)

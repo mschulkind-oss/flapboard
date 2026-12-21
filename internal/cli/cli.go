@@ -1988,6 +1988,7 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	closeIssue := fs.Bool("close-issue", false, "propose closing the linked GitHub issue when this public draft is approved")
 	responseOutcome := fs.String("response", "", "record a response to a human request: answered|granted|refused|changes_requested (POST /v1/tickets/{id}/responses; needs --respondent)")
 	respondent := fs.String("respondent", "", "who answered, as free text (required with --response)")
+	revisionToken := fs.String("revision", "", "revision token from show, so the reply records that you read the ticket (POST /v1/tickets/{id}/comment-revision)")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(flagArgs); err != nil {
@@ -2021,9 +2022,13 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	} else if respondentName != "" {
 		return errors.New("--respondent requires --response")
 	}
+	revisionSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "close-issue" {
+		switch f.Name {
+		case "close-issue":
 			closeIssueSet = true
+		case "revision":
+			revisionSet = true
 		}
 	})
 	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
@@ -2066,6 +2071,13 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if *closeIssue && !*public {
 		return errors.New("--close-issue requires --public")
 	}
+	revToken := strings.TrimSpace(*revisionToken)
+	if revisionSet && revToken == "" {
+		return errors.New("--revision requires a revision token from flapboard show")
+	}
+	if revToken != "" && (respOutcome != "" || strings.TrimSpace(*editCID) != "") {
+		return errors.New("--revision cannot be combined with --response or --edit")
+	}
 	payload := map[string]any{"body": bodyText}
 	if strings.TrimSpace(*replyTo) != "" {
 		payload["parent_id"] = strings.TrimSpace(*replyTo)
@@ -2101,6 +2113,19 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 			gotOutcome, gotRespondent = out.Response.Outcome, out.Response.Respondent
 		}
 		_, _ = fmt.Fprintf(stdout, "response %s recorded on %s (%s by %s)\n", out.ID, out.TicketID, gotOutcome, gotRespondent)
+		return nil
+	}
+	if revToken != "" {
+		payload["revision"] = revToken
+		route := "/v1/tickets/" + url.PathEscape(id) + "/comment-revision"
+		var out model.Comment
+		if err := c.doJSON(http.MethodPost, route, payload, *idemKey, &out); err != nil {
+			return dedicatedRouteSkewError(err, "POST "+route)
+		}
+		if *asJSON {
+			return writeIndentedJSON(stdout, out)
+		}
+		_, _ = fmt.Fprintf(stdout, "comment %s added to %s (revision-bound)\n", out.ID, out.TicketID)
 		return nil
 	}
 	var out model.Comment
