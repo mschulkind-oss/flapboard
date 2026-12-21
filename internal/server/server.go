@@ -318,6 +318,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets/{id}/comments/{cid}/trust", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleChangeCommentTrust)))
 	s.mux.Handle("GET /v1/tickets/{id}/trust-history", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListTrustHistory)))
 	s.mux.Handle("POST /v1/tickets/{id}/triage-complete", s.requireAuth(http.HandlerFunc(s.handleTriageComplete)))
+	s.mux.Handle("POST /v1/tickets/{id}/judgment-requests", s.requireAuth(http.HandlerFunc(s.handleCreateJudgmentRequest)))
+	s.mux.Handle("GET /v1/tickets/{id}/judgment-requests", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListJudgmentRequests)))
 	s.mux.Handle("POST /v1/tickets/{id}/pr-actions", s.requireAuth(http.HandlerFunc(s.handleProposePRAction)))
 	s.mux.Handle("GET /v1/outbox/pr-actions", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListPRActions)))
 	s.mux.Handle("POST /v1/prs/track", s.requireAuth(http.HandlerFunc(s.handleTrackPR)))
@@ -382,6 +384,10 @@ func (s *Server) registerRoutes() {
 		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/approve-build", s.handleWebOutboxApproveBuild)
 		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/decline-build", s.handleWebOutboxDeclineBuild)
 		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/skip", s.handleWebOutboxSkip)
+		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/judgment/{rid}/approve", s.handleWebJudgmentResolve("approve"))
+		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/judgment/{rid}/defer", s.handleWebJudgmentResolve("defer"))
+		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/judgment/{rid}/decline", s.handleWebJudgmentResolve("decline"))
+		humanGatedWebRoute("POST /ui/outbox/tickets/{id}/defer-build", s.handleWebOutboxDeferBuild)
 		humanGatedWebRoute("POST /ui/outbox/proposals/{pid}/approve", s.handleWebOutboxProposalApprove)
 		humanGatedWebRoute("POST /ui/outbox/proposals/{pid}/reject", s.handleWebOutboxProposalReject)
 		humanGatedWebRoute("POST /ui/outbox/pr-actions/{id}/approve", s.handleWebPRActionApprove)
@@ -3786,12 +3792,17 @@ type outboxSelection struct {
 
 	prActions    []web.PRActionCard
 	prActionsErr error
+
+	// buildRequests maps a gate ticket ID to its pending build judgment request (attached to the card).
+	buildRequests   map[string]*model.JudgmentRequest
+	designJudgments []web.OutboxJudgmentItem
+	judgmentErr     error
 }
 
 // pendingCount is the number of pending decisions the Outbox page lists.
 func (sel *outboxSelection) pendingCount() int {
 	return len(sel.comments) + len(sel.quarantined) + len(sel.buildApproval) + len(sel.skipOutbox) +
-		len(sel.proposals) + len(sel.bridge) + len(sel.prActions)
+		len(sel.proposals) + len(sel.bridge) + len(sel.prActions) + len(sel.designJudgments)
 }
 
 // outboxSelectionFor returns the request's pending Outbox selection, computing it once.
@@ -3932,8 +3943,61 @@ func (s *Server) outboxSelectionFor(wa *webAggregates) *outboxSelection {
 		}
 	}
 
+	s.selectPendingJudgments(wa, sel)
+
 	wa.outbox = sel
 	return sel
+}
+
+// selectPendingJudgments fills the judgment part of the selection. A pending build request attaches
+// to its Gate 3 card (already counted there); a pending design request is its own counted item.
+// Requests on tickets the gate cannot read are dropped, and requesters the gate cannot discover are
+// withheld.
+func (s *Server) selectPendingJudgments(wa *webAggregates, sel *outboxSelection) {
+	sel.buildRequests = map[string]*model.JudgmentRequest{}
+	sel.designJudgments = []web.OutboxJudgmentItem{}
+	gate := wa.gate
+	if !wa.ok {
+		if gate != nil && gate.loadErr {
+			sel.judgmentErr = errors.New("outbox read policy unavailable")
+		}
+		return
+	}
+	if len(wa.allowed) == 0 {
+		return
+	}
+	pending, err := s.hub.ListPendingJudgmentRequests(wa.allowed)
+	if err != nil {
+		sel.judgmentErr = err
+		s.warnSidebar("judgment requests", err)
+		return
+	}
+	for _, p := range pending {
+		tk, _, gerr := s.hub.GetTicket(p.TicketID, "")
+		if gerr != nil || tk.Kind == model.KindRoadmap || !gate.allowsTicket(tk) {
+			continue
+		}
+		rec := p.Request
+		if !gate.refReadable(refActor, rec.Requester) {
+			rec.Requester = ""
+		}
+		tk = gate.sanitizeTicket(tk)
+		switch rec.Action {
+		case model.JudgmentActionBuild:
+			if tk.LifecycleState == "awaiting_build_approval" {
+				if _, dup := sel.buildRequests[tk.ID]; !dup {
+					r := rec
+					sel.buildRequests[tk.ID] = &r
+				}
+			}
+		case model.JudgmentActionDesign:
+			sel.designJudgments = append(sel.designJudgments, web.OutboxJudgmentItem{
+				Ticket:    tk,
+				DisplayID: tk.DisplayID(),
+				Request:   rec,
+			})
+		}
+	}
 }
 
 // outboxGateTicket renders one gate ticket card for the Outbox page.
@@ -3957,12 +4021,13 @@ func (s *Server) outboxGateTicket(sel *outboxSelection, tk model.Ticket) web.Out
 		}
 	}
 	return web.OutboxGateTicket{
-		Ticket:       tk,
-		DisplayID:    tk.DisplayID(),
-		BodyHTML:     s.web.RenderMarkdown(tk.Body, lctx),
-		ExternalKey:  extKey,
-		ExternalURL:  extURL,
-		ExternalKind: extKind,
+		Ticket:              tk,
+		DisplayID:           tk.DisplayID(),
+		BodyHTML:            s.web.RenderMarkdown(tk.Body, lctx),
+		ExternalKey:         extKey,
+		ExternalURL:         extURL,
+		ExternalKind:        extKind,
+		PendingBuildRequest: sel.buildRequests[tk.ID],
 	}
 }
 
@@ -4031,19 +4096,21 @@ func (s *Server) outboxPageData(wa *webAggregates) web.OutboxData {
 	}
 
 	return web.OutboxData{
-		CommentsUnavailable:  sel.commentsErr != nil,
-		TicketsUnavailable:   sel.ticketsErr != nil || sel.summariesErr != nil,
-		ProposalsUnavailable: sel.proposalsErr != nil,
-		BridgeUnavailable:    sel.bridgeErr != nil,
-		PRActionsUnavailable: sel.prActionsErr != nil,
-		Items:                items,
-		QuarantinedItems:     gateCards(sel.quarantined),
-		BuildApprovalItems:   gateCards(sel.buildApproval),
-		SkipOutboxItems:      gateCards(sel.skipOutbox),
-		PolicyProposals:      proposals,
-		BridgeOutboxItems:    sel.bridge,
-		PRActions:            sel.prActions,
-		TotalPending:         sel.pendingCount(),
+		CommentsUnavailable:         sel.commentsErr != nil,
+		TicketsUnavailable:          sel.ticketsErr != nil || sel.summariesErr != nil,
+		ProposalsUnavailable:        sel.proposalsErr != nil,
+		BridgeUnavailable:           sel.bridgeErr != nil,
+		PRActionsUnavailable:        sel.prActionsErr != nil,
+		JudgmentRequestsUnavailable: sel.judgmentErr != nil,
+		Items:                       items,
+		DesignJudgmentItems:         sel.designJudgments,
+		QuarantinedItems:            gateCards(sel.quarantined),
+		BuildApprovalItems:          gateCards(sel.buildApproval),
+		SkipOutboxItems:             gateCards(sel.skipOutbox),
+		PolicyProposals:             proposals,
+		BridgeOutboxItems:           sel.bridge,
+		PRActions:                   sel.prActions,
+		TotalPending:                sel.pendingCount(),
 	}
 }
 
@@ -5067,7 +5134,7 @@ func (s *Server) buildUnifiedSidebarFor(r *http.Request, selected string, gate *
 			sb.ActiveSurveyCount = n
 		}
 		sel := s.outboxSelectionFor(wa)
-		if sel.commentsErr != nil {
+		if errors.Join(sel.commentsErr, sel.judgmentErr) != nil {
 			s.warnSidebar("outbox count", sel.commentsErr)
 			sb.OutboxUnavailable = true
 		} else {
@@ -5077,7 +5144,7 @@ func (s *Server) buildUnifiedSidebarFor(r *http.Request, selected string, gate *
 		sb.ActiveSurveyCount = wa.activeSurveyCount()
 		sb.ActiveSurveyUnavailable = conditionalErr != nil
 		sel := s.outboxSelectionFor(wa)
-		commentsErr := errors.Join(sel.commentsErr, conditionalErr)
+		commentsErr := errors.Join(sel.commentsErr, conditionalErr, sel.judgmentErr)
 		if commentsErr != nil {
 			s.warnSidebar("outbox count", commentsErr)
 			sb.OutboxUnavailable = true

@@ -580,6 +580,15 @@ type OutboxGateTicket struct {
 	ExternalKey  string
 	ExternalURL  string
 	ExternalKind string
+	// PendingBuildRequest is the ticket's pending build judgment request, if any, shown on the card.
+	PendingBuildRequest *model.JudgmentRequest
+}
+
+// OutboxJudgmentItem is one pending design judgment request listed separately on /outbox.
+type OutboxJudgmentItem struct {
+	Ticket    model.Ticket
+	DisplayID string
+	Request   model.JudgmentRequest
 }
 
 // OutboxProposalItem represents a pending policy change proposal in /outbox.
@@ -604,17 +613,20 @@ type OutboxData struct {
 	ProposalsUnavailable bool
 	BridgeUnavailable    bool
 	PRActionsUnavailable bool
-	HumanAuthenticated   bool
-	Items                []OutboxItem
-	QuarantinedItems     []OutboxGateTicket
-	BuildApprovalItems   []OutboxGateTicket
-	SkipOutboxItems      []OutboxGateTicket
-	PolicyProposals      []OutboxProposalItem
-	BridgeOutboxItems    []OutboxBridgeItem
-	PRActions            []PRActionCard
-	TotalPending         int
-	DevMode              bool
-	ReadOnly             bool
+	// JudgmentRequestsUnavailable is set when pending judgment requests could not be read.
+	JudgmentRequestsUnavailable bool
+	HumanAuthenticated          bool
+	Items                       []OutboxItem
+	QuarantinedItems            []OutboxGateTicket
+	BuildApprovalItems          []OutboxGateTicket
+	SkipOutboxItems             []OutboxGateTicket
+	DesignJudgmentItems         []OutboxJudgmentItem
+	PolicyProposals             []OutboxProposalItem
+	BridgeOutboxItems           []OutboxBridgeItem
+	PRActions                   []PRActionCard
+	TotalPending                int
+	DevMode                     bool
+	ReadOnly                    bool
 }
 
 // PRActionCard is one SHA-pinned PR action rendered as a card on /outbox or ticket detail.

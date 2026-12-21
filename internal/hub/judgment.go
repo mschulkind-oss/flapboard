@@ -489,3 +489,13 @@ func normalizeJudgmentActor(actor string) string {
 	}
 	return "human"
 }
+
+// ListJudgmentRequests returns every judgment request recorded on one ticket, in recorded order.
+// Scope and visibility are the caller's responsibility.
+func (h *Hub) ListJudgmentRequests(ticketID string) ([]model.JudgmentRequest, error) {
+	existing, _, err := h.GetTicket(ticketID, "")
+	if err != nil {
+		return nil, err
+	}
+	return h.store.GetJudgmentRequests(existing.ID)
+}

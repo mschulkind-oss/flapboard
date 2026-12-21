@@ -24,6 +24,12 @@ import (
 
 func newOutboxGateTestServer(t *testing.T) (*hub.Hub, *Server, *httptest.Server) {
 	t.Helper()
+	return newOutboxGateTestServerPolicy(t, model.PolicyConfig{})
+}
+
+// newOutboxGateTestServerPolicy is newOutboxGateTestServer with an explicit policy configuration.
+func newOutboxGateTestServerPolicy(t *testing.T, pol model.PolicyConfig) (*hub.Hub, *Server, *httptest.Server) {
+	t.Helper()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	storeDir := filepath.Join(dir, "store")
@@ -44,6 +50,7 @@ func newOutboxGateTestServer(t *testing.T) (*hub.Hub, *Server, *httptest.Server)
 	h, err := hub.New(&config.Config{
 		StoreDir: storeDir,
 		DBPath:   dbPath,
+		Policy:   pol,
 		Tokens:   []config.TokenEntry{{Name: "agent", Value: "agent-tok"}},
 	}, st, idx)
 	if err != nil {
