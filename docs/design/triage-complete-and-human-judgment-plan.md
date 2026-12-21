@@ -41,6 +41,14 @@ summary: "Build plan for policy-driven triage completion followed by canonical, 
 | `hj-6` | `human-judgment` | CLI, React cards, and shipped reference-doc updates |
 | `vf-1` | both | Combined compatibility and verification pass |
 
+## Current-tree anchors
+
+- The lifecycle already declares `triage_complete`, `IsAutoBuildAllowed`, and `RequiresBuildApproval`; Part 1 must wire those existing generated transitions rather than modify or regenerate the machine.
+- Canonical Gate 3 evaluation currently has its reusable resource shape in `internal/server/policy_api.go`'s ticket-backed policy explain. Factor a shared pure resource builder if needed so hub triage and explain cannot drift; caller-supplied request attributes must never enter that mapping.
+- Existing Gate 3 outbox selection is in `internal/server/server.go`, with `web.OutboxData.BuildApprovalItems` and the React page in `frontend/src/pages/OutboxPage.tsx`. Extend these additively; do not replace their established cap, authorization, or single-flight behavior.
+- The index is currently schema version `25`. Task hj-2 must update every schema-version expectation, rebuild migration behavior, and live-move transaction in the same change; treating the table as independently created would leave clean open/reindex tests inconsistent.
+- Reuse the sidecar survival coverage in `internal/store/store_test.go` and the Gate 3 host-cookie coverage in `internal/server/outbox_gates_test.go` as regression anchors. New judgment APIs should add focused tests beside those surfaces rather than weakening the existing tests.
+
 ## Tasks
 
 ### Task tr-1: Build canonical Gate 3 triage-routing in the hub
