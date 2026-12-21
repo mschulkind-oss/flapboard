@@ -27,21 +27,21 @@ Secondary sessions continue to use the workspace's normal project actor (`projec
 flapboard watch --ticket <ID> --once --json
 ```
 
-When `--for` is omitted on a `--ticket` watch, the hub/CLI infers the owning project scope from `X-Caller-Project` / `FLAPBOARD_FOR` / `FLAPBOARD_ACTOR` (just like `flapboard watch --for`), so the hub knows which project's primary `--for <repo>` stream this secondary watcher belongs to.
+When `--for` is omitted on a `--ticket` watch, the hub/CLI infers the owning project scope from `X-Caller-Project` / `FLAPBOARD_FOR` / `FLAPBOARD_ACTOR` (just like `flapboard watch --for`), and the CLI may send that inferred project via the additive `?owner=<project>` query parameter (ignored by older hubs), so the hub knows which project's primary `--for <repo>` stream this secondary watcher belongs to.
 
 ### D-SW2 — Secondary-first routing while connected
 
 In the hub's in-process SSE subscription registry (ephemeral runtime state, never persisted to canonical Markdown):
 
-1. Track active ticket-scoped watchers keyed by `(project, ticket_id)` with a live connection count.
-2. While at least one ticket-scoped watcher for `(project, ticket_id)` is connected (or within the short `--once` re-arm grace window in `D-SW3`), live events for `ticket_id` are delivered to the ticket-scoped watcher(s) and **suppressed** from `project`'s broader `--for <project>` stream (unless the `--for` stream passes `--all-events`).
+1. Track active ticket-scoped watchers keyed by `(project, ticket_id)` with a live connection count. Registration requires the caller to be authorized for both the owning project and the ticket; an unauthorized or unreadable `(project, ticket_id)` pair cannot suppress any primary stream.
+2. While at least one ticket-scoped watcher for `(project, ticket_id)` is connected (or within the short `--once` re-arm grace window in `D-SW3`), live events for `ticket_id` are delivered to the ticket-scoped watcher(s) and **suppressed** from `project`'s broader `--for <project>` stream (unless the `--for` stream passes `--all-events`). For a multi-project `--for` primary, suppress the event only when every duty project that makes the event eligible is covered; if another uncovered watched project still makes the event eligible, deliver it once.
 3. If the secondary session handles the event and acknowledges it (`flapboard ack <ID>` or a revision-bound reply), the attention item is cleared and the primary session is never woken.
 
 ### D-SW3 — Un-acked bubble-up on disconnect
 
 When the last ticket-scoped watcher for `(project, ticket_id)` disconnects:
 
-1. Start a short, bounded `--once` re-arm grace timer (default `15s`, configurable in tests via clock/duration injection).
+1. Start a short, bounded `--once` re-arm grace timer (default `15s`, overridable per secondary stream via the additive `--grace <duration>` / `?grace=<duration>` parameter where `0s` disables the window, and configurable in tests via clock/duration injection).
 2. If a new ticket-scoped watcher for `(project, ticket_id)` connects before the timer fires, cancel the timer (seamless `--once` re-arm without waking the primary).
 3. If `ticket_id` is acknowledged for `project` before the timer fires, cancel the timer.
 4. When the timer fires (i.e. the secondary session closed without acknowledging or re-arming):
