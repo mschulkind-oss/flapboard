@@ -58,6 +58,7 @@ Both text fields are required and each is capped at `model.MaxBodyBytes` (256 Ki
 
 ## Explain and hypothetical queries
 
+- `flapboard policy explain --design-approved` (without `--ticket`) and `GET /v1/policy/explain?design_approved=true` ask a hypothetical question with design judgment assumed approved. The flag is ignored when `--ticket` is given. Approved design judgment is canonical (see [§4.6](./policy-and-external-lifecycle.md#46-human-judgment-requests-shipped)) and grants `gate:design` only.
 - `flapboard policy explain --ticket <ID>` and `GET /v1/policy/explain?ticket=<ID>` evaluate only the ticket's canonical attributes: project, kind, provenance, trust, sensitivity, source reference, visibility, target boundary, audience tags, the contribution author, and `defect_verified` from the canonical `defect-verification.md` record. This matches intake.
 - When a ticket is given, every resource query parameter is ignored: `project`, `kind`, `provenance`, `trust`, `sensitivity`, `author`, `github_author`, `defect_verified`, `visibility`, `boundary`, `target_boundary`, `audience`, and `audience_tags`. A query cannot change the defaults or forge a trusted-author allow.
 - Without a ticket, the resource query parameters above answer a hypothetical question. `?defect_verified=true|false` is accepted only there, and a malformed value returns `400`.

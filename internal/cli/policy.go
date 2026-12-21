@@ -37,6 +37,7 @@ Subcommands:
   rules     List effective policy rules visible to your caller principal
   verify-defect    Record (or --clear) a defect verification that repair: verified needs
   triage-complete  Route a triaged ticket through canonical gate:build (building, Gate 3 approval, or stays in investigation)
+  request-judgment Ask a human for build or design judgment on a ticket; the request appears in /outbox
 
 Examples:
   flapboard policy explain --action ticket:file --project tillr
@@ -68,11 +69,13 @@ func cmdPolicy(args []string, stdout, stderr io.Writer) error {
 		return cmdPolicyVerifyDefect(rest, stdout, stderr)
 	case "triage-complete":
 		return cmdPolicyTriageComplete(rest, stdout, stderr)
+	case "request-judgment":
+		return cmdPolicyRequestJudgment(rest, stdout, stderr)
 	case "help", "-h", "--help":
 		printPolicyUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("unknown policy subcommand %q (expected explain, rules, verify-defect, or triage-complete)", sub)
+		return fmt.Errorf("unknown policy subcommand %q (expected explain, rules, verify-defect, triage-complete, or request-judgment)", sub)
 	}
 }
 
@@ -89,11 +92,12 @@ func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
 	visibility := fs.String("visibility", "", "resource visibility tier for read/discover (public, peers, private)")
 	boundary := fs.String("boundary", "", "target compartment boundary for read/discover (e.g. oss, personal)")
 	audience := fs.String("audience", "", "comma-separated audience tags for read/discover")
+	designApproved := fs.Bool("design-approved", false, "hypothetical query: assume a human approved design judgment (ignored with --ticket)")
 	baseURL := fs.String("url", "", "hub base URL (overrides FLAPBOARD_URL)")
 	token := fs.String("token", "", "bearer token (overrides FLAPBOARD_TOKEN)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "usage: flapboard policy explain --action <act> [--ticket <id>] [--project <slug>] [--kind <k>] [--provenance <p>] [--trust <t>] [--author <a>] [--visibility <v>] [--boundary <b>] [--audience <tags>] [--json]")
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard policy explain --action <act> [--ticket <id>] [--project <slug>] [--kind <k>] [--provenance <p>] [--trust <t>] [--author <a>] [--visibility <v>] [--boundary <b>] [--audience <tags>] [--design-approved] [--json]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -136,6 +140,11 @@ func cmdPolicyExplain(args []string, stdout, stderr io.Writer) error {
 	}
 	if v := strings.TrimSpace(*audience); v != "" {
 		q.Set("audience", v)
+	}
+	// Only a hypothetical (no --ticket) query may assert design approval; the hub ignores the
+	// parameter when a ticket is named, so approval always comes from the canonical sidecar.
+	if *designApproved && strings.TrimSpace(*ticket) == "" {
+		q.Set("design_approved", "true")
 	}
 
 	var resp policyExplainPayload
@@ -508,4 +517,80 @@ func writeRawIndentedJSON(w io.Writer, raw []byte) error {
 		return err
 	}
 	return writeIndentedJSON(w, v)
+}
+
+// cmdPolicyRequestJudgment posts an agent judgment request for a human to decide in /outbox.
+func cmdPolicyRequestJudgment(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("policy request-judgment", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ticket := fs.String("ticket", "", "ticket ID to ask about (alternative to the positional ID)")
+	action := fs.String("action", "", "judgment to request: build or design (required)")
+	summary := fs.String("summary", "", "what needs a human decision (required)")
+	recommendation := fs.String("recommendation", "", "suggested next step (optional)")
+	actor := fs.String("as", "", "actor identity (default FLAPBOARD_ACTOR)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	baseURL := fs.String("url", "", "hub base URL (overrides FLAPBOARD_URL)")
+	token := fs.String("token", "", "bearer token (overrides FLAPBOARD_TOKEN)")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stderr, "usage: flapboard policy request-judgment <ticket> --action build|design --summary <text> [--recommendation <text>] [--ticket <id>] [--as <actor>] [--json]")
+		fs.PrintDefaults()
+	}
+	var positional []string
+	rest := args
+	for len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		positional = append(positional, rest[0])
+		rest = rest[1:]
+	}
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	positional = append(positional, fs.Args()...)
+	id := strings.TrimSpace(*ticket)
+	if len(positional) > 1 {
+		return errors.New("expected one ticket ID")
+	}
+	if len(positional) == 1 {
+		if id != "" && id != positional[0] {
+			return errors.New("ticket given both positionally and with --ticket")
+		}
+		id = positional[0]
+	}
+	if id == "" {
+		return errors.New("a ticket ID is required")
+	}
+	act := strings.TrimSpace(*action)
+	if act != "build" && act != "design" {
+		return errors.New("--action must be build or design")
+	}
+	if strings.TrimSpace(*summary) == "" {
+		return errors.New("--summary is required")
+	}
+	if len(strings.TrimSpace(*summary)) > model.MaxBodyBytes {
+		return fmt.Errorf("--summary exceeds %d bytes", model.MaxBodyBytes)
+	}
+	if len(strings.TrimSpace(*recommendation)) > model.MaxBodyBytes {
+		return fmt.Errorf("--recommendation exceeds %d bytes", model.MaxBodyBytes)
+	}
+	c, err := newClientWithStderr(*baseURL, *token, strings.TrimSpace(*actor), stderr)
+	if err != nil {
+		return err
+	}
+	path := "/v1/tickets/" + url.PathEscape(id) + "/judgment-requests"
+	body := map[string]string{"action": act, "summary": *summary, "recommendation": *recommendation}
+	var resp struct {
+		JudgmentRequest model.JudgmentRequest `json:"judgment_request"`
+	}
+	if err := c.doJSON(http.MethodPost, path, body, "", &resp); err != nil {
+		return dedicatedRouteSkewError(err, "POST "+path)
+	}
+	if *jsonOut {
+		return writeIndentedJSON(stdout, resp)
+	}
+	_, _ = fmt.Fprintf(stdout, "requested %s judgment %s on %s (pending)\n", act, resp.JudgmentRequest.ID, id)
+	if act == "design" {
+		_, _ = fmt.Fprintln(stdout, "next: a human reviews it in /outbox under Design Judgment; approving design does not authorize build")
+	} else {
+		_, _ = fmt.Fprintln(stdout, "next: a human reviews it in /outbox under Gate 3 Build Approval")
+	}
+	return nil
 }

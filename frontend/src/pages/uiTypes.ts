@@ -48,6 +48,29 @@ export interface OutboxGateTicket {
   ExternalKey: string
   ExternalURL: string
   ExternalKind: string
+  /** The ticket's pending build judgment request, attached to its Gate 3 card when present. */
+  PendingBuildRequest?: JudgmentRequest | null
+}
+
+/** One agent judgment request (model.JudgmentRequest). Summary and recommendation are agent text. */
+export interface JudgmentRequest {
+  id: string
+  action: 'build' | 'design'
+  status: 'pending' | 'approved' | 'deferred' | 'declined'
+  requester?: string
+  summary: string
+  recommendation?: string
+  requested_at: string
+  decided_by?: string
+  decided_at?: string
+  decision_note?: string
+}
+
+/** A pending design judgment request listed in its own /outbox section. */
+export interface OutboxJudgmentItem {
+  Ticket: TicketRef
+  DisplayID: string
+  Request: JudgmentRequest
 }
 
 export interface OutboxProposal {
@@ -121,6 +144,8 @@ export interface OutboxView {
   PolicyProposals: OutboxProposal[] | null
   BridgeOutboxItems: OutboxBridge[] | null
   PRActions: PRActionCard[] | null
+  DesignJudgmentItems?: OutboxJudgmentItem[] | null
+  JudgmentRequestsUnavailable?: boolean
 }
 
 export interface SurveyStatusRef {

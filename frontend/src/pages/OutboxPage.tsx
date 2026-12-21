@@ -5,7 +5,7 @@ import { AppShell, Band, Badge, CmdCopy, DenseTable, Notice } from '../design-sy
 import type { DenseColumn } from '../design-system'
 import { NAV_LINES } from './nav'
 import { postUIAction, useUIView } from './uiFetch'
-import type { OutboxCommentItem, OutboxView } from './uiTypes'
+import type { JudgmentRequest, OutboxCommentItem, OutboxView } from './uiTypes'
 import './OutboxPage.css'
 
 export const AUTH_COMMAND = 'flapboard auth browser'
@@ -59,11 +59,13 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
   const proposals = view.PolicyProposals ?? []
   const bridge = view.BridgeOutboxItems ?? []
   const prActions = view.PRActions ?? []
+  const design = view.DesignJudgmentItems ?? []
 
   const gates: GateRow[] = [
     { key: 'pr', gate: 'PR actions', pending: prActions.length, anchor: 'gate-pr' },
     { key: 'g1', gate: 'Gate 1 Admit', pending: quarantined.length, anchor: 'gate-1' },
     { key: 'g3', gate: 'Gate 3 Build', pending: build.length, anchor: 'gate-3' },
+    { key: 'design', gate: 'Design Judgment', pending: design.length, anchor: 'gate-design' },
     {
       key: 'g56',
       gate: 'Gate 5/6 Replies & Close',
@@ -150,6 +152,8 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
     approveLabel: string
     rejectLabel?: string
     hideApprove?: boolean
+    defer?: string
+    deferLabel?: string
   }) {
     return (
       <span className="ds-actions">
@@ -164,6 +168,17 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
             {opts.approveLabel}
           </button>
         )}
+        {opts.defer ? (
+          <button
+            type="button"
+            className="btn"
+            disabled={!canAct || busy !== null}
+            title={canAct ? undefined : (lockedReason ?? undefined)}
+            onClick={() => act(opts.defer as string)}
+          >
+            {opts.deferLabel ?? 'Defer'}
+          </button>
+        ) : null}
         {opts.reject ? (
           <button
             type="button"
@@ -196,6 +211,23 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
       fields.close_issue = form.get('close_issue') ? '1' : '0'
     }
     void act(`/v1/ui/outbox/${c.Ticket.id}/${c.Comment.id}/approve`, fields)
+  }
+
+  /** Shows an agent judgment request's action, requester, summary, and recommendation on a card. */
+  function judgmentDetail(req: JudgmentRequest) {
+    return (
+      <span className="outbox-judgment" aria-label={`Judgment request ${req.id}`}>
+        <Badge tone="neutral">{req.action === 'design' ? 'DESIGN' : 'BUILD'}</Badge>{' '}
+        <strong>{req.id}</strong>
+        {req.requester ? <> requested by {req.requester}</> : null}
+        <span className="outbox-judgment-summary">{req.summary}</span>
+        {req.recommendation ? (
+          <span className="outbox-judgment-recommendation">
+            Recommendation: {req.recommendation}
+          </span>
+        ) : null}
+      </span>
+    )
   }
 
   const lockedReason = !view.HumanAuthenticated
@@ -288,22 +320,71 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
             Decline marks the ticket declined without authorizing build work.
           </p>
           <ul>
-            {build.map((t) => (
-              <li key={t.Ticket.id} className="outbox-row">
-                <span className="outbox-row-target">
-                  {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}
-                  <span className="outbox-row-detail">
-                    {t.Ticket.provenance || t.Ticket.reporter || 'provenance no data'}
+            {build.map((t) => {
+              const req = t.PendingBuildRequest ?? null
+              const base = `/v1/ui/outbox/tickets/${t.Ticket.id}`
+              return (
+                <li key={t.Ticket.id} className="outbox-row">
+                  <span className="outbox-row-target">
+                    {ticketLink(t.DisplayID, t.Ticket.id)} {t.Ticket.title}
+                    <span className="outbox-row-detail">
+                      {t.Ticket.provenance || t.Ticket.reporter || 'provenance no data'}
+                    </span>
+                    {req ? judgmentDetail(req) : null}
                   </span>
-                </span>
-                {actionButtons({
-                  approve: `/v1/ui/outbox/tickets/${t.Ticket.id}/approve-build`,
-                  reject: `/v1/ui/outbox/tickets/${t.Ticket.id}/decline-build`,
-                  approveLabel: 'Approve Build',
-                  rejectLabel: 'Decline',
-                })}
-              </li>
-            ))}
+                  {req
+                    ? actionButtons({
+                        approve: `${base}/judgment/${req.id}/approve`,
+                        defer: `${base}/judgment/${req.id}/defer`,
+                        reject: `${base}/judgment/${req.id}/decline`,
+                        approveLabel: 'Approve Build',
+                        rejectLabel: 'Decline',
+                      })
+                    : actionButtons({
+                        approve: `${base}/approve-build`,
+                        defer: `${base}/defer-build`,
+                        reject: `${base}/decline-build`,
+                        approveLabel: 'Approve Build',
+                        rejectLabel: 'Decline',
+                      })}
+                </li>
+              )
+            })}
+          </ul>
+        </>
+      ),
+    },
+    {
+      id: 'gate-design',
+      label: 'Design Judgment',
+      title: `Design Judgment (${design.length})`,
+      count: design.length,
+      empty: 'No design judgment requests waiting',
+      body: (
+        <>
+          <p className="outbox-effect" role="note">
+            Approving design authorizes design and roadmap work only. It never grants build
+            authority: the ticket stays in investigation until a separate build approval.
+          </p>
+          <ul>
+            {design.map((d) => {
+              const base = `/v1/ui/outbox/tickets/${d.Ticket.id}/judgment/${d.Request.id}`
+              return (
+                <li key={`${d.Ticket.id}-${d.Request.id}`} className="outbox-row">
+                  <span className="outbox-row-target">
+                    {ticketLink(d.DisplayID, d.Ticket.id)} {d.Ticket.title}
+                    {judgmentDetail(d.Request)}
+                  </span>
+                  {actionButtons({
+                    approve: `${base}/approve`,
+                    defer: `${base}/defer`,
+                    reject: `${base}/decline`,
+                    approveLabel: 'Approve Design',
+                    rejectLabel: 'Decline',
+                  })}
+                </li>
+              )
+            })}
           </ul>
         </>
       ),
@@ -484,6 +565,11 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
         </Notice>
       ) : null}
       {error ? <Notice tone="danger">{error}</Notice> : null}
+      {view.JudgmentRequestsUnavailable ? (
+        <Notice tone="warn">
+          Pending judgment requests could not be read; counts may be incomplete.
+        </Notice>
+      ) : null}
       {pendingFirst.map((s) =>
         s.count > 0 ? (
           <section key={s.id} id={s.id} aria-label={s.label}>

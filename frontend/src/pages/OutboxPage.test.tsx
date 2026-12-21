@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
 import { OutboxPage } from './OutboxPage'
-import type { OutboxView } from './uiTypes'
+import type { JudgmentRequest, OutboxView } from './uiTypes'
 import { outboxEmpty, outboxLocked, outboxPopulated } from './fixtures'
 
 afterEach(() => {
@@ -31,7 +31,7 @@ describe('OutboxPage: unlocked and writable', () => {
   it('shows the six gate rows with explicit px column widths', () => {
     renderPage(<OutboxPage view={outboxPopulated} />)
     const table = screen.getByRole('table', { name: 'Gate summary' })
-    expect(within(table).getAllByRole('row')).toHaveLength(7)
+    expect(within(table).getAllByRole('row')).toHaveLength(8)
     const cols = Array.from(table.querySelectorAll('col'))
     expect(cols.map((c) => c.style.width)).toEqual(['260px', '90px', '90px'])
   })
@@ -361,5 +361,91 @@ describe('Outbox route', () => {
       </MemoryRouter>,
     )
     expect(await screen.findByText('Outbox unavailable: store offline')).toBeInTheDocument()
+  })
+})
+
+describe('OutboxPage: judgment requests', () => {
+  const buildTicket = outboxPopulated.BuildApprovalItems?.[0]
+  const buildRequest: JudgmentRequest = {
+    id: 'JR-3',
+    action: 'build',
+    status: 'pending',
+    requester: 'participant:worker',
+    summary: 'Implement the dark mode toggle',
+    recommendation: 'Approve after design review',
+    requested_at: '2026-12-21T12:00:00Z',
+  }
+  const designRequest: JudgmentRequest = {
+    ...buildRequest,
+    id: 'JR-4',
+    action: 'design',
+    summary: 'Pick the sync backend shape',
+  }
+
+  it('attaches a pending build request to its Gate 3 card and posts judgment actions, not approve-build', async () => {
+    const onAction = vi.fn(() => Promise.resolve())
+    const view: OutboxView = {
+      ...outboxPopulated,
+      BuildApprovalItems: [{ ...buildTicket!, PendingBuildRequest: buildRequest }],
+    }
+    const { container } = renderPage(<OutboxPage view={view} onAction={onAction} />)
+    const gate3 = container.querySelector('#gate-3') as HTMLElement
+    expect(within(gate3).getByText('Implement the dark mode toggle')).toBeInTheDocument()
+    expect(
+      within(gate3).getByText(/Recommendation: Approve after design review/),
+    ).toBeInTheDocument()
+    fireEvent.click(within(gate3).getByRole('button', { name: 'Approve Build' }))
+    await waitFor(() =>
+      expect(onAction).toHaveBeenLastCalledWith(
+        '/v1/ui/outbox/tickets/FB-31/judgment/JR-3/approve',
+      ),
+    )
+    fireEvent.click(within(gate3).getByRole('button', { name: 'Defer' }))
+    await waitFor(() =>
+      expect(onAction).toHaveBeenLastCalledWith('/v1/ui/outbox/tickets/FB-31/judgment/JR-3/defer'),
+    )
+    fireEvent.click(within(gate3).getByRole('button', { name: 'Decline' }))
+    await waitFor(() =>
+      expect(onAction).toHaveBeenLastCalledWith(
+        '/v1/ui/outbox/tickets/FB-31/judgment/JR-3/decline',
+      ),
+    )
+    for (const call of onAction.mock.calls as unknown[][]) {
+      expect(String(call[0])).not.toMatch(/approve-build/)
+    }
+  })
+
+  it('renders standalone design requests with Approve Design and never approve-build', () => {
+    const onAction = vi.fn(() => Promise.resolve())
+    const view: OutboxView = {
+      ...outboxEmpty,
+      DesignJudgmentItems: [
+        { Ticket: buildTicket!.Ticket, DisplayID: 'FB-31', Request: designRequest },
+      ],
+    }
+    const { container } = renderPage(<OutboxPage view={view} onAction={onAction} />)
+    const gateDesign = container.querySelector('#gate-design') as HTMLElement
+    expect(within(gateDesign).getByText(/never grants build/i)).toBeInTheDocument()
+    fireEvent.click(within(gateDesign).getByRole('button', { name: 'Approve Design' }))
+    expect(onAction).toHaveBeenLastCalledWith('/v1/ui/outbox/tickets/FB-31/judgment/JR-4/approve')
+    expect(
+      (onAction.mock.calls as unknown[][]).every(
+        (call) => !String(call[0]).includes('approve-build'),
+      ),
+    ).toBe(true)
+  })
+
+  it('disables judgment actions when locked', () => {
+    const view: OutboxView = {
+      ...outboxEmpty,
+      HumanAuthenticated: false,
+      DesignJudgmentItems: [
+        { Ticket: buildTicket!.Ticket, DisplayID: 'FB-31', Request: designRequest },
+      ],
+    }
+    const { container } = renderPage(<OutboxPage view={view} onAction={vi.fn()} />)
+    const gateDesign = container.querySelector('#gate-design') as HTMLElement
+    expect(within(gateDesign).getByRole('button', { name: 'Approve Design' })).toBeDisabled()
+    expect(within(gateDesign).getByRole('button', { name: 'Defer' })).toBeDisabled()
   })
 })
