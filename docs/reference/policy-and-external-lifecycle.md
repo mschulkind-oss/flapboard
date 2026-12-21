@@ -57,7 +57,7 @@ These are editable recommendations. Authorized operators can adjust hub and proj
 
 Provenance stays immutable. A person, an authorized agent or a named automatic rule can change trust on an individual ticket or comment. Persist the old and new levels, source reference, authenticated actor or rule identity, reason and time in canonical history, surviving reindex. Notify eligible subscribers without exposing restricted content. Considering, replying or fixing does not silently promote trust. A rule for a known dependency bot need not extend to other commenters.
 
-The shipped action defaults and role bindings are documented in [policy-action-defaults.md](./policy-action-defaults.md) and [policy-bindings.md](./policy-bindings.md); attributable trust history remains unshipped and is tracked as roadmap work rather than as part of the retired [policy-and-external-lifecycle-plan.md](../design/policy-and-external-lifecycle-plan.md). Existing approval queues must query eligible items before applying limits. A comment update must not be necessary to reveal an older request.
+The shipped action defaults and role bindings are documented in [policy-action-defaults.md](./policy-action-defaults.md) and [policy-bindings.md](./policy-bindings.md); attributable trust history remains unshipped and is tracked as roadmap work (design settled in [canonical-trust-change-history.md](../design/canonical-trust-change-history.md), not yet built) rather than as part of the retired [policy-and-external-lifecycle-plan.md](../design/policy-and-external-lifecycle-plan.md). Existing approval queues must query eligible items before applying limits. A comment update must not be necessary to reveal an older request.
 
 #### Action-default settings and defect verification
 
