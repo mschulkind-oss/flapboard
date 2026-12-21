@@ -1,22 +1,18 @@
-import { Link, useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router-dom'
 import { fetchSidings } from '../api/client'
-import type { BoardRow, ProjectSummary, SidingsView } from '../api/types'
+import type { ProjectSummary, SidingsView } from '../api/types'
 import type { LiveStatus } from '../api/sse'
 import { useLiveView } from '../api/useLiveView'
 import { DenseTable, type DenseColumn } from '../design-system/DenseTable'
+import { DispatchTable } from '../design-system/DispatchTable'
 import { Band } from '../design-system/Band'
-import {
-  Badge,
-  CmdCopy,
-  Disclosure,
-  EmptyState,
-  HonestValue,
-  Notice,
-  type Tone,
-} from '../design-system/Primitives'
+import { CmdCopy, Disclosure, EmptyState, HonestValue, Notice } from '../design-system/Primitives'
 import { nextParams, paramOr, StaleBanner, type FilterParams } from './viewUtil'
-import { AppShell } from '../design-system/AppShell'
+import { AppShell, type StationIndicators } from '../design-system/AppShell'
 import { NAV_LINES } from './nav'
+import type { SidebarData } from './uiTypes'
+import type { GitHubStatusData } from '../components/UpstreamFiling'
+import './SidingsPage.css'
 
 export interface SidingsFilters {
   q: string
@@ -24,7 +20,16 @@ export interface SidingsFilters {
   status: string
 }
 
-const TONE: Record<string, Tone> = { open: 'warn', triaged: 'info', resolved: 'ok', closed: 'ok' }
+/**
+ * Wire fields `GET /v1/ui/sidings` serializes beyond the typed SidingsView (internal/web/embed.go).
+ * Narrowed locally so frontend/src/api/types.ts stays unmodified.
+ */
+export type SidingsWireView = Omit<SidingsView, 'GitHubStatus'> & {
+  Sidebar?: SidebarData | null
+  DevMode?: boolean
+  CommentCountsUnavailable?: boolean
+  GitHubStatus?: SidingsView['GitHubStatus'] | GitHubStatusData | null
+}
 
 /** Starter command the operator copies to file a siding ticket; host-only, never executed here. */
 export function starterCommand(slug: string): string {
@@ -43,117 +48,174 @@ export function repoCommand(slug: string): string {
 export const EMPTY_STATE_COMMAND =
   'flapboard file --siding SIDING --kind idea --title "<what you need>"'
 
-/** Link to a ticket from a board or sidings row, by its display ID (or canonical ID). */
-function ticketLink(row: BoardRow) {
-  return <Link to={`/tickets/${row.DisplayID || row.Ticket.id}`}>{row.Ticket.title}</Link>
+/** True when the wire GitHubStatus is the snake_case host readiness object, not the typed stub. */
+function hostStatus(view: SidingsWireView): GitHubStatusData | null {
+  const gh = view.GitHubStatus
+  return gh && 'ready' in gh && typeof gh.ready === 'boolean' ? (gh as GitHubStatusData) : null
 }
 
-const SOURCE_COLUMNS: DenseColumn<ProjectSummary>[] = [
-  { key: 'slug', header: 'Siding', width: 160, render: (p) => p.slug },
-  { key: 'name', header: 'Name', width: 240, render: (p) => p.display_name || 'no data' },
-  { key: 'open', header: 'Open', width: 90, render: (p) => <HonestValue value={p.open_count} /> },
+const SUMMARY_COLUMNS: DenseColumn<{
+  sources: number
+  open: number
+  total: number
+  missing: number
+}>[] = [
   {
-    key: 'total',
-    header: 'Total',
-    width: 90,
-    render: (p) => <HonestValue value={p.total_count} />,
+    key: 'sources',
+    header: 'SIDINGS',
+    width: 160,
+    render: (r) => <HonestValue value={r.sources} />,
   },
-  { key: 'repo', header: 'Repo', width: 220, render: (p) => p.repo || 'no data' },
+  { key: 'open', header: 'OPEN', width: 120, render: (r) => <HonestValue value={r.open} /> },
+  { key: 'total', header: 'TOTAL', width: 120, render: (r) => <HonestValue value={r.total} /> },
   {
-    key: 'cmd',
-    header: 'Starter',
-    width: 260,
-    render: (p) => <CmdCopy command={starterCommand(p.slug)} />,
+    key: 'missing',
+    header: 'MISSING REPO',
+    width: 160,
+    render: (r) => <HonestValue value={r.missing} />,
   },
-]
-
-const TICKET_COLUMNS: DenseColumn<BoardRow>[] = [
-  { key: 'id', header: 'ID', width: 120, render: (r) => r.DisplayID || r.Ticket.id },
-  { key: 'title', header: 'Title', width: 360, render: ticketLink },
-  { key: 'project', header: 'Siding', width: 140, render: (r) => r.Ticket.project },
-  {
-    key: 'status',
-    header: 'Status',
-    width: 120,
-    render: (r) => <Badge tone={TONE[r.Ticket.status] ?? 'neutral'}>{r.Ticket.status}</Badge>,
-  },
-  { key: 'kind', header: 'Kind', width: 90, render: (r) => r.Ticket.kind },
 ]
 
 export interface SidingsContentProps {
-  view: SidingsView
+  view: SidingsWireView
+  /** Live status is shown by AppShell's station indicator; kept for the route's SSE contract. */
   live: LiveStatus
   filters: SidingsFilters
   onFiltersChange: (change: Partial<SidingsFilters>) => void
 }
 
-/** Presentational Sidings page: summary, upstream disclosure, controls, and dense tables. */
-export function SidingsContent({ view, live, filters, onFiltersChange }: SidingsContentProps) {
+const CLEAR_FILTERS: SidingsFilters = { q: '', source: '', status: '' }
+
+/** Presentational Sidings page: summary, upstream disclosure, controls, and the ticket queue. */
+export function SidingsContent({ view, filters, onFiltersChange }: SidingsContentProps) {
   // The server already applied q (ID, title, body, comments); render its rows as-is.
   const rows = view.Tickets ?? []
   const sources = view.Sources ?? []
   const missing = view.MissingRepoSidings ?? []
+  const gh = hostStatus(view)
+  const statuses = (view.Statuses ?? []).filter((s) => s !== 'open')
+  const filtered = Boolean(
+    filters.q || filters.source || (filters.status && filters.status !== 'open'),
+  )
+  const headline = filters.source ? `${filters.source} — Siding` : 'Sidings — Unadopted & External'
+
+  let upstreamSummary = 'GitHub upstream'
+  if (gh && gh.ready === false) upstreamSummary = 'GitHub Upstream is off'
+  else if (missing.length > 0) {
+    upstreamSummary = `Target GitHub repo needed for ${missing.length} siding(s)`
+  }
 
   return (
     <div className="ds-page" aria-label="Sidings">
       <header className="ds-page-head">
         <h1>Sidings</h1>
-        <span className="ds-live" data-live={live} role="status">
-          {live}
-        </span>
       </header>
 
-      <Band title="Summary">
-        {view.SummaryUnavailable ? (
-          <EmptyState title="no data">Siding summary could not be loaded.</EmptyState>
-        ) : (
-          <dl className="ds-summary">
-            <dt>Sidings</dt>
-            <dd>
-              <HonestValue value={view.Summary.source_count} />
-            </dd>
-            <dt>Open</dt>
-            <dd>
-              <HonestValue value={view.Summary.open_count} />
-            </dd>
-            <dt>Total</dt>
-            <dd>
-              <HonestValue value={view.Summary.total_count} />
-            </dd>
-          </dl>
-        )}
-      </Band>
+      <div className="sidings-paired">
+        <Band title="Summary">
+          {view.SummaryUnavailable ? (
+            <EmptyState title="no data">Siding summary could not be loaded.</EmptyState>
+          ) : (
+            <div className="ds-summary">
+              <DenseTable
+                columns={SUMMARY_COLUMNS}
+                rows={[
+                  {
+                    sources: view.Summary.source_count,
+                    open: view.Summary.open_count,
+                    total: view.Summary.total_count,
+                    missing: missing.length,
+                  },
+                ]}
+                rowKey={() => 'summary'}
+                caption="Siding summary"
+              />
+            </div>
+          )}
+        </Band>
 
-      <Disclosure summary="GitHub upstream">
-        <p>
-          Sidings file to GitHub through the host. Upstream filing is host-only; use the copyable
-          starter command below.
-        </p>
-        {view.FallbackIssueURL ? (
-          <a href={view.FallbackIssueURL} target="_blank" rel="noreferrer">
-            Open a fallback issue
-          </a>
-        ) : (
-          <span className="ds-absent">no data</span>
-        )}
-      </Disclosure>
-
-      {missing.length > 0 && (
-        <Notice tone="warn">
-          Missing a repo: {missing.map((m) => m.slug).join(', ')}. Replace OWNER/NAME with the
-          GitHub repo, then run:{' '}
-          {missing.map((m) => (
-            <CmdCopy key={m.slug} command={repoCommand(m.slug)} />
-          ))}
-        </Notice>
-      )}
+        <Disclosure summary={upstreamSummary}>
+          {gh && gh.ready === false && !gh.gh_installed && (
+            <>
+              <p>Install the GitHub CLI on this host:</p>
+              <CmdCopy command={gh.install_hint || 'brew install gh'} />
+            </>
+          )}
+          {gh && gh.ready === false && gh.gh_installed && !gh.gh_authenticated && (
+            <>
+              <p>Authenticate the GitHub CLI on this host:</p>
+              <CmdCopy command={gh.auth_hint || 'gh auth login'} />
+            </>
+          )}
+          {gh &&
+            gh.ready === false &&
+            gh.gh_installed &&
+            gh.gh_authenticated &&
+            !gh.upstream_enabled && (
+              <>
+                <p>Enable GitHub upstream filing on this host:</p>
+                <CmdCopy command="flapboard github enable" />
+              </>
+            )}
+          {missing.length > 0 && (
+            <>
+              <p>
+                Missing a repo: {missing.map((m) => m.slug).join(', ')}. Replace OWNER/NAME with the
+                GitHub repo, then run on this host:
+              </p>
+              {missing.map((m) => (
+                <CmdCopy key={m.slug} command={repoCommand(m.slug)} />
+              ))}
+            </>
+          )}
+          {view.ReadOnly && (
+            <p className="sidings-note">Read-only: upstream filing is host-only.</p>
+          )}
+          {view.FallbackIssueURL ? (
+            <a href={view.FallbackIssueURL} target="_blank" rel="noreferrer">
+              Open pre-filled issue in GitHub
+            </a>
+          ) : (
+            <span className="ds-absent">no data</span>
+          )}
+        </Disclosure>
+      </div>
 
       <form
-        className="ds-filter-bar"
+        className="ds-filter-bar sidings-filters"
         role="search"
         aria-label="Sidings filters"
         onSubmit={(e) => e.preventDefault()}
       >
+        <div className="sidings-status-segments" role="group" aria-label="Status">
+          <button
+            type="button"
+            className="ds-btn"
+            aria-pressed={filters.status === 'open'}
+            onClick={() => onFiltersChange({ status: 'open' })}
+          >
+            Open <span className="ds-num">{view.Summary.open_count}</span>
+          </button>
+          <button
+            type="button"
+            className="ds-btn"
+            aria-pressed={filters.status === ''}
+            onClick={() => onFiltersChange({ status: '' })}
+          >
+            All <span className="ds-num">{view.Summary.total_count}</span>
+          </button>
+          {statuses.map((s) => (
+            <button
+              key={s}
+              type="button"
+              className="ds-btn"
+              aria-pressed={filters.status === s}
+              onClick={() => onFiltersChange({ status: s })}
+            >
+              {s}
+            </button>
+          ))}
+        </div>
         <label>
           Search
           <input
@@ -179,55 +241,107 @@ export function SidingsContent({ view, live, filters, onFiltersChange }: Sidings
             ))}
           </select>
         </label>
-        <label>
-          Status
-          <select
-            name="status"
-            value={filters.status}
-            onChange={(e) => onFiltersChange({ status: e.target.value })}
-          >
-            <option value="">all statuses</option>
-            {(view.Statuses ?? []).map((s) => (
-              <option key={s} value={s}>
-                {s}
-              </option>
-            ))}
-          </select>
-        </label>
+        {(filters.q || filters.source || (filters.status && filters.status !== 'open')) && (
+          <button type="button" className="ds-btn" onClick={() => onFiltersChange(CLEAR_FILTERS)}>
+            Clear
+          </button>
+        )}
       </form>
 
-      <Band title="Sidings">
-        {sources.length === 0 ? (
+      <Band title="Sidings directory">
+        {view.SourcesUnavailable ? (
+          <EmptyState title="no data">The siding directory could not be loaded.</EmptyState>
+        ) : sources.length === 0 ? (
           <EmptyState title="No sidings yet">
             Filing the first ticket for a siding creates it, and it then appears here. Replace
             SIDING with the siding&apos;s slug, then run: <CmdCopy command={EMPTY_STATE_COMMAND} />
           </EmptyState>
         ) : (
-          <DenseTable
-            columns={SOURCE_COLUMNS}
-            rows={sources}
-            rowKey={(p) => p.slug}
-            caption="Sidings"
-          />
+          <Disclosure summary={`Sidings directory (${sources.length})`}>
+            <DenseTable
+              columns={sourceColumns(onFiltersChange)}
+              rows={sources}
+              rowKey={(p) => p.slug}
+              caption="Sidings"
+            />
+          </Disclosure>
         )}
       </Band>
 
-      <Band title="Siding tickets">
+      <Band title={headline}>
+        {view.CommentCountsUnavailable && (
+          <Notice tone="warn">Reply counts are unavailable; they are shown as no data.</Notice>
+        )}
+        <p className="sidings-count">{rows.length} matching</p>
         {rows.length === 0 ? (
-          <EmptyState title="No siding tickets match">
-            Clear the search or filters to see more.
-          </EmptyState>
+          filtered ? (
+            <EmptyState title="No siding tickets match">
+              Clear the search or filters to see more.
+            </EmptyState>
+          ) : (
+            <EmptyState title="No siding tickets yet">
+              File the first one from the host with the starter command in the directory above.
+            </EmptyState>
+          )
         ) : (
-          <DenseTable
-            columns={TICKET_COLUMNS}
-            rows={rows}
-            rowKey={(r) => r.Ticket.id}
-            caption="Siding tickets"
-          />
+          <>
+            <DispatchTable
+              caption="Siding tickets"
+              rows={rows}
+              showLine={!filters.source}
+              activeFilters={{ project: filters.source }}
+              onFilter={(f) => {
+                if (f.key === 'project') {
+                  onFiltersChange({ source: filters.source === f.value ? '' : f.value })
+                }
+              }}
+            />
+            <p className="sidings-legend">
+              STATE = status + kind + non-normal priority · replies · no data = metric unavailable
+              {filters.source ? ' · LINE hidden when filtered to one siding' : ''}
+            </p>
+          </>
         )}
       </Band>
     </div>
   )
+}
+
+/** Directory rows: each siding name filters the queue to that siding (keeps other params). */
+function sourceColumns(
+  onFiltersChange: (change: Partial<SidingsFilters>) => void,
+): DenseColumn<ProjectSummary>[] {
+  return [
+    {
+      key: 'slug',
+      header: 'Siding',
+      width: 160,
+      render: (p) => (
+        <button
+          type="button"
+          className="sidings-source-link"
+          onClick={() => onFiltersChange({ source: p.slug })}
+        >
+          {p.slug}
+        </button>
+      ),
+    },
+    { key: 'name', header: 'Name', width: 240, render: (p) => p.display_name || 'no data' },
+    { key: 'open', header: 'Open', width: 90, render: (p) => <HonestValue value={p.open_count} /> },
+    {
+      key: 'total',
+      header: 'Total',
+      width: 90,
+      render: (p) => <HonestValue value={p.total_count} />,
+    },
+    { key: 'repo', header: 'Repo', width: 220, render: (p) => p.repo || 'no data' },
+    {
+      key: 'cmd',
+      header: 'Starter',
+      width: 260,
+      render: (p) => <CmdCopy command={starterCommand(p.slug)} />,
+    },
+  ]
 }
 
 /** Route container for `/sidings` and `/external`: URL-synced filters, live over SSE. */
@@ -244,18 +358,25 @@ export default function SidingsPage() {
       fetchSidings({ q: filters.q, source: filters.source, status: filters.status }, signal),
     [serverKey],
   )
+  const wire = live.data as SidingsWireView | null | undefined
 
   function onFiltersChange(change: Partial<SidingsFilters>) {
     setParams((cur) => nextParams(cur, change as FilterParams), { replace: true })
   }
 
+  const station: StationIndicators = {
+    dev: wire?.DevMode,
+    readOnly: wire?.ReadOnly,
+    live: live.live,
+  }
+
   let body
-  if (live.data) {
+  if (wire) {
     body = (
       <>
         {live.error && <StaleBanner error={live.error} onRetry={live.reload} />}
         <SidingsContent
-          view={live.data}
+          view={wire}
           live={live.live}
           filters={filters}
           onFiltersChange={onFiltersChange}
@@ -275,5 +396,9 @@ export default function SidingsPage() {
       </div>
     )
   }
-  return <AppShell lines={NAV_LINES}>{body}</AppShell>
+  return (
+    <AppShell lines={NAV_LINES} sidebar={wire?.Sidebar} station={station}>
+      {body}
+    </AppShell>
+  )
 }

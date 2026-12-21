@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import SidingsPage, {
@@ -7,6 +7,7 @@ import SidingsPage, {
   SidingsContent,
   repoCommand,
   starterCommand,
+  type SidingsWireView,
 } from './SidingsPage'
 import { SIDINGS_VIEW, SIDINGS_VIEW_EMPTY, row, ticket } from './boardFixtures'
 
@@ -166,6 +167,7 @@ describe('SidingsPage', () => {
     )
     expect(screen.getByText(/Missing a repo: partner-api/)).toBeInTheDocument()
     expect(screen.getByText(repoCommand('partner-api'))).toBeInTheDocument()
+    expect(screen.getByText('Target GitHub repo needed for 1 siding(s)')).toBeInTheDocument()
     expect(repoCommand('partner-api')).toBe(
       'flapboard projects update partner-api --repo OWNER/NAME',
     )
@@ -177,5 +179,180 @@ describe('SidingsPage', () => {
     expect(container.querySelector('.ds-shell[data-theme]')).not.toBeNull()
     const link = screen.getByRole('link', { name: 'Upstream fails on Node 24' })
     expect(link).toHaveAttribute('href', `/tickets/${SIDINGS_VIEW.Tickets?.[0].DisplayID}`)
+  })
+
+  it('renders DispatchTable with LINE for the unfiltered queue and hides it when scoped', async () => {
+    const { unmount } = renderAt('/sidings')
+    await screen.findByText('Upstream fails on Node 24')
+    const headers = within(screen.getByRole('table', { name: 'Siding tickets' }))
+      .getAllByRole('columnheader')
+      .map((th) => th.textContent)
+    expect(headers).toEqual(['ID', 'LINE', 'STATE', 'DISPATCH', 'UPDATED', 'REPORTER'])
+    unmount()
+
+    renderAt('/sidings?source=partner-api')
+    await screen.findByText('Webhook retry window too short')
+    const scoped = within(screen.getByRole('table', { name: 'Siding tickets' }))
+      .getAllByRole('columnheader')
+      .map((th) => th.textContent)
+    expect(scoped).toEqual(['ID', 'STATE', 'DISPATCH', 'UPDATED', 'REPORTER'])
+  })
+
+  it('clicking a LINE chip toggles the siding filter while keeping q and status', async () => {
+    renderAt('/sidings?q=node&status=triaged')
+    await screen.findByText('Upstream fails on Node 24')
+    fetchMock.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: 'Filter project: vendor-kit' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    const url = new URL(fetchMock.mock.calls.at(-1)?.[0] as string, 'http://x')
+    expect(url.searchParams.get('source')).toBe('vendor-kit')
+    expect(url.searchParams.get('q')).toBe('node')
+    expect(url.searchParams.get('status')).toBe('triaged')
+  })
+
+  it('segmented status filters show counts and own the status param', async () => {
+    renderAt('/sidings')
+    await screen.findByText('Upstream fails on Node 24')
+    const open = screen.getByRole('button', { name: /^Open/ })
+    const all = screen.getByRole('button', { name: /^All/ })
+    expect(all).toHaveAttribute('aria-pressed', 'true')
+    expect(open).toHaveAttribute('aria-pressed', 'false')
+    expect(open).toHaveTextContent('2')
+    expect(all).toHaveTextContent('6')
+    fetchMock.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: 'resolved' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/v1/ui/sidings?status=resolved')
+  })
+
+  it('Clear appears for active filters and resets them', async () => {
+    renderAt('/sidings?q=node&source=vendor-kit')
+    await screen.findByText('Upstream fails on Node 24')
+    fetchMock.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/v1/ui/sidings')
+  })
+
+  it('keeps the source directory collapsed and reports unavailable sources honestly', () => {
+    const { container, rerender } = render(
+      <MemoryRouter>
+        <SidingsContent
+          view={SIDINGS_VIEW}
+          live="LIVE"
+          filters={{ q: '', source: '', status: '' }}
+          onFiltersChange={() => {}}
+        />
+      </MemoryRouter>,
+    )
+    const dir = screen.getByText('Sidings directory (2)').closest('details')
+    expect(dir).not.toHaveAttribute('open')
+    expect(container).toContainElement(dir as HTMLElement)
+
+    rerender(
+      <MemoryRouter>
+        <SidingsContent
+          view={{ ...SIDINGS_VIEW, SourcesUnavailable: true }}
+          live="LIVE"
+          filters={{ q: '', source: '', status: '' }}
+          onFiltersChange={() => {}}
+        />
+      </MemoryRouter>,
+    )
+    expect(screen.getByText('The siding directory could not be loaded.')).toBeInTheDocument()
+    expect(screen.queryByText('Sidings directory (2)')).not.toBeInTheDocument()
+  })
+
+  it('keeps the zero-sidings onboarding visible without a collapsed disclosure', () => {
+    render(
+      <MemoryRouter>
+        <SidingsContent
+          view={SIDINGS_VIEW_EMPTY}
+          live="LIVE"
+          filters={{ q: '', source: '', status: '' }}
+          onFiltersChange={() => {}}
+        />
+      </MemoryRouter>,
+    )
+    expect(screen.getByText('No sidings yet')).toBeVisible()
+    expect(screen.getByText(EMPTY_STATE_COMMAND)).toBeVisible()
+  })
+
+  it('shows summary no data and the comment-count notice honestly', () => {
+    render(
+      <MemoryRouter>
+        <SidingsContent
+          view={
+            {
+              ...SIDINGS_VIEW,
+              SummaryUnavailable: true,
+              CommentCountsUnavailable: true,
+            } as SidingsWireView
+          }
+          live="LIVE"
+          filters={{ q: '', source: '', status: '' }}
+          onFiltersChange={() => {}}
+        />
+      </MemoryRouter>,
+    )
+    expect(screen.getByText('Siding summary could not be loaded.')).toBeInTheDocument()
+    expect(screen.getByText(/Reply counts are unavailable/)).toBeInTheDocument()
+  })
+
+  describe('GitHub upstream disclosure', () => {
+    const filters = { q: '', source: '', status: '' }
+    function upstream(view: SidingsWireView) {
+      render(
+        <MemoryRouter>
+          <SidingsContent view={view} live="LIVE" filters={filters} onFiltersChange={() => {}} />
+        </MemoryRouter>,
+      )
+      const summaries = Array.from(document.querySelectorAll('details.ds-disclosure > summary'))
+      const found = summaries.find((el) => /GitHub/i.test(el.textContent ?? ''))
+      return found?.closest('details') as HTMLDetailsElement
+    }
+
+    it('starts collapsed and shows the fallback link once expanded in the ready and read-only state', () => {
+      const details = upstream({
+        ...SIDINGS_VIEW,
+        MissingRepoSidings: [],
+        ReadOnly: true,
+        GitHubStatus: {
+          gh_installed: true,
+          gh_authenticated: true,
+          upstream_enabled: true,
+          ready: true,
+          read_only: true,
+        },
+      } as SidingsWireView)
+      expect(details).not.toHaveAttribute('open')
+      const link = within(details).getByRole('link', { name: 'Open pre-filled issue in GitHub' })
+      expect(link).toHaveAttribute('href', SIDINGS_VIEW.FallbackIssueURL)
+      expect(
+        within(details).getByText(/Read-only: upstream filing is host-only/),
+      ).toBeInTheDocument()
+    })
+
+    it('shows host CLI rungs when upstream is not enabled and when a repo is missing', () => {
+      const details = upstream({
+        ...SIDINGS_VIEW,
+        GitHubStatus: {
+          gh_installed: true,
+          gh_authenticated: true,
+          upstream_enabled: false,
+          ready: false,
+          read_only: true,
+        },
+      } as SidingsWireView)
+      expect(screen.getByText('GitHub Upstream is off')).toBeInTheDocument()
+      expect(within(details).getByText('flapboard github enable')).toBeInTheDocument()
+      expect(within(details).getByText(repoCommand('partner-api'))).toBeInTheDocument()
+    })
+
+    it('shows an honest no data when there is no fallback URL', () => {
+      const details = upstream({ ...SIDINGS_VIEW, FallbackIssueURL: '' } as SidingsWireView)
+      expect(within(details).getByText('no data')).toBeInTheDocument()
+      expect(within(details).queryByRole('link')).not.toBeInTheDocument()
+    })
   })
 })

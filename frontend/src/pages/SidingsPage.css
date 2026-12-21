@@ -1,0 +1,46 @@
+/* Sidings parity: a compact summary + upstream pair, a status segment control, and the dispatch
+   queue. Tokens come from the design system; no raw colors here. */
+.sidings-paired {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: var(--s-3);
+  align-items: start;
+}
+
+.sidings-note {
+  color: var(--muted);
+}
+
+.sidings-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--s-2);
+}
+
+.sidings-status-segments {
+  display: inline-flex;
+  gap: 0;
+}
+
+.sidings-source-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.sidings-count,
+.sidings-legend {
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+@media (max-width: 900px) {
+  .sidings-paired {
+    grid-template-columns: 1fr;
+  }
+}
