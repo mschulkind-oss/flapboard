@@ -38,6 +38,8 @@ export function parseArgs(argv) {
     outJson: "",
     baseline: "",
     failOnRegression: false,
+    geometryGates: false,
+    fixture: "demo",
     screenshotsDir: "",
     themes: ["dark", "light"],
     viewports: DEFAULT_VIEWPORTS,
@@ -50,6 +52,8 @@ export function parseArgs(argv) {
     else if (a === "--out-json") opts.outJson = argv[++i];
     else if (a === "--baseline") opts.baseline = argv[++i];
     else if (a === "--fail-on-regression") opts.failOnRegression = true;
+    else if (a === "--geometry-gates") opts.geometryGates = true;
+    else if (a === "--fixture") opts.fixture = argv[++i];
     else if (a === "--screenshots-dir") opts.screenshotsDir = argv[++i];
     else if (a === "--themes") opts.themes = argv[++i].split(",").filter(Boolean);
     else if (a === "--viewports") {
@@ -80,6 +84,10 @@ Options:
   opts.baseUrl = opts.baseUrl.replace(/\/+$/, "");
   if (opts.failOnRegression && !opts.baseline) {
     console.error("error: --fail-on-regression requires --baseline");
+    process.exit(2);
+  }
+  if (!["demo", "stress"].includes(opts.fixture)) {
+    console.error(`error: --fixture must be demo or stress, got ${opts.fixture}`);
     process.exit(2);
   }
   if (!opts.chromium) {
@@ -263,6 +271,26 @@ export function compareToBaseline(row, baseRow) {
     if (g.dir === "min" && v < b) reasons.push(`${g.key} ${v} < baseline ${b}`);
     if (g.dir === "max" && v > b) reasons.push(`${g.key} ${v} > baseline ${b}`);
   }
+  if (baseHasRows) {
+    const bf = baseRow.distinct_facts_above_fold;
+    if (typeof bf === "number") {
+      const floor = Math.floor(bf * 0.85);
+      if (typeof row.distinct_facts_above_fold !== "number" || row.distinct_facts_above_fold < floor) {
+        reasons.push(`distinct_facts_above_fold ${row.distinct_facts_above_fold} < floor(0.85 x baseline ${bf}) = ${floor}`);
+      }
+    }
+    const route = row.route ?? baseRow.route;
+    const desktop = DESKTOP_BUDGET_VIEWPORTS[row.viewport_name ?? baseRow.viewport_name] !== undefined;
+    if (desktop && DENSE_ROUTE_KEYS.includes(route)) {
+      if (typeof row.table_cols !== "number" || row.table_cols < 5) reasons.push(`table_cols ${row.table_cols} < 5`);
+      const bt = baseRow.title_col_width_pct;
+      if (typeof bt === "number") {
+        if (typeof row.title_col_width_pct !== "number" || row.title_col_width_pct < bt - 2.0) {
+          reasons.push(`title_col_width_pct ${row.title_col_width_pct} < baseline ${bt} - 2.0`);
+        }
+      }
+    }
+  }
   return reasons;
 }
 
@@ -271,7 +299,7 @@ export function compareToBaseline(row, baseRow) {
 // `passed` counts combinations that meet all of that, never a subtraction, so an
 // empty or short run cannot read as nearly complete. Missing and duplicated
 // combinations are named individually.
-export function summarize({ results, routes, viewports, themes, baselineRows = null, failOnRegression = false }) {
+export function summarize({ results, routes, viewports, themes, baselineRows = null, failOnRegression = false, geometryGates = false, fixture = "demo" }) {
   const idOf = (route, viewport, theme) => `${route} ${viewport} ${theme}`;
   const expected = [];
   for (const r of routes) for (const v of viewports) for (const t of themes) expected.push(idOf(r.key, v.name, t));
@@ -293,6 +321,9 @@ export function summarize({ results, routes, viewports, themes, baselineRows = n
     }
     if (r.theme_mismatch) fail(id, `theme mismatch: wanted ${r.requested_theme}, page has ${r.theme}`);
     if (r.overflow_px > 0) fail(id, `overflow ${r.overflow_px}px${r.overflow_culprit ? ` (culprit ${r.overflow_culprit})` : ""}`);
+    if (geometryGates) {
+      for (const reason of evaluateGeometryGates(r, { fixture })) fail(id, `geometry: ${reason}`);
+    }
     if (failOnRegression && baselineRows) {
       const b = baselineRows.get(`${r.route}|${r.viewport_name}|${r.requested_theme}`);
       if (b) {
@@ -422,8 +453,9 @@ const READY_DOM_EXPR = `(() => ({
   hasThemeEl: !!document.querySelector("[data-theme]"),
 }))()`;
 
-// Probe the rendered page. Runs only after the readiness gate has passed.
-const PROBE_EXPR = `(() => {
+// Runs inside the page: serialized with Function.prototype.toString and invoked with one
+// ROUTE_SURFACE_SELECTORS entry. Measures that route's principal work surface only.
+function pageProbe(sel) {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const isVisible = (el) => {
@@ -440,39 +472,57 @@ const PROBE_EXPR = `(() => {
     return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
   };
   const round1 = (n) => Math.round(n * 10) / 10;
+  const r0 = (n) => Math.round(n);
 
   const themeEl = document.querySelector("[data-theme]");
   const theme = themeEl ? themeEl.getAttribute("data-theme") : "unknown";
 
-  let primaryRows = [...document.querySelectorAll(".dense-table tbody tr")].filter(isVisible);
-  if (primaryRows.length === 0) {
-    primaryRows = [...document.querySelectorAll(".comment-thread .comment")].filter(isVisible);
+  // The tables that carry the principal work surface (none for ticket and outbox).
+  let tables = [];
+  if (sel.tableAriaLabel) {
+    tables = [...document.querySelectorAll("table.ds-dispatch")].filter((t) => t.getAttribute("aria-label") === sel.tableAriaLabel);
+  } else if (sel.captionExact || sel.captionPrefix) {
+    tables = [...document.querySelectorAll("table.dense-table")].filter((t) => {
+      const cap = t.querySelector(":scope > caption");
+      const txt = cap ? (cap.textContent || "").trim() : "";
+      if ((sel.captionExact || []).includes(txt)) return true;
+      return (sel.captionPrefix || []).some((p) => txt.startsWith(p));
+    });
   }
-  const primaryTable = primaryRows.length ? primaryRows[0].closest("table") : null;
-  const aboveFoldRows = primaryRows.filter((r) => {
+  // Rows are the matched table's own direct body rows, never nested response tables.
+  const rowsAll = tables.length
+    ? tables.flatMap((t) => [...t.querySelectorAll(sel.rowSelector)])
+    : [...document.querySelectorAll(sel.rowSelector)];
+  const rows = rowsAll.filter(isVisible);
+  const primaryTable = tables.length ? tables[0] : null;
+  const firstRow = rows[0] || null;
+
+  const aboveFoldRows = rows.filter((r) => {
     const rect = r.getBoundingClientRect();
     return rect.top >= 0 && rect.bottom <= vh;
   });
-  const rowHeights = primaryRows.map((r) => r.getBoundingClientRect().height);
-  const firstRowY = primaryRows.length ? Math.round(primaryRows[0].getBoundingClientRect().top) : null;
+  const rowHeights = rows.map((r) => r.getBoundingClientRect().height);
+  const firstRowY = firstRow ? r0(firstRow.getBoundingClientRect().top) : null;
 
-  let tableCols = null;
-  let titleColWidthPct = null;
-  let titleColIndex = -1;
-  if (primaryTable) {
-    const cols = [...primaryTable.querySelectorAll("col")];
-    tableCols = cols.length || primaryTable.rows[0]?.cells.length || null;
-    const titleCol = cols.findIndex((c) => c.dataset.col === "title");
-    titleColIndex = titleCol;
-    const tableW = primaryTable.getBoundingClientRect().width || 1;
-    if (titleCol >= 0) {
-      const w = cols[titleCol].getBoundingClientRect().width || 0;
-      titleColWidthPct = round1((w / tableW) * 100);
+  // Column geometry comes from the matched table; the track cell is the title column in the first row.
+  const cols = primaryTable ? [...primaryTable.querySelectorAll("col")].filter((c) => c.closest("table") === primaryTable) : [];
+  const tableCols = primaryTable ? cols.length || primaryTable.rows[0]?.cells.length || null : null;
+  let trackCell = null;
+  if (firstRow) {
+    if (sel.trackCellSelector) {
+      trackCell = firstRow.querySelector(sel.trackCellSelector);
+    } else if (sel.trackCol) {
+      const idx = cols.findIndex((c) => c.dataset.col === sel.trackCol);
+      trackCell = idx >= 0 ? firstRow.cells[idx] || null : null;
     }
   }
-  const titleCells = primaryRows
-    .map((r) => (titleColIndex >= 0 ? r.cells[titleColIndex] || null : r.querySelector("td.title-cell")))
-    .filter(Boolean);
+  const tableW = primaryTable ? primaryTable.getBoundingClientRect().width || 1 : 1;
+  const titleColWidthPct = trackCell && primaryTable ? round1((trackCell.getBoundingClientRect().width / tableW) * 100) : null;
+  const titleCellWidthPx = trackCell ? round1(trackCell.getBoundingClientRect().width) : null;
+
+  const titleCells = rows.map((r) => r.querySelector(sel.titleSelector)).filter(Boolean);
+  const titleEl = titleCells[0] || document.querySelector(sel.titleSelector);
+  const titleFontSizePx = titleEl ? round1(parseFloat(getComputedStyle(titleEl).fontSize)) : null;
   const titleLens = titleCells.map((c) => (c.textContent || "").trim().length);
   const avgTitleChars = titleLens.length ? round1(titleLens.reduce((s, n) => s + n, 0) / titleLens.length) : null;
   let wrapped = 0;
@@ -502,8 +552,10 @@ const PROBE_EXPR = `(() => {
   // Main gutter: main's box against its parent minus the sidebar, less main's own padding.
   const main = document.querySelector("main.ds-main, main.ds-page, main");
   let mainGutterPct = 0;
+  let mainTopY = null;
   if (main && isVisible(main)) {
     const mr = main.getBoundingClientRect();
+    mainTopY = r0(mr.top);
     const parent = main.parentElement;
     const pr = parent ? parent.getBoundingClientRect() : { left: 0, right: vw, width: vw };
     const sbW = sidebar && isVisible(sidebar) && sidebar.getBoundingClientRect().left < mr.left ? sidebar.getBoundingClientRect().width : 0;
@@ -512,7 +564,39 @@ const PROBE_EXPR = `(() => {
     const innerW = mr.width - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
     mainGutterPct = round1(Math.max(0, ((availW - innerW) / availW) * 100));
   }
-  const mainText = main ? (main.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 200) : "";
+  const mainText = main ? (main.textContent || "").replace(/\s+/g, " ").trim().slice(0, 200) : "";
+
+  // Visible topbar, filter, and segment controls (brand link excluded), plus the mobile nav toggle.
+  const controls = [
+    ...document.querySelectorAll(".ds-topbar button, .ds-topbar a, .ds-filter-bar button, .ds-filter-bar input, .ds-filter-bar select, .ds-filter-chips button, .ds-segment button, .ds-segment a"),
+  ].filter((el) => isVisible(el) && !el.closest(".ds-topbar-brand"));
+  const minControlHeightPx = controls.length ? round1(Math.min(...controls.map((el) => el.getBoundingClientRect().height))) : null;
+  const navToggle = document.querySelector(".ds-nav-toggle");
+  const navToggleHeightPx = isVisible(navToggle) ? round1(navToggle.getBoundingClientRect().height) : null;
+
+  // Paired instruments: the two leading visible children sit side by side and top-aligned.
+  const pairEl = sel.pairSelector ? document.querySelector(sel.pairSelector) : null;
+  let instrumentsPaired = null;
+  let instrumentsHeightPx = null;
+  if (pairEl) {
+    instrumentsHeightPx = round1(pairEl.getBoundingClientRect().height);
+    const kids = [...pairEl.children].filter(isVisible);
+    if (kids.length >= 2) {
+      const a = kids[0].getBoundingClientRect();
+      const b = kids[1].getBoundingClientRect();
+      instrumentsPaired = b.left > a.left && Math.abs(b.top - a.top) <= 24;
+    } else {
+      instrumentsPaired = false;
+    }
+  }
+
+  const depEl = document.querySelector('[data-testid="dependency-graph"]');
+  let depGraphRect = null;
+  if (isVisible(depEl)) {
+    const r = depEl.getBoundingClientRect();
+    depGraphRect = { top: r0(r.top), bottom: r0(r.bottom), width: r0(r.width) };
+  }
+  const primaryRegionVisible = isVisible(document.querySelector(sel.primarySelector));
 
   let visibleTextCharsAboveFold = 0;
   let totalVisibleCells = 0;
@@ -533,7 +617,7 @@ const PROBE_EXPR = `(() => {
   const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {
-    const txt = (node.nodeValue || "").replace(/\\s+/g, " ").trim();
+    const txt = (node.nodeValue || "").replace(/\s+/g, " ").trim();
     if (!txt) continue;
     const parent = node.parentElement;
     if (!parent || !isVisible(parent)) continue;
@@ -560,7 +644,7 @@ const PROBE_EXPR = `(() => {
       if (clipped) continue;
       if (r.right > worst) {
         worst = r.right;
-        overflowCulprit = \`\${el.tagName.toLowerCase()}\${el.id ? "#" + el.id : ""}.\${[...el.classList].join(".")}\`;
+        overflowCulprit = `${el.tagName.toLowerCase()}${el.id ? "#" + el.id : ""}.${[...el.classList].join(".")}`;
       }
     }
   }
@@ -574,14 +658,23 @@ const PROBE_EXPR = `(() => {
     overflow_px: overflowPx,
     overflow_culprit: overflowCulprit,
     main_gutter_pct: mainGutterPct,
-    main_text: primaryRows.length === 0 ? mainText : undefined,
+    main_text: rows.length === 0 ? mainText : undefined,
+    main_top_y: mainTopY,
     chrome_area_pct: chromeAreaPct,
     first_row_y: firstRowY,
     visible_rows_above_fold: aboveFoldRows.length,
-    total_primary_rows: primaryRows.length,
+    total_primary_rows: rows.length,
     median_row_height_px: round1(median(rowHeights)),
     table_cols: tableCols,
     title_col_width_pct: titleColWidthPct,
+    title_cell_width_px: titleCellWidthPx,
+    title_font_size_px: titleFontSizePx,
+    min_control_height_px: minControlHeightPx,
+    nav_toggle_height_px: navToggleHeightPx,
+    instruments_paired: instrumentsPaired,
+    instruments_height_px: instrumentsHeightPx,
+    dep_graph_rect: depGraphRect,
+    primary_region_visible: primaryRegionVisible,
     avg_title_chars: avgTitleChars,
     pct_titles_wrapped_or_clipped: pctTitlesWrappedOrClipped,
     visible_text_chars_above_fold: visibleTextCharsAboveFold,
@@ -591,7 +684,78 @@ const PROBE_EXPR = `(() => {
     sidebar_total_lines: sidebarTotalLines,
     sidebar_avg_row_height_px: sidebarAvgRowHeightPx,
   };
-})()`;
+}
+
+// The page expression for one route: the probe function applied to that route's explicit selectors.
+export function probeExpression(routeKey) {
+  if (!Object.prototype.hasOwnProperty.call(ROUTE_SURFACE_SELECTORS, routeKey)) {
+    throw new Error(`no principal-work-surface selector for route ${routeKey}`);
+  }
+  return `(${pageProbe.toString()})(${JSON.stringify(ROUTE_SURFACE_SELECTORS[routeKey])})`;
+}
+
+// Explicit principal-work-surface selectors per route (design §11.3, PR-15). Rows are the
+// matched table's own direct body rows, never nested response tables.
+export const ROUTE_SURFACE_SELECTORS = {
+  board: { tableAriaLabel: "Dispatch tickets", rowSelector: ":scope > tbody > tr", trackCellSelector: "td.ds-dp-dispatch", titleSelector: ".ds-dp-title", pairSelector: ".ds-instruments", primarySelector: ".ds-instruments" },
+  ticket: { rowSelector: ".comment-thread .comment", titleSelector: "h1#ticket-title", primarySelector: 'article[data-testid="ticket-detail"]' },
+  sidings: { tableAriaLabel: "Siding tickets", rowSelector: ":scope > tbody > tr", trackCellSelector: "td.ds-dp-dispatch", titleSelector: ".ds-dp-title", pairSelector: ".sidings-paired", primarySelector: ".sidings-paired" },
+  surveys: { captionExact: ["Fleet surveys"], rowSelector: ":scope > tbody > tr", trackCol: "survey", titleSelector: "td:nth-child(4) h3 a", primarySelector: 'nav[aria-label="Survey status"]' },
+  outbox: { rowSelector: "li.outbox-row", titleSelector: ".outbox-row-target", primarySelector: ".outbox-pair, .outbox-safety-strip" },
+  roadmap: { captionPrefix: ["Roadmap entries for ", "Registered docs for "], rowSelector: ":scope > tbody > tr", trackCol: "title", titleSelector: "td:first-child", primarySelector: "dl.roadmap-strip" },
+  feedback: { captionExact: ["Delivery status"], rowSelector: ":scope > tbody > tr", trackCol: "item", titleSelector: "td:first-child", pairSelector: ".feedback-pair", primarySelector: "form.feedback-form" },
+};
+
+export const DESKTOP_BUDGET_VIEWPORTS = { "1280x800": { minTitlePct: 35 }, "1440x900": { minTitlePct: 42 }, "1920x1080": { minTitlePct: 50 } };
+export const MOBILE_VIEWPORT = "390x844";
+const DENSE_ROUTE_KEYS = ["board", "sidings"];
+
+// Pure: numeric §11.3 geometry and readability budgets for one measured row.
+// `fixture` selects the stress-only above-the-fold rules. Returns failure reasons (empty = pass).
+export function evaluateGeometryGates(row, { fixture = "demo" } = {}) {
+  const reasons = [];
+  const vp = row.viewport_name;
+  const need = (cond, msg) => {
+    if (!cond) reasons.push(msg);
+  };
+  need(row.primary_region_visible === true, "primary region not visible");
+  if (row.route === "board" && DESKTOP_BUDGET_VIEWPORTS[vp]) {
+    need(typeof row.first_row_y === "number" && row.first_row_y <= 540, `board first_row_y ${row.first_row_y} > 540`);
+  }
+  if (DESKTOP_BUDGET_VIEWPORTS[vp] && DENSE_ROUTE_KEYS.includes(row.route)) {
+    const min = DESKTOP_BUDGET_VIEWPORTS[vp].minTitlePct;
+    need(typeof row.title_col_width_pct === "number" && row.title_col_width_pct >= min, `${row.route} title_col_width_pct ${row.title_col_width_pct} < ${min}`);
+  }
+  const widthOf = (vpName) => Number(String(vpName).split("x")[0]);
+  if (widthOf(vp) >= 1280) {
+    if (row.route === "board" || row.route === "sidings" || row.route === "feedback") {
+      need(row.instruments_paired === true, `${row.route} instruments_paired ${row.instruments_paired} (not paired)`);
+    }
+    if (row.route === "board") need(row.instruments_height_px == null || row.instruments_height_px <= 320, `board instruments_height_px ${row.instruments_height_px} > 320`);
+  }
+  if (fixture === "stress" && vp === "1280x800") {
+    const minRows = { board: 3, outbox: 3, sidings: 1, surveys: 1, roadmap: 1 };
+    if (minRows[row.route] !== undefined) {
+      need((row.visible_rows_above_fold ?? 0) >= minRows[row.route], `${row.route} visible_rows_above_fold ${row.visible_rows_above_fold} < ${minRows[row.route]}`);
+    }
+  }
+  if (row.route === "ticket" && vp === "1280x800" && row.dep_graph_rect) {
+    const d = row.dep_graph_rect;
+    need(d.top >= 0 && d.top < 800 && d.width >= 400, `ticket dep_graph_rect ${JSON.stringify(d)} outside [0,800) top or width < 400`);
+  }
+  if (vp === MOBILE_VIEWPORT) {
+    need((row.overflow_px ?? 0) === 0, `mobile overflow ${row.overflow_px}px`);
+    need(row.main_top_y == null || row.main_top_y <= 120, `mobile main_top_y ${row.main_top_y} > 120`);
+    if (DENSE_ROUTE_KEYS.includes(row.route)) {
+      need(typeof row.title_cell_width_px === "number" && row.title_cell_width_px >= 240, `mobile ${row.route} title_cell_width_px ${row.title_cell_width_px} < 240`);
+      need(typeof row.title_font_size_px === "number" && row.title_font_size_px >= 12, `mobile ${row.route} title_font_size_px ${row.title_font_size_px} < 12`);
+      need(typeof row.first_row_y === "number" && row.first_row_y <= 1200, `mobile ${row.route} first_row_y ${row.first_row_y} > 1200`);
+    }
+    need(row.min_control_height_px == null || row.min_control_height_px >= 28, `mobile min_control_height_px ${row.min_control_height_px} < 28`);
+    need(row.nav_toggle_height_px == null || row.nav_toggle_height_px >= 32, `mobile nav_toggle_height_px ${row.nav_toggle_height_px} < 32`);
+  }
+  return reasons;
+}
 
 const REDACTED_HEADERS = (h) => Object.fromEntries(Object.entries(h || {}).map(([k, v]) => [k, REDACT.has(k.toLowerCase()) ? "<redacted>" : v]));
 
@@ -786,7 +950,7 @@ async function main() {
               results.push({ ...row, error: `${route.key} ${vp.name} ${theme}: ${ready.reason}` });
               continue;
             }
-            const evalRes = await withDeadline(pageClient.send("Runtime.evaluate", { expression: PROBE_EXPR, returnByValue: true }), READY_TIMEOUT_MS, "page probe");
+            const evalRes = await withDeadline(pageClient.send("Runtime.evaluate", { expression: probeExpression(route.key), returnByValue: true }), READY_TIMEOUT_MS, "page probe");
             const m = evalRes.result.value;
             // A /v1/ui/ request that started, failed or finished during the probe means the page changed
             // under the measurement, so the measurement is discarded.
@@ -829,6 +993,7 @@ async function main() {
   const report = {
     generated_at: new Date().toISOString(),
     base_url: opts.baseUrl,
+    fixture: opts.fixture,
     routes: routes.map((r) => r.path),
     measurements: results,
   };
@@ -837,7 +1002,7 @@ async function main() {
     fs.writeFileSync(opts.outJson, JSON.stringify(report, null, 2) + "\n");
   }
 
-  const summary = summarize({ results, routes, viewports: opts.viewports, themes: opts.themes, baselineRows, failOnRegression: opts.failOnRegression });
+  const summary = summarize({ results, routes, viewports: opts.viewports, themes: opts.themes, baselineRows, failOnRegression: opts.failOnRegression, geometryGates: opts.geometryGates || opts.failOnRegression, fixture: opts.fixture });
 
   const firstTheme = opts.themes[0];
   const shown = results.filter((r) => r.requested_theme === firstTheme && !r.error);

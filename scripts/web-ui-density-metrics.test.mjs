@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildRoutes, pickTicketPath, discoverRoutes, createReadinessTracker, compareToBaseline, summarize, ROUTE_KEYS, withDeadline, waitReady, formatProbeError } from "./web-ui-density-metrics.mjs";
+import { buildRoutes, pickTicketPath, discoverRoutes, createReadinessTracker, compareToBaseline, summarize, ROUTE_KEYS, withDeadline, waitReady, formatProbeError, ROUTE_SURFACE_SELECTORS, probeExpression, evaluateGeometryGates } from "./web-ui-density-metrics.mjs";
 
 const board = (ids) => ({ Tickets: ids.map((id) => ({ DisplayID: id })) });
 
@@ -394,4 +394,129 @@ test("formatProbeError attaches pending /v1/ui/ request diagnostics when the pro
   assert.match(msg, /page probe did not answer within 10000ms/);
   assert.match(msg, /pending:/);
   assert.match(msg, /http:\/\/127\.0\.0\.1:1\/v1\/ui\/board/);
+});
+
+// ---- §11.3 principal-work-surface selectors ----
+
+test("every route has an explicit principal-work-surface selector", () => {
+  assert.deepEqual(Object.keys(ROUTE_SURFACE_SELECTORS).sort(), [...ROUTE_KEYS].sort());
+  for (const key of ROUTE_KEYS) assert.ok(ROUTE_SURFACE_SELECTORS[key].rowSelector, `${key} has rowSelector`);
+});
+
+test("board and sidings match only the named ds-dispatch table, by direct tbody rows", () => {
+  assert.equal(ROUTE_SURFACE_SELECTORS.board.tableAriaLabel, "Dispatch tickets");
+  assert.equal(ROUTE_SURFACE_SELECTORS.sidings.tableAriaLabel, "Siding tickets");
+  for (const key of ["board", "sidings"]) assert.equal(ROUTE_SURFACE_SELECTORS[key].rowSelector, ":scope > tbody > tr");
+});
+
+test("DenseTable routes match tables by direct caption text, not a generic tbody tr", () => {
+  assert.deepEqual(ROUTE_SURFACE_SELECTORS.surveys.captionExact, ["Fleet surveys"]);
+  assert.deepEqual(ROUTE_SURFACE_SELECTORS.feedback.captionExact, ["Delivery status"]);
+  assert.deepEqual(ROUTE_SURFACE_SELECTORS.roadmap.captionPrefix, ["Roadmap entries for ", "Registered docs for "]);
+});
+
+test("outbox counts li.outbox-row, ticket counts .comment-thread .comment", () => {
+  assert.equal(ROUTE_SURFACE_SELECTORS.outbox.rowSelector, "li.outbox-row");
+  assert.equal(ROUTE_SURFACE_SELECTORS.ticket.rowSelector, ".comment-thread .comment");
+});
+
+test("no generic .dense-table tbody tr lookup remains in the probe", () => {
+  for (const key of ROUTE_KEYS) assert.ok(!ROUTE_SURFACE_SELECTORS[key].rowSelector.includes("tbody tr") || ROUTE_SURFACE_SELECTORS[key].rowSelector.startsWith(":scope > tbody > tr"));
+});
+
+test("probeExpression rejects an unknown route and embeds the route's selectors", () => {
+  assert.throws(() => probeExpression("nope"), /no principal-work-surface selector/);
+  assert.ok(probeExpression("outbox").includes("li.outbox-row"));
+});
+
+// ---- §11.3 numeric geometry budgets ----
+
+const at = (route, vp, extra = {}) => ({ route, viewport_name: vp, primary_region_visible: true, overflow_px: 0, ...extra });
+
+test("board first_row_y budget: 540 passes, 541 fails (desktop)", () => {
+  assert.deepEqual(evaluateGeometryGates(at("board", "1280x800", { first_row_y: 540, instruments_paired: true, instruments_height_px: 320, title_col_width_pct: 40, visible_rows_above_fold: 3 })).filter((r) => r.includes("first_row_y")), []);
+  assert.ok(evaluateGeometryGates(at("board", "1280x800", { first_row_y: 541 })).some((r) => r.includes("first_row_y 541 > 540")));
+});
+
+test("title column share budget boundaries per viewport", () => {
+  const ok = (vp, pct) => evaluateGeometryGates(at("sidings", vp, { title_col_width_pct: pct, instruments_paired: true })).filter((r) => r.includes("title_col_width_pct"));
+  assert.deepEqual(ok("1280x800", 35), []);
+  assert.equal(ok("1280x800", 34.9).length, 1);
+  assert.deepEqual(ok("1440x900", 42), []);
+  assert.equal(ok("1440x900", 41.9).length, 1);
+  assert.deepEqual(ok("1920x1080", 50), []);
+  assert.equal(ok("1920x1080", 49.9).length, 1);
+});
+
+test("paired instruments must be paired at >=1280px and board instruments <= 320px", () => {
+  assert.ok(evaluateGeometryGates(at("feedback", "1280x800", { instruments_paired: false })).some((r) => r.includes("instruments_paired")));
+  assert.deepEqual(evaluateGeometryGates(at("feedback", "390x844", { instruments_paired: false, title_cell_width_px: 240 })).filter((r) => r.includes("instruments_paired")), []);
+  assert.ok(evaluateGeometryGates(at("board", "1280x800", { first_row_y: 100, instruments_paired: true, instruments_height_px: 321, title_col_width_pct: 40, visible_rows_above_fold: 3 })).some((r) => r.includes("instruments_height_px 321 > 320")));
+  assert.deepEqual(evaluateGeometryGates(at("board", "1280x800", { first_row_y: 100, instruments_paired: true, instruments_height_px: 320, title_col_width_pct: 40, visible_rows_above_fold: 3 })).filter((r) => r.includes("instruments_height_px")), []);
+});
+
+test("stress above-the-fold row minimums at 1280x800", () => {
+  const rows = (route, n) => evaluateGeometryGates(at(route, "1280x800", { visible_rows_above_fold: n, instruments_paired: true, title_col_width_pct: 40 }), { fixture: "stress" }).filter((r) => r.includes("visible_rows_above_fold"));
+  assert.equal(rows("board", 2).length, 1);
+  assert.deepEqual(rows("board", 3), []);
+  assert.equal(rows("outbox", 2).length, 1);
+  assert.deepEqual(rows("outbox", 3), []);
+  assert.equal(rows("roadmap", 0).length, 1);
+  assert.deepEqual(rows("roadmap", 1), []);
+  // The row minimums apply to stress only.
+  assert.deepEqual(evaluateGeometryGates(at("outbox", "1280x800", { visible_rows_above_fold: 0 }), { fixture: "demo" }).filter((r) => r.includes("visible_rows_above_fold")), []);
+});
+
+test("ticket dependency graph must start inside the 800px fold and be at least 400px wide", () => {
+  const dep = (rect) => evaluateGeometryGates(at("ticket", "1280x800", { dep_graph_rect: rect })).filter((r) => r.includes("dep_graph_rect"));
+  assert.deepEqual(dep({ top: 0, bottom: 300, width: 400 }), []);
+  assert.equal(dep({ top: 800, bottom: 900, width: 600 }).length, 1);
+  assert.equal(dep({ top: 100, bottom: 300, width: 399 }).length, 1);
+  assert.equal(dep({ top: -1, bottom: 300, width: 500 }).length, 1);
+});
+
+test("mobile 390x844: overflow, main top, title width/font, first row, and control heights", () => {
+  const m = (extra) => evaluateGeometryGates(at("board", "390x844", { main_top_y: 100, title_cell_width_px: 240, title_font_size_px: 12, first_row_y: 1200, min_control_height_px: 28, nav_toggle_height_px: 32, ...extra }));
+  assert.deepEqual(m({}), []);
+  assert.ok(m({ overflow_px: 1 }).some((r) => r.includes("overflow")));
+  assert.ok(m({ main_top_y: 121 }).some((r) => r.includes("main_top_y 121 > 120")));
+  assert.ok(m({ title_cell_width_px: 239 }).some((r) => r.includes("title_cell_width_px 239 < 240")));
+  assert.ok(m({ title_font_size_px: 11.9 }).some((r) => r.includes("title_font_size_px")));
+  assert.ok(m({ first_row_y: 1201 }).some((r) => r.includes("first_row_y 1201 > 1200")));
+  assert.ok(m({ min_control_height_px: 27.9 }).some((r) => r.includes("min_control_height_px")));
+  assert.ok(m({ nav_toggle_height_px: 31.9 }).some((r) => r.includes("nav_toggle_height_px")));
+});
+
+test("missing primary region is a geometry failure on every viewport", () => {
+  assert.ok(evaluateGeometryGates({ route: "outbox", viewport_name: "1440x900", primary_region_visible: false, overflow_px: 0 }).some((r) => r.includes("primary region")));
+});
+
+// ---- §11.3 anti-gaming: compareToBaseline ----
+
+const antiBase = { total_primary_rows: 9, visible_rows_above_fold: 5, median_row_height_px: 73.4, main_gutter_pct: 3.5, distinct_facts_above_fold: 100, table_cols: 6, title_col_width_pct: 40 };
+const cand = (extra = {}) => ({ route: "board", viewport_name: "1440x900", ...antiBase, ...extra });
+const baseRow = { route: "board", viewport_name: "1440x900", ...antiBase };
+
+test("the audit synthetic candidate (1 column, 0 title width, 0 facts) fails compareToBaseline", () => {
+  const syn = cand({ table_cols: 1, title_col_width_pct: 0, distinct_facts_above_fold: 0 });
+  const reasons = compareToBaseline(syn, baseRow);
+  assert.ok(reasons.some((r) => r.includes("distinct_facts_above_fold 0")), reasons.join("; "));
+  assert.ok(reasons.some((r) => r.includes("table_cols 1 < 5")), reasons.join("; "));
+  assert.ok(reasons.some((r) => r.includes("title_col_width_pct 0 < baseline 40")), reasons.join("; "));
+});
+
+test("distinct_facts floor is floor(0.85 x baseline) and enforced at the boundary", () => {
+  assert.deepEqual(compareToBaseline(cand({ distinct_facts_above_fold: 85 }), baseRow).filter((r) => r.includes("distinct_facts")), []);
+  assert.equal(compareToBaseline(cand({ distinct_facts_above_fold: 84 }), baseRow).filter((r) => r.includes("distinct_facts")).length, 1);
+});
+
+test("title share must stay within 2.0 points of the baseline on desktop board/sidings", () => {
+  assert.deepEqual(compareToBaseline(cand({ title_col_width_pct: 38 }), baseRow).filter((r) => r.includes("title_col_width_pct")), []);
+  assert.equal(compareToBaseline(cand({ title_col_width_pct: 37.9 }), baseRow).filter((r) => r.includes("title_col_width_pct")).length, 1);
+});
+
+test("non-dense routes skip the table_cols and title share anti-gaming checks", () => {
+  const surveysBase = { route: "surveys", viewport_name: "1440x900", ...antiBase };
+  const reasons = compareToBaseline({ route: "surveys", viewport_name: "1440x900", ...antiBase, table_cols: 1, title_col_width_pct: 0, distinct_facts_above_fold: 100 }, surveysBase);
+  assert.deepEqual(reasons.filter((r) => r.includes("table_cols") || r.includes("title_col")), []);
 });
