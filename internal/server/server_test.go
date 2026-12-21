@@ -6879,7 +6879,9 @@ func openProjectedEvents(t *testing.T, ts *httptest.Server, token, actor, query 
 // readProjectedFrames collects frames until one carries marker in its data, failing on timeout.
 func readProjectedFrames(t *testing.T, ch <-chan sseFrame, marker string) []sseFrame {
 	t.Helper()
-	timeout := time.After(5 * time.Second)
+	// Full parallel -race package runs need more than 5s to deliver the marker frame; the budget only bounds
+	// a hang, the assertions are unchanged.
+	timeout := time.After(20 * time.Second)
 	var got []sseFrame
 	for {
 		select {

@@ -1196,6 +1196,10 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 
 	evType := "ticket.updated"
 	payload := map[string]any{"title": updated.Title}
+	if updated.Status == oldStatus && !watchersOnly && !updated.Draft {
+		payload[index.DutyProjectsKey] = h.dutyProjectsForMetadata(updated)
+	}
+
 	if updated.Status != oldStatus {
 		evType = "ticket.status_changed"
 		payload["from"] = oldStatus
@@ -1207,7 +1211,7 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 
 	eventWatchers := updated.Watchers
 	eventTopics := updated.Topics
-	var eventTargets []string
+	var eventTargets, explicitWake, removedWake, lifecycleWake []string
 	if updated.Draft || updated.Status == "paused" {
 		eventWatchers = nil
 		eventTopics = nil
@@ -1215,6 +1219,7 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 		active := activeEventTargets(updated, btype)
 		if in.Reping {
 			eventTargets = active
+			explicitWake = active
 		} else {
 			var wake []string
 			if (oldDraft && !updated.Draft) || (oldStatus == "paused" && updated.Status != "paused") {
@@ -1225,19 +1230,44 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 				} else {
 					wake = append(wake, active...)
 				}
+				lifecycleWake = append([]string(nil), wake...)
 			}
 			for _, s := range normalizeTargetSlugs(in.RepingTargets) {
 				if slices.Contains(active, s) && !slices.Contains(wake, s) {
 					wake = append(wake, s)
 				}
 			}
+			explicitWake = append([]string(nil), wake...)
 			for _, s := range normalizeTargetSlugs(in.RemoveExcludedTargets) {
 				if slices.Contains(active, s) && !slices.Contains(wake, s) {
 					wake = append(wake, s)
+					removedWake = append(removedWake, s)
 				}
 			}
 			eventTargets = wake
 		}
+	}
+	// Explicit wakes are snapshotted into the duty list. On a status change every explicit wake (survey
+	// publish/resume, reping, removed excluded targets) is a deliberate lifecycle wake. On a metadata-only
+	// ticket.updated only the survey publish/resume wake is: a reping, reping targets, or an excluded-target
+	// removal combined with a priority/label edit must not widen that update's duty list, which reaches
+	// project duty only through a matching metadata:true rule (D-AL3/D-AL4). Plain active targets are never
+	// snapshotted: they must not widen an informational stage (D-AL3).
+	var snapshotWake []string
+	if evType == "ticket.status_changed" {
+		snapshotWake = append(append([]string(nil), explicitWake...), removedWake...)
+	} else {
+		snapshotWake = lifecycleWake
+	}
+	if len(snapshotWake) > 0 && !updated.Draft && updated.Status != "paused" {
+		duty, _ := payload[index.DutyProjectsKey].([]string)
+		for _, tgt := range snapshotWake {
+			if !slices.Contains(duty, tgt) {
+				duty = append(duty, tgt)
+			}
+		}
+		slices.Sort(duty)
+		payload[index.DutyProjectsKey] = duty
 	}
 
 	evTmpl := model.Event{
@@ -1506,6 +1536,7 @@ func (h *Hub) enrichStatusChangePayload(payload map[string]any, updated model.Ti
 	payload["transitions"] = fired
 	payload["fulfillment"] = newFul
 	payload["previous_fulfillment"] = oldFul
+	h.setStatusDutyProjects(payload, updated, updated.Status)
 	if updated.Draft {
 		return
 	}

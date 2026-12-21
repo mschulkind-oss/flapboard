@@ -664,11 +664,20 @@ func TestVanishedKeyAndSuspectedRename(t *testing.T) {
 		if ev.Type == "roadmap.rename_suspected" && ev.TicketID == renameTk.ID {
 			sawRenameWake = true
 		}
-		if ev.Type == "ticket.status_changed" && ev.TicketID == vanishTk.ID && ev.Status == "needs_info" {
-			sawVanishStatus = true
-		}
 		if ev.Type == "roadmap.key_vanished" && ev.TicketID == vanishTk.ID {
 			sawVanishWake = true
+		}
+	}
+	// needs_info is a filer-actionable stage (ActionableFor). The filer here is a non-project actor, so the
+	// status change has no project-duty recipient; the owner is woken by roadmap.key_vanished above. The
+	// status change itself must still be emitted.
+	allEvs, err := idx.EventsSince(0, index.EventFilter{AllEvents: true, IncludeSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range allEvs {
+		if ev.Type == "ticket.status_changed" && ev.TicketID == vanishTk.ID && ev.Status == "needs_info" {
+			sawVanishStatus = true
 		}
 	}
 	if !sawRenameWake || !sawVanishStatus || !sawVanishWake {

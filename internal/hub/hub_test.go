@@ -1147,8 +1147,9 @@ func TestUpdateTicketWatchersOnlyEmitsPassiveEventAndSkipsDutyWake(t *testing.T)
 	if events[0].Type != "ticket.updated" {
 		t.Fatalf("Priority+AddWatchers event type = %q, want ticket.updated", events[0].Type)
 	}
-	if !dutyFilter.Matches(events[0]) {
-		t.Fatalf("duty filter should wake on actionable priority+watcher update %+v", events[0])
+	// Actionable defaults: a metadata-only edit wakes project duty only through a metadata: true rule (c3).
+	if dutyFilter.Matches(events[0]) {
+		t.Fatalf("duty filter should not wake on metadata-only priority update without a rule %+v", events[0])
 	}
 }
 
@@ -2481,7 +2482,9 @@ func TestSurveyLifecycleSSEEvents(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("reping alpha: %v", err)
 	}
-	expectEvent(subAlpha.Live, "alpha-reping-target", "ticket.updated", activeTk.ID)
+	// Actionable defaults: a metadata-only ticket.updated reaches project duty only through a metadata:true rule,
+	// so a reping alone does not wake alpha in project-duty mode (D-AL3). Survey publish/resume still does.
+	expectNoEvent(subAlpha.Live, "alpha-reping-target")
 	expectNoEvent(subBeta.Live, "beta-reping-other")
 	expectNoEvent(subGamma.Live, "gamma-reping-excluded")
 
@@ -2492,8 +2495,8 @@ func TestSurveyLifecycleSSEEvents(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("reping all: %v", err)
 	}
-	expectEvent(subAlpha.Live, "alpha-reping-all", "ticket.updated", activeTk.ID)
-	expectEvent(subBeta.Live, "beta-reping-all", "ticket.updated", activeTk.ID)
+	expectNoEvent(subAlpha.Live, "alpha-reping-all")
+	expectNoEvent(subBeta.Live, "beta-reping-all")
 	expectNoEvent(subGamma.Live, "gamma-reping-all-excluded")
 }
 

@@ -308,7 +308,8 @@ func TestUpdateCompositeOneWatchWakeIntegration(t *testing.T) {
 		select {
 		case got := <-ch:
 			lines := strings.Split(strings.TrimSpace(got), "\n")
-			if len(lines) != 2 || !strings.Contains(lines[0], "comment.created") || !strings.Contains(lines[1], "ticket.status_changed") {
+			// Actionable default: the informational in_progress hop wakes no pure watcher; the comment still does.
+			if len(lines) != 1 || !strings.Contains(lines[0], "comment.created") {
 				t.Fatalf("%s watch printed %q", name, got)
 			}
 		case <-time.After(15 * time.Second):

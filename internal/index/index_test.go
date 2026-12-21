@@ -2010,8 +2010,11 @@ func TestEventFilterForProjects_BroadcastThreadNoCrossWake(t *testing.T) {
 		Actor:    "project:backplane/agent",
 		Watchers: watchers,
 	}
-	if !(EventFilter{ForProjects: []string{"flapboard"}}).Matches(createdEv) {
-		t.Fatal("broadcast watcher flapboard should wake on initial ticket.created")
+	if (EventFilter{ForProjects: []string{"flapboard"}}).Matches(createdEv) {
+		t.Fatal("broadcast watcher flapboard should not wake on initial ticket.created (actionable default)")
+	}
+	if !(EventFilter{ForProjects: []string{"yolo-jail"}}).Matches(createdEv) {
+		t.Fatal("owner yolo-jail should wake on initial ticket.created")
 	}
 
 	siblingComment := model.Event{

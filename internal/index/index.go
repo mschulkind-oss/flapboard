@@ -112,7 +112,10 @@ func (f EventFilter) Matches(ev model.Event) bool {
 		}
 		ownerMatch := slices.Contains(f.ForProjects, ev.Project)
 		matched := ownerMatch
-		if ev.Type == "comment.created" {
+		actionable, decided := actionableProjectMatch(f, ev)
+		if decided {
+			matched = actionable
+		} else if ev.Type == "comment.created" {
 			toTargets := payloadStringSlice(ev.Payload, "to")
 			toMatch := projectsMatchAnyTarget(f.ForProjects, toTargets)
 			parentProj := model.CanonicalProject(payloadString(ev.Payload, "parent_author"))
@@ -131,7 +134,7 @@ func (f EventFilter) Matches(ev model.Event) bool {
 				matched = true
 			}
 		}
-		if !matched {
+		if !matched && !decided {
 			for _, w := range ev.Watchers {
 				if wp := model.CanonicalProject(w); wp != "" && slices.Contains(f.ForProjects, wp) {
 					matched = true
@@ -143,14 +146,14 @@ func (f EventFilter) Matches(ev model.Event) bool {
 				}
 			}
 		}
-		if !matched && len(f.ForTopics) > 0 && slicesIntersects(f.ForTopics, ev.Topics) {
+		if !matched && !decided && len(f.ForTopics) > 0 && slicesIntersects(f.ForTopics, ev.Topics) {
 			matched = true
 		}
-		if !matched && len(ev.Targets) > 0 && slicesIntersects(f.ForProjects, ev.Targets) {
+		if !matched && !decided && len(ev.Targets) > 0 && slicesIntersects(f.ForProjects, ev.Targets) {
 			matched = true
 		}
 		// Lifecycle subscribers snapshotted onto a status change at event time (TG-D12).
-		if !matched && ev.Type == "ticket.status_changed" && slicesIntersects(f.ForProjects, payloadStringSlice(ev.Payload, "lifecycle_subscribers")) {
+		if !matched && !decided && ev.Type == "ticket.status_changed" && slicesIntersects(f.ForProjects, payloadStringSlice(ev.Payload, "lifecycle_subscribers")) {
 			matched = true
 		}
 		if !matched {
