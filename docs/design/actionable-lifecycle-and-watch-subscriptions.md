@@ -68,6 +68,8 @@ Add `--all-events` (and HTTP query param `all_events=true`) to `flapboard watch`
 
 Add a new attention reason **`watched_closed`** in `internal/index` so when a watched/filed ticket transitions to a terminal status whose `actionable_for` includes `filer` (managed `resolved`, `wontfix`, `closed`; external `upstreamed`, `resolved`, `dismissed`), `flapboard attention --for <slug>` surfaces it and `flapboard ack` clears it — keeping `watch --for` and `attention --for` aligned as one source of truth.
 
+*Designer decision (2026-12-21, overturnable by the owner):* To keep `watched_closed` stable across later metadata edits and `flapboard reindex`, record an optional canonical terminal-transition timestamp (for example `terminal_changed_at`, `omitempty`) in `ticket.md` frontmatter, written only on an actual transition into a terminal status and preserved across priority, label, watcher, comment, or acknowledgement rewrites; legacy terminal tickets lacking the field do not produce synthetic historical wakes. Keep the existing `--actionable` flag on `flapboard watch` as a backwards-compatible spelling: in project-duty mode (`--for`, including inferred duty scope) the server-side actionable default applies with no second client-side filter (`--all-events` wins if both are passed), while non-duty scopes retain the existing `watchEventActionable` client-side filter in `internal/cli/cli.go`.
+
 ### D-AL4 — Per-ticket `watcher_rules` subscriptions (additive YAML)
 
 Agents should not be forced to choose between the global firehose (`--all-events`) and the prescribed lifecycle defaults. Allow per-ticket opt-in subscriptions stored additively in `ticket.md` frontmatter alongside existing `watchers:`:
@@ -81,7 +83,7 @@ watcher_rules:
     metadata: false
 ```
 
-- **Safe client/server compatibility:** `watchers:` remains a flat `[]string` so older binaries and hubs read and write tickets without data loss; `watcher_rules` is strictly optional (`omitempty`).
+- **Safe client/server compatibility and bridge rollout:** `watchers:` remains a flat `[]string`, and both `watcher_rules` and the terminal-transition timestamp are strictly optional (`omitempty`) so older binaries read tickets without error. *Designer decision (2026-12-21, overturnable by the owner):* Because `parseTicketMarkdown` and `marshalTicketMarkdown` in `internal/store/store.go` currently unmarshal and marshal via the typed `model.Ticket` struct, pre-bridge writers drop unknown YAML frontmatter keys on rewrite. Roll this out across a two-stage bridge: first release and deploy a bridge binary whose ticket Markdown writer preserves unknown frontmatter keys across ordinary ticket rewrites without emitting `watcher_rules`, the terminal-transition timestamp, or the new flags; only enable feature binaries to emit those fields after every permitted store writer is bridge-or-newer, and stop any rollback at the bridge release while either field is present.
 - **CLI & HTTP surface:**
   - `flapboard file ... --watch-on <state>[,<state>...]` (repeatable or comma-separated)
   - `flapboard update <ID> --watch-on <state>...` / `--unwatch-on <state>...`
@@ -95,4 +97,4 @@ watcher_rules:
 3. `flapboard watch --for <filer>` **does** wake on `needs_info`, terminal closures (`resolved`, `wontfix`, `closed` on `managed` boards; `upstreamed`, `resolved`, `dismissed` on `external` boards), and **every** `comment.created` from another actor.
 4. `flapboard attention --for <filer>` surfaces `watched_closed` when a watched/filed ticket reaches a terminal status, and `flapboard ack` clears it.
 5. Per-ticket `--watch-on in_progress` persists in `ticket.md` `watcher_rules`, survives `flapboard reindex`, and causes `flapboard watch --for <actor>` to wake on `triaged -> in_progress` for that ticket only while keeping other tickets quiet.
-6. Backwards compatibility: existing `ticket.md` files without `watcher_rules` and older clients that do not send `all_events` or `watch_on` continue to work without error.
+6. Backwards compatibility: existing `ticket.md` files without `watcher_rules` and older clients that do not send `all_events` or `watch_on` continue to work without error; bridge-or-newer store writers preserve unknown frontmatter keys (`watcher_rules` and the terminal-transition timestamp) across ordinary ticket rewrites, and feature activation requires every permitted store writer to be bridge-or-newer before emitting either field.
