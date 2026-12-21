@@ -46,6 +46,9 @@ type ticketWatchRegistry struct {
 	nextGen uint64
 	after   func(d time.Duration, f func()) ticketWatchTimer
 	entries map[ticketWatchKey]*ticketWatchEntry
+	// afterClaim, when set, runs after an expiry claim releases tw.mu and before its wake is
+	// published. Tests use it to interleave a replacement registration at that exact boundary.
+	afterClaim func(ticketWatchKey)
 }
 
 func newTicketWatchRegistry() *ticketWatchRegistry {
@@ -166,7 +169,11 @@ func (h *Hub) expireTicketWatch(k ticketWatchKey, gen uint64) {
 		return
 	}
 	delete(tw.entries, k)
+	hook := tw.afterClaim
 	tw.mu.Unlock()
+	if hook != nil {
+		hook(k)
+	}
 	h.publishTicketBubbleUp(k)
 }
 
@@ -201,6 +208,11 @@ func (h *Hub) cancelTicketWatchGrace(project, ticketID string) {
 // matches ev, so an uncovered watched project that makes ev eligible still receives it once.
 func (h *Hub) TicketWatchSuppresses(f index.EventFilter, ev model.Event) bool {
 	if h == nil || h.tw == nil || f.AllEvents || len(f.ForProjects) == 0 || len(f.Tickets) > 0 || ev.TicketID == "" {
+		return false
+	}
+	// A bubble-up wake is the handoff itself: a replacement secondary that registers after the
+	// expiry claim must not retroactively suppress it before live delivery.
+	if ev.Type == AttentionPendingEventType {
 		return false
 	}
 	var uncovered []string

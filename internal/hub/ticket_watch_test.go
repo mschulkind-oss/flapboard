@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,26 +15,39 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
-// fakeTicketTimer records a grace callback so tests fire it on demand, never by sleeping.
+// fakeTicketTimer records a grace callback so tests fire it on demand, never by sleeping. Its
+// state is guarded so a fire racing a Stop (the ack/expiry race) is well-defined under -race.
 type fakeTicketTimer struct {
+	mu      sync.Mutex
 	fn      func()
 	stopped bool
 	fired   bool
 }
 
 func (f *fakeTicketTimer) Stop() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	was := !f.stopped && !f.fired
 	f.stopped = true
 	return was
 }
 
+func (f *fakeTicketTimer) isStopped() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stopped
+}
+
 // fire runs the callback unless the timer was stopped, matching time.AfterFunc semantics for a
 // callback already queued before Stop.
 func (f *fakeTicketTimer) fire() {
+	f.mu.Lock()
 	if f.stopped || f.fired {
+		f.mu.Unlock()
 		return
 	}
 	f.fired = true
+	f.mu.Unlock()
 	f.fn()
 }
 
@@ -522,7 +536,7 @@ func TestSecondaryWatchAckDuringGraceCancelsBubbleUp(t *testing.T) {
 	if _, err := h.AckTicket(tk.ID, "project:alpha/agent", ""); err != nil {
 		t.Fatal(err)
 	}
-	if !(*timers)[0].stopped {
+	if !(*timers)[0].isStopped() {
 		t.Fatal("ack did not stop the pending grace timer")
 	}
 	(*timers)[0].fire()
@@ -542,13 +556,13 @@ func TestSecondaryWatchRevisionReplyCancelsGrace(t *testing.T) {
 	if _, _, _, err := h.AddCommentRevision(tk.ID, AddCommentInput{Body: "bad", Actor: "project:alpha/agent", Revision: "not-a-token"}); err == nil {
 		t.Fatal("malformed revision should fail")
 	}
-	if (*timers)[0].stopped {
+	if (*timers)[0].isStopped() {
 		t.Fatal("a failed revision reply must not cancel the grace window")
 	}
 	if _, _, _, err := h.AddCommentRevision(tk.ID, AddCommentInput{Body: "ok", Actor: "project:alpha/agent", Revision: revToken(tk, 0)}); err != nil {
 		t.Fatal(err)
 	}
-	if !(*timers)[0].stopped {
+	if !(*timers)[0].isStopped() {
 		t.Fatal("a successful revision-bound reply must cancel the grace window")
 	}
 }
@@ -561,7 +575,7 @@ func TestSecondaryWatchRearmBeforeExpirySuppressesSeamlessly(t *testing.T) {
 	release()
 	again := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
 	defer again()
-	if !(*timers)[0].stopped {
+	if !(*timers)[0].isStopped() {
 		t.Fatal("re-arm did not stop the grace timer")
 	}
 	(*timers)[0].fire()
@@ -576,7 +590,9 @@ func TestSecondaryWatchStaleCallbackCannotExpireNewerWindow(t *testing.T) {
 	h, tk, timers := newSecondaryHub(t)
 	first := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
 	first()
+	(*timers)[0].mu.Lock()
 	(*timers)[0].stopped = false // simulate a Stop race where the old callback still runs
+	(*timers)[0].mu.Unlock()
 	second := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
 	second()
 	if len(*timers) != 2 {
@@ -619,7 +635,7 @@ func TestSecondaryWatchReleaseIsIdempotent(t *testing.T) {
 	if err := h.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if !(*timers)[0].stopped {
+	if !(*timers)[0].isStopped() {
 		t.Fatal("hub close did not stop the pending timer")
 	}
 }
@@ -640,6 +656,184 @@ func TestSecondaryWatchZeroGraceBubblesUpImmediately(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("zero grace did not bubble up immediately")
+	}
+}
+
+// pendingEvents returns the attention.pending events in evs.
+func pendingEvents(evs []model.Event) []model.Event {
+	var out []model.Event
+	for _, ev := range evs {
+		if ev.Type == AttentionPendingEventType {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// TestSecondaryWatchAckBeforeDisconnectLeavesNothingToBubble covers an acknowledgement that lands
+// before the secondary ever disconnects: the later expiry finds no open attention and emits nothing.
+func TestSecondaryWatchAckBeforeDisconnectLeavesNothingToBubble(t *testing.T) {
+	h, tk, timers := newSecondaryHub(t)
+	replyToAlpha(t, h, tk, "handled early")
+	if _, err := h.AckTicket(tk.ID, "project:alpha/agent", ""); err != nil {
+		t.Fatal(err)
+	}
+	primary := subscribeTest(t, h, primaryFilter())
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	release()
+	if len(*timers) != 1 {
+		t.Fatalf("timers armed = %d, want 1", len(*timers))
+	}
+	(*timers)[0].fire()
+	if got := pendingEvents(sentinel(t, h, primary)); len(got) != 0 {
+		t.Fatalf("expiry after prior ack emitted %+v", got)
+	}
+}
+
+// TestSecondaryWatchExpiryWithNoPendingItemEmitsNothing covers expiry on a pair that never had
+// attention: the entry is still removed and no attention.pending is published.
+func TestSecondaryWatchExpiryWithNoPendingItemEmitsNothing(t *testing.T) {
+	h, tk, timers := newSecondaryHub(t)
+	primary := subscribeTest(t, h, primaryFilter())
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	release()
+	(*timers)[0].fire()
+	if got := pendingEvents(sentinel(t, h, primary)); len(got) != 0 {
+		t.Fatalf("expiry without attention emitted %+v", got)
+	}
+	if h.TicketWatchSuppresses(primaryFilter(), model.Event{TicketID: tk.ID}) {
+		t.Fatal("expiry claim left the entry in place")
+	}
+}
+
+// TestSecondaryWatchPlainCommentDoesNotCancelGrace proves a comment without a revision token is not
+// an acknowledgement and leaves the pending grace window armed.
+func TestSecondaryWatchPlainCommentDoesNotCancelGrace(t *testing.T) {
+	h, tk, timers := newSecondaryHub(t)
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	release()
+	if _, _, _, err := h.AddComment(tk.ID, AddCommentInput{Body: "plain", Actor: "project:alpha/agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if (*timers)[0].isStopped() {
+		t.Fatal("plain comment cancelled the grace window")
+	}
+}
+
+// TestSecondaryWatchUnrelatedProjectAckDoesNotCancelGrace proves an acknowledgement by another
+// project does not cancel the (alpha, ticket) pair's grace window.
+func TestSecondaryWatchUnrelatedProjectAckDoesNotCancelGrace(t *testing.T) {
+	h, tk, timers := newSecondaryHub(t)
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	release()
+	if _, err := h.AckTicket(tk.ID, "project:beta/agent", ""); err != nil {
+		t.Fatal(err)
+	}
+	if (*timers)[0].isStopped() {
+		t.Fatal("unrelated-project ack cancelled alpha's grace window")
+	}
+}
+
+// TestSecondaryWatchMultiConnectionReleaseCountsToLast proves the window arms only when the second
+// of two secondaries releases, not when the first does.
+func TestSecondaryWatchMultiConnectionReleaseCountsToLast(t *testing.T) {
+	h, tk, timers := newSecondaryHub(t)
+	first := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	second := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	first()
+	if len(*timers) != 0 {
+		t.Fatalf("1-of-2 release armed %d windows, want 0", len(*timers))
+	}
+	if !h.TicketWatchSuppresses(primaryFilter(), model.Event{TicketID: tk.ID}) {
+		t.Fatal("1-of-2 release dropped suppression while a secondary remains")
+	}
+	second()
+	if len(*timers) != 1 {
+		t.Fatalf("2-of-2 release armed %d windows, want 1", len(*timers))
+	}
+}
+
+// TestSecondaryWatchLateReplacementAfterExpiryStartsFreshWindow pauses the expiry callback between
+// its claim and its wake publication, registers a replacement secondary inside that gap, and then
+// lets the callback finish. The claimed expiry must still publish exactly one wake (the replacement
+// must not retroactively suppress it), and releasing the replacement must arm a fresh window.
+func TestSecondaryWatchLateReplacementAfterExpiryStartsFreshWindow(t *testing.T) {
+	h, tk, timers := newSecondaryHub(t)
+	replyToAlpha(t, h, tk, "unacked")
+	primary := subscribeTest(t, h, primaryFilter())
+	release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	release()
+	if len(*timers) != 1 {
+		t.Fatalf("timers armed = %d, want 1", len(*timers))
+	}
+
+	claimed := make(chan struct{})
+	proceed := make(chan struct{})
+	var once sync.Once
+	h.tw.afterClaim = func(ticketWatchKey) {
+		once.Do(func() { close(claimed) })
+		<-proceed
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		(*timers)[0].fire()
+	}()
+	<-claimed
+
+	// Expiry has claimed the window but not yet published: a replacement arrives now.
+	replacement := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+	if !h.TicketWatchSuppresses(primaryFilter(), model.Event{TicketID: tk.ID, Type: "comment.created"}) {
+		t.Fatal("replacement registered after the claim did not suppress the primary's ticket events")
+	}
+	close(proceed)
+	<-done
+
+	got := pendingEvents(sentinel(t, h, primary))
+	if len(got) != 1 || got[0].TicketID != tk.ID {
+		t.Fatalf("claimed expiry wakes = %+v, want exactly one for %s", got, tk.ID)
+	}
+
+	// The replacement's own release starts a fresh grace window, and that window expires normally.
+	replacement()
+	if len(*timers) != 2 || (*timers)[1].isStopped() {
+		t.Fatalf("replacement release armed %d windows, want a fresh live window", len(*timers))
+	}
+	if !h.TicketWatchSuppresses(primaryFilter(), model.Event{TicketID: tk.ID, Type: "comment.created"}) {
+		t.Fatal("fresh grace window must still suppress before it expires")
+	}
+	(*timers)[1].fire()
+	if got := pendingEvents(sentinel(t, h, primary)); len(got) != 1 {
+		t.Fatalf("fresh window expiry wakes = %d, want 1", len(got))
+	}
+}
+
+// TestSecondaryWatchConcurrentAckAndExpiryHandoffAtMostOnce races an acknowledgement against the
+// grace callback under -race. Either the ack wins (no bubble-up) or the expiry claim wins (one
+// bubble-up); never both, and never a duplicate wake.
+func TestSecondaryWatchConcurrentAckAndExpiryHandoffAtMostOnce(t *testing.T) {
+	for i := 0; i < 8; i++ {
+		h, tk, timers := newSecondaryHub(t)
+		replyToAlpha(t, h, tk, "race")
+		primary := subscribeTest(t, h, primaryFilter())
+		release := h.OpenTicketWatch("alpha", []string{tk.ID}, DefaultTicketWatchGrace)
+		release()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); (*timers)[0].fire() }()
+		go func() {
+			defer wg.Done()
+			if _, err := h.AckTicket(tk.ID, "project:alpha/agent", ""); err != nil {
+				t.Error(err)
+			}
+		}()
+		wg.Wait()
+		if got := pendingEvents(sentinel(t, h, primary)); len(got) > 1 {
+			t.Fatalf("iteration %d: %d bubble-ups, want at most 1", i, len(got))
+		}
+		if h.TicketWatchSuppresses(primaryFilter(), model.Event{TicketID: tk.ID}) {
+			t.Fatalf("iteration %d: entry survived the ack/expiry race", i)
+		}
 	}
 }
 
