@@ -1,53 +1,202 @@
-/* Solari departure housing: full-width frame, live lamp, flap cells, counter and controls. */
+/* Mechanical Split-Flap Solari Departure Display (verbatim b5846ed^). */
 .ds-departure {
-  flex: 1 1 320px;
+  flex: 1 1 auto;
   min-width: 0;
-  margin: 0 0 12px;
+  margin: 0;
 }
+
 .ds-departure-housing {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-strong);
+  padding: 8px 14px;
+  background: var(--flap-bezel);
+  border: 1px solid var(--flap-bezel-border);
   border-radius: 8px;
-  background: var(--panel-alt);
+  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.14);
   overflow: hidden;
+  color: var(--flap-title);
 }
+
 .ds-departure-lamp {
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   flex: none;
   border-radius: 50%;
-  background: var(--green);
-  box-shadow: 0 0 6px var(--green);
+  background: var(--amber);
+  box-shadow: 0 0 8px rgba(245, 185, 66, 0.7);
 }
 .ds-departure-lamp[data-paused='true'] {
   background: var(--muted);
   box-shadow: none;
 }
+
 .ds-departure-link {
+  display: flex;
+  align-items: center;
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-decoration: none;
 }
+.ds-departure-link:hover {
+  text-decoration: none;
+}
+
+.solari-cells {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sf-cell {
+  position: relative;
+  display: inline-block;
+  width: 15px;
+  min-width: 15px;
+  height: 24px;
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 24px;
+  text-align: center;
+  color: var(--flap-id);
+  background: var(--flap-cell-bg);
+  border: 1px solid var(--flap-cell-border);
+  border-radius: 2px;
+  perspective: 180px;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.sf-cell[data-role='sf-id'] {
+  color: var(--flap-id);
+}
+.sf-cell[data-role='sf-status'] {
+  color: var(--flap-status);
+}
+.sf-cell[data-role='sf-title'] {
+  color: var(--flap-title);
+}
+.sf-cell[data-space='true'] {
+  background: var(--flap-space-bg);
+  border-color: var(--flap-space-border);
+}
+
+.sf-half {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 50%;
+  overflow: hidden;
+  backface-visibility: hidden;
+}
+
+.sf-top {
+  top: 0;
+  background: var(--flap-top);
+  border-bottom: 1px solid var(--flap-seam);
+}
+
+.sf-bottom {
+  bottom: 0;
+  background: var(--flap-bottom);
+}
+
+.sf-half span {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 24px;
+  line-height: 24px;
+}
+
+.sf-top span {
+  top: 0;
+}
+.sf-bottom span {
+  bottom: 0;
+}
+
+.sf-flip-top {
+  z-index: 3;
+  transform-origin: 50% 100%;
+  animation: sf-drop-top 85ms ease-in forwards;
+}
+
+.sf-flip-bottom {
+  z-index: 4;
+  transform-origin: 50% 0%;
+  transform: rotateX(90deg);
+  animation: sf-drop-bottom 85ms ease-out 75ms forwards;
+}
+
+@keyframes sf-drop-top {
+  0% {
+    transform: rotateX(0deg);
+    filter: brightness(1);
+  }
+  100% {
+    transform: rotateX(-90deg);
+    filter: brightness(0.45);
+  }
+}
+
+@keyframes sf-drop-bottom {
+  0% {
+    transform: rotateX(90deg);
+    filter: brightness(1.3);
+  }
+  100% {
+    transform: rotateX(0deg);
+    filter: brightness(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-flip-top,
+  .sf-flip-bottom {
+    animation: none;
+  }
+}
+
+.solari-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
 .ds-departure-counter {
   flex: none;
   font-family: var(--mono);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
+  color: var(--flap-ctrl-text);
+  min-width: 3.5ch;
+  text-align: right;
 }
+
 .ds-departure-btn {
   flex: none;
-  font: inherit;
-  font-size: 12px;
-  padding: 3px 9px;
-  border: 1px solid var(--border);
+  background: var(--flap-ctrl-bg);
+  color: var(--flap-ctrl-text);
+  border: 1px solid var(--flap-ctrl-border);
   border-radius: 4px;
-  background: var(--chip-bg);
-  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
   cursor: pointer;
+}
+.ds-departure-btn:hover:not(:disabled) {
+  color: var(--flap-id);
+  border-color: var(--flap-id);
 }
 .ds-departure-btn:disabled {
   opacity: 0.5;
@@ -57,12 +206,10 @@
   outline: 2px solid var(--amber-ink);
   outline-offset: 2px;
 }
-@media (max-width: 860px) {
+
+@media (max-width: 640px) {
   .ds-departure-housing {
-    flex-wrap: wrap;
-  }
-  .ds-departure-link {
-    flex-basis: 100%;
-    order: 3;
+    padding: 6px 10px;
+    gap: 6px;
   }
 }

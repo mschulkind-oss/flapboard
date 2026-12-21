@@ -117,12 +117,24 @@ export function useLiveView<T>(
     eventSourceFactory: opts.eventSourceFactory,
   })
 
-  // Publish the view's sidebar counts so the shell on every route stays current.
-  const publish = useContext(SidebarContext)?.publish
+  // Publish the view's sidebar counts and station indicators so the shell on every route stays current.
+  const ctx = useContext(SidebarContext)
+  const publish = ctx?.publish
+  const publishStation = ctx?.publishStation
   useEffect(() => {
-    const sidebar = (data as { Sidebar?: SidebarData } | null)?.Sidebar
-    if (sidebar && publish) publish(sidebar)
-  }, [data, publish])
+    const view = data as {
+      Sidebar?: SidebarData
+      DevMode?: boolean
+      ReadOnly?: boolean
+    } | null
+    if (view?.Sidebar && publish) publish(view.Sidebar)
+    if (publishStation) {
+      const patch: { dev?: boolean; readOnly?: boolean; live: LiveStatus } = { live }
+      if (typeof view?.DevMode === 'boolean') patch.dev = view.DevMode
+      if (typeof view?.ReadOnly === 'boolean') patch.readOnly = view.ReadOnly
+      publishStation(patch)
+    }
+  }, [data, live, publish, publishStation])
 
   const reload = useCallback(() => setTick((n) => n + 1), [])
   return { data, error, loading, live, reload }

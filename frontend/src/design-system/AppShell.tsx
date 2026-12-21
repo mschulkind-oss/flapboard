@@ -1,7 +1,8 @@
-import { useContext, useEffect, useState, type ReactNode } from 'react'
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import type { LiveStatus } from '../api/sseProtocol'
 import type { ProjectNavItem, SidebarData } from '../pages/uiTypes'
+import { CmdCopy } from './Primitives'
 import { SidebarContext } from './SidebarContext'
 import './shell.css'
 
@@ -14,6 +15,9 @@ const PATH_ALIAS: Record<string, string> = { '/external': '/sidings' }
 /** Fixed destinations that the SIDINGS group carries instead of CONCOURSE. */
 const SIDING_HREFS = ['/sidings']
 
+const UI_COMMIT = typeof __FLAPBOARD_UI_COMMIT__ === 'string' ? __FLAPBOARD_UI_COMMIT__ : 'unknown'
+const UI_BUILT_AT = typeof __FLAPBOARD_UI_BUILT_AT__ === 'string' ? __FLAPBOARD_UI_BUILT_AT__ : ''
+
 /**
  * One fixed sidebar destination. `count`, when set, renders as a badge; `null` shows a dash
  * ("no data") and `undefined` shows no badge. Live counts fill the badge when `count` is unset.
@@ -22,6 +26,12 @@ export interface NavLine {
   label: string
   href: string
   count?: number | null
+}
+
+/** Optional contextual breadcrumb segment for the station topbar. */
+export interface BreadcrumbItem {
+  label: string
+  href?: string
 }
 
 /** The applied (resolved) theme that `.ds-shell[data-theme]` carries. */
@@ -78,106 +88,361 @@ export function isCurrentDestination(
   const normalize = (p: string) => PATH_ALIAS[p] ?? p
   if (normalize(target.pathname) !== normalize(location.pathname)) return false
   const have = new URLSearchParams(location.search).get('project')
-  // A project line names its filter: it is current only for that exact project.
   const want = target.searchParams.get('project')
   if (want !== null) return want === have
-  // A fixed destination matches its path; the Concourse root yields to an active project filter.
   return target.pathname !== '/' || have === null
 }
 
-/** A badge value: a number, `null` for unavailable ("no data"), or `undefined` for no badge. */
-function badge(
-  unavailable: boolean | undefined,
-  value: number | undefined,
-): number | null | undefined {
-  if (unavailable) return null
-  return typeof value === 'number' ? value : undefined
-}
-
-/** Live badge for a fixed destination, read from the sidebar data. */
-function liveCount(href: string, sidebar: SidebarData | null): number | null | undefined {
-  if (!sidebar) return undefined
+/** Vector icon for each fixed sidebar destination (verbatim b5846ed^). */
+function FixedNavIcon({ href }: { href: string }) {
   switch (href) {
-    case '/outbox':
-      return badge(sidebar.OutboxUnavailable, sidebar.OutboxCount)
+    case '/':
+      return (
+        <svg
+          className="nav-svg"
+          viewBox="0 0 16 16"
+          width="14"
+          height="14"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          aria-hidden="true"
+        >
+          <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" />
+          <path d="M1.5 6h13M5.5 6v7.5" />
+        </svg>
+      )
     case '/surveys':
-      return badge(sidebar.ActiveSurveyUnavailable, sidebar.ActiveSurveyCount)
+      return (
+        <svg
+          className="nav-svg"
+          viewBox="0 0 16 16"
+          width="14"
+          height="14"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          aria-hidden="true"
+        >
+          <path d="M3 4h10M3 8h7M3 12h5" />
+          <circle cx="12.5" cy="10.5" r="2" />
+        </svg>
+      )
     case '/roadmap':
-      return badge(sidebar.RoadmapUnavailable, sidebar.RoadmapCount)
+      return (
+        <svg
+          className="nav-svg"
+          viewBox="0 0 16 16"
+          width="14"
+          height="14"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          aria-hidden="true"
+        >
+          <path d="M3 2.5h7l3 3V13.5H3z" />
+          <path d="M10 2.5v3h3M5.5 8h5M5.5 10.5h3.5" />
+        </svg>
+      )
+    case '/outbox':
+      return (
+        <svg
+          className="nav-svg"
+          viewBox="0 0 16 16"
+          width="14"
+          height="14"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          aria-hidden="true"
+        >
+          <path d="M2 8.5l12-6-4.5 11.5-2.2-4.3L2 8.5z" />
+        </svg>
+      )
+    case '/?project=inbox':
+      return (
+        <svg
+          className="nav-svg"
+          viewBox="0 0 16 16"
+          width="14"
+          height="14"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          aria-hidden="true"
+        >
+          <path d="M2 10h3.2l1.3 2h3l1.3-2H14M3 3h10l1 7v3.5H2V10l1-7z" />
+        </svg>
+      )
+    case '/sidings':
+      return (
+        <svg
+          className="nav-svg"
+          viewBox="0 0 16 16"
+          width="14"
+          height="14"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          aria-hidden="true"
+        >
+          <path d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M7.5 8.5l6-6" />
+        </svg>
+      )
     default:
-      return undefined
+      return null
   }
 }
 
-interface NavItem {
+interface FixedPill {
+  text: string
+  kind?: 'in' | 'survey' | 'roadmap' | 'outbox' | 'siding'
+  active?: boolean
+  title?: string
+}
+
+function fixedPill(
+  href: string,
+  explicitCount: number | null | undefined,
+  sidebar: SidebarData | null,
+): FixedPill | null {
+  if (explicitCount !== undefined) {
+    if (explicitCount === null) return { text: '—', title: 'no data' }
+    return { text: String(explicitCount) }
+  }
+  if (!sidebar) return null
+  switch (href) {
+    case '/': {
+      if (sidebar.OpenUnavailable) return { text: '—', title: 'no data' }
+      const n = sidebar.AllOpenCount ?? 0
+      return {
+        text: `${n} open`,
+        kind: 'in',
+        active: n > 0,
+        title: 'Active open tickets across all lines',
+      }
+    }
+    case '/surveys': {
+      if (sidebar.ActiveSurveyUnavailable) return { text: '—', title: 'no data' }
+      const n = sidebar.ActiveSurveyCount ?? 0
+      return {
+        text: `${n} active`,
+        kind: 'survey',
+        active: n > 0,
+        title: `${n} active fleet surveys`,
+      }
+    }
+    case '/roadmap': {
+      if (sidebar.RoadmapUnavailable) return { text: '—', title: 'no data' }
+      const n = sidebar.RoadmapCount ?? 0
+      return {
+        text: `${n} entries`,
+        kind: 'roadmap',
+        active: n > 0,
+        title: `${n} roadmap entries you can read`,
+      }
+    }
+    case '/outbox': {
+      if (sidebar.OutboxUnavailable) return { text: '—', title: 'no data' }
+      const n = sidebar.OutboxCount ?? 0
+      return {
+        text: `${n} pending`,
+        kind: 'outbox',
+        active: n > 0,
+        title: `${n} pending outbound items`,
+      }
+    }
+    case '/sidings': {
+      if (sidebar.ExternalUnavailable) return { text: '—', title: 'no data' }
+      const ext = sidebar.ExternalSummary
+      if (!ext) return null
+      return {
+        text: `${ext.open_count} · ${ext.source_count}`,
+        kind: 'siding',
+        active: ext.open_count > 0,
+        title: `${ext.open_count} open across ${ext.source_count} sidings (${ext.total_count} total)`,
+      }
+    }
+    default:
+      return null
+  }
+}
+
+interface LineNavItem {
+  slug: string
   label: string
   href: string
-  count?: number | string | null
-  title?: string
-  /** Project lines: open tickets on the line (`↓`, green) and open tickets it filed elsewhere (`↑`, blue). */
-  incoming?: number | null
-  outgoing?: number | null
+  title: string
+  incoming: number | null
+  outgoing: number | null
+  isInbox?: boolean
 }
 
 function projectItem(
   p: ProjectNavItem,
-  filterHref: (slug: string) => string,
   unavailable?: boolean,
-): NavItem {
+  outgoingUnavailable?: boolean,
+): LineNavItem {
+  const href = `/?project=${encodeURIComponent(p.Slug)}`
   if (unavailable) {
     return {
+      slug: p.Slug,
       label: p.DisplayName || p.Slug,
-      href: filterHref(p.Slug),
-      count: null,
+      href,
       incoming: null,
       outgoing: null,
-      title: 'Count unavailable',
+      title: `${p.Slug} — count unavailable`,
+      isInbox: p.IsInbox || p.Slug === 'inbox',
     }
   }
-  const outgoing = p.OutgoingOpenCount ?? 0
+  const outgoing = outgoingUnavailable ? null : (p.OutgoingOpenCount ?? 0)
   return {
+    slug: p.Slug,
     label: p.DisplayName || p.Slug,
-    href: filterHref(p.Slug),
-    count: `${p.OpenCount}/${p.TotalCount}`,
+    href,
     incoming: p.OpenCount,
     outgoing,
-    title: `${p.OpenCount} open incoming of ${p.TotalCount} total; ${outgoing} open outgoing`,
+    title: `${p.Slug}: ${p.OpenCount} open incoming of ${p.TotalCount} total; ${outgoing ?? 'no data'} open outgoing`,
+    isInbox: p.IsInbox || p.Slug === 'inbox',
   }
 }
 
 /** A project line with no open incoming and no open outgoing work is "quiet" and folds away. */
-function isQuiet(item: NavItem): boolean {
+function isQuiet(item: LineNavItem): boolean {
   return item.incoming === 0 && (item.outgoing ?? 0) === 0
 }
 
+/** HumanAuthControl: certified human pill or unlock disclosure in the unified topbar. */
+function HumanAuthControl({ sidebar }: { sidebar?: SidebarData | null }) {
+  if (sidebar?.HumanAuthenticated) {
+    return (
+      <span
+        className="human-auth-badge human-verified"
+        title="Valid host-signed human browser session"
+      >
+        Certified Human
+      </span>
+    )
+  }
+  const origin = sidebar?.HumanAuthOrigin?.trim() ?? ''
+  const command = origin ? `flapboard auth browser --url ${origin}` : 'flapboard auth browser'
+  return (
+    <details className="human-auth-badge human-unverified">
+      <summary
+        className="human-auth-summary"
+        title="Human approval locked — click for unlock command"
+      >
+        Allegedly a Bot (unverified)
+      </summary>
+      <div className="human-auth-hint">
+        <p>Human approvals require a host-signed session cookie. Run on the host:</p>
+        <CmdCopy command={command} />
+      </div>
+    </details>
+  )
+}
+
+/** Sidebar footer build stamp with live stale-tab drift detection. */
+function SidebarBuildFooter({ sidebar }: { sidebar: SidebarData | null }) {
+  const initialBundle = useRef<string | null>(null)
+  const [copied, setCopied] = useState(false)
+  const build = sidebar?.Build ?? null
+
+  useEffect(() => {
+    if (build?.web_bundle && build.web_bundle !== 'none' && initialBundle.current === null) {
+      initialBundle.current = build.web_bundle
+    }
+  }, [build?.web_bundle])
+
+  const version = build?.version || 'dev'
+  const commit = build?.commit && build.commit !== 'unknown' ? build.commit : UI_COMMIT
+  const dirtyMark = build?.dirty ? '*' : ''
+  const label = `HUB ${version} · ${commit}${dirtyMark}`
+  const tooltip = [
+    `Hub: ${version} (${commit}${dirtyMark})`,
+    build?.build_time ? `Built: ${build.build_time}` : null,
+    build?.web_bundle ? `Bundle: ${build.web_bundle}` : null,
+    `Tab UI: ${UI_COMMIT}${UI_BUILT_AT ? ` (${UI_BUILT_AT})` : ''}`,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  const commitDrifted =
+    Boolean(build?.commit) &&
+    build!.commit !== 'unknown' &&
+    UI_COMMIT !== 'unknown' &&
+    build!.commit !== UI_COMMIT
+  const bundleDrifted =
+    Boolean(initialBundle.current) &&
+    Boolean(build?.web_bundle) &&
+    build!.web_bundle !== 'none' &&
+    build!.web_bundle !== initialBundle.current
+  const drifted = commitDrifted || bundleDrifted
+
+  const copyStamp = () => {
+    try {
+      void navigator.clipboard?.writeText(tooltip)
+    } catch {
+      /* ignore clipboard refusal */
+    }
+    setCopied(true)
+    window.setTimeout(() => setCopied(false), 1500)
+  }
+
+  return (
+    <footer className="sidebar-build-footer" aria-label="Build information">
+      <button
+        type="button"
+        className="build-stamp-btn"
+        title={tooltip}
+        data-testid="build-stamp"
+        onClick={copyStamp}
+      >
+        <span>{copied ? 'Copied build info' : label}</span>
+      </button>
+      {drifted ? (
+        <button
+          type="button"
+          className="build-drift-btn"
+          data-testid="build-drift-reload"
+          onClick={() => window.location.reload()}
+        >
+          Reload for {build?.commit || 'new build'}
+        </button>
+      ) : null}
+    </footer>
+  )
+}
+
 /**
- * AppShell: the unified station chrome of every route. The topbar carries breadcrumbs, the station
- * mode and identity, the shared Feedback and Docs controls, the 3-state theme selector, and the
- * live indicator. The sidebar is grouped into CONCOURSE, LINES (green `↓` incoming and blue `↑`
- * outgoing counts, quiet lines folded away), and SIDINGS, and collapses into a drawer on narrow
- * screens. Each fixed destination and project line carries `aria-current="page"` when it names the
- * current view. Live project and Outbox counts come from `sidebar`, or from the shell-wide counts
- * that the route's view publishes. Callers that pass only `lines` keep working unchanged.
- *
- * The theme is scoped to this shell (`.ds-shell[data-theme]`) and never writes the document root.
- * An explicit `initialTheme` (e.g. from the Storybook toolbar) wins whenever it changes.
+ * AppShell: the unified station chrome of every route (verbatim b5846ed^ visual hierarchy).
+ * Topbar carries brand flaps, contextual breadcrumbs (never redundant on `/`), DEV/READ-ONLY,
+ * HumanAuthControl, Send Feedback, 3-state theme selector, Docs badge, and ● LIVE indicator.
+ * Sidebar carries CONCOURSE (with icons, counts, and Inbox siding), LINES (with ↓in · ↑out legend
+ * and clean flex pills), SIDINGS, and the bottom Build Stamp footer.
  */
 export function AppShell({
   lines,
   sidebar: sidebarProp,
-  station,
+  station: stationProp,
+  crumbs: crumbsProp,
   children,
   initialTheme,
 }: {
   lines: NavLine[]
   sidebar?: SidebarData | null
   station?: StationIndicators
+  crumbs?: BreadcrumbItem[]
   children: ReactNode
   initialTheme?: ThemePref
 }) {
   const location = useLocation()
-  const shared = useContext(SidebarContext)?.sidebar ?? null
-  const sidebar = sidebarProp ?? shared
+  const sharedCtx = useContext(SidebarContext)
+  const sidebar = sidebarProp ?? sharedCtx?.sidebar ?? null
+  const station: StationIndicators = {
+    ...sharedCtx?.station,
+    ...stationProp,
+  }
   const [pref, setPref] = useState<ThemePref>(initialTheme ?? readStoredPref)
   const [systemLight, setSystemLight] = useState<boolean>(() => lightQuery()?.matches ?? false)
   const [query, setQuery] = useState('')
@@ -187,7 +452,6 @@ export function AppShell({
     if (initialTheme) setPref(initialTheme)
   }, [initialTheme])
 
-  // Follow live changes of the system scheme; only `auto` reads it.
   useEffect(() => {
     const mql = lightQuery()
     if (!mql) return
@@ -198,7 +462,6 @@ export function AppShell({
     return () => mql.removeEventListener('change', onChange)
   }, [])
 
-  // Persist only operator choices, never the initialTheme override, so mounts leave storage alone.
   const choose = (next: ThemePref) => {
     setPref(next)
     try {
@@ -210,62 +473,117 @@ export function AppShell({
 
   const theme: ThemeName = pref === 'auto' ? (systemLight ? 'light' : 'dark') : pref
 
-  const fixed: NavItem[] = lines.map((l) => ({
-    label: l.label,
-    href: l.href,
-    count: l.count !== undefined ? l.count : liveCount(l.href, sidebar),
-  }))
   const countsUnavailable = Boolean(sidebar?.OpenUnavailable)
-  const inbox: NavItem[] = sidebar?.InboxItem
-    ? [
-        projectItem(
-          sidebar.InboxItem,
-          (slug) => `/?project=${encodeURIComponent(slug)}`,
-          countsUnavailable,
-        ),
-      ]
-    : []
-  const projectFilter = (slug: string) => `/?project=${encodeURIComponent(slug)}`
-  const active = (sidebar?.TopProjects ?? sidebar?.AdoptedProjects ?? []).map((p) =>
-    projectItem(p, projectFilter, countsUnavailable),
-  )
-  const other = (sidebar?.OtherProjects ?? []).map((p) =>
-    projectItem(p, projectFilter, countsUnavailable),
-  )
+  const outgoingUnavailable = Boolean(sidebar?.OutgoingUnavailable)
 
-  const visible = filterNavLines([...fixed, ...inbox, ...active, ...other], query)
-  const visibleKeys = new Set(visible)
+  const inboxItem = sidebar?.InboxItem
+    ? projectItem(sidebar.InboxItem, countsUnavailable, outgoingUnavailable)
+    : null
+  const topProjects = (sidebar?.TopProjects ?? sidebar?.AdoptedProjects ?? []).map((p) =>
+    projectItem(p, countsUnavailable, outgoingUnavailable),
+  )
+  const otherProjects = (sidebar?.OtherProjects ?? []).map((p) =>
+    projectItem(p, countsUnavailable, outgoingUnavailable),
+  )
+  const allAdoptedCount =
+    sidebar?.AdoptedProjects?.length ?? topProjects.length + otherProjects.length
 
-  const renderItem = (item: NavItem) => {
+  const visibleFixed = filterNavLines(lines, query)
+  const concourseFixed = visibleFixed.filter((i) => !SIDING_HREFS.includes(i.href))
+  const sidingFixed = visibleFixed.filter((i) => SIDING_HREFS.includes(i.href))
+  const showInbox =
+    inboxItem !== null &&
+    (query.trim() === '' ||
+      `inbox siding ${inboxItem.label}`.toLowerCase().includes(query.trim().toLowerCase()))
+
+  const visibleLines = filterNavLines([...topProjects, ...otherProjects], query)
+  const liveLines = visibleLines.filter((i) => !isQuiet(i))
+  const quietLines = visibleLines.filter((i) => isQuiet(i))
+
+  // Contextual breadcrumb: never redundant on `/`, shows active sub-route or project filter.
+  const activeProject = new URLSearchParams(location.search).get('project')
+  const currentFixed = lines.find((i) => i.href !== '/' && isCurrentDestination(i.href, location))
+  const crumbs: BreadcrumbItem[] =
+    crumbsProp ??
+    (currentFixed
+      ? [{ label: currentFixed.label }]
+      : activeProject
+        ? [{ label: activeProject }]
+        : [])
+
+  const renderFixedItem = (item: NavLine) => {
     const current = isCurrentDestination(item.href, location)
-    const isLine = item.incoming !== undefined
+    const pill = fixedPill(item.href, item.count, sidebar)
     return (
       <li key={item.href + item.label}>
         <Link
           to={item.href}
+          aria-label={item.label}
+          aria-current={current ? 'page' : undefined}
+          className={current ? 'ds-nav-current' : undefined}
+          onClick={() => setNavOpen(false)}
+        >
+          <span className="nav-name-row">
+            <FixedNavIcon href={item.href} />
+            <span className="nav-name">{item.label}</span>
+          </span>
+          {pill ? (
+            <span className="nav-io">
+              <span
+                className="io-pill"
+                data-kind={pill.kind}
+                data-active={pill.active ? 'true' : undefined}
+                title={pill.title}
+              >
+                {pill.text}
+              </span>
+            </span>
+          ) : null}
+        </Link>
+      </li>
+    )
+  }
+
+  const renderLineItem = (item: LineNavItem) => {
+    const current = isCurrentDestination(item.href, location)
+    return (
+      <li key={item.href}>
+        <Link
+          to={item.href}
+          aria-label={item.label}
           aria-current={current ? 'page' : undefined}
           title={item.title}
           className={current ? 'ds-nav-current' : undefined}
           onClick={() => setNavOpen(false)}
         >
-          {item.label}
-          {isLine ? <LineCounts item={item} /> : null}
+          <span className="nav-name">{item.label}</span>
+          <span className="nav-io">
+            <span
+              className="io-pill"
+              data-kind="in"
+              data-active={(item.incoming ?? 0) > 0 ? 'true' : undefined}
+              title={`${item.incoming ?? 'no data'} open incoming for ${item.slug}`}
+            >
+              ↓{item.incoming === null ? '—' : item.incoming}
+            </span>
+            <span
+              className="io-pill"
+              data-kind="out"
+              data-active={(item.outgoing ?? 0) > 0 ? 'true' : undefined}
+              title={`${item.outgoing ?? 'no data'} open outgoing filed by ${item.slug}`}
+            >
+              ↑{item.outgoing === null ? '—' : item.outgoing}
+            </span>
+          </span>
         </Link>
-        {item.count !== undefined && (
-          <span className="ds-nav-count">{item.count === null ? '—' : item.count}</span>
-        )}
       </li>
     )
   }
 
-  const fixedVisible = fixed.filter((i) => visibleKeys.has(i))
-  const concourseItems = fixedVisible.filter((i) => !SIDING_HREFS.includes(i.href))
-  const sidingItems = fixedVisible.filter((i) => SIDING_HREFS.includes(i.href))
-  const lineItems = [...inbox, ...active, ...other].filter((i) => visibleKeys.has(i))
-  const liveLines = lineItems.filter((i) => !isQuiet(i))
-  const quietLines = lineItems.filter((i) => isQuiet(i))
-
-  const current = fixed.find((i) => i.href !== '/' && isCurrentDestination(i.href, location))
+  const hasExplicitLive = stationProp !== undefined && 'live' in stationProp
+  const liveStatus: LiveStatus | undefined = hasExplicitLive
+    ? stationProp.live
+    : (sharedCtx?.station?.live ?? (sharedCtx ? 'LIVE' : undefined))
 
   return (
     <div className="ds-shell" data-theme={theme}>
@@ -306,28 +624,24 @@ export function AppShell({
               </span>
             ))}
           </Link>
-          <nav className="ds-crumbs" aria-label="Station">
-            <Link to="/">Concourse</Link>
-            {current ? (
-              <>
-                {' / '}
-                <span>{current.label}</span>
-              </>
-            ) : null}
-          </nav>
-          {station?.dev ? <span className="ds-station-badge dev-badge">DEV</span> : null}
-          {station?.readOnly ? <span className="ds-station-badge ro-badge">READ-ONLY</span> : null}
-          {station?.humanAuth ? (
-            <span className="ds-station-badge">{station.humanAuth}</span>
+          {crumbs.length > 0 ? (
+            <nav className="ds-crumbs" aria-label="Station">
+              {crumbs.map((c, idx) => (
+                <span key={`${c.label}-${idx}`}>
+                  {'/ '}
+                  {c.href ? <Link to={c.href}>{c.label}</Link> : c.label}
+                </span>
+              ))}
+            </nav>
           ) : null}
+          {station.dev ? <span className="ds-station-badge dev-badge">DEV</span> : null}
+          {station.readOnly ? <span className="ds-station-badge ro-badge">READ-ONLY</span> : null}
         </div>
         <div className="ds-topbar-right">
-          <Link to="/feedback" className="ds-btn">
-            Feedback
+          <HumanAuthControl sidebar={sidebar} />
+          <Link to="/feedback" className="btn btn-muted">
+            Send Feedback
           </Link>
-          <span className="link-mode-badge" title="Document link target">
-            Docs: {sidebar?.VantageActive ? 'Vantage' : 'GitHub'}
-          </span>
           <div className="ds-theme" role="group" aria-label="Theme">
             {THEME_PREFS.map((p) => (
               <button
@@ -341,15 +655,26 @@ export function AppShell({
               </button>
             ))}
           </div>
-          {station?.live ? (
+          <span
+            className="link-mode-badge"
+            data-vantage={sidebar?.VantageActive ? 'true' : undefined}
+            title={
+              sidebar?.VantageActive
+                ? 'Documentation links open in Vantage (local doc viewer)'
+                : 'Documentation links open on GitHub'
+            }
+          >
+            Docs: {sidebar?.VantageActive ? 'Vantage' : 'GitHub'}
+          </span>
+          {liveStatus ? (
             <span
               className="ds-live"
-              data-live={station.live}
+              data-live={liveStatus}
               role="status"
               aria-label="Live connection"
             >
               <span className="ds-live-dot" aria-hidden="true" />
-              <span>{station.live}</span>
+              <span>{liveStatus}</span>
             </span>
           ) : null}
         </div>
@@ -362,55 +687,80 @@ export function AppShell({
         <input
           type="search"
           aria-label="Filter lines"
-          placeholder="Filter lines"
+          placeholder="Filter lines…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        {concourseItems.length > 0 ? (
-          <>
-            <div className="ds-nav-label">Concourse</div>
-            <ul>{concourseItems.map(renderItem)}</ul>
-          </>
+        {concourseFixed.length > 0 || showInbox ? (
+          <div className="sidebar-section">
+            <p className="ds-nav-label">Concourse</p>
+            <ul>
+              {concourseFixed.map(renderFixedItem)}
+              {showInbox && inboxItem ? (
+                <li key={inboxItem.href}>
+                  <Link
+                    to={inboxItem.href}
+                    aria-label={inboxItem.label}
+                    aria-current={
+                      isCurrentDestination(inboxItem.href, location) ? 'page' : undefined
+                    }
+                    title={inboxItem.title}
+                    className={
+                      isCurrentDestination(inboxItem.href, location) ? 'ds-nav-current' : undefined
+                    }
+                    onClick={() => setNavOpen(false)}
+                  >
+                    <span className="nav-name-row">
+                      <FixedNavIcon href="/?project=inbox" />
+                      <span className="nav-name">
+                        Inbox <span className="nav-hint">siding</span>
+                      </span>
+                    </span>
+                    <span className="nav-io">
+                      <span
+                        className="io-pill"
+                        data-kind="inbox"
+                        data-active={(inboxItem.incoming ?? 0) > 0 ? 'true' : undefined}
+                        title="Untriaged tickets waiting in inbox"
+                      >
+                        {inboxItem.incoming === null ? '—' : inboxItem.incoming}
+                      </span>
+                    </span>
+                  </Link>
+                </li>
+              ) : null}
+            </ul>
+          </div>
         ) : null}
         {liveLines.length > 0 || quietLines.length > 0 ? (
-          <>
-            <div className="ds-nav-label">Lines</div>
-            <ul>{liveLines.map(renderItem)}</ul>
-          </>
+          <div className="sidebar-section">
+            <div className="sidebar-label-row">
+              <p className="ds-nav-label">Lines ({allAdoptedCount})</p>
+              <span
+                className="sidebar-legend"
+                title="Incoming open for project / Outgoing open filed by project"
+              >
+                ↓in · ↑out
+              </span>
+            </div>
+            <ul>{liveLines.map(renderLineItem)}</ul>
+            {quietLines.length > 0 ? (
+              <details className="ds-nav-quiet" open={query.trim() !== '' || undefined}>
+                <summary>{quietLines.length} quiet lines</summary>
+                <ul>{quietLines.map(renderLineItem)}</ul>
+              </details>
+            ) : null}
+          </div>
         ) : null}
-        {quietLines.length > 0 ? (
-          <details className="ds-nav-quiet" open={query.trim() !== ''}>
-            <summary>{quietLines.length} quiet lines</summary>
-            <ul>{quietLines.map(renderItem)}</ul>
-          </details>
+        {sidingFixed.length > 0 ? (
+          <div className="sidebar-section">
+            <p className="ds-nav-label">Sidings</p>
+            <ul>{sidingFixed.map(renderFixedItem)}</ul>
+          </div>
         ) : null}
-        {sidingItems.length > 0 ? (
-          <>
-            <div className="ds-nav-label">Sidings</div>
-            <ul>{sidingItems.map(renderItem)}</ul>
-          </>
-        ) : null}
+        <SidebarBuildFooter sidebar={sidebar} />
       </nav>
       <main className="ds-main">{children}</main>
     </div>
-  )
-}
-
-/**
- * The `↓` incoming (green) and `↑` outgoing (blue) open counts of a project line. The badges are
- * decorative: the link keeps its exact name, and the open/total count sits in the row beside it.
- */
-function LineCounts({ item }: { item: NavItem }) {
-  const incoming = item.incoming
-  const outgoing = item.outgoing
-  return (
-    <span className="ds-line-counts" aria-hidden="true">
-      <span className="ds-badge-in">
-        ↓ {incoming === null || incoming === undefined ? '—' : incoming}
-      </span>
-      {typeof outgoing === 'number' && outgoing > 0 ? (
-        <span className="ds-badge-out">↑ {outgoing}</span>
-      ) : null}
-    </span>
   )
 }

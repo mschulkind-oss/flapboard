@@ -55,13 +55,13 @@ function viewFor(url: string): unknown {
 
 /** Routes and the sidebar destination each one marks current (tickets name no fixed line). */
 const routes: { path: string; current: string | null }[] = [
-  { path: '/', current: 'Concourse board' },
+  { path: '/', current: 'All Lines' },
   { path: '/tickets/FLAP-14', current: null },
   { path: '/sidings', current: 'Sidings' },
   { path: '/surveys', current: 'Surveys' },
   { path: '/outbox', current: 'Outbox' },
-  { path: '/roadmap', current: 'Roadmap' },
-  { path: '/feedback', current: 'Feedback' },
+  { path: '/roadmap', current: 'Roadmap & Docs' },
+  { path: '/feedback', current: null },
 ]
 
 describe('every route renders inside the unified AppShell', () => {
@@ -104,9 +104,7 @@ describe('every route renders inside the unified AppShell', () => {
       expect(within(nav).getByRole('link', { name: 'Surveys' }).parentElement).toHaveTextContent(
         '2',
       )
-      expect(within(nav).getByRole('link', { name: 'Alpha' }).parentElement).toHaveTextContent(
-        '3/9',
-      )
+      expect(within(nav).getByRole('link', { name: 'Alpha' }).parentElement).toHaveTextContent('↓3')
       await waitFor(() => expect(container.querySelector('main .ds-page')).not.toBeNull())
 
       const marked = within(nav)

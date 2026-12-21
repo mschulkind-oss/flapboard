@@ -78,7 +78,7 @@ describe('BoardPage', () => {
     })
     renderAt('/')
     await screen.findByText('Board refresh stalls after reconnect')
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search' }), {
+    fireEvent.change(screen.getByRole('searchbox', { name: /search/i }), {
       target: { value: 'csv' },
     })
     expect(await screen.findByText('Export CSV of dispatch table')).toBeInTheDocument()
@@ -232,11 +232,11 @@ describe('BoardPage', () => {
     await screen.findByText('Board refresh stalls after reconnect')
     expect(screen.queryByRole('group', { name: 'Active filters' })).not.toBeInTheDocument()
     const group = screen.getByRole('group', { name: 'Status' })
-    expect(within(group).getByRole('button', { name: 'Active' })).toHaveAttribute(
+    expect(within(group).getByRole('button', { name: /^Active\b/ })).toHaveAttribute(
       'aria-pressed',
       'true',
     )
-    expect(within(group).getByRole('button', { name: 'All' })).toBeInTheDocument()
+    expect(within(group).getByRole('button', { name: /^All\b/ })).toBeInTheDocument()
   })
 
   it('forwards priority, severity, topic, and label filters and chips remove them', async () => {
@@ -255,17 +255,14 @@ describe('BoardPage', () => {
   it('clicking a status segment forwards it to /v1/ui/board', async () => {
     renderAt('/')
     await screen.findByText('Board refresh stalls after reconnect')
-    fireEvent.click(screen.getByRole('button', { name: 'All' }))
+    fireEvent.click(screen.getByRole('button', { name: /^All\b/ }))
     await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/v1/ui/board?status=all'))
   })
 
   it('the shell exposes Feedback and Docs controls and a LIVE badge', async () => {
     renderAt('/')
     await screen.findByText('Board refresh stalls after reconnect')
-    expect(screen.getAllByRole('link', { name: 'Feedback' })[0]).toHaveAttribute(
-      'href',
-      '/feedback',
-    )
+    expect(screen.getByRole('link', { name: 'Send Feedback' })).toHaveAttribute('href', '/feedback')
     expect(screen.getByText(/^Docs:/)).toBeInTheDocument()
   })
 
@@ -328,7 +325,7 @@ describe('BoardPage outgoing dispatches and dispatch chips', () => {
     renderAt('/')
     await screen.findByRole('table', { name: 'Dispatch tickets' })
     expect(screen.queryByRole('table', { name: 'Outgoing dispatches' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('link', { name: /beta: 1 open of 2 filed/ }))
+    fireEvent.click(screen.getByRole('link', { name: /^beta\s*1$/ }))
     const outgoing = await screen.findByRole('table', { name: 'Outgoing dispatches' })
     expect(within(outgoing).getByRole('columnheader', { name: 'TARGET LINE' })).toBeInTheDocument()
     expect(

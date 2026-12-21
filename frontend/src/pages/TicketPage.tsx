@@ -929,44 +929,11 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
   )
 }
 
-/** HumanAuthControl: a certified human badge, or the calm unlock disclosure for unverified sessions. */
-function HumanAuthControl({ sidebar }: { sidebar?: SidebarData | null }) {
-  if (sidebar?.HumanAuthenticated) {
-    return (
-      <span
-        className="human-auth-badge human-verified"
-        title="Valid host-signed human browser session"
-      >
-        Certified Human
-      </span>
-    )
-  }
-  const origin = sidebar?.HumanAuthOrigin?.trim() ?? ''
-  const command = origin ? `flapboard auth browser --url ${origin}` : 'flapboard auth browser'
-  return (
-    <details className="human-auth-badge human-unverified">
-      <summary title="Human approval locked — click for unlock command">
-        Allegedly a Bot (unverified)
-      </summary>
-      <div className="human-auth-hint">
-        <p>Human approvals require a host-signed session cookie. Run on the host:</p>
-        <CmdCopy command={command} />
-      </div>
-    </details>
-  )
-}
-
 /**
- * TicketChrome is the ticket route's header inside the shared AppShell: the breadcrumb trail, the
- * mode and link-target badges, human-auth status, and the back link to the project line.
+ * TicketChrome is the ticket route's compact back-to-line header inside the shared AppShell
+ * (breadcrumbs and HumanAuthControl now live in the unified AppShell topbar).
  */
-function TicketChrome({
-  ticket,
-  sidebar,
-}: {
-  ticket: { id: string; project: string }
-  sidebar?: SidebarData | null
-}) {
+function TicketChrome({ ticket }: { ticket: { id: string; project: string } }) {
   return (
     <header className="ticket-topbar-page">
       <nav className="ticket-crumbs" aria-label="Breadcrumb">
@@ -975,7 +942,6 @@ function TicketChrome({
         <strong>{ticket.id}</strong>
       </nav>
       <div className="ticket-topbar-group">
-        <HumanAuthControl sidebar={sidebar} />
         <a href={`/?project=${encodeURIComponent(ticket.project)}`} className="ds-btn">
           ← {ticket.project}
         </a>
@@ -1013,13 +979,17 @@ export function TicketState({
         lines={NAV_LINES}
         sidebar={view.Sidebar}
         station={{ dev: view.DevMode, readOnly: view.ReadOnly, live }}
+        crumbs={[
+          {
+            label: view.Ticket.project,
+            href: `/?project=${encodeURIComponent(view.Ticket.project)}`,
+          },
+          { label: view.Ticket.id },
+        ]}
         initialTheme={initialTheme}
       >
         <div className="ds-page ticket-page">
-          <TicketChrome
-            ticket={{ id: view.Ticket.id, project: view.Ticket.project }}
-            sidebar={view.Sidebar}
-          />
+          <TicketChrome ticket={{ id: view.Ticket.id, project: view.Ticket.project }} />
           {refreshError && <StaleBanner error={refreshError} onRetry={() => onChanged?.()} />}
           <TicketDetail view={view} onChanged={onChanged} />
         </div>

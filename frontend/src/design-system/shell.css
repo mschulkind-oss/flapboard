@@ -1,10 +1,11 @@
-/* Station shell additions: breadcrumbs, line direction badges, quiet-line fold, and mobile drawer. */
+/* Station shell: topbar pills, human-auth disclosure, sidebar icons/badges, quiet fold, build stamp, and mobile drawer. */
 
 .ds-crumbs {
   display: flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
+  font-family: var(--mono);
   font-size: 12px;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -13,6 +14,9 @@
 }
 .ds-crumbs a {
   color: var(--text-secondary);
+}
+.ds-crumbs a:hover {
+  color: var(--amber-ink);
 }
 .ds-crumbs span {
   color: var(--text);
@@ -31,29 +35,242 @@
   cursor: pointer;
 }
 
-.ds-line-counts {
-  display: inline-flex;
-  gap: 6px;
-  flex-shrink: 0;
+/* Topbar docs mode pill */
+.link-mode-badge {
   font-family: var(--mono);
   font-size: 11px;
-  font-variant-numeric: tabular-nums;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
-.ds-badge-in {
+.link-mode-badge[data-vantage='true'] {
+  background: rgba(56, 210, 186, 0.12);
+  color: var(--teal);
+  border-color: rgba(56, 210, 186, 0.4);
+}
+
+/* Topbar human-auth control (verbatim b5846ed^) */
+.human-auth-badge {
+  position: relative;
+  font-family: var(--mono);
+  font-size: 11px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.human-auth-badge.human-verified {
+  padding: 3px 8px;
+  background: rgba(56, 193, 114, 0.12);
+  color: var(--green);
+  border-color: rgba(56, 193, 114, 0.38);
+}
+.human-auth-badge.human-unverified {
+  background: var(--amber-dim);
+  color: var(--amber-ink);
+  border-color: rgba(234, 179, 70, 0.4);
+}
+.human-auth-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 3px 8px;
+  user-select: none;
+}
+.human-auth-summary::-webkit-details-marker {
+  display: none;
+}
+.human-auth-hint {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 50;
+  min-width: 20rem;
+  max-width: 30rem;
+  padding: 12px 14px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  color: var(--text);
+  white-space: normal;
+  line-height: 1.45;
+}
+.human-auth-hint p {
+  margin: 0 0 8px;
+  font-family: var(--sans);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Sidebar sections, icons, and aligned ↓in / ↑out pills (verbatim b5846ed^) */
+.sidebar-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0 7px 3px;
+}
+.sidebar-label-row .ds-nav-label {
+  padding: 0;
+}
+.sidebar-legend {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  opacity: 0.9;
+}
+.nav-name-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.nav-svg {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.ds-sidebar li a[aria-current='page'] .nav-svg,
+.ds-sidebar li a.ds-nav-current .nav-svg {
+  color: var(--amber-ink);
+}
+.nav-name {
+  font-weight: 600;
+  font-size: 13px;
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nav-hint {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: 3px;
+}
+.nav-io {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.io-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--chip-bg);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.io-pill[data-kind='in'][data-active='true'] {
+  background: rgba(56, 193, 114, 0.14);
+  border-color: rgba(56, 193, 114, 0.35);
   color: var(--green);
 }
-.ds-badge-out {
+.io-pill[data-kind='out'][data-active='true'] {
+  background: rgba(93, 166, 245, 0.14);
+  border-color: rgba(93, 166, 245, 0.35);
   color: var(--blue);
+}
+.io-pill[data-kind='inbox'][data-active='true'] {
+  background: var(--amber-dim);
+  border-color: rgba(234, 179, 70, 0.45);
+  color: var(--amber-ink);
+}
+.io-pill[data-kind='survey'][data-active='true'] {
+  background: rgba(177, 140, 245, 0.14);
+  border-color: rgba(177, 140, 245, 0.35);
+  color: var(--purple);
+}
+.io-pill[data-kind='outbox'][data-active='true'] {
+  background: var(--amber-dim);
+  border-color: rgba(234, 179, 70, 0.45);
+  color: var(--amber-ink);
+}
+.io-pill[data-kind='roadmap'][data-active='true'] {
+  background: rgba(56, 210, 186, 0.12);
+  border-color: rgba(56, 210, 186, 0.35);
+  color: var(--teal);
 }
 
 .ds-nav-quiet {
-  margin-top: 6px;
+  margin-top: 4px;
 }
 .ds-nav-quiet summary {
   cursor: pointer;
+  font-family: var(--mono);
   font-size: 11px;
   color: var(--muted);
-  padding: 2px 6px;
+  padding: 3px 7px;
+  border-radius: 4px;
+}
+.ds-nav-quiet summary:hover {
+  background: var(--panel);
+  color: var(--text);
+}
+
+/* Sidebar footer: build stamp + live stale-tab drift banner */
+.sidebar-build-footer {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.build-stamp-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  text-align: left;
+}
+.build-stamp-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+.build-drift-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--amber);
+  background: var(--amber-dim);
+  color: var(--amber-ink);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.build-drift-btn:hover {
+  background: var(--amber);
+  color: var(--btn-ink);
 }
 
 @media (max-width: 860px) {
@@ -64,7 +281,6 @@
   .ds-sidebar.ds-nav-closed {
     display: none;
   }
-  /* Touch targets: topbar buttons, segmented controls, chips, and filter fields are at least 28px tall. */
   .ds-btn,
   .ds-seg-btn,
   .ds-chip,

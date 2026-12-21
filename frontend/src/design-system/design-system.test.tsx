@@ -257,7 +257,11 @@ describe('AppShell', () => {
     expect(screen.getByRole('link', { name: 'Outbox' }).parentElement).toHaveTextContent('7')
     expect(screen.getByRole('link', { name: 'Surveys' }).parentElement).toHaveTextContent('2')
     expect(screen.getByRole('link', { name: 'Alpha' })).toHaveTextContent('Alpha')
-    expect(screen.getByText('3/9')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Alpha' })).toHaveTextContent('↓3')
+    expect(screen.getByRole('link', { name: 'Alpha' })).toHaveAttribute(
+      'title',
+      expect.stringContaining('9 total'),
+    )
     expect(screen.getByRole('link', { name: 'beta' })).toBeInTheDocument()
   })
 

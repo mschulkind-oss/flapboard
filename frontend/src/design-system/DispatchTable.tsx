@@ -2,23 +2,25 @@ import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import type { BoardRow } from '../api/types'
 import { RelativeTime } from '../components/RelativeTime'
-import { Badge, type Tone } from './Primitives'
 import './dispatch.css'
 
 /**
- * DispatchTable: the narrative ticket-queue family (DESIGN.md §4, parity-recovery §2.1). Compact
- * metadata tracks (ID, optional LINE, STATE, UPDATED, REPORTER) plus one flexible DISPATCH track
- * for the title, labels, reply count and conditional flags. Plain rows reserve no empty flag or
- * reply rows. Rectangular matrices keep using DenseTable.
+ * DispatchTable: the narrative ticket-queue family (verbatim b5846ed^ visual vocabulary).
+ * Compact metadata tracks (ID, optional LINE, STATE, UPDATED, REPORTER) plus one flexible
+ * DISPATCH track for crisp --text title, labels/topics, speech-bubble reply count, and semantic
+ * severity / survey / external flags.
  */
 export interface DispatchTableProps {
   caption: string
   rows: BoardRow[]
   /** Show the LINE column (omitted on single-project incoming views). */
   showLine: boolean
-  lineHeader?: 'LINE' | 'TARGET LINE'
+  lineHeader?: 'LINE' | 'TARGET LINE' | 'SIDING'
+  dispatchHeader?: 'DISPATCH' | 'FRICTION & REPRO'
   /** Header for the time track: UPDATED on the board, CLEARED in Recently Cleared. */
   timeHeader?: 'UPDATED' | 'CLEARED'
+  /** Style rows as cleared (green ID, muted title). */
+  cleared?: boolean
   /** When set, row metadata chips are buttons that report the filter they stand for. */
   onFilter?: (filter: DispatchFilter) => void
   /** The current filter values, used to mark chips whose filter is applied (aria-pressed). */
@@ -34,17 +36,6 @@ export interface DispatchFilter {
   value: string
 }
 
-const STATUS_TONE: Record<string, Tone> = {
-  open: 'warn',
-  triaged: 'info',
-  in_progress: 'info',
-  needs_info: 'danger',
-  paused: 'neutral',
-  resolved: 'ok',
-  closed: 'ok',
-  wontfix: 'neutral',
-}
-
 function ticketHref(row: BoardRow): string {
   return `/tickets/${row.DisplayID || row.Ticket.id}`
 }
@@ -54,12 +45,10 @@ interface MetaChipProps {
   className: string
   onFilter?: (filter: DispatchFilter) => void
   activeFilters?: Partial<Record<DispatchFilterKey, string>>
-  /** Data attribute the stylesheet keys on (data-priority, data-severity). */
   data?: Record<string, string>
   children: ReactNode
 }
 
-/** A row metadata chip: a plain element without onFilter, else a button that applies or toggles its filter. */
 function MetaChip({ filter, className, onFilter, activeFilters, data, children }: MetaChipProps) {
   if (!onFilter) {
     return (
@@ -89,7 +78,9 @@ export function DispatchTable({
   rows,
   showLine,
   lineHeader = 'LINE',
+  dispatchHeader = 'DISPATCH',
   timeHeader = 'UPDATED',
+  cleared = false,
   onFilter,
   activeFilters,
 }: DispatchTableProps) {
@@ -109,7 +100,7 @@ export function DispatchTable({
             STATE
           </th>
           <th scope="col" className="ds-dp-dispatch">
-            DISPATCH
+            {dispatchHeader}
           </th>
           <th scope="col" className="ds-dp-time">
             {timeHeader}
@@ -125,9 +116,11 @@ export function DispatchTable({
           const labels = t.labels ?? []
           const topics = t.topics ?? []
           const replies = row.CommentCount
-          const flags = Boolean(t.severity) || Boolean(row.ExternalShortRef) || row.SurveyTotal > 0
+          const hasFlags =
+            Boolean(t.severity) || Boolean(row.ExternalShortRef) || row.SurveyTotal > 0
+          const hasMeta = labels.length + topics.length > 0 || replies > 0 || hasFlags
           return (
-            <tr key={t.id}>
+            <tr key={t.id} className={cleared ? 'row-cleared' : undefined}>
               <td className="ds-dp-id">
                 <Link className="ds-dp-canon" to={ticketHref(row)}>
                   {t.id}
@@ -137,6 +130,7 @@ export function DispatchTable({
                 <td className="ds-dp-line">
                   <MetaChip
                     className="ds-dp-chip"
+                    data={t.project === 'inbox' ? { 'data-inbox': 'true' } : undefined}
                     filter={{ key: 'project', value: t.project }}
                     onFilter={onFilter}
                     activeFilters={activeFilters}
@@ -146,81 +140,116 @@ export function DispatchTable({
                 </td>
               ) : null}
               <td className="ds-dp-state">
-                <Badge tone={STATUS_TONE[t.status] ?? 'neutral'}>{t.status || 'no data'}</Badge>
-                <MetaChip
-                  className="ds-dp-kind"
-                  filter={{ key: 'kind', value: t.kind }}
-                  onFilter={onFilter}
-                  activeFilters={activeFilters}
-                >
-                  {t.kind}
-                </MetaChip>
-                {t.priority && t.priority !== 'normal' ? (
+                <span className="state-cluster">
                   <MetaChip
-                    className="ds-dp-prio"
-                    data={{ 'data-priority': t.priority }}
-                    filter={{ key: 'priority', value: t.priority }}
+                    className="status-pill"
+                    data={t.status ? { 'data-status': t.status } : undefined}
+                    filter={{ key: 'status', value: t.status }}
                     onFilter={onFilter}
                     activeFilters={activeFilters}
                   >
-                    {t.priority}
+                    {t.status ? t.status.toUpperCase() : 'NO DATA'}
                   </MetaChip>
-                ) : null}
+                  <MetaChip
+                    className="ds-dp-kind"
+                    filter={{ key: 'kind', value: t.kind }}
+                    onFilter={onFilter}
+                    activeFilters={activeFilters}
+                  >
+                    {t.kind}
+                  </MetaChip>
+                  {t.priority && t.priority !== 'normal' ? (
+                    <MetaChip
+                      className="ds-dp-prio"
+                      data={{ 'data-priority': t.priority }}
+                      filter={{ key: 'priority', value: t.priority }}
+                      onFilter={onFilter}
+                      activeFilters={activeFilters}
+                    >
+                      {t.priority}
+                    </MetaChip>
+                  ) : null}
+                </span>
               </td>
               <td className="ds-dp-dispatch">
                 <Link className="ds-dp-title" to={ticketHref(row)}>
                   {t.title}
                 </Link>
                 {row.Snippet ? <p className="ds-dp-snippet">{row.Snippet}</p> : null}
-                {labels.length + topics.length > 0 ? (
-                  <span className="ds-dp-labels">
-                    {labels.map((l) => (
-                      <MetaChip
-                        key={`label:${l}`}
-                        className="ds-dp-label"
-                        filter={{ key: 'label', value: l }}
-                        onFilter={onFilter}
-                        activeFilters={activeFilters}
-                      >
-                        {l}
-                      </MetaChip>
-                    ))}
-                    {topics.map((tp) => (
-                      <MetaChip
-                        key={`topic:${tp}`}
-                        className="ds-dp-label"
-                        filter={{ key: 'topic', value: tp }}
-                        onFilter={onFilter}
-                        activeFilters={activeFilters}
-                      >
-                        {tp}
-                      </MetaChip>
-                    ))}
-                  </span>
-                ) : null}
-                {replies > 0 ? (
-                  <span className="reply-pill">{`${replies} ${replies === 1 ? 'reply' : 'replies'}`}</span>
-                ) : null}
-                {flags ? (
-                  <span className="dispatch-flags">
-                    {t.severity ? (
-                      <MetaChip
-                        className="ds-dp-severity"
-                        data={{ 'data-severity': t.severity }}
-                        filter={{ key: 'severity', value: t.severity }}
-                        onFilter={onFilter}
-                        activeFilters={activeFilters}
-                      >
-                        {t.severity}
-                      </MetaChip>
+                {hasMeta ? (
+                  <div className="ds-dp-meta-line">
+                    {labels.length + topics.length > 0 ? (
+                      <span className="ds-dp-labels">
+                        {topics.map((tp) => (
+                          <MetaChip
+                            key={`topic:${tp}`}
+                            className="ds-dp-label"
+                            filter={{ key: 'topic', value: tp }}
+                            onFilter={onFilter}
+                            activeFilters={activeFilters}
+                          >
+                            #{tp}
+                          </MetaChip>
+                        ))}
+                        {labels.map((l) => (
+                          <MetaChip
+                            key={`label:${l}`}
+                            className="ds-dp-label"
+                            filter={{ key: 'label', value: l }}
+                            onFilter={onFilter}
+                            activeFilters={activeFilters}
+                          >
+                            {l}
+                          </MetaChip>
+                        ))}
+                      </span>
                     ) : null}
-                    {row.SurveyTotal > 0 ? (
-                      <span className="ds-dp-survey">{`${row.SurveyResponded}/${row.SurveyTotal} survey`}</span>
+                    {replies > 0 ? (
+                      <span
+                        className="reply-pill"
+                        title={`${replies} ${replies === 1 ? 'reply' : 'replies'}`}
+                      >
+                        <svg
+                          viewBox="0 0 16 16"
+                          width="12"
+                          height="12"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.4"
+                          aria-hidden="true"
+                        >
+                          <path d="M2 2.5h12v8H8l-3.5 3v-3H2z" />
+                        </svg>
+                        {replies}
+                      </span>
                     ) : null}
-                    {row.ExternalShortRef ? (
-                      <span className="ds-dp-external">{row.ExternalShortRef}</span>
+                    {hasFlags ? (
+                      <span className="dispatch-flags">
+                        {row.SurveyTotal > 0 ? (
+                          <span
+                            className="ds-dp-survey"
+                            title={`Survey: ${row.SurveyResponded}/${row.SurveyTotal} responded`}
+                          >
+                            SURVEY {row.SurveyResponded}/{row.SurveyTotal}
+                          </span>
+                        ) : null}
+                        {t.severity ? (
+                          <MetaChip
+                            className="ds-dp-severity"
+                            data={{ 'data-severity': t.severity }}
+                            filter={{ key: 'severity', value: t.severity }}
+                            onFilter={onFilter}
+                            activeFilters={activeFilters}
+                          >
+                            {t.severity}
+                          </MetaChip>
+                        ) : null}
+                        {row.ExternalShortRef ? (
+                          <span className="ds-dp-external">{row.ExternalShortRef}</span>
+                        ) : null}
+                      </span>
                     ) : null}
-                  </span>
+                  </div>
                 ) : null}
               </td>
               <td className="ds-dp-time">

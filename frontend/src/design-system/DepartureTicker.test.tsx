@@ -21,6 +21,7 @@ function renderTicker(items = ITEMS) {
 
 describe('DepartureTicker automatic rotation', () => {
   beforeEach(() => {
+    window.localStorage.clear()
     vi.useFakeTimers()
     vi.stubGlobal(
       'matchMedia',
@@ -61,7 +62,7 @@ describe('DepartureTicker automatic rotation', () => {
   it('does not advance while paused', () => {
     renderTicker()
     act(() => {
-      screen.getByRole('button', { name: 'Pause' }).click()
+      screen.getByRole('button', { name: /pause/i }).click()
     })
     act(() => {
       vi.advanceTimersByTime(DEPARTURE_PERIOD_MS * 2)

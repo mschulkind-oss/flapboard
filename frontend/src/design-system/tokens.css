@@ -17,6 +17,7 @@
 
   --border: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.14);
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.045);
 
   --text: #ced6e2;
   --text-secondary: #98a4b7;
@@ -34,13 +35,29 @@
   --chip-bg: #12161e;
   --head-bg: rgba(0, 0, 0, 0.24);
   --code-bg: #0c0f15;
+  --inline-code-bg: rgba(255, 255, 255, 0.06);
   --label-bg: #222937;
   --label-text: #b2bfd4;
   --btn-ink: #14171f;
 
+  /* Mechanical split-flap tokens (dark gunmetal, verbatim b5846ed^) */
+  --flap-bezel: #0c0e13;
+  --flap-bezel-border: #2b3240;
+  --flap-cell-bg: #171b23;
+  --flap-cell-border: #2c3342;
+  --flap-space-bg: #12151c;
+  --flap-space-border: #212733;
+  --flap-top: linear-gradient(180deg, #232833 0%, #1b2029 100%);
+  --flap-bottom: linear-gradient(180deg, #161a22 0%, #1e232e 100%);
+  --flap-seam: #090b0f;
   --flap-logo-bg: linear-gradient(180deg, #252a34 0%, #252a34 49%, #14171d 50%, #1d222b 100%);
   --flap-logo-border: #353d4d;
   --flap-id: #f5b942;
+  --flap-status: #38c172;
+  --flap-title: #dde3ed;
+  --flap-ctrl-bg: #171b23;
+  --flap-ctrl-border: #2c3342;
+  --flap-ctrl-text: #98a4b7;
 
   --s-1: 4px;
   --s-2: 8px;
@@ -67,6 +84,7 @@
 
   --border: rgba(28, 32, 40, 0.1);
   --border-strong: rgba(28, 32, 40, 0.18);
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.75);
 
   --text: #1f242d;
   --text-secondary: #485161;
@@ -84,13 +102,29 @@
   --chip-bg: #ece8df;
   --head-bg: rgba(28, 32, 40, 0.045);
   --code-bg: #ebe7de;
+  --inline-code-bg: rgba(28, 32, 40, 0.07);
   --label-bg: #e5e1d7;
   --label-text: #3d4654;
   --btn-ink: #1f242d;
 
+  /* Mechanical split-flap tokens (warm ivory / brushed stone, verbatim b5846ed^) */
+  --flap-bezel: #dfd9ce;
+  --flap-bezel-border: #c5bdb0;
+  --flap-cell-bg: #f6f3ec;
+  --flap-cell-border: #cfc8ba;
+  --flap-space-bg: #e7e2d7;
+  --flap-space-border: #d5cfc3;
+  --flap-top: linear-gradient(180deg, #fcfaf6 0%, #f3efe6 100%);
+  --flap-bottom: linear-gradient(180deg, #ebe6dc 0%, #f5f2ea 100%);
+  --flap-seam: #c4bdb0;
   --flap-logo-bg: linear-gradient(180deg, #fcfaf6 0%, #fcfaf6 49%, #d2cbbd 50%, #efeae0 100%);
   --flap-logo-border: #c5bdb0;
   --flap-id: var(--amber-ink);
+  --flap-status: #16794d;
+  --flap-title: #1f242d;
+  --flap-ctrl-bg: #f6f3ec;
+  --flap-ctrl-border: #c5bdb0;
+  --flap-ctrl-text: #485161;
 }
 
 :where(a, a:visited) {
@@ -361,7 +395,7 @@
 
 .ds-shell {
   display: grid;
-  grid-template-columns: 210px minmax(0, 1fr);
+  grid-template-columns: 250px minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   min-height: 100vh;
   background: var(--bg);
@@ -372,11 +406,12 @@
 }
 .ds-shell a,
 .ds-shell a:visited {
-  color: var(--blue);
+  color: inherit;
   text-decoration: none;
 }
 .ds-shell a:hover {
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .ds-shell a:focus-visible {
   outline: 2px solid var(--blue);
@@ -455,9 +490,9 @@
   color: var(--amber-ink);
 }
 .ds-station-badge.ro-badge {
-  background: var(--chip-bg);
-  border-color: var(--border-strong);
-  color: var(--text-secondary);
+  background: rgba(93, 166, 245, 0.14);
+  border-color: rgba(93, 166, 245, 0.35);
+  color: var(--blue);
 }
 .ds-live {
   display: inline-flex;
@@ -465,9 +500,9 @@
   gap: 6px;
   padding: 3px 9px;
   border-radius: 999px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
   background: var(--panel);
-  color: var(--text-secondary);
+  color: var(--muted);
   font-family: var(--mono);
   font-size: 11px;
   font-weight: 600;
@@ -476,18 +511,19 @@
   line-height: 1.2;
 }
 .ds-live-dot {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--muted);
   flex-shrink: 0;
 }
 .ds-live[data-live='LIVE' i] {
-  border-color: var(--green);
+  border-color: rgba(56, 193, 114, 0.38);
   color: var(--green);
 }
 .ds-live[data-live='LIVE' i] .ds-live-dot {
   background: var(--green);
+  box-shadow: 0 0 8px var(--green);
 }
 .ds-live[data-live='RECONNECTING' i],
 .ds-live[data-live='CONNECTING' i] {
@@ -534,20 +570,23 @@
 }
 .ds-sidebar {
   background: var(--sidebar-bg);
-  padding: var(--s-3);
+  padding: 8px 8px 14px;
   border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 .ds-sidebar input {
   width: 100%;
   box-sizing: border-box;
-  margin-bottom: var(--s-3);
-  background: var(--panel);
+  margin: 0;
+  background: var(--surface-1);
   color: var(--text);
-  border: 1px solid var(--border-strong);
-  border-radius: 5px;
-  padding: 5px 8px;
-  font: inherit;
-  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
 }
 .ds-sidebar input::placeholder {
   color: var(--muted);
@@ -561,59 +600,58 @@
   list-style: none;
   margin: 0;
   padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 .ds-sidebar li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  display: block;
   min-width: 0;
 }
 .ds-sidebar li a,
 .ds-sidebar li a:visited {
-  color: var(--text-secondary);
-  display: block;
-  padding: 3px 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text);
+  padding: 4px 7px;
   margin: 0;
   border-radius: 4px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  flex: 1;
+  border: 1px solid transparent;
   min-width: 0;
   text-decoration: none;
+  transition:
+    background 0.1s ease,
+    border-color 0.1s ease;
 }
 .ds-sidebar li a:hover {
   color: var(--text);
-  background: var(--surface-3);
+  background: var(--panel);
   text-decoration: none;
 }
 .ds-sidebar li a[aria-current='page'],
 .ds-sidebar li a[aria-current='page']:visited,
 .ds-sidebar li a.ds-nav-current,
 .ds-sidebar li a.ds-nav-current:visited {
-  color: var(--text);
+  color: var(--amber-ink);
   background: var(--panel-alt);
+  border-color: var(--border);
   font-weight: 600;
   text-decoration: none;
 }
 .ds-nav-label {
-  margin: 10px 0 4px;
+  margin: 0;
+  padding: 0 7px 3px;
+  font-family: var(--mono);
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.08em;
   color: var(--muted);
-}
-.ds-nav-count {
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
 }
 .ds-main {
-  padding: var(--s-3);
+  padding: 12px 18px 24px;
   min-width: 0;
 }
 

@@ -405,36 +405,44 @@ test.describe('split-flap ticker', () => {
       await open(page, theme, '/')
       await expect(page.locator('[aria-label="Concourse board"]')).toBeVisible()
 
-      const ticker = page.locator('.ds-ticker')
+      const ticker = page.locator('.solari-cells')
       await expect(ticker).toBeVisible()
       await expect(ticker).not.toHaveAttribute('aria-label', '')
 
       const geom = await page.evaluate(() => {
-        const host = document.querySelector('.ds-ticker') as HTMLElement
-        const hostCS = getComputedStyle(host)
+        const housing = document.querySelector('.ds-departure-housing') as HTMLElement
+        const host = document.querySelector('.solari-cells') as HTMLElement
+        const hostCS = getComputedStyle(housing)
         const cells = Array.from(host.querySelectorAll<HTMLElement>('.ds-ticker-cell'))
         const nonSpace = cells.filter((c) => c.dataset.space !== 'true')
+        const tops = cells.map((c) => c.getBoundingClientRect().top)
         const overlaps: string[] = []
         for (let i = 1; i < cells.length; i++) {
           const prev = cells[i - 1].getBoundingClientRect()
           const cur = cells[i].getBoundingClientRect()
-          if (Math.abs(prev.top - cur.top) < 4 && prev.right > cur.left + 0.5) {
+          if (prev.right > cur.left + 0.5) {
             overlaps.push(`cell[${i - 1}].right=${prev.right} > cell[${i}].left=${cur.left}`)
           }
         }
         const heights = nonSpace.map((c) => Math.round(c.getBoundingClientRect().height))
-        const backgrounds = nonSpace.map((c) => getComputedStyle(c).backgroundImage)
+        const topFlapBgs = nonSpace.map((c) =>
+          getComputedStyle(c.querySelector('.sf-top') as HTMLElement).backgroundImage,
+        )
         const borders = nonSpace.map((c) => parseFloat(getComputedStyle(c).borderTopWidth))
         return {
+          cellCount: cells.length,
+          rowSpread: Math.max(...tops) - Math.min(...tops),
           hostBorder: parseFloat(hostCS.borderTopWidth),
           overlaps,
           minHeight: Math.min(...heights),
           maxHeight: Math.max(...heights),
-          allHaveGradient: backgrounds.every((b) => b.includes('linear-gradient')),
+          allHaveGradient: topFlapBgs.every((b) => b.includes('linear-gradient')),
           allHaveBorder: borders.every((b) => b >= 1),
         }
       })
 
+      expect(geom.cellCount, 'desktop ticker allocates >= 24 flap cells').toBeGreaterThanOrEqual(24)
+      expect(geom.rowSpread, 'Solari ticker stays strictly on one row').toBeLessThanOrEqual(2)
       expect(geom.hostBorder, 'ticker housing has visible border').toBeGreaterThanOrEqual(1)
       expect(geom.overlaps, 'flap cells never overlap').toEqual([])
       expect(geom.minHeight, 'flap cells have uniform height').toBe(geom.maxHeight)
@@ -462,10 +470,10 @@ test.describe('departure ticker contract', () => {
     const departure = boardJson.TickerTickets?.[0]?.Ticket
     expect(departure, 'board view carries departure tickets').toBeTruthy()
 
-    const ticker = page.locator('.ds-ticker')
+    const ticker = page.locator('.solari-cells')
     await expect(ticker).toHaveAttribute('aria-label', new RegExp(String(departure.id)))
-    await expect(page.getByRole('button', { name: 'Next' })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: /next/i })).toBeVisible()
+    await expect(page.getByRole('button', { name: /pause/i })).toBeVisible()
   })
 })
 
@@ -482,7 +490,7 @@ test.describe('interactive & live SSE journeys', () => {
     await open(page, 'dark', '/')
     await expect(page.locator('.ds-live')).toHaveText('LIVE')
 
-    const beforeLabel = await page.locator('.ds-ticker').getAttribute('aria-label')
+    const beforeLabel = await page.locator('.solari-cells').getAttribute('aria-label')
     const uniqueTitle = `E2E live SSE verification ${Date.now()}`
 
     const created = await request.post('/v1/tickets', {
@@ -503,7 +511,7 @@ test.describe('interactive & live SSE journeys', () => {
 
     // Without reloading, the new ticket must appear in Dispatch AND the ticker must update.
     await expect(page.locator('main')).toContainText(uniqueTitle, { timeout: 10_000 })
-    await expect(page.locator('.ds-ticker')).not.toHaveAttribute('aria-label', beforeLabel ?? '')
+    await expect(page.locator('.solari-cells')).not.toHaveAttribute('aria-label', beforeLabel ?? '')
     expect(diag.consoleErrors).toEqual([])
     expect(diag.httpErrors).toEqual([])
   })
@@ -551,9 +559,8 @@ test.describe('interactive & live SSE journeys', () => {
       { link: 'Sidings', url: /\/sidings/, heading: 'Sidings' },
       { link: 'Surveys', url: /\/surveys/, heading: 'Surveys' },
       { link: 'Outbox', url: /\/outbox/, heading: 'Outbox' },
-      { link: 'Roadmap', url: /\/roadmap/, heading: 'Roadmap' },
-      { link: 'Feedback', url: /\/feedback/, heading: 'Feedback' },
-      { link: 'Concourse board', url: /\/$/, heading: 'Flow health' },
+      { link: 'Roadmap & Docs', url: /\/roadmap/, heading: 'Roadmap' },
+      { link: 'All Lines', url: /\/$/, heading: 'Waiting' },
     ]
     for (const stop of stops) {
       await page.locator('.ds-sidebar a', { hasText: stop.link }).first().click()
@@ -564,6 +571,9 @@ test.describe('interactive & live SSE journeys', () => {
       )
       await expect(page.locator('main')).toContainText(stop.heading)
     }
+    await page.locator('.ds-topbar a', { hasText: 'Send Feedback' }).click()
+    await expect(page).toHaveURL(/\/feedback/)
+    await expect(page.locator('main')).toContainText('Feedback')
 
     expect(diag.consoleErrors).toEqual([])
     expect(diag.pageErrors).toEqual([])
@@ -593,45 +603,82 @@ test.describe('interactive & live SSE journeys', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Suite 4: Visited Links & Translucent Contrast Floor Regressions
+// Suite 4: Visual Hierarchy (Amber IDs, Foreground Titles, Sidebar Separation, Sparkline Bounds)
 // ---------------------------------------------------------------------------
-test.describe('visited links', () => {
+test.describe('dispatch visual hierarchy & geometry', () => {
   for (const theme of THEMES) {
-    test(`visited ticket link keeps the theme link color / ${theme}`, async ({ page }) => {
+    test(`canonical ID is --amber-ink, title is --text (even visited), sidebar separated, sparklines unclipped / ${theme}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize(DESKTOP)
       await open(page, theme, '/')
-      const link = page.locator(`a[href^="/tickets/${TICKET}-"]`).first()
-      await expect(link).toBeVisible()
-      const href = await link.getAttribute('href')
-      await link.click()
+      const idLink = page.locator('a.ds-dp-canon').first()
+      await expect(idLink).toBeVisible()
+      const href = await idLink.getAttribute('href')
+      await idLink.click()
       await expect(page.locator('[data-testid="dependency-graph"]')).toBeVisible()
       await page.goBack()
       await expect(page.locator('[aria-label="Concourse board"]')).toBeVisible()
-      const shot = await page.locator(`a[href="${href}"]`).first().screenshot()
-      const dominant = await page.evaluate(async (b64) => {
-        const bmp = await createImageBitmap(
-          new Blob([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], { type: 'image/png' }),
-        )
-        const c = new OffscreenCanvas(bmp.width, bmp.height)
-        const ctx = c.getContext('2d')!
-        ctx.drawImage(bmp, 0, 0)
-        const px = ctx.getImageData(0, 0, bmp.width, bmp.height).data
-        const counts = new Map<string, number>()
-        for (let i = 0; i < px.length; i += 4) {
-          const k = `${px[i]},${px[i + 1]},${px[i + 2]}`
-          counts.set(k, (counts.get(k) ?? 0) + 1)
+
+      const checks = await page.evaluate((targetHref) => {
+        const shell = document.querySelector('.ds-shell') as HTMLElement
+        const resolveToken = (token: string) => {
+          const probe = document.createElement('span')
+          probe.style.color = `var(${token})`
+          shell.appendChild(probe)
+          const rgb = getComputedStyle(probe).color
+          probe.remove()
+          return rgb
         }
-        const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1])
-        const fg = sorted.find(([k]) => k !== sorted[0][0])?.[0] ?? sorted[0][0]
-        const blue = getComputedStyle(document.querySelector('.ds-shell')!)
-          .getPropertyValue('--blue')
-          .trim()
-        return { fg: fg.split(',').map(Number), blue }
-      }, shot.toString('base64'))
-      const hex = dominant.blue.replace('#', '')
-      const expected = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16))
-      const near = (a: number[], b: number[]) => a.every((v, i) => Math.abs(v - b[i]) <= 48)
-      expect(near(dominant.fg, [85, 26, 139]), 'not browser default visited purple').toBe(false)
-      expect(near(dominant.fg, expected), `link text near --blue ${dominant.blue}`).toBe(true)
+        const idEl = document.querySelector(`a.ds-dp-canon[href="${targetHref}"]`) as HTMLElement
+        const titleEl = document.querySelector(`a.ds-dp-title[href="${targetHref}"]`) as HTMLElement
+
+        // Sidebar project row separation: name.right + 4 <= badges.left
+        const sidebarCollisions: string[] = []
+        document.querySelectorAll('.ds-sidebar li a').forEach((a) => {
+          const name = a.querySelector('.nav-name') as HTMLElement | null
+          const io = a.querySelector('.nav-io') as HTMLElement | null
+          if (!name || !io) return
+          const nr = name.getBoundingClientRect()
+          const ir = io.getBoundingClientRect()
+          if (nr.width > 0 && ir.width > 0 && nr.right + 2 > ir.left) {
+            sidebarCollisions.push(`${name.textContent?.trim()}: ${nr.right} > ${ir.left}`)
+          }
+        })
+
+        // Sparkline viewBox & path bounds (zero clipping)
+        const sparkErrors: string[] = []
+        document.querySelectorAll<SVGSVGElement>('svg.ds-spark').forEach((svg, idx) => {
+          const vb = (svg.getAttribute('viewBox') ?? '').split(/\s+/).map(Number)
+          if (vb.length !== 4 || vb[2] < 140 || vb[3] < 28) {
+            sparkErrors.push(`spark[${idx}] bad viewBox=${svg.getAttribute('viewBox')}`)
+            return
+          }
+          svg.querySelectorAll<SVGPathElement>('path').forEach((p) => {
+            const box = p.getBBox()
+            if (box.x + box.width > vb[2] + 2 || box.y + box.height > vb[3] + 2) {
+              sparkErrors.push(`spark[${idx}] path overflows viewBox`)
+            }
+          })
+        })
+
+        return {
+          amberInk: resolveToken('--amber-ink'),
+          textInk: resolveToken('--text'),
+          blueInk: resolveToken('--blue'),
+          idColor: getComputedStyle(idEl).color,
+          titleColor: getComputedStyle(titleEl).color,
+          sidebarCollisions,
+          sparkErrors,
+        }
+      }, href)
+
+      expect(checks.idColor, 'canonical ID uses --amber-ink').toBe(checks.amberInk)
+      expect(checks.idColor, 'canonical ID is never --blue').not.toBe(checks.blueInk)
+      expect(checks.titleColor, 'dispatch title uses --text').toBe(checks.textInk)
+      expect(checks.titleColor, 'dispatch title is never --blue').not.toBe(checks.blueInk)
+      expect(checks.sidebarCollisions, 'sidebar names never collide with badges').toEqual([])
+      expect(checks.sparkErrors, 'sparklines fit inside 160x32 viewBox').toEqual([])
     })
   }
 })

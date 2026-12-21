@@ -1,11 +1,10 @@
 import type { NavLine } from '../design-system'
 
-/** Operator navigation shared by every Web UI page shell. */
+/** Operator navigation shared by every Web UI page shell (verbatim b5846ed^). */
 export const NAV_LINES: NavLine[] = [
-  { label: 'Concourse board', href: '/' },
-  { label: 'Sidings', href: '/sidings' },
+  { label: 'All Lines', href: '/' },
   { label: 'Surveys', href: '/surveys' },
+  { label: 'Roadmap & Docs', href: '/roadmap' },
   { label: 'Outbox', href: '/outbox' },
-  { label: 'Roadmap', href: '/roadmap' },
-  { label: 'Feedback', href: '/feedback' },
+  { label: 'Sidings', href: '/sidings' },
 ]

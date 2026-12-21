@@ -123,8 +123,10 @@ describe('Concourse board parity contract (recovered TestBoardDenseLayoutAndDele
   it('rows with CommentCount > 0 render an inline reply count inside the DISPATCH cell', async () => {
     renderAt('/')
     await screen.findByText('Sparkline hover misaligned')
-    const pill = screen.getByText('3 replies')
-    expect(pill.closest('td')).not.toBeNull()
+    const pill = document.querySelector('.reply-pill') as HTMLElement
+    expect(pill).not.toBeNull()
+    expect(pill).toHaveTextContent('3')
+    expect(pill.closest('td')).toHaveClass('ds-dp-dispatch')
   })
 
   it('visible ID cell shows canonical Ticket.id while the link targets /tickets/<DisplayID>', async () => {
@@ -146,10 +148,10 @@ describe('Concourse board parity contract (recovered TestBoardDenseLayoutAndDele
   it('Solari departure display renders a view.TickerTickets ticket with Next and Pause controls', async () => {
     renderAt('/')
     await screen.findByRole('table', { name: 'Dispatch tickets' })
-    const ticker = document.querySelector('.ds-ticker') as HTMLElement
+    const ticker = document.querySelector('.solari-cells') as HTMLElement
     expect(ticker.getAttribute('aria-label') ?? '').toContain('ALPHA-1')
-    expect(screen.getByRole('button', { name: 'Next' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /next/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /pause/i })).toBeInTheDocument()
   })
 
   it('Flow Health renders Waiting, In Transit, Friction, Cleared; Waiting on Other Lines chips target #outgoing', async () => {
@@ -199,7 +201,7 @@ describe('Board Layer 1 semantic parity (rich BoardRow fields)', () => {
     renderWith(withRow({ SurveyResponded: 1, SurveyTotal: 3 }))
     await screen.findByRole('table', { name: 'Dispatch tickets' })
     const flags = document.querySelector('.dispatch-flags') as HTMLElement
-    expect(flags).toHaveTextContent('1/3 survey')
+    expect(flags).toHaveTextContent('SURVEY 1/3')
   })
 
   it('labels and topics render as metadata chips', async () => {
@@ -242,14 +244,20 @@ describe('Board Layer 1 semantic parity (rich BoardRow fields)', () => {
     expect(document.querySelector('.ds-dp-prio')).toBeNull()
   })
 
-  it('Flow Health shows In Transit and Friction values with their percentages', async () => {
+  it('Flow Health shows In Transit and Friction values with proportional bar meters', async () => {
     renderAt('/')
     const health = await screen.findByRole('table', { name: /Flow health/ })
     const transit = within(health).getByRole('rowheader', { name: 'In Transit' }).closest('tr')!
     expect(transit).toHaveTextContent('2')
-    expect(transit).toHaveTextContent('50%')
+    expect(transit.querySelector('.bar-inline')).toHaveAttribute(
+      'aria-label',
+      expect.stringContaining('50%'),
+    )
     const friction = within(health).getByRole('rowheader', { name: 'Friction' }).closest('tr')!
-    expect(friction).toHaveTextContent('0%')
+    expect(friction.querySelector('.bar-inline')).toHaveAttribute(
+      'aria-label',
+      expect.stringContaining('0%'),
+    )
   })
 
   it('Waiting and Cleared rows each render a sparkline trend', async () => {
@@ -290,9 +298,9 @@ describe('Board Layer 1 semantic parity (rich BoardRow fields)', () => {
   it('Solari ticker Next moves selection, and an SSE refresh keeps the canonical ID', async () => {
     renderAt('/')
     await screen.findByRole('table', { name: 'Dispatch tickets' })
-    screen.getByRole('button', { name: 'Next' }).click()
+    screen.getByRole('button', { name: /next/i }).click()
     const label = () =>
-      (document.querySelector('.ds-ticker') as HTMLElement).getAttribute('aria-label') ?? ''
+      (document.querySelector('.solari-cells') as HTMLElement).getAttribute('aria-label') ?? ''
     await vi.waitFor(() => expect(label()).toContain('ALPHA-2'))
     FakeES.instances.at(0)?.onmessage?.({ data: '{}' } as MessageEvent)
     await vi.waitFor(() => expect(label()).toContain('ALPHA-2'))
