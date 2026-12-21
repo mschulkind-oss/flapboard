@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -578,8 +580,11 @@ type Ticket struct {
 	// TerminalChangedAt is the canonical time of the latest real transition into a terminal status.
 	// It is never derived from later metadata edits and is omitted for legacy or non-terminal tickets.
 	TerminalChangedAt *time.Time `yaml:"terminal_changed_at,omitempty" json:"terminal_changed_at,omitempty"`
-	CreatedAt         time.Time  `yaml:"created_at" json:"created_at"`
-	UpdatedAt         time.Time  `yaml:"updated_at" json:"updated_at"`
+	// UnknownFrontmatter holds ticket.md frontmatter keys this binary does not model, verbatim, so that
+	// ordinary rewrites preserve them (bridge seam). It is never serialized to JSON and never authoritative.
+	UnknownFrontmatter map[string]yaml.Node `yaml:"-" json:"-"`
+	CreatedAt          time.Time            `yaml:"created_at" json:"created_at"`
+	UpdatedAt          time.Time            `yaml:"updated_at" json:"updated_at"`
 	// Request is the human request record (request.yaml); never written into ticket.md.
 	Request *HumanRequest `json:"request,omitempty" yaml:"-"`
 }

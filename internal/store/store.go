@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -1493,8 +1494,111 @@ func readTicketDir(ticketDir string) (model.Ticket, []model.Comment, error) {
 	return t, comments, nil
 }
 
-func marshalTicketMarkdown(t model.Ticket) ([]byte, error) {
+// knownTicketFrontmatterKeys are the ticket.md frontmatter keys modeled by model.Ticket.
+var knownTicketFrontmatterKeys = func() map[string]bool {
+	keys := map[string]bool{}
+	rt := reflect.TypeFor[model.Ticket]()
+	for i := range rt.NumField() {
+		name := strings.Split(rt.Field(i).Tag.Get("yaml"), ",")[0]
+		if name != "" && name != "-" {
+			keys[name] = true
+		}
+	}
+	return keys
+}()
+
+// captureUnknownFrontmatter records frontmatter keys model.Ticket does not model in
+// t.UnknownFrontmatter, so that an ordinary rewrite writes them back unchanged.
+func captureUnknownFrontmatter(fm []byte, t *model.Ticket) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(fm, &doc); err != nil {
+		return err
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil
+	}
+	m := doc.Content[0]
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		key := m.Content[i].Value
+		if knownTicketFrontmatterKeys[key] {
+			continue
+		}
+		if t.UnknownFrontmatter == nil {
+			t.UnknownFrontmatter = map[string]yaml.Node{}
+		}
+		v, err := detachYAMLNode(m.Content[i+1], nil)
+		if err != nil {
+			return fmt.Errorf("unknown frontmatter key %q: %w", key, err)
+		}
+		t.UnknownFrontmatter[key] = *v
+	}
+	return nil
+}
+
+// detachYAMLNode returns a deep copy of n with every alias expanded in place and every anchor removed.
+// A preserved value therefore never refers to an anchor on a known field (anchors are not re-emitted
+// for known fields), so the rewritten document cannot contain a dangling alias. Recursive aliases are
+// refused rather than expanded forever.
+func detachYAMLNode(n *yaml.Node, active []*yaml.Node) (*yaml.Node, error) {
+	if n.Kind == yaml.AliasNode {
+		if n.Alias == nil {
+			return nil, errors.New("dangling alias")
+		}
+		if slices.Contains(active, n.Alias) {
+			return nil, errors.New("recursive alias")
+		}
+		return detachYAMLNode(n.Alias, append(active, n.Alias))
+	}
+	c := *n
+	c.Anchor = ""
+	c.Alias = nil
+	c.Content = nil
+	for _, child := range n.Content {
+		d, err := detachYAMLNode(child, active)
+		if err != nil {
+			return nil, err
+		}
+		c.Content = append(c.Content, d)
+	}
+	return &c, nil
+}
+
+// marshalTicketFrontmatter renders the modeled fields canonically, then appends preserved unknown
+// keys (sorted). Known fields always come from the typed model, never from UnknownFrontmatter.
+func marshalTicketFrontmatter(t model.Ticket) ([]byte, error) {
 	fm, err := yaml.Marshal(t)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(t.UnknownFrontmatter))
+	for k := range t.UnknownFrontmatter {
+		if !knownTicketFrontmatterKeys[k] {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return fm, nil
+	}
+	sort.Strings(keys)
+	var doc yaml.Node
+	if err := yaml.Unmarshal(fm, &doc); err != nil {
+		return nil, err
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, errors.New("ticket frontmatter is not a mapping")
+	}
+	m := doc.Content[0]
+	for _, k := range keys {
+		v := t.UnknownFrontmatter[k]
+		m.Content = append(m.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k},
+			&v)
+	}
+	return yaml.Marshal(&doc)
+}
+
+func marshalTicketMarkdown(t model.Ticket) ([]byte, error) {
+	fm, err := marshalTicketFrontmatter(t)
 	if err != nil {
 		return nil, err
 	}
@@ -1527,6 +1631,9 @@ func parseTicketMarkdown(path string, raw []byte) (model.Ticket, error) {
 	}
 	var t model.Ticket
 	if err := yaml.Unmarshal(fm, &t); err != nil {
+		return model.Ticket{}, fmt.Errorf("%s: parse frontmatter: %w", path, err)
+	}
+	if err := captureUnknownFrontmatter(fm, &t); err != nil {
 		return model.Ticket{}, fmt.Errorf("%s: parse frontmatter: %w", path, err)
 	}
 	t.Body = body
