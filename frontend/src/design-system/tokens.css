@@ -336,7 +336,9 @@
   color: var(--btn-ink);
 }
 [data-theme='light'] .btn-primary {
-  color: #fff;
+  background: var(--amber-ink);
+  border-color: var(--amber-ink);
+  color: var(--panel);
 }
 .btn-approve {
   background: rgba(56, 193, 114, 0.14);
@@ -396,12 +398,13 @@
 .seg-btn[aria-pressed='true'],
 .ds-shell a.seg-btn[aria-current='page'] {
   background: var(--amber);
-  color: #fff;
+  color: var(--btn-ink);
   font-weight: 700;
 }
-[data-theme='dark'] .seg-btn[aria-pressed='true'],
-[data-theme='dark'] .ds-shell a.seg-btn[aria-current='page'] {
-  color: var(--btn-ink);
+[data-theme='light'] .seg-btn[aria-pressed='true'],
+.ds-shell[data-theme='light'] a.seg-btn[aria-current='page'] {
+  background: var(--amber-ink);
+  color: var(--panel);
 }
 
 .ds-bar {
@@ -808,6 +811,7 @@ body {
 .ds-spark {
   display: block;
   overflow: visible;
+  shape-rendering: geometricPrecision;
 }
 .ds-spark-area {
   fill: var(--amber-dim);

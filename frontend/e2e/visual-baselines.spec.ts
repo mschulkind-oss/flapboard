@@ -60,12 +60,16 @@ function viewportOf(target: Target): { width: number; height: number } {
 async function open(page: Page, target: Target) {
   await page.setViewportSize(viewportOf(target))
   await page.clock.setFixedTime(FIXED_NOW)
-  await page.addInitScript((t) => window.localStorage.setItem('flapboard-theme', t), target.theme)
+  await page.addInitScript((t) => {
+    window.localStorage.setItem('flapboard-theme', t)
+    window.localStorage.setItem('flapboard.solari.paused', '1')
+  }, target.theme)
   const answered = page.waitForResponse((r) => r.url().includes('/v1/ui/') && r.ok())
   await page.goto(target.path)
   await answered
   await expect(page.locator('[aria-busy="true"]')).toHaveCount(0)
   await expect(page.locator('.ds-shell')).toHaveAttribute('data-theme', target.theme)
+  await expect(page.locator('.ds-live')).toHaveAttribute('data-live', 'LIVE')
   if (target.name.startsWith('page-board') || target.name.startsWith('region-')) {
     // Pause the Solari departure ticker so the board captures are stable.
     const pause = page.locator('section.ds-departure button[aria-pressed]')
@@ -100,6 +104,14 @@ async function captureCandidate(page: Page, target: Target, testInfo: TestInfo) 
     expect(box!.width).toBeGreaterThan(0)
     expect(box!.height).toBeGreaterThan(0)
   }
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        void document.fonts.ready.then(() =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        )
+      }),
+  )
   const first = await captureOnce(page, target)
   const second = await captureOnce(page, target)
   expect(Buffer.compare(first, second), `${target.name} double-capture determinism`).toBe(0)

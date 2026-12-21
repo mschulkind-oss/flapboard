@@ -83,20 +83,17 @@
 }
 .ds-seg-btn[aria-pressed='true'] {
   background: var(--amber);
-  color: #fff;
+  color: var(--btn-ink);
   font-weight: 700;
 }
-[data-theme='dark'] .ds-seg-btn[aria-pressed='true'] {
-  color: var(--btn-ink);
+[data-theme='light'] .ds-seg-btn[aria-pressed='true'] {
+  background: var(--amber-ink);
+  color: var(--panel);
 }
 
 .tab-count {
   font-size: 10px;
-  opacity: 0.78;
   font-variant-numeric: tabular-nums;
-}
-.ds-seg-btn[aria-pressed='true'] .tab-count {
-  opacity: 0.9;
 }
 
 /* Flow mix bar in Flow Health header */
@@ -264,6 +261,7 @@
   cursor: crosshair;
   user-select: none;
   vertical-align: middle;
+  transform: translateZ(0);
 }
 .sparkline {
   display: block;
@@ -535,7 +533,7 @@
 
 .btn-search {
   background: var(--amber);
-  color: #fff;
+  color: var(--btn-ink);
   border: 1px solid var(--amber);
   border-radius: 5px;
   padding: 5px 14px;
@@ -543,8 +541,10 @@
   font-size: 13px;
   cursor: pointer;
 }
-[data-theme='dark'] .btn-search {
-  color: var(--btn-ink);
+[data-theme='light'] .btn-search {
+  background: var(--amber-ink);
+  border-color: var(--amber-ink);
+  color: var(--panel);
 }
 .btn-search:hover {
   filter: brightness(1.06);

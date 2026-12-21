@@ -22,11 +22,11 @@ const ROUTES = [
     ready: '[data-testid="dependency-graph"]',
     liveBadge: true,
   },
-  { name: 'sidings', path: '/sidings', ready: '[aria-label="Sidings"]', liveBadge: true },
-  { name: 'surveys', path: '/surveys', ready: 'h1:has-text("Surveys")', liveBadge: false },
-  { name: 'outbox', path: '/outbox', ready: '[aria-label="Outbox"]', liveBadge: false },
-  { name: 'roadmap', path: '/roadmap', ready: 'h1:has-text("Roadmap")', liveBadge: false },
-  { name: 'feedback', path: '/feedback', ready: 'h1:has-text("Feedback")', liveBadge: false },
+  { name: 'sidings', path: '/sidings', ready: 'main [aria-label="Sidings"]', liveBadge: true },
+  { name: 'surveys', path: '/surveys', ready: 'h1:has-text("Surveys")', liveBadge: true },
+  { name: 'outbox', path: '/outbox', ready: 'main [aria-label="Outbox"]', liveBadge: true },
+  { name: 'roadmap', path: '/roadmap', ready: 'h1:has-text("Roadmap")', liveBadge: true },
+  { name: 'feedback', path: '/feedback', ready: 'h1:has-text("Feedback")', liveBadge: true },
   {
     name: 'project-board',
     path: '/?project=acme-api',
@@ -189,11 +189,41 @@ async function auditRenderedPage(page: Page) {
       }
     }
 
+    const monoProbe = document.createElement('span')
+    monoProbe.style.fontFamily = 'var(--mono)'
+    shell.appendChild(monoProbe)
+    const monoFont = getComputedStyle(monoProbe).fontFamily
+    monoProbe.remove()
+
     const controlFaceFailures = Array.from(
       shell.querySelectorAll<HTMLElement>('button, input, select, textarea'),
     )
-      .filter((el) => visible(el) && getComputedStyle(el).fontFamily !== shellFont)
+      .filter((el) => {
+        if (!visible(el)) return false
+        const ff = getComputedStyle(el).fontFamily
+        return ff !== shellFont && ff !== monoFont
+      })
       .map((el) => `${el.tagName.toLowerCase()}(${el.getAttribute('name') ?? ''})`)
+
+    const uaBtn = document.createElement('button')
+    uaBtn.style.all = 'revert'
+    uaBtn.style.position = 'fixed'
+    uaBtn.style.visibility = 'hidden'
+    document.body.appendChild(uaBtn)
+    const uaBg = getComputedStyle(uaBtn).backgroundColor
+    uaBtn.remove()
+
+    const unstyledButtons: string[] = []
+    for (const btn of Array.from(shell.querySelectorAll<HTMLButtonElement>('button'))) {
+      if (!visible(btn)) continue
+      const cs = getComputedStyle(btn)
+      const label = (btn.textContent ?? '').trim().slice(0, 28) || btn.getAttribute('aria-label') || 'button'
+      if (cs.borderTopStyle === 'outset' || cs.borderLeftStyle === 'outset') {
+        unstyledButtons.push(`button("${label}"): borderStyle=outset`)
+      } else if (cs.backgroundColor === uaBg && btn.className.trim() === '') {
+        unstyledButtons.push(`button("${label}"): UA buttonface`)
+      }
+    }
 
     // 4. Structural layout & styling invariants.
     const tableFailures: string[] = []
@@ -284,6 +314,7 @@ async function auditRenderedPage(page: Page) {
       tokenSet: [...tokenSet],
       texts,
       controlFaceFailures,
+      unstyledButtons,
       tableFailures,
       navOverlaps,
       sparkFailures,
@@ -337,14 +368,27 @@ for (const theme of THEMES) {
         await expect(page.locator(route.ready).first()).toBeVisible()
 
         if (route.liveBadge) {
-          await expect(page.locator('.ds-live')).toHaveText('LIVE')
+          await expect(page.locator('.ds-topbar .ds-live')).toHaveText('LIVE')
         }
+        await expect(page.locator('.ds-topbar .human-auth-badge')).toBeVisible()
+        await expect(page.locator('.ds-topbar a[href="/feedback"]')).toBeVisible()
+        await expect(page.locator('.ds-topbar .ds-theme')).toBeVisible()
+        await expect(page.locator('.ds-topbar .link-mode-badge')).toBeVisible()
+        const stamp = page.locator('.ds-sidebar [data-testid="build-stamp"]')
+        await expect(stamp).toBeVisible()
+        const health = (await (await page.request.get('/v1/health')).json()) as {
+          commit?: string
+        }
+        expect(health.commit, '/v1/health reports a real commit').toBeTruthy()
+        expect(health.commit).not.toBe('unknown')
+        await expect(stamp).toContainText(health.commit!)
 
         const s = await auditRenderedPage(page)
         expect(diag.consoleErrors, 'no console errors').toEqual([])
         expect(diag.pageErrors, 'no uncaught page errors').toEqual([])
         expect(diag.httpErrors, 'no 4xx/5xx HTTP responses').toEqual([])
         expect(s.orphanedClasses, 'every visible class has a matching CSS rule').toEqual([])
+        expect(s.unstyledButtons, 'zero unstyled <button> elements').toEqual([])
         expect(s.overflow.scrollWidth, 'no horizontal overflow at 1440x900').toBeLessThanOrEqual(
           s.overflow.clientWidth,
         )
@@ -362,16 +406,23 @@ for (const theme of THEMES) {
 
         if (route.name === 'ticket') {
           expect(s.graphInMain, 'dependency graph sits inside main column').toBe(true)
+          await expect(page.locator('.ticket-topbar-page')).toHaveCount(0)
+          await expect(page.locator('.ds-topbar nav[aria-label="Breadcrumb"]')).toBeVisible()
           await expect(page.locator('[data-testid="dependency-graph"]')).toContainText('Depends on')
           await expect(page.locator('[data-testid="dependency-graph"]')).toContainText('Blocks')
         }
         if (route.name === 'sidings') {
           await expect(page.locator('main')).toContainText('sqlite')
           await expect(page.locator('main')).toContainText('WAL checkpoint stalls')
+          await expect(page.locator('.seg-bar')).toBeVisible()
+          await expect(page.locator('table.ds-dispatch thead')).toContainText('SIDING')
+          await expect(page.locator('table.ds-dispatch thead')).toContainText('FRICTION & REPRO')
         }
         if (route.name === 'surveys') {
           await expect(page.locator('main')).toContainText('Q4 webhook deprecation readiness')
           await expect(page.locator('.survey-bar')).toBeVisible()
+          await expect(page.locator('nav[aria-label="Survey status"].seg-bar')).toBeVisible()
+          await expect(page.locator('main time.rel-time').first()).toBeVisible()
         }
       })
 
@@ -502,6 +553,7 @@ test.describe('interactive & live SSE journeys', () => {
       data: {
         project: 'acme-api',
         kind: 'bug',
+        priority: 'urgent',
         title: uniqueTitle,
         body: 'Filed during Playwright E2E to prove live SSE updates without reload.',
         reporter: 'e2e',
@@ -523,7 +575,7 @@ test.describe('interactive & live SSE journeys', () => {
 
     const search = page.locator('input[name="q"]')
     await search.fill('Webhook delivery retries')
-    await expect(page.locator('.dense-table tbody tr').first()).toContainText(
+    await expect(page.locator('.ds-dispatch tbody tr').first()).toContainText(
       'Webhook delivery retries drop signature header on 307 redirect',
     )
     await expect(page).toHaveURL(/q=Webhook/)

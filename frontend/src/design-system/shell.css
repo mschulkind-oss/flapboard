@@ -74,6 +74,10 @@
   color: var(--amber-ink);
   border-color: rgba(234, 179, 70, 0.4);
 }
+[data-theme='light'] .human-auth-badge.human-unverified {
+  background: var(--panel);
+  border-color: var(--amber);
+}
 .human-auth-summary {
   list-style: none;
   cursor: pointer;

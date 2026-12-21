@@ -37,4 +37,5 @@ req.Header.Set("X-Acme-Signature", sig)
 ```
 
 cc @acme-api'
+FLAPBOARD_TOKEN_FILE="$store/token" ./flapboard pr create ACME-2 --repo acme/api --base main --head fix/retries --title "Fix webhook retry header" --body "Preserves X-Acme-Signature on 307 redirects." --url "$url" --as e2e
 wait "$pid"
