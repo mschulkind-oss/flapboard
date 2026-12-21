@@ -3,7 +3,7 @@ title: Actionable Lifecycle Stages and Per-Ticket Watch Subscriptions — Compan
 status: accepted
 stage: DECIDED
 planning-actions: none
-next: Build Tasks al-model, al-canonical, al-index, al-watch, al-attention, al-wire, and al-cli in dependency order, then run al-verify
+next: Release Task al-bridge before al-canonical, build the remaining tasks in dependency order, then run al-verify
 depends-on:
   - actionable-lifecycle-and-watch-subscriptions.md
 tags: [plan, lifecycle, watch, attention, subscriptions, compatibility]
@@ -19,6 +19,7 @@ summary: Build plan for actionable lifecycle defaults, terminal watched attentio
 | Task | Primary paths |
 | :--- | :--- |
 | `al-model` | `internal/model/model.go`, focused model tests |
+| `al-bridge` | `internal/store/store.go`, focused store tests, pack/release rollout checks |
 | `al-canonical` | `internal/model/model.go`, `internal/store/store.go`, `internal/hub/hub.go`, focused store/hub tests |
 | `al-index` | `internal/index/index.go`, focused index/reindex tests |
 | `al-watch` | `internal/index/index.go`, `internal/hub/hub.go`, event/SSE tests |
@@ -55,17 +56,30 @@ summary: Build plan for actionable lifecycle defaults, terminal watched attentio
 - **Gate:** `go test -race ./internal/model -run 'ActionableFor|WatcherRule|WatchOn'`.
 - **Fence:** no canonical writer, index, HTTP, or CLI change.
 
-### Task al-canonical: Persist watcher rules through canonical ticket writes
+### Task al-bridge: Release unknown-frontmatter preservation before feature rollout
 
 - **After:** al-model
+- **Seat:** build
+- **Waits on questions:** none
+- **Criteria:**
+  - **c1:** In a release carried independently of the feature fields, make the ticket Markdown writer preserve unknown frontmatter keys and their original YAML values through every ordinary ticket rewrite, including comment, acknowledgement, update, move, slug rename, and merge paths. Known fields still use the established validation and canonical serialization; the preservation seam cannot make an unknown field authoritative to another code path.
+  - **c2:** Add a skew fixture built from the immediately pre-bridge binary and the new bridge binary. The pre-bridge binary is run only against a disposable copy and proves the concrete loss that makes rollback unsafe; the test then runs the same ordinary rewrites with the bridge binary and proves `watcher_rules` plus the dedicated terminal-transition field survive exactly. The test must not depend on a mock decoder or on the feature model itself.
+  - **c3:** Require the deployment/pack check to identify the minimum writer as bridge-or-newer before enabling the feature release. Record the release gate and rollback rule in operator/release documentation: after either new field is present, a rollback must stop at the bridge release and must not run the saved pre-bridge writer. A bridge binary deliberately exposes no `watch_on`, `unwatch_on`, or `all_events` behavior, so the rollout can preserve data without partially activating the feature.
+- **Tests first:** Start with a fixture containing unknown frontmatter, run the pre-bridge binary rewrite red to demonstrate the hazard, then add bridge preservation and rollout-gate tests.
+- **Gate:** `go test -race ./internal/store -run 'UnknownFrontmatter|BridgeWriter|PreBridge'`, plus the pack/release check that names the bridge floor.
+- **Fence:** no `watcher_rules` feature semantics, HTTP, watch filtering, or attention behavior; this is a data-preserving bridge release.
+
+### Task al-canonical: Persist watcher rules through canonical ticket writes
+
+- **After:** al-bridge
 - **Seat:** build
 - **Waits on questions:** none
 - **Criteria:**
   - **c1:** Canonical `ticket.md` round-trips `watcher_rules` in the exact additive map shape from D-AL4 while leaving the existing flat `watchers:` list unchanged. Tickets without the field retain byte-equivalent model behavior and omit it on rewrite when empty. The terminal-transition field is set only by an actual terminal status transition; later priority, labels, watcher, comment, acknowledgement, or other metadata writes preserve it.
   - **c2:** Extend create and update hub inputs to accept watch-on state additions and removals for one resolved subscriber. File-time rules apply to the authoritative filing actor; update-time rules apply to the calling actor unless an authorized explicit watcher is supported by the existing watcher policy. No request field may become actor attribution.
   - **c3:** Validate all `watch_on`/`unwatch_on` states for the ticket's effective board type under the store mutex immediately before mutation. Preserve unrelated rules and metadata settings; remove an empty rule entry; deduplicate states; make no-op updates idempotent; and refuse malformed or unknown state values before writing anything.
-  - **c4:** Ordinary create/update, comment, acknowledgement, move, slug rename, merge, and reindex scan paths preserve both optional fields. Implement a bridge-mode ticket writer that retains unknown frontmatter keys so every ordinary writer in the bridge/future fleet round-trips fields it does not yet interpret. Canonical Markdown is written before index/event work, and a failed store validation or write leaves no index or SSE effect.
-  - **c5:** Store and hub tests cover file-time persistence, add/remove semantics, multiple subscribers, move/rename preservation, malformed state rejection, no-op behavior, terminal metadata-edit stability, and ordinary rewrites. Add a two-binary skew test: a saved pre-bridge binary performs its ordinary non-rule rewrite to demonstrate the lossy hazard and therefore the rollout guard, while a bridge binary rewrites the same fixture without byte-level loss of unknown `watcher_rules`/terminal fields. Feature release and rollback documentation must prohibit the pre-bridge binary once fields are present. These tests also assert that `watch_on` alone is not equivalent to silently editing `watchers`.
+  - **c4:** Ordinary create/update, comment, acknowledgement, move, slug rename, merge, and reindex scan paths preserve both optional fields. Reuse the released unknown-frontmatter preservation seam from `al-bridge`; every permitted writer is bridge-or-newer before this task is enabled. Canonical Markdown is written before index/event work, and a failed store validation or write leaves no index or SSE effect.
+  - **c5:** Store and hub tests cover file-time persistence, add/remove semantics, multiple subscribers, move/rename preservation, malformed state rejection, no-op behavior, terminal metadata-edit stability, and ordinary rewrites. The bridge skew suite remains a release prerequisite rather than a same-release substitute. These tests also assert that `watch_on` alone is not equivalent to silently editing `watchers`.
 - **Tests first:** Start with focused store/hub round-trip and mutation tests, including a pre-implementation red run for missing fields/APIs.
 - **Gate:** `go test -race ./internal/model ./internal/store ./internal/hub -run 'WatcherRule|WatchOn|WatchSubscription'`.
 - **Fence:** do not add event filtering or HTTP yet.
@@ -145,7 +159,7 @@ summary: Build plan for actionable lifecycle defaults, terminal watched attentio
 
 ### Task al-verify: Prove the settled lifecycle, round trip, and compatibility contract
 
-- **After:** al-canonical, al-index, al-watch, al-attention, al-wire, al-cli
+- **After:** al-bridge, al-canonical, al-index, al-watch, al-attention, al-wire, al-cli
 - **Seat:** verify
 - **Waits on questions:** none
 - **Criteria:**
@@ -163,7 +177,7 @@ summary: Build plan for actionable lifecycle defaults, terminal watched attentio
 - The `ActionableFor` table and status-specific behavior exactly match D-AL1; no human role is silently converted into an agent wake.
 - Every `comment.created` remains wake-eligible by existing watcher/owner/target rules and every self-actor exclusion remains intact.
 - `watch --for` is actionable by default; the escape hatch is `--all-events`/`all_events=true`, not a hidden type-specific fallback.
-- `watcher_rules` is canonical, optional, normalized, independently indexed, and never replaces `watchers` or the existing semantic lifecycle-subscription sidecar. Its deployment is gated by a forward-preserving writer bridge; pre-bridge rollback is explicitly forbidden once populated fields exist.
+- `watcher_rules` is canonical, optional, normalized, independently indexed, and never replaces `watchers` or the existing semantic lifecycle-subscription sidecar. Its deployment is gated by a separately released, verified forward-preserving writer bridge; pre-bridge rollback is explicitly forbidden once populated fields exist.
 - `watched_closed` is derived from canonical ticket/ack state plus a dedicated terminal-transition timestamp, is unaffected by later metadata edits, and is rebuilt losslessly after reindex.
 - `--actionable` is a no-op only inside the new project-duty default; its established filtering in every other watch scope remains covered by regression tests.
 - `git diff --check` is clean and this companion plan is the only changed path.
