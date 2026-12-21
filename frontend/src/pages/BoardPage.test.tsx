@@ -97,10 +97,12 @@ describe('BoardPage', () => {
     renderAt('/?window=7d')
     await screen.findByText('Export CSV of dispatch table')
     expect(fetchMock.mock.calls[0][0]).toBe('/v1/ui/board?window=7d')
-    const select = screen.getByRole('combobox', { name: 'Window' }) as HTMLSelectElement
-    expect(select.value).toBe('7d')
-    expect(Array.from(select.options).map((o) => o.value)).toEqual(['6h', '24h', '7d'])
-    fireEvent.change(select, { target: { value: '6h' } })
+    const active = screen.getByRole('button', { name: '7d' })
+    expect(active).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      screen.getAllByRole('button', { name: /^(6h|24h|7d)$/ }).map((b) => b.textContent),
+    ).toEqual(['6h', '24h', '7d'])
+    fireEvent.click(screen.getByRole('button', { name: '6h' }))
     await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/v1/ui/board?window=6h'))
   })
 
@@ -225,16 +227,49 @@ describe('BoardPage', () => {
     await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/v1/ui/board?q=csv'))
   })
 
-  it('shows no chips and labels the default status explicitly', async () => {
+  it('shows no chips and renders the status as a segmented control with Active pressed', async () => {
     renderAt('/')
     await screen.findByText('Board refresh stalls after reconnect')
     expect(screen.queryByRole('group', { name: 'Active filters' })).not.toBeInTheDocument()
-    const status = screen.getByRole('combobox', { name: 'Status' }) as HTMLSelectElement
-    expect(Array.from(status.options).map((o) => o.textContent)).toContain('active (default)')
-    expect(Array.from(status.options).map((o) => o.value)).toContain('all')
+    const group = screen.getByRole('group', { name: 'Status' })
+    expect(within(group).getByRole('button', { name: 'Active' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    expect(within(group).getByRole('button', { name: 'All' })).toBeInTheDocument()
   })
 
-  it('shows an Updated column with the relative age of each ticket', async () => {
+  it('forwards priority, severity, topic, and label filters and chips remove them', async () => {
+    renderAt('/?priority=high&severity=sev1&topic=ops&label=ui')
+    await screen.findByText('Export CSV of dispatch table')
+    const url = fetchMock.mock.calls[0][0] as string
+    for (const pair of ['priority=high', 'severity=sev1', 'topic=ops', 'label=ui']) {
+      expect(url).toContain(pair)
+    }
+    const chips = screen.getByRole('group', { name: 'Active filters' })
+    expect(within(chips).getByRole('button', { name: 'Remove Priority: high' })).toBeInTheDocument()
+    fireEvent.click(within(chips).getByRole('button', { name: 'Remove Label: ui' }))
+    await waitFor(() => expect(String(fetchMock.mock.calls.at(-1)?.[0])).not.toContain('label=ui'))
+  })
+
+  it('clicking a status segment forwards it to /v1/ui/board', async () => {
+    renderAt('/')
+    await screen.findByText('Board refresh stalls after reconnect')
+    fireEvent.click(screen.getByRole('button', { name: 'All' }))
+    await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/v1/ui/board?status=all'))
+  })
+
+  it('the shell exposes Feedback and Docs controls and a LIVE badge', async () => {
+    renderAt('/')
+    await screen.findByText('Board refresh stalls after reconnect')
+    expect(screen.getAllByRole('link', { name: 'Feedback' })[0]).toHaveAttribute(
+      'href',
+      '/feedback',
+    )
+    expect(screen.getByText(/^Docs:/)).toBeInTheDocument()
+  })
+
+  it('shows an UPDATED column with the relative age of each ticket', async () => {
     const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString()
     fetchMock.mockImplementation(
       async () =>
@@ -250,7 +285,7 @@ describe('BoardPage', () => {
     )
     renderAt('/')
     expect(await screen.findByText('Stale claim')).toBeInTheDocument()
-    expect(screen.getByRole('columnheader', { name: 'Age / Updated' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'UPDATED' })).toBeInTheDocument()
     expect(screen.getByText('3h ago')).toBeInTheDocument()
   })
 

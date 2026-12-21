@@ -3,6 +3,7 @@ import { Link, useLocation } from 'react-router-dom'
 import type { LiveStatus } from '../api/sseProtocol'
 import type { ProjectNavItem, SidebarData } from '../pages/uiTypes'
 import { SidebarContext } from './SidebarContext'
+import './shell.css'
 
 export const THEME_STORAGE_KEY = 'flapboard-theme'
 /** Legacy key read as a fallback when `flapboard-theme` is unset. */
@@ -10,6 +11,8 @@ const LEGACY_THEME_KEY = 'flapboard.theme'
 const LIGHT_QUERY = '(prefers-color-scheme: light)'
 /** Legacy or alias paths that name the same destination as a canonical one. */
 const PATH_ALIAS: Record<string, string> = { '/external': '/sidings' }
+/** Fixed destinations that the SIDINGS group carries instead of CONCOURSE. */
+const SIDING_HREFS = ['/sidings']
 
 /**
  * One fixed sidebar destination. `count`, when set, renders as a badge; `null` shows a dash
@@ -109,10 +112,11 @@ function liveCount(href: string, sidebar: SidebarData | null): number | null | u
 interface NavItem {
   label: string
   href: string
-  count?: number | null
+  count?: number | string | null
   title?: string
-  /** Project lines show "open/total"; the badge is the open count. */
-  total?: number
+  /** Project lines: open tickets on the line (`↓`, green) and open tickets it filed elsewhere (`↑`, blue). */
+  incoming?: number | null
+  outgoing?: number | null
 }
 
 function projectItem(
@@ -125,24 +129,35 @@ function projectItem(
       label: p.DisplayName || p.Slug,
       href: filterHref(p.Slug),
       count: null,
+      incoming: null,
+      outgoing: null,
       title: 'Count unavailable',
     }
   }
+  const outgoing = p.OutgoingOpenCount ?? 0
   return {
     label: p.DisplayName || p.Slug,
     href: filterHref(p.Slug),
-    count: p.OpenCount,
-    total: p.TotalCount,
-    title: `${p.OpenCount} open of ${p.TotalCount} total`,
+    count: `${p.OpenCount}/${p.TotalCount}`,
+    incoming: p.OpenCount,
+    outgoing,
+    title: `${p.OpenCount} open incoming of ${p.TotalCount} total; ${outgoing} open outgoing`,
   }
 }
 
+/** A project line with no open incoming and no open outgoing work is "quiet" and folds away. */
+function isQuiet(item: NavItem): boolean {
+  return item.incoming === 0 && (item.outgoing ?? 0) === 0
+}
+
 /**
- * AppShell: the unified chrome of every route. A top bar with station indicators and the 3-state
- * theme selector (auto / light / dark), and a sidebar of React Router links. Each fixed destination
- * and project line carries `aria-current="page"` when it names the current view. Live project and
- * Outbox counts come from `sidebar`, or from the shell-wide counts that the route's view publishes.
- * Callers that pass only `lines` keep working unchanged.
+ * AppShell: the unified station chrome of every route. The topbar carries breadcrumbs, the station
+ * mode and identity, the shared Feedback and Docs controls, the 3-state theme selector, and the
+ * live indicator. The sidebar is grouped into CONCOURSE, LINES (green `↓` incoming and blue `↑`
+ * outgoing counts, quiet lines folded away), and SIDINGS, and collapses into a drawer on narrow
+ * screens. Each fixed destination and project line carries `aria-current="page"` when it names the
+ * current view. Live project and Outbox counts come from `sidebar`, or from the shell-wide counts
+ * that the route's view publishes. Callers that pass only `lines` keep working unchanged.
  *
  * The theme is scoped to this shell (`.ds-shell[data-theme]`) and never writes the document root.
  * An explicit `initialTheme` (e.g. from the Storybook toolbar) wins whenever it changes.
@@ -166,6 +181,7 @@ export function AppShell({
   const [pref, setPref] = useState<ThemePref>(initialTheme ?? readStoredPref)
   const [systemLight, setSystemLight] = useState<boolean>(() => lightQuery()?.matches ?? false)
   const [query, setQuery] = useState('')
+  const [navOpen, setNavOpen] = useState(false)
 
   useEffect(() => {
     if (initialTheme) setPref(initialTheme)
@@ -222,6 +238,7 @@ export function AppShell({
 
   const renderItem = (item: NavItem) => {
     const current = isCurrentDestination(item.href, location)
+    const isLine = item.incoming !== undefined
     return (
       <li key={item.href + item.label}>
         <Link
@@ -229,31 +246,40 @@ export function AppShell({
           aria-current={current ? 'page' : undefined}
           title={item.title}
           className={current ? 'ds-nav-current' : undefined}
+          onClick={() => setNavOpen(false)}
         >
           {item.label}
+          {isLine ? <LineCounts item={item} /> : null}
         </Link>
         {item.count !== undefined && (
-          <span className="ds-nav-count">
-            {item.count === null
-              ? '—'
-              : item.total !== undefined
-                ? `${item.count}/${item.total}`
-                : item.count}
-          </span>
+          <span className="ds-nav-count">{item.count === null ? '—' : item.count}</span>
         )}
       </li>
     )
   }
 
   const fixedVisible = fixed.filter((i) => visibleKeys.has(i))
-  const inboxVisible = inbox.filter((i) => visibleKeys.has(i))
-  const activeVisible = active.filter((i) => visibleKeys.has(i))
-  const otherVisible = other.filter((i) => visibleKeys.has(i))
+  const concourseItems = fixedVisible.filter((i) => !SIDING_HREFS.includes(i.href))
+  const sidingItems = fixedVisible.filter((i) => SIDING_HREFS.includes(i.href))
+  const lineItems = [...inbox, ...active, ...other].filter((i) => visibleKeys.has(i))
+  const liveLines = lineItems.filter((i) => !isQuiet(i))
+  const quietLines = lineItems.filter((i) => isQuiet(i))
+
+  const current = fixed.find((i) => i.href !== '/' && isCurrentDestination(i.href, location))
 
   return (
     <div className="ds-shell" data-theme={theme}>
       <header className="ds-topbar">
         <div className="ds-topbar-brand">
+          <button
+            type="button"
+            className="ds-nav-toggle"
+            aria-expanded={navOpen}
+            aria-controls="ds-primary-nav"
+            onClick={() => setNavOpen((open) => !open)}
+          >
+            Menu
+          </button>
           <Link to="/" className="ds-logo" aria-label="Flapboard — Concourse">
             <svg
               className="ds-brand-icon"
@@ -280,6 +306,15 @@ export function AppShell({
               </span>
             ))}
           </Link>
+          <nav className="ds-crumbs" aria-label="Station">
+            <Link to="/">Concourse</Link>
+            {current ? (
+              <>
+                {' / '}
+                <span>{current.label}</span>
+              </>
+            ) : null}
+          </nav>
           {station?.dev ? <span className="ds-station-badge dev-badge">DEV</span> : null}
           {station?.readOnly ? <span className="ds-station-badge ro-badge">READ-ONLY</span> : null}
           {station?.humanAuth ? (
@@ -287,17 +322,12 @@ export function AppShell({
           ) : null}
         </div>
         <div className="ds-topbar-right">
-          {station?.live ? (
-            <span
-              className="ds-live"
-              data-live={station.live}
-              role="status"
-              aria-label="Live connection"
-            >
-              <span className="ds-live-dot" aria-hidden="true" />
-              <span>{station.live}</span>
-            </span>
-          ) : null}
+          <Link to="/feedback" className="ds-btn">
+            Feedback
+          </Link>
+          <span className="link-mode-badge" title="Document link target">
+            Docs: {sidebar?.VantageActive ? 'Vantage' : 'GitHub'}
+          </span>
           <div className="ds-theme" role="group" aria-label="Theme">
             {THEME_PREFS.map((p) => (
               <button
@@ -311,9 +341,24 @@ export function AppShell({
               </button>
             ))}
           </div>
+          {station?.live ? (
+            <span
+              className="ds-live"
+              data-live={station.live}
+              role="status"
+              aria-label="Live connection"
+            >
+              <span className="ds-live-dot" aria-hidden="true" />
+              <span>{station.live}</span>
+            </span>
+          ) : null}
         </div>
       </header>
-      <nav className="ds-sidebar" aria-label="primary">
+      <nav
+        id="ds-primary-nav"
+        className={navOpen ? 'ds-sidebar' : 'ds-sidebar ds-nav-closed'}
+        aria-label="primary"
+      >
         <input
           type="search"
           aria-label="Filter lines"
@@ -321,22 +366,51 @@ export function AppShell({
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        <ul>{fixedVisible.map(renderItem)}</ul>
-        {inboxVisible.length > 0 ? <ul>{inboxVisible.map(renderItem)}</ul> : null}
-        {activeVisible.length > 0 ? (
+        {concourseItems.length > 0 ? (
           <>
-            <div className="ds-nav-label">Lines</div>
-            <ul>{activeVisible.map(renderItem)}</ul>
+            <div className="ds-nav-label">Concourse</div>
+            <ul>{concourseItems.map(renderItem)}</ul>
           </>
         ) : null}
-        {otherVisible.length > 0 ? (
+        {liveLines.length > 0 || quietLines.length > 0 ? (
           <>
-            <div className="ds-nav-label">More lines</div>
-            <ul>{otherVisible.map(renderItem)}</ul>
+            <div className="ds-nav-label">Lines</div>
+            <ul>{liveLines.map(renderItem)}</ul>
+          </>
+        ) : null}
+        {quietLines.length > 0 ? (
+          <details className="ds-nav-quiet" open={query.trim() !== ''}>
+            <summary>{quietLines.length} quiet lines</summary>
+            <ul>{quietLines.map(renderItem)}</ul>
+          </details>
+        ) : null}
+        {sidingItems.length > 0 ? (
+          <>
+            <div className="ds-nav-label">Sidings</div>
+            <ul>{sidingItems.map(renderItem)}</ul>
           </>
         ) : null}
       </nav>
       <main className="ds-main">{children}</main>
     </div>
+  )
+}
+
+/**
+ * The `↓` incoming (green) and `↑` outgoing (blue) open counts of a project line. The badges are
+ * decorative: the link keeps its exact name, and the open/total count sits in the row beside it.
+ */
+function LineCounts({ item }: { item: NavItem }) {
+  const incoming = item.incoming
+  const outgoing = item.outgoing
+  return (
+    <span className="ds-line-counts" aria-hidden="true">
+      <span className="ds-badge-in">
+        ↓ {incoming === null || incoming === undefined ? '—' : incoming}
+      </span>
+      {typeof outgoing === 'number' && outgoing > 0 ? (
+        <span className="ds-badge-out">↑ {outgoing}</span>
+      ) : null}
+    </span>
   )
 }

@@ -95,6 +95,8 @@ export interface ExternalSummary {
 }
 
 export interface BoardView {
+  /** The shell sidebar counts; the board publishes them so the rail stays live on this route. */
+  Sidebar?: import('../pages/uiTypes').SidebarData | null
   FlowUnavailable: boolean
   ExternalSummaryUnavailable: boolean
   CommentCountsUnavailable: boolean

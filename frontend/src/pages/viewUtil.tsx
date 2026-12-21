@@ -19,7 +19,16 @@ export function nextParams(current: URLSearchParams, change: FilterParams): URLS
 }
 
 /** Render a sparkline path pair; empty when the series has no data. */
-export function Spark({ spark, label }: { spark: Sparkline | undefined; label: string }) {
+export function Spark({
+  spark,
+  label,
+  size,
+}: {
+  spark: Sparkline | undefined
+  label: string
+  /** Rendered pixel size; the server path keeps its 120×28 viewBox and scales to fit. */
+  size?: { width: number; height: number }
+}) {
   if (!spark || !spark.HasAny) {
     return <span className="ds-absent">no data</span>
   }
@@ -28,8 +37,8 @@ export function Spark({ spark, label }: { spark: Sparkline | undefined; label: s
       className="ds-spark"
       role="img"
       aria-label={label}
-      width="120"
-      height="28"
+      width={size?.width ?? 120}
+      height={size?.height ?? 28}
       viewBox="0 0 120 28"
     >
       <path d={spark.AreaPath} className="ds-spark-area" />

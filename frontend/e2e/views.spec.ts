@@ -447,27 +447,26 @@ test.describe('split-flap ticker', () => {
 
 // Delivery 2 contract (docs/design/web-ui-parity-recovery.md §2.4, §7): the Concourse departure
 // ticker is sourced from view.TickerTickets with Next and Pause controls, not a counts string.
-// Expected to fail until Delivery 2 lands; `test.fail` keeps the suite green meanwhile.
 test.describe('departure ticker contract', () => {
-  test.fail(
-    'Solari departure ticker shows a view.TickerTickets ticket with Next and Pause controls',
-    async ({ page, request }) => {
-      await page.setViewportSize(DESKTOP)
-      await open(page, 'dark', '/')
-      await expect(page.locator('[aria-label="Concourse board"]')).toBeVisible()
+  test('Solari departure ticker shows a view.TickerTickets ticket with Next and Pause controls', async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize(DESKTOP)
+    await open(page, 'dark', '/')
+    await expect(page.locator('[aria-label="Concourse board"]')).toBeVisible()
 
-      const boardRes = await request.get('/v1/ui/board')
-      expect(boardRes.ok()).toBe(true)
-      const boardJson = await boardRes.json()
-      const departure = boardJson.TickerTickets?.[0]?.Ticket
-      expect(departure, 'board view carries departure tickets').toBeTruthy()
+    const boardRes = await request.get('/v1/ui/board')
+    expect(boardRes.ok()).toBe(true)
+    const boardJson = await boardRes.json()
+    const departure = boardJson.TickerTickets?.[0]?.Ticket
+    expect(departure, 'board view carries departure tickets').toBeTruthy()
 
-      const ticker = page.locator('.ds-ticker')
-      await expect(ticker).toHaveAttribute('aria-label', new RegExp(String(departure.id)))
-      await expect(page.getByRole('button', { name: 'Next' })).toBeVisible()
-      await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible()
-    },
-  )
+    const ticker = page.locator('.ds-ticker')
+    await expect(ticker).toHaveAttribute('aria-label', new RegExp(String(departure.id)))
+    await expect(page.getByRole('button', { name: 'Next' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible()
+  })
 })
 
 // ---------------------------------------------------------------------------

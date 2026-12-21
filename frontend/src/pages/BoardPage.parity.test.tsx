@@ -79,120 +79,96 @@ afterEach(() => {
 })
 
 describe('Concourse board parity contract (recovered TestBoardDenseLayoutAndDeletionPass)', () => {
-  it.fails(
-    'single-project filtered board: ID/STATE/DISPATCH headers, no Kind/Priority, no LINE, CLEARED, legend',
-    async () => {
-      renderAt('/?project=alpha')
-      const table = await screen.findByRole('table', { name: 'Dispatch tickets' })
-      const h = headers(table)
-      expect(h).toEqual(expect.arrayContaining(['ID', 'STATE', 'DISPATCH']))
-      expect(h).not.toContain('Kind')
-      expect(h).not.toContain('Priority')
-      expect(h).not.toContain('LINE')
-      const cleared = screen.getByRole('table', { name: 'Recently cleared tickets' })
-      expect(headers(cleared)).toContain('CLEARED')
-      expect(document.querySelector('.table-legend')).not.toBeNull()
-    },
-  )
+  it('single-project filtered board: ID/STATE/DISPATCH headers, no Kind/Priority, no LINE, CLEARED, legend', async () => {
+    renderAt('/?project=alpha')
+    const table = await screen.findByRole('table', { name: 'Dispatch tickets' })
+    const h = headers(table)
+    expect(h).toEqual(expect.arrayContaining(['ID', 'STATE', 'DISPATCH']))
+    expect(h).not.toContain('Kind')
+    expect(h).not.toContain('Priority')
+    expect(h).not.toContain('LINE')
+    const cleared = screen.getByRole('table', { name: 'Recently cleared tickets' })
+    expect(headers(cleared)).toContain('CLEARED')
+    expect(document.querySelector('.table-legend')).not.toBeNull()
+  })
 
-  it.fails(
-    'unfiltered all-lines board renders the LINE column and no middle-dot metadata in dispatch rows',
-    async () => {
-      renderAt('/')
-      const table = await screen.findByRole('table', { name: 'Dispatch tickets' })
-      expect(headers(table)).toContain('LINE')
-      expect(table.textContent ?? '').not.toContain(' · ')
-    },
-  )
+  it('unfiltered all-lines board renders the LINE column and no middle-dot metadata in dispatch rows', async () => {
+    renderAt('/')
+    const table = await screen.findByRole('table', { name: 'Dispatch tickets' })
+    expect(headers(table)).toContain('LINE')
+    expect(table.textContent ?? '').not.toContain(' · ')
+  })
 
-  it.fails(
-    'rows with severity render inline dispatch flags; plain rows render no empty flag container or reply pill',
-    async () => {
-      const severe = {
-        ...BOARD_VIEW,
-        Tickets: [row(ticket({ id: 'ALPHA-9', title: 'Severe crash', severity: 'major' }))],
-      } as BoardView
-      renderAt('/', severe)
-      await screen.findByRole('table', { name: 'Dispatch tickets' })
-      expect(document.querySelector('.dispatch-flags')).toHaveTextContent('major')
+  it('rows with severity render inline dispatch flags; plain rows render no empty flag container or reply pill', async () => {
+    const severe = {
+      ...BOARD_VIEW,
+      Tickets: [row(ticket({ id: 'ALPHA-9', title: 'Severe crash', severity: 'major' }))],
+    } as BoardView
+    renderAt('/', severe)
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    expect(document.querySelector('.dispatch-flags')).toHaveTextContent('major')
 
-      const plain = {
-        ...BOARD_VIEW,
-        Tickets: [row(ticket({ id: 'ALPHA-10', title: 'Plain ticket' }))],
-      } as BoardView
-      cleanup()
-      renderAt('/', plain)
-      await screen.findAllByText('Plain ticket')
-      expect(document.querySelector('.dispatch-flags')).toBeNull()
-      expect(document.querySelector('.reply-pill')).toBeNull()
-    },
-  )
+    const plain = {
+      ...BOARD_VIEW,
+      Tickets: [row(ticket({ id: 'ALPHA-10', title: 'Plain ticket' }))],
+    } as BoardView
+    cleanup()
+    renderAt('/', plain)
+    await screen.findAllByText('Plain ticket')
+    expect(document.querySelector('.dispatch-flags')).toBeNull()
+    expect(document.querySelector('.reply-pill')).toBeNull()
+  })
 
-  it.fails(
-    'rows with CommentCount > 0 render an inline reply count inside the DISPATCH cell',
-    async () => {
-      renderAt('/')
-      await screen.findByText('Sparkline hover misaligned')
-      const pill = screen.getByText('3 replies')
-      expect(pill.closest('td')).not.toBeNull()
-    },
-  )
+  it('rows with CommentCount > 0 render an inline reply count inside the DISPATCH cell', async () => {
+    renderAt('/')
+    await screen.findByText('Sparkline hover misaligned')
+    const pill = screen.getByText('3 replies')
+    expect(pill.closest('td')).not.toBeNull()
+  })
 
-  it.fails(
-    'visible ID cell shows canonical Ticket.id while the link targets /tickets/<DisplayID>',
-    async () => {
-      const slugged = {
-        ...BOARD_VIEW,
-        Tickets: [
-          row(ticket({ id: 'ALPHA-1', title: 'Board refresh stalls after reconnect' }), {
-            DisplayID: 'alpha-1-board-refresh-stalls-after-reconnect',
-          }),
-        ],
-      } as BoardView
-      renderAt('/', slugged)
-      await screen.findByRole('table', { name: 'Dispatch tickets' })
-      expect(screen.getByRole('cell', { name: 'ALPHA-1' })).toBeInTheDocument()
-      const link = screen.getByRole('link', { name: 'Board refresh stalls after reconnect' })
-      expect(link).toHaveAttribute('href', '/tickets/alpha-1-board-refresh-stalls-after-reconnect')
-    },
-  )
+  it('visible ID cell shows canonical Ticket.id while the link targets /tickets/<DisplayID>', async () => {
+    const slugged = {
+      ...BOARD_VIEW,
+      Tickets: [
+        row(ticket({ id: 'ALPHA-1', title: 'Board refresh stalls after reconnect' }), {
+          DisplayID: 'alpha-1-board-refresh-stalls-after-reconnect',
+        }),
+      ],
+    } as BoardView
+    renderAt('/', slugged)
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    expect(screen.getByRole('cell', { name: 'ALPHA-1' })).toBeInTheDocument()
+    const link = screen.getByRole('link', { name: 'Board refresh stalls after reconnect' })
+    expect(link).toHaveAttribute('href', '/tickets/alpha-1-board-refresh-stalls-after-reconnect')
+  })
 
-  it.fails(
-    'Solari departure display renders a view.TickerTickets ticket with Next and Pause controls',
-    async () => {
-      renderAt('/')
-      await screen.findByRole('table', { name: 'Dispatch tickets' })
-      const ticker = document.querySelector('.ds-ticker') as HTMLElement
-      expect(ticker.getAttribute('aria-label') ?? '').toContain('ALPHA-1')
-      expect(screen.getByRole('button', { name: 'Next' })).toBeInTheDocument()
-      expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument()
-    },
-  )
+  it('Solari departure display renders a view.TickerTickets ticket with Next and Pause controls', async () => {
+    renderAt('/')
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    const ticker = document.querySelector('.ds-ticker') as HTMLElement
+    expect(ticker.getAttribute('aria-label') ?? '').toContain('ALPHA-1')
+    expect(screen.getByRole('button', { name: 'Next' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument()
+  })
 
-  it.fails(
-    'Flow Health renders Waiting, In Transit, Friction, Cleared; Waiting on Other Lines chips target #outgoing',
-    async () => {
-      renderAt('/')
-      const health = await screen.findByRole('table', { name: /Flow health/ })
-      for (const state of ['Waiting', 'In Transit', 'Friction', 'Cleared']) {
-        expect(within(health).getByRole('rowheader', { name: state })).toBeInTheDocument()
-      }
-      expect(screen.getByRole('link', { name: /beta/ })).toHaveAttribute(
-        'href',
-        '/?project=beta#outgoing',
-      )
-    },
-  )
+  it('Flow Health renders Waiting, In Transit, Friction, Cleared; Waiting on Other Lines chips target #outgoing', async () => {
+    renderAt('/')
+    const health = await screen.findByRole('table', { name: /Flow health/ })
+    for (const state of ['Waiting', 'In Transit', 'Friction', 'Cleared']) {
+      expect(within(health).getByRole('rowheader', { name: state })).toBeInTheDocument()
+    }
+    expect(screen.getByRole('link', { name: /beta/ })).toHaveAttribute(
+      'href',
+      '/?project=beta#outgoing',
+    )
+  })
 
-  it.fails(
-    'sidebar renders distinct incoming (↓) and outgoing (↑) counts when outgoing work is nonzero',
-    async () => {
-      renderAt('/', SIDEBAR_VIEW)
-      await screen.findByRole('table', { name: 'Dispatch tickets' })
-      const nav = screen.getByRole('navigation', { name: 'primary' })
-      const line = within(nav).getByRole('link', { name: /alpha/ })
-      expect(line).toHaveTextContent(/↓\s*3/)
-      expect(line).toHaveTextContent(/↑\s*2/)
-    },
-  )
+  it('sidebar renders distinct incoming (↓) and outgoing (↑) counts when outgoing work is nonzero', async () => {
+    renderAt('/', SIDEBAR_VIEW)
+    await screen.findByRole('table', { name: 'Dispatch tickets' })
+    const nav = screen.getByRole('navigation', { name: 'primary' })
+    const line = within(nav).getByRole('link', { name: /alpha/ })
+    expect(line).toHaveTextContent(/↓\s*3/)
+    expect(line).toHaveTextContent(/↑\s*2/)
+  })
 })

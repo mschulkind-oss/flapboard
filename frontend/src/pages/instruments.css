@@ -1,0 +1,124 @@
+/* Paired instruments (Flow Health + Waiting), segmented controls, and the filter chip strip. */
+
+.ds-instruments {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-3);
+  align-items: start;
+}
+@media (max-width: 860px) {
+  .ds-instruments {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ds-seg {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  overflow: hidden;
+  margin-bottom: var(--s-2);
+}
+.ds-seg-btn {
+  background: var(--panel);
+  color: var(--text-secondary);
+  border: 0;
+  border-right: 1px solid var(--border-strong);
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ds-seg-btn:last-child {
+  border-right: 0;
+}
+.ds-seg-btn[aria-pressed='true'] {
+  background: var(--panel-alt);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ds-mix-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin-top: var(--s-2);
+}
+.ds-mix {
+  flex: 1;
+  height: 8px;
+  background: var(--surface-3);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.ds-mix-fill {
+  display: block;
+  height: 100%;
+  background: var(--green);
+}
+.ds-mix-text {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.ds-waiting {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+}
+.ds-waiting li {
+  margin: 0;
+}
+.ds-waiting a {
+  display: inline-block;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+}
+
+.ds-surveys-strip {
+  display: flex;
+  justify-content: space-between;
+  margin-top: var(--s-3);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ds-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--s-2) var(--s-3);
+  margin: var(--s-3) 0;
+}
+.ds-filter-bar label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ds-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+  margin-bottom: var(--s-2);
+}
+.ds-chip {
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  padding: 2px 8px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}

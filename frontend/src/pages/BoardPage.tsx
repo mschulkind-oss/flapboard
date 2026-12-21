@@ -1,23 +1,18 @@
+import { useContext } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { fetchBoard } from '../api/client'
-import type { BoardRow, BoardView } from '../api/types'
+import type { BoardView } from '../api/types'
 import type { LiveStatus } from '../api/sse'
 import { useLiveView } from '../api/useLiveView'
-import { DenseTable, type DenseColumn } from '../design-system/DenseTable'
-import { SplitFlapTicker } from '../design-system/SplitFlapTicker'
+import { DepartureTicker } from '../design-system/DepartureTicker'
+import { DispatchTable } from '../design-system/DispatchTable'
 import { Band } from '../design-system/Band'
-import {
-  Badge,
-  CmdCopy,
-  Disclosure,
-  EmptyState,
-  HonestValue,
-  type Tone,
-} from '../design-system/Primitives'
-import { RelativeTime } from '../components/RelativeTime'
+import { CmdCopy, Disclosure, EmptyState, HonestValue } from '../design-system/Primitives'
+import { SidebarContext } from '../design-system/SidebarContext'
 import { nextParams, paramOr, Spark, StaleBanner, type FilterParams } from './viewUtil'
 import { AppShell } from '../design-system/AppShell'
 import { NAV_LINES } from './nav'
+import './instruments.css'
 
 export interface BoardFilters {
   q: string
@@ -25,62 +20,48 @@ export interface BoardFilters {
   status: string
   kind: string
   window: string
+  priority: string
+  severity: string
+  topic: string
+  label: string
 }
+
+/** Waiting-on-other-lines chips shown before the list collapses into a disclosure. */
+export const WAITING_CHIP_LIMIT = 3
 
 /** Activity windows the server accepts for /v1/ui/board; anything else falls back to 24h. */
 export const BOARD_WINDOWS = ['6h', '24h', '7d'] as const
 
-const STATUS_TONE: Record<string, Tone> = {
-  open: 'warn',
-  triaged: 'info',
-  in_progress: 'info',
-  needs_info: 'danger',
-  paused: 'neutral',
-  resolved: 'ok',
-  closed: 'ok',
-  wontfix: 'neutral',
-}
-
-function statusBadge(status: string) {
-  return <Badge tone={STATUS_TONE[status] ?? 'neutral'}>{status || 'no data'}</Badge>
-}
-
-/** Link to a ticket from a board or sidings row, by its display ID (or canonical ID). */
-function ticketLink(row: BoardRow) {
-  return <Link to={`/tickets/${row.DisplayID || row.Ticket.id}`}>{row.Ticket.title}</Link>
-}
-
-const DISPATCH_COLUMNS: DenseColumn<BoardRow>[] = [
-  { key: 'id', header: 'ID', width: 120, render: (r) => r.DisplayID || r.Ticket.id },
-  { key: 'title', header: 'Title', width: 340, render: ticketLink },
-  { key: 'project', header: 'Project', width: 120, render: (r) => r.Ticket.project },
-  { key: 'kind', header: 'Kind', width: 90, render: (r) => r.Ticket.kind },
-  { key: 'status', header: 'Status', width: 120, render: (r) => statusBadge(r.Ticket.status) },
-  {
-    key: 'updated',
-    header: 'Age / Updated',
-    width: 130,
-    render: (r) => <RelativeTime value={r.Ticket.updated_at} />,
-  },
-  { key: 'priority', header: 'Priority', width: 90, render: (r) => r.Ticket.priority },
-]
-
-const CLEARED_COLUMNS: DenseColumn<BoardRow>[] = [
-  { key: 'id', header: 'ID', width: 120, render: (r) => r.DisplayID || r.Ticket.id },
-  { key: 'title', header: 'Title', width: 340, render: ticketLink },
-  { key: 'project', header: 'Project', width: 120, render: (r) => r.Ticket.project },
-  { key: 'status', header: 'Status', width: 120, render: (r) => statusBadge(r.Ticket.status) },
+/** Labels for the filters that narrow the board, in chip order. */
+const CHIP_LABELS: { key: keyof BoardFilters; label: string }[] = [
+  { key: 'q', label: 'Search' },
+  { key: 'project', label: 'Project' },
+  { key: 'kind', label: 'Kind' },
+  { key: 'priority', label: 'Priority' },
+  { key: 'severity', label: 'Severity' },
+  { key: 'topic', label: 'Topic' },
+  { key: 'label', label: 'Label' },
 ]
 
 /** Filters that narrow the board. The default Status (`active`) is the server's baseline, not a filter. */
 function activeFilterChips(filters: BoardFilters): { key: keyof BoardFilters; label: string }[] {
   const chips: { key: keyof BoardFilters; label: string }[] = []
-  if (filters.q) chips.push({ key: 'q', label: `Search: ${filters.q}` })
-  if (filters.project) chips.push({ key: 'project', label: `Project: ${filters.project}` })
+  for (const { key, label } of CHIP_LABELS) {
+    const value = filters[key]
+    if (value) chips.push({ key, label: `${label}: ${value}` })
+  }
   if (filters.status && filters.status !== 'active')
     chips.push({ key: 'status', label: `Status: ${filters.status}` })
-  if (filters.kind) chips.push({ key: 'kind', label: `Kind: ${filters.kind}` })
   return chips
+}
+
+/** The segmented status control: Active (the server default), each server status, then All. */
+function statusSegments(statuses: string[] | null | undefined): { value: string; label: string }[] {
+  return [
+    { value: '', label: 'Active' },
+    ...(statuses ?? []).map((s) => ({ value: s, label: s })),
+    { value: 'all', label: 'All' },
+  ]
 }
 
 export interface BoardContentProps {
@@ -97,18 +78,163 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
   const cleared = view.RecentlyCleared ?? []
   const flow = view.Flow
   const waiting = view.Flow.WaitingProjects ?? []
-  const ticker = `${view.TotalCount} tickets · ${flow.ActiveCount} active`
+  const departures = view.TickerTickets ?? []
   const chips = activeFilterChips(filters)
   const filtered = chips.length > 0
+  const shared = useContext(SidebarContext)?.sidebar ?? null
+  const windowKey = filters.window || '24h'
+  const statusKey = filters.status || 'active'
+  const clearedPct = flow.TotalCount > 0 ? Math.round((flow.DoneCount / flow.TotalCount) * 100) : 0
+  const waitingShown = waiting.slice(0, WAITING_CHIP_LIMIT)
+  const waitingRest = waiting.slice(WAITING_CHIP_LIMIT)
 
   return (
     <div className="ds-page" aria-label="Concourse board">
       <header className="ds-page-head">
-        <SplitFlapTicker text={ticker} />
+        <DepartureTicker items={departures} />
         <span className="ds-live" data-live={live} role="status">
           {live}
         </span>
       </header>
+
+      <div className="ds-instruments">
+        <Band title="Flow health">
+          <div className="ds-seg" role="group" aria-label="Flow window">
+            {BOARD_WINDOWS.map((w) => (
+              <button
+                type="button"
+                key={w}
+                className="ds-seg-btn"
+                aria-pressed={windowKey === w}
+                onClick={() => onFiltersChange({ window: w })}
+              >
+                {w}
+              </button>
+            ))}
+          </div>
+          <table className="ds-health" style={{ tableLayout: 'fixed', width: '100%' }}>
+            <caption>Flow health, window {flow.WindowLabel || 'no data'}</caption>
+            <colgroup>
+              <col style={{ width: 160 }} />
+              <col style={{ width: 110 }} />
+              <col style={{ width: 180 }} />
+            </colgroup>
+            <thead>
+              <tr>
+                <th scope="col">Measure</th>
+                <th scope="col">Value</th>
+                <th scope="col">Trend</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Waiting</th>
+                <td>
+                  <HonestValue value={flow.Unavailable ? null : flow.WaitingCount} />
+                </td>
+                <td>
+                  <Spark
+                    spark={flow.CreatedSparkline}
+                    label="created per bucket"
+                    size={{ width: 160, height: 32 }}
+                  />
+                </td>
+              </tr>
+              <tr>
+                <th scope="row">In Transit</th>
+                <td>
+                  <HonestValue value={flow.Unavailable ? null : flow.InTransitCount} />
+                </td>
+                <td>
+                  <span className="ds-absent">
+                    {flow.Unavailable ? 'no data' : `${flow.PctInTransit}%`}
+                  </span>
+                </td>
+              </tr>
+              <tr>
+                <th scope="row">Friction</th>
+                <td>
+                  <HonestValue
+                    value={flow.Unavailable ? null : flow.BlockedCount + flow.NeedsInfoCount}
+                  />
+                </td>
+                <td>
+                  <span className="ds-absent">
+                    {flow.Unavailable ? 'no data' : `${flow.PctBlocked}%`}
+                  </span>
+                </td>
+              </tr>
+              <tr>
+                <th scope="row">Cleared</th>
+                <td>
+                  <HonestValue value={flow.Unavailable ? null : flow.ClearedInWindow} />
+                </td>
+                <td>
+                  <Spark
+                    spark={flow.ClearedSparkline}
+                    label="cleared per bucket"
+                    size={{ width: 160, height: 32 }}
+                  />
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div className="ds-mix-row">
+            <div
+              className="ds-mix"
+              role="img"
+              aria-label={`Cleared ${flow.DoneCount} of ${flow.TotalCount} tickets, all time`}
+            >
+              <span className="ds-mix-fill" style={{ width: `${clearedPct}%` }} />
+            </div>
+            <span className="ds-mix-text">
+              {flow.DoneCount} of {flow.TotalCount} cleared, all time
+            </span>
+          </div>
+        </Band>
+
+        <Band title="Waiting on other lines">
+          {waiting.length === 0 ? (
+            <EmptyState title="Nothing waiting">
+              No open outgoing tickets are waiting on other lines.
+            </EmptyState>
+          ) : (
+            <ul className="ds-waiting">
+              {waitingShown.map((w) => (
+                <li key={w.Project}>
+                  <Link to={`/?project=${encodeURIComponent(w.Project)}#outgoing`}>
+                    {w.Project}: {w.OpenWaiting} open of {w.TotalFiled} filed
+                  </Link>
+                </li>
+              ))}
+              {waitingRest.length > 0 ? (
+                <li>
+                  <details>
+                    <summary>+{waitingRest.length} more lines</summary>
+                    <ul>
+                      {waitingRest.map((w) => (
+                        <li key={w.Project}>
+                          <Link to={`/?project=${encodeURIComponent(w.Project)}#outgoing`}>
+                            {w.Project}: {w.OpenWaiting} open of {w.TotalFiled} filed
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                </li>
+              ) : null}
+            </ul>
+          )}
+          <div className="ds-surveys-strip">
+            <span>Active surveys</span>
+            {shared && !shared.ActiveSurveyUnavailable ? (
+              <Link to="/surveys">{shared.ActiveSurveyCount ?? 0} active</Link>
+            ) : (
+              <span className="ds-absent">no data</span>
+            )}
+          </div>
+        </Band>
+      </div>
 
       <form
         className="ds-filter-bar"
@@ -126,6 +252,11 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
             onChange={(e) => onFiltersChange({ q: e.target.value })}
           />
         </label>
+        {filters.q ? (
+          <button type="button" className="ds-btn" onClick={() => onFiltersChange({ q: '' })}>
+            Clear search
+          </button>
+        ) : null}
         <label>
           Project
           <select
@@ -137,22 +268,6 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
             {(view.Projects ?? []).map((p) => (
               <option key={p} value={p}>
                 {p}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Status
-          <select
-            name="status"
-            value={filters.status === 'active' ? '' : filters.status}
-            onChange={(e) => onFiltersChange({ status: e.target.value })}
-          >
-            <option value="">active (default)</option>
-            <option value="all">all statuses</option>
-            {(view.Statuses ?? []).map((s) => (
-              <option key={s} value={s}>
-                {s}
               </option>
             ))}
           </select>
@@ -172,77 +287,22 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
             ))}
           </select>
         </label>
-        <label>
-          Window
-          <select
-            name="window"
-            value={filters.window || '24h'}
-            onChange={(e) => onFiltersChange({ window: e.target.value })}
-          >
-            {BOARD_WINDOWS.map((w) => (
-              <option key={w} value={w}>
-                {w}
-              </option>
-            ))}
-          </select>
-        </label>
       </form>
 
-      <Band title="Flow health">
-        <table className="ds-health" style={{ tableLayout: 'fixed', width: '100%' }}>
-          <caption>Flow health, window {flow.WindowLabel || 'no data'}</caption>
-          <colgroup>
-            <col style={{ width: 200 }} />
-            <col style={{ width: 120 }} />
-            <col style={{ width: 160 }} />
-          </colgroup>
-          <thead>
-            <tr>
-              <th scope="col">Measure</th>
-              <th scope="col">Value</th>
-              <th scope="col">Trend</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <th scope="row">Created in window</th>
-              <td>
-                <HonestValue value={flow.Unavailable ? null : flow.CreatedInWindow} />
-              </td>
-              <td>
-                <Spark spark={flow.CreatedSparkline} label="created per bucket" />
-              </td>
-            </tr>
-            <tr>
-              <th scope="row">Cleared in window</th>
-              <td>
-                <HonestValue value={flow.Unavailable ? null : flow.ClearedInWindow} />
-              </td>
-              <td>
-                <Spark spark={flow.ClearedSparkline} label="cleared per bucket" />
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </Band>
-
-      <Band title="Waiting on other lines">
-        {waiting.length === 0 ? (
-          <EmptyState title="Nothing waiting">
-            No open outgoing tickets are waiting on other lines.
-          </EmptyState>
-        ) : (
-          <ul className="ds-waiting">
-            {waiting.map((w) => (
-              <li key={w.Project}>
-                {w.Project}: {w.OpenWaiting} open of {w.TotalFiled} filed
-              </li>
-            ))}
-          </ul>
-        )}
-      </Band>
-
       <Band title="Dispatch">
+        <div className="ds-seg" role="group" aria-label="Status">
+          {statusSegments(view.Statuses).map((s) => (
+            <button
+              type="button"
+              key={s.label}
+              className="ds-seg-btn"
+              aria-pressed={statusKey === (s.value || 'active')}
+              onClick={() => onFiltersChange({ status: s.value })}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
         {chips.length > 0 && (
           <div className="ds-filter-chips" role="group" aria-label="Active filters">
             {chips.map((c) => (
@@ -285,12 +345,12 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
             </EmptyState>
           )
         ) : (
-          <DenseTable
-            columns={DISPATCH_COLUMNS}
-            rows={rows}
-            rowKey={(r) => r.Ticket.id}
-            caption="Dispatch tickets"
-          />
+          <>
+            <DispatchTable caption="Dispatch tickets" rows={rows} showLine={!filters.project} />
+            <p className="table-legend">
+              STATE shows status, kind and priority. Replies and flags sit inside DISPATCH.
+            </p>
+          </>
         )}
         {rows.length > 0 ? (
           <Disclosure summary="Add a project or file a ticket on the CLI">
@@ -310,11 +370,11 @@ export function BoardContent({ view, live, filters, onFiltersChange }: BoardCont
         ) : cleared.length === 0 ? (
           <EmptyState title="Nothing cleared yet" />
         ) : (
-          <DenseTable
-            columns={CLEARED_COLUMNS}
-            rows={cleared}
-            rowKey={(r) => r.Ticket.id}
+          <DispatchTable
             caption="Recently cleared tickets"
+            rows={cleared}
+            showLine={!filters.project}
+            timeHeader="CLEARED"
           />
         )}
       </Band>
@@ -331,8 +391,22 @@ export default function BoardPage() {
     status: paramOr(params, 'status'),
     kind: paramOr(params, 'kind'),
     window: paramOr(params, 'window'),
+    priority: paramOr(params, 'priority'),
+    severity: paramOr(params, 'severity'),
+    topic: paramOr(params, 'topic'),
+    label: paramOr(params, 'label'),
   }
-  const serverKey = `${filters.q}|${filters.project}|${filters.status}|${filters.kind}|${filters.window}`
+  const serverKey = [
+    filters.q,
+    filters.project,
+    filters.status,
+    filters.kind,
+    filters.window,
+    filters.priority,
+    filters.severity,
+    filters.topic,
+    filters.label,
+  ].join('|')
   const live = useLiveView(
     (signal) =>
       fetchBoard(
@@ -342,6 +416,10 @@ export default function BoardPage() {
           status: filters.status,
           kind: filters.kind,
           window: filters.window,
+          priority: filters.priority,
+          severity: filters.severity,
+          topic: filters.topic,
+          label: filters.label,
         },
         signal,
       ),
@@ -378,5 +456,9 @@ export default function BoardPage() {
       </div>
     )
   }
-  return <AppShell lines={NAV_LINES}>{body}</AppShell>
+  return (
+    <AppShell lines={NAV_LINES} sidebar={live.data?.Sidebar}>
+      {body}
+    </AppShell>
+  )
 }

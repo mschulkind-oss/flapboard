@@ -15,7 +15,17 @@ const meta: Meta<typeof BoardContent> = {
   ],
   args: {
     live: 'LIVE',
-    filters: { q: '', project: '', status: '', kind: '', window: '' },
+    filters: {
+      q: '',
+      project: '',
+      status: '',
+      kind: '',
+      window: '',
+      priority: '',
+      severity: '',
+      topic: '',
+      label: '',
+    },
     onFiltersChange: () => {},
     view: BOARD_VIEW,
   },
@@ -30,7 +40,17 @@ export const Populated: Story = {}
 const q = 'sparkline'
 export const Filtered: Story = {
   args: {
-    filters: { q, project: 'alpha', status: '', kind: '', window: '7d' },
+    filters: {
+      q,
+      project: 'alpha',
+      status: '',
+      kind: '',
+      window: '7d',
+      priority: '',
+      severity: '',
+      topic: '',
+      label: '',
+    },
     view: {
       ...BOARD_VIEW,
       Tickets: (BOARD_VIEW.Tickets ?? []).filter((r) => r.Ticket.title.toLowerCase().includes(q)),
@@ -48,7 +68,17 @@ export const FreshStore: Story = {
 
 export const FilterMiss: Story = {
   args: {
-    filters: { q: 'nothing-matches', project: '', status: '', kind: '', window: '' },
+    filters: {
+      q: 'nothing-matches',
+      project: '',
+      status: '',
+      kind: '',
+      window: '',
+      priority: '',
+      severity: '',
+      topic: '',
+      label: '',
+    },
     view: BOARD_VIEW_EMPTY,
   },
 }

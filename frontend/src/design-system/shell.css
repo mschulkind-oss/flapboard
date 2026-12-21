@@ -1,0 +1,66 @@
+/* Station shell additions: breadcrumbs, line direction badges, quiet-line fold, and mobile drawer. */
+
+.ds-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ds-crumbs a {
+  color: var(--text-secondary);
+}
+.ds-crumbs span {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ds-nav-toggle {
+  display: none;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ds-line-counts {
+  display: inline-flex;
+  gap: 6px;
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.ds-badge-in {
+  color: var(--green);
+}
+.ds-badge-out {
+  color: var(--blue);
+}
+
+.ds-nav-quiet {
+  margin-top: 6px;
+}
+.ds-nav-quiet summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--muted);
+  padding: 2px 6px;
+}
+
+@media (max-width: 860px) {
+  .ds-nav-toggle {
+    display: inline-block;
+  }
+  .ds-sidebar.ds-nav-closed {
+    display: none;
+  }
+}

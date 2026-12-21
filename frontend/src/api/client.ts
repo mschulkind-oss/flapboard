@@ -44,7 +44,17 @@ export function queryString(params: Record<string, string | undefined | null>): 
 }
 
 export function fetchBoard(
-  params: { project?: string; status?: string; kind?: string; q?: string; window?: string } = {},
+  params: {
+    project?: string
+    status?: string
+    kind?: string
+    q?: string
+    window?: string
+    priority?: string
+    severity?: string
+    topic?: string
+    label?: string
+  } = {},
   signal?: AbortSignal,
 ): Promise<BoardView> {
   return getJSON<BoardView>(`/v1/ui/board${queryString(params)}`, signal)
