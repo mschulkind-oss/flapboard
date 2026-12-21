@@ -465,7 +465,7 @@ test.describe('departure ticker contract', () => {
     const ticker = page.locator('.ds-ticker')
     await expect(ticker).toHaveAttribute('aria-label', new RegExp(String(departure.id)))
     await expect(page.getByRole('button', { name: 'Next' })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeVisible()
   })
 })
 
