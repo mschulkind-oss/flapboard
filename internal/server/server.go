@@ -2495,6 +2495,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		Statuses:    q["status"],
 		Kinds:       q["kind"],
 		Types:       q["type"],
+		AllEvents:   q.Get("all_events") == "1" || strings.EqualFold(q.Get("all_events"), "true"),
 	}
 	// Dependency fulfillment events are projected after matching (a legacy-resolved event may
 	// become ticket.all_dependencies_resolved only once its visible blockers are known), so the
@@ -2540,6 +2541,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		flusher.Flush()
 		return
+	}
+	// A ticket-scoped stream owned by a project (owner= or X-Caller-Project) is a secondary watcher:
+	// it suppresses that project's --for stream for the ticket until it closes (ticket_watch.go).
+	// Registration precedes the projected branch so audience-view streams register too.
+	if owner := ticketWatchOwner(r); owner != "" && len(ef.Tickets) > 0 && len(ef.ForProjects) == 0 {
+		grace, err := ticketWatchGrace(r)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_grace", err.Error())
+			return
+		}
+		defer s.hub.OpenTicketWatch(owner, ef.Tickets, grace)()
 	}
 	if gate.anyAudienceView() {
 		s.streamProjectedEvents(w, r, flusher, p, bound, ef, requestedTypes, sinceEpoch, sinceSeq, hasSince)
@@ -2657,6 +2669,30 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// ticketWatchOwner returns the owning project slug of a secondary ticket-scoped watch: the owner
+// query parameter, else the X-Caller-Project header. Empty when neither names a project.
+func ticketWatchOwner(r *http.Request) string {
+	owner := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("owner")))
+	if owner == "" {
+		owner = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Caller-Project")))
+	}
+	return owner
+}
+
+// ticketWatchGrace parses the optional grace= duration of a ticket-scoped watch. Absent means the
+// hub default (hub.DefaultTicketWatchGrace).
+func ticketWatchGrace(r *http.Request) (time.Duration, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("grace"))
+	if raw == "" {
+		return hub.DefaultTicketWatchGrace, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("grace %q must be a non-negative duration", raw)
+	}
+	return d, nil
 }
 
 // typeRequested reports whether an event that passed the subscription filter also satisfies the

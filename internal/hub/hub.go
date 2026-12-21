@@ -337,6 +337,8 @@ type Hub struct {
 	store   *store.MarkdownStore
 	index   *index.Index
 	bus     *pubsub.PubSub[string, []model.Event]
+	// tw tracks live ticket-scoped (secondary) watchers; it has its own lock, independent of busMu.
+	tw *ticketWatchRegistry
 	// roadmapBatch is set only while a composite update holds roadmapMu and its
 	// index event batch; read and written only under roadmapMu.
 	roadmapBatch    *index.EventBatch
@@ -474,6 +476,7 @@ func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, e
 		store: st,
 		index: idx,
 		bus:   pubsub.New[string, []model.Event](64),
+		tw:    newTicketWatchRegistry(),
 	}
 	idx.SetEventPublisher(h.publish)
 
@@ -536,6 +539,7 @@ func (h *Hub) Close() error {
 	h.closed = true
 	h.busMu.Unlock()
 	if !alreadyClosed {
+		h.tw.shutdown()
 		h.bus.Shutdown()
 	}
 	return h.index.Close()
@@ -1891,6 +1895,10 @@ func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestRespo
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("index comment after disk write (run reindex): %w", err)
 	}
+	if in.Revision != "" {
+		// A revision-bound reply records the read, so it acknowledges the pair like an ack.
+		h.cancelTicketWatchGrace(model.CanonicalProject(in.Actor), updated.ID)
+	}
 
 	if vis == model.VisibilityPublic && !h.requireHumanApproval(updated.Project) {
 		if pub := h.commentPublisher(); pub != nil {
@@ -2393,6 +2401,7 @@ func (h *Hub) AckTicket(id, actor, scopeProject string) (model.Ticket, error) {
 	if err != nil {
 		return model.Ticket{}, fmt.Errorf("index ack after disk write (run reindex): %w", err)
 	}
+	h.cancelTicketWatchGrace(key, updated.ID)
 	return updated, nil
 }
 
@@ -2442,6 +2451,7 @@ func (h *Hub) AckTicketRevision(id, actor, scopeProject, token string) (AckTicke
 	if err != nil {
 		return AckTicketRevisionResult{}, fmt.Errorf("index ack after disk write (run reindex): %w", err)
 	}
+	h.cancelTicketWatchGrace(key, updated.ID)
 	return AckTicketRevisionResult{Ticket: updated, Outcome: outcome}, nil
 }
 
@@ -2896,7 +2906,7 @@ func (h *Hub) SubscribeGroups(ctx context.Context, f index.EventFilter, sinceEpo
 					if hasSince && ev.Epoch == curEpoch && ev.Seq <= maxReplayedSeq {
 						continue
 					}
-					if !f.Matches(ev) {
+					if !f.Matches(ev) || h.TicketWatchSuppresses(f, ev) {
 						continue
 					}
 					kept = append(kept, ev)

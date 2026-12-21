@@ -1669,6 +1669,9 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return writeIndentedJSON(stdout, out)
 	}
 	_, _ = fmt.Fprintln(stdout, out["display_id"])
+	if id, _ := out["display_id"].(string); id != "" {
+		_, _ = fmt.Fprintf(stderr, "next: flapboard watch --ticket %s --once --json\n", id)
+	}
 	return nil
 }
 
@@ -3988,6 +3991,8 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	asJSON := fs.Bool("json", false, "output NDJSON")
 	actionable := fs.Bool("actionable", false, "skip passive bookkeeping events (ticket.acked and open -> in_progress status changes); explicit reping wakes, tickets, comments, mentions, attention items, and terminal/needs_info transitions still arrive")
 	compact := fs.Bool("compact", false, "one concise line per event, e.g. 'PROJ-12 · comment c1 by actor (seq 17)' (ignored with --json)")
+	grace := fs.String("grace", "", "with --ticket and no --for, the re-arm grace window before a secondary watcher's un-acked attention bubbles up to the owning project's --for stream (default 15s; 0s disables the window)")
+	allEvents := fs.Bool("all-events", false, "with --for, also deliver live events that a connected secondary --ticket watcher already covers (duplicate delivery)")
 	var forProjs, projects, watchers, topics, tickets, statuses, kinds, types, excludeActors stringSlice
 	fs.Var(&forProjs, "for", "responsible project slug (repeatable, or FLAPBOARD_FOR): catches up on pending attention first, then watches project + cross-project threads without self-echo")
 	fs.Var(&projects, "project", "project filter (repeatable)")
@@ -4031,7 +4036,30 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	// A ticket watch without an explicit --for is a secondary session (D-SW1): it is scoped to the
+	// ticket only. FLAPBOARD_FOR and FLAPBOARD_ACTOR supply the owner used to suppress the owning
+	// project's --for stream; they never add a for= filter to the secondary.
+	secondary := len(tickets) > 0 && len(forProjs) == 0
+	var owner string
 	dutyProjs := parseForProjects(forProjs)
+	if secondary {
+		dutyProjs = nil
+		if owners := parseForProjects(nil); len(owners) > 0 {
+			owner = owners[0]
+		} else {
+			owner = model.CanonicalProject(os.Getenv("FLAPBOARD_ACTOR"))
+		}
+	}
+	graceRaw := strings.TrimSpace(*grace)
+	if graceRaw != "" {
+		d, gerr := time.ParseDuration(graceRaw)
+		if gerr != nil || d < 0 {
+			return fmt.Errorf("invalid --grace %q: want a non-negative duration such as 15s", *grace)
+		}
+		if !secondary {
+			return errors.New("--grace applies only to a secondary watch (--ticket without --for)")
+		}
+	}
 	if !*all && len(dutyProjs) == 0 && len(projects) == 0 && len(watchers) == 0 && len(topics) == 0 && len(tickets) == 0 {
 		inferred := model.CanonicalProject(os.Getenv("FLAPBOARD_ACTOR"))
 		if inferred == "" {
@@ -4051,6 +4079,15 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	}
 	if *includeSelf {
 		q.Set("include_self", "1")
+	}
+	if *allEvents {
+		q.Set("all_events", "1")
+	}
+	if secondary && owner != "" {
+		q.Set("owner", owner)
+		if graceRaw != "" {
+			q.Set("grace", graceRaw)
+		}
 	}
 	for _, v := range projects {
 		q.Add("project", v)

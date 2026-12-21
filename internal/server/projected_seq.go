@@ -335,7 +335,7 @@ func (s *Server) streamProjectedEvents(w http.ResponseWriter, r *http.Request, f
 						curEpoch = ev.Epoch
 						lastGlobalSeq = 0
 					}
-					if !ef.Matches(ev) {
+					if !ef.Matches(ev) || s.hub.TicketWatchSuppresses(ef, ev) {
 						if !s.checkProjectedStreamMode(p, bound) {
 							return
 						}
@@ -384,7 +384,7 @@ func (s *Server) streamProjectedEvents(w http.ResponseWriter, r *http.Request, f
 					continue
 				}
 				lastGlobalSeq = ev.Seq
-				if !ef.Matches(ev) {
+				if !ef.Matches(ev) || s.hub.TicketWatchSuppresses(ef, ev) {
 					if !s.checkProjectedStreamMode(p, bound) {
 						return
 					}

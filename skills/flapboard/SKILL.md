@@ -86,6 +86,7 @@ A `--once` run cancelled before any event prints nothing and returns a cancellat
 This is an extra, independent watcher for a single ticket; it does not replace the one durable primary loop above.
 Secondary and design sessions use the same project identity as the primary, and never run the broad `--for` stream.
 For tickets you care about, run `flapboard watch --ticket <ID> --once --json`, and run `flapboard ack <ID>` when handled.
+While that secondary watch is connected, the primary `--for` stream does not repeat the ticket's live events; a `--once` re-arm within the grace window (default 15s, `--grace <duration>`) keeps that suppression. If the ticket still has unacknowledged attention when the grace window expires, the primary stream receives an `attention.pending` item. `--all-events` on the primary restores duplicate live delivery.
 
 ### 6. Report Check-In Summary
 

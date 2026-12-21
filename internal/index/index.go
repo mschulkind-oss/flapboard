@@ -73,6 +73,9 @@ type EventFilter struct {
 	Statuses      []string
 	Kinds         []string
 	Types         []string
+	// AllEvents is a routing flag: it lets a broad --for stream receive live events that secondary
+	// ticket watchers would otherwise cover. It bypasses no other predicate.
+	AllEvents bool
 }
 
 // Matches reports whether ev satisfies f.
