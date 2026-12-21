@@ -138,14 +138,14 @@ summary: "Build plan for policy-driven triage completion followed by canonical, 
 - **After:** hj-1
 - **Seat:** build
 - **Waits on questions:** none
-- **Change:** Update [`external-lifecycle.sm`](./external-lifecycle.sm) with `request_judgment`, `defer_build`, and the `triaging + decline -> declined` transition from [design §4.3](triage-complete-and-human-judgment.md#43-verified-state-machine-additions-external-lifecyclesm). Add only those transitions; keep all 11 existing states unchanged.
+- **Change:** Update [`external-lifecycle.sm`](./external-lifecycle.sm) with `request_judgment`, `defer_build` (carrying `witness "build_deferred"` on `from awaiting_build_approval on defer_build -> triaging` to satisfy `statemap` cycle checks `SM003`/`SM010`), and the `triaging + decline -> declined` transition from [design §4.3](triage-complete-and-human-judgment.md#43-verified-state-machine-additions-external-lifecyclesm). Add only those transitions; keep all 11 existing states unchanged.
   - Add the required handler inputs/outputs and regenerate `internal/lifecycle/lifecycle.go` with the repository's statemap tooling. Implement the generated handlers in `hubLifecycleHandlers` without moving design requests into `awaiting_build_approval`.
-  - Add `policy.Resource.DesignApproved` and the ticketless `design_approved` explain input. For ticket-backed explain, populate the field canonically from `Hub.HasApprovedDesignJudgment`; for gate:design only, return `human-approved:design` when an approved design judgment exists, after explicit deny/require-human precedence and external-setting validation. Never let `DesignApproved` affect `gate:build` or publication gates.
+  - Add `policy.Resource.DesignApproved` (preserving it in `normalizeResource`), `(*Hub).HasApprovedDesignJudgment` in `internal/hub/outbox_gates.go` (reading canonical `store.GetJudgmentRequests`), and the ticketless `design_approved` explain input. For ticket-backed explain, populate `DesignApproved` canonically from `Hub.HasApprovedDesignJudgment`; for `gate:design` only, return `human-approved:design` when an approved design judgment exists, after explicit deny/require-human precedence and external-setting validation. Never let `DesignApproved` affect `gate:build` or publication gates.
   - Update the Gate 3 unverified remedy to name `flapboard policy request-judgment` alongside `verify-defect`.
 - **Tests first:** Add lifecycle transition tests and policy tests covering explicit deny precedence, malformed external settings, approved design only, no build authority, and canonical ticket-backed versus hypothetical explain input.
 - **Fences:** `docs/design/external-lifecycle.sm`, generated `internal/lifecycle/lifecycle.go`, `internal/lifecycle` tests, `internal/hub/outbox_gates.go`, `internal/policy`, `internal/server/policy_api.go`, and their focused tests.
 - **Criteria:**
-  - **c1:** `statemap check` and `statemap gen --go --check` pass, with exactly the three designed additive transition effects.
+  - **c1:** `statemap check`, `statemap check --liveness`, and `statemap gen --go --check` pass, with `witness "build_deferred"` on `defer_build` and exactly the three designed additive transition effects.
   - **c2:** Build requests can enter `awaiting_build_approval`; design requests do not; deferral returns Gate 3 to `triaging`; decline from triage is terminal.
   - **c3:** `DesignApproved` grants `gate:design` only and cannot override explicit `deny`, malformed settings, `gate:build`, reply, publish, or close authority.
   - **c4:** Focused lifecycle, policy, and explain tests pass with `-race`.
@@ -155,7 +155,7 @@ summary: "Build plan for policy-driven triage completion followed by canonical, 
 - **After:** hj-2, hj-3
 - **Seat:** build
 - **Waits on questions:** none
-- **Change:** Add `CreateJudgmentRequest`, `DecideJudgmentRequest`, `ListPendingJudgmentRequests`, `HasApprovedDesignJudgment`, and `DeferBuildTicket` in `internal/hub/outbox_gates.go`.
+- **Change:** Add `CreateJudgmentRequest`, `DecideJudgmentRequest`, `ListPendingJudgmentRequests`, and `DeferBuildTicket` in `internal/hub/outbox_gates.go` (reusing `HasApprovedDesignJudgment` from `hj-3`).
   - Submission validates principal kind and `gate:triage`, action/text bounds, investigation eligibility, and target-gate policy in the settled order. Refuse already-allowed actions, explicit deny rules, and an existing pending request; permit the built-in unverified-defect denial to escalate.
   - Under the store lock, allocate a request, atomically write the sidecar, and for `build` only commit the lifecycle transition. Re-check ticket state and pending status inside the lock. Then update SQLite and publish `ticket.judgment_requested` without summary/recommendation text.
   - Resolution must require `pending`, record authoritative human attribution/note/time, apply the approve/defer/decline transition for that action, then update SQLite and publish minimal `ticket.judgment_decided` plus the established approval/decline event. Existing approve-build and decline-build flows must resolve a matching pending build request in the same operation, preventing orphan requests.
