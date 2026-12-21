@@ -381,7 +381,7 @@ func TestRevisionBlockerAwareWatermarkSeenThrough(t *testing.T) {
 			if wm := attentionWatermarkFor(loaded, comments, "alpha", events); !wm.Equal(wantWM) {
 				t.Fatalf("attentionWatermarkFor = %s, want %s", wm.Format(time.RFC3339Nano), wantWM.Format(time.RFC3339Nano))
 			}
-			item, ok := blockerAwareAttention(loaded, comments, "alpha", in.topicsByProject["alpha"], visibleBlockerRows(in.blockersByTicket["ALPHA-1"], nil), events, in.subsByTicket["ALPHA-1"]["alpha"], nil, false, visibleWatermark(in.latestSeqByTicket["ALPHA-1"], in.depSeqsByTicket["ALPHA-1"], nil))
+			item, ok := blockerAwareAttention(loaded, model.BoardTypeManaged, comments, "alpha", in.topicsByProject["alpha"], visibleBlockerRows(in.blockersByTicket["ALPHA-1"], nil), events, in.subsByTicket["ALPHA-1"]["alpha"], nil, false, visibleWatermark(in.latestSeqByTicket["ALPHA-1"], in.depSeqsByTicket["ALPHA-1"], nil))
 			listed, listedOK := alphaAttentionFor(t, idx)
 			if !tc.bound {
 				if ok || listedOK {

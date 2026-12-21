@@ -1171,7 +1171,7 @@ func TestListAttentionQueryPlanAvoidsTicketsFullScan(t *testing.T) {
 		sawSeek := false
 		for _, d := range plan {
 			if d == "SCAN tickets" || strings.Contains(d, "SCAN tickets USING INDEX sqlite_autoindex_tickets_1") ||
-				(strings.HasPrefix(d, "SCAN tickets USING") && !strings.Contains(d, "idx_tickets_attention_cand")) {
+				(strings.HasPrefix(d, "SCAN tickets USING") && !strings.Contains(d, "idx_tickets_attention_cand") && !strings.Contains(d, "idx_tickets_terminal_changed")) {
 				t.Fatalf("full-table tickets scan %q in plan:\n%s", d, joined)
 			}
 			if strings.HasPrefix(d, "SEARCH tickets USING") && strings.Contains(d, "(id=?)") && !strings.Contains(d, "COVERING") {

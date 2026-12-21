@@ -908,18 +908,19 @@ func TestListAttentionIncludesTargetedCommentOnResolvedTicket(t *testing.T) {
 	}
 
 	// 2. dotfiles resolves the ticket.
+	time.Sleep(1100 * time.Millisecond)
 	resolved := "resolved"
 	if _, err := h.UpdateTicket(tk.ID, UpdateTicketInput{Status: &resolved, Actor: "project:dotfiles/agent"}); err != nil {
 		t.Fatalf("UpdateTicket resolved: %v", err)
 	}
 
-	// Unmentioned resolved ticket should NOT surface in attention when includeResolved=false.
+	// Unmentioned resolved ticket: the filer sees only the watched_closed closure (c1), never a targeted comment.
 	items, err := h.ListAttention([]string{"forms-auto-review"}, false)
 	if err != nil {
 		t.Fatalf("ListAttention before mention: %v", err)
 	}
-	if len(items) != 0 {
-		t.Fatalf("expected 0 attention items on resolved ticket without mention, got %+v", items)
+	if len(items) != 1 || items[0].Reason != "watched_closed" {
+		t.Fatalf("expected only a watched_closed item on resolved ticket without mention, got %+v", items)
 	}
 
 	// 3. dotfiles posts a follow-up comment tagging @forms-auto-review on the resolved ticket.

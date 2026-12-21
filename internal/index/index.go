@@ -2775,9 +2775,13 @@ func attentionTicketsQuery(projs []string, topicsByProject map[string][]string, 
 		// requested duty project (the same relations evaluateTicketAttention checks), so a
 		// large active corpus is not hydrated and evaluated wholesale. Resolved tickets
 		// qualify only through unresolved targeted comments (partial index).
-		var rel []string
+		var rel, termRel []string
+		var termArgs []any
 		for _, p := range projs {
 			like := "%" + likeEscape(p) + "%"
+			// Terminal rows qualify for watched_closed only through filer/watcher relations.
+			termRel = append(termRel, `LOWER(reporter) LIKE ? ESCAPE '\'`, `LOWER(watchers_json) LIKE ? ESCAPE '\'`)
+			termArgs = append(termArgs, like, like)
 			rel = append(rel,
 				`LOWER(project) = ?`,
 				`LOWER(reporter) LIKE ? ESCAPE '\'`,
@@ -2798,8 +2802,11 @@ func attentionTicketsQuery(projs []string, topicsByProject map[string][]string, 
 		q = strings.Replace(q, "FROM tickets", `FROM (
 		          SELECT id AS cid FROM tickets INDEXED BY idx_tickets_attention_cand WHERE status IN ('open','triaged','in_progress','needs_info') AND (`+strings.Join(rel, " OR ")+`)
 		          UNION
+		          SELECT id FROM tickets INDEXED BY idx_tickets_terminal_changed WHERE terminal_changed_at != '' AND status IN ('resolved','closed','wontfix','upstreamed','dismissed') AND (`+strings.Join(termRel, " OR ")+`)
+		          UNION
 		          SELECT ticket_id FROM comments WHERE resolved = 0 AND to_json != '[]' AND to_json != ''
 		      ) cand CROSS JOIN tickets ON tickets.id = cand.cid`, 1)
+		qargs = append(qargs, termArgs...)
 	}
 	return q, qargs
 }
@@ -2906,7 +2913,7 @@ func unseenByProject(c model.Comment, watermark time.Time, t model.Ticket, p str
 	return c.CreatedAt.After(watermark)
 }
 
-func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string, subscribedTopics []string, blockerInfo map[string]blockerStatus, includeResolved bool) (model.AttentionItem, bool) {
+func evaluateTicketAttention(t model.Ticket, boardType string, comments []model.Comment, p string, subscribedTopics []string, blockerInfo map[string]blockerStatus, includeResolved bool) (model.AttentionItem, bool) {
 	if t.Draft || t.IsQuarantined() {
 		return model.AttentionItem{}, false
 	}
@@ -2999,6 +3006,11 @@ func evaluateTicketAttention(t model.Ticket, comments []model.Comment, p string,
 	}
 	if latestTargeted != nil {
 		return makeItem("targeted_comment", latestTargeted.ID, latestTargeted.Author, latestTargeted.CreatedAt), true
+	}
+
+	// Watched terminal closure for the filer or an existing watcher, evaluated before the terminal early return.
+	if item, ok := watchedClosedAttention(t, boardType, p, reporterProj == p || watching, watermark); ok {
+		return item, true
 	}
 
 	// For paused or terminal tickets (resolved/closed/wontfix/etc.), only explicit unanswered
@@ -4646,6 +4658,8 @@ type blockerAttentionInputs struct {
 	blockersByTicket  map[string][]attnBlockerRow
 	subsByTicket      map[string]map[string]model.LifecycleSubscription
 	eventsByTicket    map[string][]attnEvent
+	// boardTypeByProject maps a lowercase project slug to its normalized board type.
+	boardTypeByProject map[string]string
 }
 
 // attnDepSeq is one blocker-scoped dependency event: its seq and the blocker it names.
@@ -4674,6 +4688,17 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 			}
 		}
 		_ = pRows.Close()
+	}
+
+	boardTypeByProject := make(map[string]string)
+	if tRows, err := idx.db.Query(`SELECT slug, type FROM projects`); err == nil {
+		for tRows.Next() {
+			var slug, typ string
+			if err := tRows.Scan(&slug, &typ); err == nil {
+				boardTypeByProject[strings.ToLower(slug)] = model.NormalizeBoardType(typ)
+			}
+		}
+		_ = tRows.Close()
 	}
 
 	q, qargs := attentionTicketsQuery(projs, topicsByProject, includeResolved)
@@ -4889,14 +4914,15 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 	}
 
 	return blockerAttentionInputs{
-		tickets:           tickets,
-		topicsByProject:   topicsByProject,
-		commentsByTicket:  commentsByTicket,
-		latestSeqByTicket: latestSeqByTicket,
-		depSeqsByTicket:   depSeqsByTicket,
-		blockersByTicket:  blockersByTicket,
-		subsByTicket:      subsByTicket,
-		eventsByTicket:    eventsByTicket,
+		tickets:            tickets,
+		topicsByProject:    topicsByProject,
+		commentsByTicket:   commentsByTicket,
+		latestSeqByTicket:  latestSeqByTicket,
+		depSeqsByTicket:    depSeqsByTicket,
+		blockersByTicket:   blockersByTicket,
+		subsByTicket:       subsByTicket,
+		eventsByTicket:     eventsByTicket,
+		boardTypeByProject: boardTypeByProject,
 	}, nil
 }
 
@@ -4934,7 +4960,7 @@ func evaluateBlockerAttention(in blockerAttentionInputs, projs []string, include
 		blockers := visibleBlockerRows(blockersByTicket[t.ID], visibleBlocker)
 		events := eventsByTicket[t.ID]
 		for _, p := range projs {
-			if item, ok := blockerAwareAttention(t, comments, p, topicsByProject[p], blockers, events, subsByTicket[t.ID][p], visibleBlocker, includeResolved, visibleWatermark(latestSeqByTicket[t.ID], in.depSeqsByTicket[t.ID], visibleBlocker)); ok {
+			if item, ok := blockerAwareAttention(t, in.boardTypeByProject[strings.ToLower(t.Project)], comments, p, topicsByProject[p], blockers, events, subsByTicket[t.ID][p], visibleBlocker, includeResolved, visibleWatermark(latestSeqByTicket[t.ID], in.depSeqsByTicket[t.ID], visibleBlocker)); ok {
 				out = append(out, item)
 			}
 		}
@@ -4984,9 +5010,9 @@ func visibleBlockerRows(rows []attnBlockerRow, visibleBlocker func(string) bool)
 
 // blockerAwareAttention resolves one ticket for one project with blocker-aware steps layered on evaluateTicketAttention.
 // Ordering mirrors evaluateTicketAttention: step 1, lifecycle, pre-2c steps, dependency fulfillment (2c), then the rest.
-func blockerAwareAttention(t model.Ticket, comments []model.Comment, p string, topics []string, blockers []attnBlockerRow, events []attnEvent, sub model.LifecycleSubscription, visibleBlocker func(string) bool, includeResolved bool, latestSeq int64) (model.AttentionItem, bool) {
+func blockerAwareAttention(t model.Ticket, boardType string, comments []model.Comment, p string, topics []string, blockers []attnBlockerRow, events []attnEvent, sub model.LifecycleSubscription, visibleBlocker func(string) bool, includeResolved bool, latestSeq int64) (model.AttentionItem, bool) {
 	// Base evaluation with no blocker info so only non-dependency steps can fire.
-	base, baseOK := evaluateTicketAttention(t, comments, p, topics, map[string]blockerStatus{}, includeResolved)
+	base, baseOK := evaluateTicketAttention(t, boardType, comments, p, topics, map[string]blockerStatus{}, includeResolved)
 	finish := func(item model.AttentionItem) (model.AttentionItem, bool) {
 		item.LatestSeq = latestSeq
 		return item, true
@@ -5002,7 +5028,7 @@ func blockerAwareAttention(t model.Ticket, comments []model.Comment, p string, t
 
 	if baseOK {
 		switch base.Reason {
-		case "incoming_open", "survey_requested", "targeted_ticket", "watched_new_ticket", "topic_ticket":
+		case "incoming_open", "survey_requested", "targeted_ticket", "watched_new_ticket", "topic_ticket", "watched_closed":
 			return finish(base)
 		}
 	}
