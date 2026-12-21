@@ -1508,7 +1508,9 @@ var knownTicketFrontmatterKeys = func() map[string]bool {
 }()
 
 // captureUnknownFrontmatter records frontmatter keys model.Ticket does not model in
-// t.UnknownFrontmatter, so that an ordinary rewrite writes them back unchanged.
+// t.UnknownFrontmatter, so that an ordinary rewrite writes them back unchanged. Top-level YAML merge
+// keys (`<<`) contribute their effective keys; known keys brought in by a merge stay governed by the
+// typed model alone.
 func captureUnknownFrontmatter(fm []byte, t *model.Ticket) error {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(fm, &doc); err != nil {
@@ -1517,22 +1519,106 @@ func captureUnknownFrontmatter(fm []byte, t *model.Ticket) error {
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
 		return nil
 	}
-	m := doc.Content[0]
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		key := m.Content[i].Value
+	keys, vals, err := collectUnknownMappingEntries(doc.Content[0], nil)
+	if err != nil {
+		return err
+	}
+	for _, key := range keys {
 		if knownTicketFrontmatterKeys[key] {
 			continue
 		}
 		if t.UnknownFrontmatter == nil {
 			t.UnknownFrontmatter = map[string]yaml.Node{}
 		}
-		v, err := detachYAMLNode(m.Content[i+1], nil)
+		v, err := detachYAMLNode(vals[key], nil)
 		if err != nil {
 			return fmt.Errorf("unknown frontmatter key %q: %w", key, err)
 		}
 		t.UnknownFrontmatter[key] = *v
 	}
 	return nil
+}
+
+// isYAMLMergeKey reports whether k is a plain `<<` merge key (a quoted "<<" is a literal string key).
+func isYAMLMergeKey(k *yaml.Node) bool {
+	return k.Kind == yaml.ScalarNode && k.Tag == "!!merge"
+}
+
+// derefYAMLNode follows an alias to its target, refusing dangling aliases.
+func derefYAMLNode(n *yaml.Node) (*yaml.Node, error) {
+	if n.Kind == yaml.AliasNode {
+		if n.Alias == nil {
+			return nil, errors.New("dangling alias")
+		}
+		return n.Alias, nil
+	}
+	return n, nil
+}
+
+// collectUnknownMappingEntries resolves the effective top-level key/value pairs of mapping m under
+// YAML merge-key rules: explicit keys always win over merged keys regardless of order; a `<<` mapping
+// (direct or via an alias) supplies fallback keys; in a `<<` sequence earlier mappings win over later
+// ones. Merge keys nested in merged mappings resolve recursively. active guards against merge cycles.
+func collectUnknownMappingEntries(m *yaml.Node, active []*yaml.Node) ([]string, map[string]*yaml.Node, error) {
+	if slices.Contains(active, m) {
+		return nil, nil, errors.New("recursive merge key")
+	}
+	active = append(active, m)
+	var keys []string
+	vals := map[string]*yaml.Node{}
+	put := func(key string, v *yaml.Node, explicit bool) {
+		if _, ok := vals[key]; !ok {
+			keys = append(keys, key)
+		} else if !explicit {
+			return
+		}
+		vals[key] = v
+	}
+	// Pass 1: explicit (non-merge) keys.
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if isYAMLMergeKey(m.Content[i]) {
+			continue
+		}
+		put(m.Content[i].Value, m.Content[i+1], true)
+	}
+	// Pass 2: merge keys, in document order, filling only keys not already set.
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if !isYAMLMergeKey(m.Content[i]) {
+			continue
+		}
+		src, err := derefYAMLNode(m.Content[i+1])
+		if err != nil {
+			return nil, nil, err
+		}
+		var sources []*yaml.Node
+		switch src.Kind {
+		case yaml.MappingNode:
+			sources = []*yaml.Node{src}
+		case yaml.SequenceNode:
+			for _, item := range src.Content {
+				mi, err := derefYAMLNode(item)
+				if err != nil {
+					return nil, nil, err
+				}
+				if mi.Kind != yaml.MappingNode {
+					return nil, nil, errors.New("merge sequence element is not a mapping")
+				}
+				sources = append(sources, mi)
+			}
+		default:
+			return nil, nil, errors.New("merge value is not a mapping or sequence of mappings")
+		}
+		for _, s := range sources {
+			sk, sv, err := collectUnknownMappingEntries(s, active)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, key := range sk {
+				put(key, sv[key], false)
+			}
+		}
+	}
+	return keys, vals, nil
 }
 
 // detachYAMLNode returns a deep copy of n with every alias expanded in place and every anchor removed.
@@ -1590,9 +1676,12 @@ func marshalTicketFrontmatter(t model.Ticket) ([]byte, error) {
 	m := doc.Content[0]
 	for _, k := range keys {
 		v := t.UnknownFrontmatter[k]
-		m.Content = append(m.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k},
-			&v)
+		keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k}
+		if k == "<<" {
+			// A plain << would re-read as a merge key; quote it so it stays a literal key.
+			keyNode.Style = yaml.DoubleQuotedStyle
+		}
+		m.Content = append(m.Content, keyNode, &v)
 	}
 	return yaml.Marshal(&doc)
 }
