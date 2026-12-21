@@ -357,6 +357,8 @@ type Hub struct {
 	outboxMu        sync.Mutex
 	outboxInFlight  map[string]bool
 	roadmapMu       sync.Mutex
+	// judgmentMu serializes judgment canonical commits with their SQLite projections.
+	judgmentMu sync.Mutex
 	// publicRoadmapMu guards the public roadmap fetcher and per-project ETag cache.
 	publicRoadmapMu      sync.Mutex
 	publicRoadmapFetcher PublicRoadmapFetcher

@@ -316,19 +316,21 @@ func (h *Hub) DeclineQuarantinedTicket(ctx context.Context, ticketID, actor, rea
 
 // ApproveBuildTicket transitions a Gate 3 awaiting_build_approval ticket to building.
 func (h *Hub) ApproveBuildTicket(ctx context.Context, ticketID, actor, scopeProject string) (model.Ticket, error) {
-	return h.transitionLifecycle(ctx, ticketID, lifecycle.EventApproveBuild, lifecycle.ApproveBuildInput{
+	actor = normalizeJudgmentActor(actor)
+	return h.commitJudgment(ctx, ticketID, scopeProject, lifecycle.EventApproveBuild, lifecycle.ApproveBuildInput{
 		TicketID:   ticketID,
 		HumanActor: actor,
-	}, actor, "ticket.build_approved", scopeProject)
+	}, "ticket.build_approved", actor, &judgmentSpec{outcome: "approve", decidedBy: actor, now: time.Now().UTC()})
 }
 
 // DeclineBuildTicket transitions a Gate 3 awaiting_build_approval ticket to declined.
 func (h *Hub) DeclineBuildTicket(ctx context.Context, ticketID, actor, reason, scopeProject string) (model.Ticket, error) {
-	return h.transitionLifecycle(ctx, ticketID, lifecycle.EventDecline, lifecycle.DeclineInput{
+	actor = normalizeJudgmentActor(actor)
+	return h.commitJudgment(ctx, ticketID, scopeProject, lifecycle.EventDecline, lifecycle.DeclineInput{
 		TicketID:   ticketID,
 		HumanActor: actor,
 		Reason:     reason,
-	}, actor, "ticket.declined", scopeProject)
+	}, "ticket.declined", actor, &judgmentSpec{outcome: "decline", decidedBy: actor, note: strings.TrimSpace(reason), now: time.Now().UTC()})
 }
 
 // SkipOutboxTicket transitions a Gate 5/6 awaiting_outbox ticket to cleared without posting an outbound reply.
