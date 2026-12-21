@@ -54,6 +54,9 @@ func TestCommentRevisionChangedStoresSeenThrough(t *testing.T) {
 	if !c.SeenThrough.Equal(read) {
 		t.Fatalf("seen_through = %v, want read_at %v", c.SeenThrough, read)
 	}
+	if c.Revision != rev {
+		t.Fatalf("revision = %q, want the token", c.Revision)
+	}
 	if got.SeenComments["tillr"] != 0 {
 		t.Fatalf("seen_comments = %v, want tillr:0", got.SeenComments)
 	}
