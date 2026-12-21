@@ -55,6 +55,7 @@
 }
 
 .sf-cell {
+  box-sizing: border-box;
   position: relative;
   display: inline-block;
   width: 15px;
@@ -63,7 +64,7 @@
   font-family: var(--mono);
   font-size: 13px;
   font-weight: 700;
-  line-height: 24px;
+  line-height: 22px;
   text-align: center;
   color: var(--flap-id);
   background: var(--flap-cell-bg);
@@ -112,8 +113,8 @@
   position: absolute;
   left: 0;
   right: 0;
-  height: 24px;
-  line-height: 24px;
+  height: 22px;
+  line-height: 22px;
 }
 
 .sf-top span {

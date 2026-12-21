@@ -569,8 +569,13 @@
   font-weight: 600;
 }
 .ds-sidebar {
+  box-sizing: border-box;
+  position: sticky;
+  top: 44px;
+  height: calc(100vh - 44px);
+  overflow-y: auto;
   background: var(--sidebar-bg);
-  padding: 8px 8px 14px;
+  padding: 8px 8px 12px;
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -660,6 +665,9 @@
     grid-template-columns: minmax(0, 1fr);
   }
   .ds-sidebar {
+    position: static;
+    height: auto;
+    overflow-y: visible;
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }

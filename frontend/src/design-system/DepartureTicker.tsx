@@ -35,7 +35,7 @@ function normalizeChar(ch: string | undefined): string {
 
 function computeCols(widthPx: number): number {
   if (!widthPx || widthPx <= 0) return 52
-  return Math.max(18, Math.min(76, Math.floor(widthPx / CELL_PITCH_PX)))
+  return Math.max(18, Math.min(76, Math.floor((widthPx - 4) / CELL_PITCH_PX)))
 }
 
 function formatDeparture(row: BoardRow | undefined, cols: number): string {

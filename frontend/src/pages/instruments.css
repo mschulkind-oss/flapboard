@@ -149,6 +149,7 @@
   text-align: left;
   vertical-align: middle;
 }
+.ds-health tbody tr:last-child th,
 .ds-health tbody tr:last-child td {
   border-bottom: none;
 }
@@ -189,10 +190,12 @@
 .ds-health .window-col {
   white-space: nowrap;
   color: var(--text-secondary);
+  padding-right: 14px;
 }
 .ds-health .trend-col {
-  width: 116px;
+  width: 112px;
   white-space: nowrap;
+  padding-left: 12px;
 }
 
 .signal-dot {
@@ -235,8 +238,9 @@
 .bar-inline {
   display: inline-block;
   width: 92px;
-  height: 6px;
+  height: 7px;
   background: var(--surface-3);
+  border: 1px solid var(--border);
   border-radius: 999px;
   overflow: hidden;
   vertical-align: middle;
@@ -421,6 +425,11 @@
   gap: 6px;
   min-width: 0;
   flex: 1;
+}
+.active-survey-main .ds-dp-canon,
+.active-survey-main .ds-dp-line {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .active-survey-name {
   color: var(--text);
