@@ -452,7 +452,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "25"
+	const targetSchemaVersion = "26"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -470,6 +470,7 @@ func (idx *Index) initSchema() error {
 			`DROP TABLE IF EXISTS roadmap_entries`,
 			`DROP TABLE IF EXISTS project_docs`,
 			`DROP TABLE IF EXISTS snapshot_state`,
+			`DROP TABLE IF EXISTS trust_history`,
 		} {
 			if _, err := idx.db.Exec(stmt); err != nil {
 				return fmt.Errorf("reset ephemeral schema: %w", err)
@@ -651,6 +652,24 @@ func (idx *Index) initSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_ticket_lifecycle_subs_project ON ticket_lifecycle_subscriptions(project, ticket_id);
 
+	CREATE TABLE IF NOT EXISTS trust_history (
+		id TEXT PRIMARY KEY,
+		ticket_id TEXT NOT NULL,
+		recorded_ticket_id TEXT NOT NULL,
+		target_kind TEXT NOT NULL,
+		comment_id TEXT NOT NULL DEFAULT '',
+		old_trust TEXT NOT NULL,
+		new_trust TEXT NOT NULL,
+		source_ref TEXT NOT NULL DEFAULT '',
+		provenance TEXT NOT NULL DEFAULT '',
+		actor_kind TEXT NOT NULL,
+		actor TEXT NOT NULL,
+		rule_id TEXT NOT NULL DEFAULT '',
+		reason TEXT NOT NULL,
+		changed_at TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_trust_history_ticket ON trust_history(ticket_id, changed_at, id);
+
 	CREATE TABLE IF NOT EXISTS pr_actions (
 		id TEXT PRIMARY KEY,
 		ticket_id TEXT NOT NULL,
@@ -765,6 +784,7 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		`DELETE FROM roadmap_entries`,
 		`DELETE FROM project_docs`,
 		`DELETE FROM snapshot_state`,
+		`DELETE FROM trust_history`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return "", 0, fmt.Errorf("clear table: %w", err)
@@ -788,6 +808,11 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		}
 		for _, c := range b.Comments {
 			if err := insertCommentTx(tx, c); err != nil {
+				return "", 0, err
+			}
+		}
+		for _, rec := range b.TrustHistory {
+			if err := insertTrustHistoryTx(tx, b.Ticket.ID, rec); err != nil {
 				return "", 0, err
 			}
 		}
@@ -872,6 +897,9 @@ func (idx *Index) moveTicketAndEvent(oldID string, moved model.Ticket, comments 
 		return model.Event{}, err
 	}
 	if _, err := tx.Exec(`DELETE FROM ticket_dependencies WHERE ticket_id = ?`, oldID); err != nil {
+		return model.Event{}, err
+	}
+	if _, err := tx.Exec(`UPDATE trust_history SET ticket_id = ? WHERE ticket_id = ?`, moved.ID, oldID); err != nil {
 		return model.Event{}, err
 	}
 	if _, err := tx.Exec(`UPDATE ticket_lifecycle_subscriptions SET ticket_id = ? WHERE ticket_id = ?`, moved.ID, oldID); err != nil {
@@ -5078,4 +5106,188 @@ func dependencyFulfillmentAttention(t model.Ticket, p string, wm time.Time, bloc
 		return model.AttentionItem{}, false
 	}
 	return attentionItemFor(t, p, "dependency_unfulfilled", "", latest.Actor, latest.At), true
+}
+
+// trustChangedAtLayout is fixed-width UTC so lexical ORDER BY changed_at matches chronological order.
+const trustChangedAtLayout = "2006-01-02T15:04:05.000000000Z"
+
+// insertTrustHistoryTx stores one canonical trust-change record. ticketID is the ticket's current
+// canonical ID; rec.TicketID is kept as recorded_ticket_id.
+func insertTrustHistoryTx(tx *sql.Tx, ticketID string, rec model.TrustChange) error {
+	_, err := tx.Exec(`INSERT INTO trust_history (id, ticket_id, recorded_ticket_id, target_kind, comment_id, old_trust, new_trust, source_ref, provenance, actor_kind, actor, rule_id, reason, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, ticketID, rec.TicketID, rec.TargetKind, rec.CommentID, rec.OldTrust, rec.NewTrust, rec.SourceRef, rec.Provenance, rec.ActorKind, rec.Actor, rec.RuleID, rec.Reason, rec.ChangedAt.UTC().Format(trustChangedAtLayout))
+	return err
+}
+
+// trustChangedEvent fills the event type, ticket, and project for a trust-change record.
+func trustChangedEvent(ev model.Event, t model.Ticket, rec model.TrustChange) model.Event {
+	if rec.TargetKind == model.TrustTargetComment {
+		ev.Type = "comment.trust_changed"
+	} else {
+		ev.Type = "ticket.trust_changed"
+	}
+	if ev.TicketID == "" {
+		ev.TicketID = t.ID
+	}
+	if ev.Project == "" {
+		ev.Project = t.Project
+	}
+	return ev
+}
+
+// UpsertTicketTrustAndEvent stores a ticket's new trust state, appends its trust-history row, and
+// appends a ticket.trust_changed event in one transaction. Publication happens only after commit.
+func (idx *Index) UpsertTicketTrustAndEvent(t model.Ticket, rec model.TrustChange, ev model.Event) (model.Event, error) {
+	idx.eventMu.Lock()
+	defer idx.eventMu.Unlock()
+	ev, err := idx.upsertTicketTrustAndEvent(t, rec, ev)
+	if err == nil {
+		idx.publish(ev)
+	}
+	return ev, err
+}
+
+func (idx *Index) upsertTicketTrustAndEvent(t model.Ticket, rec model.TrustChange, ev model.Event) (model.Event, error) {
+	if rec.TargetKind != model.TrustTargetTicket {
+		return model.Event{}, fmt.Errorf("ticket trust change has target_kind %q", rec.TargetKind)
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return model.Event{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := upsertTicketTx(tx, t); err != nil {
+		return model.Event{}, err
+	}
+	if err := insertTrustHistoryTx(tx, t.ID, rec); err != nil {
+		return model.Event{}, err
+	}
+	ev = trustChangedEvent(ev, t, rec)
+	ev.Epoch = idx.epoch
+	populateEventProvenance(&ev, t)
+	ev, err = appendEventTx(tx, ev)
+	if err != nil {
+		return model.Event{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Event{}, err
+	}
+	idx.maybeCheckpointLocked()
+	return ev, nil
+}
+
+// UpdateCommentTrustAndEvent stores a comment's new trust state, appends its trust-history row, and
+// appends a comment.trust_changed event in one transaction. Publication happens only after commit.
+func (idx *Index) UpdateCommentTrustAndEvent(t model.Ticket, c model.Comment, rec model.TrustChange, ev model.Event) (model.Event, error) {
+	idx.eventMu.Lock()
+	defer idx.eventMu.Unlock()
+	ev, err := idx.updateCommentTrustAndEvent(t, c, rec, ev)
+	if err == nil {
+		idx.publish(ev)
+	}
+	return ev, err
+}
+
+func (idx *Index) updateCommentTrustAndEvent(t model.Ticket, c model.Comment, rec model.TrustChange, ev model.Event) (model.Event, error) {
+	if rec.TargetKind != model.TrustTargetComment || model.NormalizeCommentID(rec.CommentID) == "" || model.NormalizeCommentID(rec.CommentID) != model.NormalizeCommentID(c.ID) {
+		return model.Event{}, fmt.Errorf("comment trust change %q does not match comment %q", rec.CommentID, c.ID)
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return model.Event{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := upsertTicketTx(tx, t); err != nil {
+		return model.Event{}, err
+	}
+	if err := insertCommentTx(tx, c); err != nil {
+		return model.Event{}, err
+	}
+	if err := insertTrustHistoryTx(tx, t.ID, rec); err != nil {
+		return model.Event{}, err
+	}
+	ev = trustChangedEvent(ev, t, rec)
+	ev.Epoch = idx.epoch
+	if ev.Provenance == "" && c.Provenance != "" {
+		ev.Provenance = c.Provenance
+	}
+	if ev.Trust == "" && c.Trust != "" {
+		ev.Trust = c.Trust
+	}
+	if ev.SourceRef == "" && c.SourceRef != "" {
+		ev.SourceRef = c.SourceRef
+	}
+	populateEventProvenance(&ev, t)
+	ev, err = appendEventTx(tx, ev)
+	if err != nil {
+		return model.Event{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Event{}, err
+	}
+	idx.maybeCheckpointLocked()
+	return ev, nil
+}
+
+// ListTrustHistory returns indexed trust-change records for a ticket, oldest first. ticketID may be a
+// canonical ID, slugged ID, or moved-from alias. A non-empty commentID limits records to that comment;
+// an empty commentID returns ticket-level and comment-level records. The result is never nil.
+func (idx *Index) ListTrustHistory(ticketID, commentID string) ([]model.TrustChange, error) {
+	canonical, _, _, err := model.ParseTicketID(ticketID)
+	if err != nil {
+		return nil, store.ErrNotFound
+	}
+	comment := model.NormalizeCommentID(commentID)
+
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	targetID := canonical
+	var found string
+	switch err := idx.db.QueryRow(`SELECT id FROM tickets WHERE id = ?`, canonical).Scan(&found); {
+	case errors.Is(err, sql.ErrNoRows):
+		if aerr := idx.db.QueryRow(`SELECT ticket_id FROM ticket_aliases WHERE alias = ?`, canonical).Scan(&targetID); aerr != nil {
+			if errors.Is(aerr, sql.ErrNoRows) {
+				return []model.TrustChange{}, nil
+			}
+			return nil, aerr
+		}
+	case err != nil:
+		return nil, err
+	}
+
+	q := `SELECT id, recorded_ticket_id, target_kind, comment_id, old_trust, new_trust, source_ref, provenance, actor_kind, actor, rule_id, reason, changed_at FROM trust_history WHERE ticket_id = ?`
+	args := []any{targetID}
+	if comment != "" {
+		q += ` AND comment_id = ?`
+		args = append(args, comment)
+	}
+	q += ` ORDER BY changed_at, id`
+	rows, err := idx.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []model.TrustChange{}
+	for rows.Next() {
+		var rec model.TrustChange
+		var changed string
+		if err := rows.Scan(&rec.ID, &rec.TicketID, &rec.TargetKind, &rec.CommentID, &rec.OldTrust, &rec.NewTrust, &rec.SourceRef, &rec.Provenance, &rec.ActorKind, &rec.Actor, &rec.RuleID, &rec.Reason, &changed); err != nil {
+			return nil, err
+		}
+		rec.ChangedAt, err = time.Parse(trustChangedAtLayout, changed)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
 }

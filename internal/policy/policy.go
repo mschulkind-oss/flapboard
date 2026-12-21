@@ -85,6 +85,8 @@ type Principal struct {
 	// DefectVerifier and ExternalIdentities come from the token entry and gate defect verification.
 	DefectVerifier     bool     `json:"defect_verifier,omitempty"`
 	ExternalIdentities []string `json:"external_identities,omitempty"`
+	// TrustChanger comes from the token entry's trust_changer opt-in and gates trust:change.
+	TrustChanger bool `json:"trust_changer,omitempty"`
 }
 
 // HumanPrincipal returns the authoritative principal for a verified host human browser cookie.
@@ -123,6 +125,7 @@ func PrincipalFromToken(tok config.ResolvedToken, trustedScopeProject string) Pr
 	p := principalFromToken(tok, trustedScopeProject)
 	p.DefectVerifier = tok.DefectVerifier
 	p.ExternalIdentities = slices.Clone(tok.ExternalIdentities)
+	p.TrustChanger = tok.TrustChanger
 	return p
 }
 
@@ -138,6 +141,7 @@ func PrincipalFromProxy(tok config.ResolvedToken, caller, trustedScopeProject st
 		Proxy:              true,
 		DefectVerifier:     tok.DefectVerifier,
 		ExternalIdentities: slices.Clone(tok.ExternalIdentities),
+		TrustChanger:       tok.TrustChanger,
 	}
 	if scope := strings.ToLower(strings.TrimSpace(trustedScopeProject)); scope != "" {
 		p.ScopeProject = scope
@@ -257,6 +261,59 @@ func principalFromToken(tok config.ResolvedToken, trustedScopeProject string) Pr
 	}
 }
 
+// trustChangeMatch decides the built-in trust:change gate. Poller, bridge, and consumer principals
+// are denied. A token with trust_changer: true may change trust; when it has project bindings it
+// must hold a maintainer binding on the target project. Everyone else, including a host human, gets
+// require_human. The built-in require_human outranks explicit allow rules, so an allow can never
+// bypass this gate; explicit deny and require_human rules still tighten it.
+func trustChangeMatch(p Principal, res Resource) RuleMatch {
+	switch p.Kind {
+	case PrincipalPoller, PrincipalBridge, PrincipalConsumer:
+		return RuleMatch{
+			ID:     "default:trust-change-denied",
+			Origin: "default",
+			Effect: EffectDeny,
+			Reason: fmt.Sprintf("%s principals may not %s", p.Kind, ActionTrustChange),
+		}
+	}
+	if p.IsHuman {
+		return RuleMatch{
+			ID:     "default:trust-change-human",
+			Origin: "default",
+			Effect: EffectRequireHuman,
+			Reason: fmt.Sprintf("action %q requires a host human session", ActionTrustChange),
+		}
+	}
+	if p.TrustChanger && trustChangeBindingOK(p, res) {
+		return RuleMatch{
+			ID:     "default:trust-change-token",
+			Origin: "default",
+			Effect: EffectAllow,
+			Reason: fmt.Sprintf("trust_changer token %q may %s", p.ID, ActionTrustChange),
+		}
+	}
+	return RuleMatch{
+		ID:     "default:trust-change-human",
+		Origin: "default",
+		Effect: EffectRequireHuman,
+		Reason: fmt.Sprintf("action %q requires a host human session or a trust_changer token", ActionTrustChange),
+	}
+}
+
+// trustChangeBindingOK reports whether a trust_changer token may act on res. An unbound token is
+// accepted; a bound token needs an approved maintainer pair on the target project.
+func trustChangeBindingOK(p Principal, res Resource) bool {
+	if !isBindingPrincipal(p) {
+		return true
+	}
+	for _, b := range p.Bindings {
+		if b.Project == res.Project && b.Role == model.RoleMaintainer {
+			return true
+		}
+	}
+	return false
+}
+
 // Canonical policy action names.
 const (
 	ActionTicketFile        = "ticket:file"
@@ -289,6 +346,7 @@ const (
 	ActionPolicyApprove     = "policy:approve"
 	ActionGitHubEnable      = "github:enable"
 	ActionGitHubUpstream    = "github:upstream"
+	ActionTrustChange       = "trust:change"
 )
 
 // NormalizeAction maps known shorthand action aliases to canonical action names.
@@ -353,6 +411,8 @@ func NormalizeAction(raw string) string {
 		return ActionPolicyApprove
 	case "upstream":
 		return ActionGitHubUpstream
+	case "trust_change", "change_trust":
+		return ActionTrustChange
 	default:
 		return a
 	}
@@ -577,7 +637,11 @@ func (e *Engine) Evaluate(_ context.Context, req Request) Decision {
 	// Binding principals get no built-in allow (write, gate, or read defaults):
 	// their grants come only from approved (project, role) pairs on the target
 	// project (4b). Built-in denials and require_human rules still apply.
-	if bound && isReadDiscoverAction(action) {
+	if action == ActionTrustChange {
+		// Trust changes never ride the bound-principal strip below: a trust_changer token gets its
+		// allow only through trustChangeMatch, and every other principal is held for a host human.
+		matches = append(matches, trustChangeMatch(req.Principal, res))
+	} else if bound && isReadDiscoverAction(action) {
 		if m, ok := e.evalBoundReadDiscover(req.Principal, action, res, targetBound, policyRuleMatched); ok {
 			matches = append(matches, m)
 		}

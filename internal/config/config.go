@@ -533,6 +533,9 @@ type TokenEntry struct {
 	Bindings []model.ProjectBinding `yaml:"bindings,omitempty"`
 	// DefectVerifier lets this token attest external defect reproductions.
 	DefectVerifier bool `yaml:"defect_verifier,omitempty"`
+	// TrustChanger lets this token change ticket and comment trust (policy action trust:change).
+	// Host-only opt-in; absent or false keeps the default require-human gate.
+	TrustChanger bool `yaml:"trust_changer,omitempty" json:"trust_changer,omitempty"`
 	// ExternalIdentities lists the token holder's own external accounts as <adapter>:<login>.
 	ExternalIdentities []string `yaml:"external_identities,omitempty"`
 }
@@ -631,6 +634,7 @@ type ResolvedToken struct {
 	Bindings []model.ProjectBinding
 	// DefectVerifier and ExternalIdentities mirror the token entry's operator declarations.
 	DefectVerifier     bool
+	TrustChanger       bool
 	ExternalIdentities []string
 }
 
@@ -1348,6 +1352,7 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 					Kind:                  strings.ToLower(strings.TrimSpace(entry.Kind)),
 					Bindings:              bindings,
 					DefectVerifier:        entry.DefectVerifier,
+					TrustChanger:          entry.TrustChanger,
 					ExternalIdentities:    identities,
 				})
 			}
@@ -1367,6 +1372,7 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 					Kind:                  strings.ToLower(strings.TrimSpace(entry.Kind)),
 					Bindings:              bindings,
 					DefectVerifier:        entry.DefectVerifier,
+					TrustChanger:          entry.TrustChanger,
 					ExternalIdentities:    identities,
 				})
 			}
