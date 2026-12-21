@@ -46,6 +46,8 @@ Never leave reviewed tickets in `open`:
 - **`triaged` -> `in_progress` -> `resolved`:** flip immediately when work starts and resolve with commit SHA/verification once landed.
 - **Vague slug:** refine with `flapboard update <ID> --slug short-clear-slug`.
 
+To answer or reply after reading a ticket, pass the revision token from `flapboard show` (`--revision <token>`), so a reply from another project stays visible to you: `flapboard comment <ID> --revision <token> [--response <outcome> --respondent <name>]`. Use the same `--as` identity for the read and the write. An older hub reports version skew; re-run without `--revision` only if you accept that.
+
 ### 5. Start (or Resume) the Zero-Polling Background Watcher
 
 Keep one scoped watcher running via your harness's wake-on-event primitive (see `background-watchers` skill):

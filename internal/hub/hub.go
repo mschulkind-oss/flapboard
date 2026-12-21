@@ -1594,9 +1594,9 @@ func (h *Hub) AddCommentRevision(id string, in AddCommentInput) (model.Ticket, m
 
 // revisionReplayMatches reports whether an idempotency hit may replay for a revision-bound reply
 // (§4.4 step 4): the row names this ticket by canonical ID or an alias, the key is a comment, the
-// comment is a plain comment (no response record) stored on this ticket, and its revision equals
-// the token sent. The stored comment's revision is checked by the caller, which holds it.
-func revisionReplayMatches(existing model.Ticket, rowTicket, resType, resID, token string, idx interface {
+// comment is stored on this ticket with the same kind (a response when wantResponse, a plain
+// comment otherwise), and its revision equals the token sent.
+func revisionReplayMatches(existing model.Ticket, rowTicket, resType, resID, token string, wantResponse bool, idx interface {
 	GetComment(ticketID, commentID string) (model.Comment, error)
 }) bool {
 	if resType != "comment" || rowTicket == "" {
@@ -1606,7 +1606,7 @@ func revisionReplayMatches(existing model.Ticket, rowTicket, resType, resID, tok
 		return false
 	}
 	c, err := idx.GetComment(existing.ID, resID)
-	if err != nil || c.TicketID != existing.ID || c.Response != nil {
+	if err != nil || c.TicketID != existing.ID || (c.Response != nil) != wantResponse {
 		return false
 	}
 	return c.Revision == token
@@ -1700,7 +1700,7 @@ func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestR
 			}
 			if ok {
 				// On a hit the key decides and the token is not classified (§4.4).
-				if !revisionReplayMatches(existing, rowTicket, resType, resID, revToken, h.index) {
+				if !revisionReplayMatches(existing, rowTicket, resType, resID, revToken, resp != nil, h.index) {
 					return preparedComment{}, ErrIdempotencyConflict
 				}
 				c, err := h.index.GetComment(existing.ID, resID)

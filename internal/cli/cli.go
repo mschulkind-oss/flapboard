@@ -1988,7 +1988,7 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	closeIssue := fs.Bool("close-issue", false, "propose closing the linked GitHub issue when this public draft is approved")
 	responseOutcome := fs.String("response", "", "record a response to a human request: answered|granted|refused|changes_requested (POST /v1/tickets/{id}/responses; needs --respondent)")
 	respondent := fs.String("respondent", "", "who answered, as free text (required with --response)")
-	revisionToken := fs.String("revision", "", "revision token from show, so the reply records that you read the ticket (POST /v1/tickets/{id}/comment-revision)")
+	revisionToken := fs.String("revision", "", "revision token from show, so the reply or --response records that you read the ticket (POST /v1/tickets/{id}/comment-revision, or /response-revision with --response)")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(flagArgs); err != nil {
@@ -2075,8 +2075,8 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if revisionSet && revToken == "" {
 		return errors.New("--revision requires a revision token from flapboard show")
 	}
-	if revToken != "" && (respOutcome != "" || strings.TrimSpace(*editCID) != "") {
-		return errors.New("--revision cannot be combined with --response or --edit")
+	if revToken != "" && strings.TrimSpace(*editCID) != "" {
+		return errors.New("--revision cannot be combined with --edit")
 	}
 	payload := map[string]any{"body": bodyText}
 	if strings.TrimSpace(*replyTo) != "" {
@@ -2100,6 +2100,10 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	}
 	if respOutcome != "" {
 		route := "/v1/tickets/" + url.PathEscape(id) + "/responses"
+		if revToken != "" {
+			payload["revision"] = revToken
+			route = "/v1/tickets/" + url.PathEscape(id) + "/response-revision"
+		}
 		var out model.Comment
 		if err := c.doJSON(http.MethodPost, route, payload, *idemKey, &out); err != nil {
 			return dedicatedRouteSkewError(err, "POST "+route)
