@@ -221,6 +221,7 @@ frontend-check:
 
 # Real-browser Playwright checks (frontend/e2e). Runs only inside the pinned Playwright image, locally and in CI.
 # Pass --update-snapshots to write new visual baselines.
+# FLAPBOARD_VISUAL_REVIEW_ONLY=1 is forwarded into the container only when set to 1 (visual review capture mode).
 e2e *args: web-sync
     #!/usr/bin/env bash
     set -euo pipefail
@@ -231,8 +232,32 @@ e2e *args: web-sync
     if [ "$(id -u)" -ne 0 ]; then
         userns_flags=(--userns=keep-id)
     fi
-    podman run --rm --ipc=host "${userns_flags[@]}" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo/frontend \
+    review_env=()
+    if [ "${FLAPBOARD_VISUAL_REVIEW_ONLY:-}" = "1" ]; then
+        review_env=(-e FLAPBOARD_VISUAL_REVIEW_ONLY=1)
+    fi
+    podman run --rm --ipc=host "${userns_flags[@]}" --user "$(id -u):$(id -g)" -e HOME=/tmp "${review_env[@]}" -v "$PWD:/repo" -w /repo/frontend \
         "mcr.microsoft.com/playwright:v${ver}-noble" /repo/node_modules/.bin/playwright test {{args}}
+
+# Capture visual-baseline candidates (review-only, no snapshot writes) and build the owner review gallery
+# under tmp/visual-review/ (index.html, review-manifest.json). Never touches committed baselines.
+visual-review: web-sync
+    #!/usr/bin/env bash
+    set -euo pipefail
+    FLAPBOARD_VISUAL_REVIEW_ONLY=1 just e2e e2e/visual-baselines.spec.ts
+    node scripts/visual-review-triptych.mjs \
+        --candidates frontend/test-results/candidates \
+        --snapshot-paths frontend/test-results/snapshot-paths \
+        --lock frontend/e2e/visual-baselines.lock.json \
+        --manifest docs/audits/web-ui-parity-reference/manifest.json \
+        --out tmp/visual-review
+
+# Install owner-reviewed candidates as committed baselines. Fails closed unless every reviewed PNG matches
+# tmp/visual-review/review-manifest.json and HEAD. Owner records sign-off in visual-baselines.lock.json afterwards.
+e2e-lock-baselines:
+    node scripts/visual-review-triptych.mjs --lock-baselines \
+        --review-manifest tmp/visual-review/review-manifest.json \
+        --lock frontend/e2e/visual-baselines.lock.json
 
 check-fast: lint-ci
     go test -short -race ./...

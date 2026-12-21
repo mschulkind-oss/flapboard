@@ -195,6 +195,30 @@ run_just e2e --update-snapshots
 expect_rc want-zero "e2e forwards --update-snapshots"
 expect_logged "playwright test --update-snapshots" "e2e forwards extra args to playwright test"
 
+new_repo
+export FLAPBOARD_VISUAL_REVIEW_ONLY=1
+run_just e2e
+unset FLAPBOARD_VISUAL_REVIEW_ONLY
+expect_rc want-zero "e2e in visual review mode"
+expect_logged "HOME=/tmp -e FLAPBOARD_VISUAL_REVIEW_ONLY=1 -v" "e2e forwards FLAPBOARD_VISUAL_REVIEW_ONLY=1 into the container"
+
+new_repo
+run_just e2e
+expect_rc want-zero "e2e without visual review mode"
+if logged "FLAPBOARD_VISUAL_REVIEW_ONLY"; then bad "e2e forwarded FLAPBOARD_VISUAL_REVIEW_ONLY although it is unset"; else ok; fi
+
+new_repo
+run_just e2e-lock-baselines
+expect_rc want-zero "e2e-lock-baselines runs the lock installer"
+expect_logged "node scripts/visual-review-triptych.mjs --lock-baselines --review-manifest tmp/visual-review/review-manifest.json" "e2e-lock-baselines invokes --lock-baselines with the review manifest"
+
+new_repo
+run_just visual-review
+expect_rc want-zero "visual-review captures candidates and builds the gallery"
+expect_logged "HOME=/tmp -e FLAPBOARD_VISUAL_REVIEW_ONLY=1 -v" "visual-review sets review-only capture mode in the container"
+expect_logged "playwright test e2e/visual-baselines.spec.ts" "visual-review runs the visual baselines spec"
+expect_logged "node scripts/visual-review-triptych.mjs --candidates frontend/test-results/candidates" "visual-review builds the gallery from candidates"
+
 if [ "$fail" -ne 0 ]; then
     echo "testing-floor-recipes: $fail failed, $pass passed" >&2
     exit 1

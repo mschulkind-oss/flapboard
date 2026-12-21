@@ -7,10 +7,12 @@ here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../.."
 store=.e2e-store
 port="${FLAPBOARD_E2E_PORT:-8317}"
+# Fixed reference time for seeded timestamps, so visual baselines are byte-stable across runs.
+seed_at="${FLAPBOARD_E2E_SEED_AT:-2026-12-20T12:00:00Z}"
 rm -rf "$store"
 mkdir -p "$store"
-./flapboard seed-demo --config "$store/config.yaml" --init-if-missing
-date -u +%Y-%m-%dT%H:%M:%SZ > "$store/seeded-at"
+./flapboard seed-demo --config "$store/config.yaml" --init-if-missing --at "$seed_at"
+printf '%s\n' "$seed_at" > "$store/seeded-at"
 ./flapboard serve --config "$store/config.yaml" --bind "127.0.0.1:$port" &
 pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT INT TERM

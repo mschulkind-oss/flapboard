@@ -1,0 +1,452 @@
+{
+  "format": 1,
+  "status": "pending-owner-signoff",
+  "visual_owner": "mschulkind",
+  "signed_off_by": null,
+  "signed_off_at": null,
+  "base_sha": null,
+  "reference_manifest": "docs/audits/web-ui-parity-reference/manifest.json",
+  "seed_at": "2026-12-20T12:00:00Z",
+  "targets": [
+    {
+      "name": "page-board-1440x900-dark",
+      "kind": "page",
+      "route": "board",
+      "path": "/",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-board-1440x900-dark.png"
+    },
+    {
+      "name": "page-ticket-1440x900-dark",
+      "kind": "page",
+      "route": "ticket",
+      "path": "/tickets/ACME-1",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-ticket-1440x900-dark.png"
+    },
+    {
+      "name": "page-sidings-1440x900-dark",
+      "kind": "page",
+      "route": "sidings",
+      "path": "/sidings",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-sidings-1440x900-dark.png"
+    },
+    {
+      "name": "page-surveys-1440x900-dark",
+      "kind": "page",
+      "route": "surveys",
+      "path": "/surveys",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-surveys-1440x900-dark.png"
+    },
+    {
+      "name": "page-outbox-1440x900-dark",
+      "kind": "page",
+      "route": "outbox",
+      "path": "/outbox",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-outbox-1440x900-dark.png"
+    },
+    {
+      "name": "page-roadmap-1440x900-dark",
+      "kind": "page",
+      "route": "roadmap",
+      "path": "/roadmap",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-roadmap-1440x900-dark.png"
+    },
+    {
+      "name": "page-feedback-1440x900-dark",
+      "kind": "page",
+      "route": "feedback",
+      "path": "/feedback",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-feedback-1440x900-dark.png"
+    },
+    {
+      "name": "page-board-1280x800-dark",
+      "kind": "page",
+      "route": "board",
+      "path": "/",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-board-1280x800-dark.png"
+    },
+    {
+      "name": "page-ticket-1280x800-dark",
+      "kind": "page",
+      "route": "ticket",
+      "path": "/tickets/ACME-1",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-ticket-1280x800-dark.png"
+    },
+    {
+      "name": "page-sidings-1280x800-dark",
+      "kind": "page",
+      "route": "sidings",
+      "path": "/sidings",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-sidings-1280x800-dark.png"
+    },
+    {
+      "name": "page-surveys-1280x800-dark",
+      "kind": "page",
+      "route": "surveys",
+      "path": "/surveys",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-surveys-1280x800-dark.png"
+    },
+    {
+      "name": "page-outbox-1280x800-dark",
+      "kind": "page",
+      "route": "outbox",
+      "path": "/outbox",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-outbox-1280x800-dark.png"
+    },
+    {
+      "name": "page-roadmap-1280x800-dark",
+      "kind": "page",
+      "route": "roadmap",
+      "path": "/roadmap",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-roadmap-1280x800-dark.png"
+    },
+    {
+      "name": "page-feedback-1280x800-dark",
+      "kind": "page",
+      "route": "feedback",
+      "path": "/feedback",
+      "viewport": "1280x800",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-feedback-1280x800-dark.png"
+    },
+    {
+      "name": "page-board-1440x900-light",
+      "kind": "page",
+      "route": "board",
+      "path": "/",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-board-1440x900-light.png"
+    },
+    {
+      "name": "page-ticket-1440x900-light",
+      "kind": "page",
+      "route": "ticket",
+      "path": "/tickets/ACME-1",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-ticket-1440x900-light.png"
+    },
+    {
+      "name": "page-sidings-1440x900-light",
+      "kind": "page",
+      "route": "sidings",
+      "path": "/sidings",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-sidings-1440x900-light.png"
+    },
+    {
+      "name": "page-surveys-1440x900-light",
+      "kind": "page",
+      "route": "surveys",
+      "path": "/surveys",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-surveys-1440x900-light.png"
+    },
+    {
+      "name": "page-outbox-1440x900-light",
+      "kind": "page",
+      "route": "outbox",
+      "path": "/outbox",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-outbox-1440x900-light.png"
+    },
+    {
+      "name": "page-roadmap-1440x900-light",
+      "kind": "page",
+      "route": "roadmap",
+      "path": "/roadmap",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-roadmap-1440x900-light.png"
+    },
+    {
+      "name": "page-feedback-1440x900-light",
+      "kind": "page",
+      "route": "feedback",
+      "path": "/feedback",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-feedback-1440x900-light.png"
+    },
+    {
+      "name": "page-board-1280x800-light",
+      "kind": "page",
+      "route": "board",
+      "path": "/",
+      "viewport": "1280x800",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-board-1280x800-light.png"
+    },
+    {
+      "name": "page-ticket-1280x800-light",
+      "kind": "page",
+      "route": "ticket",
+      "path": "/tickets/ACME-1",
+      "viewport": "1280x800",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-ticket-1280x800-light.png"
+    },
+    {
+      "name": "page-sidings-1280x800-light",
+      "kind": "page",
+      "route": "sidings",
+      "path": "/sidings",
+      "viewport": "1280x800",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-sidings-1280x800-light.png"
+    },
+    {
+      "name": "page-surveys-1280x800-light",
+      "kind": "page",
+      "route": "surveys",
+      "path": "/surveys",
+      "viewport": "1280x800",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-surveys-1280x800-light.png"
+    },
+    {
+      "name": "page-outbox-1280x800-light",
+      "kind": "page",
+      "route": "outbox",
+      "path": "/outbox",
+      "viewport": "1280x800",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-outbox-1280x800-light.png"
+    },
+    {
+      "name": "page-roadmap-1280x800-light",
+      "kind": "page",
+      "route": "roadmap",
+      "path": "/roadmap",
+      "viewport": "1280x800",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-roadmap-1280x800-light.png"
+    },
+    {
+      "name": "page-feedback-1280x800-light",
+      "kind": "page",
+      "route": "feedback",
+      "path": "/feedback",
+      "viewport": "1280x800",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-feedback-1280x800-light.png"
+    },
+    {
+      "name": "page-board-390x844-dark",
+      "kind": "page",
+      "route": "board",
+      "path": "/",
+      "viewport": "390x844",
+      "theme": "dark",
+      "selector": null,
+      "snapshot": "page-board-390x844-dark.png"
+    },
+    {
+      "name": "page-board-390x844-light",
+      "kind": "page",
+      "route": "board",
+      "path": "/",
+      "viewport": "390x844",
+      "theme": "light",
+      "selector": null,
+      "snapshot": "page-board-390x844-light.png"
+    },
+    {
+      "name": "region-topbar-1440x900-dark",
+      "kind": "region",
+      "route": "board",
+      "path": "/",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": "header.ds-topbar",
+      "snapshot": "region-topbar-1440x900-dark.png"
+    },
+    {
+      "name": "region-sidebar-1440x900-dark",
+      "kind": "region",
+      "route": "board",
+      "path": "/",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": "nav.ds-sidebar",
+      "snapshot": "region-sidebar-1440x900-dark.png"
+    },
+    {
+      "name": "region-instruments-1440x900-dark",
+      "kind": "region",
+      "route": "board",
+      "path": "/",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": ".ds-instruments",
+      "snapshot": "region-instruments-1440x900-dark.png"
+    },
+    {
+      "name": "region-dispatch-row-1440x900-dark",
+      "kind": "region",
+      "route": "board",
+      "path": "/",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": "table.ds-dispatch[aria-label=\"Dispatch tickets\"] > tbody > tr:first-child",
+      "snapshot": "region-dispatch-row-1440x900-dark.png"
+    },
+    {
+      "name": "region-ticket-inspector-1440x900-dark",
+      "kind": "region",
+      "route": "ticket",
+      "path": "/tickets/ACME-1",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": "aside.ticket-inspector",
+      "snapshot": "region-ticket-inspector-1440x900-dark.png"
+    },
+    {
+      "name": "region-outbox-row-1440x900-dark",
+      "kind": "region",
+      "route": "outbox",
+      "path": "/outbox",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": "li.outbox-row",
+      "snapshot": "region-outbox-row-1440x900-dark.png"
+    },
+    {
+      "name": "region-feedback-form-1440x900-dark",
+      "kind": "region",
+      "route": "feedback",
+      "path": "/feedback",
+      "viewport": "1440x900",
+      "theme": "dark",
+      "selector": "form.feedback-form",
+      "snapshot": "region-feedback-form-1440x900-dark.png"
+    },
+    {
+      "name": "region-topbar-1440x900-light",
+      "kind": "region",
+      "route": "board",
+      "path": "/",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": "header.ds-topbar",
+      "snapshot": "region-topbar-1440x900-light.png"
+    },
+    {
+      "name": "region-sidebar-1440x900-light",
+      "kind": "region",
+      "route": "board",
+      "path": "/",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": "nav.ds-sidebar",
+      "snapshot": "region-sidebar-1440x900-light.png"
+    },
+    {
+      "name": "region-instruments-1440x900-light",
+      "kind": "region",
+      "route": "board",
+      "path": "/",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": ".ds-instruments",
+      "snapshot": "region-instruments-1440x900-light.png"
+    },
+    {
+      "name": "region-dispatch-row-1440x900-light",
+      "kind": "region",
+      "route": "board",
+      "path": "/",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": "table.ds-dispatch[aria-label=\"Dispatch tickets\"] > tbody > tr:first-child",
+      "snapshot": "region-dispatch-row-1440x900-light.png"
+    },
+    {
+      "name": "region-ticket-inspector-1440x900-light",
+      "kind": "region",
+      "route": "ticket",
+      "path": "/tickets/ACME-1",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": "aside.ticket-inspector",
+      "snapshot": "region-ticket-inspector-1440x900-light.png"
+    },
+    {
+      "name": "region-outbox-row-1440x900-light",
+      "kind": "region",
+      "route": "outbox",
+      "path": "/outbox",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": "li.outbox-row",
+      "snapshot": "region-outbox-row-1440x900-light.png"
+    },
+    {
+      "name": "region-feedback-form-1440x900-light",
+      "kind": "region",
+      "route": "feedback",
+      "path": "/feedback",
+      "viewport": "1440x900",
+      "theme": "light",
+      "selector": "form.feedback-form",
+      "snapshot": "region-feedback-form-1440x900-light.png"
+    }
+  ]
+}
