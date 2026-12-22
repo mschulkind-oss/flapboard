@@ -5,6 +5,10 @@
   flex-direction: column;
   gap: 12px;
 }
+/* §11.8 (PR-20): the departure head's tokens.css bottom margin stacks with the flex gap; drop it on Board only. */
+.concourse-page > .ds-page-head {
+  margin-bottom: 0;
+}
 
 .ds-instruments {
   display: grid;
