@@ -73,8 +73,10 @@ type EventFilter struct {
 	Statuses      []string
 	Kinds         []string
 	Types         []string
-	// AllEvents is a routing flag: it lets a broad --for stream receive live events that secondary
-	// ticket watchers would otherwise cover. It bypasses no other predicate.
+	// AllEvents is a routing flag: it lifts the D-SW2 live suppression of a broad --for stream by
+	// secondary ticket watchers, and it skips the D-AL3 actionable-event defaults (actionable_match.go).
+	// It bypasses no other predicate: explicit filters, self exclusion, Gate 1 quarantine, and
+	// scope/read gates all still apply.
 	AllEvents bool
 }
 

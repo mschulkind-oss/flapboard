@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
@@ -57,7 +59,7 @@ func TestTicketWatchGraceParsing(t *testing.T) {
 	if st != http.StatusCreated {
 		t.Fatalf("adopt status=%d body=%s", st, raw)
 	}
-	for _, bad := range []string{"nope", "-1s"} {
+	for _, bad := range []string{"nope", "-1s", "", "%20", "%20%20"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		resp := openWatch(t, client, ctx, ts.URL+"/v1/events?ticket=PROJ-1&owner=proj-a&grace="+bad, tok)
 		if resp.StatusCode != http.StatusBadRequest {
@@ -253,11 +255,36 @@ func TestSecondaryAllEventsBypassesSuppression(t *testing.T) {
 // ticket stream, before any registration.
 func TestSecondaryGraceValidation(t *testing.T) {
 	ts, _, admin := watchServer(t)
-	for _, q := range []string{"/v1/events?grace=-1s", "/v1/events?ticket=X-1&grace=nope"} {
+	for _, q := range []string{
+		"/v1/events?grace=-1s",
+		"/v1/events?ticket=X-1&grace=nope",
+		"/v1/events?grace=",
+		"/v1/events?grace=%20",
+		"/v1/events?grace=%20%20%20",
+		"/v1/events?grace=0s&grace=nope",
+		"/v1/events?grace=0s&grace=",
+		"/v1/events?grace=&grace=0s",
+		"/v1/events?grace=1s&grace=-1s",
+	} {
 		st, raw := doReq(t, ts.Client(), http.MethodGet, ts.URL+q, admin, "", "", nil)
 		if st != http.StatusBadRequest || !strings.Contains(string(raw), "invalid_grace") {
 			t.Fatalf("%s: status=%d body=%s, want 400 invalid_grace", q, st, raw)
 		}
+	}
+}
+
+// TestSecondaryGraceAbsentOrValidAccepted: an absent grace key and valid non-negative durations open the
+// stream (200), so only supplied malformed values are refused.
+func TestSecondaryGraceAbsentOrValidAccepted(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	for _, q := range []string{"/v1/events", "/v1/events?grace=0s", "/v1/events?grace=5s", "/v1/events?grace=0&grace=2s"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resp := openWatch(t, ts.Client(), ctx, ts.URL+q, admin)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status=%d, want 200", q, resp.StatusCode)
+		}
+		_ = resp.Body.Close()
+		cancel()
 	}
 }
 
@@ -300,6 +327,9 @@ func TestSecondaryGraceValidatedOnCatalogFailure(t *testing.T) {
 		"/v1/events?ticket=" + tid + "&owner=alpha&grace=-1s",
 		"/v1/events?ticket=" + tid + "&grace=-1s",
 		"/v1/events?grace=nope",
+		"/v1/events?grace=",
+		"/v1/events?ticket=" + tid + "&owner=alpha&grace=%20",
+		"/v1/events?grace=1s&grace=nope",
 	} {
 		st, raw := doReq(t, ts.Client(), http.MethodGet, ts.URL+q, admin, "", "", nil)
 		if st != http.StatusBadRequest || !strings.Contains(string(raw), "invalid_grace") {
@@ -928,5 +958,280 @@ func TestProjectedBubbleUpOmitsCursorAndIsolatesProject(t *testing.T) {
 		if frameHasTicket(f, t1.ID) {
 			t.Fatalf("projected beta stream received alpha ticket frame: %s", f.data)
 		}
+	}
+}
+
+// openWatchHdr is openWatch with extra request headers (trusted-proxy actor and scope seams).
+func openWatchHdr(t *testing.T, client *http.Client, ctx context.Context, url, tok string, hdr map[string]string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+// allEventsCommentFrames opens primaryURL as primaryTok (with hdr), opens an optional alpha-token secondary
+// on tid, posts a comment on tid as actor, and returns the comment.created frames for tid the primary received.
+func allEventsCommentFrames(t *testing.T, ts *httptest.Server, admin, primaryURL, primaryTok, tid, actor string, hdr map[string]string, sec *watchStream) []map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := ts.Client()
+	primary := openWatchHdr(t, client, ctx, ts.URL+primaryURL, primaryTok, hdr)
+	defer func() { _ = primary.Body.Close() }()
+	if sec != nil {
+		s := openWatch(t, client, ctx, ts.URL+sec.url, sec.tok)
+		defer func() { _ = s.Body.Close() }()
+	}
+	time.Sleep(250 * time.Millisecond)
+	if st, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/"+tid+"/comments", admin, actor, "", map[string]any{"body": "ping"}); st != http.StatusCreated {
+		t.Fatalf("comment status=%d body=%s", st, raw)
+	}
+	var out []map[string]any
+	for _, line := range collectData(primary.Body, 800*time.Millisecond) {
+		if f, ok := watchFrame(line); ok && frameIs(f, tid, "comment.created") {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// TestAllEventsSecondaryKeepsExplicitFilters: all_events=true with a connected secondary lifts only the
+// D-SW2 live suppression. Explicit ?type=, ?kind= and ?status= still filter the primary, and the matching
+// control of each filter still delivers.
+func TestAllEventsSecondaryKeepsExplicitFilters(t *testing.T) {
+	ts, h, admin := watchServerWith(t, true)
+	tid := watchTicket(t, ts, admin, "alpha")
+	tk, _, err := h.GetTicket(tid, "")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	sec := &watchStream{"/v1/events?ticket=" + tid + "&owner=alpha&grace=0s", "tok-alpha"}
+	cases := []struct {
+		query string
+		want  bool
+	}{
+		{"all_events=true&type=comment.created", true},
+		{"all_events=true&type=ticket.created", false},
+		{"all_events=1&kind=bug", true},
+		{"all_events=1&kind=task", false},
+		{"all_events=true&status=" + tk.Status, true},
+		{"all_events=true&status=no-such-status", false},
+	}
+	for _, c := range cases {
+		got := len(allEventsCommentFrames(t, ts, admin, "/v1/events?for=alpha&"+c.query, admin, tid, "human:matt", nil, sec)) > 0
+		if got != c.want {
+			t.Fatalf("%s: delivered=%v, want %v", c.query, got, c.want)
+		}
+	}
+}
+
+// TestAllEventsSecondarySelfExclusion: all_events=true keeps self-actor exclusion. A comment authored by
+// the primary's own project is withheld unless include_self=true.
+func TestAllEventsSecondarySelfExclusion(t *testing.T) {
+	ts, _, admin := watchServerWith(t, true)
+	tid := watchTicket(t, ts, admin, "alpha")
+	sec := &watchStream{"/v1/events?ticket=" + tid + "&owner=alpha&grace=0s", "tok-alpha"}
+	if n := len(allEventsCommentFrames(t, ts, admin, "/v1/events?for=alpha&all_events=true", admin, tid, "project:alpha/agent", nil, sec)); n != 0 {
+		t.Fatalf("all_events=true delivered %d self-authored comments without include_self", n)
+	}
+	if n := len(allEventsCommentFrames(t, ts, admin, "/v1/events?for=alpha&all_events=true&include_self=true", admin, tid, "project:alpha/agent", nil, sec)); n != 1 {
+		t.Fatalf("all_events=true&include_self=true delivered %d self-authored comments, want 1", n)
+	}
+}
+
+// TestAllEventsKeepsGate1Quarantine: a quarantined external ticket never reaches an all_events=true --for
+// stream, while an ordinary ticket filed during the same stream does.
+func TestAllEventsKeepsGate1Quarantine(t *testing.T) {
+	ts, h, admin := watchServerWith(t, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	primary := openWatch(t, ts.Client(), ctx, ts.URL+"/v1/events?for=alpha&all_events=true&type=ticket.created", admin)
+	defer func() { _ = primary.Body.Close() }()
+	time.Sleep(150 * time.Millisecond)
+	q, _, _, err := h.UpsertExternalTicket(hub.ExternalTicketInput{
+		Project: "alpha", Actor: "github-sync",
+		Ref:  model.ExternalRef{Adapter: "github", Key: "o/a#77", Kind: "issue", URL: "https://github.com/o/a/issues/77"},
+		Kind: "bug", Title: "Quarantined external", Body: "untrusted",
+		Provenance: "github:o/a", Trust: model.TrustUntrusted, Sensitivity: model.SensitivityPublic,
+		SourceRef: "o/a#77", LifecycleState: model.LifecycleQuarantined,
+	})
+	if err != nil {
+		t.Fatalf("UpsertExternalTicket: %v", err)
+	}
+	ok := watchTicket(t, ts, admin, "alpha")
+	var sawQ, sawOK bool
+	for _, line := range collectData(primary.Body, 800*time.Millisecond) {
+		f, isFrame := watchFrame(line)
+		if !isFrame {
+			continue
+		}
+		sawQ = sawQ || f["ticket_id"] == q.ID
+		sawOK = sawOK || f["ticket_id"] == ok
+	}
+	if sawQ {
+		t.Fatalf("all_events=true delivered quarantined ticket %s", q.ID)
+	}
+	if !sawOK {
+		t.Fatal("control ticket.created did not reach the all_events=true stream")
+	}
+}
+
+// TestAllEventsSecondaryTrustedScopeIsolation: under trusted X-Scope-Project, an all_events=true --for=alpha
+// stream scoped to beta never receives alpha's comment, while the alpha-scoped control does.
+func TestAllEventsSecondaryTrustedScopeIsolation(t *testing.T) {
+	ts, _, admin := watchServerWith(t, true)
+	tid := watchTicket(t, ts, admin, "alpha")
+	sec := &watchStream{"/v1/events?ticket=" + tid + "&owner=alpha&grace=0s", "tok-alpha"}
+	beta := allEventsCommentFrames(t, ts, admin, "/v1/events?for=alpha&all_events=true", admin, tid, "human:matt",
+		map[string]string{"X-Scope-Project": "beta"}, sec)
+	if len(beta) != 0 {
+		t.Fatalf("beta-scoped all_events stream received alpha comment: %v", beta)
+	}
+	alpha := allEventsCommentFrames(t, ts, admin, "/v1/events?for=alpha&all_events=true", admin, tid, "human:matt",
+		map[string]string{"X-Scope-Project": "alpha"}, sec)
+	if len(alpha) != 1 {
+		t.Fatalf("alpha-scoped all_events control got %d comments, want 1", len(alpha))
+	}
+}
+
+// TestAllEventsSecondaryReadGateHides: all_events=true does not bypass the read gate. A ticket:read
+// forbid on alpha hides the secondary's ticket and the comment from the alpha primary; the un-forbidden
+// control delivers it.
+func TestAllEventsSecondaryReadGateHides(t *testing.T) {
+	ts, h, admin := watchServerWith(t, true)
+	tid := watchTicket(t, ts, admin, "alpha")
+	sec := &watchStream{"/v1/events?ticket=" + tid + "&owner=alpha&grace=0s", "tok-alpha"}
+	if n := len(allEventsCommentFrames(t, ts, admin, "/v1/events?for=alpha&all_events=true", "tok-alpha", tid, "human:matt", nil, sec)); n != 1 {
+		t.Fatalf("control all_events=true alpha-token stream got %d comments, want 1", n)
+	}
+	if _, err := h.Store().UpdateProject("alpha", func(p *model.Project) error {
+		if p.Policy == nil {
+			p.Policy = &model.PolicyConfig{}
+		}
+		p.Policy.Rules = append(p.Policy.Rules, model.PolicyRule{ID: "alpha-no-ticket-read", Actions: []string{"ticket:read"}, Effect: "forbid", Reason: "test"})
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateProject(alpha): %v", err)
+	}
+	if n := len(allEventsCommentFrames(t, ts, admin, "/v1/events?for=alpha&all_events=true", "tok-alpha", tid, "human:matt", nil, sec)); n != 0 {
+		t.Fatalf("read-gate forbid did not hide the comment under all_events=true: %d", n)
+	}
+}
+
+// TestAllEventsProjectedKeepsSanitization: on an audience-view projected stream, all_events=true still
+// lifts suppression but delivers the held comment in the same sanitized shape as a plain stream.
+func TestAllEventsProjectedKeepsSanitization(t *testing.T) {
+	ts, h := newMixedRoleServer(t)
+	t1, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "secondary", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	sec := &watchStream{"/v1/events?ticket=" + t1.ID + "&grace=0s", projectedMixedTok}
+	plain := allEventsCommentFramesProjected(t, ts, "/v1/events?for=alpha", t1.ID, nil)
+	open := allEventsCommentFramesProjected(t, ts, "/v1/events?for=alpha&all_events=true", t1.ID, sec)
+	if len(plain) != 1 || len(open) != 1 {
+		t.Fatalf("projected comment counts plain=%d all_events=%d, want 1 and 1", len(plain), len(open))
+	}
+	if fmt.Sprint(sortedKeys(plain[0])) != fmt.Sprint(sortedKeys(open[0])) {
+		t.Fatalf("projected all_events frame keys %v differ from plain %v", sortedKeys(open[0]), sortedKeys(plain[0]))
+	}
+}
+
+// allEventsCommentFramesProjected is allEventsCommentFrames for an audience-view projected caller.
+func allEventsCommentFramesProjected(t *testing.T, ts *httptest.Server, primaryURL, tid string, sec *watchStream) []map[string]any {
+	t.Helper()
+	return allEventsCommentFrames(t, ts, provAdminTok, primaryURL, projectedMixedTok, tid, "human:matt", nil, sec)
+}
+
+// sortedKeys returns the keys of m in sorted order.
+func sortedKeys(m map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// bubbleUpPending runs one secondary on tid as tok, posts a comment as admin, optionally applies hide
+// after the comment is suppressed and before the secondary disconnects, and returns how many
+// attention.pending frames for tid the primary receives.
+func bubbleUpPending(t *testing.T, ts *httptest.Server, h *hub.Hub, admin, primaryURL, tok, tid string, hide bool) int {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := ts.Client()
+	primary := openWatch(t, client, ctx, ts.URL+primaryURL, tok)
+	defer func() { _ = primary.Body.Close() }()
+	secCtx, secCancel := context.WithCancel(context.Background())
+	sec := openWatch(t, client, secCtx, ts.URL+"/v1/events?ticket="+tid+"&grace=0s", tok)
+	time.Sleep(150 * time.Millisecond)
+	watchPostComment(t, ts, admin, tid, "needs-ack")
+	if hide {
+		if _, err := h.Store().UpdateProject("alpha", func(p *model.Project) error {
+			if p.Policy == nil {
+				p.Policy = &model.PolicyConfig{}
+			}
+			p.Policy.Rules = append(p.Policy.Rules, model.PolicyRule{ID: "alpha-no-ticket-read", Actions: []string{"ticket:read"}, Effect: "forbid", Reason: "test"})
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateProject(alpha): %v", err)
+		}
+	}
+	secCancel()
+	_ = sec.Body.Close()
+	n := 0
+	for _, line := range collectData(primary.Body, 800*time.Millisecond) {
+		if frameIsPending(watchSSEFrame{data: line}, tid) {
+			n++
+			if strings.Contains(line, "needs-ack") {
+				t.Fatalf("attention.pending leaked the comment body: %s", line)
+			}
+		}
+	}
+	return n
+}
+
+// TestAttentionPendingWithheldWhenUnreadable: an unpersisted attention.pending (Seq 0) bubble-up is
+// delivered to the owner's ordinary stream while the ticket is readable and withheld once a ticket:read
+// forbid hides it before the secondary disconnects.
+func TestAttentionPendingWithheldWhenUnreadable(t *testing.T) {
+	ts, h, admin := watchServerWith(t, true)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if n := bubbleUpPending(t, ts, h, admin, "/v1/events?for=alpha", "tok-alpha", tid, false); n != 1 {
+		t.Fatalf("readable control got %d attention.pending, want 1", n)
+	}
+	tid2 := watchTicket(t, ts, admin, "alpha")
+	if n := bubbleUpPending(t, ts, h, admin, "/v1/events?for=alpha&all_events=true", "tok-alpha", tid2, true); n != 0 {
+		t.Fatalf("unreadable ticket got %d attention.pending on ordinary stream, want 0", n)
+	}
+}
+
+// TestAttentionPendingProjectedWithheldWhenUnreadable: the same withholding holds on a projected stream.
+func TestAttentionPendingProjectedWithheldWhenUnreadable(t *testing.T) {
+	ts, h := newMixedRoleServer(t)
+	t1, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "secondary", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	if n := bubbleUpPending(t, ts, h, provAdminTok, "/v1/events?for=alpha", projectedMixedTok, t1.ID, false); n != 1 {
+		t.Fatalf("projected readable control got %d attention.pending, want 1", n)
+	}
+	t2, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "secondary2", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	if n := bubbleUpPending(t, ts, h, provAdminTok, "/v1/events?for=alpha&all_events=true", projectedMixedTok, t2.ID, true); n != 0 {
+		t.Fatalf("projected unreadable ticket got %d attention.pending, want 0", n)
 	}
 }

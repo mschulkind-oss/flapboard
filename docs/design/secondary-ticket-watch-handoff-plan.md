@@ -147,6 +147,7 @@ summary: "Build plan for runtime ticket-watcher suppression, disconnect handoff,
 - Ack/revision acknowledgement is the only existing write path that cancels an unacked handoff timer; ordinary comments and passive watcher/ack events do not invent acknowledgement semantics.
 - Reconnect-before-expiry, expiry-without-attention, and expiry-with-attention are mutually exclusive timer outcomes; each test is deterministic and race-safe.
 - `all_events` is an additive suppression escape hatch only. It cannot grant cross-project or hidden-ticket access.
+- **Reconciliation note (D-AL3):** `EventFilter.AllEvents` also skips the shipped D-AL3 actionable-event defaults in `internal/index/actionable_match.go` (`if f.AllEvents { return false, false }`). This is intended and preserved: `all_events=true` on a broad `--for` stream opts into every event type, not only actionable ones. The flag still bypasses no explicit filter, self-exclusion, Gate 1 quarantine, or read gate. The `AllEvents` comment in `internal/index/index.go` was updated to say so.
 - Older ticket-only and project-duty clients keep their request/response shapes and continue to stream; an old hub remains usable with the additive new query/human hints.
 - `git diff --check` is clean across changed files.
 

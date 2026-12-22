@@ -2774,16 +2774,23 @@ func (s *Server) watchableTickets(g *readGate, owner string, raws []string) (reg
 	return registered, filter
 }
 
-// ticketWatchGrace parses the optional grace= duration of a ticket-scoped watch. Absent means the
-// hub default (hub.DefaultTicketWatchGrace).
+// ticketWatchGrace parses the optional grace= duration of a ticket-scoped watch. An absent grace key means
+// the hub default (hub.DefaultTicketWatchGrace). A supplied key must carry a non-negative duration in every
+// entry: an empty or whitespace-only value, a malformed or negative duration, or any malformed entry among
+// repeated values is refused.
 func ticketWatchGrace(r *http.Request) (time.Duration, error) {
-	raw := strings.TrimSpace(r.URL.Query().Get("grace"))
-	if raw == "" {
+	vals, ok := r.URL.Query()["grace"]
+	if !ok {
 		return hub.DefaultTicketWatchGrace, nil
 	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d < 0 {
-		return 0, fmt.Errorf("grace %q must be a non-negative duration", raw)
+	d := hub.DefaultTicketWatchGrace
+	for _, raw := range vals {
+		trimmed := strings.TrimSpace(raw)
+		parsed, err := time.ParseDuration(trimmed)
+		if trimmed == "" || err != nil || parsed < 0 {
+			return 0, fmt.Errorf("grace %q must be a non-negative duration", raw)
+		}
+		d = parsed
 	}
 	return d, nil
 }
