@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -718,9 +719,10 @@ func TestProjectedBubbleUpOmitsCursorAndIsolatesProject(t *testing.T) {
 	primary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=alpha", projectedMixedTok)
 	defer func() { _ = primary.Body.Close() }()
 	alpha := startWatchCollector(primary.Body)
-	// The alpha-bound mixed token is out of scope for for=beta, so the beta observer uses the admin
-	// token: a live stream that really receives beta events and is therefore a meaningful negative check.
-	betaPrimary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=beta", provAdminTok)
+	// The beta observer uses the unbound partner token, an audience member of beta (not its owner, and
+	// not bound to alpha), so the stream runs through streamProjectedEvents. It must receive beta's
+	// sentinel with a projected cursor and must never receive alpha's bubble-up.
+	betaPrimary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=beta", provPartnerTok)
 	defer func() { _ = betaPrimary.Body.Close() }()
 	beta := startWatchCollector(betaPrimary.Body)
 	secCtx, secCancel := context.WithCancel(context.Background())
@@ -745,6 +747,17 @@ func TestProjectedBubbleUpOmitsCursorAndIsolatesProject(t *testing.T) {
 	if found != 1 {
 		t.Fatalf("alpha projected primary got %d attention.pending, want 1", found)
 	}
+	// The unbound partner reads only public beta tickets; the seed does not persist beta's visibility.
+	bf, err := os.OpenFile(filepath.Join(h.Store().Root(), "beta", "project.yaml"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open beta project.yaml: %v", err)
+	}
+	if _, err := bf.WriteString("visibility: public\n"); err != nil {
+		t.Fatalf("write beta visibility: %v", err)
+	}
+	if err := bf.Close(); err != nil {
+		t.Fatalf("close beta project.yaml: %v", err)
+	}
 	sentinel, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "task", Title: "sentinel", Actor: "project:beta/agent"})
 	if err != nil {
 		t.Fatalf("CreateTicket sentinel: %v", err)
@@ -752,6 +765,18 @@ func TestProjectedBubbleUpOmitsCursorAndIsolatesProject(t *testing.T) {
 	watchPostComment(t, ts, provAdminTok, sentinel.ID, "sentinel")
 	if !beta.waitFor(func(f watchSSEFrame) bool { return frameHasTicket(f, sentinel.ID) }, 5*time.Second) {
 		t.Fatalf("beta stream never delivered sentinel %s; isolation result is not established", sentinel.ID)
+	}
+	sentinelSeen := false
+	for _, f := range beta.snapshot() {
+		if frameHasTicket(f, sentinel.ID) {
+			sentinelSeen = true
+			if !strings.Contains(f.id, "-p") || !strings.Contains(f.id, ":") {
+				t.Fatalf("projected beta sentinel frame has non-projected cursor %q", f.id)
+			}
+		}
+	}
+	if !sentinelSeen {
+		t.Fatalf("beta sentinel %s not found in snapshot", sentinel.ID)
 	}
 	for _, f := range beta.snapshot() {
 		if frameHasTicket(f, t1.ID) {

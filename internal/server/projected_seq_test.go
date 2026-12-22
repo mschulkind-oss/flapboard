@@ -497,13 +497,15 @@ func newMixedRoleServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 		Policy: model.PolicyConfig{Rules: []model.PolicyRule{{
 			Effect:       "allow",
 			Actions:      []string{"project:discover", "roadmap:read", "ticket:read"},
-			Principals:   []string{"bridge:mixed"},
+			Principals:   []string{"bridge:mixed", "bridge:partner"},
 			Projects:     []string{"beta"},
 			Visibilities: []string{"public", "peers", "private"},
 		}}},
 		Tokens: []config.TokenEntry{
 			{Name: "admin", Value: provAdminTok},
 			{Name: "mixed", Kind: "bridge", Value: projectedMixedTok, Projects: []string{"alpha"}},
+			// Unbound audience member of beta: may watch beta's projected stream, never alpha's.
+			{Name: "partner", Kind: "bridge", Value: provPartnerTok},
 		},
 	}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
@@ -526,7 +528,7 @@ func newMixedRoleServer(t *testing.T) (*httptest.Server, *hub.Hub) {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	seedRoadmapFixture(t, ts, ts.URL, provAdminTok)
-	writeCharterSharing(t, h, "beta", "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:mixed]\n")
+	writeCharterSharing(t, h, "beta", "repositories: [acme/beta]\nroadmap_source: acme/beta\nroadmap_audiences:\n  - name: partners\n    principals: [bridge:mixed, bridge:partner]\n")
 	for _, title := range []string{"first alpha ticket", "second alpha ticket"} {
 		if _, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: title, Actor: "project:alpha/agent"}); err != nil {
 			t.Fatalf("CreateTicket alpha: %v", err)
