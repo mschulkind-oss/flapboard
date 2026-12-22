@@ -282,15 +282,48 @@
     display: inline-block;
     min-height: 32px;
   }
+  .ds-shell .ds-topbar {
+    padding: 0 var(--s-2);
+    gap: 0 var(--s-2);
+  }
+  .ds-shell .ds-topbar-brand,
+  .ds-shell .ds-topbar-right {
+    gap: 0 6px;
+  }
+  .ds-shell .ds-topbar-right .btn,
+  .ds-shell .ds-topbar-right .ds-btn {
+    padding: 2px 8px;
+    line-height: 1.2;
+  }
+  .ds-shell .ds-topbar-right {
+    gap: 4px;
+  }
+  .ds-shell .ds-topbar-right .ds-theme .ds-btn {
+    padding: 2px 6px;
+    font-size: 11px;
+  }
+  .ds-shell .ds-topbar-right .link-mode-badge {
+    display: none;
+  }
+  .ds-shell .ds-crumbs {
+    font-size: 11px;
+    line-height: 1.2;
+  }
   .ds-sidebar.ds-nav-closed {
     display: none;
   }
   .ds-btn,
   .ds-seg-btn,
   .ds-chip,
-  .ds-dp-filter,
+  .ds-topbar-right button,
+  .ds-topbar-right a,
+  .ds-filter-bar button,
   .ds-filter-bar input,
-  .ds-filter-bar select {
+  .ds-filter-bar select,
+  .ds-filter-chips button {
     min-height: 28px;
+  }
+  .ds-nav-toggle {
+    min-height: 32px;
   }
 }

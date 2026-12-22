@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { Link, MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -1718,5 +1720,25 @@ describe('TicketDetail Delivery 3a layout (§10.2)', () => {
     render(<TicketDetail view={sidingView} />)
     expect(screen.getByText('File on GitHub…')).toBeInTheDocument()
     expect(screen.getByText('File on GitHub…').closest('details')).not.toHaveAttribute('open')
+  })
+})
+
+describe('ticket header mobile containment', () => {
+  const css = readFileSync(join(__dirname, 'TicketPage.css'), 'utf8')
+  const ruleFor = (selector: string) =>
+    css.match(new RegExp(`(^|\\n)${selector.replace('.', '\\.')}\\s*\\{([^}]*)\\}`))?.[2] ?? ''
+
+  it('wraps long slugs and header text inside the detail header', () => {
+    for (const selector of ['.detail-head', '.detail-id-row', '.detail-slug']) {
+      const rule = ruleFor(selector)
+      expect(rule, selector).toMatch(/min-width:\s*0/)
+      expect(rule, selector).toMatch(/max-width:\s*100%/)
+      expect(rule, selector).toMatch(/overflow-wrap:\s*anywhere/)
+    }
+  })
+
+  it('uses compact ticket page padding on mobile', () => {
+    const mobile = css.slice(css.indexOf('@media (max-width: 860px)'))
+    expect(mobile).toMatch(/\.ticket-page\s*\{\s*padding:\s*12px/)
   })
 })

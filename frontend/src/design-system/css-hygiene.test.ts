@@ -192,6 +192,22 @@ describe('mobile geometry budgets (design 11.3)', () => {
     expect(mobile).toMatch(/\.ds-nav-toggle\s*\{[^}]*min-height:\s*32px/)
   })
 
+  it('keeps inline DispatchTable filter chips out of the mobile 28px control rule', () => {
+    const shell = read('shell.css')
+    const mobile = shell.slice(shell.indexOf('@media (max-width: 860px)'))
+    const rule = mobile.match(/([^{}]*)\{[^}]*min-height:\s*28px/)?.[1] ?? ''
+    expect(rule).not.toMatch(/\.ds-dp-filter\b/)
+    expect(rule).toMatch(/\.ds-topbar-right button/)
+    expect(rule).toMatch(/\.ds-filter-chips button/)
+  })
+
+  it('tightens mobile topbar spacing without shrinking the nav toggle', () => {
+    const shell = read('shell.css')
+    const mobile = shell.slice(shell.indexOf('@media (max-width: 860px)'))
+    expect(mobile).toMatch(/\.ds-topbar\s*\{[^}]*padding:/)
+    expect(mobile).toMatch(/\.ds-nav-toggle\s*\{\s*min-height:\s*32px/)
+  })
+
   it('lets segmented controls wrap at mobile widths', () => {
     const dispatch = read('dispatch.css')
     const mobile = dispatch.slice(dispatch.indexOf('@media (max-width: 860px)'))
