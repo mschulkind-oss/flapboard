@@ -2302,6 +2302,9 @@ func cmdSurvey(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			"flapboard projects",
 			fmt.Sprintf("flapboard survey --to <slug> --title %q", *title))
 	}
+	if id, _ := out["display_id"].(string); id != "" {
+		_, _ = fmt.Fprintf(stderr, "next: flapboard watch --ticket %s --once --json\n", id)
+	}
 	return nil
 }
 
@@ -3979,6 +3982,20 @@ func cmdUnwatch(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// splitTicketFilters expands comma-separated --ticket values into one ticket per entry, trimming
+// blanks, so `--ticket A-1,B-2` and `--ticket A-1 --ticket B-2` send the same repeated ticket query.
+func splitTicketFilters(raw []string) []string {
+	var out []string
+	for _, v := range raw {
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
 func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -4088,7 +4105,11 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	if *includeSelf {
 		q.Set("include_self", "1")
 	}
-	addAllEvents(q)
+	if len(dutyProjs) > 0 {
+		// --all-events lifts the broad --for duty stream's defaults; a ticket-only or other non-duty
+		// stream has none to lift, so the flag is a documented no-op there and sends no query.
+		addAllEvents(q)
+	}
 	if secondary && owner != "" {
 		q.Set("owner", owner)
 		if graceRaw != "" {
@@ -4104,7 +4125,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	for _, v := range topics {
 		q.Add("topic", v)
 	}
-	for _, v := range tickets {
+	for _, v := range splitTicketFilters(tickets) {
 		q.Add("ticket", v)
 	}
 	for _, v := range statuses {

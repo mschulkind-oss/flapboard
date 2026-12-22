@@ -12,7 +12,7 @@ import (
 )
 
 // watchUsageLine is the watch usage line for feature builds, which expose --all-events.
-const watchUsageLine = "usage: flapboard watch [--for <project>] [--project <slug>] [--once] [--since <cursor>] [--json] [--actionable] [--all-events] [--compact] [flags]"
+const watchUsageLine = "usage: flapboard watch [--for <project>] [--project <slug>] [--once] [--since <cursor>] [--json] [--actionable] [--all-events] [--compact] [--grace <duration>] [flags]"
 
 // watchActionableUsage documents --actionable for both scopes: in project-duty mode the hub's actionable
 // default already applies and the flag adds no client filter; elsewhere it keeps its client filter.
@@ -119,7 +119,7 @@ func init() {
 			commandRegistry[i].Summary = "Update ticket status, priority, severity, labels, title, or per-ticket watch states (--watch-on, --unwatch-on)"
 			commandRegistry[i].Examples = append(commandRegistry[i].Examples, "flapboard update <ID> --watch-on resolved --unwatch-on closed")
 		case "watch":
-			commandRegistry[i].Summary = "Catch up on pending attention (--for) and stream live SSE events; --for is actionable by default (quiet for passive acks, informational transitions, and metadata; --all-events sends all_events=true to deliver everything; a hub that predates actionable filtering keeps its existing delivery and the CLI never switches endpoints); --actionable is a no-op under --for and otherwise drops passive acks/in_progress bounces; --compact prints one line per event"
+			commandRegistry[i].Summary = "Catch up on pending attention (--for) and stream live SSE events; --for is actionable by default (quiet for passive acks, informational transitions, and metadata; --all-events sends all_events=1 to deliver everything (a no-op without --for); a hub that predates actionable filtering keeps its existing delivery and the CLI never switches endpoints); --actionable is a no-op under --for and otherwise drops passive acks/in_progress bounces; --compact prints one line per event; --grace <duration> sets the re-arm window of a secondary --ticket watch without --for (default 15s, 0s disables); --ticket <ID> without --for infers its owner from FLAPBOARD_FOR or FLAPBOARD_ACTOR"
 			commandRegistry[i].Examples = append(commandRegistry[i].Examples, "flapboard watch --for <project> --all-events")
 		}
 	}

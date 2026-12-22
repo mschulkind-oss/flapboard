@@ -108,14 +108,14 @@ func TestActionableWatchDutyDefaultSendsNoAllEvents(t *testing.T) {
 	}
 }
 
-// TestActionableWatchAllEventsSendsTrue proves --all-events sends exactly all_events=true in duty mode.
-func TestActionableWatchAllEventsSendsTrue(t *testing.T) {
+// TestActionableWatchAllEventsSendsOne proves --all-events sends exactly all_events=1 in duty mode.
+func TestActionableWatchAllEventsSendsOne(t *testing.T) {
 	q, err := runWatch(t, nil, "--for", "alpha", "--all-events")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := q["all_events"]; !reflect.DeepEqual(got, []string{"true"}) {
-		t.Fatalf("all_events = %v, want [true]", got)
+	if got := q["all_events"]; !reflect.DeepEqual(got, []string{"1"}) {
+		t.Fatalf("all_events = %v, want [1]", got)
 	}
 }
 
@@ -140,8 +140,8 @@ func TestActionableWatchDutyAllEventsWinsOverActionable(t *testing.T) {
 	if len(types) != 1 || types[0] != "ticket.acked" {
 		t.Fatalf("printed %v, want ticket.acked", types)
 	}
-	if got := q["all_events"]; !reflect.DeepEqual(got, []string{"true"}) {
-		t.Fatalf("all_events = %v, want [true]", got)
+	if got := q["all_events"]; !reflect.DeepEqual(got, []string{"1"}) {
+		t.Fatalf("all_events = %v, want [1]", got)
 	}
 }
 
