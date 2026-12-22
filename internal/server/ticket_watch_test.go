@@ -59,7 +59,7 @@ func TestTicketWatchGraceParsing(t *testing.T) {
 	if st != http.StatusCreated {
 		t.Fatalf("adopt status=%d body=%s", st, raw)
 	}
-	for _, bad := range []string{"nope", "-1s", "", "%20", "%20%20"} {
+	for _, bad := range []string{"nope", "-1s", "", "%20", "%20%20", "%ZZ", "%2", "1s%ZZ", "1s;foo=bar"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		resp := openWatch(t, client, ctx, ts.URL+"/v1/events?ticket=PROJ-1&owner=proj-a&grace="+bad, tok)
 		if resp.StatusCode != http.StatusBadRequest {
@@ -265,6 +265,14 @@ func TestSecondaryGraceValidation(t *testing.T) {
 		"/v1/events?grace=0s&grace=",
 		"/v1/events?grace=&grace=0s",
 		"/v1/events?grace=1s&grace=-1s",
+		"/v1/events?grace=%ZZ",
+		"/v1/events?grace=%2",
+		"/v1/events?grace=1s%ZZ",
+		"/v1/events?%67race=%ZZ",
+		"/v1/events?grace",
+		"/v1/events?grace=1s;foo=bar",
+		"/v1/events?grace=1s&grace=%ZZ",
+		"/v1/events?grace=%ZZ&grace=1s",
 	} {
 		st, raw := doReq(t, ts.Client(), http.MethodGet, ts.URL+q, admin, "", "", nil)
 		if st != http.StatusBadRequest || !strings.Contains(string(raw), "invalid_grace") {
@@ -277,7 +285,7 @@ func TestSecondaryGraceValidation(t *testing.T) {
 // stream (200), so only supplied malformed values are refused.
 func TestSecondaryGraceAbsentOrValidAccepted(t *testing.T) {
 	ts, _, admin := watchServer(t)
-	for _, q := range []string{"/v1/events", "/v1/events?grace=0s", "/v1/events?grace=5s", "/v1/events?grace=0&grace=2s"} {
+	for _, q := range []string{"/v1/events", "/v1/events?grace=0s", "/v1/events?grace=5s", "/v1/events?grace=0&grace=2s", "/v1/events?other=%ZZ", "/v1/events?grace=0s&other=%ZZ"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		resp := openWatch(t, ts.Client(), ctx, ts.URL+q, admin)
 		if resp.StatusCode != http.StatusOK {
@@ -330,6 +338,14 @@ func TestSecondaryGraceValidatedOnCatalogFailure(t *testing.T) {
 		"/v1/events?grace=",
 		"/v1/events?ticket=" + tid + "&owner=alpha&grace=%20",
 		"/v1/events?grace=1s&grace=nope",
+		"/v1/events?grace=%ZZ",
+		"/v1/events?grace=%2",
+		"/v1/events?grace=1s%ZZ",
+		"/v1/events?%67race=%ZZ",
+		"/v1/events?grace",
+		"/v1/events?grace=1s;foo=bar",
+		"/v1/events?grace=1s&grace=%ZZ",
+		"/v1/events?grace=%ZZ&grace=1s",
 	} {
 		st, raw := doReq(t, ts.Client(), http.MethodGet, ts.URL+q, admin, "", "", nil)
 		if st != http.StatusBadRequest || !strings.Contains(string(raw), "invalid_grace") {

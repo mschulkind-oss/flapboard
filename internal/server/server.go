@@ -2779,20 +2779,48 @@ func (s *Server) watchableTickets(g *readGate, owner string, raws []string) (reg
 // entry: an empty or whitespace-only value, a malformed or negative duration, or any malformed entry among
 // repeated values is refused.
 func ticketWatchGrace(r *http.Request) (time.Duration, error) {
-	vals, ok := r.URL.Query()["grace"]
-	if !ok {
-		return hub.DefaultTicketWatchGrace, nil
-	}
 	d := hub.DefaultTicketWatchGrace
-	for _, raw := range vals {
-		trimmed := strings.TrimSpace(raw)
-		parsed, err := time.ParseDuration(trimmed)
-		if trimmed == "" || err != nil || parsed < 0 {
-			return 0, fmt.Errorf("grace %q must be a non-negative duration", raw)
+	found := false
+	// Scan the raw query rather than url.Query(): ParseQuery silently drops pairs with malformed escapes or
+	// unescaped semicolons, which would let a malformed grace= fall back to the default.
+	for _, seg := range strings.Split(r.URL.RawQuery, "&") {
+		if seg == "" {
+			continue
+		}
+		rawKey, rawVal, _ := strings.Cut(seg, "=")
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil || key != "grace" {
+			continue
+		}
+		found = true
+		parsed, err := parseGraceValue(rawVal)
+		if err != nil {
+			return 0, err
 		}
 		d = parsed
 	}
+	if !found {
+		return hub.DefaultTicketWatchGrace, nil
+	}
 	return d, nil
+}
+
+// parseGraceValue validates one raw grace= value: no unescaped ';', valid percent-encoding, and a
+// non-empty non-negative duration.
+func parseGraceValue(rawVal string) (time.Duration, error) {
+	if strings.Contains(rawVal, ";") {
+		return 0, fmt.Errorf("grace %q must not contain ';'", rawVal)
+	}
+	val, err := url.QueryUnescape(rawVal)
+	if err != nil {
+		return 0, fmt.Errorf("grace %q has malformed percent-encoding", rawVal)
+	}
+	trimmed := strings.TrimSpace(val)
+	parsed, err := time.ParseDuration(trimmed)
+	if trimmed == "" || err != nil || parsed < 0 {
+		return 0, fmt.Errorf("grace %q must be a non-negative duration", rawVal)
+	}
+	return parsed, nil
 }
 
 // typeRequested reports whether an event that passed the subscription filter also satisfies the
