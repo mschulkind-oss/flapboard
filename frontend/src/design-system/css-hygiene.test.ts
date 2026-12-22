@@ -198,3 +198,38 @@ describe('mobile geometry budgets (design 11.3)', () => {
     expect(mobile).toMatch(/\.ds-seg\s*\{[^}]*flex-wrap:\s*wrap/)
   })
 })
+
+// PR-21 (design 11.7.2): DispatchTable desktop metadata tracks are bounded so the flexible
+// DISPATCH title track keeps its share; the canonical ID stays unclipped.
+describe('dispatch desktop title-column budgets (PR-21)', () => {
+  const dispatch = readFileSync(join(SRC, 'design-system', 'dispatch.css'), 'utf8')
+  const desktop = dispatch.slice(
+    dispatch.indexOf('@media (min-width: 861px)'),
+    dispatch.indexOf('.ds-dp-time {'),
+  )
+
+  it('uses 6px 8px cell padding on the dispatch table', () => {
+    expect(dispatch).toMatch(/\.ds-dispatch th,\s*\.ds-dispatch td\s*\{\s*padding:\s*6px 8px;/)
+  })
+
+  it('wraps the STATE track within a 140px max-width', () => {
+    expect(desktop).toMatch(/\.ds-dispatch td\.ds-dp-state\s*\{[^}]*max-width:\s*140px/)
+    expect(desktop).toMatch(
+      /\.ds-dispatch td\.ds-dp-state \.state-cluster\s*\{[^}]*flex-wrap:\s*wrap/,
+    )
+  })
+
+  it('bounds LINE chips and REPORTER with ellipsis overflow', () => {
+    expect(desktop).toMatch(
+      /\.ds-dispatch td\.ds-dp-line \.ds-dp-chip\s*\{[^}]*max-width:[^}]*text-overflow:\s*ellipsis/,
+    )
+    expect(desktop).toMatch(
+      /\.ds-dispatch td\.ds-dp-reporter\s*\{[^}]*max-width:[^}]*text-overflow:\s*ellipsis/,
+    )
+  })
+
+  it('never clips the canonical ID or makes the DISPATCH track fixed-width', () => {
+    expect(dispatch).not.toMatch(/\.ds-dp-id\s*\{[^}]*(overflow|max-width|text-overflow)/)
+    expect(dispatch).toMatch(/\.ds-dispatch \.ds-dp-dispatch\s*\{\s*width:\s*100%/)
+  })
+})

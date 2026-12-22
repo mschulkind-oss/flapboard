@@ -9,7 +9,7 @@
 
 .ds-dispatch th,
 .ds-dispatch td {
-  padding: 6px 10px;
+  padding: 6px 8px;
   border-bottom: 1px solid var(--border);
   text-align: left;
   vertical-align: middle;
@@ -43,6 +43,30 @@
 .ds-dp-reporter {
   width: 1%;
   white-space: nowrap;
+}
+
+/* PR-21 (design 11.7.2): desktop metadata tracks stay compact so the flexible DISPATCH track keeps the
+   title-column share. Canonical ID (td.ds-dp-id) is deliberately not clipped. */
+@media (min-width: 861px) {
+  .ds-dispatch td.ds-dp-state {
+    white-space: normal;
+    max-width: 140px;
+  }
+  .ds-dispatch td.ds-dp-state .state-cluster {
+    flex-wrap: wrap;
+    white-space: normal;
+  }
+  .ds-dispatch td.ds-dp-line .ds-dp-chip {
+    max-width: 110px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
+  }
+  .ds-dispatch td.ds-dp-reporter {
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 
 .ds-dp-time {
