@@ -3,10 +3,21 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/config"
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
 // openWatch opens a streaming GET and returns its response; cancel ends it.
@@ -25,67 +36,14 @@ func openWatch(t *testing.T, client *http.Client, ctx context.Context, url, tok 
 }
 
 // TestSecondaryTicketWatchSuppressesPrimaryStream covers D-SW2 over HTTP: while a ticket-scoped
-// stream owned by proj-a is open (owner=proj-a), a comment on that ticket is not delivered to
-// proj-a's --for stream, and the same comment still reaches the secondary.
+// stream owned by alpha is open (owner=alpha, from an alpha-bound token), a comment on that ticket is
+// not delivered to alpha's --for stream, and the same comment still reaches the secondary.
 func TestSecondaryTicketWatchSuppressesPrimaryStream(t *testing.T) {
-	ts, tok, _ := newTestServer(t, false)
-	client := ts.Client()
-	if st, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/projects", tok, "admin", "", map[string]any{"slug": "proj-a"}); st != http.StatusCreated {
-		t.Fatalf("adopt status=%d body=%s", st, raw)
-	}
-	st, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets", tok, "human:matt", "", map[string]any{
-		"project": "proj-a", "kind": "bug", "title": "Watched ticket",
-	})
-	if st != http.StatusCreated {
-		t.Fatalf("create status=%d body=%s", st, raw)
-	}
-	tid := decodeJSONMap(t, raw)["id"].(string)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	primary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=proj-a", tok)
-	defer func() { _ = primary.Body.Close() }()
-	secCtx, secCancel := context.WithCancel(ctx)
-	defer secCancel()
-	sec := openWatch(t, client, secCtx, ts.URL+"/v1/events?ticket="+tid+"&owner=proj-a&grace=0s", tok)
-	defer func() { _ = sec.Body.Close() }()
-	// Let both subscriptions register before the comment is published.
-	time.Sleep(100 * time.Millisecond)
-
-	if st, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/"+tid+"/comments", tok, "human:matt", "", map[string]any{"body": "ping"}); st != http.StatusCreated {
-		t.Fatalf("comment status=%d body=%s", st, raw)
-	}
-
-	// The secondary must see the comment (ordering guarantees it precedes any primary delivery).
-	gotSecondary := false
-	sc := bufio.NewScanner(sec.Body)
-	for sc.Scan() {
-		if line := sc.Text(); strings.HasPrefix(line, "data:") && strings.Contains(line, tid) {
-			gotSecondary = true
-			break
-		}
-	}
-	if !gotSecondary {
-		t.Fatal("secondary ticket stream did not receive the comment")
-	}
-	// The primary must not see it: the secondary already got it, so a short read window is enough.
-	pc := bufio.NewScanner(primary.Body)
-	done := make(chan string, 1)
-	go func() {
-		for pc.Scan() {
-			if line := pc.Text(); strings.HasPrefix(line, "data:") && strings.Contains(line, tid) {
-				done <- line
-				return
-			}
-		}
-		done <- ""
-	}()
-	select {
-	case line := <-done:
-		if line != "" {
-			t.Fatalf("primary --for stream received suppressed ticket event: %s", line)
-		}
-	case <-time.After(400 * time.Millisecond):
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	sec := watchStream{"/v1/events?ticket=" + tid + "&owner=alpha&grace=0s", "tok-alpha"}
+	if primaryDelivers(t, ts, admin, "/v1/events?for=alpha", tid, sec) {
+		t.Fatal("primary --for stream received an event suppressed by the secondary")
 	}
 }
 
@@ -106,5 +64,698 @@ func TestTicketWatchGraceParsing(t *testing.T) {
 		}
 		_ = resp.Body.Close()
 		cancel()
+	}
+}
+
+// watchServer starts a server with a hub admin token plus alpha- and beta-bound agent tokens, and
+// adopts alpha and beta.
+func watchServer(t *testing.T) (*httptest.Server, *hub.Hub, string) {
+	t.Helper()
+	dir := t.TempDir()
+	admin := "fb_test_secret_token"
+	cfg := &config.Config{
+		StoreDir: filepath.Join(dir, "store"),
+		DBPath:   filepath.Join(dir, "flapboard.db"),
+		Tokens: []config.TokenEntry{
+			{Name: "test", Value: admin},
+			{Name: "alpha-agent", Value: "tok-alpha", Project: "alpha"},
+			{Name: "beta-agent", Value: "tok-beta", Project: "beta"},
+		},
+	}
+	st, err := store.NewMarkdownStore(cfg.StoreDir)
+	if err != nil {
+		t.Fatalf("NewMarkdownStore: %v", err)
+	}
+	idx, err := index.Open(cfg.DBPath + "?_synchronous=OFF")
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	h, err := hub.New(cfg, st, idx)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	for _, slug := range []string{"alpha", "beta"} {
+		if _, _, err := h.AdoptProject(hub.AdoptProjectInput{Slug: slug, Actor: "test"}); err != nil {
+			t.Fatalf("AdoptProject(%s): %v", slug, err)
+		}
+	}
+	srv, err := New(h, Options{HeartbeatInterval: 5 * time.Second, WebDist: spaFixture})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, h, admin
+}
+
+// watchTicket files a ticket in project as the admin and returns its canonical ID.
+func watchTicket(t *testing.T, ts *httptest.Server, admin, project string) string {
+	t.Helper()
+	st, raw := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets", admin, "human:matt", "", map[string]any{
+		"project": project, "kind": "bug", "title": "Watched " + project,
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", st, raw)
+	}
+	return decodeJSONMap(t, raw)["id"].(string)
+}
+
+type watchStream struct{ url, tok string }
+
+// primaryDelivers opens primaryURL as the admin plus any secondaries, posts a comment on tid, and
+// reports whether the primary stream received an event for tid within a short window.
+func primaryDelivers(t *testing.T, ts *httptest.Server, admin, primaryURL, tid string, secs ...watchStream) bool {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := ts.Client()
+	primary := openWatch(t, client, ctx, ts.URL+primaryURL, admin)
+	defer func() { _ = primary.Body.Close() }()
+	for _, s := range secs {
+		sec := openWatch(t, client, ctx, ts.URL+s.url, s.tok)
+		defer func() { _ = sec.Body.Close() }()
+	}
+	time.Sleep(250 * time.Millisecond)
+	if st, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/"+tid+"/comments", admin, "human:matt", "", map[string]any{"body": "ping"}); st != http.StatusCreated {
+		t.Fatalf("comment status=%d body=%s", st, raw)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		sc := bufio.NewScanner(primary.Body)
+		for sc.Scan() {
+			// Match only the comment itself: a released secondary's bubble-up (attention.pending) also names tid.
+			if line := sc.Text(); strings.HasPrefix(line, "data:") && strings.Contains(line, tid) && strings.Contains(line, `"type":"comment.created"`) {
+				done <- true
+				return
+			}
+		}
+		done <- false
+	}()
+	select {
+	case got := <-done:
+		return got
+	case <-time.After(2 * time.Second):
+		return false
+	}
+}
+
+// TestSecondarySpoofedOwnerDoesNotSuppress: beta cannot name alpha as owner, so the alpha primary
+// still receives an alpha comment.
+func TestSecondarySpoofedOwnerDoesNotSuppress(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if !primaryDelivers(t, ts, admin, "/v1/events?for=alpha", tid,
+		watchStream{"/v1/events?ticket=" + tid + "&owner=alpha&grace=0s", "tok-beta"}) {
+		t.Fatal("spoofed owner=alpha suppressed the alpha primary")
+	}
+}
+
+// TestSecondaryHiddenTicketDoesNotSuppress: beta cannot read alpha's ticket, so its secondary
+// neither registers nor suppresses the alpha primary.
+func TestSecondaryHiddenTicketDoesNotSuppress(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if !primaryDelivers(t, ts, admin, "/v1/events?for=alpha", tid,
+		watchStream{"/v1/events?ticket=" + tid + "&owner=beta&grace=0s", "tok-beta"}) {
+		t.Fatal("unreadable ticket registered and suppressed the alpha primary")
+	}
+}
+
+// TestSecondaryInferredOwnerSuppresses: a single-bound alpha caller with a ticket-only query infers
+// alpha, so the alpha primary no longer receives the comment while the secondary is open.
+func TestSecondaryInferredOwnerSuppresses(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if primaryDelivers(t, ts, admin, "/v1/events?for=alpha", tid,
+		watchStream{"/v1/events?ticket=" + tid + "&grace=0s", "tok-alpha"}) {
+		t.Fatal("inferred alpha owner did not suppress the alpha primary")
+	}
+}
+
+// TestSecondaryMultiTicketSuppressesEach: every readable ticket of a multi-ticket secondary suppresses.
+func TestSecondaryMultiTicketSuppressesEach(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	t1 := watchTicket(t, ts, admin, "alpha")
+	t2 := watchTicket(t, ts, admin, "alpha")
+	sec := watchStream{"/v1/events?ticket=" + t1 + "&ticket=" + t2 + "&owner=alpha&grace=0s", "tok-alpha"}
+	if primaryDelivers(t, ts, admin, "/v1/events?for=alpha", t1, sec) {
+		t.Fatal("first ticket of multi-ticket secondary was not suppressed")
+	}
+	if primaryDelivers(t, ts, admin, "/v1/events?for=alpha", t2, sec) {
+		t.Fatal("second ticket of multi-ticket secondary was not suppressed")
+	}
+}
+
+// TestSecondaryMovedAliasCanonicalizes: a secondary naming a moved-from ID registers its current
+// canonical ID in the destination project.
+func TestSecondaryMovedAliasCanonicalizes(t *testing.T) {
+	ts, h, admin := watchServer(t)
+	oldID := watchTicket(t, ts, admin, "alpha")
+	_, moved, err := h.MoveTicket(oldID, hub.MoveTicketInput{TargetProject: "beta", Actor: "test"})
+	if err != nil {
+		t.Fatalf("MoveTicket: %v", err)
+	}
+	if primaryDelivers(t, ts, admin, "/v1/events?for=beta", moved.ID,
+		watchStream{"/v1/events?ticket=" + oldID + "&owner=beta&grace=0s", "tok-beta"}) {
+		t.Fatal("moved-alias secondary did not suppress the beta primary")
+	}
+}
+
+// TestSecondaryAllEventsBypassesSuppression: all_events=true|1 keeps the primary informed while a
+// secondary is open; absent or unknown values keep the old suppression.
+func TestSecondaryAllEventsBypassesSuppression(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	sec := watchStream{"/v1/events?ticket=" + tid + "&owner=alpha&grace=0s", "tok-alpha"}
+	for _, v := range []string{"true", "1"} {
+		if !primaryDelivers(t, ts, admin, "/v1/events?for=alpha&all_events="+v, tid, sec) {
+			t.Fatalf("all_events=%s primary did not receive the comment", v)
+		}
+	}
+	if primaryDelivers(t, ts, admin, "/v1/events?for=alpha&all_events=maybe", tid, sec) {
+		t.Fatal("unknown all_events value bypassed suppression")
+	}
+}
+
+// TestSecondaryGraceValidation: a malformed or negative grace is refused on every ticket-less or
+// ticket stream, before any registration.
+func TestSecondaryGraceValidation(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	for _, q := range []string{"/v1/events?grace=-1s", "/v1/events?ticket=X-1&grace=nope"} {
+		st, raw := doReq(t, ts.Client(), http.MethodGet, ts.URL+q, admin, "", "", nil)
+		if st != http.StatusBadRequest || !strings.Contains(string(raw), "invalid_grace") {
+			t.Fatalf("%s: status=%d body=%s, want 400 invalid_grace", q, st, raw)
+		}
+	}
+}
+
+// TestSecondaryDisconnectBubblesUp: once the secondary disconnects and grace lapses, the primary
+// receives the comment again.
+func TestSecondaryDisconnectBubblesUp(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	ctx, cancel := context.WithCancel(context.Background())
+	sec := openWatch(t, ts.Client(), ctx, ts.URL+"/v1/events?ticket="+tid+"&owner=alpha&grace=0s", "tok-alpha")
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	_ = sec.Body.Close()
+	time.Sleep(100 * time.Millisecond)
+	if !primaryDelivers(t, ts, admin, "/v1/events?for=alpha", tid) {
+		t.Fatal("primary did not receive the comment after the secondary disconnected")
+	}
+}
+
+// TestSecondaryUnboundOwnerAcceptedForUnrestrictedToken: the admin token is bound to no project and no
+// scope, so it is not limited to any project and its explicit owner=alpha claim is authorized. The
+// alpha primary is therefore suppressed for the readable alpha ticket, as for any bound alpha owner.
+// Spoofing by a bound token is refused in TestSecondarySpoofedOwnerDoesNotSuppress.
+func TestSecondaryUnboundOwnerAcceptedForUnrestrictedToken(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if primaryDelivers(t, ts, admin, "/v1/events?for=alpha", tid,
+		watchStream{"/v1/events?ticket=" + tid + "&owner=alpha&grace=0s", admin}) {
+		t.Fatal("unrestricted admin owner=alpha did not suppress the alpha primary")
+	}
+}
+
+// watchPostComment posts a plain comment on tid as the admin.
+func watchPostComment(t *testing.T, ts *httptest.Server, admin, tid, body string) {
+	t.Helper()
+	if st, raw := doReq(t, ts.Client(), http.MethodPost, ts.URL+"/v1/tickets/"+tid+"/comments", admin, "human:matt", "", map[string]any{"body": body}); st != http.StatusCreated {
+		t.Fatalf("comment status=%d body=%s", st, raw)
+	}
+}
+
+// collectData reads SSE data lines from body for d and returns them.
+func collectData(body io.Reader, d time.Duration) []string {
+	var mu sync.Mutex
+	var out []string
+	go func() {
+		sc := bufio.NewScanner(body)
+		for sc.Scan() {
+			if line := sc.Text(); strings.HasPrefix(line, "data:") {
+				mu.Lock()
+				out = append(out, line)
+				mu.Unlock()
+			}
+		}
+	}()
+	time.Sleep(d)
+	mu.Lock()
+	defer mu.Unlock()
+	return append([]string(nil), out...)
+}
+
+// watchFrame decodes one "data:" line of an SSE stream into its event fields; ok is false for other lines.
+func watchFrame(line string) (map[string]any, bool) {
+	if !strings.HasPrefix(line, "data:") {
+		return nil, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &m); err != nil {
+		return nil, false
+	}
+	return m, true
+}
+
+// frameIs reports whether frame is an event of type typ on ticket tid.
+func frameIs(frame map[string]any, tid, typ string) bool {
+	return frame["ticket_id"] == tid && frame["type"] == typ
+}
+
+// TestSecondaryXCallerProjectSpoofDoesNotSuppress: a beta-bound token naming alpha via X-Caller-Project
+// is refused as an owner, so the alpha primary keeps receiving alpha's comment.
+func TestSecondaryXCallerProjectSpoofDoesNotSuppress(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events?ticket="+tid+"&grace=0s", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer tok-beta")
+	req.Header.Set("X-Caller-Project", "alpha")
+	sec, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sec.Body.Close() }()
+	if !primaryDelivers(t, ts, admin, "/v1/events?for=alpha", tid) {
+		t.Fatal("X-Caller-Project spoof by beta suppressed the alpha primary")
+	}
+}
+
+// TestSecondaryOrdinaryBubbleUpTargetsOwner: a disconnect with an un-acked comment bubbles one
+// unpersisted attention.pending (Seq 0, for_project=alpha, no comment body) to the alpha --for stream
+// only; the beta stream receives nothing for that ticket.
+func TestSecondaryOrdinaryBubbleUpTargetsOwner(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := ts.Client()
+	alphaPrimary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=alpha", admin)
+	defer func() { _ = alphaPrimary.Body.Close() }()
+	betaPrimary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=beta", admin)
+	defer func() { _ = betaPrimary.Body.Close() }()
+	secCtx, secCancel := context.WithCancel(context.Background())
+	sec := openWatch(t, client, secCtx, ts.URL+"/v1/events?ticket="+tid+"&owner=alpha&grace=0s", "tok-alpha")
+	time.Sleep(150 * time.Millisecond)
+	watchPostComment(t, ts, admin, tid, "needs-ack")
+	secCancel()
+	_ = sec.Body.Close()
+	alphaLines := collectData(alphaPrimary.Body, 800*time.Millisecond)
+	betaLines := collectData(betaPrimary.Body, 0)
+	found := 0
+	for _, line := range alphaLines {
+		f, ok := watchFrame(line)
+		if !ok || f["type"] != hub.AttentionPendingEventType || f["ticket_id"] != tid {
+			continue
+		}
+		found++
+		if seq, _ := f["seq"].(float64); seq != 0 {
+			t.Fatalf("attention.pending carried seq=%v, want 0 (unpersisted)", seq)
+		}
+		if p, _ := f["payload"].(map[string]any); p["for_project"] != "alpha" {
+			t.Fatalf("attention.pending for_project=%v, want alpha", p["for_project"])
+		}
+		if strings.Contains(line, "needs-ack") {
+			t.Fatalf("attention.pending leaked the comment body: %s", line)
+		}
+	}
+	if found != 1 {
+		t.Fatalf("alpha primary got %d attention.pending for %s, want 1; lines=%v", found, tid, alphaLines)
+	}
+	for _, line := range betaLines {
+		if strings.Contains(line, tid) {
+			t.Fatalf("beta --for stream received alpha ticket event: %s", line)
+		}
+	}
+}
+
+// TestSecondaryProjectedSuppressesAndAdvances: an audience-view caller bound to alpha opens a
+// secondary on t1 (owner inferred from its bound project). On a projected primary, the t1 comment is
+// withheld live, a later alpha event on t2 still arrives with its projected sequence, and a replay
+// from the start still carries the held t1 comment (suppression is live-only).
+func TestSecondaryProjectedSuppressesAndAdvances(t *testing.T) {
+	ts, h := newMixedRoleServer(t)
+	t1, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "secondary", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	t2, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "other", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := ts.Client()
+	primary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=alpha", projectedMixedTok)
+	defer func() { _ = primary.Body.Close() }()
+	sec := openWatch(t, client, ctx, ts.URL+"/v1/events?ticket="+t1.ID+"&grace=0s", projectedMixedTok)
+	defer func() { _ = sec.Body.Close() }()
+	time.Sleep(150 * time.Millisecond)
+	watchPostComment(t, ts, provAdminTok, t1.ID, "held-t1")
+	watchPostComment(t, ts, provAdminTok, t2.ID, "open-t2")
+	var liveT2Seq float64
+	for _, line := range collectData(primary.Body, 800*time.Millisecond) {
+		f, ok := watchFrame(line)
+		if !ok {
+			continue
+		}
+		if frameIs(f, t1.ID, "comment.created") {
+			t.Fatalf("projected primary received suppressed t1 comment: %s", line)
+		}
+		if frameIs(f, t2.ID, "comment.created") {
+			liveT2Seq, _ = f["seq"].(float64)
+		}
+	}
+	if liveT2Seq == 0 {
+		t.Fatal("projected primary did not receive the t2 comment after suppression")
+	}
+	// Replay parity: a cursor-less-start replay of the same projected stream includes the held t1 comment.
+	rctx, rcancel := context.WithCancel(context.Background())
+	defer rcancel()
+	replay := openWatch(t, client, rctx, ts.URL+"/v1/events?for=alpha&since=0", projectedMixedTok)
+	defer func() { _ = replay.Body.Close() }()
+	sawHeld := false
+	for _, line := range collectData(replay.Body, 800*time.Millisecond) {
+		if f, ok := watchFrame(line); ok && frameIs(f, t1.ID, "comment.created") {
+			sawHeld = true
+		}
+	}
+	if !sawHeld {
+		t.Fatal("projected replay dropped the held t1 comment; suppression must be live-only")
+	}
+}
+
+// TestSecondaryProjectedDisconnectBubblesAttentionPending: after an audience-view secondary closes
+// with an un-acked reply on t1, the projected alpha primary receives one unpersisted attention.pending
+// with Seq 0, for_project=alpha, and no comment body.
+func TestSecondaryProjectedDisconnectBubblesAttentionPending(t *testing.T) {
+	ts, h := newMixedRoleServer(t)
+	t1, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "secondary", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := ts.Client()
+	primary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=alpha", projectedMixedTok)
+	defer func() { _ = primary.Body.Close() }()
+	secCtx, secCancel := context.WithCancel(context.Background())
+	sec := openWatch(t, client, secCtx, ts.URL+"/v1/events?ticket="+t1.ID+"&grace=0s", projectedMixedTok)
+	time.Sleep(150 * time.Millisecond)
+	watchPostComment(t, ts, provAdminTok, t1.ID, "needs-ack")
+	secCancel()
+	_ = sec.Body.Close()
+	found := 0
+	for _, line := range collectData(primary.Body, 800*time.Millisecond) {
+		f, ok := watchFrame(line)
+		if !ok || f["type"] != hub.AttentionPendingEventType || f["ticket_id"] != t1.ID {
+			continue
+		}
+		found++
+		if seq, _ := f["seq"].(float64); seq != 0 {
+			t.Fatalf("projected attention.pending carried seq=%v, want 0", seq)
+		}
+		if p, _ := f["payload"].(map[string]any); p["for_project"] != "alpha" {
+			t.Fatalf("projected attention.pending for_project=%v, want alpha", p["for_project"])
+		}
+		if strings.Contains(line, "needs-ack") {
+			t.Fatalf("projected attention.pending leaked the comment body: %s", line)
+		}
+	}
+	if found != 1 {
+		t.Fatalf("projected alpha primary got %d attention.pending for %s, want 1", found, t1.ID)
+	}
+}
+
+// watchSSEFrame is one SSE event block: its id line (empty when absent) and its data line.
+type watchSSEFrame struct{ id, data string }
+
+// frameIsPending reports whether a collected frame is an attention.pending event on ticket tid.
+func frameIsPending(f watchSSEFrame, tid string) bool {
+	m, ok := watchFrame(f.data)
+	return ok && frameIs(m, tid, hub.AttentionPendingEventType)
+}
+
+// frameHasTicket reports whether a collected frame's payload names ticket tid.
+func frameHasTicket(f watchSSEFrame, tid string) bool {
+	m, ok := watchFrame(f.data)
+	return ok && m["ticket_id"] == tid
+}
+
+// watchCollector reads SSE frames continuously from its body until the body closes.
+type watchCollector struct {
+	mu     sync.Mutex
+	frames []watchSSEFrame
+	notify chan struct{}
+}
+
+// startWatchCollector begins reading body in the background; frames are visible as they arrive.
+func startWatchCollector(body io.Reader) *watchCollector {
+	c := &watchCollector{notify: make(chan struct{}, 1)}
+	go func() {
+		sc := bufio.NewScanner(body)
+		var cur watchSSEFrame
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case strings.HasPrefix(line, "id:"):
+				cur.id = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+			case strings.HasPrefix(line, "data:"):
+				cur.data = line
+			case line == "":
+				if cur.data != "" {
+					c.mu.Lock()
+					c.frames = append(c.frames, cur)
+					c.mu.Unlock()
+					select {
+					case c.notify <- struct{}{}:
+					default:
+					}
+				}
+				cur = watchSSEFrame{}
+			}
+		}
+	}()
+	return c
+}
+
+// snapshot returns the frames read so far.
+func (c *watchCollector) snapshot() []watchSSEFrame {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]watchSSEFrame(nil), c.frames...)
+}
+
+// waitFor blocks until a frame satisfying pred has been read or timeout elapses.
+func (c *watchCollector) waitFor(pred func(watchSSEFrame) bool, timeout time.Duration) bool {
+	deadline := time.After(timeout)
+	for {
+		for _, f := range c.snapshot() {
+			if pred(f) {
+				return true
+			}
+		}
+		select {
+		case <-c.notify:
+		case <-deadline:
+			return false
+		}
+	}
+}
+
+// collectWatchFrames reads SSE event blocks from body for d, keeping each block's id line.
+func collectWatchFrames(body io.Reader, d time.Duration) []watchSSEFrame {
+	var mu sync.Mutex
+	var out []watchSSEFrame
+	go func() {
+		sc := bufio.NewScanner(body)
+		var cur watchSSEFrame
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case strings.HasPrefix(line, "id:"):
+				cur.id = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+			case strings.HasPrefix(line, "data:"):
+				cur.data = line
+			case line == "":
+				if cur.data != "" {
+					mu.Lock()
+					out = append(out, cur)
+					mu.Unlock()
+				}
+				cur = watchSSEFrame{}
+			}
+		}
+	}()
+	time.Sleep(d)
+	mu.Lock()
+	defer mu.Unlock()
+	return append([]watchSSEFrame(nil), out...)
+}
+
+// TestProjectedCursorParityAcrossSecondaryWatch: a held (suppressed live) t1 comment still takes a
+// projected sequence. The live t2 frame's id matches its replayed sequence, the held t1 comment sits
+// immediately before it in replay, and a reconnect from that cursor continues with no gap.
+func TestProjectedCursorParityAcrossSecondaryWatch(t *testing.T) {
+	ts, h := newMixedRoleServer(t)
+	t1, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "secondary", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	t2, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "other", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := ts.Client()
+	primary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=alpha", projectedMixedTok)
+	live := startWatchCollector(primary.Body)
+	sec := openWatch(t, client, ctx, ts.URL+"/v1/events?ticket="+t1.ID+"&grace=0s", projectedMixedTok)
+	defer func() { _ = sec.Body.Close() }()
+	time.Sleep(150 * time.Millisecond)
+	watchPostComment(t, ts, provAdminTok, t1.ID, "held-1")
+	watchPostComment(t, ts, provAdminTok, t2.ID, "A")
+	if !live.waitFor(func(f watchSSEFrame) bool {
+		m, ok := watchFrame(f.data)
+		return ok && frameIs(m, t2.ID, "comment.created")
+	}, 5*time.Second) {
+		_ = primary.Body.Close()
+		t.Fatal("projected primary got no live id for t2")
+	}
+	var cursorA string
+	for _, f := range live.snapshot() {
+		m, ok := watchFrame(f.data)
+		if !ok {
+			continue
+		}
+		if frameIs(m, t1.ID, "comment.created") {
+			t.Fatalf("projected primary received suppressed t1 comment live: %s", f.data)
+		}
+		if frameIs(m, t2.ID, "comment.created") {
+			cursorA = f.id
+		}
+	}
+	_ = primary.Body.Close()
+	if cursorA == "" {
+		t.Fatal("projected primary got no live id for t2")
+	}
+	seqA := cursorSeq(t, cursorA)
+	watchPostComment(t, ts, provAdminTok, t1.ID, "held-2")
+	watchPostComment(t, ts, provAdminTok, t2.ID, "B")
+	// Reconnect from the live cursor of A: replay carries held-2 and B with consecutive sequences.
+	rctx, rcancel := context.WithCancel(context.Background())
+	defer rcancel()
+	replay := openWatch(t, client, rctx, ts.URL+"/v1/events?for=alpha&since="+cursorA, projectedMixedTok)
+	defer func() { _ = replay.Body.Close() }()
+	var seqs []float64
+	for _, f := range collectWatchFrames(replay.Body, 800*time.Millisecond) {
+		m, ok := watchFrame(f.data)
+		if !ok {
+			continue
+		}
+		s, _ := m["seq"].(float64)
+		seqs = append(seqs, s)
+		if frameIs(m, t1.ID, "comment.created") && s != float64(seqA+1) {
+			t.Fatalf("held-2 replayed at seq %v, want %d", s, seqA+1)
+		}
+		if frameIs(m, t2.ID, "comment.created") && s != float64(seqA+2) {
+			t.Fatalf("B replayed at seq %v, want %d (gap after live cursor)", s, seqA+2)
+		}
+	}
+	if len(seqs) != 2 {
+		t.Fatalf("reconnect from %s replayed seqs %v, want exactly held-2 and B", cursorA, seqs)
+	}
+	// Replay from the start: held-1 sits right before A, so the live sequence of A is counted.
+	fromStart := openWatch(t, client, rctx, ts.URL+"/v1/events?for=alpha&since=0", projectedMixedTok)
+	defer func() { _ = fromStart.Body.Close() }()
+	sawHeld1 := false
+	for _, f := range collectWatchFrames(fromStart.Body, 800*time.Millisecond) {
+		m, ok := watchFrame(f.data)
+		if s, _ := m["seq"].(float64); ok && frameIs(m, t1.ID, "comment.created") && s == float64(seqA-1) {
+			sawHeld1 = true
+		}
+	}
+	if !sawHeld1 {
+		t.Fatal("replay from start dropped held-1")
+	}
+}
+
+// cursorSeq returns the sequence part of an "<epoch>:<seq>" cursor.
+func cursorSeq(t *testing.T, cursor string) int64 {
+	t.Helper()
+	i := strings.LastIndex(cursor, ":")
+	if i < 0 {
+		t.Fatalf("malformed cursor %q", cursor)
+	}
+	var n int64
+	if _, err := fmt.Sscanf(cursor[i+1:], "%d", &n); err != nil {
+		t.Fatalf("cursor %q: %v", cursor, err)
+	}
+	return n
+}
+
+// TestProjectedBubbleUpOmitsCursorAndIsolatesProject: the projected attention.pending frame carries no
+// id line (it cannot advance the reconnect cursor), and a projected stream for another project
+// (for=beta) receives no alpha bubble-up. The beta stream is read continuously from before the
+// disconnect, and the assertion waits for a later beta-created ticket on that same stream so a leaked
+// bubble-up would have arrived before it.
+func TestProjectedBubbleUpOmitsCursorAndIsolatesProject(t *testing.T) {
+	ts, h := newMixedRoleServer(t)
+	t1, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Kind: "task", Title: "secondary", Actor: "project:alpha/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := ts.Client()
+	primary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=alpha", projectedMixedTok)
+	defer func() { _ = primary.Body.Close() }()
+	alpha := startWatchCollector(primary.Body)
+	// The alpha-bound mixed token is out of scope for for=beta, so the beta observer uses the admin
+	// token: a live stream that really receives beta events and is therefore a meaningful negative check.
+	betaPrimary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=beta", provAdminTok)
+	defer func() { _ = betaPrimary.Body.Close() }()
+	beta := startWatchCollector(betaPrimary.Body)
+	secCtx, secCancel := context.WithCancel(context.Background())
+	sec := openWatch(t, client, secCtx, ts.URL+"/v1/events?ticket="+t1.ID+"&grace=0s", projectedMixedTok)
+	time.Sleep(150 * time.Millisecond)
+	watchPostComment(t, ts, provAdminTok, t1.ID, "needs-ack")
+	secCancel()
+	_ = sec.Body.Close()
+	if !alpha.waitFor(func(f watchSSEFrame) bool { return frameIsPending(f, t1.ID) }, 5*time.Second) {
+		t.Fatalf("alpha projected primary never received attention.pending for %s", t1.ID)
+	}
+	found := 0
+	for _, f := range alpha.snapshot() {
+		if !frameIsPending(f, t1.ID) {
+			continue
+		}
+		found++
+		if f.id != "" {
+			t.Fatalf("attention.pending frame carried id %q; bubble-up must not advance the cursor", f.id)
+		}
+	}
+	if found != 1 {
+		t.Fatalf("alpha projected primary got %d attention.pending, want 1", found)
+	}
+	sentinel, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "beta", Kind: "task", Title: "sentinel", Actor: "project:beta/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket sentinel: %v", err)
+	}
+	watchPostComment(t, ts, provAdminTok, sentinel.ID, "sentinel")
+	if !beta.waitFor(func(f watchSSEFrame) bool { return frameHasTicket(f, sentinel.ID) }, 5*time.Second) {
+		t.Fatalf("beta stream never delivered sentinel %s; isolation result is not established", sentinel.ID)
+	}
+	for _, f := range beta.snapshot() {
+		if frameHasTicket(f, t1.ID) {
+			t.Fatalf("projected beta stream received alpha ticket frame: %s", f.data)
+		}
 	}
 }

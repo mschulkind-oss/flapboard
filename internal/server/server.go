@@ -2554,16 +2554,20 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return
 	}
-	// A ticket-scoped stream owned by a project (owner= or X-Caller-Project) is a secondary watcher:
-	// it suppresses that project's --for stream for the ticket until it closes (ticket_watch.go).
-	// Registration precedes the projected branch so audience-view streams register too.
-	if owner := ticketWatchOwner(r); owner != "" && len(ef.Tickets) > 0 && len(ef.ForProjects) == 0 {
-		grace, err := ticketWatchGrace(r)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_grace", err.Error())
-			return
+	// A ticket-scoped stream owned by a project is a secondary watcher: it suppresses that project's
+	// --for stream for its readable tickets until it closes (ticket_watch.go). Registration precedes the
+	// projected branch so audience-view streams register too. grace= is validated on every stream.
+	grace, err := ticketWatchGrace(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_grace", err.Error())
+		return
+	}
+	if len(ef.Tickets) > 0 && len(ef.ForProjects) == 0 {
+		if owner, ok := s.ticketWatchOwner(r, p, bound); ok {
+			registered, canonical := s.watchableTickets(gate, owner, ef.Tickets)
+			ef.Tickets = canonical
+			defer s.hub.OpenTicketWatch(owner, registered, grace)()
 		}
-		defer s.hub.OpenTicketWatch(owner, ef.Tickets, grace)()
 	}
 	if gate.anyAudienceView() {
 		s.streamProjectedEvents(w, r, flusher, p, bound, ef, requestedTypes, sinceEpoch, sinceSeq, hasSince)
@@ -2683,14 +2687,71 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// ticketWatchOwner returns the owning project slug of a secondary ticket-scoped watch: the owner
-// query parameter, else the X-Caller-Project header. Empty when neither names a project.
-func ticketWatchOwner(r *http.Request) string {
-	owner := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("owner")))
-	if owner == "" {
-		owner = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Caller-Project")))
+// ticketWatchOwner resolves the owning project of a ticket-scoped watch (a secondary). An explicit
+// owner= or X-Caller-Project must be authorized by the request's scope and bindings, otherwise it is
+// refused outright so a spoofed owner never suppresses another project's stream. Without one, the
+// owner is inferred from the trusted scope, the single bound project, or the caller's project actor.
+// ok is false for a non-project or ambiguous identity, which then keeps plain read-only ticket watch.
+func (s *Server) ticketWatchOwner(r *http.Request, p policy.Principal, bound []string) (string, bool) {
+	scope := s.scopeProject(r)
+	actor := model.CanonicalProject(p.ID)
+	explicit := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("owner")))
+	if explicit == "" {
+		explicit = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Caller-Project")))
 	}
-	return owner
+	if explicit != "" {
+		// An explicit owner is a claim, so it must be authorized by the request itself: the trusted
+		// scope, a bound project, or (only for an unbound identity) the principal's own project.
+		switch {
+		case scope != "":
+			if explicit != scope {
+				return "", false
+			}
+		case len(bound) > 0:
+			if !slices.Contains(bound, explicit) {
+				return "", false
+			}
+		default:
+			// An unrestricted token (no scope and no bound projects) is not limited to a project by its
+			// bindings, so the claim is authorized here; watchableTickets still requires the ticket to be
+			// the owner's and readable.
+		}
+		return explicit, true
+	}
+	if scope != "" {
+		return scope, true
+	}
+	if len(bound) == 1 {
+		return bound[0], true
+	}
+	// Ambiguous or non-project identities are not secondaries. The X-Actor header is informational
+	// on ordinary token requests, so only the authenticated principal identifies a project.
+	if actor == "" || (len(bound) > 0 && !slices.Contains(bound, actor)) {
+		return "", false
+	}
+	return actor, true
+}
+
+// watchableTickets canonicalizes each ticket filter through the index (aliases resolve to the current
+// canonical ID) and returns the subset that owner may register: a ticket of owner's own project that
+// the read gate admits. The second result is the filter with resolvable entries canonicalized; any
+// entry that does not resolve is kept verbatim so it still matches nothing.
+func (s *Server) watchableTickets(g *readGate, owner string, raws []string) (registered, filter []string) {
+	for _, raw := range raws {
+		t, _, err := s.hub.GetTicket(strings.TrimSpace(raw), "")
+		if err != nil {
+			filter = append(filter, raw)
+			continue
+		}
+		filter = append(filter, t.ID)
+		if t.Project != owner || !g.idReadable(t.ID) || !g.allowsTicket(t) {
+			continue
+		}
+		if !slices.Contains(registered, t.ID) {
+			registered = append(registered, t.ID)
+		}
+	}
+	return registered, filter
 }
 
 // ticketWatchGrace parses the optional grace= duration of a ticket-scoped watch. Absent means the
@@ -4905,6 +4966,11 @@ func writeSSEEventMore(w http.ResponseWriter, ev model.Event, more bool) {
 	data, _ := json.Marshal(ev)
 	if more && len(data) > 1 && data[len(data)-1] == '}' {
 		data = append(data[:len(data)-1], []byte(`,"batch_more":true}`)...)
+	}
+	if ev.Type == hub.AttentionPendingEventType && ev.Seq == 0 {
+		// An unpersisted bubble-up has no global cursor: omit the id line so it cannot advance a reconnect cursor.
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, data)
+		return
 	}
 	_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.Cursor(), ev.Type, data)
 }
