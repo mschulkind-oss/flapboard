@@ -242,8 +242,10 @@ func TestSecondaryAllEventsBypassesSuppression(t *testing.T) {
 			t.Fatalf("all_events=%s primary did not receive the comment", v)
 		}
 	}
-	if primaryDelivers(t, ts, admin, "/v1/events?for=alpha&all_events=maybe", tid, sec) {
-		t.Fatal("unknown all_events value bypassed suppression")
+	for _, v := range []string{"false", "maybe"} {
+		if primaryDelivers(t, ts, admin, "/v1/events?for=alpha&all_events="+v, tid, sec) {
+			t.Fatalf("all_events=%s bypassed suppression", v)
+		}
 	}
 }
 
@@ -391,6 +393,36 @@ func TestLegacyAmbiguousMultiProjectTokenDoesNotInfer(t *testing.T) {
 	tid := watchTicket(t, ts, admin, "alpha")
 	if !secondaryWithHeadersDelivers(t, ts, admin, tid, "tok-multi", nil) {
 		t.Fatal("ambiguous multi-project token inferred an owner and suppressed the alpha primary")
+	}
+}
+
+// TestLegacyTrustedActorInfers: under TrustActorHeader an unbound token's ticket-only secondary with a
+// trusted project X-Actor (and no X-Scope-Project) infers alpha, so the alpha primary is suppressed.
+func TestLegacyTrustedActorInfers(t *testing.T) {
+	ts, _, admin := watchServerWith(t, true)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if secondaryWithHeadersDelivers(t, ts, admin, tid, admin, map[string]string{"X-Actor": "project:alpha/agent"}) {
+		t.Fatal("trusted project actor did not infer the owner and suppress the alpha primary")
+	}
+}
+
+// TestLegacyMultiProjectActorInfers: a multi-project bound token's ticket-only secondary with a validated
+// project X-Actor in its bound set (and no X-Scope-Project) infers alpha, so the alpha primary is suppressed.
+func TestLegacyMultiProjectActorInfers(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if secondaryWithHeadersDelivers(t, ts, admin, tid, "tok-multi", map[string]string{"X-Actor": "project:alpha/agent"}) {
+		t.Fatal("validated multi-project actor did not infer the owner and suppress the alpha primary")
+	}
+}
+
+// TestLegacyTrustedNonProjectActorDoesNotInfer: a trusted non-project X-Actor (human:matt) on an unbound
+// token names no owning project, so the alpha primary still receives the comment.
+func TestLegacyTrustedNonProjectActorDoesNotInfer(t *testing.T) {
+	ts, _, admin := watchServerWith(t, true)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if !secondaryWithHeadersDelivers(t, ts, admin, tid, admin, map[string]string{"X-Actor": "human:matt"}) {
+		t.Fatal("trusted non-project actor registered a secondary and suppressed the alpha primary")
 	}
 }
 

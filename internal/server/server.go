@@ -2696,7 +2696,6 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 // ok is false for a non-project or ambiguous identity, which then keeps plain read-only ticket watch.
 func (s *Server) ticketWatchOwner(r *http.Request, p policy.Principal, bound []string) (string, bool) {
 	scope := s.scopeProject(r)
-	actor := model.CanonicalProject(p.ID)
 	explicit := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("owner")))
 	if explicit == "" {
 		explicit = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Caller-Project")))
@@ -2723,16 +2722,34 @@ func (s *Server) ticketWatchOwner(r *http.Request, p policy.Principal, bound []s
 	if scope != "" {
 		return scope, true
 	}
+	if scope != "" {
+		return scope, true
+	}
 	if len(bound) == 1 {
 		return bound[0], true
 	}
 	// Ambiguous or non-project identities are not secondaries. A multi-project token has no single
-	// owner (its principal ID is only its first project), and the X-Actor header is informational on
-	// ordinary token requests, so only an unbound authenticated principal identifies a project.
-	if actor == "" || len(bound) > 0 {
+	// owner (its principal ID is only its first project), so only a validated X-Actor naming one of its
+	// bound projects identifies the owner. On an unbound request the X-Actor is trusted only under
+	// TrustActorHeader; otherwise only the unbound principal's own project identifies one.
+	if len(bound) > 1 {
+		if a := model.CanonicalProject(r.Header.Get("X-Actor")); a != "" && slices.Contains(bound, a) {
+			return a, true
+		}
 		return "", false
 	}
-	return actor, true
+	if len(bound) > 0 {
+		return "", false
+	}
+	if s.opts.TrustActorHeader {
+		if a := model.CanonicalProject(r.Header.Get("X-Actor")); a != "" {
+			return a, true
+		}
+	}
+	if actor := model.CanonicalProject(p.ID); actor != "" {
+		return actor, true
+	}
+	return "", false
 }
 
 // watchableTickets canonicalizes each ticket filter through the index (aliases resolve to the current
