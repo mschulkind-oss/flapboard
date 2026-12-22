@@ -68,7 +68,7 @@ func (h *Hub) ruleSubscriberEligible(t model.Ticket, p string) bool {
 	if model.NormalizeVisibility(vis) != model.VisibilityPrivate {
 		return true
 	}
-	if p == model.CanonicalProject(t.Project) || p == model.CanonicalProject(t.Reporter) {
+	if p == t.Project || p == model.CanonicalProject(t.Reporter) {
 		return true
 	}
 	for _, w := range t.Watchers {

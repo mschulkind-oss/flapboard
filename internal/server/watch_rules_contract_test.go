@@ -5,11 +5,17 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
+	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/policy"
 )
 
 // watchFrames opens an SSE events stream for dur with extra headers and returns its data frames.
@@ -118,6 +124,68 @@ func TestAllEventsTrustedProxyCannotReadOtherProject(t *testing.T) {
 	ctrl := map[string]string{"X-Actor": "human:matt", "X-Scope-Project": "proj-b"}
 	if got := framesMentioning(watchFrames(t, client, ts.URL+"/v1/events?since=0&all_events=true", tok, ctrl, 500*time.Millisecond), tid, "ticket.created"); got != 1 {
 		t.Fatalf("proj-b scoped control saw %d ticket.created frames, want 1", got)
+	}
+}
+
+func TestAllEventsKeepsAuthenticationAndTicketReadGate(t *testing.T) {
+	ts, _, h := newPolicyTestServer(t, false)
+	h.Config().Policy.Rules = append(h.Config().Policy.Rules, model.PolicyRule{
+		ID: "hide-alpha-questions", Principals: []string{"project:alpha"}, Actions: []string{policy.ActionTicketRead},
+		Projects: []string{"alpha"}, Kinds: []string{"question"}, Effect: "forbid",
+	})
+	create := func(kind string) string {
+		t.Helper()
+		ticket, _, err := h.CreateTicket(hub.CreateTicketInput{Project: "alpha", Title: kind, Kind: kind, Actor: "human:test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.UpdateTicket(ticket.ID, hub.UpdateTicketInput{Priority: new("high"), Actor: "human:test"}); err != nil {
+			t.Fatal(err)
+		}
+		return ticket.ID
+	}
+	hidden, visible := create("question"), create("task")
+	path := ts.URL + "/v1/events?for=alpha&since=0&all_events=true"
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated all-events status = %d", resp.StatusCode)
+	}
+	frames := openEventStream(t, ts, "tok-alpha", "for=alpha&since=0&all_events=true")
+	got := collectUntil(t, frames, `"type":"ticket.updated"`)
+	if anyContains(got, hidden) || !anyContains(got, visible) {
+		t.Fatalf("all-events must only expose readable updates: %v", got)
+	}
+}
+
+func TestActionableWatchSanitizesDutyProjects(t *testing.T) {
+	srv, _, own, _, _ := newSanitizeFixture(t)
+	gate := srv.newWebReadGateForRequest(bearerReq("tok-alpha"))
+	for name, list := range map[string]any{
+		"live": []string{"alpha", "beta"}, "replay": []any{"alpha", "beta"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ev := model.Event{Type: "ticket.status_changed", Project: "alpha", TicketID: own,
+				Payload: map[string]any{index.DutyProjectsKey: list}}
+			out := gate.sanitizeEvent(ev)
+			got, err := json.Marshal(out.Payload[index.DutyProjectsKey])
+			if err != nil || string(got) != `["alpha"]` {
+				t.Fatalf("visible duty projects: %s (%v)", got, err)
+			}
+			original, err := json.Marshal(ev.Payload[index.DutyProjectsKey])
+			if err != nil || string(original) != `["alpha","beta"]` {
+				t.Fatalf("sanitization changed routing snapshot: %s (%v)", original, err)
+			}
+		})
 	}
 }
 

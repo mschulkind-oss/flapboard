@@ -3,24 +3,25 @@
 package cli
 
 import (
-	"fmt"
-	"path/filepath"
-
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/server"
 	"github.com/mschulkind-oss/flapboard/internal/store"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
-	"reflect"
-	"strings"
-	"sync"
-	"testing"
 )
 
 // actionableSSEServer serves the given SSE event frames on every /v1/events request and records
@@ -336,8 +337,8 @@ func TestUpdateWatchOnRejectsConflictAndInvalid(t *testing.T) {
 }
 
 // setupWatchE2EHub starts a real hub with the adopted projects alpha, beta, and gamma, and returns the
-// base URL, the bearer token, and a runner for CLI commands against it.
-func setupWatchE2EHub(t *testing.T) (string, string, func(args ...string) (int, string, string)) {
+// bearer token, store path, command runner, and a restart/reindex function returning the new URL.
+func setupWatchE2EHub(t *testing.T) (string, string, func(...string) (int, string, string), func() string) {
 	t.Helper()
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.yaml")
@@ -357,21 +358,31 @@ func setupWatchE2EHub(t *testing.T) (string, string, func(args ...string) (int, 
 	if err != nil {
 		t.Fatalf("NewMarkdownStore: %v", err)
 	}
-	idx, err := index.Open(cfg.DBPath)
-	if err != nil {
-		t.Fatalf("index.Open: %v", err)
+	start := func() (*httptest.Server, func()) {
+		idx, err := index.Open(cfg.DBPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := hub.New(cfg, st, idx)
+		if err != nil {
+			_ = idx.Close()
+			t.Fatal(err)
+		}
+		srv, err := server.New(h, server.Options{})
+		if err != nil {
+			_ = h.Close()
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(srv.Handler())
+		return ts, func() {
+			ts.Close()
+			if err := h.Close(); err != nil {
+				t.Error(err)
+			}
+		}
 	}
-	h, err := hub.New(cfg, st, idx)
-	if err != nil {
-		t.Fatalf("hub.New: %v", err)
-	}
-	t.Cleanup(func() { _ = h.Close() })
-	srv, err := server.New(h, server.Options{})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
+	ts, stop := start()
+	t.Cleanup(func() { stop() })
 	token := tokens[0]
 	runCLI := func(args ...string) (int, string, string) {
 		var o, e bytes.Buffer
@@ -382,12 +393,26 @@ func setupWatchE2EHub(t *testing.T) (string, string, func(args ...string) (int, 
 	for _, cmd := range [][]string{
 		{"adopt", "alpha", "--as", "project:alpha/agent"},
 		{"adopt", "beta", "--as", "project:beta/agent"},
+		{"adopt", "gamma", "--as", "project:gamma/agent"},
 	} {
 		if rc, _, e := runCLI(cmd...); rc != 0 {
 			t.Fatalf("adopt %v failed: %s", cmd, e)
 		}
 	}
-	return ts.URL, token, runCLI
+	return token, cfg.StoreDir, runCLI, func() string {
+		stop()
+		stop = func() {}
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			if err := os.Remove(cfg.DBPath + suffix); err != nil && (suffix == "" || !os.IsNotExist(err)) {
+				t.Fatal(err)
+			}
+		}
+		ts, stop = start()
+		if rc, _, errOut := runCLI("reindex"); rc != 0 {
+			t.Fatalf("reindex: %s", errOut)
+		}
+		return ts.URL
+	}
 }
 
 // watchFirstWake runs `watch --for alpha --once --json --skip-pending` from cursor since and returns the
@@ -407,21 +432,26 @@ func watchFirstWake(t *testing.T, base, token, since string, extra ...string) ma
 	return m
 }
 
-// TestWatchOnOneTicketRuleIsolation drives the real hub: a ticket filed with --watch-on in_progress must
-// wake the duty watch on that state, while an unsubscribed ticket's identical transition, metadata, and
-// comment-free edits stay quiet, and terminal transitions still wake the filer by default.
+// TestWatchOnOneTicketRuleIsolation rebuilds the index from canonical Markdown and drives the real
+// CLI and SSE endpoint. Only the ticket with --watch-on wakes on in_progress; the filer of the
+// unsubscribed ticket still receives comments, requests for information, and terminal transitions.
 func TestWatchOnOneTicketRuleIsolation(t *testing.T) {
-	base, token, runCLI := setupWatchE2EHub(t)
-	rc, watched, e := runCLI("file", "--project", "alpha", "--kind", "bug", "--title", "Watched", "--watch-on", "in_progress", "--as", "project:alpha/agent", "--json")
+	token, dir, runCLI, rebuild := setupWatchE2EHub(t)
+	const ticketBody = "private-ticket-body-marker"
+	const commentBody = "private-comment-body-marker"
+	rc, watched, e := runCLI("file", "--project", "alpha", "--kind", "bug", "--title", "Watched", "--as", "project:gamma/agent", "--json")
 	if rc != 0 {
 		t.Fatalf("file watched: %s", e)
 	}
-	rc, plain, e := runCLI("file", "--project", "alpha", "--kind", "bug", "--title", "Plain", "--as", "project:alpha/agent", "--json")
+	rc, plain, e := runCLI("file", "--project", "beta", "--kind", "bug", "--title", "Plain", "--body", ticketBody, "--as", "project:alpha/agent", "--json")
 	if rc != 0 {
 		t.Fatalf("file plain: %s", e)
 	}
 	wID := ticketIDFromJSON(t, watched)
 	pID := ticketIDFromJSON(t, plain)
+	if rc, _, e := runCLI("update", wID, "--watch-on", "in_progress", "--as", "project:alpha/agent"); rc != 0 {
+		t.Fatalf("subscribe: %s", e)
+	}
 
 	_, showW, _ := runCLI("show", wID, "--json")
 	if !strings.Contains(showW, "watcher_rules") {
@@ -432,18 +462,58 @@ func TestWatchOnOneTicketRuleIsolation(t *testing.T) {
 		t.Fatalf("rule leaked to plain ticket %s: %s", pID, showP)
 	}
 
+	canonical := func(id string) string {
+		t.Helper()
+		paths, err := filepath.Glob(filepath.Join(dir, "*", id+"-*", "ticket.md"))
+		if err != nil || len(paths) != 1 {
+			t.Fatalf("canonical %s: %v (%v)", id, paths, err)
+		}
+		data, err := os.ReadFile(paths[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	before := canonical(wID)
+	if !strings.Contains(before, "watcher_rules:") || !strings.Contains(before, "- in_progress") {
+		t.Fatalf("rule missing from canonical ticket: %s", before)
+	}
+	plainBefore := canonical(pID)
+	for _, flag := range []string{"--watch-on", "--unwatch-on", "--unwatch-on", "--watch-on", "--watch-on"} {
+		prior := canonical(wID)
+		if rc, _, e := runCLI("update", wID, flag, "in_progress", "--as", "project:alpha/agent"); rc != 0 {
+			t.Fatalf("%s: %s", flag, e)
+		}
+		after := canonical(wID)
+		wantRule := flag == "--watch-on"
+		if strings.Contains(after, "watcher_rules:") != wantRule {
+			t.Fatalf("%s: unexpected canonical rule: %s", flag, after)
+		}
+		if strings.Contains(prior, "watcher_rules:") == wantRule && prior != after {
+			t.Fatalf("redundant %s rewrote canonical ticket", flag)
+		}
+	}
+	before = canonical(wID)
+	base := rebuild()
+	if canonical(wID) != before || canonical(pID) != plainBefore {
+		t.Fatal("rebuild or rule update changed unrelated canonical data")
+	}
+
 	// Metadata and the informational transition on the unsubscribed ticket stay quiet; the first wake
 	// must be the watched ticket's own in_progress transition, not the plain ticket's.
 	for _, args := range [][]string{
-		{"update", pID, "--priority", "high", "--as", "project:beta/agent"},
-		{"update", pID, "--status", "in_progress", "--as", "project:beta/agent"},
-		{"update", wID, "--status", "in_progress", "--as", "project:beta/agent"},
+		{"update", pID, "--priority", "high", "--as", "project:gamma/agent"},
+		{"update", pID, "--add-label", "quiet", "--as", "project:gamma/agent"},
+		{"update", pID, "--status", "triaged", "--as", "project:gamma/agent"},
+		{"update", pID, "--status", "in_progress", "--as", "project:gamma/agent"},
+		{"update", pID, "--status", "paused", "--as", "project:gamma/agent"},
+		{"update", wID, "--status", "in_progress", "--as", "project:gamma/agent"},
 	} {
 		if rc, _, e := runCLI(args...); rc != 0 {
 			t.Fatalf("%v: %s", args, e)
 		}
 	}
-	m := watchFirstWake(t, base, token, "0")
+	m := watchFirstWake(t, base, token, "0", "--for", "beta")
 	if m["ticket_id"] != wID || m["type"] != "ticket.status_changed" {
 		t.Fatalf("first wake = %v, want watched %s status_changed (plain %s must stay quiet)", m, wID, pID)
 	}
@@ -453,7 +523,7 @@ func TestWatchOnOneTicketRuleIsolation(t *testing.T) {
 	// so the first wake must be the comment, which every other actor's comment still delivers.
 	for _, args := range [][]string{
 		{"update", wID, "--priority", "high", "--as", "project:beta/agent"},
-		{"comment", pID, "--body", "hello", "--as", "project:beta/agent"},
+		{"comment", pID, "--body", commentBody, "--as", "project:beta/agent"},
 	} {
 		if rc, _, e := runCLI(args...); rc != 0 {
 			t.Fatalf("%v: %s", args, e)
@@ -463,9 +533,42 @@ func TestWatchOnOneTicketRuleIsolation(t *testing.T) {
 	if m["ticket_id"] != pID || m["type"] != "comment.created" {
 		t.Fatalf("after metadata edit, first wake = %v, want comment.created on %s", m, pID)
 	}
+	assertNoBodies := func(source string, event any) {
+		t.Helper()
+		raw, err := json.Marshal(event)
+		if err != nil || strings.Contains(string(raw), ticketBody) || strings.Contains(string(raw), commentBody) {
+			t.Fatalf("%s event should omit ticket and comment bodies: %s (%v)", source, raw, err)
+		}
+	}
+	assertNoBodies("SSE", m)
+	idx, err := index.Open(filepath.Join(filepath.Dir(dir), "flapboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	events, err := idx.EventsSince(0, index.EventFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundComment bool
+	for _, ev := range events {
+		assertNoBodies("SQLite", ev)
+		foundComment = foundComment || (ev.TicketID == pID && ev.Type == "comment.created")
+	}
+	if !foundComment {
+		t.Fatal("expected the comment in the indexed event log")
+	}
 	cur = cursorOf(m)
 
-	// A terminal transition on the plain ticket wakes the filer by default.
+	// A request for information and then a terminal transition wake the filer by default.
+	if rc, _, e := runCLI("update", pID, "--status", "needs_info", "--as", "project:beta/agent"); rc != 0 {
+		t.Fatalf("request information: %s", e)
+	}
+	m = watchFirstWake(t, base, token, cur)
+	if m["ticket_id"] != pID || m["type"] != "ticket.status_changed" || m["status"] != "needs_info" {
+		t.Fatalf("needs_info wake = %v, want %s needs_info", m, pID)
+	}
+	cur = cursorOf(m)
 	if rc, _, e := runCLI("update", pID, "--status", "resolved", "--as", "project:beta/agent"); rc != 0 {
 		t.Fatalf("resolve plain: %s", e)
 	}
@@ -474,17 +577,18 @@ func TestWatchOnOneTicketRuleIsolation(t *testing.T) {
 		t.Fatalf("terminal wake = %v, want %s resolved", m, pID)
 	}
 
-	// --all-events restores the informational transition that the default suppresses: replay from the
-	// start with the flag and the first event is the plain ticket's in_progress transition.
-	// The priority edit on the plain ticket is the first event in the log; --all-events restores it, and
-	// the next event restored from its cursor is the plain ticket's in_progress transition.
-	m = watchFirstWake(t, base, token, "0", "--all-events")
-	if m["ticket_id"] != pID || m["type"] != "ticket.updated" {
-		t.Fatalf("--all-events first wake = %v, want the plain ticket's metadata edit", m)
-	}
-	m = watchFirstWake(t, base, token, cursorOf(m), "--all-events")
-	if m["ticket_id"] != pID || m["type"] != "ticket.status_changed" || m["status"] != "in_progress" {
-		t.Fatalf("--all-events restored wake = %v, want %s in_progress", m, pID)
+	// Replay from before the priority and label edits. Each suppressed event must reappear in order.
+	cur = "0"
+	for i, want := range []struct{ kind, status string }{
+		{"ticket.updated", ""}, {"ticket.updated", ""},
+		{"ticket.status_changed", "triaged"}, {"ticket.status_changed", "in_progress"},
+		{"ticket.status_changed", "paused"},
+	} {
+		m = watchFirstWake(t, base, token, cur, "--all-events", "--for", "beta")
+		if m["ticket_id"] != pID || m["type"] != want.kind || (want.status != "" && m["status"] != want.status) {
+			t.Fatalf("--all-events wake %d = %v, want %s %s %s", i, m, pID, want.kind, want.status)
+		}
+		cur = cursorOf(m)
 	}
 }
 

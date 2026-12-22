@@ -13,6 +13,7 @@ import (
 
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/hub"
+	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 	"github.com/mschulkind-oss/flapboard/internal/policy"
 	"github.com/mschulkind-oss/flapboard/internal/store"
@@ -1360,6 +1361,7 @@ var eventPayloadRefs = map[string]refKind{
 	"blocker_display_id":    refTicket,
 	"depends_on":            refTicket,
 	"lifecycle_subscribers": refProject,
+	index.DutyProjectsKey:   refProject,
 	"targets":               refProject,
 	"from_project":          refProject,
 	"old_project":           refProject,

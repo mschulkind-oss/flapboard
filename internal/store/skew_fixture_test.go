@@ -367,7 +367,7 @@ func TestBridgeWriterPreservesFeatureFrontmatterAcrossSkew(t *testing.T) {
 	})
 
 	stop := skewHub(t, bin, dir, false)
-	defer stop()
+	defer func() { stop() }()
 	var shown map[string]any
 	if err := json.Unmarshal(skewOutput(t, bin, dir, "show", "OTHER-1", "--json"), &shown); err != nil {
 		t.Fatalf("show --json: %v", err)
@@ -387,5 +387,22 @@ func TestBridgeWriterPreservesFeatureFrontmatterAcrossSkew(t *testing.T) {
 		if strings.Contains(string(help), banned) {
 			t.Fatalf("bridge watch help mentions %q:\n%s", banned, help)
 		}
+	}
+
+	// The pre-bridge CLI is safe as a read-only client of a feature hub: it can display
+	// a ticket whose response now contains watcher_rules. Never run its daemon on this store.
+	feature := buildSkewBinary(t, "")
+	oldClient := buildSkewBinary(t, preBridgeReleaseRef)
+	stop()
+	stop = func() {}
+	stop = skewHub(t, feature, dir, false)
+	skewRun(t, feature, dir, "reindex")
+	fresh := skewOutput(t, feature, dir, "show", "OTHER-1", "--json")
+	if !bytes.Contains(fresh, []byte(`"watcher_rules"`)) {
+		t.Fatalf("feature hub did not expose rule: %s", fresh)
+	}
+	legacy := skewOutput(t, oldClient, dir, "show", "OTHER-1")
+	if !bytes.Contains(legacy, []byte("OTHER-1")) {
+		t.Fatalf("pre-bridge client did not display ticket: %s", legacy)
 	}
 }
