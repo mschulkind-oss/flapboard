@@ -3,7 +3,7 @@ import type { ReactElement } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import { RoadmapPage } from './RoadmapPage'
+import { ROADMAP_PICKER_INLINE_LIMIT, RoadmapPage } from './RoadmapPage'
 import { roadmapEmpty, roadmapPopulated } from './fixtures'
 import type { RoadmapView } from './uiTypes'
 
@@ -309,5 +309,67 @@ describe('RoadmapPage origin links', () => {
     // A plain anchor leaves the default navigation in place; a router Link calls preventDefault.
     const notPrevented = fireEvent.click(screen.getByRole('link', { name: 'from TILLR-7' }))
     expect(notPrevented).toBe(false)
+  })
+})
+
+describe('RoadmapPage project picker inline limit', () => {
+  const projectsOf = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({ Slug: `p${i}`, DisplayName: `Project ${i}` }))
+
+  it('keeps every project inline with no disclosure when there are 8 or fewer', () => {
+    const { container } = renderPage(
+      <RoadmapPage
+        view={{
+          ...roadmapPopulated,
+          Sidebar: {
+            AdoptedProjects: projectsOf(ROADMAP_PICKER_INLINE_LIMIT),
+            TopProjects: [],
+            OtherProjects: [],
+          },
+        }}
+      />,
+    )
+    const nav = screen.getByRole('navigation', { name: 'Roadmap projects' })
+    expect(container.querySelector('details')).toBeNull()
+    expect(within(nav).getAllByRole('link')).toHaveLength(ROADMAP_PICKER_INLINE_LIMIT + 1)
+  })
+
+  it('caps inline projects at 8 and folds the rest into a collapsed disclosure', () => {
+    const { container } = renderPage(
+      <RoadmapPage
+        view={{
+          ...roadmapPopulated,
+          ProjectSlug: 'p30',
+          Sections: [{ ...roadmapPopulated.Sections![0], Slug: 'p35' }],
+          Sidebar: { AdoptedProjects: [], TopProjects: [], OtherProjects: projectsOf(40) },
+        }}
+      />,
+    )
+    const nav = screen.getByRole('navigation', { name: 'Roadmap projects' })
+    const details = container.querySelector('details.roadmap-picker-more') as HTMLDetailsElement
+    expect(details).not.toBeNull()
+    expect(details.open).toBe(false)
+    const inline = Array.from(nav.children).filter(
+      (el) => el.tagName === 'A',
+    ) as HTMLAnchorElement[]
+    expect(inline).toHaveLength(ROADMAP_PICKER_INLINE_LIMIT + 1)
+    const inlineNames = inline.map((a) => a.textContent)
+    expect(inlineNames).toContain('All projects')
+    // Active scoped project and published-section project are prioritized inline.
+    expect(inlineNames).toContain('Project 30')
+    expect(inlineNames).toContain('Project 35')
+    expect(within(nav).getByRole('link', { name: 'Project 30' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
+    const summary = within(details).getByText('+32 more projects')
+    expect(summary.tagName).toBe('SUMMARY')
+    const overflow = within(details).getAllByRole('link')
+    expect(overflow).toHaveLength(32)
+    expect(overflow.some((a) => a.textContent === 'Project 36')).toBe(true)
+    expect(overflow[0]).toHaveAttribute(
+      'href',
+      expect.stringMatching(/^\/projects\/p\d+\/roadmap$/),
+    )
   })
 })

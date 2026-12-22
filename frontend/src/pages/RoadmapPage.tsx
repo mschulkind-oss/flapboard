@@ -248,8 +248,23 @@ function SectionCard({ section: base }: { section: RoadmapSectionView }) {
   )
 }
 
-/** ProjectPicker links each visible project to its own roadmap; the current project is marked. */
-function ProjectPicker({ current, sidebar }: { current: string; sidebar: RoadmapView['Sidebar'] }) {
+/** Max projects shown inline in the Roadmap ProjectPicker; the rest fold into a details disclosure. */
+export const ROADMAP_PICKER_INLINE_LIMIT = 8
+
+/**
+ * ProjectPicker links each visible project to its own roadmap; the current project is marked.
+ * At most ROADMAP_PICKER_INLINE_LIMIT projects render inline (active project, then projects with a
+ * published section, then the rest in sidebar order); any remainder sits in a collapsed disclosure.
+ */
+function ProjectPicker({
+  current,
+  sectionSlugs,
+  sidebar,
+}: {
+  current: string
+  sectionSlugs: Set<string>
+  sidebar: RoadmapView['Sidebar']
+}) {
   const seen = new Set<string>()
   const projects: RoadmapProjectNav[] = [
     ...(sidebar?.AdoptedProjects ?? []),
@@ -261,21 +276,38 @@ function ProjectPicker({ current, sidebar }: { current: string; sidebar: Roadmap
     return true
   })
   if (projects.length === 0) return null
+  const prioritized = [
+    ...projects.filter((p) => current !== '' && p.Slug === current),
+    ...projects.filter((p) => sectionSlugs.has(p.Slug) && p.Slug !== current),
+    ...projects.filter((p) => p.Slug !== current && !sectionSlugs.has(p.Slug)),
+  ].slice(0, ROADMAP_PICKER_INLINE_LIMIT)
+  const inlineSlugs = new Set(prioritized.map((p) => p.Slug))
+  const inlineProjects = projects.filter((p) => inlineSlugs.has(p.Slug))
+  const overflowProjects = projects.filter((p) => !inlineSlugs.has(p.Slug))
+  const projectLink = (p: RoadmapProjectNav) => (
+    <Link
+      key={p.Slug}
+      to={`/projects/${encodeURIComponent(p.Slug)}/roadmap`}
+      className="seg-btn"
+      aria-current={p.Slug === current ? 'page' : undefined}
+    >
+      {p.DisplayName || p.Slug}
+    </Link>
+  )
   return (
     <nav aria-label="Roadmap projects" className="seg-bar roadmap-picker">
       <Link to="/roadmap" className="seg-btn" aria-current={current === '' ? 'page' : undefined}>
         All projects
       </Link>
-      {projects.map((p) => (
-        <Link
-          key={p.Slug}
-          to={`/projects/${encodeURIComponent(p.Slug)}/roadmap`}
-          className="seg-btn"
-          aria-current={p.Slug === current ? 'page' : undefined}
-        >
-          {p.DisplayName || p.Slug}
-        </Link>
-      ))}
+      {inlineProjects.map(projectLink)}
+      {overflowProjects.length > 0 ? (
+        <details className="roadmap-picker-more">
+          <summary className="seg-btn roadmap-picker-summary">
+            {`+${overflowProjects.length} more projects`}
+          </summary>
+          <div className="roadmap-picker-overflow">{overflowProjects.map(projectLink)}</div>
+        </details>
+      ) : null}
     </nav>
   )
 }
@@ -287,9 +319,13 @@ function ProjectPicker({ current, sidebar }: { current: string; sidebar: Roadmap
 export function RoadmapPage({ view }: RoadmapPageProps) {
   const sections = view.Sections ?? []
   return (
-    <div className="ds-page" aria-label="Roadmap">
+    <div className="ds-page roadmap-page" aria-label="Roadmap">
       <h1>Roadmap{view.ProjectSlug ? ` · ${view.ProjectSlug}` : ''}</h1>
-      <ProjectPicker current={view.ProjectSlug ?? ''} sidebar={view.Sidebar} />
+      <ProjectPicker
+        current={view.ProjectSlug ?? ''}
+        sectionSlugs={new Set(sections.map((s) => s.Slug))}
+        sidebar={view.Sidebar}
+      />
       <p className="ds-cli-hint">
         Review roadmaps here; approve and publish them on the CLI:{' '}
         <CmdCopy command="flapboard roadmap-version verify" />{' '}

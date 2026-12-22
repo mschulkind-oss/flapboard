@@ -1,11 +1,38 @@
 /* RoadmapPage: publication strip, then adjacent Entries and Registered docs tables. */
+.roadmap-page h1 {
+  margin: 0 0 var(--s-2);
+}
+
+.roadmap-page .ds-cli-hint {
+  margin: 0 0 var(--s-2);
+}
+
+.roadmap-page section h2 {
+  margin: var(--s-2) 0 var(--s-1);
+}
+
+.roadmap-page .roadmap-tables h3 {
+  margin: 0 0 var(--s-1);
+}
+
 .roadmap-strip {
   display: grid;
   grid-template-columns: max-content 1fr;
-  gap: 4px 16px;
-  padding: 8px 12px;
+  gap: 2px 12px;
+  margin: 0 0 var(--s-2);
+  padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: 4px;
+}
+
+.roadmap-strip dt {
+  color: var(--text-secondary);
+}
+
+.roadmap-strip dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .roadmap-tables {
@@ -22,7 +49,39 @@
 }
 
 .roadmap-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  max-width: 100%;
+  box-sizing: border-box;
+  gap: var(--s-1);
   margin-bottom: var(--s-2);
+}
+
+.roadmap-picker-more {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  max-width: 100%;
+}
+
+.roadmap-picker-summary {
+  list-style: none;
+}
+
+.roadmap-picker-summary::-webkit-details-marker {
+  display: none;
+}
+
+.roadmap-picker-overflow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  padding-top: var(--s-1);
+  margin-top: var(--s-1);
+  border-top: 1px solid var(--border);
 }
 
 .roadmap-doc-viewer {

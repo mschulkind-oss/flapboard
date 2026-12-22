@@ -37,3 +37,21 @@ export const FullShellUnavailable: Story = {
   args: { view: { ...FLEET_ROADMAP_VIEW, SummariesUnavailable: true, Sections: null } },
   parameters: { fullShell: { sidebar: FLEET_SIDEBAR_UNAVAILABLE } },
 }
+
+/** More than ROADMAP_PICKER_INLINE_LIMIT fleet projects: the picker folds the remainder into a disclosure. */
+const FLEET_PICKER_PROJECTS = Array.from({ length: 12 }, (_, i) => ({
+  Slug: `fleet-${i + 1}`,
+  DisplayName: `Fleet ${i + 1}`,
+}))
+export const FleetProjectPicker: Story = {
+  args: {
+    view: {
+      ...FLEET_ROADMAP_VIEW,
+      Sidebar: {
+        AdoptedProjects: FLEET_ROADMAP_VIEW.Sidebar?.AdoptedProjects ?? [],
+        TopProjects: [],
+        OtherProjects: FLEET_PICKER_PROJECTS,
+      },
+    },
+  },
+}
