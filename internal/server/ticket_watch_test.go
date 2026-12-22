@@ -72,6 +72,13 @@ func TestTicketWatchGraceParsing(t *testing.T) {
 // adopts alpha and beta.
 func watchServer(t *testing.T) (*httptest.Server, *hub.Hub, string) {
 	t.Helper()
+	return watchServerWith(t, false)
+}
+
+// watchServerWith is watchServer with the trusted-proxy actor/scope header seam set by trust. It also
+// adds a multi-project token bound to alpha and beta, which has no single owner.
+func watchServerWith(t *testing.T, trust bool) (*httptest.Server, *hub.Hub, string) {
+	t.Helper()
 	dir := t.TempDir()
 	admin := "fb_test_secret_token"
 	cfg := &config.Config{
@@ -81,6 +88,7 @@ func watchServer(t *testing.T) (*httptest.Server, *hub.Hub, string) {
 			{Name: "test", Value: admin},
 			{Name: "alpha-agent", Value: "tok-alpha", Project: "alpha"},
 			{Name: "beta-agent", Value: "tok-beta", Project: "beta"},
+			{Name: "multi-agent", Value: "tok-multi", Projects: []string{"alpha", "beta"}},
 		},
 	}
 	st, err := store.NewMarkdownStore(cfg.StoreDir)
@@ -101,7 +109,7 @@ func watchServer(t *testing.T) (*httptest.Server, *hub.Hub, string) {
 			t.Fatalf("AdoptProject(%s): %v", slug, err)
 		}
 	}
-	srv, err := New(h, Options{HeartbeatInterval: 5 * time.Second, WebDist: spaFixture})
+	srv, err := New(h, Options{TrustActorHeader: trust, HeartbeatInterval: 5 * time.Second, WebDist: spaFixture})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -267,16 +275,122 @@ func TestSecondaryDisconnectBubblesUp(t *testing.T) {
 	}
 }
 
-// TestSecondaryUnboundOwnerAcceptedForUnrestrictedToken: the admin token is bound to no project and no
-// scope, so it is not limited to any project and its explicit owner=alpha claim is authorized. The
-// alpha primary is therefore suppressed for the readable alpha ticket, as for any bound alpha owner.
-// Spoofing by a bound token is refused in TestSecondarySpoofedOwnerDoesNotSuppress.
-func TestSecondaryUnboundOwnerAcceptedForUnrestrictedToken(t *testing.T) {
+// TestSecondaryUnboundOwnerRefusedForUnrestrictedToken: the admin token is bound to no project and no
+// scope, so no scope or binding authorizes its explicit owner=alpha claim. The claim is refused and the
+// secondary keeps plain read-only ticket watch, so the alpha primary still receives the alpha comment.
+func TestSecondaryUnboundOwnerRefusedForUnrestrictedToken(t *testing.T) {
 	ts, _, admin := watchServer(t)
 	tid := watchTicket(t, ts, admin, "alpha")
-	if primaryDelivers(t, ts, admin, "/v1/events?for=alpha", tid,
+	if !primaryDelivers(t, ts, admin, "/v1/events?for=alpha", tid,
 		watchStream{"/v1/events?ticket=" + tid + "&owner=alpha&grace=0s", admin}) {
-		t.Fatal("unrestricted admin owner=alpha did not suppress the alpha primary")
+		t.Fatal("unrestricted admin owner=alpha suppressed the alpha primary")
+	}
+}
+
+// TestSecondaryGraceValidatedOnCatalogFailure: with the catalog unreadable, a malformed or negative
+// grace= is still refused with 400 invalid_grace rather than opening a fail-closed SSE stream.
+func TestSecondaryGraceValidatedOnCatalogFailure(t *testing.T) {
+	ts, h, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	breakCatalogRoot(t, h)()
+	for _, q := range []string{
+		"/v1/events?ticket=" + tid + "&owner=alpha&grace=nope",
+		"/v1/events?ticket=" + tid + "&owner=alpha&grace=-1s",
+		"/v1/events?ticket=" + tid + "&grace=-1s",
+		"/v1/events?grace=nope",
+	} {
+		st, raw := doReq(t, ts.Client(), http.MethodGet, ts.URL+q, admin, "", "", nil)
+		if st != http.StatusBadRequest || !strings.Contains(string(raw), "invalid_grace") {
+			t.Fatalf("%s on catalog failure: status=%d body=%s, want 400 invalid_grace", q, st, raw)
+		}
+	}
+}
+
+// secondaryWithHeadersDelivers opens an alpha --for primary as the admin, then a ticket-only secondary
+// authenticated by secTok with extra request headers, posts a comment on tid, and reports whether the
+// primary received it. false means the secondary suppressed the primary.
+func secondaryWithHeadersDelivers(t *testing.T, ts *httptest.Server, admin, tid, secTok string, hdr map[string]string) bool {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := ts.Client()
+	primary := openWatch(t, client, ctx, ts.URL+"/v1/events?for=alpha", admin)
+	defer func() { _ = primary.Body.Close() }()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/events?ticket="+tid+"&grace=0s", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+secTok)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	sec, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sec.Body.Close() }()
+	if sec.StatusCode != http.StatusOK {
+		t.Fatalf("secondary status=%d, want 200", sec.StatusCode)
+	}
+	time.Sleep(250 * time.Millisecond)
+	watchPostComment(t, ts, admin, tid, "ping")
+	done := make(chan bool, 1)
+	go func() {
+		sc := bufio.NewScanner(primary.Body)
+		for sc.Scan() {
+			if line := sc.Text(); strings.HasPrefix(line, "data:") && strings.Contains(line, tid) && strings.Contains(line, `"type":"comment.created"`) {
+				done <- true
+				return
+			}
+		}
+		done <- false
+	}()
+	select {
+	case got := <-done:
+		return got
+	case <-time.After(2 * time.Second):
+		return false
+	}
+}
+
+// TestLegacyInferenceFromTrustedScope: a ticket-only query with no owner= or X-Caller-Project infers the
+// owner from the trusted X-Scope-Project (under --trust-actor-header) on an unbound token, so alpha
+// suppresses the alpha primary. The inference is independent of any single-binding fallback.
+func TestLegacyInferenceFromTrustedScope(t *testing.T) {
+	ts, _, admin := watchServerWith(t, true)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if secondaryWithHeadersDelivers(t, ts, admin, tid, admin, map[string]string{"X-Scope-Project": "alpha"}) {
+		t.Fatal("trusted scope alpha did not infer the owner and suppress the alpha primary")
+	}
+}
+
+// TestLegacyScopeIgnoredWithoutTrust: without --trust-actor-header the same X-Scope-Project is not
+// trusted, so an unbound token infers no owner and the alpha primary still receives the comment.
+func TestLegacyScopeIgnoredWithoutTrust(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if !secondaryWithHeadersDelivers(t, ts, admin, tid, admin, map[string]string{"X-Scope-Project": "alpha"}) {
+		t.Fatal("untrusted X-Scope-Project registered a secondary and suppressed the alpha primary")
+	}
+}
+
+// TestLegacyUntrustedActorDoesNotInfer: an unrestricted token's self-asserted project X-Actor is
+// informational, so no owner is inferred and the alpha primary still receives the comment.
+func TestLegacyUntrustedActorDoesNotInfer(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if !secondaryWithHeadersDelivers(t, ts, admin, tid, admin, map[string]string{"X-Actor": "project:alpha/agent"}) {
+		t.Fatal("untrusted X-Actor inferred an owner and suppressed the alpha primary")
+	}
+}
+
+// TestLegacyAmbiguousMultiProjectTokenDoesNotInfer: a multi-project token bound to alpha and beta has
+// no single owner without scope or actor, so its ticket-only secondary does not suppress alpha.
+func TestLegacyAmbiguousMultiProjectTokenDoesNotInfer(t *testing.T) {
+	ts, _, admin := watchServer(t)
+	tid := watchTicket(t, ts, admin, "alpha")
+	if !secondaryWithHeadersDelivers(t, ts, admin, tid, "tok-multi", nil) {
+		t.Fatal("ambiguous multi-project token inferred an owner and suppressed the alpha primary")
 	}
 }
 

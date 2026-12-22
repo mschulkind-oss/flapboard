@@ -2542,6 +2542,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_since", err.Error())
 		return
 	}
+	// grace= is validated before the catalog gate so a malformed or negative value is refused with 400
+	// even when the catalog cannot be read (ticket_watch.go).
+	grace, err := ticketWatchGrace(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_grace", err.Error())
+		return
+	}
 
 	p, bound := s.apiReadContext(r)
 	gate := s.buildReadGate(p, bound)
@@ -2556,12 +2563,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	// A ticket-scoped stream owned by a project is a secondary watcher: it suppresses that project's
 	// --for stream for its readable tickets until it closes (ticket_watch.go). Registration precedes the
-	// projected branch so audience-view streams register too. grace= is validated on every stream.
-	grace, err := ticketWatchGrace(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_grace", err.Error())
-		return
-	}
+	// projected branch so audience-view streams register too.
 	if len(ef.Tickets) > 0 && len(ef.ForProjects) == 0 {
 		if owner, ok := s.ticketWatchOwner(r, p, bound); ok {
 			registered, canonical := s.watchableTickets(gate, owner, ef.Tickets)
@@ -2712,9 +2714,9 @@ func (s *Server) ticketWatchOwner(r *http.Request, p policy.Principal, bound []s
 				return "", false
 			}
 		default:
-			// An unrestricted token (no scope and no bound projects) is not limited to a project by its
-			// bindings, so the claim is authorized here; watchableTickets still requires the ticket to be
-			// the owner's and readable.
+			// An unrestricted or unbound token has no scope or binding that authorizes an explicit owner
+			// claim, so the claim is refused and the stream keeps plain read-only ticket watch.
+			return "", false
 		}
 		return explicit, true
 	}
@@ -2724,9 +2726,10 @@ func (s *Server) ticketWatchOwner(r *http.Request, p policy.Principal, bound []s
 	if len(bound) == 1 {
 		return bound[0], true
 	}
-	// Ambiguous or non-project identities are not secondaries. The X-Actor header is informational
-	// on ordinary token requests, so only the authenticated principal identifies a project.
-	if actor == "" || (len(bound) > 0 && !slices.Contains(bound, actor)) {
+	// Ambiguous or non-project identities are not secondaries. A multi-project token has no single
+	// owner (its principal ID is only its first project), and the X-Actor header is informational on
+	// ordinary token requests, so only an unbound authenticated principal identifies a project.
+	if actor == "" || len(bound) > 0 {
 		return "", false
 	}
 	return actor, true

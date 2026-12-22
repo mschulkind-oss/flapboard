@@ -55,7 +55,9 @@ func fileWatchRuleTicket(t *testing.T, client *http.Client, base, tok, project s
 // proj-a stream is suppressed for a comment on a ticket with a secondary proj-a watch, unless the
 // caller opts in with all_events=true or 1. False, unknown, and absent values keep the suppression.
 func TestAllEventsOptInLiftsTicketWatchSuppression(t *testing.T) {
-	ts, tok, _ := newTestServer(t, false)
+	// The server trusts X-Scope-Project so the secondary can present an authorized proj-a identity; the
+	// unbound admin token alone may not claim an owner.
+	ts, tok, _ := newTestServer(t, true)
 	client := ts.Client()
 	adoptTwo(t, ts, tok)
 	cases := []struct {
@@ -77,7 +79,16 @@ func TestAllEventsOptInLiftsTicketWatchSuppression(t *testing.T) {
 		}
 		primary := openWatch(t, client, ctx, primaryURL, tok)
 		secCtx, secCancel := context.WithCancel(ctx)
-		sec := openWatch(t, client, secCtx, ts.URL+"/v1/events?ticket="+tid+"&owner=proj-a&grace=0s", tok)
+		secReq, err := http.NewRequestWithContext(secCtx, http.MethodGet, ts.URL+"/v1/events?ticket="+tid+"&owner=proj-a&grace=0s", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secReq.Header.Set("Authorization", "Bearer "+tok)
+		secReq.Header.Set("X-Scope-Project", "proj-a")
+		sec, err := client.Do(secReq)
+		if err != nil {
+			t.Fatal(err)
+		}
 		time.Sleep(100 * time.Millisecond)
 		if st, raw := doReq(t, client, http.MethodPost, ts.URL+"/v1/tickets/"+tid+"/comments", tok, "human:matt", "", map[string]any{"body": "ping"}); st != http.StatusCreated {
 			t.Fatalf("comment status=%d body=%s", st, raw)
