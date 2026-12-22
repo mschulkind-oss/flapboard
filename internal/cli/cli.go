@@ -1556,6 +1556,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs.Var(&dependsOn, "depends-on", "blocker ticket ID this ticket depends on (repeatable)")
 	fs.Var(&dependsOn, "blocked-by", "alias for --depends-on (repeatable)")
 	fs.Var(&ctxPairs, "context", "context key=val (repeatable)")
+	applyWatchOn := registerFileWatchOn(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1637,6 +1638,9 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	if len(dependsOn) > 0 {
 		payload["depends_on"] = []string(dependsOn)
+	}
+	if err := applyWatchOn(payload, extSource != ""); err != nil {
+		return err
 	}
 	if extSource != "" {
 		payload["project"] = extSource
@@ -2984,6 +2988,7 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs.Var(&addDeps, "depends-on", "blocker ticket ID to add (repeatable)")
 	fs.Var(&addDeps, "blocked-by", "alias for --depends-on (repeatable)")
 	fs.Var(&rmDeps, "remove-depends-on", "blocker ticket ID to remove (repeatable)")
+	applyUpdateWatchOn := registerUpdateWatchOn(fs)
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
@@ -3061,6 +3066,9 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	if len(rmDeps) > 0 {
 		payload["remove_depends_on"] = []string(rmDeps)
+	}
+	if err := applyUpdateWatchOn(payload); err != nil {
+		return err
 	}
 
 	commentText, err := resolveBody(*comment, *commentFile, stdin)
@@ -3975,7 +3983,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "usage: flapboard watch [--for <project>] [--project <slug>] [--once] [--since <cursor>] [--json] [--actionable] [--compact] [flags]")
+		_, _ = fmt.Fprintln(stderr, watchUsageLine)
 		fs.PrintDefaults()
 		_, _ = fmt.Fprintln(stderr, watchOnceResumeNote)
 	}
@@ -3989,7 +3997,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 	all := fs.Bool("all", false, "allow unscoped watch across all projects")
 	includeSelf := fs.Bool("include-self", false, "with --for, also emit events authored by your own duty projects")
 	asJSON := fs.Bool("json", false, "output NDJSON")
-	actionable := fs.Bool("actionable", false, "skip passive bookkeeping events (ticket.acked and open -> in_progress status changes); explicit reping wakes, tickets, comments, mentions, attention items, and terminal/needs_info transitions still arrive")
+	actionable := fs.Bool("actionable", false, watchActionableUsage)
 	compact := fs.Bool("compact", false, "one concise line per event, e.g. 'PROJ-12 · comment c1 by actor (seq 17)' (ignored with --json)")
 	grace := fs.String("grace", "", "with --ticket and no --for, the re-arm grace window before a secondary watcher's un-acked attention bubbles up to the owning project's --for stream (default 15s; 0s disables the window)")
 	addAllEvents := registerWatchAllEvents(fs)
@@ -4135,7 +4143,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		stderr:         stderr,
 		once:           *once,
 		asJSON:         *asJSON,
-		actionable:     *actionable,
+		actionable:     effectiveWatchActionable(*actionable, len(dutyProjs) > 0),
 		compact:        *compact,
 		initialBackoff: 250 * time.Millisecond,
 		maxBackoff:     5 * time.Second,

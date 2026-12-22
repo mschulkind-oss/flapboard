@@ -11,7 +11,7 @@ func TestSecondaryWatchAllEventsFlagSetsQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.Get("all_events") != "1" {
-		t.Fatalf("all_events = %q, want 1 on a broad --for stream", q.Get("all_events"))
+	if q.Get("all_events") != "true" {
+		t.Fatalf("all_events = %q, want true on a broad --for stream", q.Get("all_events"))
 	}
 }
