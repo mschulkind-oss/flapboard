@@ -268,6 +268,24 @@ async function auditRenderedPage(page: Page) {
       }
     }
 
+    const barInlineFailures: string[] = []
+    for (const bar of Array.from(document.querySelectorAll<HTMLElement>('.ds-health .bar-inline'))) {
+      if (!visible(bar)) continue
+      const br = bar.getBoundingClientRect()
+      const cell = bar.closest<HTMLElement>('.trend-col')
+      const cr = cell?.getBoundingClientRect()
+      if (br.width > 96 || br.height > 9) {
+        barInlineFailures.push(
+          `ds-health .bar-inline size=${br.width.toFixed(1)}x${br.height.toFixed(1)} (expected <=96x9)`,
+        )
+      }
+      if (cr && br.right > cr.right + 0.5) {
+        barInlineFailures.push(
+          `ds-health .bar-inline overflows .trend-col: right=${br.right.toFixed(1)} > cell.right=${cr.right.toFixed(1)}`,
+        )
+      }
+    }
+
     const surveySegFailures: string[] = []
     for (const seg of Array.from(document.querySelectorAll<HTMLElement>('.survey-seg'))) {
       if (!visible(seg)) continue
@@ -318,6 +336,7 @@ async function auditRenderedPage(page: Page) {
       tableFailures,
       navOverlaps,
       sparkFailures,
+      barInlineFailures,
       surveySegFailures,
       outboxEmptyUnstyled,
       logo,
@@ -395,6 +414,10 @@ for (const theme of THEMES) {
         expect(s.tableFailures, 'dense tables fill >= 90% of band width').toEqual([])
         expect(s.navOverlaps, 'sidebar links never overlap count badges').toEqual([])
         expect(s.sparkFailures, 'sparklines styled with theme fill/stroke').toEqual([])
+        expect(
+          s.barInlineFailures,
+          'Flow Health bar meters fit inside .trend-col and match sparkline width',
+        ).toEqual([])
         expect(s.surveySegFailures, 'survey progress segments have visible fills').toEqual([])
         expect(s.outboxEmptyUnstyled, 'outbox empty gates have card borders').toBe(0)
         expect(s.controlFaceFailures, 'form controls inherit shell font').toEqual([])

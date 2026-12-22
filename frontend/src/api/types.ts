@@ -16,7 +16,16 @@ export interface TicketView {
   reporter?: string
   created_at?: string
   updated_at?: string
-  external_ref?: { adapter?: string; kind?: string; url?: string } | null
+  context?: Record<string, string> | null
+  external_ref?: {
+    adapter?: string
+    kind?: string
+    key?: string
+    url?: string
+    state?: string
+    direction?: string
+    head_sha?: string
+  } | null
 }
 
 export interface BoardRow {

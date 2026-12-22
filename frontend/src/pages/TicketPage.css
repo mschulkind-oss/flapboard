@@ -201,7 +201,7 @@
   align-items: center;
 }
 
-.bar-inline {
+.survey-scorecard .bar-inline {
   display: inline-flex;
   width: 160px;
   height: 10px;

@@ -236,7 +236,7 @@
 }
 
 /* Proportional bar meters for In Transit & Friction */
-.bar-inline {
+.ds-health .bar-inline {
   display: inline-block;
   width: 92px;
   height: 7px;

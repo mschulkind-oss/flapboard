@@ -7,6 +7,7 @@ import { AppShell, THEME_STORAGE_KEY, filterNavLines, isCurrentDestination } fro
 import type { SidebarData } from '../pages/uiTypes'
 import { CmdCopy, HonestValue, BarInline, ReplyPill } from './Primitives'
 import { DenseTable, type DenseColumn } from './DenseTable'
+import { DispatchTable } from './DispatchTable'
 import { StateCluster } from './StateCluster'
 
 describe('HonestValue', () => {
@@ -384,5 +385,52 @@ describe('tokens.css regressions', () => {
     ]) {
       expect(css).toContain(selector)
     }
+  })
+
+  it('renders GitHub PR and Issue badges with Octocat icon, external link, state pill, and CI status', () => {
+    const { container } = render(
+      <MemoryRouter>
+        <DispatchTable
+          caption="GitHub linked dispatch"
+          showLine={true}
+          rows={[
+            {
+              Ticket: {
+                id: 'FORMS-9',
+                project: 'forms',
+                kind: 'pr',
+                status: 'in_progress',
+                priority: 'normal',
+                title: 'Parallelize functional test suites',
+                updated_at: '2026-12-22T12:00:00Z',
+                context: { ci_status: 'passing' },
+                external_ref: {
+                  adapter: 'github',
+                  kind: 'pr',
+                  key: 'org/repo#71936',
+                  url: 'https://github.com/org/repo/pull/71936',
+                  state: 'open',
+                  direction: 'outbound',
+                  head_sha: 'abc1234567890',
+                },
+              },
+              DisplayID: 'FORMS-9-parallelize',
+              Snippet: '',
+              CommentCount: 3,
+              SurveyResponded: 0,
+              SurveyTotal: 0,
+              ReporterDisplay: 'agent',
+              ExternalShortRef: 'PR #71936',
+            },
+          ]}
+        />
+      </MemoryRouter>,
+    )
+    const link = screen.getByRole('link', { name: 'Linked PR #71936' })
+    expect(link).toHaveAttribute('href', 'https://github.com/org/repo/pull/71936')
+    expect(link.querySelector('svg.gh-icon')).not.toBeNull()
+    expect(link).toHaveTextContent('PR #71936')
+    expect(link.querySelector('.ext-state-open')).toHaveTextContent('open')
+    expect(container.querySelector('.ci-badge.ci-passing')).toHaveTextContent('CI passing')
   })
 })

@@ -116,9 +116,46 @@ export function DispatchTable({
           const labels = t.labels ?? []
           const topics = t.topics ?? []
           const replies = row.CommentCount
+          const ext = t.external_ref ?? null
+          const ciStatus =
+            t.context?.ci_status && t.context.ci_status !== 'none' ? t.context.ci_status : ''
           const hasFlags =
-            Boolean(t.severity) || Boolean(row.ExternalShortRef) || row.SurveyTotal > 0
+            Boolean(t.severity) ||
+            Boolean(row.ExternalShortRef) ||
+            Boolean(ciStatus) ||
+            row.SurveyTotal > 0
           const hasMeta = labels.length + topics.length > 0 || replies > 0 || hasFlags
+          const extParts = [
+            ext?.key,
+            ext?.direction,
+            ext?.head_sha ? ext.head_sha.slice(0, 7) : '',
+            ciStatus ? `CI ${ciStatus}` : '',
+            ext?.state,
+          ].filter(Boolean)
+          const extTitle = extParts.length
+            ? `Linked to GitHub (${extParts.join(' · ')})`
+            : `Linked ${row.ExternalShortRef}`
+          const ghIcon = (
+            <svg
+              className="gh-icon"
+              viewBox="0 0 16 16"
+              width="12"
+              height="12"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+            </svg>
+          )
+          const extContent = (
+            <>
+              {ghIcon}
+              <span>{row.ExternalShortRef}</span>
+              {ext?.state ? (
+                <span className={`ext-state ext-state-${ext.state}`}>{ext.state}</span>
+              ) : null}
+            </>
+          )
           return (
             <tr key={t.id} className={cleared ? 'row-cleared' : undefined}>
               <td className="ds-dp-id">
@@ -245,7 +282,34 @@ export function DispatchTable({
                           </MetaChip>
                         ) : null}
                         {row.ExternalShortRef ? (
-                          <span className="ds-dp-external">{row.ExternalShortRef}</span>
+                          ext?.url ? (
+                            <a
+                              className="ds-dp-external"
+                              href={ext.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label={`Linked ${row.ExternalShortRef}`}
+                              title={extTitle}
+                            >
+                              {extContent}
+                            </a>
+                          ) : (
+                            <span
+                              className="ds-dp-external"
+                              aria-label={`Linked ${row.ExternalShortRef}`}
+                              title={extTitle}
+                            >
+                              {extContent}
+                            </span>
+                          )
+                        ) : null}
+                        {ciStatus ? (
+                          <span
+                            className={`ci-badge ci-${ciStatus}`}
+                            title={`CI status: ${ciStatus}`}
+                          >
+                            CI {ciStatus}
+                          </span>
                         ) : null}
                       </span>
                     ) : null}
