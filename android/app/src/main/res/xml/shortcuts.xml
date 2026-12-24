@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="quick_capture"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_capture_short"
+        android:shortcutLongLabel="@string/shortcut_capture_long">
+        <intent
+            android:action="dev.flapboard.android.ACTION_QUICK_CAPTURE"
+            android:targetPackage="dev.flapboard.android"
+            android:targetClass="dev.flapboard.android.MainActivity">
+            <extra android:name="start_dictation" android:value="true" />
+        </intent>
+    </shortcut>
+</shortcuts>
