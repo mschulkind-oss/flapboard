@@ -536,6 +536,12 @@ type TokenEntry struct {
 	// TrustChanger lets this token change ticket and comment trust (policy action trust:change).
 	// Host-only opt-in; absent or false keeps the default require-human gate.
 	TrustChanger bool `yaml:"trust_changer,omitempty" json:"trust_changer,omitempty"`
+	// Provenance optionally stamps a default provenance string (e.g. "mobile:voice")
+	// on tickets and comments created with this token.
+	Provenance string `yaml:"provenance,omitempty" json:"provenance,omitempty"`
+	// Trust optionally overrides the default trust tier ("trusted", "peer", "untrusted")
+	// on tickets and comments created with this token.
+	Trust string `yaml:"trust,omitempty" json:"trust,omitempty"`
 	// ExternalIdentities lists the token holder's own external accounts as <adapter>:<login>.
 	ExternalIdentities []string `yaml:"external_identities,omitempty"`
 }
@@ -635,6 +641,8 @@ type ResolvedToken struct {
 	// DefectVerifier and ExternalIdentities mirror the token entry's operator declarations.
 	DefectVerifier     bool
 	TrustChanger       bool
+	Provenance         string
+	Trust              string
 	ExternalIdentities []string
 }
 
@@ -646,6 +654,11 @@ func (c *Config) ValidateTokens() error {
 	for _, e := range c.Tokens {
 		if _, err := NormalizeExternalIdentities(e.ExternalIdentities); err != nil {
 			return fmt.Errorf("token %q: %w", e.Name, err)
+		}
+		if strings.TrimSpace(e.Trust) != "" {
+			if _, err := model.NormalizeTrust(e.Trust); err != nil {
+				return fmt.Errorf("token %q: %w", e.Name, err)
+			}
 		}
 	}
 	for _, e := range c.Tokens {
@@ -1341,6 +1354,14 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 		if err != nil {
 			return nil, fmt.Errorf("token %q: %w", entry.Name, err)
 		}
+		prov := strings.TrimSpace(entry.Provenance)
+		trust := ""
+		if strings.TrimSpace(entry.Trust) != "" {
+			trust, err = model.NormalizeTrust(entry.Trust)
+			if err != nil {
+				return nil, fmt.Errorf("token %q: %w", entry.Name, err)
+			}
+		}
 		if entry.Value != "" {
 			if v := strings.TrimSpace(entry.Value); v != "" {
 				out = append(out, ResolvedToken{
@@ -1353,6 +1374,8 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 					Bindings:              bindings,
 					DefectVerifier:        entry.DefectVerifier,
 					TrustChanger:          entry.TrustChanger,
+					Provenance:            prov,
+					Trust:                 trust,
 					ExternalIdentities:    identities,
 				})
 			}
@@ -1373,6 +1396,8 @@ func (c *Config) ResolveTokenScopes() ([]ResolvedToken, error) {
 					Bindings:              bindings,
 					DefectVerifier:        entry.DefectVerifier,
 					TrustChanger:          entry.TrustChanger,
+					Provenance:            prov,
+					Trust:                 trust,
 					ExternalIdentities:    identities,
 				})
 			}

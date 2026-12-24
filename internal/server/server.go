@@ -458,6 +458,8 @@ type tokenScope struct {
 	bound                 []string
 	scopeProject          string
 	allowCrossProjectFile bool
+	provenance            string
+	trust                 string
 }
 
 // auditSlot is a request-scoped record of the authoritative participant and every binding that
@@ -528,6 +530,11 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 				return
 			}
 			r = r.WithContext(context.WithValue(r.Context(), tokenScopeKey, ts))
+		} else if tok.Provenance != "" || tok.Trust != "" {
+			r = r.WithContext(context.WithValue(r.Context(), tokenScopeKey, tokenScope{
+				provenance: tok.Provenance,
+				trust:      tok.Trust,
+			}))
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -606,6 +613,8 @@ func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, tok c
 		bound:                 bound,
 		scopeProject:          effectiveScope,
 		allowCrossProjectFile: allowCrossProjectFile,
+		provenance:            tok.Provenance,
+		trust:                 tok.Trust,
 	}, true
 }
 
@@ -713,7 +722,11 @@ func (s *Server) enforceProxyScope(w http.ResponseWriter, r *http.Request, tok c
 	if s.opts.TrustActorHeader {
 		effectiveScope = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Scope-Project")))
 	}
-	return tokenScope{scopeProject: effectiveScope}, true
+	return tokenScope{
+		scopeProject: effectiveScope,
+		provenance:   tok.Provenance,
+		trust:        tok.Trust,
+	}, true
 }
 
 func (s *Server) webAuthEnabled() bool {
@@ -1330,6 +1343,7 @@ func (s *Server) withheldDependency(r *http.Request, hint string, raw []string) 
 }
 
 func (s *Server) createTicketInput(r *http.Request, req createTicketReq, actor string) hub.CreateTicketInput {
+	ts, _ := r.Context().Value(tokenScopeKey).(tokenScope)
 	return hub.CreateTicketInput{
 		Project:         req.Project,
 		BoardType:       req.BoardType,
@@ -1352,6 +1366,8 @@ func (s *Server) createTicketInput(r *http.Request, req createTicketReq, actor s
 		Context:         req.Context,
 		WatchOn:         req.WatchOn,
 		Actor:           actor,
+		Provenance:      ts.provenance,
+		Trust:           ts.trust,
 		Principal:       s.principalFromRequest(r).ID,
 		IdempotencyKey:  strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		ScopeProject:    s.scopeProject(r),
@@ -1900,6 +1916,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 	if !s.enforceTicketPolicy(w, r, policy.ActionTicketComment, r.PathValue("id")) {
 		return
 	}
+	ts, _ := r.Context().Value(tokenScopeKey).(tokenScope)
 	_, comment, replayed, err := s.hub.AddComment(r.PathValue("id"), hub.AddCommentInput{
 		Body:           req.Body,
 		ParentID:       req.ParentID,
@@ -1908,6 +1925,8 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		Visibility:     req.Visibility,
 		CloseIssue:     req.CloseIssue,
 		Actor:          actor,
+		Provenance:     ts.provenance,
+		Trust:          ts.trust,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		ScopeProject:   scope,
 	})
@@ -1963,6 +1982,7 @@ func (s *Server) handleAddCommentRevision(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid_revision", err.Error())
 		return
 	}
+	ts, _ := r.Context().Value(tokenScopeKey).(tokenScope)
 	_, comment, replayed, err := s.hub.AddCommentRevision(r.PathValue("id"), hub.AddCommentInput{
 		Body:           req.Body,
 		ParentID:       req.ParentID,
@@ -1971,6 +1991,8 @@ func (s *Server) handleAddCommentRevision(w http.ResponseWriter, r *http.Request
 		Visibility:     req.Visibility,
 		CloseIssue:     req.CloseIssue,
 		Actor:          actor,
+		Provenance:     ts.provenance,
+		Trust:          ts.trust,
 		IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		ScopeProject:   scope,
 		Revision:       req.Revision,

@@ -206,6 +206,8 @@ type CreateTicketInput struct {
 	UnwatchOn       []string // states the filing actor unsubscribes from (rule state)
 	Context         map[string]string
 	Actor           string
+	Provenance      string
+	Trust           string
 	IdempotencyKey  string
 	ScopeProject    string
 	ScopeProjects   []string // optional authorized projects for roadmap writes
@@ -250,6 +252,8 @@ type AddCommentInput struct {
 	Visibility     string // "" or "internal" (default), or "public" (GitHub-sourced tickets only)
 	CloseIssue     bool   // when true, propose closing the linked GitHub issue upon approval
 	Actor          string
+	Provenance     string
+	Trust          string
 	IdempotencyKey string
 	ScopeProject   string
 	// Revision is the raw revision token of a revision-bound reply (POST .../comment-revision).
@@ -737,6 +741,8 @@ func (h *Hub) createTicket(in CreateTicketInput, req *model.HumanRequest) (model
 		FollowUpOf:       followUpOf,
 		Draft:            in.Draft,
 		Reporter:         in.Actor,
+		Provenance:       strings.TrimSpace(in.Provenance),
+		Trust:            strings.TrimSpace(in.Trust),
 		Watchers:         dedupeStrings(watchers),
 		Context:          in.Context,
 		Request:          req,
@@ -1885,7 +1891,15 @@ func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestR
 		}
 	}
 
-	tmpl := model.Comment{Author: in.Actor, Body: in.Body, ParentID: in.ParentID, To: targets, Response: resp}
+	tmpl := model.Comment{
+		Author:     in.Actor,
+		Body:       in.Body,
+		ParentID:   in.ParentID,
+		To:         targets,
+		Response:   resp,
+		Provenance: strings.TrimSpace(in.Provenance),
+		Trust:      strings.TrimSpace(in.Trust),
+	}
 	if vis == model.VisibilityPublic {
 		tmpl.Visibility = model.VisibilityPublic
 		tmpl.ExternalState = model.ExternalStatePendingApproval
