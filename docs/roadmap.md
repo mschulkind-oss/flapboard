@@ -1,6 +1,6 @@
 # Flapboard roadmap
 
-Last reconciled December 20, 2026. Read top to bottom for priority, not delivery dates. Fix missing approvals first, then protect project information before sharing it. A change verified locally is not necessarily available on a running hub.
+Last reconciled December 24, 2026. Read top to bottom for priority, not delivery dates. Fix missing approvals first, then protect project information before sharing it. A change verified locally is not necessarily available on a running hub.
 
 ## Web UI parity recovery
 
@@ -27,11 +27,15 @@ Last reconciled December 20, 2026. Read top to bottom for priority, not delivery
 
 11. [Human-gated DAG tasks, self-filing, and orchestrator bridge](design/human-gated-dag-and-bridge.md) (seed plan: [human-gated-dag-and-bridge-plan.md](design/human-gated-dag-and-bridge-plan.md)). Settled `DECIDED`: self-filed `decision | approval | action` requests on the owning project's line, atomic response-plus-status transitions, cross-project and project-scoped **Needs You** strips with priority and within-priority ordering, and an orchestrator-agnostic bridge contract keeping external item links strictly in the orchestrator's machine-local store. Ready for plan expansion and build.
 
+## Mobile intake and routing
+
+12. [Mobile voice intake and trust-fed routing via an Android companion app](design/mobile-voice-intake-and-routing.md) (seed plan: [mobile-voice-intake-and-routing-plan.md](design/mobile-voice-intake-and-routing-plan.md)). Settled `DECIDED`: native Android app in `android/` (path-filtered CI) with zero-friction pocket-to-dictation capture, durable `Room` + `WorkManager` offline outbox (`Idempotency-Key`), in-app follow-up chat over foreground SSE, external router fan-out from a configurable intake line (`inbox` by default), configurable provenance/trust policy (`trusted` default for owner's paired token), transport-agnostic bearer-token pairing, and a **UnifiedPush** wake-only seam reserved for Phase 2. Ready for plan expansion and Phase 1 build.
+
 ## Outstanding follow-through
 
 These are follow-ups, not instructions to deploy, approve a change or merge a pull request.
 
-12. [Confirm the participant contract with consumers](reference/policy-and-external-lifecycle.md) (proxy identity shipped in [per-token-proxy-scope.md](reference/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract, independent revocation checks, and the outstanding [live host-launcher verification](reference/per-token-proxy-scope.md#live-host-launcher-verification-unmeasured) (`{workspace_name}` expansion and client-sent `X-Actor` precedence on a host launcher before grant cutover; checklist in [per-project-auth-migration.md](reference/per-project-auth-migration.md#per-workspace-identity-through-a-proxy-token)). The original proposal for jail-specific headers is superseded.
+13. [Confirm the participant contract with consumers](reference/policy-and-external-lifecycle.md) (proxy identity shipped in [per-token-proxy-scope.md](reference/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract, independent revocation checks, and the outstanding [live host-launcher verification](reference/per-token-proxy-scope.md#live-host-launcher-verification-unmeasured) (`{workspace_name}` expansion and client-sent `X-Actor` precedence on a host launcher before grant cutover; checklist in [per-project-auth-migration.md](reference/per-project-auth-migration.md#per-workspace-identity-through-a-proxy-token)). The original proposal for jail-specific headers is superseded.
 
 ## Recently shipped
 
