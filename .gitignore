@@ -38,6 +38,7 @@ coverage.out
 
 # Android companion app build outputs and local machine config.
 android/.gradle/
+android/.kotlin/
 android/local.properties
 android/**/build/
 android/.idea/
