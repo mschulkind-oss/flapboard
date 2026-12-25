@@ -25,6 +25,12 @@ const watchOnceResumeNote = `Re-arming --once: each --once invocation exits afte
 between invocations, pass the last event you received as --since <epoch>:<seq> (its "epoch" and "seq"
 fields, shown as the leading cursor in text output) on the next invocation.`
 
+// watchDelegatedTriageNote is appended after watchOnceResumeNote in `flapboard watch --help`.
+const watchDelegatedTriageNote = `Delegated triage:
+  - Start the primary watcher with --cursor-file <path> from turn 1 to avoid stateless-to-cursor-file repeat wakes.
+  - Short-lived worker (no live stream): run 'flapboard defer <ID> --revision <token> --ttl <dur>' before re-arming (no --skip-pending or premature ack); if the worker dies without handling it, TTL expiry re-emits attention.pending.
+  - Live-stream delegate (secondary/design session): run 'flapboard watch --ticket <ID> --grace <dur> --once --json' (never a second broad --for stream).`
+
 // newWatchHTTPClient returns an HTTP client whose dialer enables TCP keepalive.
 func newWatchHTTPClient() *http.Client {
 	var tr *http.Transport

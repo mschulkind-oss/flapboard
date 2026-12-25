@@ -1435,6 +1435,13 @@ func (s *Server) eventReadable(g *readGate, ev model.Event) bool {
 			return false
 		}
 	}
+	if ev.Type == model.AttentionDeferralExpiredEventType {
+		forProj, _ := ev.Payload["for_project"].(string)
+		forProj = strings.ToLower(strings.TrimSpace(forProj))
+		if forProj == "" || !g.allowsProjectDiscover(forProj) {
+			return false
+		}
+	}
 	if ev.Project == "" && ev.TicketID == "" {
 		return g.bound == nil
 	}

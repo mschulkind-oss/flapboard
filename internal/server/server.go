@@ -304,6 +304,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/attention", s.requireAuth(http.HandlerFunc(s.handleAttention)))
 	s.mux.Handle("POST /v1/tickets/{id}/ack", s.requireAuth(http.HandlerFunc(s.handleAckTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/ack-revision", s.requireAuth(http.HandlerFunc(s.handleAckTicketRevision)))
+	s.mux.Handle("POST /v1/tickets/{id}/defer", s.requireAuth(http.HandlerFunc(s.handleDeferTicket)))
+	s.mux.Handle("DELETE /v1/tickets/{id}/defer", s.requireAuth(http.HandlerFunc(s.handleCancelTicketDeferral)))
 	s.mux.Handle("POST /v1/tickets/{id}/comment-revision", s.requireAuth(http.HandlerFunc(s.handleAddCommentRevision)))
 	s.mux.Handle("POST /v1/tickets/{id}/response-revision", s.requireAuth(http.HandlerFunc(s.handleAddResponseRevision)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
@@ -2329,6 +2331,7 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	incResolved := q.Get("include_resolved") == "1" || strings.EqualFold(q.Get("include_resolved"), "true")
+	incDeferred := isTrueParam(q.Get("include_deferred"))
 	var afterSeq int64
 	var afterEpoch string
 	hasAfterSeq := false
@@ -2356,8 +2359,11 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	forProjs = slices.DeleteFunc(forProjs, func(p string) bool { return !gate.allowsProjectDiscover(p) })
 	var items []model.AttentionItem
 	if len(forProjs) > 0 {
-		var err error
-		items, err = s.hub.ListAttentionWithBlockerFilter(forProjs, incResolved, gate.idReadable)
+		res, err := s.hub.ListAttentionWithOptions(forProjs, index.AttentionOptions{
+			IncludeResolved: incResolved,
+			IncludeDeferred: true,
+			VisibleBlocker:  gate.idReadable,
+		})
 		if errors.Is(err, store.ErrProjectNotAdopted) {
 			writeError(w, http.StatusNotFound, "project_not_adopted", err.Error())
 			return
@@ -2366,13 +2372,30 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "attention_failed", err.Error())
 			return
 		}
+		items = res.Items
 	}
 	items = slices.DeleteFunc(items, func(it model.AttentionItem) bool {
 		return !gate.allowsProjectDiscover(it.Project) || !gate.allowsProjectDiscover(it.ForProject) || !gate.ticketIDReadable(it.TicketID)
 	})
+	deferredCount := 0
+	if !incDeferred {
+		visible := make([]model.AttentionItem, 0, len(items))
+		for _, it := range items {
+			if it.Deferral != nil {
+				deferredCount++
+				continue
+			}
+			visible = append(visible, it)
+		}
+		items = visible
+	}
 	if projected {
 		for i := range items {
-			items[i].LatestSeq = log.LatestProjectedSeq[items[i].TicketID]
+			seq := log.LatestProjectedSeq[items[i].TicketID]
+			if expSeq := log.ExpiredProjectedSeq[items[i].ForProject][items[i].TicketID]; expSeq > seq {
+				seq = expSeq
+			}
+			items[i].LatestSeq = seq
 			if logErr != nil {
 				items[i].LatestSeq = 0
 			}
@@ -2403,7 +2426,11 @@ func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []model.AttentionItem{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "epoch": curEpoch})
+	resp := map[string]any{"items": items, "epoch": curEpoch}
+	if deferredCount > 0 {
+		resp["deferred_count"] = deferredCount
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ackRevisionReq is the body of POST /v1/tickets/{id}/ack-revision.

@@ -135,6 +135,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdAttention(rest, stdout, stderr)
 	case "ack":
 		err = cmdAck(rest, stdout, stderr)
+	case "defer":
+		err = cmdDefer(rest, stdout, stderr)
 	case "unwatch", "mute":
 		err = cmdUnwatch(rest, stdout, stderr)
 	case "watch":
@@ -298,6 +300,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   merge      Merge duplicate ticket(s) into a canonical target ticket
   attention  Show persistent unanswered tickets & replies waiting on your project(s) (--for), or the Needs You queue (--human)
   ack        Acknowledge one or more tickets' latest activity without posting a comment (--as)
+  defer      Defer one ticket revision's attention wake for a bounded TTL (--revision, --ttl, --cancel)
   unwatch    Remove your project from a ticket's watchers and ack (alias: mute)
   watch      Catch up on pending attention (--for) and stream live SSE events
   graph      Show a ticket's policy-filtered dependency graph (--direction, --limit, --cursor, --json)
@@ -3647,6 +3650,7 @@ func cmdAttention(args []string, stdout, stderr io.Writer) error {
 	var forProjs stringSlice
 	fs.Var(&forProjs, "for", "responsible project slug (repeatable, or FLAPBOARD_FOR)")
 	includeResolved := fs.Bool("include-resolved", false, "include resolved/closed tickets")
+	includeDeferred := fs.Bool("include-deferred", false, "include actively deferred attention items")
 	human := fs.Bool("human", false, "show the cross-project Needs You request queue (GET /v1/attention?human=1); no --for needed")
 	project := fs.String("project", "", "with --human, narrow the Needs You queue to one project")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -3659,6 +3663,9 @@ func cmdAttention(args []string, stdout, stderr io.Writer) error {
 		}
 		if *includeResolved {
 			return errors.New("--human cannot be combined with --include-resolved")
+		}
+		if *includeDeferred {
+			return errors.New("--human cannot be combined with --include-deferred")
 		}
 		return runAttentionHuman(*baseURL, *token, strings.TrimSpace(*project), *asJSON, stdout, stderr)
 	}
@@ -3680,8 +3687,12 @@ func cmdAttention(args []string, stdout, stderr io.Writer) error {
 	if *includeResolved {
 		q.Set("include_resolved", "1")
 	}
+	if *includeDeferred {
+		q.Set("include_deferred", "1")
+	}
 	var resp struct {
-		Items []model.AttentionItem `json:"items"`
+		Items         []model.AttentionItem `json:"items"`
+		DeferredCount int                   `json:"deferred_count,omitempty"`
 	}
 	if err := c.doJSON(http.MethodGet, "/v1/attention?"+q.Encode(), nil, "", &resp); err != nil {
 		var httpErr *httpStatusError
@@ -3695,6 +3706,9 @@ func cmdAttention(args []string, stdout, stderr io.Writer) error {
 	}
 	if len(resp.Items) == 0 {
 		_, _ = fmt.Fprintf(stdout, "no pending attention for %s\n", strings.Join(projs, ", "))
+		if !*includeDeferred && resp.DeferredCount > 0 {
+			_, _ = fmt.Fprintf(stdout, "(%d deferred item(s) hidden; run with --include-deferred to inspect)\n", resp.DeferredCount)
+		}
 		return nil
 	}
 	for _, it := range resp.Items {
@@ -3706,8 +3720,15 @@ func cmdAttention(args []string, stdout, stderr io.Writer) error {
 		if it.LatestActor != "" {
 			actor = " by " + it.LatestActor
 		}
-		_, _ = fmt.Fprintf(stdout, "[%s] %-18s %s  [%s/%s]  %s%s%s\n",
-			it.ForProject, it.Reason, it.DisplayID, it.Status, it.Priority, it.Title, cid, actor)
+		deferred := ""
+		if it.Deferral != nil {
+			deferred = " [deferred until " + it.Deferral.ExpiresAt.UTC().Format(time.RFC3339) + "]"
+		}
+		_, _ = fmt.Fprintf(stdout, "[%s] %-18s %s  [%s/%s]  %s%s%s%s\n",
+			it.ForProject, it.Reason, it.DisplayID, it.Status, it.Priority, it.Title, cid, actor, deferred)
+	}
+	if !*includeDeferred && resp.DeferredCount > 0 {
+		_, _ = fmt.Fprintf(stdout, "(%d deferred item(s) hidden; run with --include-deferred to inspect)\n", resp.DeferredCount)
 	}
 	return nil
 }
@@ -4138,6 +4159,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) error {
 		_, _ = fmt.Fprintln(stderr, watchUsageLine)
 		fs.PrintDefaults()
 		_, _ = fmt.Fprintln(stderr, watchOnceResumeNote)
+		_, _ = fmt.Fprintln(stderr, watchDelegatedTriageNote)
 	}
 	baseURL := fs.String("url", "", "hub URL")
 	token := fs.String("token", "", "bearer token")
@@ -4740,6 +4762,9 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 						}
 						if it.LifecycleState != "" {
 							ev["lifecycle_state"] = it.LifecycleState
+						}
+						if it.Revision != "" {
+							ev["revision"] = it.Revision
 						}
 						b, _ := json.Marshal(ev)
 						if _, werr := fmt.Fprintln(stdout, string(b)); werr != nil {

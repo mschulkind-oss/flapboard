@@ -1236,26 +1236,28 @@ func FilterCommentSubtree(comments []Comment, rootID string) ([]Comment, bool) {
 
 // AttentionItem represents a single ticket needing attention from a specific project.
 type AttentionItem struct {
-	ForProject      string    `json:"for_project"`
-	Reason          string    `json:"reason"` // incoming_open | targeted_comment | needs_info_waiting | unanswered_reply
-	TicketID        string    `json:"ticket_id"`
-	DisplayID       string    `json:"display_id"`
-	Project         string    `json:"project"`
-	Status          string    `json:"status"`
-	Kind            string    `json:"kind"`
-	Priority        string    `json:"priority"`
-	Severity        string    `json:"severity,omitempty"`
-	Title           string    `json:"title"`
-	LatestCommentID string    `json:"latest_comment_id,omitempty"`
-	LatestActor     string    `json:"latest_actor,omitempty"`
-	LatestSeq       int64     `json:"latest_seq,omitempty"`
-	WaitingSince    time.Time `json:"waiting_since"`
-	UpdatedAt       time.Time `json:"updated_at"`
-	Provenance      string    `json:"provenance,omitempty"`
-	Trust           string    `json:"trust,omitempty"`
-	Sensitivity     string    `json:"sensitivity,omitempty"`
-	SourceRef       string    `json:"source_ref,omitempty"`
-	LifecycleState  string    `json:"lifecycle_state,omitempty"`
+	ForProject      string                 `json:"for_project"`
+	Reason          string                 `json:"reason"` // incoming_open | targeted_comment | needs_info_waiting | unanswered_reply
+	TicketID        string                 `json:"ticket_id"`
+	DisplayID       string                 `json:"display_id"`
+	Project         string                 `json:"project"`
+	Status          string                 `json:"status"`
+	Kind            string                 `json:"kind"`
+	Priority        string                 `json:"priority"`
+	Severity        string                 `json:"severity,omitempty"`
+	Title           string                 `json:"title"`
+	LatestCommentID string                 `json:"latest_comment_id,omitempty"`
+	LatestActor     string                 `json:"latest_actor,omitempty"`
+	LatestSeq       int64                  `json:"latest_seq,omitempty"`
+	WaitingSince    time.Time              `json:"waiting_since"`
+	UpdatedAt       time.Time              `json:"updated_at"`
+	Provenance      string                 `json:"provenance,omitempty"`
+	Trust           string                 `json:"trust,omitempty"`
+	Sensitivity     string                 `json:"sensitivity,omitempty"`
+	SourceRef       string                 `json:"source_ref,omitempty"`
+	LifecycleState  string                 `json:"lifecycle_state,omitempty"`
+	Revision        string                 `json:"revision,omitempty"`
+	Deferral        *AttentionDeferralInfo `json:"deferral,omitempty"`
 }
 
 // CanonicalProject extracts the lowercase project slug from a project-scoped actor

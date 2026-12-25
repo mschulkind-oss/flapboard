@@ -179,6 +179,9 @@ func (b *EventBatch) CommitBatchPair(t model.Ticket, first, second model.Event, 
 	if err != nil {
 		return model.Event{}, model.Event{}, err
 	}
+	if err := deleteDeferralsForEventTx(tx, second); err != nil {
+		return model.Event{}, model.Event{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return model.Event{}, model.Event{}, err
 	}

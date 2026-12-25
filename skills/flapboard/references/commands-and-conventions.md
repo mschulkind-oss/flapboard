@@ -41,7 +41,34 @@ When triaging an incoming ticket, reply with a 1-line commitment using these por
 - **Editable drafts:** Edit a comment body in place with `flapboard comment <ID> --edit <cid> --body "..." --as project:<repo>/agent` (preserving `edit_history`).
 - **Topics:** Subscribe projects with `flapboard projects update <slug> --add-topic <name>` and tag tickets with `--topic <name>` to fan out attention without self-echoes.
 - **Surveys & mute:** Send targeted surveys with `flapboard survey --to-topic <topic> | --to <proj> | --to-all ...`; mute noisy broadcast threads with `flapboard unwatch <ID> --as project:<slug>/agent`.
-- **Watchers:** Pass `--after-seq <seq>` from the event you just woke on when re-arming `flapboard watch --for <slug> ... --once --json` in parallel with `ack`/`update`.
+
+## Watch, Attention & Delegated Triage
+
+- **Primary watcher from turn 1:** Always start the durable primary watcher with `--cursor-file <path>` on turn 1 so switching from stateless to a cursor file on turn 2 never repeats unacknowledged turn-1 notices:
+  ```bash
+  flapboard watch --for <slug> --cursor-file /tmp/flapboard-<slug>.cursor.json --once --json
+  ```
+- **Re-arming with explicit cursors:**
+  ```bash
+  # Filter both /v1/attention and live SSE (safe to run in parallel with ack):
+  flapboard watch --for <slug> --after-seq <epoch>:<seq> --once --json
+  # Continue live SSE while still draining unacknowledged /v1/attention:
+  flapboard watch --for <slug> --since <epoch>:<seq> --once --json
+  ```
+  `--cursor-file` persists what the watcher emitted, not what your turn finished handling; if handling must survive a parent crash, persist the handled cursor yourself and re-arm with `--after-seq`.
+- **Short-lived triage worker (no live stream):** Defer the specific revision from `attention.pending` (or `flapboard show <ID>`) before re-arming the primary watcher — do not use `--skip-pending` or premature `ack`:
+  ```bash
+  flapboard defer <ID> --revision <token> --ttl 5m --as project:<slug>/agent
+  # Inspect hidden deferrals or cancel early:
+  flapboard attention --for <slug> --include-deferred
+  flapboard defer <ID> --cancel --as project:<slug>/agent
+  ```
+  The worker clears attention with `flapboard ack <ID> --revision <token>` or a status change; newer revisions and unrelated tickets wake the primary immediately, and TTL expiry automatically re-emits `attention.pending` if the worker dies.
+- **Live-stream delegate (secondary / design session):** Use the same project identity as the primary and hold a ticket-scoped stream with `--grace` instead of a second `--for` stream:
+  ```bash
+  flapboard watch --ticket <ID> --grace 30s --once --json
+  flapboard ack <ID> --revision <token> --as project:<slug>/agent
+  ```
 
 ## Conventions
 

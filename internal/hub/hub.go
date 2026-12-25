@@ -399,6 +399,8 @@ type Hub struct {
 	bus     *pubsub.PubSub[string, []model.Event]
 	// tw tracks live ticket-scoped (secondary) watchers; it has its own lock, independent of busMu.
 	tw *ticketWatchRegistry
+	// def tracks in-process expiry timers for ephemeral revision-scoped attention deferrals.
+	def *deferralRegistry
 	// roadmapBatch is set only while a composite update holds roadmapMu and its
 	// index event batch; read and written only under roadmapMu.
 	roadmapBatch    *index.EventBatch
@@ -539,6 +541,7 @@ func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, e
 		index: idx,
 		bus:   pubsub.New[string, []model.Event](64),
 		tw:    newTicketWatchRegistry(),
+		def:   newDeferralRegistry(),
 	}
 	idx.SetEventPublisher(h.publish)
 
@@ -575,6 +578,9 @@ func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, e
 	if _, err := h.PromoteQuarantinedTrustedTickets("", "hub:startup"); err != nil {
 		return nil, fmt.Errorf("promote quarantined trusted tickets: %w", err)
 	}
+	if err := h.rehydrateDeferrals(); err != nil {
+		return nil, fmt.Errorf("rehydrate attention deferrals: %w", err)
+	}
 	return h, nil
 }
 
@@ -601,6 +607,7 @@ func (h *Hub) Close() error {
 	h.closed = true
 	h.busMu.Unlock()
 	if !alreadyClosed {
+		h.def.shutdown()
 		h.tw.shutdown()
 		h.bus.Shutdown()
 	}
@@ -1356,6 +1363,9 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 	}
 	if err != nil {
 		return model.Ticket{}, fmt.Errorf("index update after disk write (run reindex): %w", err)
+	}
+	if cs == nil && evType != "ticket.watchers_changed" {
+		h.def.cancelTicket(updated.ID)
 	}
 
 	// When a blocker ticket transitions to a terminal status, wake downstream dependent
@@ -2116,6 +2126,7 @@ func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestRespo
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("index comment after disk write (run reindex): %w", err)
 	}
+	h.def.cancelTicket(updated.ID)
 	if in.Revision != "" {
 		// A revision-bound reply records the read, so it acknowledges the pair like an ack.
 		h.cancelTicketWatchGrace(model.CanonicalProject(in.Actor), updated.ID)
@@ -2601,8 +2612,20 @@ func (h *Hub) TicketsByIDs(ids []string) (map[string]model.Ticket, error) {
 // ListAttentionWithBlockerFilter validates adopted projects, then computes attention with hidden
 // blockers excluded via visibleBlocker (a nil func permits all).
 func (h *Hub) ListAttentionWithBlockerFilter(forProjects []string, includeResolved bool, visibleBlocker func(string) bool) ([]model.AttentionItem, error) {
+	res, err := h.ListAttentionWithOptions(forProjects, index.AttentionOptions{
+		IncludeResolved: includeResolved,
+		VisibleBlocker:  visibleBlocker,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.Items, nil
+}
+
+// ListAttentionWithOptions validates adopted projects, then computes attention with the given options.
+func (h *Hub) ListAttentionWithOptions(forProjects []string, opts index.AttentionOptions) (index.AttentionListResult, error) {
 	if len(forProjects) == 0 {
-		return nil, fmt.Errorf("at least one project is required")
+		return index.AttentionListResult{}, fmt.Errorf("at least one project is required")
 	}
 	var cleaned []string
 	for _, raw := range forProjects {
@@ -2613,17 +2636,20 @@ func (h *Hub) ListAttentionWithBlockerFilter(forProjects []string, includeResolv
 		if slug != model.InboxProject {
 			if _, err := h.store.GetProject(slug); err != nil {
 				if errors.Is(err, store.ErrNotFound) {
-					return nil, fmt.Errorf("%w: project %q is not adopted", store.ErrProjectNotAdopted, slug)
+					return index.AttentionListResult{}, fmt.Errorf("%w: project %q is not adopted", store.ErrProjectNotAdopted, slug)
 				}
-				return nil, err
+				return index.AttentionListResult{}, err
 			}
 		}
 		cleaned = append(cleaned, slug)
 	}
 	if len(cleaned) == 0 {
-		return nil, fmt.Errorf("at least one project is required")
+		return index.AttentionListResult{}, fmt.Errorf("at least one project is required")
 	}
-	return h.index.ListAttentionWithBlockerFilter(cleaned, includeResolved, visibleBlocker)
+	if opts.Now.IsZero() {
+		opts.Now = h.now()
+	}
+	return h.index.ListAttentionWithOptions(cleaned, opts)
 }
 
 // AckTicket records a monotonic acknowledgement watermark for actor's canonical project on ticket id.
@@ -2664,6 +2690,7 @@ func (h *Hub) AckTicket(id, actor, scopeProject string) (model.Ticket, error) {
 		return model.Ticket{}, fmt.Errorf("index ack after disk write (run reindex): %w", err)
 	}
 	h.cancelTicketWatchGrace(key, updated.ID)
+	h.def.cancel(key, updated.ID)
 	return updated, nil
 }
 
@@ -2714,6 +2741,7 @@ func (h *Hub) AckTicketRevision(id, actor, scopeProject, token string) (AckTicke
 		return AckTicketRevisionResult{}, fmt.Errorf("index ack after disk write (run reindex): %w", err)
 	}
 	h.cancelTicketWatchGrace(key, updated.ID)
+	h.def.cancel(key, updated.ID)
 	return AckTicketRevisionResult{Ticket: updated, Outcome: outcome}, nil
 }
 
@@ -2976,6 +3004,8 @@ func (h *Hub) moveTicket(id string, in MoveTicketInput, allow func(model.Ticket,
 	if err != nil {
 		return "", model.Ticket{}, fmt.Errorf("index moved ticket after disk write (run reindex): %w", err)
 	}
+	h.def.cancelTicket(oldID)
+	h.def.cancelTicket(moved.ID)
 	return oldID, moved, nil
 }
 
@@ -2993,6 +3023,7 @@ func (h *Hub) Reindex() (string, int, error) {
 	if err != nil {
 		return "", 0, err
 	}
+	h.def.clear()
 	actions, err := h.store.ListPRActions("", "")
 	if err != nil {
 		return "", 0, err

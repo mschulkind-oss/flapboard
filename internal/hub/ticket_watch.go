@@ -254,6 +254,16 @@ func (h *Hub) publishTicketBubbleUp(k ticketWatchKey) {
 		if it.TicketID != k.ticket {
 			continue
 		}
+		payload := map[string]any{
+			"for_project":       k.project,
+			"reason":            it.Reason,
+			"title":             it.Title,
+			"latest_comment_id": it.LatestCommentID,
+			"latest_actor":      it.LatestActor,
+		}
+		if it.Revision != "" {
+			payload["revision"] = it.Revision
+		}
 		h.publish(model.Event{
 			Type:      AttentionPendingEventType,
 			Project:   it.Project,
@@ -264,13 +274,7 @@ func (h *Hub) publishTicketBubbleUp(k ticketWatchKey) {
 			Actor:     "flapboard",
 			Targets:   []string{k.project},
 			Timestamp: time.Now().UTC(),
-			Payload: map[string]any{
-				"for_project":       k.project,
-				"reason":            it.Reason,
-				"title":             it.Title,
-				"latest_comment_id": it.LatestCommentID,
-				"latest_actor":      it.LatestActor,
-			},
+			Payload:   payload,
 		})
 		return
 	}

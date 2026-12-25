@@ -91,6 +91,7 @@ func (h *Hub) UpdateTicketWithComment(id string, in UpdateWithCommentInput) (mod
 		return model.Ticket{}, prep.comment, err
 	}
 	// Step 5: post-publish work.
+	h.def.cancelTicket(updated.ID)
 	if cs.after != nil {
 		cs.after()
 	}

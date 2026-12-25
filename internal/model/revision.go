@@ -115,3 +115,14 @@ func ClassifyTicketRevision(r TicketRevision, canonicalID string, aliases []stri
 	}
 	return RevisionChanged, nil
 }
+
+// MaxCommentNumber returns the highest numeric comment ID (c<N>) across comments, or 0 if none.
+func MaxCommentNumber(comments []Comment) int {
+	maxN := 0
+	for _, c := range comments {
+		if n, err := strconv.Atoi(strings.TrimPrefix(c.ID, "c")); err == nil && n > maxN {
+			maxN = n
+		}
+	}
+	return maxN
+}

@@ -50,43 +50,32 @@ To answer or reply after reading a ticket, pass the revision token from `flapboa
 
 ### 5. Start (or Resume) the Zero-Polling Background Watcher
 
-Keep one scoped watcher running via your harness's wake-on-event primitive (see `background-watchers` skill):
+Keep one scoped primary watcher running via your harness's wake-on-event primitive (see `background-watchers` skill), passing `--cursor-file <path>` from **turn 1** so later turns never repeat turn-1 items in a stateless-to-cursor-file jump:
 
 ```bash
-flapboard watch --for <slug> [--for <tool2>...] [--after-seq <seq>] --once --json
+flapboard watch --for <slug> [--for <tool2>...] --cursor-file <path> --once --json
 ```
 
-- `--for` drains persistent `/v1/attention` first (`attention.pending`), then streams live SSE with ~0% CPU and zero self-echoes.
-- Reply or run `flapboard show <ID>`, then `flapboard ack <ID> --revision <token> --as project:<slug>/agent` (the token from that `show`) to clear attention, then immediately re-arm `watch`. A revision-less `ack` clears attention without checking what you read.
-- Inspect pending queue anytime with `flapboard attention --for <slug> [--json]`.
+- `--for` drains persistent `/v1/attention` first (`attention.pending`, carrying `revision`), then streams live SSE with ~0% CPU and zero self-echoes.
+- Inspect pending/deferred items anytime with `flapboard attention --for <slug> [--include-deferred] [--json]`.
+- Extended examples live in [references/commands-and-conventions.md](references/commands-and-conventions.md).
 
 #### Independent watcher loop: handle, acknowledge, resume
 
-A `watch --once --json` run is independent of your turn. It exits after its first wake, which is either a pending `attention.pending` item drained from `/v1/attention` or the first live event. A wake can print several JSON lines: a pending batch can hold several notices, and a live event that belongs to a batch can be followed by the rest of that batch before the run exits. Treat every wake as possibly multi-notice.
+A `watch --once --json` run exits after its first wake (a pending `/v1/attention` batch or a live SSE event/batch) and may print multiple JSON lines; handle every line. A `--once` run cancelled before any event prints nothing and returns a cancellation error.
 
-1. **Handle each notice:** for an `attention.pending` line, reply, triage, or update the ticket it names. For a live event line, act on the ticket it names (its `display_id` and `type`). Do not stop at the first line.
-2. **Acknowledge pending attention for each handled scope:** run `flapboard show <ID>`, then `flapboard ack <ID> --revision <token> --as project:<for_project>/agent` for each handled `attention.pending` notice (using the notice's `for_project` when watching multiple `--for` scopes). Use the revision token from the `show` you handled, so a reply that arrived after your read stays visible. A stream event itself has no separate stream ack, **but** a live event (such as a targeted `comment.created`) can announce a change that also creates a pending attention entry — acknowledge that corresponding attention entry for the affected project scope before advancing `--after-seq`, or `--after-seq` will hide the unacknowledged notice on the next run. Acknowledged items leave `flapboard attention --for <for_project>`.
-3. **Re-arm from the last cursor you handled:** after the whole wake is handled, note the highest `<epoch>:<seq>` you handled and re-arm preserving **all** watched `--for` scopes with one of:
-   - `--after-seq <epoch>:<seq>` to drop everything you handled. It filters both the pending attention queue and the live stream, so handled notices and events at or below the cutoff do not wake the watcher again. Use it after handling and acknowledging pending attention, or after a live event once any corresponding attention entry has been acknowledged.
-   - `--since <epoch>:<seq>` to continue the live stream while still checking pending attention. It sets only the live stream's starting cursor. It does **not** filter the pending attention queue, so an unacknowledged attention item at or below that cursor can still wake the watcher.
-
-   ```bash
-   flapboard watch --for <slug1> [--for <slug2>...] --after-seq <epoch>:<seq> --once --json
-   flapboard watch --for <slug1> [--for <slug2>...] --since <epoch>:<seq> --once --json
-   ```
-
-When you re-arm with `--after-seq`, the ack and the re-arm can run in parallel, since the cutoff already excludes what you handled.
-
-`--cursor-file <path>` saves the watcher's own progress between runs. The file is written after the watcher prints an item, not after you handle it. If you stop after the watcher prints but before you handle the item, a restart from the saved cursor skips that item. Use `--cursor-file` to track what was emitted; if handling must survive a crash, record the handled cursor yourself and re-arm with `--after-seq`. A cursor file resumes from its saved position unless `--since` or `--after-seq` is given.
-
-A `--once` run cancelled before any event prints nothing and returns a cancellation error rather than completing, so a stopped watcher is not mistaken for a completed wake.
+1. **Handle directly:** act on each ticket, then clear attention with `flapboard show <ID>` and `flapboard ack <ID> --revision <token> --as project:<for_project>/agent` (or use `revision` from `attention.pending`; a live event can also create pending attention that must be acknowledged before advancing `--after-seq`).
+2. **Delegate to a short-lived worker (no live stream):** before re-arming, defer just that revision with `flapboard defer <ID> --revision <token> --ttl <dur> --as project:<for_project>/agent` (default `5m`, max `24h`), then immediately re-arm the primary watcher — no `--skip-pending` or premature `ack`. The worker clears attention (`ack --revision <token>` or status change); newer revisions or other tickets still wake the primary immediately, and if the worker dies without handling it, TTL expiry re-emits `attention.pending`. Use `flapboard defer <ID> --cancel` to drop a deferral early.
+3. **Re-arm** preserving all watched `--for` scopes:
+   - Reuse `--cursor-file <path>` (tracks emitted progress; if handling must survive a parent crash, persist the handled cursor yourself and pass `--after-seq <epoch>:<seq>`).
+   - `--after-seq <epoch>:<seq>` filters both `/v1/attention` and live SSE (safe to run in parallel with `ack`); `--since <epoch>:<seq>` filters only live SSE while still draining unacknowledged attention.
 
 #### Secondary / Design Sessions
 
 This is an extra, independent watcher for a single ticket; it does not replace the one durable primary loop above.
 Secondary and design sessions use the same project identity as the primary, and never run the broad `--for` stream.
-For tickets you care about, run `flapboard watch --ticket <ID> --once --json`, and run `flapboard ack <ID>` when handled.
-While that secondary watch is connected, the primary `--for` stream does not repeat the ticket's live events; a `--once` re-arm within the grace window (default 15s, `--grace <duration>`) keeps that suppression. If the ticket still has unacknowledged attention when the grace window expires, the primary stream receives an `attention.pending` item. `--all-events` on the primary restores duplicate live delivery.
+When a delegate holds a live stream on a ticket, run `flapboard watch --ticket <ID> --grace <dur> --once --json` (or `flapboard watch --ticket <ID> --once --json` for the default 15s grace), and run `flapboard ack <ID>` when handled.
+While connected and within `--grace` across `--once` re-arms, the primary `--for` stream suppresses that ticket's live events; if unacknowledged when grace expires, the primary receives `attention.pending`. `--all-events` on the primary restores duplicate live delivery.
 
 ### 6. Report Check-In Summary
 

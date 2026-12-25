@@ -105,10 +105,14 @@ func (f EventFilter) Matches(ev model.Event) bool {
 		if ev.LifecycleState == model.LifecycleQuarantined {
 			return false
 		}
-		// Pure attention-queue acknowledgments and passive watcher-list edits
-		// by another project never require action from a project-duty watcher
+		// Pure attention-queue acknowledgments, passive watcher-list edits, and ephemeral
+		// deferral-expiry sequence markers never require action from a project-duty watcher
 		// unless explicitly requested via Types.
-		if (ev.Type == "ticket.acked" || ev.Type == "ticket.watchers_changed") && len(f.Types) == 0 {
+		if (ev.Type == "ticket.acked" || ev.Type == "ticket.watchers_changed" || ev.Type == model.AttentionDeferralExpiredEventType) && len(f.Types) == 0 {
+			return false
+		}
+		// Per-project attention wake and expiry events belong strictly to their named target project(s).
+		if (ev.Type == "attention.pending" || ev.Type == model.AttentionDeferralExpiredEventType) && len(ev.Targets) > 0 && !slicesIntersects(f.ForProjects, ev.Targets) {
 			return false
 		}
 		// Suppress self-authored events from any project in the duty set unless IncludeSelf is set.
@@ -772,6 +776,20 @@ func (idx *Index) initSchema() error {
 		synced_at TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (project, kind)
 	);
+
+	CREATE TABLE IF NOT EXISTS attention_deferrals (
+		project TEXT NOT NULL,
+		ticket_id TEXT NOT NULL,
+		revision TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		comment_num INTEGER NOT NULL,
+		deferred_seq INTEGER NOT NULL,
+		deferred_at TEXT NOT NULL,
+		expires_at TEXT NOT NULL,
+		gen INTEGER NOT NULL,
+		PRIMARY KEY (project, ticket_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_attention_deferrals_ticket ON attention_deferrals(ticket_id);
 	`
 	if _, err := idx.db.Exec(ddl); err != nil {
 		return fmt.Errorf("init schema: %w", err)
@@ -823,6 +841,7 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		`DELETE FROM snapshot_state`,
 		`DELETE FROM trust_history`,
 		`DELETE FROM judgment_requests`,
+		`DELETE FROM attention_deferrals`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return "", 0, fmt.Errorf("clear table: %w", err)
@@ -940,6 +959,9 @@ func (idx *Index) moveTicketAndEvent(oldID string, moved model.Ticket, comments 
 	if _, err := tx.Exec(`DELETE FROM ticket_dependencies WHERE ticket_id = ?`, oldID); err != nil {
 		return model.Event{}, err
 	}
+	if _, err := tx.Exec(`DELETE FROM attention_deferrals WHERE ticket_id = ? OR ticket_id = ?`, oldID, moved.ID); err != nil {
+		return model.Event{}, err
+	}
 	if _, err := tx.Exec(`UPDATE trust_history SET ticket_id = ? WHERE ticket_id = ?`, moved.ID, oldID); err != nil {
 		return model.Event{}, err
 	}
@@ -1026,6 +1048,9 @@ func (idx *Index) upsertTicketAndEvent(t model.Ticket, ev model.Event, idempoten
 	if err != nil {
 		return model.Event{}, err
 	}
+	if err := deleteDeferralsForEventTx(tx, ev); err != nil {
+		return model.Event{}, err
+	}
 	if idempotencyKey != "" {
 		if err := recordIdempotencyTx(tx, idempotencyKey, "ticket", t.ID, t.ID); err != nil {
 			return model.Event{}, err
@@ -1107,6 +1132,9 @@ func (idx *Index) addCommentAndEvent(t model.Ticket, c model.Comment, ev model.E
 	populateEventProvenance(&ev, t)
 	ev, err = appendEventTx(tx, ev)
 	if err != nil {
+		return model.Event{}, err
+	}
+	if err := deleteDeferralsForEventTx(tx, ev); err != nil {
 		return model.Event{}, err
 	}
 	if idempotencyKey != "" {
@@ -3619,6 +3647,9 @@ func (idx *Index) appendEvent(ev model.Event) (model.Event, error) {
 	if err != nil {
 		return model.Event{}, err
 	}
+	if err := deleteDeferralsForEventTx(tx, ev); err != nil {
+		return model.Event{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return model.Event{}, err
 	}
@@ -4672,40 +4703,31 @@ func attentionWatermarkFor(t model.Ticket, comments []model.Comment, p string, e
 // Fulfillment is evaluated strictly over visible blocker rows, and lifecycle_transition catch-up
 // requires exact event-time subscriber eligibility. ListAttention itself is unchanged.
 func (idx *Index) ListAttentionWithBlockerFilter(forProjects []string, includeResolved bool, visibleBlocker func(string) bool) ([]model.AttentionItem, error) {
-	seenProj := make(map[string]bool, len(forProjects))
-	projs := make([]string, 0, len(forProjects))
-	for _, p := range forProjects {
-		p = strings.ToLower(strings.TrimSpace(p))
-		if p != "" && !seenProj[p] {
-			seenProj[p] = true
-			projs = append(projs, p)
-		}
-	}
-	if len(projs) == 0 {
-		return nil, nil
-	}
-
-	// Rows are loaded under the index lock and the lock is released before evaluation,
-	// so visibleBlocker may safely read the index (e.g. Hub.GetTicket) without re-entering the lock.
-	in, err := idx.loadBlockerAttentionInputs(projs, includeResolved)
+	res, err := idx.ListAttentionWithOptions(forProjects, AttentionOptions{
+		IncludeResolved: includeResolved,
+		VisibleBlocker:  visibleBlocker,
+	})
 	if err != nil {
 		return nil, err
 	}
-	return evaluateBlockerAttention(in, projs, includeResolved, visibleBlocker), nil
+	return res.Items, nil
 }
 
 // blockerAttentionInputs is everything ListAttentionWithBlockerFilter needs, fully loaded into memory.
 type blockerAttentionInputs struct {
-	tickets           []model.Ticket
-	topicsByProject   map[string][]string
-	commentsByTicket  map[string][]model.Comment
-	latestSeqByTicket map[string]int64
-	depSeqsByTicket   map[string][]attnDepSeq
-	blockersByTicket  map[string][]attnBlockerRow
-	subsByTicket      map[string]map[string]model.LifecycleSubscription
-	eventsByTicket    map[string][]attnEvent
+	tickets                   []model.Ticket
+	topicsByProject           map[string][]string
+	commentsByTicket          map[string][]model.Comment
+	latestSeqByTicket         map[string]int64
+	latestRelevantSeqByTicket map[string]int64
+	depSeqsByTicket           map[string][]attnDepSeq
+	blockersByTicket          map[string][]attnBlockerRow
+	subsByTicket              map[string]map[string]model.LifecycleSubscription
+	eventsByTicket            map[string][]attnEvent
 	// boardTypeByProject maps a lowercase project slug to its normalized board type.
-	boardTypeByProject map[string]string
+	boardTypeByProject  map[string]string
+	deferralsByProject  map[string]map[string]model.AttentionDeferral
+	expiredSeqByProject map[string]map[string]int64
 }
 
 // attnDepSeq is one blocker-scoped dependency event: its seq and the blocker it names.
@@ -4805,6 +4827,7 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 
 	commentsByTicket := make(map[string][]model.Comment)
 	latestSeqByTicket := make(map[string]int64)
+	latestRelevantSeqByTicket := make(map[string]int64)
 	depSeqsByTicket := make(map[string][]attnDepSeq)
 	blockersByTicket := make(map[string][]attnBlockerRow)
 	subsByTicket := make(map[string]map[string]model.LifecycleSubscription)
@@ -4827,15 +4850,23 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 			commentsByTicket[c.TicketID] = append(commentsByTicket[c.TicketID], c)
 		}
 
-		sRows, err := idx.db.Query(`SELECT ticket_id, MAX(seq) FROM events WHERE ticket_id IN (`+placeholders(len(chunk))+`) AND type NOT IN ('ticket.dependency_resolved', 'ticket.all_dependencies_resolved', 'ticket.dependency_declined', 'ticket.dependency_unfulfilled') GROUP BY ticket_id`, stringArgs(chunk)...)
+		sRows, err := idx.db.Query(`
+			SELECT ticket_id,
+			       MAX(seq),
+			       COALESCE(MAX(CASE WHEN type NOT IN ('ticket.acked', 'ticket.watchers_changed') THEN seq END), 0)
+			FROM events
+			WHERE ticket_id IN (`+placeholders(len(chunk))+`)
+			  AND type NOT IN ('ticket.dependency_resolved', 'ticket.all_dependencies_resolved', 'ticket.dependency_declined', 'ticket.dependency_unfulfilled', 'attention.deferral_expired')
+			GROUP BY ticket_id`, stringArgs(chunk)...)
 		if err != nil {
 			return zero, fmt.Errorf("list attention seq: %w", err)
 		}
 		for sRows.Next() {
 			var tid string
-			var maxSeq int64
-			if err := sRows.Scan(&tid, &maxSeq); err == nil {
+			var maxSeq, maxRelSeq int64
+			if err := sRows.Scan(&tid, &maxSeq, &maxRelSeq); err == nil {
 				latestSeqByTicket[tid] = maxSeq
+				latestRelevantSeqByTicket[tid] = maxRelSeq
 			}
 		}
 		_ = sRows.Close()
@@ -4959,16 +4990,28 @@ func (idx *Index) loadBlockerAttentionInputs(projs []string, includeResolved boo
 		_ = eRows.Close()
 	}
 
+	deferralsByProject, err := loadAttentionDeferralsLocked(idx.db, projs, candidateIDs)
+	if err != nil {
+		return zero, err
+	}
+	expiredSeqByProject, err := loadExpiredDeferralSeqsLocked(idx.db, projs, candidateIDs)
+	if err != nil {
+		return zero, err
+	}
+
 	return blockerAttentionInputs{
-		tickets:            tickets,
-		topicsByProject:    topicsByProject,
-		commentsByTicket:   commentsByTicket,
-		latestSeqByTicket:  latestSeqByTicket,
-		depSeqsByTicket:    depSeqsByTicket,
-		blockersByTicket:   blockersByTicket,
-		subsByTicket:       subsByTicket,
-		eventsByTicket:     eventsByTicket,
-		boardTypeByProject: boardTypeByProject,
+		tickets:                   tickets,
+		topicsByProject:           topicsByProject,
+		commentsByTicket:          commentsByTicket,
+		latestSeqByTicket:         latestSeqByTicket,
+		latestRelevantSeqByTicket: latestRelevantSeqByTicket,
+		depSeqsByTicket:           depSeqsByTicket,
+		blockersByTicket:          blockersByTicket,
+		subsByTicket:              subsByTicket,
+		eventsByTicket:            eventsByTicket,
+		boardTypeByProject:        boardTypeByProject,
+		deferralsByProject:        deferralsByProject,
+		expiredSeqByProject:       expiredSeqByProject,
 	}, nil
 }
 
@@ -4988,27 +5031,62 @@ func visibleWatermark(base int64, deps []attnDepSeq, visibleBlocker func(string)
 	return latest
 }
 
-func evaluateBlockerAttention(in blockerAttentionInputs, projs []string, includeResolved bool, visibleBlocker func(string) bool) []model.AttentionItem {
+func evaluateBlockerAttentionWithOptions(in blockerAttentionInputs, projs []string, includeResolved, includeDeferred bool, visibleBlocker func(string) bool, now time.Time) AttentionListResult {
 	tickets := in.tickets
 	topicsByProject := in.topicsByProject
 	commentsByTicket := in.commentsByTicket
 	latestSeqByTicket := in.latestSeqByTicket
+	latestRelevantSeqByTicket := in.latestRelevantSeqByTicket
 	blockersByTicket := in.blockersByTicket
 	subsByTicket := in.subsByTicket
 	eventsByTicket := in.eventsByTicket
 
 	var out []model.AttentionItem
+	deferredCount := 0
 	for _, t := range tickets {
 		if t.Draft || t.IsQuarantined() {
 			continue
 		}
 		comments := commentsByTicket[t.ID]
+		maxCommentNum := model.MaxCommentNumber(comments)
 		blockers := visibleBlockerRows(blockersByTicket[t.ID], visibleBlocker)
 		events := eventsByTicket[t.ID]
+		baseSeq := visibleWatermark(latestSeqByTicket[t.ID], in.depSeqsByTicket[t.ID], visibleBlocker)
+		relevantSeq := visibleWatermark(latestRelevantSeqByTicket[t.ID], in.depSeqsByTicket[t.ID], visibleBlocker)
 		for _, p := range projs {
-			if item, ok := blockerAwareAttention(t, in.boardTypeByProject[strings.ToLower(t.Project)], comments, p, topicsByProject[p], blockers, events, subsByTicket[t.ID][p], visibleBlocker, includeResolved, visibleWatermark(latestSeqByTicket[t.ID], in.depSeqsByTicket[t.ID], visibleBlocker)); ok {
-				out = append(out, item)
+			latestSeq := baseSeq
+			if expSeq := in.expiredSeqByProject[p][t.ID]; expSeq > latestSeq {
+				latestSeq = expSeq
 			}
+			item, ok := blockerAwareAttention(t, in.boardTypeByProject[strings.ToLower(t.Project)], comments, p, topicsByProject[p], blockers, events, subsByTicket[t.ID][p], visibleBlocker, includeResolved, latestSeq)
+			if !ok {
+				continue
+			}
+			readAt := t.UpdatedAt
+			if item.WaitingSince.After(readAt) {
+				readAt = item.WaitingSince
+			}
+			if readAt.After(now) {
+				readAt = now
+			}
+			item.Revision = model.FormatTicketRevision(model.TicketRevision{
+				TicketID:   t.ID,
+				UpdatedAt:  t.UpdatedAt,
+				CommentNum: maxCommentNum,
+				ReadAt:     readAt,
+			})
+			if def, hasDef := in.deferralsByProject[p][t.ID]; hasDef && model.DeferralCoversTicket(def, t.UpdatedAt, maxCommentNum, relevantSeq, now) {
+				if !includeDeferred {
+					deferredCount++
+					continue
+				}
+				item.Deferral = &model.AttentionDeferralInfo{
+					Revision:   def.Revision,
+					DeferredAt: def.DeferredAt,
+					ExpiresAt:  def.ExpiresAt,
+				}
+			}
+			out = append(out, item)
 		}
 	}
 
@@ -5037,7 +5115,7 @@ func evaluateBlockerAttention(in blockerAttentionInputs, projs []string, include
 		}
 		return out[i].TicketID < out[j].TicketID
 	})
-	return out
+	return AttentionListResult{Items: out, DeferredCount: deferredCount}
 }
 
 // visibleBlockerRows keeps only dependency rows whose blocker the viewer may read. A nil predicate permits all rows.

@@ -38,6 +38,7 @@ type projectedLog struct {
 	Readable             []model.Event
 	ProjectedSeqByGlobal map[int64]int64
 	LatestProjectedSeq   map[string]int64
+	ExpiredProjectedSeq  map[string]map[string]int64
 	Gate                 *readGate
 	LoadErr              bool
 	NotProjected         bool
@@ -158,6 +159,7 @@ func (s *Server) projectedEventLog(p policy.Principal, bound []string, allowAnon
 			LastGlobalSeq:        lastGlobalSeq,
 			ProjectedSeqByGlobal: make(map[int64]int64, len(readable)),
 			LatestProjectedSeq:   make(map[string]int64),
+			ExpiredProjectedSeq:  make(map[string]map[string]int64),
 			Gate:                 snapGate,
 		}
 		for i, ev := range readable {
@@ -167,7 +169,17 @@ func (s *Server) projectedEventLog(p policy.Principal, bound []string, allowAnon
 			out.Readable = append(out.Readable, ev)
 			out.ProjectedSeqByGlobal[curGlobalSeqs[i]] = pseq
 			if ev.TicketID != "" {
-				out.LatestProjectedSeq[ev.TicketID] = pseq
+				if ev.Type == model.AttentionDeferralExpiredEventType {
+					if fp, _ := ev.Payload["for_project"].(string); fp != "" {
+						fp = strings.ToLower(strings.TrimSpace(fp))
+						if out.ExpiredProjectedSeq[fp] == nil {
+							out.ExpiredProjectedSeq[fp] = make(map[string]int64)
+						}
+						out.ExpiredProjectedSeq[fp][ev.TicketID] = pseq
+					}
+				} else {
+					out.LatestProjectedSeq[ev.TicketID] = pseq
+				}
 			}
 		}
 		return out, nil
