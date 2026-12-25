@@ -2515,6 +2515,13 @@ type GraphNode struct {
 	UpstreamExpanded   bool   `json:"upstream_expanded"`
 	DownstreamExpanded bool   `json:"downstream_expanded"`
 	IsRoot             bool   `json:"is_root,omitempty"`
+	// HumanRank is the canonical human_rank, present only when set (same as the ticket projection).
+	HumanRank *int64 `json:"human_rank,omitempty"`
+	// SelfFiled is derived from canonical state before request redaction.
+	SelfFiled bool `json:"self_filed"`
+	// AllDependenciesFulfilled is the server-derived aggregate over the node's complete direct
+	// prerequisite set, independent of which prerequisite rows the graph page renders.
+	AllDependenciesFulfilled bool `json:"all_dependencies_fulfilled"`
 }
 
 // GraphEdge is a visible prerequisite link from From to To (TG-D11).
@@ -2557,4 +2564,18 @@ type TicketGraph struct {
 	DeclinedPrerequisites []GraphDeclinedPrerequisite `json:"declined_prerequisites"`
 	Issues                []GraphIssue                `json:"issues"`
 	Pagination            GraphPagination             `json:"pagination"`
+}
+
+// PrerequisitesFulfilled reports whether every direct prerequisite in ids resolves to a loaded ticket
+// that classifies as fulfilled. The empty set is fulfilled. A prerequisite absent from loaded (dangling
+// or failed to load) and any non-fulfilled classification, including declined, force false. It never
+// reads visibility, so callers must pass the complete canonical prerequisite set.
+func PrerequisitesFulfilled(ids []string, loaded map[string]Ticket) bool {
+	for _, id := range ids {
+		t, ok := loaded[id]
+		if !ok || DependencyFulfillment(t) != FulfillmentFulfilled {
+			return false
+		}
+	}
+	return true
 }

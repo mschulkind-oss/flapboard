@@ -71,6 +71,9 @@ func loadLinks(gate *readGate, ids []string) ([]index.IndexedDependencyEdge, map
 	return edges, tickets, nil
 }
 
+// boolOr dereferences a derived flag, treating an unset flag as false (never fulfilled).
+func boolOr(v *bool) bool { return v != nil && *v }
+
 // linkSet is the visible neighborhood of one ticket. Self-loops are reported separately so they
 // never inflate neighbor counts; dangling prerequisite keys are those with no indexed ticket.
 type linkSet struct {
@@ -282,7 +285,9 @@ func buildTicketGraph(gate *readGate, rawID, direction string, limit int, cursor
 	unexpanded := false
 	nodes := make([]model.GraphNode, 0, len(nodeIDs))
 	for _, id := range nodeIDs {
-		t := pTickets[id]
+		// Derive before redaction: self_filed and the aggregate come from canonical state, and the
+		// aggregate reads the complete direct-prerequisite set, not the visible neighbor subset.
+		t := gate.deriveTicket(pTickets[id])
 		req := gate.redactRequest(t)
 		ls := neighbourSets(gate, pEdges, pTickets, id)
 		isRoot := id == root.ID
@@ -306,6 +311,10 @@ func buildTicketGraph(gate *readGate, rawID, direction string, limit int, cursor
 			UpstreamExpanded:   upExp,
 			DownstreamExpanded: downExp,
 			IsRoot:             isRoot,
+			HumanRank:          model.TicketHumanRank(t),
+			SelfFiled:          boolOr(t.SelfFiledView),
+			// Judged over the complete canonical prerequisite set, before the visible neighbor subset applies.
+			AllDependenciesFulfilled: boolOr(t.AllDependenciesFulfilledView),
 		}
 		if req.Request != nil {
 			n.Request = req.Request

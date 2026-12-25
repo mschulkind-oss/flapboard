@@ -2569,6 +2569,30 @@ func (h *Hub) DependencyEdgesForTickets(ids []string) ([]index.IndexedDependency
 	return h.index.DependencyEdgesForTickets(ids)
 }
 
+// AllDependenciesFulfilled reports whether every direct prerequisite of id is loaded and fulfilled
+// (model.PrerequisitesFulfilled). It reads the complete indexed prerequisite set, never a visible
+// subset, and any load failure answers false. Callers apply read gates only to the ticket itself.
+func (h *Hub) AllDependenciesFulfilled(id string) bool {
+	edges, err := h.DependencyEdgesForTickets([]string{id})
+	if err != nil {
+		return false
+	}
+	var prereqs []string
+	for _, e := range edges {
+		if e.TicketID == id {
+			prereqs = append(prereqs, e.DependsOnID)
+		}
+	}
+	if len(prereqs) == 0 {
+		return true
+	}
+	loaded, err := h.TicketsByIDs(prereqs)
+	if err != nil {
+		return false
+	}
+	return model.PrerequisitesFulfilled(prereqs, loaded)
+}
+
 // TicketsByIDs returns the indexed tickets for ids keyed by canonical ID (policy-unfiltered).
 func (h *Hub) TicketsByIDs(ids []string) (map[string]model.Ticket, error) {
 	return h.index.TicketsByIDs(ids)

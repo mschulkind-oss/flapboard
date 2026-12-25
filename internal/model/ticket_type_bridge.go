@@ -55,4 +55,10 @@ type Ticket struct {
 	UpdatedAt          time.Time            `yaml:"updated_at" json:"updated_at"`
 	// Request is the human request record (request.yaml); never written into ticket.md.
 	Request *HumanRequest `json:"request,omitempty" yaml:"-"`
+	// Derived read-model fields, set per response by the read gate from canonical state. Never written
+	// to ticket.md or the index, and nil on canonical reads. SelfFiledView is the deterministic
+	// self-filed boolean computed before request redaction; AllDependenciesFulfilledView is the
+	// aggregate over the complete direct-prerequisite set.
+	SelfFiledView                *bool `yaml:"-" json:"self_filed,omitempty"`
+	AllDependenciesFulfilledView *bool `yaml:"-" json:"all_dependencies_fulfilled,omitempty"`
 }

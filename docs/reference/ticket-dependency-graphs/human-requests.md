@@ -101,6 +101,13 @@ The `request:maintain` policy action (`internal/policy/policy.go`) and its HTTP 
 - **Older daemon routes:** An older daemon lacks `POST /v1/requests` and `POST /v1/tickets/{id}/responses`, returns a plain `404` with no error code, and writes nothing. The CLI reports client/server version skew with an upgrade hint (`...; nothing was written`) and never falls back to ordinary create or comment routes.
 - **Older daemon storage:** Older daemons read only `ticket.md` and `comments/*.md` and ignore and never rewrite `request.yaml` or `responses/*.yaml`. Rolling back and forward loses zero request data. Because `latest_outcome` is derived on read, a request marked `resolved` under an older daemon without a fulfilling response remains visible with its real (possibly empty) `latest_outcome` and classifies as `unconfirmed` fulfillment rather than `fulfilled`.
 
+## Bridge Wire Contract: Derived Fields and Response Events
+
+- **Derived ticket fields:** Ticket responses (`GET /v1/tickets/{id}`, list, write routes, and graph nodes) carry `self_filed` and `all_dependencies_fulfilled`, both derived server-side. `self_filed` is true when the canonical requester's project (or the reporter's, when no requester project applies) equals the ticket's project, and is computed before request redaction. `all_dependencies_fulfilled` is true only when every direct prerequisite is `fulfilled`; an empty set is true. `wontfix` is not fulfilled. A dangling, ambiguous, load-failed, or non-fulfilled prerequisite makes it false. Prerequisites the viewer cannot read still count, but their IDs, counts, and statuses are never disclosed.
+- **Graph nodes:** Each node carries the same `human_rank` (when set), `self_filed`, and `all_dependencies_fulfilled` as the ticket route, so a graph read and a ticket read agree for one viewer.
+- **`ticket.response_recorded` payload:** Emitted once per recorded response, before any `ticket.status_changed`. Payload keys: `ticket_id`, `display_id`, `project`, `request_type`, `outcome`, `comment_id`, and the resulting `status`. It carries no orchestrator, run, item, or lane fields.
+- **Additive compatibility:** Both derived fields are additive. Older clients decode tickets and graphs that include them and ignore unknown keys.
+
 ## What This Page Does Not Cover
 
 - Read-gate principal derivation lives in [`read-gate-and-web-aggregates.md`](./read-gate-and-web-aggregates.md).

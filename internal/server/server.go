@@ -1191,8 +1191,9 @@ func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	movedResponses := make([]map[string]any, 0, len(moved))
+	movedGate := s.newReadGateForRequest(r)
 	for _, t := range moved {
-		movedResponses = append(movedResponses, ticketResponse(t))
+		movedResponses = append(movedResponses, ticketResponse(movedGate.deriveTicket(t)))
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"project": adopted,
@@ -1596,7 +1597,7 @@ func (s *Server) handleGetTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	rawComments := comments
 	gate := s.newReadGateForRequest(r)
-	t = gate.sanitizeTicket(t)
+	t = gate.deriveTicket(gate.sanitizeTicket(t))
 	for i := range comments {
 		comments[i] = gate.sanitizeComment(comments[i])
 	}
@@ -5207,6 +5208,13 @@ func ticketResponse(t model.Ticket) map[string]any {
 	}
 	if r := model.TicketHumanRank(t); r != nil {
 		resp["human_rank"] = *r
+	}
+	resp["self_filed"] = model.SelfFiled(t)
+	if t.SelfFiledView != nil {
+		resp["self_filed"] = *t.SelfFiledView
+	}
+	if t.AllDependenciesFulfilledView != nil {
+		resp["all_dependencies_fulfilled"] = *t.AllDependenciesFulfilledView
 	}
 	return resp
 }

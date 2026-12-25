@@ -718,6 +718,7 @@ func (g *readGate) anyAudienceView() bool {
 // mutationTicket projects a ticket a write returns. Under an audience view on its project it is
 // sanitized like a read; other callers keep the response they have always had.
 func (g *readGate) mutationTicket(t model.Ticket) model.Ticket {
+	t = g.deriveTicket(t)
 	if g.roadmapViewFor(t.Project).kind == viewAudience {
 		return g.sanitizeTicket(t)
 	}
@@ -1230,7 +1231,26 @@ func (s *Server) enforceUpdateTicketPolicy(w http.ResponseWriter, r *http.Reques
 
 // redactRequest returns a copy of t whose request block withholds a requester the gate's principal
 // cannot discover. Only the request block is replaced; the input and its record are never mutated.
+// deriveTicket stamps the response-time derived fields onto t once. self_filed is computed from the
+// canonical ticket before any request redaction, so a withheld requester never changes it. The
+// aggregate all_dependencies_fulfilled comes from the complete direct-prerequisite set in the hub,
+// never from the caller's visible subset. Existing values are kept, so repeated stamping is a no-op.
+func (g *readGate) deriveTicket(t model.Ticket) model.Ticket {
+	if t.SelfFiledView == nil {
+		v := model.SelfFiled(t)
+		t.SelfFiledView = &v
+	}
+	if t.AllDependenciesFulfilledView == nil {
+		v := g.srv.hub.AllDependenciesFulfilled(t.ID)
+		t.AllDependenciesFulfilledView = &v
+	}
+	return t
+}
+
+// redactRequest withholds the requester the caller cannot read. It derives the self-filed and
+// aggregate fields first, so they reflect canonical state rather than the redacted view.
 func (g *readGate) redactRequest(t model.Ticket) model.Ticket {
+	t = g.deriveTicket(t)
 	if t.Request == nil {
 		return t
 	}
