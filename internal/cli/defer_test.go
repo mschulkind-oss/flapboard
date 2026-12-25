@@ -172,6 +172,9 @@ func TestDeferCLIEndToEndWatchHandoffAndCrashRecovery(t *testing.T) {
 	if !strings.Contains(incOut.String(), "[deferred until ") {
 		t.Fatalf("expected [deferred until ...] marker, got: %q", incOut.String())
 	}
+	if !strings.Contains(incOut.String(), "revision="+revA) {
+		t.Fatalf("expected text attention to show revision=%s, got: %q", revA, incOut.String())
+	}
 
 	// Unrelated ticket B arrives: parent re-arms and wakes on B (never repeating A).
 	tkB, _, err := h.CreateTicket(hub.CreateTicketInput{

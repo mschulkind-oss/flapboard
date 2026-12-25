@@ -3724,8 +3724,12 @@ func cmdAttention(args []string, stdout, stderr io.Writer) error {
 		if it.Deferral != nil {
 			deferred = " [deferred until " + it.Deferral.ExpiresAt.UTC().Format(time.RFC3339) + "]"
 		}
-		_, _ = fmt.Fprintf(stdout, "[%s] %-18s %s  [%s/%s]  %s%s%s%s\n",
-			it.ForProject, it.Reason, it.DisplayID, it.Status, it.Priority, it.Title, cid, actor, deferred)
+		rev := ""
+		if it.Revision != "" {
+			rev = " revision=" + it.Revision
+		}
+		_, _ = fmt.Fprintf(stdout, "[%s] %-18s %s  [%s/%s]  %s%s%s%s%s\n",
+			it.ForProject, it.Reason, it.DisplayID, it.Status, it.Priority, it.Title, cid, actor, deferred, rev)
 	}
 	if !*includeDeferred && resp.DeferredCount > 0 {
 		_, _ = fmt.Fprintf(stdout, "(%d deferred item(s) hidden; run with --include-deferred to inspect)\n", resp.DeferredCount)
@@ -4775,8 +4779,12 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 							return werr
 						}
 					} else {
-						if _, werr := fmt.Fprintf(stdout, "[attention:%s] %s %s (%s) — %s\n",
-							it.ForProject, it.Reason, it.DisplayID, it.Status, it.Title); werr != nil {
+						rev := ""
+						if it.Revision != "" {
+							rev = " revision=" + it.Revision
+						}
+						if _, werr := fmt.Fprintf(stdout, "[attention:%s] %s %s (%s) — %s%s\n",
+							it.ForProject, it.Reason, it.DisplayID, it.Status, it.Title, rev); werr != nil {
 							return werr
 						}
 					}
