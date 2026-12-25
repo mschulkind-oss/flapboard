@@ -154,6 +154,9 @@ func TestDeferHTTPValidationVisibilityAndSSEExpiry(t *testing.T) {
 				if curID != "" {
 					t.Fatalf("live attention.pending must omit SSE id: line, got id=%q", curID)
 				}
+				if !strings.Contains(curData, `"revision":"`) {
+					t.Fatalf("live expiry attention.pending must carry revision, got %s", curData)
+				}
 				gotExpiry = true
 				break
 			}
