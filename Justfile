@@ -181,7 +181,7 @@ dev host="0.0.0.0" port="":
         elif [[ "$h" == *:* ]]; then
             bind="$h"
         else
-            bind="$h:8312"
+            bind="$h:${PORT:-8312}"
         fi
     else
         bind="$h:$p"
@@ -224,7 +224,7 @@ dev-ro host="" port="" store="": web-ensure
         elif [[ "$h" == *:* ]]; then
             bind="$h"
         else
-            bind="$h:8312"
+            bind="$h:${PORT:-8312}"
         fi
     else
         bind="$h:$p"

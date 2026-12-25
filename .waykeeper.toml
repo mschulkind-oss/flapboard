@@ -1,0 +1,8 @@
+[ports.http]
+env = "PORT"
+caddy = true          # serves https://flapboard.localhost
+
+[[tabs]]
+name = "dev"
+command = "just dev"
+ports = ["http"]
