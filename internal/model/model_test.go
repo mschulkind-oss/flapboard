@@ -88,14 +88,43 @@ func TestSlugifyForProjectAndWordBoundaries(t *testing.T) {
 }
 
 func TestValidateProjectSlug(t *testing.T) {
-	for _, valid := range []string{"tillr", "yolo-jail", "v2-app"} {
+	for _, valid := range []string{"tillr", "yolo-jail", "v2-app", "3d", "3d-printing", "2fa-service", "foo-2b", "123app"} {
 		if err := ValidateProjectSlug(valid); err != nil {
 			t.Errorf("ValidateProjectSlug(%q) unexpected err: %v", valid, err)
 		}
 	}
-	for _, invalid := range []string{"", "TILLR", "123app", "bad_slug", "../escape", "a--b"} {
+	for _, invalid := range []string{"", "TILLR", "FOO", "2026", "foo-2", "123-456", "-foo", "foo-", "bad_slug", "foo_bar", "../escape", "a--b", "foo--bar"} {
 		if err := ValidateProjectSlug(invalid); err == nil {
 			t.Errorf("ValidateProjectSlug(%q) expected error", invalid)
+		}
+	}
+}
+
+func TestParseTicketIDDigitLeadingSegments(t *testing.T) {
+	cases := []struct {
+		raw        string
+		wantID     string
+		wantPrefix string
+		wantNum    int
+	}{
+		{"3D-1", "3D-1", "3D", 1},
+		{"3D-PRINTING-14-fix-bed", "3D-PRINTING-14", "3D-PRINTING", 14},
+		{"2FA-SERVICE-2", "2FA-SERVICE-2", "2FA-SERVICE", 2},
+		{"FOO-2B-14-phase-2-cleanup", "FOO-2B-14", "FOO-2B", 14},
+	}
+	for _, tc := range cases {
+		id, prefix, num, err := ParseTicketID(tc.raw)
+		if err != nil {
+			t.Errorf("ParseTicketID(%q) unexpected err: %v", tc.raw, err)
+			continue
+		}
+		if id != tc.wantID || prefix != tc.wantPrefix || num != tc.wantNum {
+			t.Errorf("ParseTicketID(%q) = (%q, %q, %d), want (%q, %q, %d)", tc.raw, id, prefix, num, tc.wantID, tc.wantPrefix, tc.wantNum)
+		}
+	}
+	for _, invalid := range []string{"2026-14", "123-456"} {
+		if _, _, _, err := ParseTicketID(invalid); err == nil {
+			t.Errorf("ParseTicketID(%q) expected error", invalid)
 		}
 	}
 }

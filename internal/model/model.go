@@ -905,15 +905,15 @@ func (e Event) Cursor() string {
 }
 
 var (
-	projectSlugRe = regexp.MustCompile(`^[a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)*$`)
-	ticketIDRe    = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9]*(?:-[A-Za-z][A-Za-z0-9]*)*)-([0-9]+)(?:-.*)?$`)
+	projectSlugRe = regexp.MustCompile(`^[0-9]*[a-z][a-z0-9]*(?:-[0-9]*[a-z][a-z0-9]*)*$`)
+	ticketIDRe    = regexp.MustCompile(`^([0-9]*[A-Za-z][A-Za-z0-9]*(?:-[0-9]*[A-Za-z][A-Za-z0-9]*)*)-([0-9]+)(?:-.*)?$`)
 	nonAlnumRe    = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
-// ValidateProjectSlug checks that project is a lowercase slug (e.g. "tillr", "yolo-jail").
+// ValidateProjectSlug checks that project is a lowercase slug (e.g. "tillr", "yolo-jail", "3d-printing").
 func ValidateProjectSlug(project string) error {
 	if !projectSlugRe.MatchString(project) {
-		return fmt.Errorf("invalid project slug %q: must be lowercase alphanumeric segments starting with a letter", project)
+		return fmt.Errorf("invalid project slug %q: must be lowercase alphanumeric segments containing at least one letter", project)
 	}
 	return nil
 }
@@ -937,7 +937,7 @@ func FormatTicketIDWithPrefix(prefix string, seq int) string {
 func ValidateIDPrefix(prefix string) error {
 	p := strings.ToUpper(strings.TrimSpace(prefix))
 	if !projectSlugRe.MatchString(strings.ToLower(p)) {
-		return fmt.Errorf("invalid id_prefix %q: must be alphanumeric segments starting with a letter", prefix)
+		return fmt.Errorf("invalid id_prefix %q: must be alphanumeric segments containing at least one letter", prefix)
 	}
 	return nil
 }

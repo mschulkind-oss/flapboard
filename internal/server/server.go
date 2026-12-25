@@ -621,7 +621,7 @@ func (s *Server) enforceTokenScope(w http.ResponseWriter, r *http.Request, tok c
 // proxyCallerNameRe is the workspace caller name grammar (PX-D13 in
 // docs/reference/per-token-proxy-scope.md), applied after normalizeProxyCallerSlug: one or
 // more runs of ASCII letters and digits joined by single '-', '_', '.' or space. Unlike
-// model.ValidateProjectSlug it accepts digit-leading segments and separators, because a
+// model.ValidateProjectSlug it accepts all-digit segments and separators, because a
 // caller name never becomes a project, ticket prefix, or store path.
 var proxyCallerNameRe = regexp.MustCompile(`^[a-z0-9]+(?:[-_. ][a-z0-9]+)*$`)
 

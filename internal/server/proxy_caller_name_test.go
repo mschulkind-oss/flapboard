@@ -75,8 +75,8 @@ func TestProxyCallerNameGrammar(t *testing.T) {
 			t.Errorf("identity(%q) code = %q, want caller_project_required", raw, code)
 		}
 	}
-	// Adoption stays strict: a digit-leading or separator slug is not a project slug.
-	for _, slug := range []string{"foo-2", "2fa-service", "foo_bar"} {
+	// Adoption stays strict: an all-digit segment or separator slug is not a project slug.
+	for _, slug := range []string{"2026", "foo-2", "foo_bar"} {
 		if model.ValidateProjectSlug(slug) == nil {
 			t.Errorf("ValidateProjectSlug(%q) accepted, want refused", slug)
 		}
