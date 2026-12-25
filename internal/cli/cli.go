@@ -296,7 +296,7 @@ Client commands (use FLAPBOARD_URL, FLAPBOARD_TOKEN, FLAPBOARD_ACTOR):
   update     Update ticket status, priority, severity, labels, or title
   move       Move a ticket to another adopted project
   merge      Merge duplicate ticket(s) into a canonical target ticket
-  attention  Show persistent unanswered tickets & replies waiting on your project(s) (--for)
+  attention  Show persistent unanswered tickets & replies waiting on your project(s) (--for), or the Needs You queue (--human)
   ack        Acknowledge one or more tickets' latest activity without posting a comment (--as)
   unwatch    Remove your project from a ticket's watchers and ack (alias: mute)
   watch      Catch up on pending attention (--for) and stream live SSE events
@@ -1562,7 +1562,8 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	severity := fs.String("severity", "", "optional impact severity (papercut|minor|major|blocker)")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
 	force := fs.Bool("force", false, "skip automatic pre-file duplicate/project check")
-	requestType := fs.String("request", "", "file a human request of type decision|approval (POST /v1/requests; managed project only)")
+	requestType := fs.String("request", "", "file a human request of type decision|approval|action (POST /v1/requests; managed project only)")
+	humanRank := fs.Int64("human-rank", 0, "optional Needs You rank integer (lower sorts first within a priority; omitted leaves the ticket unranked)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	var labels, topics, dependsOn, ctxPairs stringSlice
 	fs.Var(&labels, "label", "label (repeatable)")
@@ -1601,7 +1602,7 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	})
 	reqType := strings.TrimSpace(*requestType)
 	if requestSet && reqType == "" {
-		return errors.New("--request requires a type: decision|approval")
+		return errors.New("--request requires a type: decision|approval|action")
 	}
 	if reqType != "" {
 		if err := model.ValidateRequestType(reqType); err != nil {
@@ -1656,6 +1657,9 @@ func cmdFile(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := applyWatchOn(payload, extSource != ""); err != nil {
 		return err
 	}
+	if humanRankSet(fs) {
+		payload["human_rank"] = *humanRank
+	}
 	if extSource != "" {
 		payload["project"] = extSource
 		payload["board_type"] = model.BoardTypeExternal
@@ -1702,6 +1706,66 @@ func requestSummary(t model.Ticket) string {
 		return t.Request.Type + ", no response yet"
 	}
 	return t.Request.Type + ", latest: " + t.Request.LatestOutcome
+}
+
+// humanRankSet reports whether --human-rank was passed explicitly, so an absent flag omits the JSON key.
+func humanRankSet(fs *flag.FlagSet) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "human-rank" {
+			set = true
+		}
+	})
+	return set
+}
+
+// listTicketRow is one ticket row from a list or queue read, with the server's display ID.
+type listTicketRow struct {
+	model.Ticket
+	DisplayID string `json:"display_id"`
+}
+
+// writeRequestRows prints request rows in the order the server returned them: the shared Needs You
+// queue order (priority, human_rank, created_at, id). The client never reorders them.
+func writeRequestRows(stdout io.Writer, rows []listTicketRow) error {
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "TICKET\tSTATUS\tKIND\tPRIORITY\tTITLE")
+	for _, tk := range rows {
+		title := tk.Title
+		if tk.Request != nil {
+			title += " [request: " + requestSummary(tk.Ticket) + "]"
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", tk.DisplayID, tk.Status, tk.Kind, tk.Priority, title)
+	}
+	return tw.Flush()
+}
+
+// runAttentionHuman prints the Needs You queue from GET /v1/attention?human=1. The server owns the
+// selection, visibility and order; an optional project only narrows the set.
+func runAttentionHuman(baseURL, token, project string, asJSON bool, stdout, stderr io.Writer) error {
+	c, err := newClientWithStderr(baseURL, token, "", stderr)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("human", "1")
+	if project != "" {
+		q.Set("project", project)
+	}
+	var resp struct {
+		NeedsYou []listTicketRow `json:"needs_you"`
+	}
+	if err := c.doJSON(http.MethodGet, "/v1/attention?"+q.Encode(), nil, "", &resp); err != nil {
+		return dedicatedRouteSkewError(err, "GET /v1/attention?human=1")
+	}
+	if asJSON {
+		return writeIndentedJSON(stdout, resp)
+	}
+	if len(resp.NeedsYou) == 0 {
+		_, _ = fmt.Fprintln(stdout, "no Needs You requests")
+		return nil
+	}
+	return writeRequestRows(stdout, resp.NeedsYou)
 }
 
 // dedicatedRouteSkewError maps a plain 404 (no error code) from a dedicated request route to a
@@ -2010,7 +2074,8 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	noWatch := fs.Bool("no-watch", false, "do not auto-add actor to ticket watchers")
 	public := fs.Bool("public", false, "queue a public reply on a GitHub-sourced ticket (requires Web UI approval)")
 	closeIssue := fs.Bool("close-issue", false, "propose closing the linked GitHub issue when this public draft is approved")
-	responseOutcome := fs.String("response", "", "record a response to a human request: answered|granted|refused|changes_requested (POST /v1/tickets/{id}/responses; needs --respondent)")
+	responseOutcome := fs.String("response", "", "record a response to a human request: answered|granted|refused|changes_requested|completed|declined (POST /v1/tickets/{id}/responses; needs --respondent)")
+	keepOpen := fs.Bool("keep-open", false, "with --response, leave the ticket's status unchanged instead of resolving or wontfixing it")
 	respondent := fs.String("respondent", "", "who answered, as free text (required with --response)")
 	revisionToken := fs.String("revision", "", "revision token from show, so the reply or --response records that you read the ticket (POST /v1/tickets/{id}/comment-revision, or /response-revision with --response)")
 	idemKey := fs.String("idempotency-key", "", "optional Idempotency-Key header")
@@ -2019,19 +2084,24 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		return err
 	}
 	closeIssueSet := false
-	responseSet, respondentSet := false, false
+	responseSet, respondentSet, keepOpenSet := false, false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "response":
 			responseSet = true
 		case "respondent":
 			respondentSet = true
+		case "keep-open":
+			keepOpenSet = true
 		}
 	})
 	respOutcome := strings.TrimSpace(*responseOutcome)
 	respondentName := strings.TrimSpace(*respondent)
 	if responseSet && respOutcome == "" {
-		return errors.New("--response requires an outcome: answered|granted|refused|changes_requested")
+		return errors.New("--response requires an outcome: answered|granted|refused|changes_requested|completed|declined")
+	}
+	if keepOpenSet && respOutcome == "" {
+		return errors.New("--keep-open requires --response")
 	}
 	if respondentSet && respondentName == "" {
 		return errors.New("--respondent must not be empty")
@@ -2121,6 +2191,9 @@ func cmdComment(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 	if respOutcome != "" {
 		payload["outcome"] = respOutcome
 		payload["respondent"] = respondentName
+		if *keepOpen {
+			payload["keep_open"] = true
+		}
 	}
 	if respOutcome != "" {
 		route := "/v1/tickets/" + url.PathEscape(id) + "/responses"
@@ -2855,8 +2928,13 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 	fs.Var(&labels, "label", "label filter (repeatable)")
 	fs.Var(&topics, "topic", "topic filter (repeatable)")
 	all := fs.Bool("all", false, "include tickets of all statuses (default behavior when --status is omitted)")
+	requests := fs.Bool("requests", false, "list only human requests, in Needs You queue order (priority, then human_rank)")
+	selfFiled := fs.Bool("self-filed", false, "with --requests, keep only requests the caller filed for itself")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *selfFiled && !*requests {
+		return errors.New("--self-filed requires --requests")
 	}
 	if *all && len(statuses) > 0 {
 		return errors.New("cannot combine --all with --status")
@@ -2867,21 +2945,36 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 	}
 
 	q := buildFilterQuery(boardFilters, statuses, kinds, labels, topics, *reporter, *boardType, *updatedSince, *limit)
+	if *requests {
+		q.Set("requests", "1")
+	}
+	if *selfFiled {
+		q.Set("self_filed", "1")
+	}
 	c, err := newClientWithStderr(*baseURL, *token, "", stderr)
 	if err != nil {
 		return err
 	}
 	var resp struct {
-		Tickets []struct {
-			model.Ticket
-			DisplayID string `json:"display_id"`
-		} `json:"tickets"`
+		Tickets []listTicketRow `json:"tickets"`
 	}
 	if err := c.doJSON(http.MethodGet, "/v1/tickets?"+q.Encode(), nil, "", &resp); err != nil {
+		if *requests {
+			return dedicatedRouteSkewError(err, "GET /v1/tickets?requests=1")
+		}
 		return err
 	}
 	if *asJSON {
 		return writeIndentedJSON(stdout, resp.Tickets)
+	}
+	if *requests {
+		if err := writeRequestRows(stdout, resp.Tickets); err != nil {
+			return err
+		}
+		if len(resp.Tickets) == 0 {
+			writeEmptyState(stderr, "no open human requests")
+		}
+		return nil
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "TICKET\tSTATUS\tKIND\tTITLE")
@@ -2994,6 +3087,8 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	comment := fs.String("comment", "", "optional comment to post alongside this update")
 	commentFile := fs.String("comment-file", "", "read optional comment from file ('-' for stdin)")
 	duplicateOf := fs.String("duplicate-of", "", "merge this ticket as duplicate of target ticket ID")
+	humanRank := fs.Int64("human-rank", 0, "set the Needs You rank integer (lower sorts first within a priority)")
+	clearHumanRank := fs.Bool("clear-human-rank", false, "clear the Needs You rank (mutually exclusive with --human-rank)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	var addLabels, rmLabels, addTopics, rmTopics, addWatchers, rmWatchers, addDeps, rmDeps stringSlice
 	fs.Var(&addLabels, "add-label", "label to add (repeatable)")
@@ -3012,6 +3107,12 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	id, err = resolveSinglePositional(id, fs, "ticket ID is required", usage)
 	if err != nil {
 		return err
+	}
+	if humanRankSet(fs) && *clearHumanRank {
+		return errors.New("--human-rank cannot be combined with --clear-human-rank")
+	}
+	if (humanRankSet(fs) || *clearHumanRank) && strings.TrimSpace(*duplicateOf) != "" {
+		return errors.New("--human-rank and --clear-human-rank cannot be combined with --duplicate-of")
 	}
 	if strings.TrimSpace(*duplicateOf) != "" {
 		mergeArgs := []string{id, "--into", strings.TrimSpace(*duplicateOf)}
@@ -3086,6 +3187,12 @@ func cmdUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	if err := applyUpdateWatchOn(payload); err != nil {
 		return err
+	}
+	if humanRankSet(fs) {
+		payload["human_rank"] = *humanRank
+	}
+	if *clearHumanRank {
+		payload["human_rank"] = nil
 	}
 
 	commentText, err := resolveBody(*comment, *commentFile, stdin)
@@ -3540,9 +3647,23 @@ func cmdAttention(args []string, stdout, stderr io.Writer) error {
 	var forProjs stringSlice
 	fs.Var(&forProjs, "for", "responsible project slug (repeatable, or FLAPBOARD_FOR)")
 	includeResolved := fs.Bool("include-resolved", false, "include resolved/closed tickets")
+	human := fs.Bool("human", false, "show the cross-project Needs You request queue (GET /v1/attention?human=1); no --for needed")
+	project := fs.String("project", "", "with --human, narrow the Needs You queue to one project")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *human {
+		if len(forProjs) > 0 {
+			return errors.New("--human cannot be combined with --for")
+		}
+		if *includeResolved {
+			return errors.New("--human cannot be combined with --include-resolved")
+		}
+		return runAttentionHuman(*baseURL, *token, strings.TrimSpace(*project), *asJSON, stdout, stderr)
+	}
+	if strings.TrimSpace(*project) != "" {
+		return errors.New("--project requires --human (use --for to name a responsible project)")
 	}
 	projs := parseForProjects(forProjs)
 	if len(projs) == 0 {
