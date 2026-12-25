@@ -45,6 +45,8 @@ type Ticket struct {
 	Sensitivity            string                  `yaml:"sensitivity,omitempty" json:"sensitivity,omitempty"`
 	SourceRef              string                  `yaml:"source_ref,omitempty" json:"source_ref,omitempty"`
 	LifecycleState         string                  `yaml:"lifecycle_state,omitempty" json:"lifecycle_state,omitempty"`
+	// HumanRank is the optional human-assigned queue rank; nil means unranked. Zero and negative are valid ranks.
+	HumanRank *int64 `yaml:"human_rank,omitempty" json:"human_rank,omitempty"`
 	// WatcherRules are per-subscriber state/metadata subscriptions (D-AL4); keyed by subscriber.
 	WatcherRules map[string]WatcherRule `yaml:"watcher_rules,omitempty" json:"watcher_rules,omitempty"`
 	// TerminalChangedAt is the canonical time of the latest real transition into a terminal status.
