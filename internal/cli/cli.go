@@ -235,6 +235,9 @@ func nextSteps(err error, cmd string) []string {
 			if os.Getenv("FLAPBOARD_AUTH") == "proxy" {
 				steps = append(steps, "FLAPBOARD_AUTH=proxy is set: the trusted proxy must send X-Actor; check it with: flapboard doctor --client")
 			} else {
+				if hs.tokenPath != "" {
+					steps = append(steps, fmt.Sprintf("the hub rejected the token in %s: replace that file with a valid token, or remove it so another token source is used", hs.tokenPath))
+				}
 				steps = append(steps, "check your token with: flapboard doctor --client (set FLAPBOARD_TOKEN_FILE to a valid token)")
 				steps = append(steps, "owner handoff: ask the hub owner (host admin) to issue or rotate your token")
 			}
@@ -1429,7 +1432,7 @@ func doctorClientChecks(check func(string, error, string), stderr io.Writer, cfg
 		if err == nil {
 			defer func() { _ = resp.Body.Close() }()
 			if resp.StatusCode != http.StatusOK {
-				err = fmt.Errorf("unexpected status %s", resp.Status)
+				err = fmt.Errorf("unexpected status %s%s", resp.Status, rejectedTokenNote(resp.StatusCode, authRes.path))
 			} else {
 				var body map[string]any
 				if derr := json.NewDecoder(resp.Body).Decode(&body); derr != nil {
@@ -1465,7 +1468,7 @@ auth:
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		check("auth", fmt.Errorf("unexpected status %s", resp.Status), "")
+		check("auth", fmt.Errorf("unexpected status %s%s", resp.Status, rejectedTokenNote(resp.StatusCode, authRes.path)), "")
 		return
 	}
 	var body struct {
@@ -4365,7 +4368,7 @@ func fetchUnfilteredAttention(ctx context.Context, cfg watchConfig, httpClient *
 	body, _ := io.ReadAll(wd.reader(resp.Body))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("attention catch-up failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, "", fmt.Errorf("attention catch-up failed (%d): %s%s", resp.StatusCode, strings.TrimSpace(string(body)), rejectedTokenNote(resp.StatusCode, cfg.client.tokenPath))
 	}
 	var parsed struct {
 		Items []model.AttentionItem `json:"items"`
@@ -4514,7 +4517,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			attWD.stop()
 			_ = attResp.Body.Close()
 			if attResp.StatusCode >= 400 && attResp.StatusCode < 500 {
-				return fmt.Errorf("attention catch-up failed (%d): %s", attResp.StatusCode, strings.TrimSpace(string(attBody)))
+				return fmt.Errorf("attention catch-up failed (%d): %s%s", attResp.StatusCode, strings.TrimSpace(string(attBody)), rejectedTokenNote(attResp.StatusCode, cfg.client.tokenPath))
 			}
 			if attResp.StatusCode != http.StatusOK {
 				if !sleepBackoff() {
@@ -4678,7 +4681,7 @@ func watchStream(ctx context.Context, cfg watchConfig, stdout io.Writer) error {
 			wd.stop()
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-				return fmt.Errorf("watch failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(b)))
+				return fmt.Errorf("watch failed (%d): %s%s", resp.StatusCode, strings.TrimSpace(string(b)), rejectedTokenNote(resp.StatusCode, cfg.client.tokenPath))
 			}
 			if !sleepBackoff() {
 				if cfg.once && !printed {
@@ -4992,8 +4995,10 @@ func consumeSSEStreamBatch(body io.Reader, r watchRender, once bool, excludedAct
 }
 
 type apiClient struct {
-	baseURL       string
-	token         string
+	baseURL string
+	token   string
+	// tokenPath is the token file the bearer token was read from, empty when it came from a flag, env or config.yaml.
+	tokenPath     string
 	actor         string
 	callerProject string
 	http          *http.Client
@@ -5084,6 +5089,24 @@ type clientAuthResolution struct {
 	source  string
 	proxy   bool
 	warning string
+	// path is the token file the token was read from; empty when it came from a flag, env or config.yaml.
+	path string
+}
+
+// rejectedTokenPath returns the token file a 401 was sent with, or "" for any other status or token source.
+func rejectedTokenPath(status int, path string) string {
+	if status != http.StatusUnauthorized {
+		return ""
+	}
+	return path
+}
+
+// rejectedTokenNote names the rejected token file on a 401 so the operator knows which file to fix; never the token value.
+func rejectedTokenNote(status int, path string) string {
+	if p := rejectedTokenPath(status, path); p != "" {
+		return " (rejected token file: " + p + ")"
+	}
+	return ""
 }
 
 func resolveClientAuth(flagToken, cfgPath string, cfg *config.Config, requireToken bool) (clientAuthResolution, error) {
@@ -5114,7 +5137,7 @@ func resolveClientAuth(flagToken, cfgPath string, cfg *config.Config, requireTok
 			}
 			missingTokenFile = tf
 		} else if tok := strings.TrimSpace(string(b)); tok != "" {
-			return clientAuthResolution{token: tok, source: "from FLAPBOARD_TOKEN_FILE"}, nil
+			return clientAuthResolution{token: tok, source: "from FLAPBOARD_TOKEN_FILE", path: tf}, nil
 		} else {
 			missingTokenFile = tf
 		}
@@ -5131,11 +5154,12 @@ func resolveClientAuth(flagToken, cfgPath string, cfg *config.Config, requireTok
 				if missingTokenFile != "" {
 					return clientAuthResolution{
 						token:   tok,
+						path:    defaultTokenPath,
 						source:  "from token file (fallback)",
 						warning: fmt.Sprintf("warning: FLAPBOARD_TOKEN_FILE %s is missing or empty; using %s", missingTokenFile, defaultTokenPath),
 					}, nil
 				}
-				return clientAuthResolution{token: tok, source: "from token file"}, nil
+				return clientAuthResolution{token: tok, source: "from token file", path: defaultTokenPath}, nil
 			}
 		}
 	}
@@ -5204,6 +5228,7 @@ func newClientWithStderr(baseURL, token, actor string, stderr io.Writer) (*apiCl
 	return &apiClient{
 		baseURL:       baseURL,
 		token:         authRes.token,
+		tokenPath:     authRes.path,
 		actor:         actor,
 		callerProject: resolveClientCallerProject("", actor, cfg, authRes.proxy),
 		http:          &http.Client{Timeout: 30 * time.Second},
@@ -5215,6 +5240,8 @@ type httpStatusError struct {
 	code       string
 	msg        string
 	hint       string
+	// tokenPath is the token file a 401 was sent with; empty when the token did not come from a file.
+	tokenPath string
 }
 
 func (e *httpStatusError) Error() string {
@@ -5264,13 +5291,15 @@ func (c *apiClient) doJSON(method, path string, body any, idemKey string, out an
 			return &httpStatusError{
 				statusCode: resp.StatusCode,
 				code:       errEnv.Code,
-				msg:        fmt.Sprintf("%s (%d): %s", errEnv.Code, resp.StatusCode, errEnv.Error),
+				msg:        fmt.Sprintf("%s (%d): %s%s", errEnv.Code, resp.StatusCode, errEnv.Error, rejectedTokenNote(resp.StatusCode, c.tokenPath)),
 				hint:       errEnv.Hint,
+				tokenPath:  rejectedTokenPath(resp.StatusCode, c.tokenPath),
 			}
 		}
 		return &httpStatusError{
 			statusCode: resp.StatusCode,
-			msg:        fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))),
+			msg:        fmt.Sprintf("HTTP %d: %s%s", resp.StatusCode, strings.TrimSpace(string(raw)), rejectedTokenNote(resp.StatusCode, c.tokenPath)),
+			tokenPath:  rejectedTokenPath(resp.StatusCode, c.tokenPath),
 		}
 	}
 	if out != nil && len(raw) > 0 {
