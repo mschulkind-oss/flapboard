@@ -1778,10 +1778,12 @@ func AssignRoadmapRepoKeys(entries []RoadmapEntry) ([]RoadmapEntry, []string) {
 	return out, warnings
 }
 
-// Request types: a decision asks the person to choose; an approval asks for permission or acceptance.
+// Request types: a decision asks the person to choose; an approval asks for permission or acceptance;
+// an action asks the person to perform work and report it completed or declined.
 const (
 	RequestTypeDecision = "decision"
 	RequestTypeApproval = "approval"
+	RequestTypeAction   = "action"
 )
 
 // Response outcomes recorded against a request.
@@ -1790,6 +1792,8 @@ const (
 	OutcomeGranted          = "granted"
 	OutcomeRefused          = "refused"
 	OutcomeChangesRequested = "changes_requested"
+	OutcomeCompleted        = "completed"
+	OutcomeDeclined         = "declined"
 )
 
 // HumanRequest is the request record of a ticket, stored in request.yaml.
@@ -1808,17 +1812,17 @@ type RequestResponse struct {
 	Recorder   string `yaml:"recorder" json:"recorder"`
 }
 
-// ValidateRequestType accepts exactly the decision and approval request types.
+// ValidateRequestType accepts exactly the decision, approval and action request types.
 func ValidateRequestType(t string) error {
 	switch t {
-	case RequestTypeDecision, RequestTypeApproval:
+	case RequestTypeDecision, RequestTypeApproval, RequestTypeAction:
 		return nil
 	}
-	return fmt.Errorf("invalid request type %q: want %s or %s", t, RequestTypeDecision, RequestTypeApproval)
+	return fmt.Errorf("invalid request type %q: want %s, %s or %s", t, RequestTypeDecision, RequestTypeApproval, RequestTypeAction)
 }
 
 // ValidateResponseOutcome checks the outcome-per-type table: a decision takes answered;
-// an approval takes granted, refused or changes_requested.
+// an approval takes granted, refused or changes_requested; an action takes completed or declined.
 func ValidateResponseOutcome(requestType, outcome string) error {
 	switch requestType {
 	case RequestTypeDecision:
@@ -1830,6 +1834,11 @@ func ValidateResponseOutcome(requestType, outcome string) error {
 		case OutcomeGranted, OutcomeRefused, OutcomeChangesRequested:
 			return nil
 		}
+	case RequestTypeAction:
+		switch outcome {
+		case OutcomeCompleted, OutcomeDeclined:
+			return nil
+		}
 	default:
 		return ValidateRequestType(requestType)
 	}
@@ -1837,15 +1846,38 @@ func ValidateResponseOutcome(requestType, outcome string) error {
 }
 
 // RequestFulfilled reports whether latestOutcome fulfills a request of requestType:
-// answered fulfills a decision, granted fulfills an approval, nothing else fulfills.
+// answered fulfills a decision, granted fulfills an approval, completed fulfills an action;
+// declined and every other outcome do not fulfill.
 func RequestFulfilled(requestType, latestOutcome string) bool {
 	switch requestType {
 	case RequestTypeDecision:
 		return latestOutcome == OutcomeAnswered
 	case RequestTypeApproval:
 		return latestOutcome == OutcomeGranted
+	case RequestTypeAction:
+		return latestOutcome == OutcomeCompleted
 	}
 	return false
+}
+
+// DecideRequestTransition is the pure status transition for a response to a request.
+// The (type, outcome) pair is validated before keepOpen is considered, so keepOpen cannot
+// bless an invalid outcome. Fulfilling outcomes resolve, refusing and declining outcomes
+// become wontfix, and changes_requested or keepOpen leave the status unchanged.
+func DecideRequestTransition(requestType, outcome string, keepOpen bool) (newStatus string, changed bool, err error) {
+	if err := ValidateResponseOutcome(requestType, outcome); err != nil {
+		return "", false, err
+	}
+	if keepOpen || outcome == OutcomeChangesRequested {
+		return "", false, nil
+	}
+	switch outcome {
+	case OutcomeAnswered, OutcomeGranted, OutcomeCompleted:
+		return "resolved", true, nil
+	case OutcomeRefused, OutcomeDeclined:
+		return "wontfix", true, nil
+	}
+	return "", false, fmt.Errorf("outcome %q has no status transition", outcome)
 }
 
 // LatestRequestOutcome returns the response outcome of the comment with the highest

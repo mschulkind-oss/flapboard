@@ -868,6 +868,16 @@ func TestValidateResponseOutcomeTable(t *testing.T) {
 		{RequestTypeApproval, OutcomeGranted}:          true,
 		{RequestTypeApproval, OutcomeRefused}:          true,
 		{RequestTypeApproval, OutcomeChangesRequested}: true,
+		{RequestTypeAction, OutcomeCompleted}:          true,
+		{RequestTypeAction, OutcomeDeclined}:           true,
+		{RequestTypeAction, OutcomeAnswered}:           false,
+		{RequestTypeAction, OutcomeGranted}:            false,
+		{RequestTypeAction, OutcomeRefused}:            false,
+		{RequestTypeAction, OutcomeChangesRequested}:   false,
+		{RequestTypeDecision, OutcomeCompleted}:        false,
+		{RequestTypeDecision, OutcomeDeclined}:         false,
+		{RequestTypeApproval, OutcomeCompleted}:        false,
+		{RequestTypeApproval, OutcomeDeclined}:         false,
 		{RequestTypeDecision, OutcomeGranted}:          false,
 		{RequestTypeDecision, OutcomeRefused}:          false,
 		{RequestTypeDecision, OutcomeChangesRequested}: false,
@@ -887,6 +897,9 @@ func TestValidateResponseOutcomeTable(t *testing.T) {
 	if err := ValidateRequestType("approval"); err != nil {
 		t.Errorf("approval rejected: %v", err)
 	}
+	if err := ValidateRequestType("action"); err != nil {
+		t.Errorf("action rejected: %v", err)
+	}
 	if err := ValidateRequestType("personal"); err == nil {
 		t.Error("unknown type accepted")
 	}
@@ -903,6 +916,11 @@ func TestRequestFulfilled(t *testing.T) {
 		{RequestTypeApproval, OutcomeChangesRequested, false},
 		{RequestTypeApproval, "", false},
 		{RequestTypeDecision, "", false},
+		{RequestTypeAction, OutcomeCompleted, true},
+		{RequestTypeAction, OutcomeDeclined, false},
+		{RequestTypeAction, "", false},
+		{RequestTypeDecision, OutcomeCompleted, false},
+		{RequestTypeApproval, OutcomeDeclined, false},
 	}
 	for _, c := range cases {
 		if got := RequestFulfilled(c.typ, c.outcome); got != c.want {
@@ -1289,5 +1307,41 @@ func TestSharingPublicRoadmapErrors(t *testing.T) {
 	ok := &SharingConfig{PublicRoadmap: &SharingPublicRoadmap{Enabled: true, Retrieve: true, Path: "docs/roadmap.md"}}
 	if errs := ok.PublicRoadmapErrors(); len(errs) != 0 {
 		t.Fatalf("valid config errors = %v", errs)
+	}
+}
+
+func TestDecideRequestTransition(t *testing.T) {
+	cases := []struct {
+		typ, outcome string
+		keepOpen     bool
+		wantStatus   string
+		wantChanged  bool
+		wantErr      bool
+	}{
+		{RequestTypeDecision, OutcomeAnswered, false, "resolved", true, false},
+		{RequestTypeApproval, OutcomeGranted, false, "resolved", true, false},
+		{RequestTypeAction, OutcomeCompleted, false, "resolved", true, false},
+		{RequestTypeApproval, OutcomeRefused, false, "wontfix", true, false},
+		{RequestTypeAction, OutcomeDeclined, false, "wontfix", true, false},
+		{RequestTypeApproval, OutcomeChangesRequested, false, "", false, false},
+		{RequestTypeAction, OutcomeCompleted, true, "", false, false},
+		{RequestTypeDecision, OutcomeAnswered, true, "", false, false},
+		{RequestTypeAction, OutcomeDeclined, true, "", false, false},
+		// keepOpen must not bless an invalid pair.
+		{RequestTypeAction, OutcomeAnswered, true, "", false, true},
+		{RequestTypeDecision, OutcomeCompleted, true, "", false, true},
+		{RequestTypeApproval, OutcomeDeclined, false, "", false, true},
+		{"question", OutcomeAnswered, false, "", false, true},
+		{RequestTypeAction, "bogus", false, "", false, true},
+	}
+	for _, c := range cases {
+		status, changed, err := DecideRequestTransition(c.typ, c.outcome, c.keepOpen)
+		if (err != nil) != c.wantErr {
+			t.Errorf("DecideRequestTransition(%s,%s,%v) err=%v wantErr=%v", c.typ, c.outcome, c.keepOpen, err, c.wantErr)
+			continue
+		}
+		if status != c.wantStatus || changed != c.wantChanged {
+			t.Errorf("DecideRequestTransition(%s,%s,%v)=(%q,%v) want (%q,%v)", c.typ, c.outcome, c.keepOpen, status, changed, c.wantStatus, c.wantChanged)
+		}
 	}
 }
