@@ -246,11 +246,16 @@ func (h *Hub) TicketWatchSuppresses(f index.EventFilter, ev model.Event) bool {
 // publishTicketBubbleUp publishes one unpersisted attention.pending event when the ticket still has
 // open attention for the project. It is never inserted into SQLite and carries no sequence.
 func (h *Hub) publishTicketBubbleUp(k ticketWatchKey) {
-	items, err := h.ListAttention([]string{k.project}, false)
+	// A deferral only omits catch-up items from /v1/attention; the secondary's disconnect wake is live
+	// and must not be hidden by an active attention deferral on the same ticket.
+	res, err := h.ListAttentionWithOptions([]string{k.project}, index.AttentionOptions{
+		IncludeDeferred: true,
+		Now:             h.now(),
+	})
 	if err != nil {
 		return
 	}
-	for _, it := range items {
+	for _, it := range res.Items {
 		if it.TicketID != k.ticket {
 			continue
 		}

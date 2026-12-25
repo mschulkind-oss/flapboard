@@ -535,3 +535,222 @@ func TestDeferTicketHubRestartAndReindex(t *testing.T) {
 		t.Fatalf("expected both tickets visible after reindex, got %+v err=%v", afterReindex, err)
 	}
 }
+
+// collectGroupsUntil reads live groups from ch until done reports true, failing the test on timeout.
+func collectGroupsUntil(t *testing.T, ch <-chan []model.Event, done func([]model.Event) bool) []model.Event {
+	t.Helper()
+	var seen []model.Event
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case grp := <-ch:
+			seen = append(seen, grp...)
+			if done(seen) {
+				return seen
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for live events; seen %+v", seen)
+		}
+	}
+}
+
+// pendingForTicket counts live attention.pending events for ticketID.
+func pendingForTicket(evs []model.Event, ticketID string) []model.Event {
+	var out []model.Event
+	for _, ev := range pendingEvents(evs) {
+		if ev.TicketID == ticketID {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// TestDeferralComposesWithSecondaryTicketWatchTimers coordinates the deferral expiry callback and
+// a secondary ticket watch's grace callback on the same ticket, plus an unrelated ticket's wake.
+// Neither registry suppresses the other, and concurrent callbacks complete without deadlock.
+func TestDeferralComposesWithSecondaryTicketWatchTimers(t *testing.T) {
+	h, timers, setNow := newDeferralTestHub(t)
+	var graceMu sync.Mutex
+	var graceTimers []*fakeTicketTimer
+	h.tw.after = func(_ time.Duration, f func()) ticketWatchTimer {
+		ft := &fakeTicketTimer{fn: f}
+		graceMu.Lock()
+		graceTimers = append(graceTimers, ft)
+		graceMu.Unlock()
+		return ft
+	}
+
+	tk1, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Title: "deferred", Kind: "bug", Actor: "project:beta/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket(tk1): %v", err)
+	}
+	tk2, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Title: "unrelated", Kind: "bug", Actor: "project:beta/agent"})
+	if err != nil {
+		t.Fatalf("CreateTicket(tk2): %v", err)
+	}
+	t0 := tk2.UpdatedAt.Add(time.Second)
+	setNow(t0)
+
+	att, err := h.ListAttention([]string{"alpha"}, false)
+	if err != nil || len(att) != 2 {
+		t.Fatalf("expected 2 attention items, got %+v (err=%v)", att, err)
+	}
+	var rev1 string
+	for _, it := range att {
+		if it.TicketID == tk1.ID {
+			rev1 = it.Revision
+		}
+	}
+	ttl := "5m"
+	if _, err := h.DeferTicketAttention(tk1.ID, "project:alpha/agent", "", rev1, &ttl); err != nil {
+		t.Fatalf("defer tk1: %v", err)
+	}
+	if len(*timers) != 1 {
+		t.Fatalf("expected deferral timer armed, got %d", len(*timers))
+	}
+
+	primary := subscribeTest(t, h, index.EventFilter{ForProjects: []string{"alpha"}})
+	release := h.OpenTicketWatch("alpha", []string{tk1.ID}, 15*time.Second)
+
+	// Unrelated ticket wakes live immediately while tk1 is deferred and its secondary is connected.
+	if _, _, _, err := h.AddComment(tk2.ID, AddCommentInput{Body: "new info", Actor: "project:beta/agent", To: []string{"alpha"}}); err != nil {
+		t.Fatalf("AddComment(tk2): %v", err)
+	}
+	collectGroupsUntil(t, primary, func(evs []model.Event) bool {
+		for _, ev := range evs {
+			if ev.TicketID == tk2.ID && ev.Type == "comment.created" {
+				return true
+			}
+		}
+		return false
+	})
+	if (*timers)[0].isStopped() {
+		t.Fatal("unrelated ticket wake must not stop tk1's deferral timer")
+	}
+
+	// Deferral expiry fires while the same-ticket secondary is still connected: the live wake is
+	// not suppressed by the ticket watch registry.
+	setNow(t0.Add(6 * time.Minute))
+	(*timers)[0].fire()
+	seen := collectGroupsUntil(t, primary, func(evs []model.Event) bool {
+		return len(pendingForTicket(evs, tk1.ID)) > 0
+	})
+	expiry := pendingForTicket(seen, tk1.ID)
+	if len(expiry) != 1 || expiry[0].Seq != 0 || expiry[0].Payload["deferral_expired"] != true {
+		t.Fatalf("expected one live expiry wake for tk1 while secondary connected, got %+v", expiry)
+	}
+
+	// Re-defer, then release the secondary so its grace timer is armed. Fire both callbacks at once.
+	if _, err := h.DeferTicketAttention(tk1.ID, "project:alpha/agent", "", rev1, &ttl); err != nil {
+		t.Fatalf("re-defer tk1: %v", err)
+	}
+	release()
+	graceMu.Lock()
+	if len(graceTimers) != 1 {
+		graceMu.Unlock()
+		t.Fatalf("expected one secondary grace timer, got %d", len(graceTimers))
+	}
+	grace := graceTimers[0]
+	graceMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); (*timers)[len(*timers)-1].fire() }()
+		go func() { defer wg.Done(); grace.fire() }()
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent deferral expiry and secondary grace callbacks deadlocked")
+	}
+
+	seen = collectGroupsUntil(t, primary, func(evs []model.Event) bool {
+		return len(pendingForTicket(evs, tk1.ID)) >= 2
+	})
+	var expiries, bubbles int
+	for _, ev := range pendingForTicket(seen, tk1.ID) {
+		if ev.Seq != 0 {
+			t.Fatalf("live wake must be live-only (Seq 0): %+v", ev)
+		}
+		if ev.Payload["deferral_expired"] == true {
+			expiries++
+		} else {
+			bubbles++
+		}
+	}
+	if expiries != 1 || bubbles != 1 {
+		t.Fatalf("expected one expiry wake and one bubble-up wake, got expiry=%d bubble=%d", expiries, bubbles)
+	}
+}
+
+// TestDeferralCancelledByRevisionBoundAckAndComment establishes an active deferral and clears it with
+// a revision-bound acknowledgement or a revision-bound comment. Firing the old callback afterwards
+// must produce no expiry event, and the persisted row must be gone.
+func TestDeferralCancelledByRevisionBoundAckAndComment(t *testing.T) {
+	ttl := "5m"
+	cases := []struct {
+		name  string
+		clear func(t *testing.T, h *Hub, id, rev string)
+	}{
+		{"revision_ack", func(t *testing.T, h *Hub, id, rev string) {
+			if _, err := h.AckTicketRevision(id, "project:alpha/agent", "", rev); err != nil {
+				t.Fatalf("AckTicketRevision: %v", err)
+			}
+		}},
+		{"revision_comment", func(t *testing.T, h *Hub, id, rev string) {
+			if _, _, _, err := h.AddCommentRevision(id, AddCommentInput{Body: "handled", Actor: "project:alpha/agent", Revision: rev}); err != nil {
+				t.Fatalf("AddCommentRevision: %v", err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, timers, setNow := newDeferralTestHub(t)
+			tk, _, err := h.CreateTicket(CreateTicketInput{Project: "alpha", Title: "triage", Kind: "bug", Actor: "project:beta/agent"})
+			if err != nil {
+				t.Fatalf("CreateTicket: %v", err)
+			}
+			setNow(tk.UpdatedAt.Add(time.Second))
+			att, err := h.ListAttention([]string{"alpha"}, false)
+			if err != nil || len(att) != 1 {
+				t.Fatalf("expected 1 attention item, got %+v (err=%v)", att, err)
+			}
+			if _, err := h.DeferTicketAttention(tk.ID, "project:alpha/agent", "", att[0].Revision, &ttl); err != nil {
+				t.Fatalf("DeferTicketAttention: %v", err)
+			}
+			if len(*timers) != 1 {
+				t.Fatalf("expected 1 deferral timer, got %d", len(*timers))
+			}
+			old := (*timers)[0]
+
+			live := subscribeTest(t, h, index.EventFilter{ForProjects: []string{"alpha"}})
+			tc.clear(t, h, tk.ID, att[0].Revision)
+			if !old.isStopped() {
+				t.Fatal("clearing revision did not stop the deferral timer")
+			}
+			if rows, err := h.index.ListAttentionDeferrals(); err != nil || len(rows) != 0 {
+				t.Fatalf("expected persisted deferral cleared, got %+v (err=%v)", rows, err)
+			}
+			// An acknowledgement clears attention; a revision-bound reply cancels the deferral but leaves
+			// the ticket's open attention to the owner's later acknowledgement.
+			if tc.name == "revision_ack" {
+				if vis, err := h.ListAttention([]string{"alpha"}, false); err != nil || len(vis) != 0 {
+					t.Fatalf("expected no attention after acknowledgement, got %+v (err=%v)", vis, err)
+				}
+			}
+
+			// Simulate the already-queued callback running after cancellation.
+			old.fn()
+			seen := sentinelForProject(t, h, live, "alpha")
+			for _, ev := range seen {
+				if ev.Type == model.AttentionDeferralExpiredEventType || (ev.Type == AttentionPendingEventType && ev.TicketID == tk.ID) {
+					t.Fatalf("cancelled deferral replayed expiry event: %+v", ev)
+				}
+			}
+		})
+	}
+}
