@@ -63,7 +63,7 @@ When triaging an incoming ticket, reply with a 1-line commitment using these por
   flapboard attention --for <slug> --include-deferred
   flapboard defer <ID> --cancel --as project:<slug>/agent
   ```
-  The worker clears attention with `flapboard ack <ID> --revision <token>` or a status change; newer revisions and unrelated tickets wake the primary immediately, and TTL expiry automatically re-emits `attention.pending` if the worker dies.
+  The worker clears attention with `flapboard ack <ID> --revision <token>` or a status change, which cancels the deferral silently; newer revisions and unrelated tickets wake the primary immediately, and TTL expiry automatically re-emits `attention.pending` if the worker dies.
 - **Live-stream delegate (secondary / design session):** Use the same project identity as the primary and hold a ticket-scoped stream with `--grace` instead of a second `--for` stream:
   ```bash
   flapboard watch --ticket <ID> --grace 30s --once --json
