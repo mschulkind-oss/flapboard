@@ -1,18 +1,22 @@
 ---
 title: "Mobile voice intake and trust-fed routing via an Android companion app"
-status: accepted
-stage: DECIDED
+status: draft
+stage: DESIGN
 updated: 2026-12-25
-summary: "Defines the universal single-operator mobile voice-intake workflow, a phased native Android companion app in android/, durable offline queueing with in-app follow-up chat, an external router contract, configurable trust/provenance policy, and a future UnifiedPush wake-only notification seam. The Phase 1 scaffold and additive hub policy are landed; the accepted companion plan names the remaining hardening and verification work."
-next: "Execute the accepted Phase 1 tasks in mobile-voice-intake-and-routing-plan.md: harden the durable outbox and foreground follow-up, finish capture/recovery UI, document operator setup, and verify the end-to-end contract."
+summary: "Defines the universal single-operator mobile voice-intake workflow, a phased native Android companion app in android/, durable offline queueing with in-app follow-up chat, an external router contract, configurable trust/provenance policy, and a future UnifiedPush wake-only notification seam. Architecture (MVI-D1–MVI-D7) and the initial scaffold are landed; OQ-MVI1 opens the Phase 1 Android toolchain/verification environment decision."
+next: "Rule OQ-MVI1 (Android JDK 17 / SDK 35 verification environment for Phase 1 build lanes) before resuming Phase 1 Android tasks in mobile-voice-intake-and-routing-plan.md."
 depends-on:
   - human-gated-dag-and-bridge.md
   - ../reference/policy-and-external-lifecycle.md
+design-audit:
+  content-sha256: "ee8434011f878f4efaf8af490965baeeb68349af6d720ddef96909a5f81ca685"
+  open-oqs:
+    - OQ-MVI1
 ---
 
 # Mobile voice intake and trust-fed routing via an Android companion app
 
-**Status:** 2026-12-25. Settled architecture. The initial Phase 1 Android scaffold and additive per-token provenance/trust wiring are present at this tree; the accepted [companion plan](mobile-voice-intake-and-routing-plan.md) reconciles the remaining capture, crash-recovery, reconnect, operator-doc, and end-to-end verification work.
+**Status:** 2026-12-25. Architecture settled (`MVI-D1`–`MVI-D7`). The initial Phase 1 Android scaffold (`183cd86`) and additive per-token provenance/trust wiring (`044bb79`) are present at `cb6ad48`; the [companion plan](mobile-voice-intake-and-routing-plan.md) reconciles the remaining Phase 1 hardening work, whose Android Gradle gate waits on [OQ-MVI1](#OQ-MVI1).
 
 > **In short.** A native Android companion app in `android/` captures dictated notes from a locked pocket in seconds, queues them durably offline, posts them as ordinary Flapboard tickets to a configurable intake line (`inbox` by default), supports live in-app follow-up chat on each captured ticket, and leaves routing, fan-out, and execution to an external always-on router agent governed by configurable provenance and trust policy.
 
@@ -24,9 +28,9 @@ depends-on:
 
 **Start at [§2](#2-phased-android-companion-app-and-speech-to-text)** for the client shape, or [§3](#3-offline-outbox-in-app-follow-up-and-failure-paths) for the queue and failure rules.
 
-**Needs your ruling:** None.
+**Needs your ruling:** [OQ-MVI1](#OQ-MVI1) (where Phase 1 Android tasks run Gradle tests and debug APK assembly when the worker jail lacks JDK 17 and Android SDK 35).
 
-**Reads with:** [`mobile-voice-intake-and-routing-plan.md`](mobile-voice-intake-and-routing-plan.md) (the accepted Phase 1 implementation plan, reconciled against the current tree), [`human-gated-dag-and-bridge.md`](human-gated-dag-and-bridge.md) (self-filed human requests and the **Needs You** queue), [`../reference/policy-and-external-lifecycle.md`](../reference/policy-and-external-lifecycle.md) (trust tiers, provenance, and authorization), [`../glossary.md`](../glossary.md) (canonical terms).
+**Reads with:** [`mobile-voice-intake-and-routing-plan.md`](mobile-voice-intake-and-routing-plan.md) (the Phase 1 implementation plan, reconciled against the current tree; Android Gradle-gated tasks wait on [OQ-MVI1](#OQ-MVI1)), [`human-gated-dag-and-bridge.md`](human-gated-dag-and-bridge.md) (self-filed human requests and the **Needs You** queue), [`../reference/policy-and-external-lifecycle.md`](../reference/policy-and-external-lifecycle.md) (trust tiers, provenance, and authorization), [`../glossary.md`](../glossary.md) (canonical terms).
 
 ---
 
@@ -134,6 +138,23 @@ Phase 1 is complete when an operator can verify all five behaviors end-to-end:
 3. **Auth pause safety:** Revoking the mobile bearer token pauses the outbox with `paused_auth` without dropping queued drafts; re-pairing drains the queue in FIFO order.
 4. **Live in-app follow-up:** When an external router agent replies to a captured ticket, the comment appears live in the Android thread over foreground SSE, and an in-app reply posts back as a normal Flapboard comment.
 5. **Trust and CI isolation:** A hub test confirms a mobile token bound to `human:<name>` defaults to `effective_trust: trusted` and honors a configured override (`peer` / `untrusted`). Changes outside `android/` do not trigger Gradle builds in CI.
+
+## 9. Open Questions
+
+1. 💬 **OQ-MVI1: Where should Phase 1 Android tasks run `./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug` without JDK 17 or Android SDK 35 in the jail?**
+
+   A build lane edits `android/` ([`android/app/build.gradle.kts`](../../android/app/build.gradle.kts) requires Java 17 and `compileSdk = 35`) inside a jail whose [`yolo-jail.toml`](../../yolo-jail.toml) and [`mise.toml`](../../mise.toml) install only Go and Node. Running the Gradle gate fails without `java` or `ANDROID_HOME`; waiving it would ship uncompiled Kotlin and break [`.github/workflows/android.yml`](../../.github/workflows/android.yml).
+
+   - **A — Provision JDK 17 + Android SDK 35 in the jail.** Mount or install them (with SDK licenses accepted) and rebuild; lanes run Gradle locally.
+   - **B — Run Android tasks on an Android-capable runner.** Keep the default jail Go/Node-only and verify Android tasks on a provisioned host or CI runner.
+   - **C — Defer remaining Phase 1 Android tasks.** Hold hardening work until an Android-capable lane exists; keep the scaffold and Go tests.
+
+   <!-- vantage: question id=OQ-MVI1 leaning="A (Provision JDK 17 + Android SDK 35 in the jail) — keeps tests-first local verification self-contained across mvi-outbox, mvi-capture, mvi-follow-up, and mvi-verify." -->
+
+   _Leaning:_ A (Provision JDK 17 + Android SDK 35 in the jail) — keeps tests-first local verification self-contained across `mvi-outbox`, `mvi-capture`, `mvi-follow-up`, and `mvi-verify`.
+
+   **Answer:**
+   > _(empty — fill in when decided)_
 
 ## Decision Ledger
 

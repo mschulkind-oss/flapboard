@@ -1,18 +1,18 @@
 ---
 title: "Mobile voice intake and trust-fed routing — Phase 1 companion plan"
-status: accepted
-stage: DECIDED
+status: draft
+stage: DESIGN
 planning-actions: none
 updated: 2026-12-25
-next: "Harden mvi-outbox and mvi-capture in parallel, then finish mvi-follow-up, mvi-operator-docs, and mvi-verify in dependency order."
+next: "Rule OQ-MVI1 in mobile-voice-intake-and-routing.md (Android JDK 17 / SDK 35 verification environment), then harden mvi-outbox and mvi-capture in parallel and finish mvi-follow-up, mvi-operator-docs, and mvi-verify in dependency order."
 depends-on:
-  - mobile-voice-intake-and-routing.md
-summary: "Phase 1 build plan reconciled to the existing Android scaffold and per-token trust/provenance implementation."
+  - mobile-voice-intake-and-routing.md#OQ-MVI1
+summary: "Phase 1 build plan reconciled to the existing Android scaffold and per-token trust/provenance implementation; Android Gradle-gated tasks wait on OQ-MVI1."
 ---
 
 # Mobile voice intake and trust-fed routing — Phase 1 Companion Plan
 
-**Status:** 2026-12-25. Accepted plan for the decided design in [`mobile-voice-intake-and-routing.md`](mobile-voice-intake-and-routing.md). The design document remains authoritative; this plan identifies the missing Phase 1 work without reopening MVI-D1–MVI-D7.
+**Status:** 2026-12-25. Phase 1 companion plan for [`mobile-voice-intake-and-routing.md`](mobile-voice-intake-and-routing.md), reconciled against `cb6ad48`. The design document remains authoritative; this plan identifies the missing Phase 1 work without reopening `MVI-D1`–`MVI-D7`. Android Gradle-gated tasks (`mvi-outbox`, `mvi-capture`, `mvi-follow-up`, `mvi-verify`) wait on [OQ-MVI1](mobile-voice-intake-and-routing.md#OQ-MVI1) because the default worker jail has no JDK 17 or Android SDK 35 installed.
 
 ## Reconciled trunk baseline
 
@@ -50,7 +50,7 @@ The scaffold does not yet establish the complete Phase 1 behavior in the design.
 
 - **After:** none
 - **Seat:** build
-- **Waits on questions:** none
+- **Waits on questions:** [OQ-MVI1](mobile-voice-intake-and-routing.md#OQ-MVI1)
 - **Criteria:**
   - **c1:** Add a Room transaction/DAO claim that atomically selects the oldest eligible `QUEUED` row, persists `SENDING`, and prevents two workers from uploading the same row concurrently. Process-start recovery returns stale `SENDING` rows to `QUEUED` without changing their `Idempotency-Key`, payload, target, or order.
   - **c2:** Persist and display `Synced`, `PausedAuth`, and `FailedPermanent` outcomes exactly once. A `401`/`403` pauses the affected row and all remaining eligible work without deleting data; re-pairing resumes paused rows in original FIFO order and preserves each original key.
@@ -66,12 +66,12 @@ The scaffold does not yet establish the complete Phase 1 behavior in the design.
 
 - **After:** none
 - **Seat:** build
-- **Waits on questions:** none
+- **Waits on questions:** [OQ-MVI1](mobile-voice-intake-and-routing.md#OQ-MVI1)
 - **Criteria:**
   - **c1:** Provide all Phase 1 launch affordances named by the design: home-screen AppWidget, Quick Settings tile, and app shortcut. Each opens capture at the dictation surface; microphone permission denial leaves editable keyboard input and a clear retry path instead of a stuck listening state.
   - **c2:** Dictation confirmation disables duplicate submission while Room persistence is in flight, dismisses or returns to the capture list only after the insert succeeds, and never waits for the network. An insert failure is visible and leaves the draft text available for retry.
   - **c3:** Continue using Android speech recognition/IME for plain text only; reserve `AUDIO` in the model but do not add an audio recorder, upload route, bundled model, host transcription dependency, or Firebase dependency.
-  - **c4:** Pairing accepts a reachable HTTP(S) base URL and bearer token directly and scans or accepts the documented `flapboard://pair?...` URI without creating a second credential format. Persist credentials only through `CredentialStore`; never log token values or decoded QR contents.
+  - **c4:** Pairing accepts a reachable HTTP(S) base URL and bearer token directly and accepts the documented `flapboard://pair?...` URI via paste or Android's `ACTION_VIEW` intent filter (invoked by the system camera/QR scanner; no in-app camera QR scanner dependency is required) without creating a second credential format. Persist credentials only through `CredentialStore`; never log token values or decoded QR contents.
   - **c5:** The pairing test checks the existing authenticated project route, then saves/resumes atomically. Invalid/revoked credentials remain visible as auth-paused queue state and lead to re-pairing rather than dropping drafts or retrying in a loop.
   - **c6:** Permanent failures render the hub error and an editable retarget/review flow. The operator can move a bad target to `inbox` (or another line) without clearing the row or blocking later eligible rows.
 - **Tests first:** Add pure/UI-state tests for double-submit prevention, permission-denied fallback, post-persist dismissal, and failed-item retargeting before wiring the remaining UI.
@@ -82,7 +82,7 @@ The scaffold does not yet establish the complete Phase 1 behavior in the design.
 
 - **After:** mvi-outbox
 - **Seat:** build
-- **Waits on questions:** none
+- **Waits on questions:** [OQ-MVI1](mobile-voice-intake-and-routing.md#OQ-MVI1)
 - **Dependency rationale:** Reply writes and thread recovery must use the completed durable outbox and local single-writer seams rather than posting directly from Compose.
 - **Criteria:**
   - **c1:** Persist SSE progress as `(hub identity, epoch, seq)` through the local repository after every accepted event. Keep the cursor out of per-composable mutable state. A base-URL/token change selects a different hub identity, and an authoritative epoch change invalidates progress from the old epoch; neither case may reuse a sequence number from another epoch.
@@ -113,7 +113,7 @@ The scaffold does not yet establish the complete Phase 1 behavior in the design.
 
 - **After:** mvi-follow-up, mvi-capture, mvi-operator-docs
 - **Seat:** verify
-- **Waits on questions:** none
+- **Waits on questions:** [OQ-MVI1](mobile-voice-intake-and-routing.md#OQ-MVI1)
 - **Criteria:**
   - **c1:** A focused Android test proves an offline ticket and reply are durably queued, retain keys through simulated worker interruption, drain FIFO after network recovery, and replay the same remote IDs without duplicates.
   - **c2:** A focused Go/HTTP integration test proves mobile per-token provenance/trust defaults and overrides for tickets/comments, 200 idempotent replays, an ordinary router clarification/reply, move/alias preservation, and final resolution. Existing `internal/server/mobile_intake_test.go` must remain passing or be extended in place.
