@@ -103,8 +103,14 @@ func fileRevisionTicket(t *testing.T, base, reporter string) string {
 // fileRevisionRequest files an open request on gamma's board, reported by reporter, and returns its ID.
 func fileRevisionRequest(t *testing.T, base, reporter string) string {
 	t.Helper()
+	return fileRevisionRequestOfType(t, base, reporter, "decision")
+}
+
+// fileRevisionRequestOfType is fileRevisionRequest for a request of the given type.
+func fileRevisionRequestOfType(t *testing.T, base, reporter, typ string) string {
+	t.Helper()
 	code, out := revisionPost(t, base, "/v1/requests", reporter, map[string]any{
-		"project": "gamma", "kind": "question", "title": "need a decision", "type": "decision",
+		"project": "gamma", "kind": "question", "title": "need a decision", "type": typ,
 	})
 	if code != http.StatusCreated {
 		t.Fatalf("file request status = %d %v", code, out)
@@ -174,11 +180,11 @@ func cliCommentRevision(t *testing.T, base, id, rev string) {
 	}
 }
 
-// cliRespondRevision runs comment --revision --response answered --respondent human:owner as A.
-func cliRespondRevision(t *testing.T, base, id, rev string) {
+// cliRespondRevision runs comment --revision --response outcome --respondent human:owner as A.
+func cliRespondRevision(t *testing.T, base, id, rev, outcome string) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	if err := cmdComment([]string{id, "--body", "answered", "--revision", rev, "--response", "answered", "--respondent", "human:owner",
+	if err := cmdComment([]string{id, "--body", outcome, "--revision", rev, "--response", outcome, "--respondent", "human:owner",
 		"--url", base, "--token", revTestToken, "--as", revActorA}, nil, &stdout, &stderr); err != nil {
 		t.Fatalf("cmdComment --revision --response: %v", err)
 	}
@@ -329,16 +335,18 @@ func TestRespondRevisionSameSecondReplyVisible(t *testing.T) {
 	for _, variant := range []string{"filer", "watcher"} {
 		t.Run(variant, func(t *testing.T) {
 			base, _ := revisionHub(t)
+			// changes_requested keeps the request open, so the ticket stays in A's queue; a
+			// fulfilling outcome would resolve it and legitimately remove it from the queue.
 			var id string
 			if variant == "filer" {
-				id = fileRevisionRequest(t, base, revActorA)
+				id = fileRevisionRequestOfType(t, base, revActorA, "approval")
 			} else {
-				id = fileRevisionRequest(t, base, revActorX)
+				id = fileRevisionRequestOfType(t, base, revActorX, "approval")
 				addRevisionWatcher(t, base, id)
 			}
 			rev := cliShowRevision(t, base, id)
 			replyID := postBetaReply(t, base, id, "reply from beta, no mention")
-			cliRespondRevision(t, base, id, rev)
+			cliRespondRevision(t, base, id, rev, "changes_requested")
 			requireUnansweredReply(t, base, id, replyID)
 		})
 	}

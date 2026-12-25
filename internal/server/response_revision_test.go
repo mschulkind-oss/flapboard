@@ -45,6 +45,19 @@ func fileRevisionRequest(t *testing.T, ts *httptest.Server, actor string) string
 	return id
 }
 
+// fileRevisionApprovalRequest files an approval request in gamma and returns its ID.
+func fileRevisionApprovalRequest(t *testing.T, ts *httptest.Server, actor string) string {
+	t.Helper()
+	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", tokAdmin, actor, map[string]any{
+		"project": "gamma", "kind": "question", "title": "need an approval", "type": "approval",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("file approval request status = %d %v, want 201", code, out)
+	}
+	id, _ := out["id"].(string)
+	return id
+}
+
 // TestResponseRevisionRouteRetryAndConflict covers response-revision: a new answer returns 201
 // with seen_revision and changed_since_read, a same-key same-token retry replays with 200, a
 // same-key different-token retry returns 409, and a malformed token returns 400 before any write.
@@ -104,11 +117,13 @@ func TestResponseRevisionRule4KeepsInterveningReply(t *testing.T) {
 	for _, variant := range []string{"filer", "watcher"} {
 		t.Run(variant, func(t *testing.T) {
 			ts, h := newRevisionE2EServer(t)
+			// An approval answered with changes_requested keeps the ticket open; an answered
+			// decision would now resolve it, which hides it from the queue this test asserts on.
 			var id string
 			if variant == "filer" {
-				id = fileRevisionRequest(t, ts, revActorA)
+				id = fileRevisionApprovalRequest(t, ts, revActorA)
 			} else {
-				id = fileRevisionRequest(t, ts, revActorX)
+				id = fileRevisionApprovalRequest(t, ts, revActorX)
 				code, out := doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+id+"/watchers", tokAdmin, revActorX,
 					map[string]any{"watchers": []string{revActorA}})
 				if code != http.StatusOK {
@@ -118,7 +133,7 @@ func TestResponseRevisionRule4KeepsInterveningReply(t *testing.T) {
 			rev := readRevision(t, ts, revActorA, id)
 			replyID := postReply(t, ts, revActorB, id, "reply from beta, no mention")
 			code, out := doRevisionKeyReq(t, ts, "/v1/tickets/"+id+"/response-revision", tokAdmin, revActorA, "rule4-"+variant,
-				map[string]any{"body": "answered", "outcome": "answered", "respondent": "human:owner", "revision": rev})
+				map[string]any{"body": "fix it", "outcome": "changes_requested", "respondent": "human:owner", "revision": rev})
 			if code != http.StatusCreated {
 				t.Fatalf("response-revision status = %d %v, want 201", code, out)
 			}

@@ -3115,11 +3115,13 @@ func TestApprovalFulfillmentGuard(t *testing.T) {
 	}
 	respond := func(outcome string) {
 		t.Helper()
+		// KeepOpen pins the status so this test exercises only the fulfillment guard.
 		if _, _, _, err := h.RecordResponse(tk.ID, RecordResponseInput{
 			Comment:    AddCommentInput{Body: "answer", Actor: "matt"},
 			Outcome:    outcome,
 			Respondent: "matt",
 			Principal:  "participant:qa-bot",
+			KeepOpen:   true,
 		}); err != nil {
 			t.Fatalf("RecordResponse %s: %v", outcome, err)
 		}
@@ -3129,7 +3131,7 @@ func TestApprovalFulfillmentGuard(t *testing.T) {
 		t.Fatalf("resolve after changes_requested: err=%v", err)
 	}
 	respond(model.OutcomeGranted)
-	after, _, _, _ := h.RecordResponse(tk.ID, RecordResponseInput{Comment: AddCommentInput{Body: "later", Actor: "matt"}, Outcome: model.OutcomeRefused, Respondent: "matt", Principal: "participant:qa-bot"})
+	after, _, _, _ := h.RecordResponse(tk.ID, RecordResponseInput{Comment: AddCommentInput{Body: "later", Actor: "matt"}, Outcome: model.OutcomeRefused, Respondent: "matt", Principal: "participant:qa-bot", KeepOpen: true})
 	if after.Status != tk.Status {
 		t.Fatalf("recording a response changed status to %q", after.Status)
 	}

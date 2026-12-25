@@ -73,7 +73,7 @@ func (h *Hub) UpdateTicketWithComment(id string, in UpdateWithCommentInput) (mod
 	}
 
 	// Step 1: comment checks and canonical comment write (no locks held).
-	prep, err := h.prepareComment(id, AddCommentInput{Body: in.Comment, Actor: upd.Actor, ScopeProject: upd.ScopeProject}, nil)
+	prep, err := h.prepareComment(id, AddCommentInput{Body: in.Comment, Actor: upd.Actor, ScopeProject: upd.ScopeProject}, nil, nil)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, &CompositeError{Stage: CompositeStageComment, Err: err}
 	}

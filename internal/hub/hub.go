@@ -72,9 +72,13 @@ type RecordResponseInput struct {
 	Outcome    string
 	Respondent string
 	Principal  string // recording principal ID, never taken from Actor
+	// KeepOpen leaves the ticket's status unchanged even when the outcome would otherwise
+	// resolve or wontfix it. The default (false) applies model.DecideRequestTransition.
+	KeepOpen bool
 }
 
-// RecordResponse records a response to a request. It never changes the ticket's status.
+// RecordResponse records a response to a request and, in the same canonical store write,
+// applies the status transition its outcome implies unless KeepOpen is set.
 func (h *Hub) RecordResponse(id string, in RecordResponseInput) (model.Ticket, model.Comment, bool, error) {
 	if strings.TrimSpace(in.Principal) == "" {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("principal is required")
@@ -100,8 +104,18 @@ func (h *Hub) RecordResponse(id string, in RecordResponseInput) (model.Ticket, m
 	if err := model.ValidateResponseOutcome(existing.Request.Type, in.Outcome); err != nil {
 		return model.Ticket{}, model.Comment{}, false, err
 	}
+	if _, _, err := model.DecideRequestTransition(existing.Request.Type, in.Outcome, in.KeepOpen); err != nil {
+		return model.Ticket{}, model.Comment{}, false, err
+	}
 	resp := &model.RequestResponse{Outcome: in.Outcome, Respondent: strings.TrimSpace(in.Respondent), Recorder: in.Principal}
-	return h.addComment(id, in.Comment, resp)
+	keepOpen := in.KeepOpen
+	decide := func(t model.Ticket, r model.RequestResponse) (string, bool, error) {
+		if t.Request == nil {
+			return "", false, fmt.Errorf("ticket %s has no request record", t.ID)
+		}
+		return model.DecideRequestTransition(t.Request.Type, r.Outcome, keepOpen)
+	}
+	return h.addComment(id, in.Comment, resp, decide)
 }
 
 // SelfFeedbackProject is the dedicated siding slug used for Flapboard self-feedback.
@@ -1675,7 +1689,7 @@ func (h *Hub) ListLifecycleSubscriptions(ticketID string) (string, []model.Lifec
 
 // AddComment appends a comment to canonical Markdown first, updates SQLite + FTS5, and publishes an event.
 func (h *Hub) AddComment(id string, in AddCommentInput) (model.Ticket, model.Comment, bool, error) {
-	return h.addComment(id, in, nil)
+	return h.addComment(id, in, nil, nil)
 }
 
 // AddCommentRevision appends a plain reply bound to the revision token in in.Revision. The store
@@ -1686,7 +1700,7 @@ func (h *Hub) AddCommentRevision(id string, in AddCommentInput) (model.Ticket, m
 	if strings.TrimSpace(in.Revision) == "" {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("%w: revision is required", model.ErrInvalidRevision)
 	}
-	return h.addComment(id, in, nil)
+	return h.addComment(id, in, nil, nil)
 }
 
 // revisionReplayMatches reports whether an idempotency hit may replay for a revision-bound reply
@@ -1732,7 +1746,7 @@ type preparedComment struct {
 
 // prepareComment runs addComment's checks and canonical write, and builds the
 // comment.created event without indexing or publishing it.
-func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestResponse) (preparedComment, error) {
+func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestResponse, decide store.ResponseDecider) (preparedComment, error) {
 	if strings.TrimSpace(in.Actor) == "" {
 		return preparedComment{}, fmt.Errorf("actor is required")
 	}
@@ -1910,9 +1924,14 @@ func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestR
 	}
 	var updated model.Ticket
 	var comment model.Comment
-	if in.Revision != "" {
+	switch {
+	case decide != nil && in.Revision != "":
+		updated, comment, _, err = h.store.AddResponseRevisionWithDecision(existing.ID, tmpl, in.Revision, autoWatch, extraWatchers, h.now(), decide)
+	case decide != nil:
+		updated, comment, err = h.store.AddResponseWithDecision(existing.ID, tmpl, autoWatch, extraWatchers, decide)
+	case in.Revision != "":
 		updated, comment, _, err = h.store.AddCommentRevisionRecord(existing.ID, tmpl, in.Revision, autoWatch, extraWatchers, h.now())
-	} else {
+	default:
 		updated, comment, err = h.store.AddCommentRecord(existing.ID, tmpl, autoWatch, extraWatchers)
 	}
 	if err != nil {
@@ -1960,8 +1979,8 @@ func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestR
 
 // addComment is the shared body of AddComment and RecordResponse. A non-nil resp
 // is written as the comment's response record.
-func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestResponse) (model.Ticket, model.Comment, bool, error) {
-	prep, err := h.prepareComment(id, in, resp)
+func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestResponse, decide store.ResponseDecider) (model.Ticket, model.Comment, bool, error) {
+	prep, err := h.prepareComment(id, in, resp, decide)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, err
 	}

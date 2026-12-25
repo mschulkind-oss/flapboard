@@ -730,7 +730,37 @@ func (s *MarkdownStore) AddCommentWithOptions(ticketID, author, body, parentID s
 // AddCommentRecord appends a comment built from tmpl (Author, Body, ParentID, To, and the
 // visibility/external fields; ID, TicketID are allocated, CreatedAt defaults to now).
 func (s *MarkdownStore) AddCommentRecord(ticketID string, tmpl model.Comment, autoWatch bool, extraWatchers []string) (model.Ticket, model.Comment, error) {
-	return s.addCommentRecord(ticketID, tmpl, autoWatch, extraWatchers, nil, time.Time{})
+	return s.addCommentRecord(ticketID, tmpl, autoWatch, extraWatchers, nil, time.Time{}, nil)
+}
+
+// ResponseDecider receives the ticket as loaded under MarkdownStore.mu and the validated
+// response. It returns the status the ticket should take; changed=false leaves status untouched.
+type ResponseDecider func(t model.Ticket, resp model.RequestResponse) (newStatus string, changed bool, err error)
+
+// AddResponseWithDecision appends a response comment like AddCommentRecord and, in the same
+// locked operation, applies the status decide returns to the canonical ticket.md rewrite.
+// decide runs after response validation and before any write, so a decider error or a failed
+// write leaves ticket.md untouched. A nil decide behaves exactly like AddCommentRecord.
+func (s *MarkdownStore) AddResponseWithDecision(ticketID string, tmpl model.Comment, autoWatch bool, extraWatchers []string, decide ResponseDecider) (model.Ticket, model.Comment, error) {
+	if decide == nil {
+		return s.AddCommentRecord(ticketID, tmpl, autoWatch, extraWatchers)
+	}
+	return s.addCommentRecord(ticketID, tmpl, autoWatch, extraWatchers, nil, time.Time{}, decide)
+}
+
+// AddResponseRevisionWithDecision is AddResponseWithDecision bound to a revision token like
+// AddCommentRevisionRecord. The token classification and the status decision share one lock.
+func (s *MarkdownStore) AddResponseRevisionWithDecision(ticketID string, tmpl model.Comment, token string, autoWatch bool, extraWatchers []string, now time.Time, decide ResponseDecider) (model.Ticket, model.Comment, model.RevisionOutcome, error) {
+	rev, err := model.ParseTicketRevision(token)
+	if err != nil {
+		return model.Ticket{}, model.Comment{}, 0, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	binding := &revisionBinding{rev: rev, token: model.FormatTicketRevision(rev)}
+	t, c, err := s.addCommentRecord(ticketID, tmpl, autoWatch, extraWatchers, binding, now, decide)
+	return t, c, binding.outcome, err
 }
 
 // AddCommentRevisionRecord appends a comment like AddCommentRecord, bound to the revision token
@@ -749,7 +779,7 @@ func (s *MarkdownStore) AddCommentRevisionRecord(ticketID string, tmpl model.Com
 		now = time.Now().UTC()
 	}
 	binding := &revisionBinding{rev: rev, token: model.FormatTicketRevision(rev)}
-	t, c, err := s.addCommentRecord(ticketID, tmpl, autoWatch, extraWatchers, binding, now)
+	t, c, err := s.addCommentRecord(ticketID, tmpl, autoWatch, extraWatchers, binding, now, nil)
 	return t, c, binding.outcome, err
 }
 
@@ -760,7 +790,7 @@ type revisionBinding struct {
 	outcome model.RevisionOutcome
 }
 
-func (s *MarkdownStore) addCommentRecord(ticketID string, tmpl model.Comment, autoWatch bool, extraWatchers []string, binding *revisionBinding, classifyAt time.Time) (model.Ticket, model.Comment, error) {
+func (s *MarkdownStore) addCommentRecord(ticketID string, tmpl model.Comment, autoWatch bool, extraWatchers []string, binding *revisionBinding, classifyAt time.Time, decide ResponseDecider) (model.Ticket, model.Comment, error) {
 	author, body, parentID := tmpl.Author, tmpl.Body, tmpl.ParentID
 	canonical, _, _, err := model.ParseTicketID(ticketID)
 	if err != nil {
@@ -794,6 +824,9 @@ func (s *MarkdownStore) addCommentRecord(ticketID string, tmpl model.Comment, au
 			return model.Ticket{}, model.Comment{}, errors.New("response respondent is required")
 		}
 	}
+	if decide != nil && tmpl.Response == nil {
+		return model.Ticket{}, model.Comment{}, errors.New("status transition requires a response")
+	}
 
 	if binding != nil {
 		outcome, err := model.ClassifyTicketRevision(binding.rev, t.ID, t.Aliases, t.UpdatedAt, maxCommentNumber(existingComments), classifyAt)
@@ -801,6 +834,22 @@ func (s *MarkdownStore) addCommentRecord(ticketID string, tmpl model.Comment, au
 			return model.Ticket{}, model.Comment{}, err
 		}
 		binding.outcome = outcome
+	}
+
+	// The status transition is decided here, under the lock and before any write, so a
+	// decider error leaves nothing behind and the final ticket.md rewrite carries it.
+	var nextStatus string
+	if decide != nil {
+		status, changed, err := decide(t, *tmpl.Response)
+		if err != nil {
+			return model.Ticket{}, model.Comment{}, err
+		}
+		if changed {
+			if strings.TrimSpace(status) == "" {
+				return model.Ticket{}, model.Comment{}, errors.New("status transition has no destination status")
+			}
+			nextStatus = status
+		}
 	}
 
 	// Allocate next sequential per-ticket comment ID (c1, c2, ...).
@@ -875,6 +924,9 @@ func (s *MarkdownStore) addCommentRecord(ticketID string, tmpl model.Comment, au
 	}
 
 	t.UpdatedAt = now
+	if nextStatus != "" {
+		t.Status = nextStatus
+	}
 	// A revision-less comment drops the author's project seen comment number, as AckTicket does.
 	// A revision-bound comment replaces it with the token's comment number instead.
 	if key := seenCommentKey(author); key != "" {
@@ -898,6 +950,9 @@ func (s *MarkdownStore) addCommentRecord(ticketID string, tmpl model.Comment, au
 	}
 	tdata, err := marshalTicketMarkdown(t)
 	if err != nil {
+		return model.Ticket{}, model.Comment{}, err
+	}
+	if err := markdownWriteFault(ticketPath); err != nil {
 		return model.Ticket{}, model.Comment{}, err
 	}
 	if err := writeFileAtomic(ticketPath, tdata, 0o644); err != nil {
