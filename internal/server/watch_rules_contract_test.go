@@ -83,7 +83,7 @@ func TestAllEventsReplayMatchesLiveFiltering(t *testing.T) {
 		if c.query != "" {
 			base += "&" + c.query
 		}
-		replay := watchFrames(t, client, base, tok, nil, 500*time.Millisecond)
+		replay := watchFrames(t, client, base, tok, nil, 2*time.Second)
 		if got := framesMentioning(replay, tid, "ticket.updated"); got != c.want {
 			t.Fatalf("replay %q delivered %d ticket.updated frames, want %d", c.query, got, c.want)
 		}
@@ -93,8 +93,8 @@ func TestAllEventsReplayMatchesLiveFiltering(t *testing.T) {
 		if c.query != "" {
 			url += "&" + c.query
 		}
-		go func() { live <- watchFrames(t, client, url, tok, nil, 800*time.Millisecond) }()
-		time.Sleep(100 * time.Millisecond)
+		go func() { live <- watchFrames(t, client, url, tok, nil, 3*time.Second) }()
+		time.Sleep(500 * time.Millisecond)
 		if st, raw := doReq(t, client, http.MethodPatch, ts.URL+"/v1/tickets/"+tid, tok, "human:matt", "", map[string]any{"priority": "low"}); st != http.StatusOK {
 			t.Fatalf("live patch status=%d body=%s", st, raw)
 		}

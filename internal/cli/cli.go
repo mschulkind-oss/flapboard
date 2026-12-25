@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -1314,6 +1315,11 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	}
 	check("tokens", err, fmt.Sprintf("%d configured", len(tokens)))
 	if err == nil {
+		if stale := unmatchedLocalTokenFiles(tokens, *cfgPath); len(stale) > 0 {
+			check("token-files", nil, "warning: local token file(s) hold a token that matches no active hub token and may be retired: "+strings.Join(stale, ", ")+"; remove them or update them to an active token")
+		}
+	}
+	if err == nil {
 		for _, entry := range cfg.Tokens {
 			if entry.Scoped() {
 				name := entry.Name
@@ -1482,6 +1488,11 @@ auth:
 		check("auth", nil, fmt.Sprintf("ok (%d projects, proxy auth)", len(body.Projects)))
 	} else {
 		check("auth", nil, fmt.Sprintf("ok (%d projects)", len(body.Projects)))
+		// Only compare local token files after the hub accepted the selected token, so a
+		// rejected selected token never flags a valid fallback file as retired.
+		if stale := staleTokenFiles(authRes.token, authRes.path, cfgPath); len(stale) > 0 {
+			check("token-files", nil, "warning: token file(s) hold a different token than the hub-accepted active token and may be retired: "+strings.Join(stale, ", ")+"; remove them or point FLAPBOARD_TOKEN_FILE at the active one")
+		}
 	}
 }
 
@@ -5091,6 +5102,77 @@ type clientAuthResolution struct {
 	warning string
 	// path is the token file the token was read from; empty when it came from a flag, env or config.yaml.
 	path string
+}
+
+// localTokenFiles lists the local client token files doctor inspects: FLAPBOARD_TOKEN_FILE and the
+// default sibling token file next to config.yaml. Paths are de-duplicated; token values are never returned.
+func localTokenFiles(cfgPath string) []string {
+	var candidates []string
+	if tf := strings.TrimSpace(os.Getenv("FLAPBOARD_TOKEN_FILE")); tf != "" {
+		candidates = append(candidates, tf)
+	}
+	defaultCfgPath := cfgPath
+	if defaultCfgPath == "" {
+		defaultCfgPath, _ = config.DefaultConfigPath()
+	}
+	if defaultCfgPath != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(defaultCfgPath), "token"))
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range candidates {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// readLocalToken returns the trimmed contents of a token file, or "" when it is missing or unreadable.
+func readLocalToken(p string) string {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// staleTokenFiles lists local token files (other than activePath, the file the hub-accepted token came
+// from) that hold a non-empty token different from activeTok.
+func staleTokenFiles(activeTok, activePath, cfgPath string) []string {
+	var stale []string
+	for _, p := range localTokenFiles(cfgPath) {
+		if p == activePath {
+			continue
+		}
+		if tok := readLocalToken(p); tok != "" && tok != activeTok {
+			stale = append(stale, p)
+		}
+	}
+	return stale
+}
+
+// unmatchedLocalTokenFiles lists local token files holding a non-empty token that matches none of the
+// active hub tokens (server mode).
+func unmatchedLocalTokenFiles(hubTokens []string, cfgPath string) []string {
+	var stale []string
+	for _, p := range localTokenFiles(cfgPath) {
+		tok := readLocalToken(p)
+		if tok == "" {
+			continue
+		}
+		matched := false
+		for _, h := range hubTokens {
+			if subtle.ConstantTimeCompare([]byte(tok), []byte(h)) == 1 {
+				matched = true
+			}
+		}
+		if !matched {
+			stale = append(stale, p)
+		}
+	}
+	return stale
 }
 
 // rejectedTokenPath returns the token file a 401 was sent with, or "" for any other status or token source.
