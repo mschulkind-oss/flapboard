@@ -25,6 +25,70 @@ const (
 	StateOutboxPending         State = "outbox_pending"
 )
 
+// MatchState requires one callback per declared state, in declaration order.
+func MatchState[R any](value State, onInboundReceived func() R, onQuarantined func() R, onTriaging func() R, onAwaitingBuildApproval func() R, onBuilding func() R, onAwaitingOutbox func() R, onCleared func() R, onDeclined func() R, onReviewReady func() R, onWaitingAuthor func() R, onOutboxPending func() R) (R, error) {
+	var zero R
+	switch value {
+	case StateInboundReceived:
+		if onInboundReceived == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onInboundReceived(), nil
+	case StateQuarantined:
+		if onQuarantined == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onQuarantined(), nil
+	case StateTriaging:
+		if onTriaging == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onTriaging(), nil
+	case StateAwaitingBuildApproval:
+		if onAwaitingBuildApproval == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onAwaitingBuildApproval(), nil
+	case StateBuilding:
+		if onBuilding == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onBuilding(), nil
+	case StateAwaitingOutbox:
+		if onAwaitingOutbox == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onAwaitingOutbox(), nil
+	case StateCleared:
+		if onCleared == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onCleared(), nil
+	case StateDeclined:
+		if onDeclined == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onDeclined(), nil
+	case StateReviewReady:
+		if onReviewReady == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onReviewReady(), nil
+	case StateWaitingAuthor:
+		if onWaitingAuthor == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onWaitingAuthor(), nil
+	case StateOutboxPending:
+		if onOutboxPending == nil {
+			return zero, fmt.Errorf("MatchState: nil arm for %q", value)
+		}
+		return onOutboxPending(), nil
+	default:
+		return zero, fmt.Errorf("MatchState: unknown state %q", value)
+	}
+}
+
 // Valid reports whether s is a declared state.
 func (s State) Valid() bool {
 	switch s {
@@ -75,6 +139,90 @@ const (
 	EventRequestJudgment Event = "request_judgment"
 	EventDeferBuild      Event = "defer_build"
 )
+
+// MatchEvent requires one callback per declared event, in declaration order.
+func MatchEvent[R any](value Event, onIngest func() R, onAdmit func() R, onTriageComplete func() R, onApproveBuild func() R, onDecline func() R, onBuildPushed func() R, onPublishOutbox func() R, onSkipOutbox func() R, onPrEvaluate func() R, onPrProposeAction func() R, onHeadShaChanged func() R, onPrApproveAction func() R, onPrRejectAction func() R, onRequestJudgment func() R, onDeferBuild func() R) (R, error) {
+	var zero R
+	switch value {
+	case EventIngest:
+		if onIngest == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onIngest(), nil
+	case EventAdmit:
+		if onAdmit == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onAdmit(), nil
+	case EventTriageComplete:
+		if onTriageComplete == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onTriageComplete(), nil
+	case EventApproveBuild:
+		if onApproveBuild == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onApproveBuild(), nil
+	case EventDecline:
+		if onDecline == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onDecline(), nil
+	case EventBuildPushed:
+		if onBuildPushed == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onBuildPushed(), nil
+	case EventPublishOutbox:
+		if onPublishOutbox == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onPublishOutbox(), nil
+	case EventSkipOutbox:
+		if onSkipOutbox == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onSkipOutbox(), nil
+	case EventPrEvaluate:
+		if onPrEvaluate == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onPrEvaluate(), nil
+	case EventPrProposeAction:
+		if onPrProposeAction == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onPrProposeAction(), nil
+	case EventHeadShaChanged:
+		if onHeadShaChanged == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onHeadShaChanged(), nil
+	case EventPrApproveAction:
+		if onPrApproveAction == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onPrApproveAction(), nil
+	case EventPrRejectAction:
+		if onPrRejectAction == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onPrRejectAction(), nil
+	case EventRequestJudgment:
+		if onRequestJudgment == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onRequestJudgment(), nil
+	case EventDeferBuild:
+		if onDeferBuild == nil {
+			return zero, fmt.Errorf("MatchEvent: nil arm for %q", value)
+		}
+		return onDeferBuild(), nil
+	default:
+		return zero, fmt.Errorf("MatchEvent: unknown event %q", value)
+	}
+}
 
 // Valid reports whether e is a declared event.
 func (e Event) Valid() bool {
