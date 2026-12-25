@@ -2,9 +2,9 @@
 title: "Mobile voice intake and trust-fed routing via an Android companion app"
 status: accepted
 stage: DECIDED
-updated: 2026-12-24
-summary: "Defines the universal single-operator mobile voice-intake workflow, a phased native Android companion app in android/, durable offline queueing with in-app follow-up chat, an external router contract, configurable trust/provenance policy, and a future UnifiedPush wake-only notification seam."
-next: "Expand mobile-voice-intake-and-routing-plan.md against the tree and implement Phase 1."
+updated: 2026-12-25
+summary: "Defines the universal single-operator mobile voice-intake workflow, a phased native Android companion app in android/, durable offline queueing with in-app follow-up chat, an external router contract, configurable trust/provenance policy, and a future UnifiedPush wake-only notification seam. The Phase 1 scaffold and additive hub policy are landed; the accepted companion plan names the remaining hardening and verification work."
+next: "Execute the accepted Phase 1 tasks in mobile-voice-intake-and-routing-plan.md: harden the durable outbox and foreground follow-up, finish capture/recovery UI, document operator setup, and verify the end-to-end contract."
 depends-on:
   - human-gated-dag-and-bridge.md
   - ../reference/policy-and-external-lifecycle.md
@@ -12,7 +12,7 @@ depends-on:
 
 # Mobile voice intake and trust-fed routing via an Android companion app
 
-**Status:** 2026-12-24. Settled architecture; nothing built yet.
+**Status:** 2026-12-25. Settled architecture. The initial Phase 1 Android scaffold and additive per-token provenance/trust wiring are present at this tree; the accepted [companion plan](mobile-voice-intake-and-routing-plan.md) reconciles the remaining capture, crash-recovery, reconnect, operator-doc, and end-to-end verification work.
 
 > **In short.** A native Android companion app in `android/` captures dictated notes from a locked pocket in seconds, queues them durably offline, posts them as ordinary Flapboard tickets to a configurable intake line (`inbox` by default), supports live in-app follow-up chat on each captured ticket, and leaves routing, fan-out, and execution to an external always-on router agent governed by configurable provenance and trust policy.
 
@@ -26,7 +26,7 @@ depends-on:
 
 **Needs your ruling:** None.
 
-**Reads with:** [`mobile-voice-intake-and-routing-plan.md`](mobile-voice-intake-and-routing-plan.md) (the implementation plan seed — incomplete until expanded by a planner against the current tree), [`human-gated-dag-and-bridge.md`](human-gated-dag-and-bridge.md) (self-filed human requests and the **Needs You** queue), [`../reference/policy-and-external-lifecycle.md`](../reference/policy-and-external-lifecycle.md) (trust tiers, provenance, and authorization), [`../glossary.md`](../glossary.md) (canonical terms).
+**Reads with:** [`mobile-voice-intake-and-routing-plan.md`](mobile-voice-intake-and-routing-plan.md) (the accepted Phase 1 implementation plan, reconciled against the current tree), [`human-gated-dag-and-bridge.md`](human-gated-dag-and-bridge.md) (self-filed human requests and the **Needs You** queue), [`../reference/policy-and-external-lifecycle.md`](../reference/policy-and-external-lifecycle.md) (trust tiers, provenance, and authorization), [`../glossary.md`](../glossary.md) (canonical terms).
 
 ---
 
@@ -74,7 +74,7 @@ The companion app lives in **`android/` inside this repository** (`MVI-D2`), mir
 - **Offline capture and repeated retries:** Saved atomically to `Room` before the capture sheet dismisses. Every queued item carries a stable client-generated UUID `Idempotency-Key` reused across all retries until a `200`/`201` response is recorded.
 - **Revoked or invalid bearer token (`401` / `403`):** Transitions the outbox to `paused_auth` without deleting any queued drafts, stops retry storms, and surfaces a re-pair prompt. After re-pairing, queued items resume in FIFO order with their original `Idempotency-Key`.
 - **Bad target line (`400` / `404`):** Marks the affected item `failed_permanent` with the hub error message so the operator can retarget it to `inbox` or another adopted line without blocking subsequent items.
-- **SSE disconnect / background kill:** On resume, reconnects `GET /v1/events?since=<last_seq>` to catch up on missed replies on open follow-up tickets. If the cursor has expired or no SSE connection is active, refreshes open captured tickets via `GET /v1/tickets/{id}`.
+- **SSE disconnect / background kill:** Persists the cursor as `(hub identity, epoch, seq)`. On foreground resume, reconnects with the complete `GET /v1/events?since=<epoch>:<seq>` cursor so a sequence from an old epoch can never be mistaken for progress in the current one. When no cursor is stored, it first performs an initial sync of open captured tickets via `GET /v1/tickets/{id}` and then establishes live SSE. On an expired cursor or `resync_required`, it refreshes those tickets, adopts the authoritative resync cursor, and reconnects.
 - **Concurrent duplicate tap:** Tapping Send twice generates one queued item (capture action disables while persisting to `Room`).
 
 ## 4. External Router Contract, Trust, and Pairing
