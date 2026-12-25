@@ -63,6 +63,12 @@ func TestDeferralCoversTicket(t *testing.T) {
 	if DeferralCoversTicket(d, t0.Add(time.Nanosecond), 2, 50, t0.Add(time.Minute)) {
 		t.Fatal("expected changed updated_at to invalidate coverage")
 	}
+	if DeferralCoversTicket(d, t0.Add(-time.Nanosecond), 2, 50, t0.Add(time.Minute)) {
+		t.Fatal("expected earlier updated_at to invalidate coverage")
+	}
+	if DeferralCoversTicket(d, t0, 1, 50, t0.Add(time.Minute)) {
+		t.Fatal("expected lower comment number to invalidate coverage")
+	}
 	if DeferralCoversTicket(d, t0, 3, 50, t0.Add(time.Minute)) {
 		t.Fatal("expected newer comment number to invalidate coverage")
 	}
