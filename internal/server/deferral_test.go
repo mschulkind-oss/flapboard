@@ -176,6 +176,34 @@ func TestDeferHTTPValidationVisibilityAndSSEExpiry(t *testing.T) {
 		t.Fatalf("did not receive live attention.pending expiry frame (err=%v)", sc.Err())
 	}
 
+	// A legacy attention decoder knows neither revision nor deferral fields.
+	// It still sees the server-filtered list and can recover by sequence alone.
+	legacyItems := func(body string) []struct {
+		TicketID string `json:"ticket_id"`
+		Seq      int64  `json:"latest_seq"`
+	} {
+		t.Helper()
+		var response struct {
+			Items []struct {
+				TicketID string `json:"ticket_id"`
+				Seq      int64  `json:"latest_seq"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(body), &response); err != nil {
+			t.Fatalf("decode legacy attention: %v", err)
+		}
+		return response.Items
+	}
+	before := legacyItems(body)
+	if len(before) != 1 || len(legacyItems(hiddenBody)) != 0 {
+		t.Fatal("legacy decoder did not observe server-side suppression")
+	}
+	code, recovered := doJSON(http.MethodGet, "/v1/attention?for=alpha", "", nil)
+	after := legacyItems(recovered)
+	if code != http.StatusOK || len(after) != 1 || after[0].TicketID != tk.ID || after[0].Seq <= before[0].Seq {
+		t.Fatalf("legacy expiry recovery: status=%d before=%+v after=%+v", code, before, after)
+	}
+
 	// Mutating ticket makes old rev return 409 revision_changed.
 	if _, _, _, err := h.AddComment(tk.ID, hub.AddCommentInput{Body: "newer", Actor: "project:beta/agent"}); err != nil {
 		t.Fatalf("AddComment: %v", err)

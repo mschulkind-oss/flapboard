@@ -83,7 +83,7 @@ func TestDeferCLIValidationAndSkew(t *testing.T) {
 	}
 }
 
-func TestDeferCLIEndToEndWatchHandoffAndCrashRecovery(t *testing.T) {
+func TestDelegatedTriageCLIEndToEndWatchHandoffAndCrashRecovery(t *testing.T) {
 	dir := t.TempDir()
 	storePath := filepath.Join(dir, "store")
 	dbPath := filepath.Join(dir, "flapboard.db")
@@ -186,12 +186,23 @@ func TestDeferCLIEndToEndWatchHandoffAndCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTicket(B): %v", err)
 	}
-	var out2, err2 bytes.Buffer
-	if code := Run([]string{"watch", "--for", "alpha", "--cursor-file", cursorPath, "--once", "--json"}, strings.NewReader(""), &out2, &err2); code != 0 {
-		t.Fatalf("watch turn 2 failed: code=%d stderr=%s", code, err2.String())
-	}
-	if !strings.Contains(out2.String(), tkB.ID) || strings.Contains(out2.String(), tkA.ID) {
-		t.Fatalf("expected wake ONLY for B (%s), got: %s", tkB.ID, out2.String())
+	// Resume before A as well as from the saved wake: suppression must come
+	// from the hub, not just from a cursor already having seen A.
+	for _, resume := range [][]string{
+		nil,
+		{"--since", "0"},
+		{"--after-seq", "0"},
+		{"--cursor-file", cursorPath},
+	} {
+		var out, stderr bytes.Buffer
+		args := append([]string{"watch", "--for", "alpha", "--once", "--json"}, resume...)
+		if code := Run(args, strings.NewReader(""), &out, &stderr); code != 0 {
+			t.Fatalf("watch resume %v failed: code=%d stderr=%s", resume, code, stderr.String())
+		}
+		var wake map[string]any
+		if err := json.Unmarshal(out.Bytes(), &wake); err != nil || wake["ticket_id"] != tkB.ID {
+			t.Fatalf("watch resume %v: want only %s, got %q (decode: %v)", resume, tkB.ID, out.String(), err)
+		}
 	}
 
 	// Worker handles B (advancing cursor past A), while A's worker dies!
