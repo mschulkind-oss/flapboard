@@ -206,6 +206,7 @@ type CreateTicketInput struct {
 	Slug            string
 	Body            string
 	Priority        string
+	HumanRank       *int64 // optional Needs You rank; nil leaves the ticket unranked
 	Severity        string
 	Labels          []string
 	Topics          []string
@@ -230,8 +231,12 @@ type CreateTicketInput struct {
 
 // UpdateTicketInput holds partial update fields for a ticket.
 type UpdateTicketInput struct {
-	Status                *string
-	Priority              *string
+	Status   *string
+	Priority *string
+	// HumanRank sets the Needs You rank (0 and negatives are valid). ClearHumanRank removes it.
+	// Both zero values mean the rank is left unchanged.
+	HumanRank             *int64
+	ClearHumanRank        bool
 	Severity              *string
 	Title                 *string
 	Slug                  *string
@@ -761,6 +766,7 @@ func (h *Hub) createTicket(in CreateTicketInput, req *model.HumanRequest) (model
 		Context:          in.Context,
 		Request:          req,
 	}
+	model.SetTicketHumanRank(&tmpl, copyHumanRank(in.HumanRank))
 	prepare := func(boardType string, t *model.Ticket) error {
 		_, err := applyWatchOnRules(t, boardType, in.Actor, in.WatchOn, in.UnwatchOn)
 		return err
@@ -1036,7 +1042,7 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 	oldDraft := existing.Draft
 	// ruleOnly is a request whose only effect is subscription state; an unchanged one writes nothing.
 	ruleOnly := (len(in.WatchOn) > 0 || len(in.UnwatchOn) > 0) &&
-		in.Status == nil && in.Priority == nil && in.Severity == nil && in.Title == nil &&
+		in.Status == nil && in.Priority == nil && in.HumanRank == nil && !in.ClearHumanRank && in.Severity == nil && in.Title == nil &&
 		in.Slug == nil && in.Body == nil && in.Draft == nil && in.FollowUpOf == nil &&
 		!in.Reping && len(in.RepingTargets) == 0 &&
 		len(in.AddLabels) == 0 && len(in.RemoveLabels) == 0 &&
@@ -1057,6 +1063,11 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 		}
 		if in.Priority != nil {
 			t.Priority = *in.Priority
+		}
+		if in.ClearHumanRank {
+			model.SetTicketHumanRank(t, nil)
+		} else if in.HumanRank != nil {
+			model.SetTicketHumanRank(t, copyHumanRank(in.HumanRank))
 		}
 		if in.Severity != nil {
 			t.Severity = *in.Severity
@@ -1194,6 +1205,8 @@ func (h *Hub) updateTicket(id string, in UpdateTicketInput, cs *compositeUpdate)
 
 	watchersOnly := in.Status == nil &&
 		in.Priority == nil &&
+		in.HumanRank == nil &&
+		!in.ClearHumanRank &&
 		in.Severity == nil &&
 		in.Title == nil &&
 		in.Slug == nil &&
@@ -2368,6 +2381,23 @@ func (h *Hub) GetTicket(id, scopeProject string) (model.Ticket, []model.Comment,
 // ListTickets lists tickets matching f.
 func (h *Hub) ListTickets(f index.ListFilter) ([]model.Ticket, error) {
 	return h.index.ListTickets(f)
+}
+
+// HumanQueue returns the Needs You request set in queue order (priority, human_rank, created_at, id).
+// projects narrows the set when non-empty; SelfFiled keeps only self-filed requests. Limit is applied
+// after ordering, so callers that filter by visibility must pass zero and trim after that filter.
+func (h *Hub) HumanQueue(f index.ListFilter) ([]model.Ticket, error) {
+	f.Requests = true
+	return h.index.ListTickets(f)
+}
+
+// copyHumanRank returns a fresh pointer to a rank value so callers never share storage with the input.
+func copyHumanRank(r *int64) *int64 {
+	if r == nil {
+		return nil
+	}
+	v := *r
+	return &v
 }
 
 // SearchTickets performs FTS5 search with structured filters.

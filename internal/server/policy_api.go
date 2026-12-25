@@ -1175,6 +1175,7 @@ func filterMapKeys[V any](in map[string]V, keep func(string) bool) map[string]V 
 var requestMaintainFields = map[string]bool{
 	"title": true, "slug": true, "body": true, "status": true, "priority": true, "severity": true,
 	"add_labels": true, "remove_labels": true, "add_topics": true, "remove_topics": true,
+	"human_rank": true,
 }
 
 // enforceUpdateTicketPolicy enforces ticket:update for a ticket PATCH. When ticket:update is refused and

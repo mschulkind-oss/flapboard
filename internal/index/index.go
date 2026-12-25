@@ -37,7 +37,12 @@ type ListFilter struct {
 	ReporterPrefix  string
 	UpdatedSince    *time.Time
 	IncludeRoadmap  bool
-	Limit           int
+	// Requests selects the Needs You request set (request.yaml, open, non-draft) and orders it with
+	// model.SortHumanQueue; Limit then applies after that ordering.
+	Requests bool
+	// SelfFiled keeps only self-filed requests (model.SelfFiled); it is meaningful only with Requests.
+	SelfFiled bool
+	Limit     int
 }
 
 // BranchUpdatedEventType is the event type for a branch change posted by a caller (no ticket is created).
@@ -460,7 +465,7 @@ func (idx *Index) initSchema() error {
 		return fmt.Errorf("init meta table: %w", err)
 	}
 
-	const targetSchemaVersion = "28"
+	const targetSchemaVersion = "29"
 	var curVersion string
 	_ = idx.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVersion)
 	if curVersion != targetSchemaVersion {
@@ -542,6 +547,7 @@ func (idx *Index) initSchema() error {
 		request_json TEXT NOT NULL DEFAULT '',
 		watcher_rules_json TEXT NOT NULL DEFAULT '',
 		terminal_changed_at TEXT NOT NULL DEFAULT '',
+		human_rank INTEGER,
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL
 	);
@@ -1192,7 +1198,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, duplicate_of, draft, survey_pinged_at, target_pinged_at_json,
 		       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, seen_comments_json, context_json, external_ref_json,
 		       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json, watcher_rules_json, terminal_changed_at,
-		       created_at, updated_at
+		       created_at, updated_at, human_rank
 		FROM tickets WHERE id = ?`, targetID)
 
 	t, err := scanTicket(row)
@@ -1207,7 +1213,7 @@ func (idx *Index) GetTicket(id string) (model.Ticket, []model.Comment, error) {
 			       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, duplicate_of, draft, survey_pinged_at, target_pinged_at_json,
 			       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, seen_comments_json, context_json, external_ref_json,
 			       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json, watcher_rules_json, terminal_changed_at,
-			       created_at, updated_at
+			       created_at, updated_at, human_rank
 			FROM tickets WHERE id = ?`, resolvedID)
 		t, err = scanTicket(row)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1257,7 +1263,7 @@ func (idx *Index) ListTicketsByExternalRef(adapter, kind string) ([]model.Ticket
 		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, duplicate_of, draft, survey_pinged_at, target_pinged_at_json,
 		       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, seen_comments_json, context_json, external_ref_json,
 		       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json, watcher_rules_json, terminal_changed_at,
-		       created_at, updated_at
+		       created_at, updated_at, human_rank
 		FROM tickets
 		WHERE external_ref_json != ''
 		  AND json_extract(external_ref_json, '$.adapter') = ?
@@ -1336,7 +1342,7 @@ func (idx *Index) ListTickets(f ListFilter) ([]model.Ticket, error) {
 	// A multi-status IN list with a LIMIT makes SQLite sort every matching row
 	// (O(N) when most tickets are terminal). Query each status through the
 	// (status, updated_at DESC, id DESC) index with its own LIMIT and merge.
-	if f.Limit > 0 && len(f.Statuses) > 1 && len(f.Labels) == 0 && len(f.Topics) == 0 {
+	if f.Limit > 0 && len(f.Statuses) > 1 && len(f.Labels) == 0 && len(f.Topics) == 0 && !f.Requests {
 		var merged []model.Ticket
 		seen := map[string]bool{}
 		for _, st := range f.Statuses {
@@ -1373,13 +1379,14 @@ func (idx *Index) listTicketsLocked(f ListFilter) ([]model.Ticket, error) {
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.duplicate_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
 		       t.depends_on_json, t.dependency_declarations_json, t.reporter, t.watchers_json, t.acked_by_json, t.seen_comments_json, t.context_json, t.external_ref_json,
 		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state, t.request_json, t.watcher_rules_json, t.terminal_changed_at,
-		       t.created_at, t.updated_at
+		       t.created_at, t.updated_at, t.human_rank
 		FROM tickets t`
 	if where != "" {
 		q += " WHERE " + where
 	}
 	q += " ORDER BY t.updated_at DESC, t.id DESC"
-	if f.Limit > 0 && len(f.Labels) == 0 && len(f.Topics) == 0 {
+	// Request ordering happens in Go through the shared helper, so the SQL cannot cut the set early.
+	if f.Limit > 0 && len(f.Labels) == 0 && len(f.Topics) == 0 && !f.Requests {
 		q += fmt.Sprintf(" LIMIT %d", f.Limit)
 	}
 
@@ -1401,12 +1408,24 @@ func (idx *Index) listTicketsLocked(f ListFilter) ([]model.Ticket, error) {
 		if len(f.Topics) > 0 && !slicesIntersects(t.Topics, f.Topics) {
 			continue
 		}
+		if f.Requests && f.SelfFiled && !model.SelfFiled(t) {
+			continue
+		}
 		out = append(out, t)
-		if f.Limit > 0 && len(out) >= f.Limit {
+		if !f.Requests && f.Limit > 0 && len(out) >= f.Limit {
 			break
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if f.Requests {
+		model.SortHumanQueue(out)
+		if f.Limit > 0 && len(out) > f.Limit {
+			out = out[:f.Limit]
+		}
+	}
+	return out, nil
 }
 
 // SearchTickets performs FTS5 full-text search combined with structured filters.
@@ -1484,7 +1503,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 			       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, duplicate_of, draft, survey_pinged_at, target_pinged_at_json,
 			       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, seen_comments_json, context_json, external_ref_json,
 			       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json, watcher_rules_json, terminal_changed_at,
-			       created_at, updated_at
+			       created_at, updated_at, human_rank
 			FROM tickets WHERE id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
 		if err != nil {
 			return nil, fmt.Errorf("fts5 search %q: %w", query, err)
@@ -1812,6 +1831,14 @@ func upsertProjectTx(tx *sql.Tx, p model.Project) error {
 	return err
 }
 
+// humanRankArg converts an optional human_rank into a nullable SQLite argument; nil stays NULL.
+func humanRankArg(r *int64) any {
+	if r == nil {
+		return nil
+	}
+	return *r
+}
+
 func upsertTicketRowTx(tx *sql.Tx, t model.Ticket) error {
 	aliasesJSON, _ := json.Marshal(nonNilSlice(t.Aliases))
 	labelsJSON, _ := json.Marshal(nonNilSlice(t.Labels))
@@ -1856,14 +1883,15 @@ func upsertTicketRowTx(tx *sql.Tx, t model.Ticket) error {
 			labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, duplicate_of, draft, survey_pinged_at, target_pinged_at_json,
 			depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, seen_comments_json, context_json, external_ref_json,
 			provenance, trust, sensitivity, source_ref, lifecycle_state, request_json, watcher_rules_json, terminal_changed_at,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			created_at, updated_at, human_rank
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.Slug, string(aliasesJSON), t.Project, t.Kind, t.Title, t.Body, t.Status, t.Priority, t.ProposedPriority, t.Severity, t.ProposedSeverity,
 		string(labelsJSON), string(topicsJSON), string(targetsJSON), string(excludedTargetsJSON), t.FollowUpOf, t.DuplicateOf, draftInt, surveyPingedAtStr, string(targetPingedAtJSON),
 		string(dependsOnJSON), string(declsJSON), t.Reporter, string(watchersJSON), string(ackedByJSON), string(seenJSON), string(ctxJSON), string(extJSON),
 		t.Provenance, t.Trust, t.Sensitivity, t.SourceRef, t.LifecycleState, requestJSON,
 		watcherRulesJSON, terminalStr,
 		t.CreatedAt.UTC().Format(time.RFC3339), t.UpdatedAt.UTC().Format(time.RFC3339),
+		humanRankArg(model.TicketHumanRank(t)),
 	)
 	if err != nil {
 		return err
@@ -2099,15 +2127,20 @@ func scanTicket(s scanner) (model.Ticket, error) {
 	var aliasesJSON, labelsJSON, topicsJSON, targetsJSON, excludedTargetsJSON, surveyPingedAtStr, targetPingedAtJSON, dependsOnJSON, watchersJSON, ackedByJSON, seenJSON, ctxJSON, extJSON, createdStr, updatedStr string
 	var draftInt int
 	var requestJSON, declsJSON, watcherRulesJSON, terminalStr string
+	var humanRank sql.NullInt64
 	if err := s.Scan(
 		&t.ID, &t.Slug, &aliasesJSON, &t.Project, &t.Kind, &t.Title, &t.Body, &t.Status, &t.Priority, &t.ProposedPriority, &t.Severity, &t.ProposedSeverity,
 		&labelsJSON, &topicsJSON, &targetsJSON, &excludedTargetsJSON, &t.FollowUpOf, &t.DuplicateOf, &draftInt, &surveyPingedAtStr, &targetPingedAtJSON,
 		&dependsOnJSON, &declsJSON, &t.Reporter, &watchersJSON, &ackedByJSON, &seenJSON, &ctxJSON, &extJSON,
 		&t.Provenance, &t.Trust, &t.Sensitivity, &t.SourceRef, &t.LifecycleState, &requestJSON,
 		&watcherRulesJSON, &terminalStr,
-		&createdStr, &updatedStr,
+		&createdStr, &updatedStr, &humanRank,
 	); err != nil {
 		return model.Ticket{}, err
+	}
+	if humanRank.Valid {
+		v := humanRank.Int64
+		model.SetTicketHumanRank(&t, &v)
 	}
 	hydrateTicketJSON(&t, aliasesJSON, labelsJSON, topicsJSON, targetsJSON, excludedTargetsJSON, draftInt, surveyPingedAtStr, targetPingedAtJSON, dependsOnJSON, watchersJSON, ackedByJSON, ctxJSON, extJSON, createdStr, updatedStr)
 	if seenJSON != "" && seenJSON != "null" && seenJSON != "{}" {
@@ -2169,6 +2202,11 @@ func hydrateTicketJSON(t *model.Ticket, aliasesJSON, labelsJSON, topicsJSON, tar
 	}
 	t.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
 	t.UpdatedAt, _ = time.Parse(time.RFC3339, updatedStr)
+}
+
+// HumanRequestSQLClause is the SQL mirror of model.IsHumanRequest: request.yaml present, open, non-draft.
+func HumanRequestSQLClause(alias string) string {
+	return fmt.Sprintf("%s.request_json != '' AND %s.status = 'open' AND %s.draft = 0", alias, alias, alias)
 }
 
 func buildFilterSQL(f ListFilter, alias string) (string, []any) {
@@ -2237,6 +2275,9 @@ func buildFilterSQL(f ListFilter, alias string) (string, []any) {
 	if f.ReporterPrefix != "" {
 		clauses = append(clauses, fmt.Sprintf("(LOWER(%s.reporter) = LOWER(?) OR LOWER(%s.reporter) LIKE LOWER(?))", alias, alias))
 		args = append(args, f.ReporterPrefix, f.ReporterPrefix+"/%")
+	}
+	if f.Requests {
+		clauses = append(clauses, HumanRequestSQLClause(alias))
 	}
 	if f.UpdatedSince != nil {
 		clauses = append(clauses, fmt.Sprintf("%s.updated_at >= ?", alias))
@@ -2772,7 +2813,7 @@ func attentionTicketsQuery(projs []string, topicsByProject map[string][]string, 
 		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, duplicate_of, draft, survey_pinged_at, target_pinged_at_json,
 		       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, seen_comments_json, context_json, external_ref_json,
 		       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json, watcher_rules_json, terminal_changed_at,
-		       created_at, updated_at
+		       created_at, updated_at, human_rank
 		FROM tickets`
 	var qargs []any
 	if !includeResolved {
@@ -3347,7 +3388,7 @@ func (idx *Index) ListSurveysForProjects(statuses []string, allowed []string, li
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.duplicate_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
 		       t.depends_on_json, t.dependency_declarations_json, t.reporter, t.watchers_json, t.acked_by_json, t.seen_comments_json, t.context_json, t.external_ref_json,
 		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state, t.request_json, t.watcher_rules_json, t.terminal_changed_at,
-		       t.created_at, t.updated_at
+		       t.created_at, t.updated_at, t.human_rank
 		FROM tickets t INDEXED BY idx_tickets_surveys
 		WHERE %s
 		ORDER BY t.updated_at DESC, t.id DESC
@@ -3409,7 +3450,7 @@ func (idx *Index) ListSurveyFollowupsForProjects(surveyID string, allowed []stri
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.duplicate_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
 		       t.depends_on_json, t.dependency_declarations_json, t.reporter, t.watchers_json, t.acked_by_json, t.seen_comments_json, t.context_json, t.external_ref_json,
 		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state, t.request_json, t.watcher_rules_json, t.terminal_changed_at,
-		       t.created_at, t.updated_at
+		       t.created_at, t.updated_at, t.human_rank
 		FROM tickets t
 		WHERE json_extract(t.context_json, '$.survey') IS NOT NULL
 		  AND json_extract(t.context_json, '$.survey') != ''
@@ -3531,7 +3572,7 @@ func (idx *Index) DependentTickets(blockerID string) ([]model.Ticket, error) {
 		       t.labels_json, t.topics_json, t.targets_json, t.excluded_targets_json, t.follow_up_of, t.duplicate_of, t.draft, t.survey_pinged_at, t.target_pinged_at_json,
 		       t.depends_on_json, t.dependency_declarations_json, t.reporter, t.watchers_json, t.acked_by_json, t.seen_comments_json, t.context_json, t.external_ref_json,
 		       t.provenance, t.trust, t.sensitivity, t.source_ref, t.lifecycle_state, t.request_json, t.watcher_rules_json, t.terminal_changed_at,
-		       t.created_at, t.updated_at
+		       t.created_at, t.updated_at, t.human_rank
 		FROM ticket_dependencies d
 		JOIN tickets t ON t.id = d.ticket_id
 		WHERE d.depends_on_id = ?
@@ -4008,7 +4049,7 @@ func (idx *Index) GetRoadmapTicketBySourceRef(project, sourceRef string) (model.
 		       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, duplicate_of, draft, survey_pinged_at, target_pinged_at_json,
 		       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, seen_comments_json, context_json, external_ref_json,
 		       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json, watcher_rules_json, terminal_changed_at,
-		       created_at, updated_at
+		       created_at, updated_at, human_rank
 		FROM tickets
 		WHERE project = ? AND kind = ? AND (source_ref = ? OR (json_extract(context_json, '$.needs_rebind') = 'true' AND json_extract(context_json, '$.suspected_new_key') = ?))
 		ORDER BY CASE WHEN source_ref = ? THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1`, project, model.KindRoadmap, sourceRef, sourceRef, sourceRef)
@@ -4543,7 +4584,7 @@ func ticketsByIDsLocked(db *sql.DB, ids []string) (map[string]model.Ticket, erro
 			       labels_json, topics_json, targets_json, excluded_targets_json, follow_up_of, duplicate_of, draft, survey_pinged_at, target_pinged_at_json,
 			       depends_on_json, dependency_declarations_json, reporter, watchers_json, acked_by_json, seen_comments_json, context_json, external_ref_json,
 			       provenance, trust, sensitivity, source_ref, lifecycle_state, request_json, watcher_rules_json, terminal_changed_at,
-			       created_at, updated_at
+			       created_at, updated_at, human_rank
 			FROM tickets WHERE id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
 		if err != nil {
 			return nil, fmt.Errorf("tickets by ids: %w", err)

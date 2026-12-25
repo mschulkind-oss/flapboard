@@ -151,7 +151,7 @@ func TestWatcherRuleSchemaMigrationFromV27(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
 	var version string
-	if err := reopened.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != "28" {
+	if err := reopened.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != "29" {
 		t.Fatalf("schema_version = %q err=%v, want 28", version, err)
 	}
 	for _, col := range []string{"watcher_rules_json", "terminal_changed_at"} {

@@ -22,7 +22,7 @@ type ticketChangesReq struct {
 }
 
 func (r updateTicketReq) hasField() bool {
-	return r.Status != nil || r.Priority != nil || r.Severity != nil || r.Title != nil ||
+	return r.Status != nil || r.Priority != nil || r.HumanRank.Set || r.Severity != nil || r.Title != nil ||
 		r.Slug != nil || r.Body != nil || r.Draft != nil || r.FollowUpOf != nil ||
 		len(r.AddLabels) > 0 || len(r.RemoveLabels) > 0 || len(r.AddTopics) > 0 ||
 		len(r.RemoveTopics) > 0 || len(r.AddWatchers) > 0 || len(r.RemoveWatchers) > 0 ||
@@ -165,6 +165,8 @@ func (s *Server) handleTicketChanges(w http.ResponseWriter, r *http.Request) {
 		Update: hub.UpdateTicketInput{
 			Status:                req.Status,
 			Priority:              req.Priority,
+			HumanRank:             req.HumanRank.Value,
+			ClearHumanRank:        req.HumanRank.Set && req.HumanRank.Value == nil,
 			Severity:              req.Severity,
 			Title:                 req.Title,
 			Slug:                  req.Slug,

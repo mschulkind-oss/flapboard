@@ -1279,6 +1279,7 @@ type createTicketReq struct {
 	DependsOn       []string          `json:"depends_on"`
 	Context         map[string]string `json:"context"`
 	WatchOn         []string          `json:"watch_on"`
+	HumanRank       humanRankField    `json:"human_rank"`
 }
 
 func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
@@ -1353,6 +1354,7 @@ func (s *Server) createTicketInput(r *http.Request, req createTicketReq, actor s
 		Slug:            req.Slug,
 		Body:            req.Body,
 		Priority:        req.Priority,
+		HumanRank:       req.HumanRank.Value,
 		Severity:        req.Severity,
 		Labels:          req.Labels,
 		Topics:          req.Topics,
@@ -1630,28 +1632,29 @@ func ticketRevisionToken(t model.Ticket, comments []model.Comment, readAt time.T
 }
 
 type updateTicketReq struct {
-	Status                *string  `json:"status"`
-	Priority              *string  `json:"priority"`
-	Severity              *string  `json:"severity"`
-	Title                 *string  `json:"title"`
-	Slug                  *string  `json:"slug"`
-	Body                  *string  `json:"body"`
-	Draft                 *bool    `json:"draft"`
-	FollowUpOf            *string  `json:"follow_up_of"`
-	AddLabels             []string `json:"add_labels"`
-	RemoveLabels          []string `json:"remove_labels"`
-	AddTopics             []string `json:"add_topics"`
-	RemoveTopics          []string `json:"remove_topics"`
-	AddWatchers           []string `json:"add_watchers"`
-	RemoveWatchers        []string `json:"remove_watchers"`
-	AddExcludedTargets    []string `json:"add_excluded_targets"`
-	RemoveExcludedTargets []string `json:"remove_excluded_targets"`
-	AddDependsOn          []string `json:"add_depends_on"`
-	RemoveDependsOn       []string `json:"remove_depends_on"`
-	Reping                bool     `json:"reping"`
-	RepingTargets         []string `json:"reping_targets"`
-	WatchOn               []string `json:"watch_on"`
-	UnwatchOn             []string `json:"unwatch_on"`
+	Status                *string        `json:"status"`
+	Priority              *string        `json:"priority"`
+	Severity              *string        `json:"severity"`
+	Title                 *string        `json:"title"`
+	Slug                  *string        `json:"slug"`
+	Body                  *string        `json:"body"`
+	Draft                 *bool          `json:"draft"`
+	FollowUpOf            *string        `json:"follow_up_of"`
+	AddLabels             []string       `json:"add_labels"`
+	RemoveLabels          []string       `json:"remove_labels"`
+	AddTopics             []string       `json:"add_topics"`
+	RemoveTopics          []string       `json:"remove_topics"`
+	AddWatchers           []string       `json:"add_watchers"`
+	RemoveWatchers        []string       `json:"remove_watchers"`
+	AddExcludedTargets    []string       `json:"add_excluded_targets"`
+	RemoveExcludedTargets []string       `json:"remove_excluded_targets"`
+	AddDependsOn          []string       `json:"add_depends_on"`
+	RemoveDependsOn       []string       `json:"remove_depends_on"`
+	Reping                bool           `json:"reping"`
+	RepingTargets         []string       `json:"reping_targets"`
+	WatchOn               []string       `json:"watch_on"`
+	UnwatchOn             []string       `json:"unwatch_on"`
+	HumanRank             humanRankField `json:"human_rank"`
 }
 
 func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
@@ -1689,6 +1692,8 @@ func (s *Server) handleUpdateTicket(w http.ResponseWriter, r *http.Request) {
 	updated, err := s.hub.UpdateTicket(r.PathValue("id"), hub.UpdateTicketInput{
 		Status:                req.Status,
 		Priority:              req.Priority,
+		HumanRank:             req.HumanRank.Value,
+		ClearHumanRank:        req.HumanRank.Set && req.HumanRank.Value == nil,
 		Severity:              req.Severity,
 		Title:                 req.Title,
 		Slug:                  req.Slug,
@@ -2257,6 +2262,10 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAttention(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if isTrueParam(q.Get("human")) {
+		s.handleHumanAttention(w, r)
+		return
+	}
 	var forProjs []string
 	for _, raw := range q["for"] {
 		for _, part := range strings.Split(raw, ",") {
@@ -5015,7 +5024,17 @@ func parseListFilter(r *http.Request, scopeProject string) (index.ListFilter, er
 		}
 		f.UpdatedSince = &ts
 	}
+	f.Requests = isTrueParam(q.Get("requests"))
+	f.SelfFiled = isTrueParam(q.Get("self_filed"))
+	if f.SelfFiled && !f.Requests {
+		return index.ListFilter{}, fmt.Errorf("self_filed=true requires requests=true")
+	}
 	return f, nil
+}
+
+// isTrueParam reports whether a boolean query value is true ("1" or "true", case-insensitive).
+func isTrueParam(v string) bool {
+	return v == "1" || strings.EqualFold(strings.TrimSpace(v), "true")
 }
 
 func parseSince(raw string) (epoch string, seq int64, hasSince bool, err error) {
@@ -5162,6 +5181,9 @@ func ticketResponse(t model.Ticket) map[string]any {
 	}
 	if len(t.TargetPingedAt) > 0 {
 		resp["target_pinged_at"] = t.TargetPingedAt
+	}
+	if r := model.TicketHumanRank(t); r != nil {
+		resp["human_rank"] = *r
 	}
 	return resp
 }
