@@ -134,7 +134,7 @@ func TestWatchCursorFileSuppressesSeqZeroPendingOnRerun(t *testing.T) {
 	go func() {
 		done <- Run([]string{"watch", "--for", "tillr", "--once", "--json", "--cursor-file", f.cursor, "--url", f.ts.URL, "--token", f.token}, strings.NewReader(""), &out2, &errOut2)
 	}()
-	time.Sleep(time.Second)
+	time.Sleep(250 * time.Millisecond)
 	if _, _, _, err := f.h.AddComment(tk.ID, hub.AddCommentInput{Body: "wake the watcher", Actor: "project:other/agent"}); err != nil {
 		t.Fatalf("AddComment: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestWatchCursorFileSuppressesSeqZeroPendingOnRerun(t *testing.T) {
 		if rc != 0 {
 			t.Fatalf("second run rc=%d: %s", rc, errOut2.String())
 		}
-	case <-time.After(15 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("second run did not wake on live comment")
 	}
 	if strings.Contains(out2.String(), "attention.pending") {
