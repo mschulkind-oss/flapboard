@@ -48,6 +48,10 @@ export interface TicketData {
   targets?: string[] | null
   lifecycle_state?: string
   context?: Record<string, string> | null
+  request?: { type: string; requester?: string; filed_at?: string; latest_outcome?: string } | null
+  human_rank?: number
+  self_filed?: boolean
+  all_dependencies_fulfilled?: boolean
   external_ref?: ExternalRefData | null
   created_at: string
   updated_at: string

@@ -304,31 +304,35 @@ type BoardData struct {
 	CommentCountsUnavailable   bool
 	ProjectsUnavailable        bool
 	RecentlyClearedUnavailable bool
-	SelectedDetail             *ProjectNavItem
-	Flow                       FlowOverview
-	Projects                   []string
-	Statuses                   []string
-	Kinds                      []string
-	SelectedProj               string
-	SelectedStatus             string
-	SelectedKind               string
-	SelectedPriority           string
-	SelectedSeverity           string
-	SelectedTopic              string
-	SelectedLabel              string
-	SelectedWindow             string
-	Query                      string
-	ActiveSurveys              []ActiveSurveyStripItem
-	Tickets                    []BoardRow
-	RecentlyCleared            []BoardRow
-	FiledByTickets             []BoardRow
-	TickerTickets              []BoardRow
-	DevMode                    bool
-	ReadOnly                   bool
-	TotalCount                 int
-	FiledByCount               int
-	ExternalSummary            model.ExternalSummary
-	FilterURLs                 BoardFilterURLs
+	// NeedsYouUnavailable is true when the Needs You queue could not be read; NeedsYou is then empty.
+	NeedsYouUnavailable bool
+	SelectedDetail      *ProjectNavItem
+	Flow                FlowOverview
+	Projects            []string
+	Statuses            []string
+	Kinds               []string
+	SelectedProj        string
+	SelectedStatus      string
+	SelectedKind        string
+	SelectedPriority    string
+	SelectedSeverity    string
+	SelectedTopic       string
+	SelectedLabel       string
+	SelectedWindow      string
+	Query               string
+	ActiveSurveys       []ActiveSurveyStripItem
+	Tickets             []BoardRow
+	RecentlyCleared     []BoardRow
+	FiledByTickets      []BoardRow
+	TickerTickets       []BoardRow
+	// NeedsYou is the Needs You request strip: the shared human-queue selector, read-gated and ordered.
+	NeedsYou        []BoardRow
+	DevMode         bool
+	ReadOnly        bool
+	TotalCount      int
+	FiledByCount    int
+	ExternalSummary model.ExternalSummary
+	FilterURLs      BoardFilterURLs
 }
 
 // BoardFilterURLs holds precomputed base/clear URLs for clickable board filter chips.

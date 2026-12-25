@@ -21,6 +21,14 @@ import (
 // newBindingTestServer builds a hub with legacy and binding tokens on project alpha and beta.
 func newBindingTestServer(t *testing.T, logOut io.Writer) (*httptest.Server, *hub.Hub) {
 	t.Helper()
+	ts, h, _ := newBindingTestServerSrv(t, logOut)
+	return ts, h
+}
+
+// newBindingTestServerSrv is newBindingTestServer that also returns the *Server, so a test can mint
+// host-admin human session cookies with signHumanSessionCookie.
+func newBindingTestServerSrv(t *testing.T, logOut io.Writer) (*httptest.Server, *hub.Hub, *Server) {
+	t.Helper()
 	dir := t.TempDir()
 	st, err := store.NewMarkdownStore(filepath.Join(dir, "store"))
 	if err != nil {
@@ -60,7 +68,7 @@ func newBindingTestServer(t *testing.T, logOut io.Writer) (*httptest.Server, *hu
 	t.Cleanup(func() { _ = srv.Close() })
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return ts, h
+	return ts, h, srv
 }
 
 func doBindingReq(t *testing.T, ts *httptest.Server, method, path, token, actor string, body any) (int, map[string]any) {

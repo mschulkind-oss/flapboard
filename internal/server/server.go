@@ -298,7 +298,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/tickets/{id}/subscriptions", s.requireAuth(http.HandlerFunc(s.handleListSubscriptions)))
 	s.mux.Handle("PUT /v1/tickets/{id}/subscriptions", s.requireAuth(http.HandlerFunc(s.handlePutSubscription)))
 	s.mux.Handle("DELETE /v1/tickets/{id}/subscriptions", s.requireAuth(http.HandlerFunc(s.handleDeleteSubscription)))
-	s.mux.Handle("PATCH /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateTicket)))
+	s.mux.Handle("PATCH /v1/tickets/{id}", s.requireBearerOrAdminHumanSession(http.HandlerFunc(s.handleUpdateTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/watchers", s.requireAuth(http.HandlerFunc(s.handleAddWatchers)))
 	s.mux.Handle("DELETE /v1/tickets/{id}/watchers", s.requireAuth(http.HandlerFunc(s.handleRemoveWatchers)))
 	s.mux.Handle("GET /v1/attention", s.requireAuth(http.HandlerFunc(s.handleAttention)))
@@ -311,7 +311,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
 	s.mux.Handle("POST /v1/tickets/{id}/changes", s.requireAuth(http.HandlerFunc(s.handleTicketChanges)))
 	s.mux.Handle("POST /v1/requests", s.requireAuth(http.HandlerFunc(s.handleCreateRequest)))
-	s.mux.Handle("POST /v1/tickets/{id}/responses", s.requireAuth(http.HandlerFunc(s.handleAddResponse)))
+	s.mux.Handle("POST /v1/tickets/{id}/responses", s.requireBearerOrAdminHumanSession(http.HandlerFunc(s.handleAddResponse)))
 	s.mux.Handle("POST /v1/tickets/{id}/defect-verification", s.requireAuth(http.HandlerFunc(s.handleRecordDefectVerification)))
 	s.mux.Handle("DELETE /v1/tickets/{id}/defect-verification", s.requireAuth(http.HandlerFunc(s.handleClearDefectVerification)))
 	s.mux.Handle("POST /v1/tickets/{id}/trust", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleChangeTicketTrust)))
@@ -537,6 +537,27 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			}))
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+// requireBearerOrAdminHumanSession keeps bearer access exactly as requireAuth does. A request
+// without an Authorization header may instead carry the host-admin human session cookie, which
+// must pass the same-origin CSRF guard. Such a browser write is attributed to the server-derived
+// "human" actor; any client-sent X-Actor is replaced, never trusted. Read-only mode is enforced
+// globally before routing, so a read-only hub refuses these writes too.
+func (s *Server) requireBearerOrAdminHumanSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(r.Header.Get("Authorization")) == "" && s.hasAdminHumanSession(r) {
+			if !checkSameOriginCSRF(r) {
+				writeError(w, http.StatusForbidden, "human_approval_required", "cross-origin request rejected by CSRF guard")
+				return
+			}
+			s.setHumanSessionCookie(w, r)
+			r.Header.Set("X-Actor", "human")
+			next.ServeHTTP(w, r)
+			return
+		}
+		s.requireAuth(next).ServeHTTP(w, r)
 	})
 }
 
@@ -3211,6 +3232,31 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		activeSurveys = append(activeSurveys, item)
 	}
 
+	// Needs You strip: the same selector, order, and read gate as GET /v1/attention?human=1. The
+	// Concourse reads every readable project; a project page narrows to that project only.
+	var needsYou []web.BoardRow
+	var needsYouUnavailable bool
+	if !noRows {
+		queueProjects := wa.allowed
+		if proj != "" {
+			queueProjects = []string{proj}
+		}
+		queue, qErr := s.hub.HumanQueue(index.ListFilter{Projects: queueProjects})
+		if qErr != nil {
+			s.warnSidebar("needs you queue", qErr)
+			needsYouUnavailable = true
+		}
+		for _, tk := range queue {
+			if !gate.allowsTicket(tk) {
+				continue
+			}
+			needsYou = append(needsYou, web.BoardRow{
+				Ticket:    gate.sanitizeTicket(tk),
+				DisplayID: tk.DisplayID(),
+			})
+		}
+	}
+
 	tickerRows := make([]web.BoardRow, 0, len(rows)+len(filedByRows))
 	tickerRows = append(tickerRows, rows...)
 	tickerRows = append(tickerRows, filedByRows...)
@@ -3306,6 +3352,8 @@ func (s *Server) handleWebBoard(w http.ResponseWriter, r *http.Request) {
 		CommentCountsUnavailable:   commentsUnavailable,
 		ProjectsUnavailable:        projectsErr != nil,
 		RecentlyClearedUnavailable: recentlyClearedUnavailable,
+		NeedsYou:                   needsYou,
+		NeedsYouUnavailable:        needsYouUnavailable,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

@@ -42,7 +42,13 @@ func (s *Server) handleHumanAttention(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(all))
 	for _, t := range all {
 		if gate.allowsTicket(t) {
-			out = append(out, ticketResponse(gate.sanitizeTicket(t)))
+			clean := gate.sanitizeTicket(t)
+			row := ticketResponse(clean)
+			// The request block is additive; its requester is already redacted by sanitizeTicket.
+			if clean.Request != nil {
+				row["request"] = clean.Request
+			}
+			out = append(out, row)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"needs_you": out})

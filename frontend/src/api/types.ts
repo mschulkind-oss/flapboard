@@ -2,6 +2,14 @@
 // The Go structs carry no JSON tags, so their keys are the Go field names (PascalCase); nested
 // model.* types use snake_case json tags. Fields the pages do not render are omitted.
 
+/** Human request block (model.HumanRequest); the requester is redacted for viewers without access. */
+export interface HumanRequestView {
+  type: string
+  requester?: string
+  filed_at?: string
+  latest_outcome?: string
+}
+
 export interface TicketView {
   id: string
   slug?: string
@@ -16,6 +24,12 @@ export interface TicketView {
   reporter?: string
   created_at?: string
   updated_at?: string
+  /** Present only on request tickets. */
+  request?: HumanRequestView | null
+  /** Needs You rank; absent when unranked. Zero and negative are valid ranks. */
+  human_rank?: number
+  self_filed?: boolean
+  all_dependencies_fulfilled?: boolean
   context?: Record<string, string> | null
   external_ref?: {
     adapter?: string
@@ -122,6 +136,8 @@ export interface BoardView {
   ActiveSurveysUnavailable?: boolean
   CommentCountsUnavailable: boolean
   RecentlyClearedUnavailable: boolean
+  /** The Needs You queue could not be read; NeedsYou is then empty. */
+  NeedsYouUnavailable?: boolean
   SelectedDetail?: import('../pages/uiTypes').ProjectNavItem | null
   Flow: FlowOverview
   Projects: string[] | null
@@ -140,6 +156,8 @@ export interface BoardView {
   Tickets: BoardRow[] | null
   RecentlyCleared: BoardRow[] | null
   TickerTickets: BoardRow[] | null
+  /** Needs You strip: the shared human-queue selector, ordered and read-gated. */
+  NeedsYou?: BoardRow[] | null
   /** Single-project outgoing dispatches: tickets filed by the selected project into other lines. */
   FiledByTickets: BoardRow[] | null
   FiledByCount: number

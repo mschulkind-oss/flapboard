@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -661,4 +662,124 @@ func TestUIRoadmapCarriesDocBodies(t *testing.T) {
 		}
 	}
 	t.Fatalf("docs/plan.md missing from roadmap sections: %s", raw)
+}
+
+// uiNeedsYouRows decodes the NeedsYou strip of a /v1/ui/board view model into ticket objects.
+func uiNeedsYouRows(t *testing.T, body string) []map[string]any {
+	t.Helper()
+	var m struct {
+		NeedsYou            []struct{ Ticket map[string]any } `json:"NeedsYou"`
+		NeedsYouUnavailable bool                              `json:"NeedsYouUnavailable"`
+	}
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		t.Fatalf("decode board: %v", err)
+	}
+	if m.NeedsYouUnavailable {
+		t.Fatalf("NeedsYouUnavailable = true on a healthy queue")
+	}
+	out := make([]map[string]any, 0, len(m.NeedsYou))
+	for _, row := range m.NeedsYou {
+		out = append(out, row.Ticket)
+	}
+	return out
+}
+
+// uiNeedsYouIDs returns the ids of the rows, in order.
+func uiNeedsYouIDs(rows []map[string]any) []string {
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		id, _ := r["id"].(string)
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func TestUIBoardNeedsYouMatchesAttentionSelector(t *testing.T) {
+	t.Parallel()
+	ts, h := newBindingTestServer(t, nil)
+	ranked := fileRequestAs(t, ts, "tok-rep", "alpha", "ranked", 2)
+	top := fileRequestAs(t, ts, "tok-rep", "alpha", "top", 1)
+	plain := fileRequestAs(t, ts, "tok-rep", "alpha", "plain", nil)
+	if _, _, err := h.FileRequest(hub.FileRequestInput{
+		Ticket:    hub.CreateTicketInput{Project: "beta", Kind: "question", Title: "beta-req", Actor: "a"},
+		Type:      model.RequestTypeDecision,
+		Principal: "participant:beta-bot",
+	}); err != nil {
+		t.Fatalf("file beta request: %v", err)
+	}
+	client := ts.Client()
+
+	for _, tc := range []struct {
+		name, board, attention string
+	}{
+		{"global", "/v1/ui/board", "/v1/attention?human=1"},
+		{"project", "/v1/ui/board?project=alpha", "/v1/attention?human=1&project=alpha"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, body, _ := uiGet(t, client, ts.URL+tc.board, "tok-rep", "")
+			if code != http.StatusOK {
+				t.Fatalf("GET %s = %d: %s", tc.board, code, body)
+			}
+			rows := uiNeedsYouRows(t, body)
+			acode, abody := doBindingReq(t, ts, http.MethodGet, tc.attention, "tok-rep", "", nil)
+			if acode != http.StatusOK {
+				t.Fatalf("GET %s = %d %v", tc.attention, acode, abody)
+			}
+			want := needsYouIDs(t, abody, "needs_you")
+			got := uiNeedsYouIDs(rows)
+			if !slices.Equal(got, want) {
+				t.Fatalf("NeedsYou ids = %v, want attention order %v", got, want)
+			}
+			if !slices.Contains(got, ranked) || !slices.Contains(got, top) || !slices.Contains(got, plain) {
+				t.Fatalf("NeedsYou ids = %v, want alpha requests %s %s %s", got, ranked, top, plain)
+			}
+			if got[0] != top || got[1] != ranked {
+				t.Errorf("rank order = %v, want ranked 1 then 2 before unranked", got)
+			}
+			for i, r := range rows {
+				req, ok := r["request"].(map[string]any)
+				if !ok || req["type"] != "decision" {
+					t.Errorf("row %d request = %v, want decision block", i, r["request"])
+				}
+				if _, ok := r["self_filed"].(bool); !ok {
+					t.Errorf("row %d self_filed missing: %v", i, r)
+				}
+				if _, ok := r["all_dependencies_fulfilled"].(bool); !ok {
+					t.Errorf("row %d all_dependencies_fulfilled missing: %v", i, r)
+				}
+			}
+		})
+	}
+
+	// A read-only viewer gets the same rows, in the same order, with the same redaction as the selector.
+	for _, board := range []string{"/v1/ui/board", "/v1/ui/board?project=alpha"} {
+		attention := "/v1/attention?human=1"
+		if strings.Contains(board, "project=") {
+			attention += "&project=alpha"
+		}
+		_, body, _ := uiGet(t, client, ts.URL+board, "tok-view", "")
+		rows := uiNeedsYouRows(t, body)
+		acode, abody := doBindingReq(t, ts, http.MethodGet, attention, "tok-view", "", nil)
+		if acode != http.StatusOK {
+			t.Fatalf("viewer GET %s = %d %v", attention, acode, abody)
+		}
+		items, _ := abody["needs_you"].([]any)
+		if len(rows) != len(items) {
+			t.Fatalf("viewer %s rows = %d, selector = %d", board, len(rows), len(items))
+		}
+		for i := range rows {
+			want, _ := items[i].(map[string]any)
+			wantReq, _ := want["request"].(map[string]any)
+			gotReq, _ := rows[i]["request"].(map[string]any)
+			if fmt.Sprint(gotReq["requester"]) != fmt.Sprint(wantReq["requester"]) {
+				t.Errorf("viewer %s row %d requester = %v, selector = %v", board, i, gotReq["requester"], wantReq["requester"])
+			}
+		}
+	}
+
+	// A project with no request tickets keeps an empty, available strip.
+	code, body, _ := uiGet(t, client, ts.URL+"/v1/ui/board?project=beta", "tok-rep", "")
+	if code == http.StatusOK && len(uiNeedsYouRows(t, body)) != 0 {
+		t.Fatalf("beta NeedsYou under alpha-only token leaked rows: %s", body)
+	}
 }

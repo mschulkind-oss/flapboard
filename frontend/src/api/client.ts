@@ -1,5 +1,12 @@
 import type { BoardView, SidingsView } from './types'
 
+/** Body of POST /v1/tickets/{id}/responses. */
+export interface RecordResponseInput {
+  body: string
+  outcome: string
+  respondent: string
+}
+
 /** Error raised for non-2xx responses; carries the HTTP status and server message. */
 export class ApiError extends Error {
   readonly status: number
@@ -65,4 +72,41 @@ export function fetchSidings(
   signal?: AbortSignal,
 ): Promise<SidingsView> {
   return getJSON<SidingsView>(`/v1/ui/sidings${queryString(params)}`, signal)
+}
+
+/** JSON write with the same Accept, same-origin credentials, and ApiError contract as getJSON. */
+async function sendJSON<T>(method: string, path: string, body: unknown): Promise<T> {
+  const res = await fetch(API_BASE + path, {
+    method,
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) {
+    let message = res.statusText || `HTTP ${res.status}`
+    try {
+      const err = (await res.json()) as { error?: string }
+      if (err.error) message = err.error
+    } catch {
+      // non-JSON error body: keep the status text
+    }
+    throw new ApiError(res.status, message)
+  }
+  const text = await res.text()
+  return (text ? JSON.parse(text) : {}) as T
+}
+
+/** Record a response on a request ticket (POST /v1/tickets/{id}/responses). */
+export function recordResponse(ticketID: string, input: RecordResponseInput): Promise<unknown> {
+  return sendJSON('POST', `/v1/tickets/${encodeURIComponent(ticketID)}/responses`, input)
+}
+
+/** Set or clear (null) a ticket's Needs You rank through PATCH /v1/tickets/{id}. */
+export function setHumanRank(ticketID: string, rank: number | null): Promise<unknown> {
+  return sendJSON('PATCH', `/v1/tickets/${encodeURIComponent(ticketID)}`, { human_rank: rank })
+}
+
+/** Set a ticket's priority through PATCH /v1/tickets/{id}. */
+export function setTicketPriority(ticketID: string, priority: string): Promise<unknown> {
+  return sendJSON('PATCH', `/v1/tickets/${encodeURIComponent(ticketID)}`, { priority })
 }
