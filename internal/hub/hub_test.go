@@ -3325,6 +3325,19 @@ func TestRequestEventsCarryNoRequestOrResponseData(t *testing.T) {
 	}
 	for _, ev := range evs {
 		raw, _ := json.Marshal(ev.Payload)
+		if ev.Type == "ticket.response_recorded" {
+			// The additive response event carries exactly the keys the contract names (request_type
+			// included); it never carries bodies, requester, recorder, or principal identities.
+			if len(ev.Payload) != 7 {
+				t.Fatalf("response_recorded payload %s has %d keys, want 7", raw, len(ev.Payload))
+			}
+			for _, banned := range []string{"requester", "recorder", "participant:qa-bot", "body"} {
+				if strings.Contains(string(raw), banned) {
+					t.Fatalf("event %s payload %s contains %q", ev.Type, raw, banned)
+				}
+			}
+			continue
+		}
 		for _, banned := range []string{"request", "response", "requester", "recorder", "participant:qa-bot"} {
 			if strings.Contains(string(raw), banned) {
 				t.Fatalf("event %s payload %s contains %q", ev.Type, raw, banned)

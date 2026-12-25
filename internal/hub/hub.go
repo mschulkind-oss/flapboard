@@ -77,45 +77,76 @@ type RecordResponseInput struct {
 	KeepOpen bool
 }
 
+// ResponseResult is a recorded response: its comment, the ticket after the write, whether it
+// was a replay, and whether the response changed the ticket's status.
+type ResponseResult struct {
+	Ticket       model.Ticket
+	Comment      model.Comment
+	Replayed     bool
+	Transitioned bool
+}
+
+// responseDecision carries one response's status decision. decide records the ticket it reads
+// under MarkdownStore.mu, so the transition and its previous state come from the same canonical read.
+type responseDecision struct {
+	keepOpen     bool
+	reqType      string
+	outcome      string
+	prevStatus   string
+	prevReq      *model.HumanRequest
+	transitioned bool
+}
+
+func (rd *responseDecision) decide(t model.Ticket, r model.RequestResponse) (string, bool, error) {
+	if t.Request == nil {
+		return "", false, fmt.Errorf("ticket %s has no request record", t.ID)
+	}
+	rd.prevStatus, rd.prevReq = t.Status, t.Request
+	return model.DecideRequestTransition(t.Request.Type, r.Outcome, rd.keepOpen)
+}
+
 // RecordResponse records a response to a request and, in the same canonical store write,
 // applies the status transition its outcome implies unless KeepOpen is set.
 func (h *Hub) RecordResponse(id string, in RecordResponseInput) (model.Ticket, model.Comment, bool, error) {
+	res, err := h.RecordResponseResult(id, in)
+	return res.Ticket, res.Comment, res.Replayed, err
+}
+
+// RecordResponseResult is RecordResponse with the transition outcome reported.
+func (h *Hub) RecordResponseResult(id string, in RecordResponseInput) (ResponseResult, error) {
+	h.responseMu.Lock()
+	defer h.responseMu.Unlock()
 	if strings.TrimSpace(in.Principal) == "" {
-		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("principal is required")
+		return ResponseResult{}, fmt.Errorf("principal is required")
 	}
 	if strings.TrimSpace(in.Respondent) == "" {
-		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("respondent is required")
+		return ResponseResult{}, fmt.Errorf("respondent is required")
 	}
 	vis := strings.TrimSpace(in.Comment.Visibility)
 	if vis == "" {
 		vis = model.VisibilityInternal
 	}
 	if vis != model.VisibilityInternal {
-		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("responses are always internal; visibility %q is not allowed", in.Comment.Visibility)
+		return ResponseResult{}, fmt.Errorf("responses are always internal; visibility %q is not allowed", in.Comment.Visibility)
 	}
 	in.Comment.Visibility = vis
 	existing, _, err := h.GetTicket(id, in.Comment.ScopeProject)
 	if err != nil {
-		return model.Ticket{}, model.Comment{}, false, err
+		return ResponseResult{}, err
 	}
 	if existing.Request == nil {
-		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("ticket %s has no request record", existing.ID)
+		return ResponseResult{}, fmt.Errorf("ticket %s has no request record", existing.ID)
 	}
 	if err := model.ValidateResponseOutcome(existing.Request.Type, in.Outcome); err != nil {
-		return model.Ticket{}, model.Comment{}, false, err
+		return ResponseResult{}, err
 	}
 	if _, _, err := model.DecideRequestTransition(existing.Request.Type, in.Outcome, in.KeepOpen); err != nil {
-		return model.Ticket{}, model.Comment{}, false, err
+		return ResponseResult{}, err
 	}
 	resp := &model.RequestResponse{Outcome: in.Outcome, Respondent: strings.TrimSpace(in.Respondent), Recorder: in.Principal}
-	keepOpen := in.KeepOpen
-	decide := func(t model.Ticket, r model.RequestResponse) (string, bool, error) {
-		if t.Request == nil {
-			return "", false, fmt.Errorf("ticket %s has no request record", t.ID)
-		}
-		return model.DecideRequestTransition(t.Request.Type, r.Outcome, keepOpen)
-	}
-	return h.addComment(id, in.Comment, resp, decide)
+	rd := &responseDecision{keepOpen: in.KeepOpen, reqType: existing.Request.Type, outcome: in.Outcome}
+	ticket, comment, replayed, err := h.addComment(id, in.Comment, resp, rd)
+	return ResponseResult{Ticket: ticket, Comment: comment, Replayed: replayed, Transitioned: rd.transitioned}, err
 }
 
 // SelfFeedbackProject is the dedicated siding slug used for Flapboard self-feedback.
@@ -356,7 +387,9 @@ type MoveTicketInput struct {
 
 // Hub coordinates canonical Markdown storage, ephemeral SQLite indexing, and live pub/sub.
 type Hub struct {
-	cfgMu sync.RWMutex
+	// responseMu serializes response writes so canonical order matches event order.
+	responseMu sync.Mutex
+	cfgMu      sync.RWMutex
 	// clockMu guards clock. A nil clock means the wall clock.
 	clockMu sync.RWMutex
 	clock   func() time.Time
@@ -1582,6 +1615,14 @@ func (h *Hub) enrichStatusChangePayload(payload map[string]any, updated model.Ti
 // notifyDependentsFulfillmentChanged announces fulfillment changes of blocker to its direct,
 // non-terminal dependents. It never changes any dependent's status or dependency rows.
 func (h *Hub) notifyDependentsFulfillmentChanged(updated model.Ticket, oldFul, newFul, actor string) {
+	h.notifyDependentsFulfillmentChangedWith(updated, oldFul, newFul, actor, func(ev model.Event) {
+		_, _ = h.index.AppendEvent(ev)
+	})
+}
+
+// notifyDependentsFulfillmentChangedWith is notifyDependentsFulfillmentChanged with each
+// dependent event passed to emit instead of appended on its own.
+func (h *Hub) notifyDependentsFulfillmentChangedWith(updated model.Ticket, oldFul, newFul, actor string, emit func(model.Event)) {
 	if oldFul == newFul {
 		return
 	}
@@ -1639,7 +1680,7 @@ func (h *Hub) notifyDependentsFulfillmentChanged(updated model.Ticket, oldFul, n
 		default:
 			evType = "ticket.dependency_unfulfilled"
 		}
-		_, _ = h.index.AppendEvent(model.Event{
+		emit(model.Event{
 			Type:           evType,
 			Project:        dep.Project,
 			TicketID:       dep.ID,
@@ -1990,9 +2031,74 @@ func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestR
 	}}, nil
 }
 
+// indexResponseEvents appends a response's events to batch in order: the response_recorded
+// event, then ticket.status_changed and the dependency notifications when the status changed.
+// The batch publishes them on release, after the canonical write. Transition and previous
+// state come from rd, which was read under the store lock.
+func (h *Hub) indexResponseEvents(batch *index.EventBatch, prep preparedComment, rd *responseDecision, actor string) error {
+	updated := prep.updated
+	rd.transitioned = updated.Status != rd.prevStatus
+	if _, err := batch.AppendEvent(model.Event{
+		Type:      "ticket.response_recorded",
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     actor,
+		Watchers:  updated.Watchers,
+		Topics:    updated.Topics,
+		Payload: map[string]any{
+			"ticket_id":    updated.ID,
+			"display_id":   updated.DisplayID(),
+			"project":      updated.Project,
+			"request_type": rd.reqType,
+			"outcome":      rd.outcome,
+			"comment_id":   prep.comment.ID,
+			"status":       updated.Status,
+		},
+	}); err != nil {
+		return err
+	}
+	if !rd.transitioned {
+		return nil
+	}
+	payload := map[string]any{"title": updated.Title, "from": rd.prevStatus, "to": updated.Status}
+	h.enrichStatusChangePayload(payload, updated, rd.prevStatus, rd.prevReq)
+	var watchers, topics []string
+	if !updated.Draft && updated.Status != "paused" {
+		watchers, topics = updated.Watchers, updated.Topics
+	}
+	if _, err := batch.AppendEvent(model.Event{
+		Type:      "ticket.status_changed",
+		Project:   updated.Project,
+		TicketID:  updated.ID,
+		DisplayID: updated.DisplayID(),
+		Status:    updated.Status,
+		Kind:      updated.Kind,
+		Actor:     actor,
+		Watchers:  watchers,
+		Topics:    topics,
+		Payload:   payload,
+	}); err != nil {
+		return err
+	}
+	var emitErr error
+	h.notifyDependentsFulfillmentChangedWith(updated, model.StatusFulfillment(rd.prevStatus, rd.prevReq), model.DependencyFulfillment(updated), actor, func(ev model.Event) {
+		if emitErr == nil {
+			_, emitErr = batch.AppendEvent(ev)
+		}
+	})
+	return emitErr
+}
+
 // addComment is the shared body of AddComment and RecordResponse. A non-nil resp
 // is written as the comment's response record.
-func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestResponse, decide store.ResponseDecider) (model.Ticket, model.Comment, bool, error) {
+func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestResponse, rd *responseDecision) (model.Ticket, model.Comment, bool, error) {
+	var decide store.ResponseDecider
+	if rd != nil {
+		decide = rd.decide
+	}
 	prep, err := h.prepareComment(id, in, resp, decide)
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, err
@@ -2001,7 +2107,12 @@ func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestRespo
 		return prep.ticket, *prep.replay, true, nil
 	}
 	updated, comment, vis := prep.updated, prep.comment, prep.vis
-	_, err = h.index.AddCommentAndEvent(updated, comment, prep.ev, in.IdempotencyKey)
+	batch := h.index.BeginEventBatch()
+	_, err = batch.AddCommentAndEvent(updated, comment, prep.ev, in.IdempotencyKey)
+	if err == nil && rd != nil {
+		err = h.indexResponseEvents(batch, prep, rd, in.Actor)
+	}
+	batch.Release()
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, false, fmt.Errorf("index comment after disk write (run reindex): %w", err)
 	}

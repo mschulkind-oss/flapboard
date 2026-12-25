@@ -239,3 +239,46 @@ func TestRequestMaintainFallbackCarriesExplicitRules(t *testing.T) {
 		t.Fatalf("requester PATCH under require_human = %d %v, want 403 human_approval_required", code, out)
 	}
 }
+
+func TestResponseRouteStatusContract(t *testing.T) {
+	t.Parallel()
+	ts, _ := newBindingTestServer(t, nil)
+	file := func(typ string) string {
+		code, out := doBindingReq(t, ts, http.MethodPost, "/v1/requests", "tok-rep", "", map[string]any{
+			"project": "alpha", "kind": "question", "title": "ask", "type": typ,
+		})
+		if code != http.StatusCreated {
+			t.Fatalf("file request = %d %v", code, out)
+		}
+		id, _ := out["id"].(string)
+		return id
+	}
+	// Default: a fulfilling outcome resolves; the response carries the ticket and resulting_status.
+	id := file("action")
+	code, out := doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+id+"/responses", "tok-maint", "", map[string]any{
+		"body": "done", "outcome": "completed", "respondent": "human:owner",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("record completed = %d %v", code, out)
+	}
+	if out["resulting_status"] != "resolved" {
+		t.Fatalf("resulting_status = %v, want resolved", out["resulting_status"])
+	}
+	if tk, _ := out["ticket"].(map[string]any); tk == nil || tk["status"] != "resolved" {
+		t.Fatalf("ticket = %v, want resolved ticket", out["ticket"])
+	}
+	// keep_open: the status stays, and resulting_status is absent because no transition occurred.
+	id = file("action")
+	code, out = doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+id+"/responses", "tok-maint", "", map[string]any{
+		"body": "progress", "outcome": "completed", "respondent": "human:owner", "keep_open": true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("record keep_open = %d %v", code, out)
+	}
+	if _, ok := out["resulting_status"]; ok {
+		t.Fatalf("resulting_status present without a transition: %v", out)
+	}
+	if tk, _ := out["ticket"].(map[string]any); tk == nil || tk["status"] != "open" {
+		t.Fatalf("ticket = %v, want open ticket", out["ticket"])
+	}
+}

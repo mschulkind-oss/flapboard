@@ -201,3 +201,16 @@ func (b *EventBatch) Release() {
 		b.idx.publish(g...)
 	}
 }
+
+// AppendEvent is Index.AppendEvent without taking the event lock or publishing. The
+// event is published with the batch's other groups on Release, in seq order.
+func (b *EventBatch) AppendEvent(ev model.Event) (model.Event, error) {
+	if b.released {
+		return model.Event{}, ErrBatchReleased
+	}
+	ev, err := b.idx.appendEvent(ev)
+	if err == nil {
+		b.groups = append(b.groups, []model.Event{ev})
+	}
+	return ev, err
+}

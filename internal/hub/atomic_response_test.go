@@ -1,8 +1,12 @@
 package hub
 
 import (
+	"reflect"
+	"sort"
+	"sync"
 	"testing"
 
+	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
 )
 
@@ -124,5 +128,114 @@ func TestAtomicResponseHubRevisionBoundStatus(t *testing.T) {
 	}
 	if reloaded.Status != "resolved" {
 		t.Fatalf("status = %q after revision-bound completion, want resolved", reloaded.Status)
+	}
+}
+
+func TestAtomicResponseRecordedEventPayload(t *testing.T) {
+	h := newRequestTestHub(t)
+	tk := fileTypedRequest(t, h, model.RequestTypeAction)
+	if _, err := recordOutcome(h, tk.ID, model.OutcomeCompleted, false); err != nil {
+		t.Fatalf("RecordResponse: %v", err)
+	}
+	evs, err := h.index.EventsSince(0, index.EventFilter{Projects: []string{"qa"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatalf("EventsSince: %v", err)
+	}
+	var recorded []model.Event
+	for _, ev := range evs {
+		if ev.Type == "ticket.response_recorded" {
+			recorded = append(recorded, ev)
+		}
+	}
+	if len(recorded) != 1 {
+		t.Fatalf("response_recorded events = %d, want 1", len(recorded))
+	}
+	ev := recorded[0]
+	if ev.TicketID != tk.ID || ev.Status != "resolved" {
+		t.Fatalf("event ticket/status = %q/%q, want %q/resolved", ev.TicketID, ev.Status, tk.ID)
+	}
+	keys := make([]string, 0, len(ev.Payload))
+	for k := range ev.Payload {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	want := []string{"comment_id", "display_id", "outcome", "project", "request_type", "status", "ticket_id"}
+	if !reflect.DeepEqual(keys, want) {
+		t.Fatalf("payload keys = %v, want %v", keys, want)
+	}
+	if ev.Payload["request_type"] != model.RequestTypeAction || ev.Payload["outcome"] != model.OutcomeCompleted || ev.Payload["status"] != "resolved" {
+		t.Fatalf("payload = %v", ev.Payload)
+	}
+}
+
+func TestAtomicResponseNoEventOnRejectedPair(t *testing.T) {
+	h := newRequestTestHub(t)
+	tk := fileTypedRequest(t, h, model.RequestTypeDecision)
+	before, err := h.index.EventsSince(0, index.EventFilter{Projects: []string{"qa"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordOutcome(h, tk.ID, model.OutcomeCompleted, false); err == nil {
+		t.Fatal("completed accepted for a decision")
+	}
+	after, err := h.index.EventsSince(0, index.EventFilter{Projects: []string{"qa"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("events after rejected response = %d, want %d", len(after), len(before))
+	}
+}
+
+// Two concurrent responses to one action request record two comments but exactly one
+// status transition: the decision reads the canonical ticket under the store lock.
+func TestAtomicResponseConcurrentSingleTransition(t *testing.T) {
+	h := newRequestTestHub(t)
+	tk := fileTypedRequest(t, h, model.RequestTypeAction)
+	var wg sync.WaitGroup
+	results := make([]ResponseResult, 2)
+	errs := make([]error, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = h.RecordResponseResult(tk.ID, RecordResponseInput{
+				Comment:    AddCommentInput{Body: "done", Actor: "matt-actor"},
+				Outcome:    model.OutcomeCompleted,
+				Respondent: "matt",
+				Principal:  "participant:qa-bot",
+			})
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("response %d: %v", i, err)
+		}
+	}
+	transitions := 0
+	for _, r := range results {
+		if r.Transitioned {
+			transitions++
+		}
+	}
+	if transitions != 1 {
+		t.Fatalf("transitions = %d, want exactly 1", transitions)
+	}
+	evs, err := h.index.EventsSince(0, index.EventFilter{Projects: []string{"qa"}, IncludeSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded, changed int
+	for _, ev := range evs {
+		switch ev.Type {
+		case "ticket.response_recorded":
+			recorded++
+		case "ticket.status_changed":
+			changed++
+		}
+	}
+	if recorded != 2 || changed != 1 {
+		t.Fatalf("recorded=%d status_changed=%d, want 2 and 1", recorded, changed)
 	}
 }

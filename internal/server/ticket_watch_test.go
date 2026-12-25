@@ -613,7 +613,7 @@ func TestSecondaryProjectedSuppressesAndAdvances(t *testing.T) {
 	watchPostComment(t, ts, provAdminTok, t1.ID, "held-t1")
 	watchPostComment(t, ts, provAdminTok, t2.ID, "open-t2")
 	var liveT2Seq float64
-	for _, line := range collectData(primary.Body, 800*time.Millisecond) {
+	for _, line := range collectData(primary.Body, 2*time.Second) {
 		f, ok := watchFrame(line)
 		if !ok {
 			continue

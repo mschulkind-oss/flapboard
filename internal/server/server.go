@@ -2074,7 +2074,7 @@ func (s *Server) handleAddResponseRevision(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid_revision", err.Error())
 		return
 	}
-	_, comment, replayed, err := s.hub.RecordResponse(r.PathValue("id"), hub.RecordResponseInput{
+	res, err := s.hub.RecordResponseResult(r.PathValue("id"), hub.RecordResponseInput{
 		Comment: hub.AddCommentInput{
 			Body:           req.Body,
 			ParentID:       req.ParentID,
@@ -2090,6 +2090,7 @@ func (s *Server) handleAddResponseRevision(w http.ResponseWriter, r *http.Reques
 		Outcome:    req.Outcome,
 		Respondent: req.Respondent,
 		Principal:  s.principalFromRequest(r).ID,
+		KeepOpen:   req.KeepOpen,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
@@ -2108,21 +2109,16 @@ func (s *Server) handleAddResponseRevision(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	status := http.StatusCreated
-	if replayed {
+	if res.Replayed {
 		status = http.StatusOK
 	}
-	body, err := json.Marshal(s.newReadGateForRequest(r).redactResponse(comment))
+	out, err := s.responseBody(r, res)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "encode_failed", err.Error())
 		return
 	}
-	out := map[string]any{}
-	if err := json.Unmarshal(body, &out); err != nil {
-		writeError(w, http.StatusInternalServerError, "encode_failed", err.Error())
-		return
-	}
 	out["seen_revision"] = model.FormatTicketRevision(rev)
-	out["changed_since_read"] = !comment.SeenThrough.IsZero()
+	out["changed_since_read"] = !res.Comment.SeenThrough.IsZero()
 	writeJSON(w, status, out)
 }
 
@@ -2131,6 +2127,27 @@ type addResponseReq struct {
 	addCommentReq
 	Outcome    string `json:"outcome"`
 	Respondent string `json:"respondent"`
+	// KeepOpen leaves the ticket's status unchanged. Omitted means false (the outcome's default).
+	KeepOpen bool `json:"keep_open,omitempty"`
+}
+
+// responseBody is the response contract: the redacted response comment, the ticket after the
+// write, and resulting_status only when the response changed the ticket's status.
+func (s *Server) responseBody(r *http.Request, res hub.ResponseResult) (map[string]any, error) {
+	gate := s.newReadGateForRequest(r)
+	body, err := json.Marshal(gate.redactResponse(res.Comment))
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+	out["ticket"] = ticketResponse(gate.mutationTicket(gate.redactRequest(res.Ticket)))
+	if res.Transitioned {
+		out["resulting_status"] = res.Ticket.Status
+	}
+	return out, nil
 }
 
 // handleAddResponse records an answer to a human request as an ordinary comment with a response record.
@@ -2157,7 +2174,7 @@ func (s *Server) handleAddResponse(w http.ResponseWriter, r *http.Request) {
 	if !s.enforceTicketPolicy(w, r, policy.ActionTicketComment, r.PathValue("id")) {
 		return
 	}
-	_, comment, replayed, err := s.hub.RecordResponse(r.PathValue("id"), hub.RecordResponseInput{
+	res, err := s.hub.RecordResponseResult(r.PathValue("id"), hub.RecordResponseInput{
 		Comment: hub.AddCommentInput{
 			Body:           req.Body,
 			ParentID:       req.ParentID,
@@ -2172,6 +2189,7 @@ func (s *Server) handleAddResponse(w http.ResponseWriter, r *http.Request) {
 		Outcome:    req.Outcome,
 		Respondent: req.Respondent,
 		Principal:  s.principalFromRequest(r).ID,
+		KeepOpen:   req.KeepOpen,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
@@ -2182,10 +2200,15 @@ func (s *Server) handleAddResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := http.StatusCreated
-	if replayed {
+	if res.Replayed {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, s.newReadGateForRequest(r).redactResponse(comment))
+	out, err := s.responseBody(r, res)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "encode_failed", err.Error())
+		return
+	}
+	writeJSON(w, status, out)
 }
 
 type updateCommentReq struct {

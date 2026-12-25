@@ -339,3 +339,22 @@ func TestHiddenRequesterRedactedOnMaterializeExisting(t *testing.T) {
 		t.Fatalf("materialize leaks hidden project:beta: %s", string(body))
 	}
 }
+
+func TestHiddenRequesterRedactedOnResponseTicketBlock(t *testing.T) {
+	t.Parallel()
+	ts, h := newBindingTestServer(t, nil)
+	tk := fileHiddenRequest(t, h, "ticket block target")
+	hideSelfRule(h, "project:alpha")
+	for _, keepOpen := range []bool{false, true} {
+		code, out := doBindingReq(t, ts, http.MethodPost, "/v1/tickets/"+tk.ID+"/responses", "tok-alpha", "", map[string]any{
+			"body": "answer", "outcome": "answered", "respondent": "human:owner", "keep_open": keepOpen,
+		})
+		if code != http.StatusCreated {
+			t.Fatalf("POST responses keep_open=%v = %d %v", keepOpen, code, out)
+		}
+		assertNoHiddenIdentity(t, "POST responses ticket block", out)
+		if _, ok := out["ticket"].(map[string]any); !ok {
+			t.Fatalf("response missing ticket block: %v", out)
+		}
+	}
+}
