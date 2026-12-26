@@ -1,22 +1,20 @@
 ---
 title: "Mobile voice intake and trust-fed routing via an Android companion app"
-status: draft
-stage: DESIGN
-updated: 2026-12-25
-summary: "Defines the universal single-operator mobile voice-intake workflow, a phased native Android companion app in android/, durable offline queueing with in-app follow-up chat, an external router contract, configurable trust/provenance policy, and a future UnifiedPush wake-only notification seam. Architecture (MVI-D1–MVI-D7) and the initial scaffold are landed; OQ-MVI1 opens the Phase 1 Android toolchain/verification environment decision."
-next: "Rule OQ-MVI1 (Android JDK 17 / SDK 35 verification environment for Phase 1 build lanes) before resuming Phase 1 Android tasks in mobile-voice-intake-and-routing-plan.md."
+status: accepted
+stage: DECIDED
+updated: 2026-12-26
+summary: "Defines the universal single-operator mobile voice-intake workflow, a phased native Android companion app in android/, durable offline queueing with in-app follow-up chat, an external router contract, configurable trust/provenance policy, and a future UnifiedPush wake-only notification seam. All architecture and toolchain decisions (MVI-D1–MVI-D8) are settled."
+next: "Restart the workspace jail to apply JDK 17 + Android SDK provisioning from yolo-jail.toml, then resume Phase 1 Android hardening tasks in mobile-voice-intake-and-routing-plan.md."
 depends-on:
   - human-gated-dag-and-bridge.md
   - ../reference/policy-and-external-lifecycle.md
 design-audit:
-  content-sha256: "ee8434011f878f4efaf8af490965baeeb68349af6d720ddef96909a5f81ca685"
-  open-oqs:
-    - OQ-MVI1
+  open-oqs: []
 ---
 
 # Mobile voice intake and trust-fed routing via an Android companion app
 
-**Status:** 2026-12-25. Architecture settled (`MVI-D1`–`MVI-D7`). The initial Phase 1 Android scaffold (`183cd86`) and additive per-token provenance/trust wiring (`044bb79`) are present at `cb6ad48`; the [companion plan](mobile-voice-intake-and-routing-plan.md) reconciles the remaining Phase 1 hardening work, whose Android Gradle gate waits on [OQ-MVI1](#OQ-MVI1).
+**Status:** 2026-12-26. Settled (`MVI-D1`–`MVI-D8`). The initial Phase 1 Android scaffold (`183cd86`) and additive per-token provenance/trust wiring (`044bb79`) are present; `yolo-jail.toml` and `mise.toml` provision JDK 17 + Android SDK (`MVI-D8`) for the remaining Phase 1 hardening tasks in the [companion plan](mobile-voice-intake-and-routing-plan.md).
 
 > **In short.** A native Android companion app in `android/` captures dictated notes from a locked pocket in seconds, queues them durably offline, posts them as ordinary Flapboard tickets to a configurable intake line (`inbox` by default), supports live in-app follow-up chat on each captured ticket, and leaves routing, fan-out, and execution to an external always-on router agent governed by configurable provenance and trust policy.
 
@@ -141,7 +139,7 @@ Phase 1 is complete when an operator can verify all five behaviors end-to-end:
 
 ## 9. Open Questions
 
-1. 💬 **OQ-MVI1: Where should Phase 1 Android tasks run `./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug` without JDK 17 or Android SDK 35 in the jail?**
+1. ✅ **OQ-MVI1: Where should Phase 1 Android tasks run `./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug` without JDK 17 or Android SDK 35 in the jail?**
 
    A build lane edits `android/` ([`android/app/build.gradle.kts`](../../android/app/build.gradle.kts) requires Java 17 and `compileSdk = 35`) inside a jail whose [`yolo-jail.toml`](../../yolo-jail.toml) and [`mise.toml`](../../mise.toml) install only Go and Node. Running the Gradle gate fails without `java` or `ANDROID_HOME`; waiving it would ship uncompiled Kotlin and break [`.github/workflows/android.yml`](../../.github/workflows/android.yml).
 
@@ -154,7 +152,7 @@ Phase 1 is complete when an operator can verify all five behaviors end-to-end:
    _Leaning:_ A (Provision JDK 17 + Android SDK 35 in the jail) — keeps tests-first local verification self-contained across `mvi-outbox`, `mvi-capture`, `mvi-follow-up`, and `mvi-verify`.
 
    **Answer:**
-   > _(empty — fill in when decided)_
+   > **A (2026-12-26, owner ruling → `MVI-D8`).** Provision JDK 17 (`jdk17` via Nix) and `android-sdk` (via `mise`) directly in the repository's tracked [`yolo-jail.toml`](../../yolo-jail.toml) (and [`mise.toml`](../../mise.toml)) so every contributor and build lane gets the Android toolchain out of the box and runs `./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug` locally.
 
 ## Decision Ledger
 
@@ -167,3 +165,4 @@ Phase 1 is complete when an operator can verify all five behaviors end-to-end:
 | `MVI-D5` | 2026-12-24 | Route and fan out raw captures via an external always-on router agent watching the intake line (`watch`/`attention` + comment/`move`/spawn/`resolve`). | Keeps execution strictly outside Flapboard. |
 | `MVI-D6` | 2026-12-24 | Reuse `Provenance` / `Trust` / `EffectiveTrust()` (`trusted` by default for owner's `human:<name>` token), configurable per token or policy. | Allows downgrading specific devices or future audio pipelines to `peer` or `untrusted`. |
 | `MVI-D7` | 2026-12-24 | Pair via any reachable hub base URL + scoped bearer token (paste or QR) stored in Android Keystore; reserve **UnifiedPush** wake-only pings for Phase 2. | Transport-agnostic (Tailscale, DDNS HTTPS, LAN); zero Firebase lock-in. |
+| `MVI-D8` | 2026-12-26 | Provision JDK 17 (`jdk17` in `install.nix`) and `android-sdk` (`install.mise`) in the repository's tracked `yolo-jail.toml` and `mise.toml` so every contributor and build lane runs Gradle locally ([`OQ-MVI1`](#OQ-MVI1) Option A). | Keeps `mvi-outbox`, `mvi-capture`, `mvi-follow-up`, and `mvi-verify` self-contained without machine-local overrides. |

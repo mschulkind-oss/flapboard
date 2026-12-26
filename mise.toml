@@ -1,6 +1,8 @@
 [tools]
 go = "1.26"
 node = "24"
+java = "temurin-17"
+android-sdk = "latest"
 just = "latest"
 "go:honnef.co/go/tools/cmd/staticcheck" = "latest"
 "go:github.com/air-verse/air" = "latest"

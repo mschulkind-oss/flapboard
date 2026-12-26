@@ -1,29 +1,24 @@
 ---
 title: "GitHub-Driven Branch-Change Watch Events and Opt-In Quarantined Watch Filtering"
-status: draft
-stage: DESIGN
+status: accepted
+stage: DECIDED
+updated: 2026-12-26
 owner: mschulkind
-next: "Rule OQ-GB1, OQ-GB2, and OQ-GB3 before finalizing the design and splitting build work"
+next: "Split into two independent build items (GitHub Syncer default-branch polling via branch.updated and policy-gated --include-untrusted watch delivery) and implement."
 tags: [github, watch, events, policy, quarantine]
 vantage:
   status-chip: true
 design-audit:
-  content-sha256: "68ac1d3b6d56a3c95fa45097aa5ebfb1f4c04c39bea637692c7f745fbcd23e14"
-  open-oqs:
-    - OQ-GB1
-    - OQ-GB2
-    - OQ-GB3
+  open-oqs: []
 ---
 
 # GitHub-Driven Branch-Change Watch Events and Opt-In Quarantined Watch Filtering
 
-**Status:** 2026-12-20. Evidence verified at `a16c95b`. Not built. Drafted in response to a filed-request conflict on Roadmap #7 (`FLAPBOARD-27-event-driven-git-push-watch-stream`) because the request collides with settled decisions in [`branch-change-watch-events.md`](../reference/branch-change-watch-events.md) and intersects the Gate 1 quarantine boundary in [`policy-and-external-lifecycle.md`](../reference/policy-and-external-lifecycle.md).
+**Status:** 2026-12-26. Settled (`GB-D1`–`GB-D3`). Evidence verified at `a16c95b`. Ready to split into two independent build items per Section 4.
 
-> **In short.** A filed request asks Flapboard to do two independent things on top of shipped `POST /v1/branch-events`: emit stateless `git.push` / branch ref-update events on `flapboard watch` when tracked default branches advance on GitHub without creating tickets, and add an explicit opt-in watch flag (such as `--include-untrusted`) for quarantined GitHub items so triage runners do not have to poll. Both halves require owner rulings before any code is written.
+> **In short.** Flapboard will extend shipped `POST /v1/branch-events` with `Syncer`-polled GitHub default-branch advance events reusing `branch.updated` (`source: "github"`, conditional ETags under `Governor`, silent startup seeding), and add an authorization-gated `--include-untrusted` (`?include_untrusted=1`) flag on `flapboard watch` / `/v1/attention` so authorized triage runners can observe quarantined items without letting ordinary jailed tokens bypass `consider: hold`.
 
-**Needs your ruling:** [OQ-GB1](#OQ-GB1) (GitHub branch-advance detection mechanism and repository opt-in scope), [OQ-GB2](#OQ-GB2) (event type: reuse `branch.updated` vs add `git.push`), and [OQ-GB3](#OQ-GB3) (whether to add `--include-untrusted` for quarantined items and who may authorize it).
-
-**Reads with:** [`branch-change-watch-events.md`](../reference/branch-change-watch-events.md) (shipped `POST /v1/branch-events`, `branch.updated`, and rollback purge), [`policy-and-external-lifecycle.md`](../reference/policy-and-external-lifecycle.md) (Gate 1 quarantine and `consider: allow|hold` defaults), [`github-sync.md`](../reference/github-sync.md) (`Syncer` polling loop and `Governor` rate-limit budget), [`policy-action-defaults.md`](../reference/policy-action-defaults.md) (shipped `consider: allow` default and explicit holds), [`agent-attention-and-duty.md`](../reference/agent-attention-and-duty.md) (`watch --for` filtering and attention catch-up).
+**Reads with:** [`branch-change-watch-events.md`](../reference/branch-change-watch-events.md) (shipped `POST /v1/branch-events`, `branch.updated`, and rollback purge), [`../reference/policy-and-external-lifecycle.md`](../reference/policy-and-external-lifecycle.md) (Gate 1 quarantine and `consider: allow|hold` defaults), [`github-sync.md`](../reference/github-sync.md) (`Syncer` polling loop and `Governor` rate-limit budget), [`policy-action-defaults.md`](../reference/policy-action-defaults.md) (shipped `consider: allow` default and explicit holds), [`agent-attention-and-duty.md`](../reference/agent-attention-and-duty.md) (`watch --for` filtering and attention catch-up).
 
 ---
 
@@ -81,7 +76,7 @@ Three concrete conflicts and product/security boundaries block building directly
 
 ## 3. Open Questions
 
-1. 💬 **OQ-GB1: How should Flapboard detect GitHub default-branch advances, and which repositories opt in?**
+1. ✅ **OQ-GB1: How should Flapboard detect GitHub default-branch advances, and which repositories opt in?**
 
    [`D-BE2`](../reference/branch-change-watch-events.md#D-BE2) settled that callers push branch changes to `POST /v1/branch-events` and the hub neither polls GitHub nor accepts webhooks. Detecting GitHub default-branch advances inside the hub reverses that designer decision and determines both network exposure and rate-limit cost.
 
@@ -96,9 +91,9 @@ Three concrete conflicts and product/security boundaries block building directly
 
    **Answer:**
 
-   > _(empty — fill in when decided)_
+   > **A (2026-12-26, owner ruling → `GB-D1`).** Poll via `Syncer` for repos already under GitHub sync (`sync.github.enabled: true` and `github_sync.orgs`) using conditional `If-None-Match` ETag requests under `Governor` with silent startup seeding and no inbound webhook endpoint.
 
-2. 💬 **OQ-GB2: Should GitHub-detected default-branch advances reuse `branch.updated` or emit a new `git.push` event type?**
+2. ✅ **OQ-GB2: Should GitHub-detected default-branch advances reuse `branch.updated` or emit a new `git.push` event type?**
 
    Shipped `POST /v1/branch-events` emits `branch.updated` ([`D-BE1`](../reference/branch-change-watch-events.md#D-BE1)), which `EventFilter.Matches` suppresses unless `--type branch.updated` is passed ([`D-BE4`](../reference/branch-change-watch-events.md#D-BE4)) and `formatCompactEvent` already renders. The request references `POST /v1/branch-events` while naming `git.push` / branch ref-update events.
 
@@ -111,9 +106,9 @@ Three concrete conflicts and product/security boundaries block building directly
 
    **Answer:**
 
-   > _(empty — fill in when decided)_
+   > **A (2026-12-26, owner ruling → `GB-D2`).** Reuse `branch.updated` via `Hub.RecordBranchChange` with additive payload metadata (`source: "github"`) so watchers subscribe through one uniform `--type branch.updated` contract.
 
-3. 💬 **OQ-GB3: Should `flapboard watch` add `--include-untrusted` for quarantined GitHub items, and if so, who may use it?**
+3. ✅ **OQ-GB3: Should `flapboard watch` add `--include-untrusted` for quarantined GitHub items, and if so, who may use it?**
 
    Since [`D-PE4`](../reference/policy-and-external-lifecycle.md#7-decision-ledger) and [`D-PE8`](../reference/policy-and-external-lifecycle.md#7-decision-ledger) shipped, the built-in default (`consider: allow`) already admits untrusted GitHub items to `watch --for` and `attention` with `trust: untrusted` intact. Items enter `lifecycle_state: "quarantined"` only when an operator explicitly configured a hold (`consider: hold` or a `gate:admit` hold rule), under legacy holds, or via cross-trust bridge quarantine.
 
@@ -127,7 +122,17 @@ Three concrete conflicts and product/security boundaries block building directly
 
    **Answer:**
 
-   > _(empty — fill in when decided)_
+   > **A (2026-12-26, owner ruling → `GB-D3`).** Add `--include-untrusted` (`?include_untrusted=1`) gated by host/policy authorization (`403` for unauthorized tokens) so dedicated triage runners can watch quarantined items without letting ordinary jailed agents bypass an operator's `consider: hold`.
+
+---
+
+## Decision Ledger
+
+| ID | Date | Ruling | Notes |
+| :--- | :--- | :--- | :--- |
+| `GB-D1` | 2026-12-26 | Poll default branches via `Syncer` for repos already under GitHub sync (`sync.github.enabled: true` and `github_sync.orgs`) using conditional `If-None-Match` ETags under `Governor` with silent startup seeding ([`OQ-GB1`](#OQ-GB1) Option A). | Local-first; zero inbound webhook endpoint; last-seen head SHAs remain strictly ephemeral. |
+| `GB-D2` | 2026-12-26 | Reuse `branch.updated` via `Hub.RecordBranchChange` with additive `source: "github"` metadata ([`OQ-GB2`](#OQ-GB2) Option A). | Single `--type branch.updated` contract and existing `D-BE8` rollback handling. |
+| `GB-D3` | 2026-12-26 | Add `--include-untrusted` (`?include_untrusted=1`) on `watch` / `/v1/attention` gated by host/policy authorization, returning `403` to unauthorized callers ([`OQ-GB3`](#OQ-GB3) Option A). | Preserves `consider: hold` isolation for ordinary jailed agents while unblocking authorized triage runners. |
 
 ---
 
