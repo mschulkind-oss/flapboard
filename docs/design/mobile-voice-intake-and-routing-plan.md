@@ -1,18 +1,18 @@
 ---
 title: "Mobile voice intake and trust-fed routing — Phase 1 companion plan"
-status: draft
-stage: DESIGN
+status: accepted
+stage: DECIDED
 planning-actions: none
-updated: 2026-12-25
-next: "Rule OQ-MVI1 in mobile-voice-intake-and-routing.md (Android JDK 17 / SDK 35 verification environment), then harden mvi-outbox and mvi-capture in parallel and finish mvi-follow-up, mvi-operator-docs, and mvi-verify in dependency order."
+updated: 2026-12-26
+next: "Restart or rebuild the workspace jail to apply MVI-D8, pass the Android toolchain preflight, then harden mvi-outbox and mvi-capture in parallel before finishing mvi-follow-up, mvi-operator-docs, and mvi-verify in dependency order."
 depends-on:
-  - mobile-voice-intake-and-routing.md#OQ-MVI1
-summary: "Phase 1 build plan reconciled to the existing Android scaffold and per-token trust/provenance implementation; Android Gradle-gated tasks wait on OQ-MVI1."
+  - mobile-voice-intake-and-routing.md
+summary: "Accepted Phase 1 build plan reconciled to the Android scaffold, additive hub policy, and MVI-D8 toolchain ruling, with an explicit jail-apply and preflight prerequisite for Gradle-gated work."
 ---
 
 # Mobile voice intake and trust-fed routing — Phase 1 Companion Plan
 
-**Status:** 2026-12-25. Phase 1 companion plan for [`mobile-voice-intake-and-routing.md`](mobile-voice-intake-and-routing.md), reconciled against `cb6ad48`. The design document remains authoritative; this plan identifies the missing Phase 1 work without reopening `MVI-D1`–`MVI-D7`. Android Gradle-gated tasks (`mvi-outbox`, `mvi-capture`, `mvi-follow-up`, `mvi-verify`) wait on [OQ-MVI1](mobile-voice-intake-and-routing.md#OQ-MVI1) because the default worker jail has no JDK 17 or Android SDK 35 installed.
+**Status:** 2026-12-26. Accepted Phase 1 companion plan for [`mobile-voice-intake-and-routing.md`](mobile-voice-intake-and-routing.md), reconciled against the current tree. The design document remains authoritative; this plan identifies the missing Phase 1 work without reopening `MVI-D1`–`MVI-D8`. `MVI-D8` settles that tracked jail configuration provisions JDK 17 and Android SDK 35, but a running lane does not acquire that configuration retroactively. Before any Gradle-gated task, restart or rebuild the workspace jail, then pass the Android toolchain preflight below.
 
 ## Reconciled trunk baseline
 
@@ -44,13 +44,28 @@ The scaffold does not yet establish the complete Phase 1 behavior in the design.
 | `mvi-operator-docs` | `README.md` or a focused `docs/reference/mobile-voice-intake.md`, Android build/setup notes |
 | `mvi-verify` | `android/`, `.github/workflows/android.yml`, focused Go mobile-intake tests |
 
+## Android toolchain prerequisite
+
+`MVI-D8` settles the repository-owned provisioning choice; it is not evidence that an already-running jail has applied it. Before the first Gradle gate in a lane, restart or rebuild the workspace jail from the updated `yolo-jail.toml` / `mise.toml`. Then run this preflight in the refreshed environment:
+
+```sh
+set -eu
+java -version 2>&1 | grep -E '^(openjdk|java) version "17\.'
+command -v sdkmanager
+sdkmanager --version
+test -n "$ANDROID_HOME"
+test -d "$ANDROID_HOME/platforms/android-35"
+```
+
+Do not run the task gate until `java` reports major version 17, `sdkmanager` resolves on `PATH`, `ANDROID_HOME` is non-empty, and the Android 35 platform directory exists. Re-run the same preflight before later Gradle gates if the lane, shell, or environment has been recreated. Passing the tracked configuration check is not a substitute for this runtime evidence.
+
 ## Tasks
 
 ### Task mvi-outbox: Make the offline queue crash-safe, FIFO, bounded, and operable
 
 - **After:** none
 - **Seat:** build
-- **Waits on questions:** [OQ-MVI1](mobile-voice-intake-and-routing.md#OQ-MVI1)
+- **Waits on questions:** none
 - **Criteria:**
   - **c1:** Add a Room transaction/DAO claim that atomically selects the oldest eligible `QUEUED` row, persists `SENDING`, and prevents two workers from uploading the same row concurrently. Process-start recovery returns stale `SENDING` rows to `QUEUED` without changing their `Idempotency-Key`, payload, target, or order.
   - **c2:** Persist and display `Synced`, `PausedAuth`, and `FailedPermanent` outcomes exactly once. A `401`/`403` pauses the affected row and all remaining eligible work without deleting data; re-pairing resumes paused rows in original FIFO order and preserves each original key.
@@ -59,14 +74,14 @@ The scaffold does not yet establish the complete Phase 1 behavior in the design.
   - **c5:** Support a single-writer operator repair for a `FAILED_PERMANENT` row: edit body/target for a new canonical write while explicitly generating a new key only if the payload or target changed; an unmodified retry must reuse the original key. Expose cancel/delete only as an explicit action, never as a side effect of auth, network, or validation failure.
   - **c6:** Pure-core tests cover UTF-8 body size, whitespace rejection, status transitions, FIFO ordering, backoff capping, permanent/auth/network classification, and key preservation/replacement. DAO/worker tests cover interrupted `SENDING` recovery and one-writer exclusion.
 - **Tests first:** Add focused pure-core and Room/worker regressions for interrupted sending, paused-queue ordering, and permanent retarget key semantics before changing the worker/repository.
-- **Gate:** `cd android && ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug`.
+- **Gate:** Pass the Android toolchain prerequisite above, then `cd android && ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug`.
 - **Fence:** no Flapboard route, canonical ticket file, or SQLite schema changes; local Room schema/version changes are allowed only with a tested migration or explicit no-data reset policy before the first public release.
 
 ### Task mvi-capture: Complete fast capture, pairing, and failure recovery UI
 
 - **After:** none
 - **Seat:** build
-- **Waits on questions:** [OQ-MVI1](mobile-voice-intake-and-routing.md#OQ-MVI1)
+- **Waits on questions:** none
 - **Criteria:**
   - **c1:** Provide all Phase 1 launch affordances named by the design: home-screen AppWidget, Quick Settings tile, and app shortcut. Each opens capture at the dictation surface; microphone permission denial leaves editable keyboard input and a clear retry path instead of a stuck listening state.
   - **c2:** Dictation confirmation disables duplicate submission while Room persistence is in flight, dismisses or returns to the capture list only after the insert succeeds, and never waits for the network. An insert failure is visible and leaves the draft text available for retry.
@@ -75,14 +90,14 @@ The scaffold does not yet establish the complete Phase 1 behavior in the design.
   - **c5:** The pairing test checks the existing authenticated project route, then saves/resumes atomically. Invalid/revoked credentials remain visible as auth-paused queue state and lead to re-pairing rather than dropping drafts or retrying in a loop.
   - **c6:** Permanent failures render the hub error and an editable retarget/review flow. The operator can move a bad target to `inbox` (or another line) without clearing the row or blocking later eligible rows.
 - **Tests first:** Add pure/UI-state tests for double-submit prevention, permission-denied fallback, post-persist dismissal, and failed-item retargeting before wiring the remaining UI.
-- **Gate:** `cd android && ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug`.
+- **Gate:** Pass the Android toolchain prerequisite above, then `cd android && ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug`.
 - **Fence:** no wake-only push, Needs You UI, full line browser, or audio upload; preserve the existing single-operator pairing model.
 
 ### Task mvi-follow-up: Make foreground threads replay-safe across reconnect, move, and process restart
 
 - **After:** mvi-outbox
 - **Seat:** build
-- **Waits on questions:** [OQ-MVI1](mobile-voice-intake-and-routing.md#OQ-MVI1)
+- **Waits on questions:** none
 - **Dependency rationale:** Reply writes and thread recovery must use the completed durable outbox and local single-writer seams rather than posting directly from Compose.
 - **Criteria:**
   - **c1:** Persist SSE progress as `(hub identity, epoch, seq)` through the local repository after every accepted event. Keep the cursor out of per-composable mutable state. A base-URL/token change selects a different hub identity, and an authoritative epoch change invalidates progress from the old epoch; neither case may reuse a sequence number from another epoch.
@@ -92,7 +107,7 @@ The scaffold does not yet establish the complete Phase 1 behavior in the design.
   - **c5:** SSE runs only while the app is foreground. Background, process death, and network loss stop streaming without cancellation leaks; on foreground resume, reconnect with the durable `<epoch>:<seq>` cursor when present, otherwise perform the explicit initial thread sync before establishing the stream. Refresh each open thread as the recovery fallback after cursor expiry or epoch reset.
   - **c6:** Tests cover unchanged cursor reconnect, cursorless initial sync, stale/changed epoch, move-alias refresh, burst coalescing, `resync_required`, unknown event types, offline reply queueing, and idempotent server replay. No Firebase or UnifiedPush receiver is introduced.
 - **Tests first:** Add deterministic SSE parser/cursor and thread-state regressions, including cursorless startup, a changed epoch, and moved ticket, before replacing the in-memory cursor.
-- **Gate:** `cd android && ./gradlew :core:test :app:testDebugUnitTest` plus the existing focused Go SSE/idempotency packages named by `mvi-verify` when touched.
+- **Gate:** Pass the Android toolchain prerequisite above, then `cd android && ./gradlew :core:test :app:testDebugUnitTest` plus the existing focused Go SSE/idempotency packages named by `mvi-verify` when touched.
 - **Fence:** no HTTP/SSE wire rename and no broad project stream in place of the foreground ticket-aware recovery seam.
 
 ### Task mvi-operator-docs: Document mobile setup, trust, and skew-safe operation
@@ -113,7 +128,7 @@ The scaffold does not yet establish the complete Phase 1 behavior in the design.
 
 - **After:** mvi-follow-up, mvi-capture, mvi-operator-docs
 - **Seat:** verify
-- **Waits on questions:** [OQ-MVI1](mobile-voice-intake-and-routing.md#OQ-MVI1)
+- **Waits on questions:** none
 - **Criteria:**
   - **c1:** A focused Android test proves an offline ticket and reply are durably queued, retain keys through simulated worker interruption, drain FIFO after network recovery, and replay the same remote IDs without duplicates.
   - **c2:** A focused Go/HTTP integration test proves mobile per-token provenance/trust defaults and overrides for tickets/comments, 200 idempotent replays, an ordinary router clarification/reply, move/alias preservation, and final resolution. Existing `internal/server/mobile_intake_test.go` must remain passing or be extended in place.
@@ -122,7 +137,7 @@ The scaffold does not yet establish the complete Phase 1 behavior in the design.
   - **c5:** `.github/workflows/android.yml` runs on `android/**` and its own workflow only, while representative Go/frontend-only path changes do not select Gradle. Its Android job runs `:core:test`, `:app:testDebugUnitTest`, and `:app:assembleDebug` with pinned Java/Gradle behavior.
   - **c6:** Run the focused Android tests/assembly, focused Go mobile-intake/SSE tests, plan validation, available Markdown checks, and `git diff --check`. Do not substitute a whole-module Go-heavy run on the unproved base for the named focused proof.
 - **Tests first:** The end-to-end criteria are executable tests or a documented deterministic smoke harness; screenshots or a manual checklist alone do not satisfy them.
-- **Gate:** `cd android && ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug`; `go test ./internal/config ./internal/server -run 'TokenProvenance|MobileIntake'`; `tillr-item sync --check-plan docs/design/mobile-voice-intake-and-routing-plan.md --root . --json`; then repository Markdown checks and `git diff --check`.
+- **Gate:** Pass the Android toolchain prerequisite above, then `cd android && ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug`; `go test ./internal/config ./internal/server -run 'TokenProvenance|MobileIntake'`; `tillr-item sync --check-plan docs/design/mobile-voice-intake-and-routing-plan.md --root . --json`; then repository Markdown checks and `git diff --check`.
 - **Fence:** unrelated red checks are reported as trunk/tooling obstacles; do not broaden this plan into Phase 2 or change policy semantics to make mobile tests pass.
 
 ## Deferred phases (explicitly outside this plan)
