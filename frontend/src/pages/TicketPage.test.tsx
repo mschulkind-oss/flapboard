@@ -1048,7 +1048,7 @@ describe('TicketPage browser title', () => {
     routeFetch(() => jsonResponse(activeView))
     const view = renderTicket()
     await screen.findByRole('heading', { name: 'Build the ticket detail page' })
-    expect(document.title).not.toBe('Flapboard')
+    await waitFor(() => expect(document.title).not.toBe('Flapboard'))
     view.unmount()
     expect(document.title).toBe('Flapboard')
   })
