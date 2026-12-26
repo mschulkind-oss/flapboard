@@ -2,6 +2,8 @@ import type { Meta, StoryObj } from '@storybook/react-vite'
 import { BoardContent } from './BoardPage'
 import { BOARD_VIEW, BOARD_VIEW_EMPTY, BOARD_VIEW_FRESH } from './boardFixtures'
 import { FLEET_BOARD_VIEW, FLEET_SIDEBAR_UNAVAILABLE } from './fleetStoryFixtures'
+import { EMPTY_NEEDS_YOU, NEEDS_YOU_ROWS } from './needsYouFixtures'
+import { populatedSidebar } from './ticketFixtures'
 import { withAppShell } from './storyShell'
 
 const meta: Meta<typeof BoardContent> = {
@@ -116,4 +118,31 @@ export const FullShellUnavailable: Story = {
     },
   },
   parameters: { fullShell: { sidebar: FLEET_SIDEBAR_UNAVAILABLE } },
+}
+
+// Needs You strip states, each in light and dark. The populated view is writable and authenticated.
+const needsYouWritable = { ...BOARD_VIEW, ReadOnly: false, Sidebar: populatedSidebar }
+export const NeedsYouPopulatedDark: Story = {
+  args: { view: { ...needsYouWritable, NeedsYou: NEEDS_YOU_ROWS } },
+  globals: { theme: 'dark' },
+}
+export const NeedsYouPopulatedLight: Story = {
+  args: { view: { ...needsYouWritable, NeedsYou: NEEDS_YOU_ROWS } },
+  globals: { theme: 'light' },
+}
+export const NeedsYouEmptyDark: Story = {
+  args: { view: { ...needsYouWritable, ...EMPTY_NEEDS_YOU } },
+  globals: { theme: 'dark' },
+}
+export const NeedsYouEmptyLight: Story = {
+  args: { view: { ...needsYouWritable, ...EMPTY_NEEDS_YOU } },
+  globals: { theme: 'light' },
+}
+export const NeedsYouErrorDark: Story = {
+  args: { view: { ...needsYouWritable, NeedsYou: null, NeedsYouUnavailable: true } },
+  globals: { theme: 'dark' },
+}
+export const NeedsYouErrorLight: Story = {
+  args: { view: { ...needsYouWritable, NeedsYou: null, NeedsYouUnavailable: true } },
+  globals: { theme: 'light' },
 }

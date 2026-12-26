@@ -23,6 +23,7 @@ export const LIVE_EVENT_TYPES = [
   'ticket.pr_action_executed',
   'ticket.pr_action_proposed',
   'ticket.pr_action_rejected',
+  'ticket.response_recorded',
   'ticket.status_changed',
   'ticket.updated',
   'ticket.upstreamed',

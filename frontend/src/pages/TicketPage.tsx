@@ -6,6 +6,7 @@ import { Badge, Band, CmdCopy, EmptyState, HonestValue, Notice, type Tone } from
 import { AppShell, type StationIndicators, type ThemePref } from '../design-system/AppShell'
 import { CommentThread, type ThreadNode } from '../components/CommentThread'
 import { RelativeTime } from '../components/RelativeTime'
+import { RequestPanel } from '../components/RequestPanel'
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
 import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
 import { ProjectCardLink } from '../components/ProjectCard'
@@ -21,6 +22,7 @@ import { NAV_LINES } from './nav'
 import { UIError, getUIView } from './uiFetch'
 import type { PRActionCard, SidebarData } from './uiTypes'
 import { StaleBanner } from './viewUtil'
+import '../components/NeedsYou.css'
 import './TicketPage.css'
 
 /** TicketData mirrors model.Ticket JSON (snake_case keys). */
@@ -876,6 +878,7 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
               {t.trust && <Badge tone="neutral">{`trust ${t.trust}`}</Badge>}
               {t.sensitivity && <Badge tone="warn">{`sensitivity ${t.sensitivity}`}</Badge>}
               {t.provenance && <Badge tone="neutral">{`provenance ${t.provenance}`}</Badge>}
+              {t.self_filed && <span className="needs-you-self">self-filed</span>}
             </p>
             <h1 id="ticket-title">{t.title}</h1>
           </header>
@@ -902,6 +905,14 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
             )}
           </section>
           {!depsFirst && deps}
+          {t.request && (
+            <RequestPanel
+              ticketID={t.id}
+              requestType={t.request.type}
+              readOnly={view.ReadOnly || !view.Sidebar?.HumanAuthenticated}
+              onChanged={onChanged}
+            />
+          )}
           {view.ShowUpstreamSyncTip && (
             <div className="upstream-sync-tip" role="note">
               <strong>Tip:</strong> This issue is linked to GitHub. Enable Phase 1{' '}

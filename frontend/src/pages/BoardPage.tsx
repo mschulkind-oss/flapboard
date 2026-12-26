@@ -5,6 +5,7 @@ import type { BoardView, FlowOverview } from '../api/types'
 import type { LiveStatus } from '../api/sse'
 import { useLiveView } from '../api/useLiveView'
 import { AppShell } from '../design-system/AppShell'
+import { NeedsYouStrip } from '../components/NeedsYou'
 import { DepartureTicker } from '../design-system/DepartureTicker'
 import { DispatchTable, type DispatchFilter } from '../design-system/DispatchTable'
 import { CmdCopy, Disclosure, EmptyState, HonestValue } from '../design-system/Primitives'
@@ -77,10 +78,12 @@ export interface BoardContentProps {
   live: LiveStatus
   filters: BoardFilters
   onFiltersChange: (change: Partial<BoardFilters>) => void
+  /** Refreshes the board after a Needs You write; the live view reloads the shared queue. */
+  onChanged?: () => void
 }
 
 /** Presentational Concourse board: verbatim b5846ed^ hierarchy with live filters. */
-export function BoardContent({ view, filters, onFiltersChange }: BoardContentProps) {
+export function BoardContent({ view, filters, onFiltersChange, onChanged }: BoardContentProps) {
   const [searchDraft, setSearchDraft] = useState(filters.q)
   const rows = view.Tickets ?? []
   const cleared = view.RecentlyCleared ?? []
@@ -115,6 +118,13 @@ export function BoardContent({ view, filters, onFiltersChange }: BoardContentPro
       <header className="ds-page-head">
         <DepartureTicker items={departures} />
       </header>
+
+      <NeedsYouStrip
+        rows={view.NeedsYou}
+        unavailable={view.NeedsYouUnavailable}
+        readOnly={view.ReadOnly || !view.Sidebar?.HumanAuthenticated}
+        onChanged={onChanged}
+      />
 
       <div className="ds-instruments" aria-label="Concourse health and context">
         {/* Flow Health 5-column instrument (verbatim b5846ed^) */}
@@ -774,6 +784,7 @@ export default function BoardPage() {
           live={live.live}
           filters={filters}
           onFiltersChange={onFiltersChange}
+          onChanged={live.reload}
         />
       </>
     )

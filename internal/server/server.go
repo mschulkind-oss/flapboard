@@ -310,7 +310,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/tickets/{id}/response-revision", s.requireAuth(http.HandlerFunc(s.handleAddResponseRevision)))
 	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
 	s.mux.Handle("POST /v1/tickets/{id}/merge", s.requireAuth(http.HandlerFunc(s.handleMergeTicket)))
-	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireAuth(http.HandlerFunc(s.handleAddComment)))
+	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireBearerOrAdminHumanSession(http.HandlerFunc(s.handleAddComment)))
 	s.mux.Handle("POST /v1/tickets/{id}/changes", s.requireAuth(http.HandlerFunc(s.handleTicketChanges)))
 	s.mux.Handle("POST /v1/requests", s.requireAuth(http.HandlerFunc(s.handleCreateRequest)))
 	s.mux.Handle("POST /v1/tickets/{id}/responses", s.requireBearerOrAdminHumanSession(http.HandlerFunc(s.handleAddResponse)))

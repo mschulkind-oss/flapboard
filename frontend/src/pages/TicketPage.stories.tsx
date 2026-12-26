@@ -29,6 +29,7 @@ import {
   shellCollapsedView,
   shellReadOnlyView,
   shellUnavailableView,
+  populatedSidebar,
 } from './ticketFixtures'
 import { FLEET_SIDEBAR_UNAVAILABLE, FLEET_TICKET_VIEW } from './fleetStoryFixtures'
 
@@ -231,4 +232,44 @@ export const FullShellReadOnly: StoryObj<typeof TicketState> = {
       live="LIVE"
     />
   ),
+}
+
+// Request-panel states on a self-filed request ticket, each in light and dark. Populated is writable
+// and authenticated; empty has no discussion yet; error is the route-level load failure.
+const requestView = (type: string, withComments: boolean): TicketView => ({
+  ...activeView,
+  Ticket: {
+    ...activeView.Ticket,
+    request: { type, requester: 'participant:rep', filed_at: '2026-12-01T10:00:00Z' },
+    self_filed: true,
+    human_rank: 1,
+  },
+  CommentCount: withComments ? activeView.CommentCount : 0,
+  CommentTree: withComments ? activeView.CommentTree : null,
+  ReadOnly: false,
+  Sidebar: populatedSidebar,
+})
+export const RequestPopulatedDark: Story = {
+  args: { view: requestView('decision', true) },
+  globals: { theme: 'dark' },
+}
+export const RequestPopulatedLight: Story = {
+  args: { view: requestView('approval', true) },
+  globals: { theme: 'light' },
+}
+export const RequestEmptyDark: Story = {
+  args: { view: requestView('action', false) },
+  globals: { theme: 'dark' },
+}
+export const RequestEmptyLight: Story = {
+  args: { view: requestView('action', false) },
+  globals: { theme: 'light' },
+}
+export const RequestErrorDark: StoryObj<typeof TicketState> = {
+  render: () => <TicketState id="FLAP-14" load={{ state: 'error', message: 'HTTP 500' }} />,
+  globals: { theme: 'dark' },
+}
+export const RequestErrorLight: StoryObj<typeof TicketState> = {
+  render: () => <TicketState id="FLAP-14" load={{ state: 'error', message: 'HTTP 500' }} />,
+  globals: { theme: 'light' },
 }

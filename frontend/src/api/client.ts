@@ -110,3 +110,8 @@ export function setHumanRank(ticketID: string, rank: number | null): Promise<unk
 export function setTicketPriority(ticketID: string, priority: string): Promise<unknown> {
   return sendJSON('PATCH', `/v1/tickets/${encodeURIComponent(ticketID)}`, { priority })
 }
+
+/** Post a plain internal comment through POST /v1/tickets/{id}/comments; the ticket stays open. */
+export function addComment(ticketID: string, body: string): Promise<unknown> {
+  return sendJSON('POST', `/v1/tickets/${encodeURIComponent(ticketID)}/comments`, { body })
+}

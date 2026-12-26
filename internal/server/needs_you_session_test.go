@@ -82,6 +82,39 @@ func TestNeedsYouBrowserSessionWrites(t *testing.T) {
 		}
 	}
 
+	// A plain browser comment is admitted through the human session, attributed to "human", and
+	// leaves the request open with no response sidecar.
+	openID := fileRequestAs(t, ts, "tok-rep", "alpha", "comment target", nil)
+	commentPath := "/v1/tickets/" + openID + "/comments"
+	if code, _ := browserMutation(t, base, http.MethodPost, commentPath, nil, "same-origin", map[string]any{"body": "anon"}); code != http.StatusUnauthorized {
+		t.Fatalf("anonymous comment = %d, want 401", code)
+	}
+	if code, _ := browserMutation(t, base, http.MethodPost, commentPath, cookie, "cross-site", map[string]any{"body": "x-site"}); code != http.StatusForbidden {
+		t.Fatalf("cross-site comment = %d, want 403", code)
+	}
+	req, _ = http.NewRequest(http.MethodPost, base+commentPath, bytes.NewReader([]byte(`{"body":"plain note"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("X-Actor", "someone-else")
+	req.AddCookie(cookie)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("session comment: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		t.Fatalf("session comment = %d: %s", resp.StatusCode, raw)
+	}
+	if !bytes.Contains(raw, []byte(`"human"`)) || bytes.Contains(raw, []byte("someone-else")) {
+		t.Fatalf("session comment actor not server-derived human: %s", raw)
+	}
+	if code, out := doBindingReq(t, ts, http.MethodGet, "/v1/tickets/"+openID, "tok-rep", "participant:rep", nil); code != http.StatusOK || out["status"] != "open" {
+		t.Fatalf("ticket after plain comment = %d status %v, want open", code, out["status"])
+	} else if _, has := out["latest_outcome"]; has {
+		t.Fatalf("plain comment must not set latest_outcome: %v", out["latest_outcome"])
+	}
+
 	// Bearer writes keep working unchanged.
 	if code, out := doBindingReq(t, ts, http.MethodPatch, "/v1/tickets/"+id, "tok-maint", "participant:maint", map[string]any{"human_rank": 5}); code != http.StatusOK {
 		t.Fatalf("bearer set rank = %d: %v", code, out)

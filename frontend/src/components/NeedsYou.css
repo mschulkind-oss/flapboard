@@ -1,0 +1,55 @@
+.needs-you {
+  display: grid;
+  gap: 8px;
+  padding: 12px 0;
+}
+.needs-you-title {
+  font-size: 1rem;
+  margin: 0;
+}
+.needs-you-empty {
+  margin: 0;
+}
+.needs-you-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.needs-you-row {
+  display: grid;
+  gap: 4px;
+}
+.needs-you-head,
+.needs-you-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.needs-you-type,
+.needs-you-status,
+.needs-you-priority,
+.needs-you-rank,
+.needs-you-self,
+.needs-you-redacted {
+  font-size: 0.8rem;
+}
+.needs-you-label {
+  margin-right: 4px;
+}
+.needs-you-field {
+  display: inline-flex;
+  align-items: center;
+}
+.needs-you-error {
+  color: var(--red);
+  margin: 0;
+}
+.needs-you-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+}

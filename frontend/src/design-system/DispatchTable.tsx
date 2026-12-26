@@ -213,6 +213,7 @@ export function DispatchTable({
                   {t.title}
                 </Link>
                 {row.Snippet ? <p className="ds-dp-snippet">{row.Snippet}</p> : null}
+                {t.self_filed ? <span className="needs-you-self">self-filed</span> : null}
                 {hasMeta ? (
                   <div className="ds-dp-meta-line">
                     {labels.length + topics.length > 0 ? (

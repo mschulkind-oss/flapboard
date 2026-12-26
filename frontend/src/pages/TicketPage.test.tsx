@@ -123,6 +123,22 @@ describe('TicketDetail: states', () => {
     expect(screen.queryByText(/sync.github/)).not.toBeInTheDocument()
   })
 
+  it('shows the self-filed marker in the header only for self-filed request tickets', () => {
+    const filed = {
+      ...activeView,
+      Ticket: {
+        ...activeView.Ticket,
+        request: { type: 'decision', requester: 'participant:rep', filed_at: '2026-12-01T10:00:00Z' },
+        self_filed: true,
+      },
+    }
+    const { unmount } = render(<TicketDetail view={filed} />)
+    expect(screen.getByText('self-filed')).toHaveClass('needs-you-self')
+    unmount()
+    render(<TicketDetail view={activeView} />)
+    expect(screen.queryByText('self-filed')).toBeNull()
+  })
+
   it('copies the upstream sync snippet from the tip', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
@@ -1740,5 +1756,127 @@ describe('ticket header mobile containment', () => {
   it('uses compact ticket page padding on mobile', () => {
     const mobile = css.slice(css.indexOf('@media (max-width: 860px)'))
     expect(mobile).toMatch(/\.ticket-page\s*\{\s*padding:\s*12px/)
+  })
+})
+
+describe('TicketPage request panel', () => {
+  /** A writable, human-authenticated request ticket of the given type. */
+  function requestView(type: string, status = 'open'): TicketView {
+    return {
+      ...activeView,
+      ReadOnly: false,
+      Sidebar: populatedSidebar,
+      Ticket: {
+        ...activeView.Ticket,
+        kind: 'question',
+        status,
+        request: { type, requester: 'participant:rep', filed_at: '2026-12-01T10:00:00Z' },
+      } as TicketView['Ticket'],
+    }
+  }
+
+  /** Serve the view for reads; writes succeed unless `write` answers otherwise. */
+  function requestFetch(view: TicketView, write?: (url: string) => Response) {
+    return vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method && init.method !== 'GET') {
+        return write ? write(url) : jsonResponse({})
+      }
+      return jsonResponse(view)
+    })
+  }
+
+  function writesTo(fetchMock: ReturnType<typeof vi.fn>, method: string, path: string) {
+    return fetchMock.mock.calls.filter(
+      (c) => c[0] === path && (c[1] as RequestInit | undefined)?.method === method,
+    )
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it.each([
+    ['decision', ['Answer & Resolve'], ['Approve', 'Mark Done']],
+    ['approval', ['Approve', 'Request Changes', 'Refuse'], ['Answer & Resolve', 'Mark Done']],
+    ['action', ['Mark Done', "Won't Do"], ['Approve', 'Answer & Resolve']],
+  ])('shows the %s action matrix and marks the primary action', async (type, present, absent) => {
+    vi.stubGlobal('fetch', requestFetch(requestView(type)))
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    for (const label of present) {
+      expect(screen.getByRole('button', { name: label })).toBeInTheDocument()
+    }
+    for (const label of absent) {
+      expect(screen.queryByRole('button', { name: label })).toBeNull()
+    }
+  })
+
+  it('records a decision answer through POST /responses with the one-click body', async () => {
+    const fetchMock = requestFetch(requestView('decision'))
+    vi.stubGlobal('fetch', fetchMock)
+    renderTicket()
+    fireEvent.click(await screen.findByRole('button', { name: 'Answer & Resolve' }))
+    await waitFor(() => expect(writesTo(fetchMock, 'POST', '/v1/tickets/FLAP-14/responses')).toHaveLength(1))
+    const init = writesTo(fetchMock, 'POST', '/v1/tickets/FLAP-14/responses')[0][1] as RequestInit
+    expect(JSON.parse(String(init.body))).toEqual({
+      body: 'Answered',
+      outcome: 'answered',
+      respondent: 'human',
+    })
+  })
+
+  it('posts a plain comment without a response sidecar and keeps the ticket open', async () => {
+    const fetchMock = requestFetch(requestView('approval'))
+    vi.stubGlobal('fetch', fetchMock)
+    renderTicket()
+    const box = await screen.findByLabelText('Comment')
+    fireEvent.change(box, { target: { value: 'need more detail' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comment' }))
+    await waitFor(() =>
+      expect(writesTo(fetchMock, 'POST', '/v1/tickets/FLAP-14/comments')).toHaveLength(1),
+    )
+    const init = writesTo(fetchMock, 'POST', '/v1/tickets/FLAP-14/comments')[0][1] as RequestInit
+    expect(JSON.parse(String(init.body))).toEqual({ body: 'need more detail' })
+    expect(writesTo(fetchMock, 'POST', '/v1/tickets/FLAP-14/responses')).toHaveLength(0)
+    // The ticket view is refreshed after the comment, and the box is cleared.
+    await waitFor(() => expect(screen.getByLabelText('Comment')).toHaveValue(''))
+  })
+
+  it('shows an honest error and no success when a response write fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      requestFetch(requestView('action'), () => jsonResponse({ error: 'ticket is locked' }, 409)),
+    )
+    renderTicket()
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark Done' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('ticket is locked')
+  })
+
+  it.each([
+    ['read-only', { ReadOnly: true }],
+    ['unauthenticated', { Sidebar: { ...populatedSidebar, HumanAuthenticated: false } }],
+  ])('hides response controls on a %s view', async (_label, override) => {
+    vi.stubGlobal('fetch', requestFetch({ ...requestView('decision'), ...override } as TicketView))
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    expect(
+      screen.getByText('Responses need an authenticated, writable hub session.'),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Answer & Resolve' })).toBeNull()
+    expect(screen.queryByLabelText('Comment')).toBeNull()
+  })
+
+  it('reloads the ticket when ticket.response_recorded arrives on the live stream', async () => {
+    FakeEventSource.instances = []
+    vi.stubGlobal('EventSource', FakeEventSource)
+    const fetchMock = requestFetch(requestView('decision'))
+    vi.stubGlobal('fetch', fetchMock)
+    renderTicket()
+    await screen.findByRole('heading', { name: 'Build the ticket detail page' })
+    const reads = () => fetchMock.mock.calls.length
+    const before = reads()
+    const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]
+    act(() => es.named('ticket.response_recorded', { type: 'ticket.response_recorded' }))
+    await waitFor(() => expect(reads()).toBeGreaterThan(before))
   })
 })

@@ -1,0 +1,32 @@
+.request-panel {
+  display: grid;
+  gap: 8px;
+  padding: 12px 0;
+}
+.request-panel-title {
+  font-size: 1rem;
+  margin: 0;
+}
+.request-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.request-comment {
+  display: grid;
+  gap: 6px;
+}
+.request-comment-label {
+  display: block;
+  margin-bottom: 4px;
+}
+.request-error {
+  color: var(--red);
+  margin: 0;
+}
+.request-action {
+  min-width: 7rem;
+}
+.request-action.primary {
+  font-weight: 600;
+}

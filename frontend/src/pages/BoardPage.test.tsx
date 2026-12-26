@@ -4,6 +4,8 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import BoardPage from './BoardPage'
 import { BOARD_VIEW, row, ticket } from './boardFixtures'
+import { NEEDS_YOU_ROWS } from './needsYouFixtures'
+import { populatedSidebar } from './ticketFixtures'
 
 class FakeES {
   static instances: FakeES[] = []
@@ -377,5 +379,104 @@ describe('BoardPage outgoing dispatches and dispatch chips', () => {
     const table = await screen.findByRole('table', { name: 'Dispatch tickets' })
     fireEvent.click(within(table).getByRole('button', { name: 'Filter severity: blocker' }))
     await waitFor(() => expect(lastParams().get('severity')).toBe('blocker'))
+  })
+})
+
+describe('BoardPage Needs You strip', () => {
+  /** Serve the board view for reads and succeed on writes; the view carries the given queue. */
+  function queueFetch(view: Record<string, unknown>) {
+    // Writable, human-authenticated by default; BOARD_VIEW itself is read-only.
+    const body = { ...BOARD_VIEW, ReadOnly: false, Sidebar: populatedSidebar, ...view }
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+      if (init?.method && init.method !== 'GET') return new Response('{}', { status: 200 })
+      return new Response(JSON.stringify(body), { status: 200 })
+    })
+  }
+  const boardReads = () =>
+    fetchMock.mock.calls.filter((c) => String(c[0]).startsWith('/v1/ui/board')).length
+
+  it('renders the queue in shared order with the self-filed marker only on self-filed rows', async () => {
+    queueFetch({ NeedsYou: NEEDS_YOU_ROWS })
+    renderAt('/')
+    const strip = await screen.findByRole('region', { name: 'Needs You' })
+    const rows = within(strip).getAllByTestId('needs-you-row')
+    expect(rows).toHaveLength(3)
+    expect(within(rows[0]).getByText('self-filed')).toBeInTheDocument()
+    expect(within(rows[1]).queryByText('self-filed')).toBeNull()
+    expect(within(rows[2]).queryByText('self-filed')).toBeNull()
+  })
+
+  it('disables priority and rank controls on a read-only board', async () => {
+    queueFetch({ ReadOnly: true, NeedsYou: NEEDS_YOU_ROWS })
+    renderAt('/')
+    const strip = await screen.findByRole('region', { name: 'Needs You' })
+    expect(within(strip).getByLabelText('Priority for ALPHA-1')).toBeDisabled()
+    expect(within(strip).getByLabelText('Rank for ALPHA-1')).toBeDisabled()
+    expect(within(strip).getAllByRole('button', { name: 'Set rank' })[0]).toBeDisabled()
+  })
+
+  it('shows the calm empty state when nothing needs the human', async () => {
+    queueFetch({ NeedsYou: [], NeedsYouUnavailable: false })
+    renderAt('/')
+    expect(await screen.findByText('Nothing needs you right now.')).toBeInTheDocument()
+  })
+
+  it('shows an honest error when the queue is unavailable', async () => {
+    queueFetch({ NeedsYou: null, NeedsYouUnavailable: true })
+    renderAt('/')
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Needs You is unavailable right now.')
+    expect(screen.queryByText('Nothing needs you right now.')).toBeNull()
+  })
+
+  it('moves a row to another priority bucket through PATCH and refreshes the queue', async () => {
+    queueFetch({ NeedsYou: NEEDS_YOU_ROWS })
+    renderAt('/')
+    const strip = await screen.findByRole('region', { name: 'Needs You' })
+    const before = boardReads()
+    fireEvent.change(within(strip).getByLabelText('Priority for ALPHA-1'), {
+      target: { value: 'urgent' },
+    })
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/v1/tickets/ALPHA-1',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ priority: 'urgent' }) }),
+      ),
+    )
+    await waitFor(() => expect(boardReads()).toBeGreaterThan(before))
+  })
+
+  it('sets and clears a rank within the row, sending only the human_rank field', async () => {
+    queueFetch({ NeedsYou: NEEDS_YOU_ROWS })
+    renderAt('/')
+    const strip = await screen.findByRole('region', { name: 'Needs You' })
+    fireEvent.change(within(strip).getByLabelText('Rank for ALPHA-2'), { target: { value: '4' } })
+    fireEvent.click(within(strip).getAllByRole('button', { name: 'Set rank' })[0])
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/v1/tickets/ALPHA-2',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ human_rank: 4 }) }),
+      ),
+    )
+    const before = boardReads()
+    fireEvent.click(within(strip).getAllByRole('button', { name: 'Clear rank' })[0])
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/v1/tickets/ALPHA-2',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ human_rank: null }) }),
+      ),
+    )
+    await waitFor(() => expect(boardReads()).toBeGreaterThan(before))
+  })
+
+  it('refreshes the queue when a ticket.response_recorded live event arrives', async () => {
+    queueFetch({ NeedsYou: NEEDS_YOU_ROWS })
+    renderAt('/')
+    await screen.findByRole('region', { name: 'Needs You' })
+    const es = FakeES.instances[FakeES.instances.length - 1]
+    await waitFor(() => expect(boardReads()).toBeGreaterThanOrEqual(1))
+    const before = boardReads()
+    act(() => es.named('ticket.response_recorded', { type: 'ticket.response_recorded' }))
+    await waitFor(() => expect(boardReads()).toBeGreaterThan(before))
   })
 })

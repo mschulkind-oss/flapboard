@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, recordResponse, setHumanRank, setTicketPriority } from './client'
+import { addComment, ApiError, recordResponse, setHumanRank, setTicketPriority } from './client'
 import type { BoardView, BoardRow, TicketView } from './types'
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -19,6 +19,15 @@ afterEach(() => {
 })
 
 describe('needs-you mutation client', () => {
+  it('posts a plain comment to the comments route with no response fields', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(201, {}))
+    await addComment('ALPHA-2', 'need more detail')
+    const [url, init] = lastCall(spy)
+    expect(url).toBe('/v1/tickets/ALPHA-2/comments')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(init.body as string)).toEqual({ body: 'need more detail' })
+  })
+
   it('records a response as JSON on the existing responses route', async () => {
     const spy = vi
       .spyOn(globalThis, 'fetch')
