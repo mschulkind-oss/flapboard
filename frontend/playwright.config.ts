@@ -12,7 +12,9 @@ export default defineConfig({
   reporter: [['list'], ['html', { open: 'never' }]],
   outputDir: 'test-results',
   use: {
-    baseURL: `http://127.0.0.1:${E2E_PORT}`,
+    // localhost, not 127.0.0.1: the human login cookie is host-scoped and browser page loads on
+    // the loopback IP are canonicalized to localhost, so the signed-in session must live there.
+    baseURL: `http://localhost:${E2E_PORT}`,
     browserName: 'chromium',
     viewport: { width: 1440, height: 900 },
   },

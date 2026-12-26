@@ -71,6 +71,7 @@ function RowControls({
       </label>
       <button
         type="button"
+        className="btn btn-muted"
         disabled={readOnly || rank.trim() === ''}
         onClick={() => applyRank(Number(rank))}
       >
@@ -78,6 +79,7 @@ function RowControls({
       </button>
       <button
         type="button"
+        className="btn btn-muted"
         disabled={readOnly || t.human_rank === undefined}
         onClick={() => {
           setRank('')

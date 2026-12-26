@@ -53,3 +53,12 @@
   gap: 8px;
   align-items: baseline;
 }
+
+.needs-you-controls input[type='number'] {
+  width: 5em;
+  padding: 2px 6px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+}

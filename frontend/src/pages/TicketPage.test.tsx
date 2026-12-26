@@ -128,7 +128,11 @@ describe('TicketDetail: states', () => {
       ...activeView,
       Ticket: {
         ...activeView.Ticket,
-        request: { type: 'decision', requester: 'participant:rep', filed_at: '2026-12-01T10:00:00Z' },
+        request: {
+          type: 'decision',
+          requester: 'participant:rep',
+          filed_at: '2026-12-01T10:00:00Z',
+        },
         self_filed: true,
       },
     }
@@ -1816,7 +1820,9 @@ describe('TicketPage request panel', () => {
     vi.stubGlobal('fetch', fetchMock)
     renderTicket()
     fireEvent.click(await screen.findByRole('button', { name: 'Answer & Resolve' }))
-    await waitFor(() => expect(writesTo(fetchMock, 'POST', '/v1/tickets/FLAP-14/responses')).toHaveLength(1))
+    await waitFor(() =>
+      expect(writesTo(fetchMock, 'POST', '/v1/tickets/FLAP-14/responses')).toHaveLength(1),
+    )
     const init = writesTo(fetchMock, 'POST', '/v1/tickets/FLAP-14/responses')[0][1] as RequestInit
     expect(JSON.parse(String(init.body))).toEqual({
       body: 'Answered',

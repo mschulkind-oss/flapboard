@@ -64,7 +64,10 @@ export function RequestPanel({ ticketID, requestType, readOnly, onChanged }: Req
   function postComment() {
     const body = note.trim()
     if (body === '') return
-    void submit(() => addComment(ticketID, body), () => setNote(''))
+    void submit(
+      () => addComment(ticketID, body),
+      () => setNote(''),
+    )
   }
 
   return (
@@ -79,7 +82,11 @@ export function RequestPanel({ ticketID, requestType, readOnly, onChanged }: Req
               <button
                 key={a.outcome}
                 type="button"
-                className={a.primary ? 'request-action primary' : 'request-action'}
+                className={
+                  a.primary
+                    ? 'request-action btn btn-primary primary'
+                    : 'request-action btn btn-muted'
+                }
                 disabled={busy}
                 onClick={() => respond(a)}
               >
@@ -98,7 +105,7 @@ export function RequestPanel({ ticketID, requestType, readOnly, onChanged }: Req
               <span className="request-comment-label">Comment</span>
               <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={3} />
             </label>
-            <button type="submit" disabled={busy || note.trim() === ''}>
+            <button type="submit" className="btn btn-muted" disabled={busy || note.trim() === ''}>
               Comment
             </button>
           </form>

@@ -38,4 +38,34 @@ req.Header.Set("X-Acme-Signature", sig)
 
 cc @acme-api'
 FLAPBOARD_TOKEN_FILE="$store/token" ./flapboard pr create ACME-2 --repo acme/api --base main --head fix/retries --title "Fix webhook retry header" --body "Preserves X-Acme-Signature on 307 redirects." --url "$url" --as e2e
+# Needs You fixtures (appended so existing demo IDs stay stable). Open decision/approval/action
+# requests span two managed projects; one is self-filed; priorities and ranks are fixed so the
+# queue order is deterministic. Each `matrix:` request backs one browser response flow; its display
+# ID is written to $store/needs-you-ids as `<key> <ID>` for the Playwright spec.
+tok="$(cat "$store/token")"
+# --body is explicit and stdin is /dev/null: without --body, `file` reads stdin to EOF, which would
+# block forever under the Playwright webServer's open stdin.
+file_req() {
+  ./flapboard file --token "$tok" --url "$url" --body "Seeded for the Needs You e2e." "$@" </dev/null
+}
+file_req --request action --project acme-api --title "Rotate webhook signing key" --priority high --human-rank 2 --as project:acme-api >/dev/null
+file_req --request decision --project acme-api --title "Pick retry backoff ceiling" --priority high --human-rank 5 --as e2e >/dev/null
+file_req --request approval --project acme-api --title "Approve retry header change" --priority high --as e2e >/dev/null
+file_req --request decision --project beacon-cli --title "Choose --json default shape" --priority urgent --human-rank 1 --as e2e >/dev/null
+file_req --request action --project beacon-cli --title "Publish CLI release notes" --priority normal --as e2e >/dev/null
+: > "$store/needs-you-ids"
+matrix() {
+  id="$(file_req --request "$2" --project beacon-cli --title "matrix: $1" --as e2e)"
+  printf '%s %s\n' "$1" "$id" >> "$store/needs-you-ids"
+  printf '%s\n' "$id"
+}
+matrix answer decision >/dev/null
+matrix approve approval >/dev/null
+matrix refuse approval >/dev/null
+matrix changes approval >/dev/null
+matrix comment approval >/dev/null
+matrix done action >/dev/null
+matrix wontdo action >/dev/null
+reopen_id="$(matrix reopen action)"
+./flapboard comment "$reopen_id" --url "$url" --token "$tok" --as e2e --response completed --respondent human --body "Completed before reopen" >/dev/null
 wait "$pid"

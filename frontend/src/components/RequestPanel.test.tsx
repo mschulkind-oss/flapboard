@@ -24,7 +24,14 @@ describe('RequestPanel', () => {
   it('records a primary one-click response with the default body and no typed note', async () => {
     const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(okResponse())
     const onChanged = vi.fn()
-    render(<RequestPanel ticketID="ALPHA-1" requestType="approval" readOnly={false} onChanged={onChanged} />)
+    render(
+      <RequestPanel
+        ticketID="ALPHA-1"
+        requestType="approval"
+        readOnly={false}
+        onChanged={onChanged}
+      />,
+    )
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
     const [url, init] = spy.mock.calls.at(-1) as unknown as [string, RequestInit]
@@ -39,7 +46,14 @@ describe('RequestPanel', () => {
   it('posts a plain Comment to the comments route, keeps the ticket open, and sends no response', async () => {
     const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(okResponse())
     const onChanged = vi.fn()
-    render(<RequestPanel ticketID="ALPHA-1" requestType="decision" readOnly={false} onChanged={onChanged} />)
+    render(
+      <RequestPanel
+        ticketID="ALPHA-1"
+        requestType="decision"
+        readOnly={false}
+        onChanged={onChanged}
+      />,
+    )
     const comment = screen.getByRole('button', { name: 'Comment' })
     expect(comment).toBeDisabled()
     fireEvent.change(screen.getByLabelText('Comment'), { target: { value: 'checking' } })
@@ -60,7 +74,14 @@ describe('RequestPanel', () => {
       }),
     )
     const onChanged = vi.fn()
-    render(<RequestPanel ticketID="ALPHA-1" requestType="action" readOnly={false} onChanged={onChanged} />)
+    render(
+      <RequestPanel
+        ticketID="ALPHA-1"
+        requestType="action"
+        readOnly={false}
+        onChanged={onChanged}
+      />,
+    )
     fireEvent.click(screen.getByRole('button', { name: 'Mark Done' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('forbidden')
     expect(onChanged).not.toHaveBeenCalled()
