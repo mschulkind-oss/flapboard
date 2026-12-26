@@ -3,6 +3,7 @@
 package hub
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/mschulkind-oss/flapboard/internal/index"
@@ -71,6 +72,64 @@ func TestHumanRankSetClearSurvivesReindexAndOrdersQueue(t *testing.T) {
 		if after[i].ID != id {
 			t.Fatalf("after reindex queue[%d] = %s, want %s", i, after[i].ID, id)
 		}
+	}
+}
+
+func TestActionRequestHumanRankRebuildFromCanonical(t *testing.T) {
+	dir := t.TempDir()
+	h := openWatchRulesHub(t, dir)
+	t.Cleanup(func() {
+		if h != nil {
+			_ = h.Close()
+		}
+	})
+	if _, _, err := h.AdoptProject(AdoptProjectInput{Slug: "qa", Actor: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, rank := range []int64{5, 2} {
+		tk, _, err := h.FileRequest(FileRequestInput{
+			Ticket: CreateTicketInput{Project: "qa", Kind: "task", Title: "needs you", Actor: "a", HumanRank: rankPtr(rank)},
+			Type:   model.RequestTypeAction, Principal: "participant:qa-bot",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, tk.ID)
+	}
+	// Keep the responded action in the queue so the same fixture exercises rank and response reads.
+	if _, err := recordOutcome(h, ids[1], model.OutcomeCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func(h *Hub) string {
+		t.Helper()
+		queue, err := h.HumanQueue(index.ListFilter{})
+		if err != nil || len(queue) != 2 || queue[0].ID != ids[1] || queue[1].ID != ids[0] {
+			t.Fatalf("unexpected queue: %+v, error %v", queue, err)
+		}
+		tk, comments, err := h.GetTicket(ids[1], "")
+		if err != nil || tk.Request == nil || tk.Request.Type != model.RequestTypeAction || len(comments) != 1 || comments[0].Response == nil || comments[0].Response.Outcome != model.OutcomeCompleted {
+			t.Fatalf("unexpected action or response: %+v %+v, error %v", tk, comments, err)
+		}
+		b, err := json.Marshal([]any{queue, tk, comments})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	before := snapshot(h)
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h = nil
+	dropIndexFiles(t, dir)
+	rebuilt := openWatchRulesHub(t, dir)
+	t.Cleanup(func() { _ = rebuilt.Close() })
+	if _, _, err := rebuilt.Reindex(); err != nil {
+		t.Fatal(err)
+	}
+	if after := snapshot(rebuilt); after != before {
+		t.Fatalf("read changed after rebuilding SQLite:\n before %s\n after %s", before, after)
 	}
 }
 

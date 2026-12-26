@@ -56,12 +56,13 @@ func TestAttentionHumanModeReturnsNeedsYou(t *testing.T) {
 func TestAttentionHumanProjectIntersectsTokenScope(t *testing.T) {
 	t.Parallel()
 	ts, h := newBindingTestServer(t, nil)
-	fileRequestAs(t, ts, "tok-rep", "alpha", "alpha-req", nil)
-	if _, _, err := h.FileRequest(hub.FileRequestInput{
+	alpha := fileRequestAs(t, ts, "tok-rep", "alpha", "alpha-req", nil)
+	beta, _, err := h.FileRequest(hub.FileRequestInput{
 		Ticket:    hub.CreateTicketInput{Project: "beta", Kind: "question", Title: "beta-req", Actor: "a"},
-		Type:      model.RequestTypeDecision,
+		Type:      model.RequestTypeAction,
 		Principal: "participant:beta-bot",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("file beta request: %v", err)
 	}
 	// tok-alpha is scoped to alpha: asking for beta must intersect to an empty queue, not widen it.
@@ -72,8 +73,16 @@ func TestAttentionHumanProjectIntersectsTokenScope(t *testing.T) {
 		t.Fatalf("beta under alpha scope = %d %v, want empty or 403", code, out)
 	}
 	code, out = doBindingReq(t, ts, http.MethodGet, "/v1/attention?human=1", "tok-alpha", "", nil)
-	if code != http.StatusOK || len(needsYouIDs(t, out, "needs_you")) != 1 {
-		t.Fatalf("alpha scoped queue = %d %v, want one alpha request", code, out)
+	if ids := needsYouIDs(t, out, "needs_you"); code != http.StatusOK || len(ids) != 1 || ids[0] != alpha {
+		t.Fatalf("alpha scoped queue = %d %v, want only %s", code, out, alpha)
+	}
+	for _, suffix := range []string{"", "/graph"} {
+		for id, want := range map[string]int{alpha: http.StatusOK, beta.ID: http.StatusNotFound} {
+			code, out := doBindingReq(t, ts, http.MethodGet, "/v1/tickets/"+id+suffix, "tok-alpha", "", nil)
+			if code != want {
+				t.Errorf("%s%s under alpha scope = %d %v, want %d", id, suffix, code, out, want)
+			}
+		}
 	}
 }
 

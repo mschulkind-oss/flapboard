@@ -162,6 +162,28 @@ func TestActionResponseFlipsDependentAggregateAndEmitsEvents(t *testing.T) {
 			t.Fatalf("stream missing %s: %q", want, stream)
 		}
 	}
+	// A pre-bridge consumer decodes only its known fields and dispatches only known event types.
+	var legacyStatus string
+	for _, line := range strings.Split(stream, "\n") {
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		var legacy struct {
+			Type     string `json:"type"`
+			TicketID string `json:"ticket_id"`
+			Status   string `json:"status"`
+		}
+		if err := json.Unmarshal([]byte(data), &legacy); err != nil {
+			t.Fatalf("legacy SSE decode: %v: %s", err, data)
+		}
+		if legacy.Type == "ticket.status_changed" && legacy.TicketID == id {
+			legacyStatus = legacy.Status
+		}
+	}
+	if legacyStatus != "resolved" {
+		t.Fatalf("legacy consumer saw status %q: %s", legacyStatus, stream)
+	}
 }
 
 // TestSelfFiledDerivedOnRequestCreate checks self_filed is a deterministic boolean from the canonical
