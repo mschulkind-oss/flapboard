@@ -2,7 +2,6 @@
 title: "Static-Audit Remediation and Systemic Testing Hardening"
 status: accepted
 stage: DECIDED
-planning-actions: none
 updated: 2026-12-29
 next: "Execute tasks ar-1 through ar-12 in audit-remediation-and-testing-hardening-plan.md via the 5-lane AGY drain."
 tags: [design, security, reliability, testing, ci]
