@@ -585,7 +585,7 @@ export function AppShell({
   const hasExplicitLive = stationProp !== undefined && 'live' in stationProp
   const liveStatus: LiveStatus | undefined = hasExplicitLive
     ? stationProp.live
-    : (sharedCtx?.station?.live ?? (sharedCtx ? 'LIVE' : undefined))
+    : sharedCtx?.station?.live
 
   return (
     <div className="ds-shell" data-theme={theme}>

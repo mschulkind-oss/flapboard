@@ -13,6 +13,14 @@ import type {
   RoadmapView,
 } from './uiTypes'
 import './RoadmapPage.css'
+import { safeExternalHref } from '../api/safeUrl'
+
+/** Empty or Go zero-time (`0001-01-01…`) timestamps mean the value was never set. */
+function publishedLabel(raw: string | null | undefined): string {
+  const v = (raw ?? '').trim()
+  if (v === '' || v.startsWith('0001-01-01')) return 'no data'
+  return v
+}
 
 /** Entry fields the server adds beyond the shared `RoadmapEntry` shape (source tickets the reader may read). */
 type RoadmapEntryView = RoadmapEntry & { OriginatingTicketIDs?: string[] | null }
@@ -176,7 +184,7 @@ function SectionCard({ section: base }: { section: RoadmapSectionView }) {
       {section.ViewLabel ? <p className="ds-cli-hint">Viewing: {section.ViewLabel}</p> : null}
       <dl className="roadmap-strip">
         <dt>Published</dt>
-        <dd>{section.PublishedAt ?? 'no data'}</dd>
+        <dd>{publishedLabel(section.PublishedAt)}</dd>
         <dt>Content hash</dt>
         <dd>
           <code>{section.ContentHash || 'no data'}</code>
@@ -189,7 +197,7 @@ function SectionCard({ section: base }: { section: RoadmapSectionView }) {
           {v.SourceURL ? (
             <>
               {' · '}
-              <a href={v.SourceURL} target="_blank" rel="noopener noreferrer">
+              <a href={safeExternalHref(v.SourceURL)} target="_blank" rel="noopener noreferrer">
                 source
               </a>
             </>
@@ -202,7 +210,8 @@ function SectionCard({ section: base }: { section: RoadmapSectionView }) {
           <ul className="roadmap-audiences">
             {audiences.map((c) => (
               <li key={`${c.Slug}-${c.Audience}-${c.ContentHash}`}>
-                <Badge>{c.Audience}</Badge> <code>{c.ContentHash}</code> {c.PublishedAt}
+                <Badge>{c.Audience}</Badge> <code>{c.ContentHash}</code>{' '}
+                {publishedLabel(c.PublishedAt)}
               </li>
             ))}
           </ul>

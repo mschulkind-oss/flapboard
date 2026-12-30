@@ -80,6 +80,22 @@ func renderExternalImgChip(attrs string, allowedHosts []string, insideAnchor boo
 		return "", "", false
 	}
 	lower := strings.ToLower(trimmed)
+	// Protocol-relative URLs (//host/x.png) inherit the page scheme and are never allowed through; they
+	// fall through to the external chip path below so the host is disclosed rather than fetched.
+	if strings.HasPrefix(trimmed, "//") {
+		u, err := neturl.Parse("https:" + trimmed)
+		if err != nil || u.Hostname() == "" {
+			return "", "", false
+		}
+		label := strings.TrimSpace(alt)
+		host := strings.ToLower(u.Hostname())
+		if label == "" {
+			label = host
+		}
+		tip := fmt.Sprintf("External image from %s hidden by default — allow in config.yaml", host)
+		inner := `<span class="ext-img-label">` + html.EscapeString(label) + `</span><span class="ext-img-host">` + html.EscapeString(host) + `</span>`
+		return `<span class="ext-img-chip" title="` + html.EscapeString(tip) + `">` + inner + `</span>`, host, true
+	}
 	// Relative URLs and data: URIs are always allowed by img-src 'self' data:.
 	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "./") || strings.HasPrefix(trimmed, "../") || strings.HasPrefix(lower, "data:") {
 		return "", "", false

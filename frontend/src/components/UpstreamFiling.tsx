@@ -10,20 +10,11 @@ import {
 import type { PRActionCard as PRActionData } from '../pages/uiTypes'
 import { getUIView, postUIAction } from '../pages/uiFetch'
 import './UpstreamFiling.css'
+import { safeExternalHref } from '../api/safeUrl'
+import type { GitHubStatus } from '../api/types'
 
-/** GitHubStatusData mirrors githubsync.GitHubStatus JSON (snake_case keys). */
-export interface GitHubStatusData {
-  gh_installed: boolean
-  gh_version?: string
-  install_hint?: string
-  gh_authenticated: boolean
-  gh_user?: string
-  auth_hint?: string
-  upstream_enabled: boolean
-  ready: boolean
-  read_only: boolean
-  siding?: string
-}
+/** GitHubStatusData is the shared githubsync status shape (api/types.ts). */
+export type GitHubStatusData = GitHubStatus
 
 /** UpstreamCommentOption mirrors web.UpstreamCommentOption (Go field names, no tags). */
 export interface UpstreamCommentOption {
@@ -230,7 +221,7 @@ export function UpstreamFilingPanel({
               <a
                 id="fog-open"
                 className="btn btn-primary fog-open"
-                href={openHref}
+                href={safeExternalHref(openHref)}
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -468,7 +459,7 @@ function PRActionCardView({
       ) : null}
       {card.ExternalURL ? (
         <p className="pr-action-source">
-          <a href={card.ExternalURL} target="_blank" rel="noopener noreferrer">
+          <a href={safeExternalHref(card.ExternalURL)} target="_blank" rel="noopener noreferrer">
             {card.ExternalKey || card.ExternalURL} ↗
           </a>
         </p>

@@ -11,6 +11,7 @@ import {
   Notice,
 } from '../design-system'
 import type { DenseColumn } from '../design-system'
+import { safeExternalHref } from '../api/safeUrl'
 import { NAV_LINES } from './nav'
 import { postUIAction, useUIView } from './uiFetch'
 import type { FeedbackView } from './uiTypes'
@@ -253,7 +254,7 @@ export function FeedbackPage({ view, onSubmit }: FeedbackPageProps) {
         {view.FallbackIssueURL ? (
           <p>
             <a
-              href={view.FallbackIssueURL}
+              href={safeExternalHref(view.FallbackIssueURL)}
               className="btn btn-muted"
               target="_blank"
               rel="noreferrer"

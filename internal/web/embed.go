@@ -1014,6 +1014,7 @@ func enrichBoardRowDisplay(rows []BoardRow) {
 func (r *Renderer) RenderExternal(w io.Writer, data ExternalData) error {
 	data.DevMode = r.devMode
 	data.ReadOnly = r.readOnly
+	enrichBoardRowDisplay(data.Tickets)
 	if r.sink == nil {
 		return ErrHTMLRenderingRetired
 	}

@@ -76,11 +76,19 @@ function statusTone(status: string): Tone {
   switch (status) {
     case 'done':
     case 'closed':
+    case 'resolved':
+    case 'upstreamed':
       return 'ok'
     case 'blocked':
     case 'open':
+    case 'triaged':
+    case 'in_progress':
+    case 'needs_info':
+    case 'paused':
       return 'warn'
     case 'cancelled':
+    case 'wontfix':
+    case 'dismissed':
       return 'danger'
     case '':
       return 'neutral'
@@ -159,11 +167,14 @@ function GraphItem({
   depth,
   stopKey,
   parentDepthIndent,
+  ancestors = [],
 }: {
   node: GraphNode
   depth: number
   stopKey: string
   parentDepthIndent: number
+  /** IDs on this branch's path from the root; a child repeating one of them is a cycle. */
+  ancestors?: string[]
 }) {
   const g = useGraph()
   const [open, setOpen] = useState(false)
@@ -171,7 +182,8 @@ function GraphItem({
   useLayoutEffect(() => {
     g.sync()
   })
-  const kids = node.children ?? []
+  const branch = node.id ? [...ancestors, node.id] : ancestors
+  const kids = (node.children ?? []).filter((k) => !(k.id && branch.includes(k.id)))
   const kidSegments = stopSegments(kids)
   const panelId = `${g.idPrefix}-panel-${safeKey(itemId)}`
   const indent = indentForDepth(depth, g.maxIndentDepth)
@@ -239,6 +251,7 @@ function GraphItem({
                   depth={depth + 1}
                   stopKey={`${stopKey}/${kidSegments[i]}`}
                   parentDepthIndent={indent}
+                  ancestors={branch}
                 />
               ))}
             </ul>
@@ -326,11 +339,19 @@ function FallbackList({ all }: { all: GraphNode[] }) {
   )
 }
 
-function flatten(nodes: GraphNode[]): GraphNode[] {
-  return nodes.flatMap((n) => [
-    n,
-    ...flatten((n.children ?? []).map((k) => ({ ...k, relation: n.relation }))),
-  ])
+/** Flattens the visible graph; a child that repeats an ID on its own branch is skipped (cycle guard). */
+function flatten(nodes: GraphNode[], ancestors: string[] = []): GraphNode[] {
+  return nodes.flatMap((n) => {
+    const branch = n.id ? [...ancestors, n.id] : ancestors
+    const kids = (n.children ?? []).filter((k) => !(k.id && branch.includes(k.id)))
+    return [
+      n,
+      ...flatten(
+        kids.map((k) => ({ ...k, relation: n.relation })),
+        branch,
+      ),
+    ]
+  })
 }
 
 /**

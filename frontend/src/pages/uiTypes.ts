@@ -1,3 +1,4 @@
+import type { GitHubStatus } from '../api/types'
 // View-model shapes served by GET /v1/ui/{outbox,surveys,roadmap,feedback}.
 // The Go structs carry no json tags, so their top-level keys are PascalCase; nested model
 // structs (ticket, comment, survey status, proposals, bridge items) use their json tags.
@@ -243,15 +244,7 @@ export interface RoadmapProjectNav {
   DisplayName: string
 }
 
-export interface GitHubStatusView {
-  gh_installed: boolean
-  gh_authenticated: boolean
-  upstream_enabled: boolean
-  ready: boolean
-  read_only: boolean
-  install_hint?: string
-  auth_hint?: string
-}
+export type GitHubStatusView = GitHubStatus
 
 export interface FeedbackView {
   SummaryUnavailable?: boolean

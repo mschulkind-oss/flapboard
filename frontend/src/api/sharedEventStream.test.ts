@@ -133,6 +133,45 @@ afterEach(() => {
 })
 
 describe('shared /v1/events stream across tabs', () => {
+  it('delivers live /ui/events frames named `change` to subscribers', () => {
+    const a = tab()
+    const sub = subscriber()
+    a.subscribe(sub)
+    const es = liveInstances()[0]
+    es.open()
+    es.named('change', { type: 'ticket.updated', ticket_id: 't1', display_id: 'FLAP-1' })
+    expect(sub.onEvent).toHaveBeenCalledWith({
+      type: 'ticket.updated',
+      ticket_id: 't1',
+      display_id: 'FLAP-1',
+    })
+  })
+
+  it('reports CONNECTING to followers when a tab takes over the lease', () => {
+    const a = tab()
+    const b = tab()
+    a.subscribe(subscriber())
+    const subB = subscriber()
+    b.subscribe(subB)
+    liveInstances()[0].open()
+    expect(subB.onStatus).toHaveBeenLastCalledWith('LIVE')
+    a.dispose()
+    advance(LEASE_TTL_MS + HEARTBEAT_MS * 2)
+    expect(subB.onStatus).toHaveBeenLastCalledWith('CONNECTING')
+  })
+
+  it('reconnects a page restored from bfcache on pageshow', () => {
+    const a = tab()
+    const sub = subscriber()
+    a.subscribe(sub)
+    liveInstances()[0].open()
+    window.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }))
+    expect(liveInstances()).toHaveLength(0)
+    expect(sub.onStatus).toHaveBeenLastCalledWith('CONNECTING')
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    expect(liveInstances()).toHaveLength(1)
+  })
+
   it('opens exactly one EventSource for two tabs', () => {
     const a = tab()
     const b = tab()

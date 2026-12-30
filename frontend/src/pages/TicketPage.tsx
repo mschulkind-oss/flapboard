@@ -7,6 +7,7 @@ import { AppShell, type StationIndicators, type ThemePref } from '../design-syst
 import { CommentThread, type ThreadNode } from '../components/CommentThread'
 import { RelativeTime } from '../components/RelativeTime'
 import { RequestPanel } from '../components/RequestPanel'
+import { safeExternalHref } from '../api/safeUrl'
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
 import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
 import { ProjectCardLink } from '../components/ProjectCard'
@@ -651,7 +652,7 @@ function RelationshipsAndContext({ view }: { view: TicketView }) {
               <Field key={k} label={k}>
                 <span className="context-val">
                   {isHTTP(v) ? (
-                    <a href={v} target="_blank" rel="noopener noreferrer">
+                    <a href={safeExternalHref(v)} target="_blank" rel="noopener noreferrer">
                       {v}
                     </a>
                   ) : (
@@ -668,7 +669,7 @@ function RelationshipsAndContext({ view }: { view: TicketView }) {
           {project.VantageURL && (
             <a
               className="ext-btn ext-vantage"
-              href={project.VantageURL}
+              href={safeExternalHref(project.VantageURL)}
               target="_blank"
               rel="noopener"
             >
@@ -676,7 +677,12 @@ function RelationshipsAndContext({ view }: { view: TicketView }) {
             </a>
           )}
           {project.RepoURL && (
-            <a className="ext-btn ext-github" href={project.RepoURL} target="_blank" rel="noopener">
+            <a
+              className="ext-btn ext-github"
+              href={safeExternalHref(project.RepoURL)}
+              target="_blank"
+              rel="noopener"
+            >
               {project.Repo} ↗
             </a>
           )}
@@ -795,7 +801,7 @@ function Inspector({
         {(ext?.url || ext?.key) && (
           <Field label="External">
             {ext?.url ? (
-              <a href={ext.url} target="_blank" rel="noopener noreferrer">
+              <a href={safeExternalHref(ext.url)} target="_blank" rel="noopener noreferrer">
                 {ext.key || 'GitHub'} ↗
               </a>
             ) : (
@@ -860,7 +866,7 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
               {badge && t.external_ref?.url && (
                 <a
                   className="external-badge"
-                  href={t.external_ref.url}
+                  href={safeExternalHref(t.external_ref.url)}
                   target="_blank"
                   rel="noopener noreferrer"
                   title={t.external_ref.key || undefined}

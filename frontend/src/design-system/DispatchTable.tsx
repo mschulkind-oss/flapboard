@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import type { BoardRow } from '../api/types'
+import { safeExternalHref } from '../api/safeUrl'
 import { RelativeTime } from '../components/RelativeTime'
 import './dispatch.css'
 
@@ -286,7 +287,7 @@ export function DispatchTable({
                           ext?.url ? (
                             <a
                               className="ds-dp-external"
-                              href={ext.url}
+                              href={safeExternalHref(ext.url)}
                               target="_blank"
                               rel="noopener noreferrer"
                               aria-label={`Linked ${row.ExternalShortRef}`}

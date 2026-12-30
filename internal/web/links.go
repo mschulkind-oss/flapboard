@@ -16,6 +16,25 @@ import (
 // Supported placeholders: {vantage_url}, {project}, {repo}, {repo_name}, {path}.
 const DefaultVantageDocPattern = "{vantage_url}/{project}/{path}"
 
+// SafeWebURL returns s trimmed when it is an absolute http or https URL with a host, and "" otherwise.
+// Every externally linked URL (vantage_url, document links, repository links) passes through it so
+// javascript:, data:, and protocol-relative values never reach an <a href> sink.
+func SafeWebURL(s string) string {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return ""
+	}
+	u, err := neturl.Parse(t)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" {
+		return ""
+	}
+	return t
+}
+
 // LinkConfig configures automatic Vantage and GitHub linking across the Web UI.
 type LinkConfig struct {
 	VantageURL        string
@@ -140,7 +159,7 @@ func ResolveLinkContext(project, repo string, metadata map[string]string, cfg Li
 		Project:           project,
 		Repo:              normalizeRepo(repo),
 		DefaultBranch:     "main",
-		VantageURL:        strings.TrimRight(strings.TrimSpace(cfg.VantageURL), "/"),
+		VantageURL:        SafeWebURL(strings.TrimRight(strings.TrimSpace(cfg.VantageURL), "/")),
 		VantageDocPattern: strings.TrimSpace(cfg.VantageDocPattern),
 	}
 	if ctx.VantageDocPattern == "" {
@@ -150,7 +169,7 @@ func ResolveLinkContext(project, repo string, metadata map[string]string, cfg Li
 		if b := strings.TrimSpace(metadata["default_branch"]); b != "" {
 			ctx.DefaultBranch = b
 		}
-		if v := strings.TrimRight(strings.TrimSpace(metadata["vantage_url"]), "/"); v != "" {
+		if v := SafeWebURL(strings.TrimRight(strings.TrimSpace(metadata["vantage_url"]), "/")); v != "" {
 			ctx.VantageURL = v
 			ctx.VantageIsPerProj = true
 		}
@@ -159,7 +178,7 @@ func ResolveLinkContext(project, repo string, metadata map[string]string, cfg Li
 		if b := strings.TrimSpace(pc.DefaultBranch); b != "" {
 			ctx.DefaultBranch = b
 		}
-		if v := strings.TrimRight(strings.TrimSpace(pc.VantageURL), "/"); v != "" {
+		if v := SafeWebURL(strings.TrimRight(strings.TrimSpace(pc.VantageURL), "/")); v != "" {
 			ctx.VantageURL = v
 			ctx.VantageIsPerProj = true
 		}
@@ -191,9 +210,9 @@ func RepoWebURL(repo string) string {
 		return ""
 	}
 	if strings.HasPrefix(repo, "http://") || strings.HasPrefix(repo, "https://") {
-		return strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(repo), "/"), ".git")
+		return SafeWebURL(strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(repo), "/"), ".git"))
 	}
-	return "https://" + r
+	return SafeWebURL("https://" + r)
 }
 
 // VantageProjectURL returns the Vantage root URL for a project if Vantage is configured.
@@ -210,6 +229,14 @@ func (c LinkContext) VantageProjectURL() string {
 // DocURL resolves a Markdown document path to a Vantage URL (if configured) or GitHub blob URL.
 // Returns (url, provider) where provider is "vantage", "github", or "".
 func (c LinkContext) DocURL(docPath string) (string, string) {
+	u, prov := c.docURL(docPath)
+	if safe := SafeWebURL(u); safe != "" {
+		return safe, prov
+	}
+	return "", ""
+}
+
+func (c LinkContext) docURL(docPath string) (string, string) {
 	p := strings.TrimPrefix(strings.TrimSpace(docPath), "./")
 	p = strings.TrimPrefix(p, "/")
 	if p == "" {

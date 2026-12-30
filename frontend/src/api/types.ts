@@ -167,6 +167,49 @@ export interface BoardView {
   ExternalSummary: ExternalSummary
 }
 
+/** RateLimitState mirrors githubsync.RateLimitState (internal/sync/github/budget.go). */
+export interface RateLimitState {
+  resource: string
+  limit?: number
+  remaining?: number
+  reset_at?: string
+  paused_until?: string
+  pause_reason?: string
+  paid_last_hour: number
+  free_last_hour: number
+  quota_known: boolean
+  requests_total: number
+  last_request_at?: string
+  last_error?: string
+  last_error_at?: string
+}
+
+/** PollerState mirrors githubsync.PollerState (internal/sync/github/budget.go). */
+export interface PollerState {
+  running: boolean
+  started_at?: string
+  cycles: number
+  last_cycle_at?: string
+  repos_tracked: number
+  repos_idle: number
+}
+
+/** GitHubStatus mirrors githubsync.GitHubStatus (internal/sync/github/github.go), snake_case keys. */
+export interface GitHubStatus {
+  gh_installed: boolean
+  gh_version?: string
+  install_hint?: string
+  gh_authenticated: boolean
+  gh_user?: string
+  auth_hint?: string
+  upstream_enabled: boolean
+  ready: boolean
+  read_only: boolean
+  siding?: string
+  enabled_sidings?: string[]
+  rate_limit?: RateLimitState | null
+}
+
 export interface SidingsView {
   SourcesUnavailable: boolean
   SummaryUnavailable: boolean
@@ -177,7 +220,7 @@ export interface SidingsView {
   Statuses: string[] | null
   Tickets: BoardRow[] | null
   Summary: ExternalSummary
-  GitHubStatus?: { Configured?: boolean; Message?: string } | null
+  GitHubStatus?: GitHubStatus | null
   MissingRepoSidings: ProjectSummary[] | null
   FallbackIssueURL: string
   ReadOnly: boolean

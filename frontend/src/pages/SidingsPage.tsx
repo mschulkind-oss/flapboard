@@ -11,8 +11,9 @@ import { nextParams, paramOr, StaleBanner, type FilterParams } from './viewUtil'
 import { AppShell, type StationIndicators } from '../design-system/AppShell'
 import { NAV_LINES } from './nav'
 import type { SidebarData } from './uiTypes'
-import type { GitHubStatusData } from '../components/UpstreamFiling'
+import type { GitHubStatus } from '../api/types'
 import './SidingsPage.css'
+import { safeExternalHref } from '../api/safeUrl'
 
 export interface SidingsFilters {
   q: string
@@ -24,11 +25,10 @@ export interface SidingsFilters {
  * Wire fields `GET /v1/ui/sidings` serializes beyond the typed SidingsView (internal/web/embed.go).
  * Narrowed locally so frontend/src/api/types.ts stays unmodified.
  */
-export type SidingsWireView = Omit<SidingsView, 'GitHubStatus'> & {
+export type SidingsWireView = SidingsView & {
   Sidebar?: SidebarData | null
   DevMode?: boolean
   CommentCountsUnavailable?: boolean
-  GitHubStatus?: SidingsView['GitHubStatus'] | GitHubStatusData | null
 }
 
 /** Starter command the operator copies to file a siding ticket; host-only, never executed here. */
@@ -48,10 +48,9 @@ export function repoCommand(slug: string): string {
 export const EMPTY_STATE_COMMAND =
   'flapboard file --siding SIDING --kind idea --title "<what you need>"'
 
-/** True when the wire GitHubStatus is the snake_case host readiness object, not the typed stub. */
-function hostStatus(view: SidingsWireView): GitHubStatusData | null {
-  const gh = view.GitHubStatus
-  return gh && 'ready' in gh && typeof gh.ready === 'boolean' ? (gh as GitHubStatusData) : null
+/** The wire GitHubStatus is the githubsync readiness object (api/types.ts GitHubStatus). */
+function hostStatus(view: SidingsWireView): GitHubStatus | null {
+  return view.GitHubStatus ?? null
 }
 
 const SUMMARY_COLUMNS: DenseColumn<{
@@ -173,7 +172,7 @@ export function SidingsContent({ view, filters, onFiltersChange }: SidingsConten
           )}
           {view.FallbackIssueURL ? (
             <a
-              href={view.FallbackIssueURL}
+              href={safeExternalHref(view.FallbackIssueURL)}
               className="btn btn-muted"
               target="_blank"
               rel="noreferrer"

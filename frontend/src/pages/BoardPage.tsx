@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { fetchBoard } from '../api/client'
 import type { BoardView, FlowOverview } from '../api/types'
@@ -85,6 +85,10 @@ export interface BoardContentProps {
 /** Presentational Concourse board: verbatim b5846ed^ hierarchy with live filters. */
 export function BoardContent({ view, filters, onFiltersChange, onChanged }: BoardContentProps) {
   const [searchDraft, setSearchDraft] = useState(filters.q)
+  // Keep the search box in step with the URL-owned filter (Clear, back/forward, chip removal).
+  useEffect(() => {
+    setSearchDraft(filters.q)
+  }, [filters.q])
   const rows = view.Tickets ?? []
   const cleared = view.RecentlyCleared ?? []
   const flow = view.Flow
@@ -579,6 +583,7 @@ export function BoardContent({ view, filters, onFiltersChange, onChanged }: Boar
                 onClick={() => {
                   setSearchDraft('')
                   onFiltersChange({
+                    project: '',
                     q: '',
                     status: '',
                     kind: '',
@@ -695,33 +700,35 @@ export function BoardContent({ view, filters, onFiltersChange, onChanged }: Boar
         </section>
       ) : null}
 
-      <section className="band-dispatch" aria-label="Recently cleared">
-        <div className="band-head">
-          <h2 className="band-title">✓ Recently Cleared</h2>
-          <Link
-            to={`/?${filters.project ? `project=${encodeURIComponent(filters.project)}&` : ''}status=resolved${filters.kind ? `&kind=${encodeURIComponent(filters.kind)}` : ''}`}
-            className="section-link"
-          >
-            View all →
-          </Link>
-        </div>
-        <div className="board-card board-cleared">
-          {view.RecentlyClearedUnavailable ? (
-            <EmptyState title="no data">Recently cleared tickets could not be loaded.</EmptyState>
-          ) : cleared.length === 0 ? (
-            <EmptyState title="Nothing cleared yet" />
-          ) : (
-            <DispatchTable
-              caption="Recently cleared tickets"
-              rows={cleared}
-              showLine={!filters.project}
-              timeHeader="CLEARED"
-              cleared
-              {...chipFilters}
-            />
-          )}
-        </div>
-      </section>
+      {statusKey === 'active' ? (
+        <section className="band-dispatch" aria-label="Recently cleared">
+          <div className="band-head">
+            <h2 className="band-title">✓ Recently Cleared</h2>
+            <Link
+              to={`/?${filters.project ? `project=${encodeURIComponent(filters.project)}&` : ''}status=resolved${filters.kind ? `&kind=${encodeURIComponent(filters.kind)}` : ''}`}
+              className="section-link"
+            >
+              View all →
+            </Link>
+          </div>
+          <div className="board-card board-cleared">
+            {view.RecentlyClearedUnavailable ? (
+              <EmptyState title="no data">Recently cleared tickets could not be loaded.</EmptyState>
+            ) : cleared.length === 0 ? (
+              <EmptyState title="Nothing cleared yet" />
+            ) : (
+              <DispatchTable
+                caption="Recently cleared tickets"
+                rows={cleared}
+                showLine={!filters.project}
+                timeHeader="CLEARED"
+                cleared
+                {...chipFilters}
+              />
+            )}
+          </div>
+        </section>
+      ) : null}
     </div>
   )
 }

@@ -114,6 +114,17 @@ export class SharedEventStream {
   private heartbeat: ReturnType<typeof setInterval> | undefined
   private disposed = false
   private readonly onPageExit = () => this.dispose()
+  /**
+   * bfcache: a persisted pagehide freezes the page with its JS heap intact. Drop the connection and
+   * lease now, then re-elect on pageshow so the restored page reconnects instead of sitting dead.
+   */
+  private readonly onPageHide = (ev: PageTransitionEvent) => {
+    if (ev.persisted) this.suspend()
+    else this.dispose()
+  }
+  private readonly onPageShow = (ev: PageTransitionEvent) => {
+    if (ev.persisted) this.resume()
+  }
 
   constructor(private readonly opts: SharedStreamOptions = {}) {
     this.now = opts.now ?? Date.now
@@ -127,7 +138,8 @@ export class SharedEventStream {
       this.channel = channel
       channel.onmessage = (ev) => this.onMessage(ev.data)
       if (typeof window !== 'undefined') {
-        window.addEventListener('pagehide', this.onPageExit)
+        window.addEventListener('pagehide', this.onPageHide as EventListener)
+        window.addEventListener('pageshow', this.onPageShow as EventListener)
         window.addEventListener('beforeunload', this.onPageExit)
       }
       this.elect()
@@ -136,6 +148,22 @@ export class SharedEventStream {
       this.leading = true
       this.connect()
     }
+  }
+
+  /** Frozen by bfcache: release the stream and lease without disposing this coordinator. */
+  private suspend(): void {
+    if (this.disposed) return
+    if (this.leading && this.readLease()?.id === this.id) this.removeLease()
+    this.closeStream()
+    this.leading = false
+    this.leaderId = null
+    this.publishStatus('CONNECTING')
+  }
+
+  /** Restored from bfcache: rejoin the election as a fresh tab would. */
+  private resume(): void {
+    if (this.disposed || !this.storage) return
+    this.elect()
   }
 
   isDisposed(): boolean {
@@ -173,7 +201,8 @@ export class SharedEventStream {
       this.channel = null
     }
     if (typeof window !== 'undefined') {
-      window.removeEventListener('pagehide', this.onPageExit)
+      window.removeEventListener('pagehide', this.onPageHide as EventListener)
+      window.removeEventListener('pageshow', this.onPageShow as EventListener)
       window.removeEventListener('beforeunload', this.onPageExit)
     }
     this.leading = false
@@ -209,6 +238,8 @@ export class SharedEventStream {
     if (lease && lease.id !== this.id) return this.follow()
     this.leading = true
     this.leaderId = null
+    // A fresh lease holder is not LIVE until its own stream opens; followers must see CONNECTING first.
+    this.publishStatus('CONNECTING')
     this.connect()
     this.broadcastState()
   }
