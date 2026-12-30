@@ -135,7 +135,9 @@ func (h *Hub) lockedComposite(id string, upd UpdateTicketInput, check func() (st
 
 	// Steps 3.3 and 3.4: today's update path, indexing through the batch. Step 4
 	// (publish, then release) runs in the deferred calls.
-	updated, err := h.updateTicket(id, upd, cs)
+	// Use the canonical ID resolved in prepareComment: id may be an alias or display form that
+	// does not match an unmaterialized roadmap entry.
+	updated, err := h.updateTicket(prep.updated.ID, upd, cs)
 	if err != nil {
 		return model.Ticket{}, &CompositeError{Stage: CompositeStageUpdate, Err: err}
 	}

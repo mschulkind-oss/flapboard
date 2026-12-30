@@ -471,6 +471,8 @@ func (h *Hub) recoverRoadmapSync(project string) error {
 
 // SyncDocs persists a project's docs snapshot to the canonical store and SQLite index.
 func (h *Hub) SyncDocs(project string, snap model.DocsSnapshot) (SyncDocsResult, error) {
+	h.docsMu.Lock()
+	defer h.docsMu.Unlock()
 	proj, err := h.store.GetProject(project)
 	if err != nil {
 		return SyncDocsResult{}, err

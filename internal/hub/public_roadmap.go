@@ -490,8 +490,14 @@ func (h *Hub) RetrievePublicRoadmap(ctx context.Context, project string) (Retrie
 	if err := h.checkPublicRoadmapRetrieveEnabled(project); err != nil {
 		return RetrievePublicRoadmapResult{Project: project}, err
 	}
+	// The shared flight must not die with the leader's context: one caller cancelling must not
+	// fail the fetch for every coalesced follower, so the flight runs detached from cancellation.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	flightCtx := context.WithoutCancel(ctx)
 	return h.publicRoadmapSingleflight(project, func() (RetrievePublicRoadmapResult, error) {
-		return h.retrievePublicRoadmapOnce(ctx, project)
+		return h.retrievePublicRoadmapOnce(flightCtx, project)
 	})
 }
 
@@ -527,6 +533,7 @@ func (h *Hub) retrievePublicRoadmapOnce(ctx context.Context, project string) (Re
 	// revocation or push cannot land between the checks and the selection of the validator.
 	h.roadmapMu.Lock()
 	etag := h.publicRoadmapConditionalETag(project, tuple)
+	revokedAtStart := h.publicRoadmapRevokedLocked(project)
 	h.roadmapMu.Unlock()
 	res, err := h.fetchPublicRoadmap(ctx, tuple, etag)
 	if err != nil {
@@ -536,9 +543,42 @@ func (h *Hub) retrievePublicRoadmapOnce(ctx context.Context, project string) (Re
 		if etag == "" {
 			return h.failPublicRetrieval(project, tuple, "public source returned HTTP 304 without If-None-Match")
 		}
-		return h.reconcileNotModified(ctx, project, tuple)
+		return h.reconcileNotModified(ctx, project, tuple, revokedAtStart)
 	}
-	return h.applyPublicRoadmap(project, tuple, res)
+	return h.applyPublicRoadmap(project, tuple, res, revokedAtStart)
+}
+
+// publicRoadmapRevokedLocked reports whether the stored verification is a failed (revoked) record.
+// The caller holds h.roadmapMu.
+func (h *Hub) publicRoadmapRevokedLocked(project string) bool {
+	rec, err := h.store.LoadSourceVerification(project)
+	return err == nil && rec != nil && rec.Status == model.VerificationFailed
+}
+
+// publicRoadmapStillAuthorizedLocked re-checks, under h.roadmapMu, that the project still opts in,
+// its verification was not revoked, and its resolved source tuple has not drifted from the fetched one.
+func (h *Hub) publicRoadmapStillAuthorizedLocked(project string, tuple publicRoadmapTuple, revokedAtStart bool) error {
+	rec, recErr := h.store.LoadSourceVerification(project)
+	if recErr != nil {
+		return fmt.Errorf("public roadmap verification record is unreadable: %w", recErr)
+	}
+	// Only a revocation that landed during the flight blocks; restoring an already-revoked source is legitimate.
+	if rec != nil && rec.Status == model.VerificationFailed && !revokedAtStart {
+		return errors.New("public roadmap verification was revoked while retrieval was in flight")
+	}
+	proj, err := h.store.GetProject(project)
+	if err != nil {
+		return err
+	}
+	sharing, err := h.ProjectSharing(project)
+	if err != nil || !sharing.PublicRoadmapRetrieveEnabled() {
+		return ErrPublicRoadmapNotEnabled
+	}
+	cur, reason := h.resolvePublicRoadmapTuple(sharing, proj, project)
+	if reason != "" || cur != tuple {
+		return errors.New("public roadmap source changed while retrieval was in flight")
+	}
+	return nil
 }
 
 // resolvePublicRoadmapTuple resolves the source, path, and ref. A non-empty reason names an
@@ -591,7 +631,7 @@ func (h *Hub) fetchPublicRoadmap(ctx context.Context, tuple publicRoadmapTuple, 
 
 // fetchUnconditionalPublicRoadmap performs the single unconditional GET used by fallback branches.
 // An unexpected 304 fails closed without another retry. It must be called without h.roadmapMu held.
-func (h *Hub) fetchUnconditionalPublicRoadmap(ctx context.Context, project string, tuple publicRoadmapTuple) (RetrievePublicRoadmapResult, error) {
+func (h *Hub) fetchUnconditionalPublicRoadmap(ctx context.Context, project string, tuple publicRoadmapTuple, revokedAtStart bool) (RetrievePublicRoadmapResult, error) {
 	res, err := h.fetchPublicRoadmap(ctx, tuple, "")
 	if err != nil {
 		return h.failPublicRetrieval(project, tuple, err.Error())
@@ -599,7 +639,7 @@ func (h *Hub) fetchUnconditionalPublicRoadmap(ctx context.Context, project strin
 	if res.NotModified {
 		return h.failPublicRetrieval(project, tuple, "public source returned HTTP 304 without If-None-Match")
 	}
-	return h.applyPublicRoadmap(project, tuple, res)
+	return h.applyPublicRoadmap(project, tuple, res, revokedAtStart)
 }
 
 // failPublicRetrieval clears the conditional cache and persists a failed verification record that
@@ -654,12 +694,12 @@ func sanitizePublicRoadmapReason(reason string) string {
 // reconcileNotModified handles a 304 to a conditional GET. Under h.roadmapMu it re-checks every
 // binding in order and either refreshes verified_at, preserves a revoked record, fails closed, or
 // falls back to one unconditional GET against the current binding.
-func (h *Hub) reconcileNotModified(ctx context.Context, project string, tuple publicRoadmapTuple) (RetrievePublicRoadmapResult, error) {
+func (h *Hub) reconcileNotModified(ctx context.Context, project string, tuple publicRoadmapTuple, revokedAtStart bool) (RetrievePublicRoadmapResult, error) {
 	h.roadmapMu.Lock()
 	out, next, err := h.reconcileNotModifiedLocked(project, tuple)
 	h.roadmapMu.Unlock()
 	if next != nil {
-		return h.fetchUnconditionalPublicRoadmap(ctx, project, *next)
+		return h.fetchUnconditionalPublicRoadmap(ctx, project, *next, revokedAtStart)
 	}
 	return out, err
 }
@@ -732,7 +772,7 @@ func (h *Hub) reconcileNotModifiedLocked(project string, tuple publicRoadmapTupl
 // and the verification record are committed in one h.roadmapMu critical section, so a concurrent
 // manual push or revocation cannot land between them. A sync failure persists a failed record
 // rather than a verified one. It must be called without h.roadmapMu held.
-func (h *Hub) applyPublicRoadmap(project string, tuple publicRoadmapTuple, res PublicRoadmapFetchResult) (RetrievePublicRoadmapResult, error) {
+func (h *Hub) applyPublicRoadmap(project string, tuple publicRoadmapTuple, res PublicRoadmapFetchResult, revokedAtStart bool) (RetrievePublicRoadmapResult, error) {
 	entries, _ := model.ParseRoadmapMarkdown(string(res.Content), tuple.path)
 	for i := range entries {
 		entries[i].Visibility = model.VisibilityPublic
@@ -745,6 +785,12 @@ func (h *Hub) applyPublicRoadmap(project string, tuple publicRoadmapTuple, res P
 
 	h.roadmapMu.Lock()
 	defer h.roadmapMu.Unlock()
+	// The same authorization the 304 path applies: a concurrent opt-out, manual revocation, or
+	// source change during the fetch must not be overwritten by this verified snapshot.
+	if err := h.publicRoadmapStillAuthorizedLocked(project, tuple, revokedAtStart); err != nil {
+		h.publicRoadmapCacheClear(project)
+		return RetrievePublicRoadmapResult{Project: project}, err
+	}
 	syncRes, syncErr := h.syncRoadmapLocked(project, snap, true)
 	if syncErr != nil {
 		reason := "roadmap snapshot could not be stored"

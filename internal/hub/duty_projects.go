@@ -2,6 +2,7 @@ package hub
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
@@ -21,7 +22,10 @@ func (h *Hub) dutyProjectsForStatus(btype string, t model.Ticket, status string)
 	}
 	roles := model.ActionableFor(btype, status)
 	if slices.Contains(roles, model.RoleOwner) {
-		add(t.Project)
+		// t.Project is a bare slug, not a "project:<slug>" actor, so it is normalized directly.
+		if p := strings.ToLower(strings.TrimSpace(t.Project)); p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
 	}
 	if slices.Contains(roles, model.RoleFiler) {
 		add(t.Reporter)

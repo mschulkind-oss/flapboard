@@ -125,10 +125,30 @@ func nextJudgmentID(recs []model.JudgmentRequest) string {
 	return fmt.Sprintf("JR-%d", next)
 }
 
+// lifecycleStateOf maps a stored lifecycle value onto the state machine. The Gate 1 admitted marker
+// (auto-admitted or human-admitted tickets) is the triaging stage the machine steps from, so it is
+// normalized here, centrally, for judgment and PR actions alike.
+func lifecycleStateOf(raw string) lifecycle.State {
+	if raw == model.LifecycleAdmitted {
+		return lifecycle.StateTriaging
+	}
+	return lifecycle.State(raw)
+}
+
+// gate1Refusal fails closed for tickets Gate 1 has held back: a quarantined or declined ticket takes
+// no PR action until a human admits it.
+func gate1Refusal(t model.Ticket) error {
+	switch t.LifecycleState {
+	case model.LifecycleQuarantined, string(lifecycle.StateDeclined):
+		return fmt.Errorf("%w: ticket %s is %s at Gate 1", ErrOutboxConflict, t.ID, t.LifecycleState)
+	}
+	return nil
+}
+
 // applyLifecycleLocked runs a lifecycle step against t and mirrors transitionLifecycle's effect on
 // the ticket. It is called only inside a store transaction.
 func (h *Hub) applyLifecycleLocked(ctx context.Context, t *model.Ticket, boardType string, event lifecycle.Event, input any) (lifecycle.TransitionResult, error) {
-	res, err := lifecycle.Step(ctx, lifecycle.State(t.LifecycleState), event, input, hubLifecycleHandlers{})
+	res, err := lifecycle.Step(ctx, lifecycleStateOf(t.LifecycleState), event, input, hubLifecycleHandlers{})
 	if err != nil {
 		if errors.Is(err, lifecycle.ErrUndeclaredTransition) {
 			return res, fmt.Errorf("%w: %v", ErrOutboxConflict, err)

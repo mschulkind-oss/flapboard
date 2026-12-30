@@ -42,6 +42,10 @@ func (h *Hub) MergeTicket(sourceID string, in MergeTicketInput) (MergeTicketResu
 		return MergeTicketResult{}, fmt.Errorf("target ticket ID is required")
 	}
 
+	// Concurrent merges are serialized so two cycles cannot both pass the cycle checks.
+	h.mergeMu.Lock()
+	defer h.mergeMu.Unlock()
+
 	source, sourceComments, err := h.GetTicket(sourceID, in.ScopeProject)
 	if err != nil {
 		return MergeTicketResult{}, err
@@ -178,6 +182,9 @@ func (h *Hub) MergeTicket(sourceID string, in MergeTicketInput) (MergeTicketResu
 	if err != nil {
 		return MergeTicketResult{}, fmt.Errorf("index target merge comment after disk write (run reindex): %w", err)
 	}
+
+	// Dependents of the source see its status change as a fulfillment change.
+	h.notifyDependentsFulfillmentChanged(updatedSource, model.StatusFulfillment(oldStatus, source.Request), model.DependencyFulfillment(updatedSource), actor)
 
 	return MergeTicketResult{
 		Source:              updatedSource,

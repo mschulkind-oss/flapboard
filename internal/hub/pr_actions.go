@@ -76,6 +76,9 @@ func (h *Hub) ProposePRAction(ctx context.Context, in ProposePRActionInput) (mod
 	if err != nil {
 		return model.Ticket{}, model.PRAction{}, err
 	}
+	if err := gate1Refusal(ticket); err != nil {
+		return model.Ticket{}, model.PRAction{}, err
+	}
 
 	actionType := strings.ToLower(strings.TrimSpace(in.Type))
 	headSHA := strings.TrimSpace(in.HeadSHA)
@@ -163,7 +166,7 @@ func (h *Hub) ProposePRAction(ctx context.Context, in ProposePRActionInput) (mod
 		return ticket, created, fmt.Errorf("index pr action after disk write (run reindex): %w", err)
 	}
 
-	curState := lifecycle.State(ticket.LifecycleState)
+	curState := lifecycleStateOf(ticket.LifecycleState)
 	if curState == lifecycle.StateTriaging || curState == lifecycle.StateReviewReady || curState == lifecycle.StateWaitingAuthor {
 		updated, terr := h.transitionLifecycle(ctx, ticket.ID, lifecycle.EventPrProposeAction, lifecycle.PrProposeActionInput{
 			ActionID:   created.ID,
@@ -212,6 +215,9 @@ func (h *Hub) ApprovePRAction(ctx context.Context, actionID string, in ApprovePR
 
 	ticket, _, err := h.GetTicket(action.TicketID, in.ScopeProject)
 	if err != nil {
+		return model.Ticket{}, action, err
+	}
+	if err := gate1Refusal(ticket); err != nil {
 		return model.Ticket{}, action, err
 	}
 

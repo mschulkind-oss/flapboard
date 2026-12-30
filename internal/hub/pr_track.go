@@ -2,12 +2,14 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
 // Architecture and invariants: docs/reference/github-pr-lifecycle.md
@@ -76,6 +78,15 @@ func (h *Hub) TrackPRByURL(ctx context.Context, prURL, project, direction, actor
 	in, err := fetcher.FetchPR(ctx, repo, number)
 	if err != nil {
 		return model.Ticket{}, false, false, fmt.Errorf("fetch %s#%d: %w", repo, number, err)
+	}
+	// An existing ticket for this PR must already live in the target project; re-tracking
+	// it under another project would silently move or fork it.
+	if existing, err := h.index.FindTicketByExternalRef(in.Ref.Adapter, in.Ref.Key); err == nil {
+		if existing.Project != targetProject {
+			return model.Ticket{}, false, false, fmt.Errorf("%w: %s is tracked in project %q, not %q", ErrOutboxConflict, prURL, existing.Project, targetProject)
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return model.Ticket{}, false, false, err
 	}
 	in.Project = targetProject
 	if dir != "" {

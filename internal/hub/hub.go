@@ -403,8 +403,12 @@ type Hub struct {
 	def *deferralRegistry
 	// roadmapBatch is set only while a composite update holds roadmapMu and its
 	// index event batch; read and written only under roadmapMu.
-	roadmapBatch    *index.EventBatch
-	busMu           sync.Mutex
+	roadmapBatch *index.EventBatch
+	busMu        sync.RWMutex
+	// docsMu serializes SyncDocs so concurrent snapshots cannot interleave their doc writes.
+	docsMu sync.Mutex
+	// mergeMu serializes MergeTicket so the cycle checks and writes are atomic against concurrent merges.
+	mergeMu         sync.Mutex
 	closed          bool
 	pubMu           sync.RWMutex
 	publisher       CommentPublisher
@@ -559,13 +563,8 @@ func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, e
 			return nil, fmt.Errorf("initial store scan: %w", err)
 		}
 		if len(bundles) > 0 || len(projects) > 0 {
-			if _, _, err := idx.Rebuild(projects, bundles); err != nil {
+			if _, _, err := h.Reindex(); err != nil {
 				return nil, fmt.Errorf("initial reindex: %w", err)
-			}
-			if actions, err := st.ListPRActions("", ""); err == nil && len(actions) > 0 {
-				if err := idx.RebuildPRActions(actions); err != nil {
-					return nil, fmt.Errorf("initial pr_actions reindex: %w", err)
-				}
 			}
 		}
 	} else {
@@ -584,6 +583,19 @@ func New(cfg *config.Config, st *store.MarkdownStore, idx *index.Index) (*Hub, e
 	return h, nil
 }
 
+// ErrHubClosed is returned when a subscription is requested after Close.
+var ErrHubClosed = errors.New("hub is closed")
+
+// unsubBus removes rawCh from the event topic unless the hub is closed. The read lock keeps Close from
+// shutting the broker down between the closed check and the Unsub.
+func (h *Hub) unsubBus(rawCh chan []model.Event) {
+	h.busMu.RLock()
+	defer h.busMu.RUnlock()
+	if !h.closed {
+		h.bus.Unsub(rawCh, eventTopic)
+	}
+}
+
 // publish delivers evs to bus subscribers as one group. Indexed events reach it
 // through the Index post-commit publisher, which runs under the index event lock so
 // publication order matches events.seq order.
@@ -591,10 +603,9 @@ func (h *Hub) publish(evs ...model.Event) {
 	if len(evs) == 0 {
 		return
 	}
-	h.busMu.Lock()
-	closed := h.closed
-	h.busMu.Unlock()
-	if closed {
+	h.busMu.RLock()
+	defer h.busMu.RUnlock()
+	if h.closed {
 		return
 	}
 	h.bus.TryPub(append([]model.Event(nil), evs...), eventTopic)
@@ -1886,11 +1897,11 @@ func (h *Hub) prepareComment(id string, in AddCommentInput, resp *model.RequestR
 			}
 		}
 	} else if in.IdempotencyKey != "" {
-		resType, resID, ok, err := h.index.LookupIdempotency(in.IdempotencyKey)
+		resType, resID, rowTicket, ok, err := h.index.LookupIdempotencyRecord(in.IdempotencyKey)
 		if err != nil {
 			return preparedComment{}, err
 		}
-		if ok && resType == "comment" {
+		if ok && resType == "comment" && (rowTicket == "" || rowTicket == existing.ID) {
 			c, err := h.index.GetComment(existing.ID, resID)
 			if err == nil && c.TicketID == existing.ID {
 				if (c.Response != nil) != (resp != nil) {
@@ -2105,6 +2116,15 @@ func (h *Hub) indexResponseEvents(batch *index.EventBatch, prep preparedComment,
 // addComment is the shared body of AddComment and RecordResponse. A non-nil resp
 // is written as the comment's response record.
 func (h *Hub) addComment(id string, in AddCommentInput, resp *model.RequestResponse, rd *responseDecision) (model.Ticket, model.Comment, bool, error) {
+	// An idempotency key reserves its write while in flight: a concurrent duplicate is refused
+	// instead of racing past the lookup and writing a second comment.
+	if key := strings.TrimSpace(in.IdempotencyKey); key != "" {
+		reserveKey := "idem-comment:" + key
+		if !h.tryAcquireOutboxLock(reserveKey) {
+			return model.Ticket{}, model.Comment{}, false, fmt.Errorf("%w: idempotency key %q is already in flight", ErrOutboxConflict, key)
+		}
+		defer h.releaseOutboxLock(reserveKey)
+	}
 	var decide store.ResponseDecider
 	if rd != nil {
 		decide = rd.decide
@@ -3140,7 +3160,13 @@ func (h *Hub) SubscribeGroups(ctx context.Context, f index.EventFilter, sinceEpo
 			f.ForTopics = dedupeStrings(append(f.ForTopics, subTopics...))
 		}
 	}
+	h.busMu.RLock()
+	if h.closed {
+		h.busMu.RUnlock()
+		return nil, ErrHubClosed
+	}
 	rawCh := h.bus.Sub(eventTopic)
+	h.busMu.RUnlock()
 	outCh := make(chan []model.Event, 64)
 
 	var replay []model.Event
@@ -3176,7 +3202,7 @@ func (h *Hub) SubscribeGroups(ctx context.Context, f index.EventFilter, sinceEpo
 		return nil
 	})
 	if err != nil {
-		h.bus.Unsub(rawCh, eventTopic)
+		h.unsubBus(rawCh)
 		return nil, err
 	}
 	curEpoch := snap.Epoch
@@ -3222,12 +3248,7 @@ func (h *Hub) SubscribeGroups(ctx context.Context, f index.EventFilter, sinceEpo
 	cancel := func() {
 		once.Do(func() {
 			close(done)
-			h.busMu.Lock()
-			isClosed := h.closed
-			h.busMu.Unlock()
-			if !isClosed {
-				h.bus.Unsub(rawCh, eventTopic)
-			}
+			h.unsubBus(rawCh)
 		})
 	}
 

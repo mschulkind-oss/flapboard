@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/mschulkind-oss/flapboard/internal/config"
 	"github.com/mschulkind-oss/flapboard/internal/index"
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"github.com/mschulkind-oss/flapboard/internal/store"
 )
 
 // bridgeAdapterPrefix namespaces ExternalRef adapters and comment ExternalIDs that
@@ -667,6 +669,15 @@ func revalidateBridgePayload(h *Hub, b config.BridgeConfig, payload model.Bridge
 			}
 			continue
 		}
+		// Every staged item re-checks its live local ticket, when one exists, so a local edit that
+		// moved it out of the allowlists after staging blocks the send.
+		if t.RemoteID != "" {
+			if local, _, err := h.GetTicket(t.RemoteID, ""); err == nil && !h.bridgeTicketAllowed(b, local) {
+				return fmt.Errorf("ticket %s: local ticket %s is no longer permitted by bridge %q allowlists", t.RemoteID, local.ID, b.Name)
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return fmt.Errorf("ticket %s: local lookup: %w", t.RemoteID, err)
+			}
+		}
 		if !bridgeVisibilityAllowed(b, t.Visibility) {
 			return fmt.Errorf("ticket %s: visibility %q is no longer permitted by bridge %q", t.RemoteID, t.Visibility, b.Name)
 		}
@@ -689,13 +700,18 @@ func (h *Hub) ApproveBridgeOutboxItem(ctx context.Context, id, actor string) (mo
 	if strings.TrimSpace(actor) == "" {
 		return model.BridgeOutboxItem{}, fmt.Errorf("actor is required")
 	}
-	key := "bridge-outbox:" + id
+	item, err := h.store.GetBridgeOutboxItem(id)
+	if err != nil {
+		return model.BridgeOutboxItem{}, err
+	}
+	// Lock on the canonical item ID so approve and reject, however they address the item, share one lock.
+	key := bridgeOutboxLockKey(item.ID)
 	if !h.tryAcquireOutboxLock(key) {
 		return model.BridgeOutboxItem{}, fmt.Errorf("bridge outbox item %s is already in flight", id)
 	}
 	defer h.releaseOutboxLock(key)
 
-	item, err := h.store.GetBridgeOutboxItem(id)
+	item, err = h.store.GetBridgeOutboxItem(id)
 	if err != nil {
 		return model.BridgeOutboxItem{}, err
 	}
@@ -741,6 +757,16 @@ func (h *Hub) RejectBridgeOutboxItem(id, actor string) (model.BridgeOutboxItem, 
 	if err != nil {
 		return model.BridgeOutboxItem{}, err
 	}
+	key := bridgeOutboxLockKey(item.ID)
+	if !h.tryAcquireOutboxLock(key) {
+		return model.BridgeOutboxItem{}, fmt.Errorf("bridge outbox item %s is already in flight", id)
+	}
+	defer h.releaseOutboxLock(key)
+
+	item, err = h.store.GetBridgeOutboxItem(id)
+	if err != nil {
+		return model.BridgeOutboxItem{}, err
+	}
 	if item.Status != model.BridgeOutboxPending && item.Status != model.BridgeOutboxFailed {
 		return model.BridgeOutboxItem{}, fmt.Errorf("bridge outbox item %s is %s and cannot be rejected", id, item.Status)
 	}
@@ -751,4 +777,9 @@ func (h *Hub) RejectBridgeOutboxItem(id, actor string) (model.BridgeOutboxItem, 
 		p.ReviewedAt = &now
 		return nil
 	})
+}
+
+// bridgeOutboxLockKey is the single in-flight lock key shared by approve and reject for one item.
+func bridgeOutboxLockKey(canonicalID string) string {
+	return "bridge-outbox:" + canonicalID
 }

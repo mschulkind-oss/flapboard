@@ -32,6 +32,13 @@ func (h *Hub) EditComment(ticketID, commentID string, in EditCommentInput) (mode
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, err
 	}
+	// Edits share the publication lock key (<ticket>/<comment>) so an edit cannot interleave with
+	// approval or publication of the same comment.
+	editKey := existing.ID + "/" + commentID
+	if !h.tryAcquireOutboxLock(editKey) {
+		return model.Ticket{}, model.Comment{}, fmt.Errorf("%w: comment %s is already being edited", ErrOutboxConflict, commentID)
+	}
+	defer h.releaseOutboxLock(editKey)
 
 	now := time.Now().UTC()
 	updated, comment, err := h.store.UpdateComment(existing.ID, commentID, func(c *model.Comment) error {
@@ -222,27 +229,25 @@ func (h *Hub) transitionLifecycle(ctx context.Context, ticketID string, event li
 	if err != nil {
 		return model.Ticket{}, err
 	}
-	oldStatus := existing.Status
-	oldReq := existing.Request
-	curState := lifecycle.State(existing.LifecycleState)
-	res, err := lifecycle.Step(ctx, curState, event, input, hubLifecycleHandlers{})
-	if err != nil {
-		if errors.Is(err, lifecycle.ErrUndeclaredTransition) {
-			return model.Ticket{}, fmt.Errorf("%w: %v", ErrOutboxConflict, err)
-		}
-		return model.Ticket{}, err
-	}
-
 	if actor == "" {
 		actor = "human"
 	}
 
-	var boardType string
-	if proj, perr := h.store.GetProject(existing.Project); perr == nil {
-		boardType = proj.EffectiveType()
-	}
-
-	updated, err := h.store.UpdateTicket(existing.ID, func(t *model.Ticket) error {
+	// lifecycle.Step runs inside the store's ticket lock against the freshly read ticket, so a
+	// concurrent writer's lifecycle or status change cannot be lost or stepped over.
+	var (
+		res       lifecycle.TransitionResult
+		oldStatus string
+		oldReq    *model.HumanRequest
+	)
+	updated, err := h.store.UpdateTicketBoard(existing.ID, func(t *model.Ticket, boardType string) error {
+		oldStatus = t.Status
+		oldReq = t.Request
+		r, serr := lifecycle.Step(ctx, lifecycleStateOf(t.LifecycleState), event, input, hubLifecycleHandlers{})
+		if serr != nil {
+			return serr
+		}
+		res = r
 		t.LifecycleState = string(res.To)
 		if res.To == lifecycle.StateDeclined {
 			if model.IsValidStatusForType(boardType, "wontfix") {
@@ -254,6 +259,9 @@ func (h *Hub) transitionLifecycle(ctx context.Context, ticketID string, event li
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, lifecycle.ErrUndeclaredTransition) {
+			return model.Ticket{}, fmt.Errorf("%w: %v", ErrOutboxConflict, err)
+		}
 		return model.Ticket{}, err
 	}
 

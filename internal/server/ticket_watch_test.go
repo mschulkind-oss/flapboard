@@ -500,6 +500,38 @@ func collectData(body io.Reader, d time.Duration) []string {
 	return append([]string(nil), out...)
 }
 
+// collectDataUntil is collectData that returns early once done reports true on the lines so far, and
+// otherwise returns after max. It polls so a slow stream is not cut short by a fixed sleep.
+func collectDataUntil(body io.Reader, max time.Duration, done func([]string) bool) []string {
+	var mu sync.Mutex
+	var out []string
+	go func() {
+		sc := bufio.NewScanner(body)
+		for sc.Scan() {
+			if line := sc.Text(); strings.HasPrefix(line, "data:") {
+				mu.Lock()
+				out = append(out, line)
+				mu.Unlock()
+			}
+		}
+	}()
+	snapshot := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), out...)
+	}
+	deadline := time.Now().Add(max)
+	for time.Now().Before(deadline) {
+		if done(snapshot()) {
+			// Settle briefly so a duplicate frame that follows the first would still be counted.
+			time.Sleep(200 * time.Millisecond)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return snapshot()
+}
+
 // watchFrame decodes one "data:" line of an SSE stream into its event fields; ok is false for other lines.
 func watchFrame(line string) (map[string]any, bool) {
 	if !strings.HasPrefix(line, "data:") {
@@ -1206,8 +1238,16 @@ func bubbleUpPending(t *testing.T, ts *httptest.Server, h *hub.Hub, admin, prima
 	}
 	secCancel()
 	_ = sec.Body.Close()
+	// A readable control waits for its frame (bounded, so a loaded machine cannot miss it under a fixed
+	// window); a withheld case must prove absence over a full quiet window.
+	window := 800 * time.Millisecond
+	if !hide {
+		window = 10 * time.Second
+	}
 	n := 0
-	for _, line := range collectData(primary.Body, 800*time.Millisecond) {
+	for _, line := range collectDataUntil(primary.Body, window, func(lines []string) bool {
+		return !hide && slices.ContainsFunc(lines, func(l string) bool { return frameIsPending(watchSSEFrame{data: l}, tid) })
+	}) {
 		if frameIsPending(watchSSEFrame{data: line}, tid) {
 			n++
 			if strings.Contains(line, "needs-ack") {
