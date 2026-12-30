@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	githubsync "github.com/mschulkind-oss/flapboard/internal/sync/github"
 )
 
 // updateGoldens rewrites testdata/view-models/*.json from the current view models:
@@ -27,7 +28,21 @@ func TestViewModelGoldens(t *testing.T) {
 		run  func(*Renderer) error
 	}{
 		{"board", func(r *Renderer) error { return r.RenderBoard(&buf, BoardData{}) }},
-		{"external", func(r *Renderer) error { return r.RenderExternal(&buf, ExternalData{}) }},
+		{"external", func(r *Renderer) error {
+			return r.RenderExternal(&buf, ExternalData{GitHubStatus: &githubsync.GitHubStatus{
+				GHInstalled: true, GHVersion: "2.50.0", GHAuthenticated: true, GHUser: "octocat",
+				UpstreamEnabled: true, Ready: true, Siding: "tillr", EnabledSidings: []string{"tillr"},
+				RateLimit: &githubsync.RateLimitState{
+					Resource: "core", Limit: 5000, Remaining: 4990, ResetAt: "2026-12-30T04:00:00Z",
+					PaidLastHour: 10, FreeLastHour: 3, QuotaKnown: true, RequestsTotal: 42,
+					LastRequestAt: "2026-12-30T03:30:00Z",
+					Poller: githubsync.PollerState{
+						Running: true, StartedAt: "2026-12-30T03:00:00Z", Cycles: 7,
+						LastCycleAt: "2026-12-30T03:29:00Z", Repos: 4, Idle: 2,
+					},
+				},
+			}})
+		}},
 		{"surveys", func(r *Renderer) error { return r.RenderSurveys(&buf, SurveysData{}) }},
 		{"roadmap", func(r *Renderer) error { return r.RenderRoadmap(&buf, RoadmapData{}) }},
 		{"outbox", func(r *Renderer) error { return r.RenderOutbox(&buf, OutboxData{}) }},

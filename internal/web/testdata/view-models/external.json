@@ -44,7 +44,38 @@
     "total_count": 0
   },
   "ActiveSurveyCount": 0,
-  "GitHubStatus": null,
+  "GitHubStatus": {
+    "gh_installed": true,
+    "gh_version": "2.50.0",
+    "gh_authenticated": true,
+    "gh_user": "octocat",
+    "upstream_enabled": true,
+    "ready": true,
+    "read_only": false,
+    "siding": "tillr",
+    "enabled_sidings": [
+      "tillr"
+    ],
+    "rate_limit": {
+      "resource": "core",
+      "limit": 5000,
+      "remaining": 4990,
+      "reset_at": "2026-12-30T04:00:00Z",
+      "paid_last_hour": 10,
+      "free_last_hour": 3,
+      "quota_known": true,
+      "requests_total": 42,
+      "last_request_at": "2026-12-30T03:30:00Z",
+      "poller": {
+        "running": true,
+        "started_at": "2026-12-30T03:00:00Z",
+        "cycles": 7,
+        "last_cycle_at": "2026-12-30T03:29:00Z",
+        "repos_tracked": 4,
+        "repos_idle": 2
+      }
+    }
+  },
   "SelectedSidingRepo": "",
   "MissingRepoSidings": null,
   "FallbackIssueURL": "",

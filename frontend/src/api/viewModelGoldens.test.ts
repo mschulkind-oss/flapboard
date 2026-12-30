@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import process from 'node:process'
 import { describe, expect, it } from 'vitest'
+import type { SidingsView } from './types'
 import type { OutboxView } from '../pages/uiTypes'
 
 // The Go suite (internal/web/view_golden_test.go) writes these fixtures from the same
@@ -32,7 +33,22 @@ describe('view-model goldens', () => {
     }
   })
 
-  it.each(['board', 'external', 'surveys', 'roadmap', 'feedback', 'ticket'])(
+  it('external golden is typed as SidingsView and carries GitHubStatus with rate_limit.poller', () => {
+    const view = golden<SidingsView>('external')
+    expect(view).toHaveProperty('GitHubStatus')
+    const status = view.GitHubStatus
+    expect(status).not.toBeNull()
+    const rateLimit = status?.rate_limit
+    expect(rateLimit).toBeTruthy()
+    const poller = rateLimit?.poller
+    expect(poller).toBeDefined()
+    expect(poller).toHaveProperty('running', true)
+    expect(poller).toHaveProperty('cycles', 7)
+    expect(poller).toHaveProperty('repos_tracked', 4)
+    expect(poller).toHaveProperty('repos_idle', 2)
+  })
+
+  it.each(['board', 'surveys', 'roadmap', 'feedback', 'ticket'])(
     '%s golden is a JSON object with a Sidebar',
     (name) => {
       const view = golden(name)

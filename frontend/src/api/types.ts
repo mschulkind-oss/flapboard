@@ -182,6 +182,7 @@ export interface RateLimitState {
   last_request_at?: string
   last_error?: string
   last_error_at?: string
+  poller: PollerState
 }
 
 /** PollerState mirrors githubsync.PollerState (internal/sync/github/budget.go). */
