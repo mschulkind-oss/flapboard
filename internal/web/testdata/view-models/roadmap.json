@@ -32,8 +32,53 @@
   "EntriesUnavailable": false,
   "DocsUnavailable": false,
   "SnapshotsUnavailable": false,
-  "ProjectSlug": "",
-  "Sections": null,
+  "ProjectSlug": "tillr",
+  "Sections": [
+    {
+      "EntriesUnavailable": false,
+      "DocsUnavailable": false,
+      "SnapshotUnavailable": false,
+      "Slug": "tillr",
+      "DisplayName": "Tillr",
+      "PublishedAt": "2026-12-30T03:00:00Z",
+      "ContentHash": "sha256:0123456789abcdef",
+      "Verification": {
+        "Status": "verified",
+        "VerifiedAt": "2026-12-30T03:00:00Z",
+        "Reason": "",
+        "SourceURL": "https://github.com/mschulkind-oss/flapboard"
+      },
+      "Entries": [
+        {
+          "Title": "Board filters",
+          "RepoKey": "tillr",
+          "Section": "Now",
+          "Milestone": "v1",
+          "Priority": "high",
+          "Status": "open",
+          "Visibility": "public",
+          "TicketID": "TILLR-1",
+          "OriginatingTicketIDs": [
+            "TILLR-1"
+          ],
+          "NeedsRebind": false,
+          "AudienceTags": [
+            "users"
+          ]
+        }
+      ],
+      "Docs": [
+        {
+          "RepoPath": "docs/roadmap.md",
+          "Title": "Roadmap",
+          "Visibility": "public",
+          "Body": "# Roadmap\n"
+        }
+      ],
+      "ViewLabel": "source",
+      "AudienceCards": null
+    }
+  ],
   "DevMode": false,
   "ReadOnly": false
 }

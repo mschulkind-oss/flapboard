@@ -31,19 +31,36 @@
   "SummaryUnavailable": false,
   "ExternalSummaryUnavailable": false,
   "ExternalSummary": {
-    "source_count": 0,
-    "open_count": 0,
-    "total_count": 0
+    "source_count": 2,
+    "open_count": 1,
+    "total_count": 3
   },
-  "TargetRepo": "",
-  "FeedbackProject": "",
-  "GitHubStatus": null,
+  "TargetRepo": "mschulkind-oss/flapboard",
+  "FeedbackProject": "flapboard-feedback",
+  "GitHubStatus": {
+    "gh_installed": true,
+    "gh_version": "2.50.0",
+    "gh_authenticated": true,
+    "gh_user": "octocat",
+    "upstream_enabled": true,
+    "ready": true,
+    "read_only": false,
+    "siding": "flapboard",
+    "enabled_sidings": [
+      "flapboard"
+    ]
+  },
   "AllowSelfFeedback": false,
-  "FallbackIssueURL": "",
+  "FallbackIssueURL": "https://github.com/mschulkind-oss/flapboard/issues/new",
   "DefaultTitle": "",
   "DefaultBody": "",
-  "DefaultKind": "",
-  "Kinds": null,
+  "DefaultKind": "bug",
+  "Kinds": [
+    "bug",
+    "feature",
+    "idea",
+    "question"
+  ],
   "DevMode": false,
   "ReadOnly": false
 }

@@ -29,12 +29,55 @@
     "ExternalUnavailable": false
   },
   "CommentsUnavailable": false,
-  "SelectedStatus": "",
-  "ActiveCount": 0,
+  "SelectedStatus": "active",
+  "ActiveCount": 1,
   "PausedCount": 0,
   "CompletedCount": 0,
-  "AllCount": 0,
-  "Surveys": null,
+  "AllCount": 1,
+  "Surveys": [
+    {
+      "Ticket": {
+        "id": "TILLR-2",
+        "slug": "survey-q4",
+        "project": "tillr",
+        "kind": "question",
+        "title": "Which roadmap items matter most?",
+        "body": "",
+        "status": "open",
+        "priority": "",
+        "labels": null,
+        "reporter": "octocat",
+        "created_at": "2026-12-30T03:00:00Z",
+        "updated_at": "0001-01-01T00:00:00Z"
+      },
+      "DisplayID": "TILLR-2",
+      "SurveyStatus": {
+        "responded": [
+          "flapboard"
+        ],
+        "acked": [],
+        "pending": [
+          "tillr-lane"
+        ]
+      },
+      "Progress": {
+        "RespondedCount": 1,
+        "AckedCount": 0,
+        "PendingCount": 1,
+        "SkippedCount": 0,
+        "TotalTargets": 2,
+        "RespondedPct": 50,
+        "AckedPct": 0,
+        "PendingPct": 50
+      },
+      "PreviewTargets": [
+        "flapboard",
+        "tillr-lane"
+      ],
+      "CollapseTargets": false,
+      "RemainingTargets": 1
+    }
+  ],
   "DevMode": false,
   "ReadOnly": false
 }
