@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- Pre-Android-12 backup rules; mirror data_extraction_rules so bearer tokens and the outbox never back up. -->
-<full-backup-content>
-    <exclude domain="sharedpref" path="flapboard_credentials.xml" />
-    <exclude domain="database" path="flapboard_outbox.db" />
-</full-backup-content>

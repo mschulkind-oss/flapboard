@@ -1,18 +1,18 @@
 ---
 title: "Mobile voice intake and trust-fed routing — Phase 1 companion plan"
-status: accepted
-stage: DECIDED
+status: superseded
+stage: SUPERSEDED
 planning-actions: none
-updated: 2026-12-26
-next: "Restart or rebuild the workspace jail to apply MVI-D8, pass the Android toolchain preflight, then harden mvi-outbox and mvi-capture in parallel before finishing mvi-follow-up, mvi-operator-docs, and mvi-verify in dependency order."
+updated: 2026-12-30
+next: "None in flapboard; Android companion app moved to wheelhouse (FLAPBOARD-65)."
 depends-on:
   - mobile-voice-intake-and-routing.md
-summary: "Accepted Phase 1 build plan reconciled to the Android scaffold, additive hub policy, and MVI-D8 toolchain ruling, with an explicit jail-apply and preflight prerequisite for Gradle-gated work."
+summary: "Superseded: android/ and .github/workflows/android.yml moved to wheelhouse (salvaged from e402368 as wheelhouse@1ae6372 per FLAPBOARD-63 / FLAPBOARD-65)."
 ---
 
 # Mobile voice intake and trust-fed routing — Phase 1 Companion Plan
 
-**Status:** 2026-12-26. Accepted Phase 1 companion plan for [`mobile-voice-intake-and-routing.md`](mobile-voice-intake-and-routing.md), reconciled against the current tree. The design document remains authoritative; this plan identifies the missing Phase 1 work without reopening `MVI-D1`–`MVI-D8`. `MVI-D8` settles that tracked jail configuration provisions JDK 17 and Android SDK 35, but a running lane does not acquire that configuration retroactively. Before any Gradle-gated task, restart or rebuild the workspace jail, then pass the Android toolchain preflight below.
+**Status:** 2026-12-30. **Superseded.** `android/` and `.github/workflows/android.yml` moved to `wheelhouse` (salvaged from `e402368` as `wheelhouse@1ae6372` per `FLAPBOARD-63` / `FLAPBOARD-65`). No further Phase 1 Android tasks run in `flapboard`.
 
 ## Reconciled trunk baseline
 

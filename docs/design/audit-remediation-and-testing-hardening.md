@@ -3,7 +3,7 @@ title: "Static-Audit Remediation and Systemic Testing Hardening"
 status: accepted
 stage: DECIDED
 updated: 2026-12-30
-next: "Execute tasks ar-1 through ar-12 in audit-remediation-and-testing-hardening-plan.md via the 5-lane AGY drain."
+next: "Execute tasks ar-1 through ar-11 in audit-remediation-and-testing-hardening-plan.md via the 5-lane AGY drain."
 tags: [design, security, reliability, testing, ci]
 summary: "Settled remediation and systemic test-architecture decisions closing 32 blockers and major defects uncovered by the full-repo static audit and 5 Whys root-cause analysis."
 ---
@@ -75,11 +75,9 @@ The follow-up 5 Whys investigation traced how these escaped `go test -race`, Vit
 - Add a `validate` SHA job and `fetch-depth: 0` in `ci.yml`; add `curl -f`, rerun guards, and trusted-tree execution in `release.yml`; add `workflow_policy_test.go`; migrate `hero-screenshots.yml` from `shot-scraper` to Playwright; fix `verify-bridge-only.sh`'s `--all-events` stderr diagnostic check and `tools/writer-gate` positional refusal.
 - Wire `node --test scripts/*.test.mjs` into `Justfile` `check-ci` with an orphan-test check, add `tools/gate/checks_test.go` validating `go-{check,heavy}.json` `reads` coverage, and fix `.waykeeper.toml`/`Justfile dev`/`Procfile`/`frontend/vite.config.ts` so Caddy `$PORT` routes to Vite HMR.
 
-### `AR-D7`: Android P0/P1 hardening and real CI gate before repository extraction
+### `AR-D7`: Android P0/P1 hardening and real CI gate (superseded / dropped)
 
-- Keep `android/` and `.github/workflows/android.yml` intact in this repo until the Personal Agentic Dashboard repo imports them (per settled direction), avoiding throwaway monorepo plumbing.
-- Fix the P0/P1 security, API 34+, outbox, and SSE defects (`flapboard://pair` confirmation UI + scoped `network_security_config.xml`, `QuickCaptureTileService` `PendingIntent`, `<queries>` for `RecognitionService`, `dataExtractionRules` + `CredentialStore` Keystore recovery, total `FlapboardApiClient`, atomic `QUEUED -> SENDING` Room claim + batch `PAUSED_AUTH` + `ExistingWorkPolicy.KEEP` + `computeBackoffSeconds` + `Dispatchers.IO`, `ForegroundSseClient` `<epoch>:<seq>` cursor + `resync_required` + EOF backoff + `call.cancel()` + `repeatOnLifecycle(STARTED)` + moved-ticket alias tracking).
-- Enable fatal Android Lint (`:app:lintDebug`), Kotlin `-Werror`, and JVM Robolectric + Room + WorkManager + `MockWebServer` + headless Compose UI tests in `.github/workflows/android.yml`.
+- **Superseded 2026-12-30 (`FLAPBOARD-65`).** `android/` and `.github/workflows/android.yml` were removed from `flapboard` after `wheelhouse` salvaged them from `e402368` (committed in `wheelhouse` as `1ae6372`). Task `ar-12` has been dropped from the companion build plan; Android hardening now belongs to `wheelhouse`.
 
 ## What This Does Not Cover
 

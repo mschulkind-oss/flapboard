@@ -8,7 +8,7 @@ next: "Dispatch Wave 1 (ar-1, ar-2, ar-5, ar-7, ar-11) on the 5-lane AGY drain; 
 depends-on:
   - audit-remediation-and-testing-hardening.md
 tags: [plan, security, reliability, testing, ci]
-summary: "Twelve fenced, parallelizable build tasks closing all 32 static-audit blockers, priority majors, and 5 Whys systemic testing gates."
+summary: "Eleven fenced, parallelizable build tasks closing the non-Android static-audit blockers, priority majors, and 5 Whys systemic testing gates (ar-12 dropped after android/ moved to wheelhouse)."
 ---
 
 # Static-Audit Remediation and Systemic Testing Hardening — Build Plan
@@ -23,7 +23,7 @@ summary: "Twelve fenced, parallelizable build tasks closing all 32 static-audit 
 | :--- | :--- | :--- |
 | Wave 1 (parallel, 5 lanes) | `ar-1`, `ar-2`, `ar-5`, `ar-7`, `ar-11` | `store`/`config`, `policy`/`model`, `index`, `web`/`frontend/src`, release/CI/tools/scripts |
 | Wave 2 (disjoint packages) | `ar-3`, `ar-6`, `ar-8`, `ar-9`, `ar-10` | `server` routes, `hub`, `frontend` CSS/E2E, `cli`, `sync/github` |
-| Wave 3 | `ar-4`, `ar-12` | `server` unified write/idempotency/sanitizer, `android/` + `android.yml` |
+| Wave 3 | `ar-4` | `server` unified write/idempotency/sanitizer |
 
 ## Tasks
 
@@ -174,17 +174,3 @@ summary: "Twelve fenced, parallelizable build tasks closing all 32 static-audit 
   - **c4:** `sanitizeTicket`, `sanitizeEvent`, `graph_api.go`, and `merge_api.go` redact `DuplicateOf`, `Reporter`, `Event.Actor`, and `ticket.merged` payload refs; `internal/server/sanitize_exhaustive_test.go` uses reflection over `model.Ticket`, `model.Comment`, and `model.Event` with a hidden-project canary check to fail whenever any new field is unclassified.
 
 **Primary paths:** `internal/server/{server,trust_api,composite,policy_api,merge_api,graph_api}.go` and corresponding tests.
-
-### Task ar-12: Harden Android companion app P0/P1 security, API 34+ crashes, outbox/SSE, and add fatal Lint + Robolectric CI gate
-
-- **After:** none
-- **Seat:** build
-- **Waits on questions:** none
-- **Criteria:**
-  - **c1:** `flapboard://pair` opens an explicit confirmation UI instead of silently overwriting credentials and syncing; global `usesCleartextTraffic="true"` is replaced by a scoped `network_security_config.xml`.
-  - **c2:** `QuickCaptureTileService` uses `PendingIntent` (`TileServiceCompat.startActivityAndCollapse`) on API 34+; `AndroidManifest.xml` declares `<queries>` for `android.speech.RecognitionService` and `android:dataExtractionRules` excluding credentials XML; `CredentialStore` recovers gracefully from Keystore corruption instead of crash-looping.
-  - **c3:** `FlapboardApiClient` handles malformed URLs/headers and non-JSON 2xx responses without uncaught `IllegalArgumentException`/`SerializationException`; `OutboxSyncWorker` implements atomic Room `QUEUED -> SENDING` claim + startup recovery, batch `PAUSED_AUTH`, `ExistingWorkPolicy.KEEP`, `OutboxEngine.computeBackoffSeconds`, and `withContext(Dispatchers.IO)`.
-  - **c4:** `ForegroundSseClient` and `ThreadScreen` share an app-scoped `OkHttpClient`, persist `<epoch>:<seq>` cursor, handle `resync_required`, back off on clean EOF, cancel blocking calls on coroutine cancellation, respect `repeatOnLifecycle(STARTED)`, and track moved-ticket canonical IDs/aliases.
-  - **c5:** `android/app/build.gradle.kts` enables fatal Android Lint and Kotlin `-Werror`, adds Robolectric + Room-testing + WorkManager-testing + `MockWebServer` + headless Compose UI tests exercising `:app` (deep-link confirmation, SDK 33–35 `TileService`, Keystore recovery, outbox concurrency/401, SSE EOF/resync/cancel), and `.github/workflows/android.yml` runs `:app:lintDebug` alongside tests and APK assembly.
-
-**Primary paths:** `android/`, `.github/workflows/android.yml`.

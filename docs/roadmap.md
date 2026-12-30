@@ -1,10 +1,10 @@
 # Flapboard roadmap
 
-Last reconciled December 29, 2026. Read top to bottom for priority, not delivery dates. A change verified locally is not necessarily available on a running hub.
+Last reconciled December 30, 2026. Read top to bottom for priority, not delivery dates. A change verified locally is not necessarily available on a running hub.
 
 ## Security, correctness and testing hardening
 
-1. [Static-audit remediation and systemic testing hardening](design/audit-remediation-and-testing-hardening.md) (build plan: [audit-remediation-and-testing-hardening-plan.md](design/audit-remediation-and-testing-hardening-plan.md)). Closes 32 verified blockers across auth/policy isolation, canonical store and SQLite index deadlocks/data loss, Hub state machines, Web UI live SSE and XSS sinks, CLI contracts, GitHub sync, CI/release gates, and Android, paired with the 5 Whys systemic testing gates ahead of new feature work.
+1. [Static-audit remediation and systemic testing hardening](design/audit-remediation-and-testing-hardening.md) (build plan: [audit-remediation-and-testing-hardening-plan.md](design/audit-remediation-and-testing-hardening-plan.md)). Closes verified blockers across auth/policy isolation, canonical store and SQLite index deadlocks/data loss, Hub state machines, Web UI live SSE and XSS sinks, CLI contracts, GitHub sync, and CI/release gates, paired with the 5 Whys systemic testing gates ahead of new feature work (`ar-12` dropped after `android/` moved to `wheelhouse` per `FLAPBOARD-65`).
 
 ## GitHub, notifications and maintenance
 
@@ -16,20 +16,16 @@ Last reconciled December 29, 2026. Read top to bottom for priority, not delivery
 
 5. [Human-gated DAG tasks, self-filing, and orchestrator bridge](design/human-gated-dag-and-bridge.md) (seed plan: [human-gated-dag-and-bridge-plan.md](design/human-gated-dag-and-bridge-plan.md)). Settled `DECIDED`: self-filed `decision | approval | action` requests on the owning project's line, atomic response-plus-status transitions, cross-project and project-scoped **Needs You** strips with priority and within-priority ordering, and an orchestrator-agnostic bridge contract keeping external item links strictly in the orchestrator's machine-local store. Ready for plan expansion and build.
 
-## Mobile intake and routing
-
-6. [Mobile voice intake and trust-fed routing — Phase 2 (UnifiedPush wake-only push & router fan-out)](design/mobile-voice-intake-and-routing.md) (seed plan: [mobile-voice-intake-and-routing-plan.md](design/mobile-voice-intake-and-routing-plan.md)). Phase 1 Android companion app (`android/`), offline `Room` + `WorkManager` outbox, foreground SSE follow-up thread, and configurable per-token provenance/trust shipped (`044bb79..edd6771`). Remaining: Phase 2 UnifiedPush wake-only notifications and external router fan-out polish.
-
 ## Outstanding follow-through
 
 These are follow-ups, not instructions to deploy, approve a change or merge a pull request.
 
-7. [Confirm the participant contract with consumers](reference/policy-and-external-lifecycle.md) (proxy identity shipped in [per-token-proxy-scope.md](reference/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract, independent revocation checks, and the outstanding [live host-launcher verification](reference/per-token-proxy-scope.md#live-host-launcher-verification-unmeasured) (`{workspace_name}` expansion and client-sent `X-Actor` precedence on a host launcher before grant cutover; checklist in [per-project-auth-migration.md](reference/per-project-auth-migration.md#per-workspace-identity-through-a-proxy-token)). The original proposal for jail-specific headers is superseded.
+6. [Confirm the participant contract with consumers](reference/policy-and-external-lifecycle.md) (proxy identity shipped in [per-token-proxy-scope.md](reference/per-token-proxy-scope.md)). Follow through on the authority work above with an agreed integration contract, independent revocation checks, and the outstanding [live host-launcher verification](reference/per-token-proxy-scope.md#live-host-launcher-verification-unmeasured) (`{workspace_name}` expansion and client-sent `X-Actor` precedence on a host launcher before grant cutover; checklist in [per-project-auth-migration.md](reference/per-project-auth-migration.md#per-workspace-identity-through-a-proxy-token)). The original proposal for jail-specific headers is superseded.
 
 ## Recently shipped
 
 - **Tracked outbound GitHub PR lifecycle, review, and CI event streaming (`FLAPBOARD-37`)** (`d232636`, `736104b`). `POST /v1/prs/track` auto-registers tracked PRs with the background poller (even on projects without full GitHub sync settings) and streams named CI failure/pass transitions, review updates, and merge/close transitions into `/v1/events` and `flapboard watch --for <project>`.
-- **Mobile voice intake Phase 1 & configurable per-token provenance/trust** ([mobile-voice-intake-and-routing.md](design/mobile-voice-intake-and-routing.md); `08f88ff`, `044bb79`, `183cd86`, `edd6771`). Shipped configurable per-token provenance/trust policy and the Phase 1 native Android companion app in `android/` with offline outbox and follow-up thread.
+- **Configurable per-token provenance/trust (Android app moved to `wheelhouse`)** ([mobile-voice-intake-and-routing.md](design/mobile-voice-intake-and-routing.md); `08f88ff`, `044bb79`, `FLAPBOARD-65`). Hub-side configurable per-token provenance/trust policy remains shipped in `flapboard`. The Phase 1 native Android companion app (`android/`) and `.github/workflows/android.yml` moved out to the standalone `wheelhouse` repo (salvaged from `e402368` as `wheelhouse@1ae6372`).
 - **Web UI visual & semantic parity recovery + live deploy build stamp** (`dce349f..0d84297`). Restored the verbatim `b5846ed^` station shell, single-line animated Solari ticker, 5-column Flow Health + `160×32` sparklines, GitHub PR/Issue Octocat + state + CI badges on `DispatchTable`, mobile 390px topbar/ticket header containment, and all six remaining routes in React with `internal/buildinfo` `/v1/health` + sidebar build stamp and 107/107 Chromium Playwright E2E gates.
 - [Secondary ticket-scoped watchers with un-acked bubble-up to primary](design/secondary-ticket-watch-handoff.md) (`64260b8..2840c74`). Single workspace identity (`project:<repo>/agent`, zero leases): live `flapboard watch --ticket <ID> --grace <dur>` suppresses duplicate wakes on the primary `watch --for <repo>` stream and automatically bubbles un-acked attention back up to the primary stream after the `--once` re-arm grace window.
 - [Actionable lifecycle stages and per-ticket watch subscriptions](design/actionable-lifecycle-and-watch-subscriptions.md) (`254fef6..3f28d2f`). Declared `actionable_for` roles on lifecycle stages so informational transitions stay quiet for filing agents while all comments still wake watchers; unified `flapboard watch --for` with `attention` (`watched_closed`, `--all-events`); added additive per-ticket `watcher_rules` (`--watch-on`/`--unwatch-on`) and `-tags bridge_only` compatibility checks.

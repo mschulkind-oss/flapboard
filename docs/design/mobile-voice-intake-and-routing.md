@@ -1,10 +1,11 @@
 ---
 title: "Mobile voice intake and trust-fed routing via an Android companion app"
-status: accepted
-stage: DECIDED
-updated: 2026-12-26
-summary: "Defines the universal single-operator mobile voice-intake workflow, a phased native Android companion app in android/, durable offline queueing with in-app follow-up chat, an external router contract, configurable trust/provenance policy, and a future UnifiedPush wake-only notification seam. All architecture and toolchain decisions (MVI-D1–MVI-D8) are settled."
-next: "Restart or rebuild the workspace jail to apply MVI-D8, verify Java 17 / Android SDK 35 at runtime, then execute the accepted Phase 1 tasks in mobile-voice-intake-and-routing-plan.md."
+status: superseded
+stage: SUPERSEDED
+planning-actions: none
+updated: 2026-12-30
+summary: "Superseded for mobile UI: the Android companion app moved to the standalone wheelhouse repo (salvaged from e402368 as wheelhouse@1ae6372 per FLAPBOARD-63 / FLAPBOARD-65). Hub-side configurable per-token provenance/trust policy remains shipped in flapboard."
+next: "None in flapboard; mobile UI work continues in wheelhouse."
 depends-on:
   - human-gated-dag-and-bridge.md
   - ../reference/policy-and-external-lifecycle.md
@@ -14,7 +15,7 @@ design-audit:
 
 # Mobile voice intake and trust-fed routing via an Android companion app
 
-**Status:** 2026-12-26. Settled (`MVI-D1`–`MVI-D8`). The initial Phase 1 Android scaffold (`183cd86`) and additive per-token provenance/trust wiring (`044bb79`) are present. `yolo-jail.toml` and `mise.toml` now provision JDK 17 + Android SDK (`MVI-D8`) for the remaining Phase 1 hardening tasks in the [companion plan](mobile-voice-intake-and-routing-plan.md). Existing lanes must restart or rebuild before that tracked provisioning takes effect, and must verify the runtime toolchain before running Gradle.
+**Status:** 2026-12-30. **Superseded for mobile UI.** Per `FLAPBOARD-63` and `FLAPBOARD-65`, `android/` and `.github/workflows/android.yml` were removed from `flapboard` after `wheelhouse` salvaged them from `e402368` (committed in `wheelhouse` as `1ae6372`). Hub-side configurable per-token provenance/trust wiring (`044bb79`) remains shipped in `flapboard`.
 
 > **In short.** A native Android companion app in `android/` captures dictated notes from a locked pocket in seconds, queues them durably offline, posts them as ordinary Flapboard tickets to a configurable intake line (`inbox` by default), supports live in-app follow-up chat on each captured ticket, and leaves routing, fan-out, and execution to an external always-on router agent governed by configurable provenance and trust policy.
 
@@ -141,7 +142,7 @@ Phase 1 is complete when an operator can verify all five behaviors end-to-end:
 
 1. ✅ **OQ-MVI1: Where should Phase 1 Android tasks run `./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug` without JDK 17 or Android SDK 35 in the jail?**
 
-   Before `MVI-D8`, a build lane editing `android/` ([`android/app/build.gradle.kts`](../../android/app/build.gradle.kts) requires Java 17 and `compileSdk = 35`) inherited a jail whose tracked [`yolo-jail.toml`](../../yolo-jail.toml) and [`mise.toml`](../../mise.toml) did not provision Java or the Android SDK. Running the Gradle gate therefore failed without `java` or `ANDROID_HOME`; waiving it would ship uncompiled Kotlin and break [`.github/workflows/android.yml`](../../.github/workflows/android.yml).
+   Before `MVI-D8`, a build lane editing `android/` (`android/app/build.gradle.kts` requires Java 17 and `compileSdk = 35`) inherited a jail whose tracked [`yolo-jail.toml`](../../yolo-jail.toml) and [`mise.toml`](../../mise.toml) did not provision Java or the Android SDK. Running the Gradle gate therefore failed without `java` or `ANDROID_HOME`; waiving it would ship uncompiled Kotlin and break `.github/workflows/android.yml`.
 
    - **A — Provision JDK 17 + Android SDK 35 in the jail.** Mount or install them (with SDK licenses accepted) and rebuild; lanes run Gradle locally.
    - **B — Run Android tasks on an Android-capable runner.** Keep the default jail Go/Node-only and verify Android tasks on a provisioned host or CI runner.
