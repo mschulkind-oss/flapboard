@@ -258,8 +258,10 @@ func isStaleSHAError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if httpStatus(err) == 409 {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "409") ||
-		strings.Contains(msg, "head branch was modified") ||
+	return strings.Contains(msg, "head branch was modified") ||
 		strings.Contains(msg, "head_sha_changed")
 }

@@ -179,7 +179,10 @@ func (g *Governor) before(resource string, conditional bool, now time.Time) erro
 	if q.limit == 0 || !now.Before(q.reset) {
 		return nil // quota unknown, or it has reset since the last response
 	}
-	floor := probeFloor
+	// The paid floor is the share of the limit held back from everyone. A conditional request
+	// may dip lower, but never below that share: with a small limit (Search: 30) the fixed
+	// probeFloor would otherwise exceed the paid floor.
+	floor := min(probeFloor, q.limit/reserveDivisor)
 	if !conditional {
 		floor = q.limit / reserveDivisor
 	}
@@ -199,7 +202,9 @@ func (g *Governor) after(resource string, out []byte, err error, now time.Time) 
 	defer g.mu.Unlock()
 	g.total++
 	g.lastReq = now
-	if err != nil {
+	// A healthy 304 makes gh exit 1 ("exit status 1"); that is not an error worth recording.
+	healthy304 := perr == nil && resp.status == 304
+	if err != nil && !healthy304 {
 		g.lastErr, g.lastErrAt = clipErr(err, 160), now
 	}
 	q := g.quota(resource)

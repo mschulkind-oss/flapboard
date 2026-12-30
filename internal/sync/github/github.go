@@ -45,13 +45,65 @@ type ExecRunner struct{}
 // Run implements Runner. On failure the returned error includes stderr, and stdout is
 // still returned because `gh api -i` prints headers for 304 responses before exiting non-zero.
 func (ExecRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
+	// The timeout applies even when ctx has no deadline, so a hung gh cannot stall a sync
+	// cycle forever. A shorter deadline on ctx still wins.
+	ctx, cancel := context.WithTimeout(ctx, ghCommandTimeout)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, "gh", args...)
+	// Kill only the direct child on timeout, and stop waiting for its pipes shortly after, so
+	// a grandchild holding stdout cannot keep the call alive.
+	cmd.WaitDelay = time.Second
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		return out.Bytes(), fmt.Errorf("gh %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+		return out.Bytes(), newRunError(args, err, strings.TrimSpace(errb.String()), out.Bytes())
 	}
 	return out.Bytes(), nil
+}
+
+// ghCommandTimeout bounds one `gh` invocation. A variable so tests can shorten it.
+var ghCommandTimeout = 2 * time.Minute
+
+// RunError is the error ExecRunner returns when gh fails. Its text is the historical
+// "gh <args>: <err>: <stderr>" form, but callers read the HTTP status from the typed
+// fields (see httpStatus), never by searching the argument text.
+type RunError struct {
+	Args   []string
+	Err    error
+	Stderr string
+	Stdout []byte
+}
+
+func newRunError(args []string, err error, stderr string, stdout []byte) *RunError {
+	return &RunError{Args: args, Err: err, Stderr: stderr, Stdout: stdout}
+}
+
+// Error implements error.
+func (e *RunError) Error() string {
+	return fmt.Sprintf("gh %s: %v: %s", strings.Join(e.Args, " "), e.Err, e.Stderr)
+}
+
+// Unwrap exposes the underlying exec error.
+func (e *RunError) Unwrap() error { return e.Err }
+
+var ghStderrStatusRe = regexp.MustCompile(`\(HTTP (\d{3})\)`)
+
+// httpStatus returns the HTTP status a failed gh call reported, or 0 when it reported none.
+// The status comes from the response headers gh printed (`gh api -i` writes them to stdout,
+// even for 304) or from gh's own "(HTTP nnn)" stderr line. Argument text is never consulted.
+func httpStatus(err error) int {
+	var re *RunError
+	if !errors.As(err, &re) {
+		return 0
+	}
+	if resp, perr := parseResponse(re.Stdout); perr == nil && resp.status > 0 {
+		return resp.status
+	}
+	if m := ghStderrStatusRe.FindStringSubmatch(re.Stderr); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	return 0
 }
 
 // Syncer polls GitHub for opted-in projects.
@@ -614,8 +666,9 @@ func (s *Syncer) syncPRSearch(ctx context.Context) error {
 			continue
 		}
 		path := "search/issues?q=" + url.QueryEscape(sr.query) + "&per_page=100&sort=updated&order=desc"
-		// Search API queries do not support ETag conditional requests reliably across pages.
-		_, err = s.pages(ctx, st, path, false, func(body []byte) error {
+		// Page 1 is conditional: the query sorts newest-updated first, so an unchanged page 1
+		// (304, free) proves no result changed. Each repeat cycle then costs no quota.
+		_, err = s.pages(ctx, st, path, true, func(body []byte) error {
 			var page struct {
 				Items []ghSearchItem `json:"items"`
 			}
@@ -1042,11 +1095,17 @@ func (s *Syncer) syncPulls(ctx context.Context, p model.Project, repo string, st
 	}
 	if !notModified {
 		st.openPRs = seen
-		return true, nil
+		// Closed PRs leave the tracking map; the walk above has seen every open one.
+		for n := range st.prSeen {
+			if _, open := seen[n]; !open {
+				delete(st.prSeen, n)
+			}
+		}
 	}
-	// 304: the listing is unchanged, but CI is not part of it. Re-check open PRs on a
-	// throttle: soon while CI is running, rarely once it has settled. Conditional requests
-	// make an unchanged re-check free.
+	// Whether the listing changed or not, CI is not part of it. Re-check every open PR on a
+	// throttle: soon while CI is running, rarely once it has settled. PRs just upserted above
+	// carry a fresh checkedAt, so they are skipped here. Conditional requests make an
+	// unchanged re-check free.
 	var errs []error
 	now := s.now()
 	for n, it := range st.openPRs {
@@ -1067,8 +1126,47 @@ func (s *Syncer) syncPulls(ctx context.Context, p model.Project, repo string, st
 		}
 		tr.ci, tr.checkedAt = ci, now
 	}
-	return false, errors.Join(errs...)
+	st.evictStaleCache()
+	return !notModified, errors.Join(errs...)
 }
+
+// evictStaleCache drops per-PR and per-SHA cache entries (etags and bodies) that no open PR
+// refers to any more. Only endpoints keyed by "/pulls/<n>/" or "/commits/<sha>/" are
+// considered; other keys (listings with watermarks, search) are kept.
+func (st *projectState) evictStaleCache() {
+	livePR := map[string]bool{}
+	liveSHA := map[string]bool{}
+	for n, it := range st.openPRs {
+		livePR[strconv.Itoa(n)] = true
+		if it.Head.SHA != "" {
+			liveSHA[it.Head.SHA] = true
+		}
+	}
+	stale := func(key string) bool {
+		if m := pullKeyRe.FindStringSubmatch(key); m != nil {
+			return !livePR[m[1]]
+		}
+		if m := commitKeyRe.FindStringSubmatch(key); m != nil {
+			return !liveSHA[m[1]]
+		}
+		return false
+	}
+	for k := range st.etags {
+		if stale(k) {
+			delete(st.etags, k)
+		}
+	}
+	for k := range st.bodies {
+		if stale(k) {
+			delete(st.bodies, k)
+		}
+	}
+}
+
+var (
+	pullKeyRe   = regexp.MustCompile(`/pulls/(\d+)(?:[/?]|$)`)
+	commitKeyRe = regexp.MustCompile(`/commits/([^/?]+)(?:[/?]|$)`)
+)
 
 func pullStatus(it ghPull) string {
 	switch {
@@ -1163,7 +1261,7 @@ func (s *Syncer) upsertPullFull(ctx context.Context, p model.Project, repo strin
 		return "", err
 	}
 	if in.Status == "" && reviewBodies {
-		if err := s.syncPullReviewBodies(ctx, repo, it.Number); err != nil {
+		if err := s.syncPullReviewBodies(ctx, repo, it.Number, st); err != nil {
 			s.logf("%s#%d review bodies: %v", repo, it.Number, err)
 		}
 	}
@@ -1211,14 +1309,6 @@ func (s *Syncer) getJSON(ctx context.Context, path string, v any) error {
 	return json.Unmarshal(resp.body, v)
 }
 
-// getJSONCond is getJSON with conditional requests: once a path has answered 200, later
-// calls send If-None-Match and a 304 reuses the cached body at no quota cost. With a nil
-// st it is a plain getJSON.
-func (s *Syncer) getJSONCond(ctx context.Context, st *projectState, path string, v any) error {
-	_, err := s.getJSONCondStatus(ctx, st, path, v)
-	return err
-}
-
 func (s *Syncer) getJSONCondStatus(ctx context.Context, st *projectState, path string, v any) (bool, error) {
 	if st == nil {
 		return false, s.getJSON(ctx, path, v)
@@ -1259,20 +1349,117 @@ func (s *Syncer) getJSONCondStatus(ctx context.Context, st *projectState, path s
 	return false, nil
 }
 
+// cachedPage is one page of a paginated listing as last fetched: its own ETag, whether a
+// further page followed it, and its body. Each page is revalidated on its own, so a 304 on
+// page 1 never hides a change on a later page.
+type cachedPage struct {
+	ETag string          `json:"etag,omitempty"`
+	Next bool            `json:"next"`
+	Body json.RawMessage `json:"body"`
+}
+
+// pagesCached walks every page of path and hands each page body to handle. Pages are cached
+// under key in st.bodies together with their ETags: on a repeat cycle each page is requested
+// with If-None-Match, a 304 replays that page's cached body at no quota cost, and a 200
+// replaces it. Because every page is revalidated independently, a change on page 2+ is seen
+// even when page 1 is unchanged. With a nil st it is a plain uncached walk.
+func (s *Syncer) pagesCached(ctx context.Context, st *projectState, key, path string, handle func([]byte) error) error {
+	if st == nil {
+		_, err := s.pagesWithETags(ctx, map[string]string{}, path, false, handle)
+		return err
+	}
+	if st.bodies == nil {
+		st.bodies = map[string][]byte{}
+	}
+	var prev []cachedPage
+	if raw, ok := st.bodies[key]; ok {
+		if err := json.Unmarshal(raw, &prev); err != nil {
+			prev = nil // a corrupt cache entry is refetched
+		}
+	}
+	var next []cachedPage
+	for page := 1; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var cached *cachedPage
+		if page <= len(prev) {
+			cached = &prev[page-1]
+		}
+		args := []string{"api", "-i", "--method", "GET"}
+		p := path
+		if page > 1 {
+			p = fmt.Sprintf("%s&page=%d", path, page)
+		}
+		if cached != nil && cached.ETag != "" {
+			args = append(args, "-H", "If-None-Match: "+cached.ETag)
+		}
+		args = append(args, p)
+		out, err := s.run(ctx, args...)
+		resp, perr := parseResponseAt(out, s.now())
+		if cached != nil && ((perr == nil && resp.status == 304) || (err != nil && perr != nil && httpStatus(err) == 304)) {
+			next = append(next, *cached)
+			if err := handle(cached.Body); err != nil {
+				return err
+			}
+			if !cached.Next {
+				break
+			}
+			continue
+		}
+		if perr == nil && resp.isRateLimited() {
+			return &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.limitDelay(s.now())), reason: limitReason(resp)}
+		}
+		if err != nil {
+			return err // keep the cached pages; retry next tick
+		}
+		if perr != nil {
+			return perr
+		}
+		if resp.status < 200 || resp.status > 299 {
+			return fmt.Errorf("GET %s: HTTP %d", p, resp.status)
+		}
+		next = append(next, cachedPage{ETag: resp.etag, Next: resp.hasNext, Body: resp.body})
+		if err := handle(resp.body); err != nil {
+			return err
+		}
+		if !resp.hasNext {
+			break
+		}
+	}
+	raw, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	st.bodies[key] = raw
+	return nil
+}
+
+// ghCheckRun is one entry of the check-runs listing.
+type ghCheckRun struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}
+
 // ciStatus combines check runs and legacy commit statuses into one of
 // failure | pending | success | none.
 //
 // It also returns the per-check baseline (keys "check_run:<name>" and "status:<context>",
 // values success | failure | pending) that transition events compare between samples.
 func (s *Syncer) ciStatus(ctx context.Context, repo, sha string, st *projectState) (string, map[string]string, error) {
-	var runs struct {
-		CheckRuns []struct {
-			Name       string `json:"name"`
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-		} `json:"check_runs"`
-	}
-	if err := s.getJSONCond(ctx, st, fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", repo, sha), &runs); err != nil {
+	// Every page is walked: a failing check on page 2+ must still turn the PR red.
+	var checkRuns []ghCheckRun
+	if err := s.pagesCached(ctx, st, fmt.Sprintf("checks:repos/%s/commits/%s", repo, sha), fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=100", repo, sha), func(body []byte) error {
+		var page struct {
+			CheckRuns []ghCheckRun `json:"check_runs"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return fmt.Errorf("decode check runs: %w", err)
+		}
+		checkRuns = append(checkRuns, page.CheckRuns...)
+		return nil
+	}); err != nil {
 		return "", nil, err
 	}
 	var status struct {
@@ -1283,12 +1470,33 @@ func (s *Syncer) ciStatus(ctx context.Context, repo, sha string, st *projectStat
 			State   string `json:"state"`
 		} `json:"statuses"`
 	}
-	if err := s.getJSONCond(ctx, st, fmt.Sprintf("repos/%s/commits/%s/status", repo, sha), &status); err != nil {
+	// The combined state covers every context, so it is taken from page 1; the statuses of
+	// later pages are appended.
+	first := true
+	if err := s.pagesCached(ctx, st, fmt.Sprintf("status:repos/%s/commits/%s", repo, sha), fmt.Sprintf("repos/%s/commits/%s/status?per_page=100", repo, sha), func(body []byte) error {
+		var page struct {
+			State      string `json:"state"`
+			TotalCount int    `json:"total_count"`
+			Statuses   []struct {
+				Context string `json:"context"`
+				State   string `json:"state"`
+			} `json:"statuses"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return fmt.Errorf("decode commit status: %w", err)
+		}
+		if first {
+			status.State, status.TotalCount = page.State, page.TotalCount
+			first = false
+		}
+		status.Statuses = append(status.Statuses, page.Statuses...)
+		return nil
+	}); err != nil {
 		return "", nil, err
 	}
 	checks := map[string]string{}
 	failed, pending, passed := false, false, false
-	for _, r := range runs.CheckRuns {
+	for _, r := range checkRuns {
 		state := "failure"
 		switch {
 		case r.Status != "completed":
@@ -1353,12 +1561,24 @@ func (s *Syncer) ciStatus(ctx context.Context, repo, sha string, st *projectStat
 // It also returns the pr_reviews baseline: "github:<login>" to "<STATE>@<review id>" for each
 // reviewer whose latest decisive review is in effect.
 func (s *Syncer) reviewDecision(ctx context.Context, repo string, number int, st *projectState) (string, map[string]string, error) {
+	// Every page is walked: a changes-requested review on page 2+ must still count.
 	var reviews []struct {
 		ID    int64  `json:"id"`
 		State string `json:"state"`
 		User  ghUser `json:"user"`
 	}
-	if err := s.getJSONCond(ctx, st, fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", repo, number), &reviews); err != nil {
+	if err := s.pagesCached(ctx, st, fmt.Sprintf("reviews:repos/%s/pulls/%d", repo, number), fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", repo, number), func(body []byte) error {
+		var page []struct {
+			ID    int64  `json:"id"`
+			State string `json:"state"`
+			User  ghUser `json:"user"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return fmt.Errorf("decode reviews: %w", err)
+		}
+		reviews = append(reviews, page...)
+		return nil
+	}); err != nil {
 		return "", nil, err
 	}
 	latest := map[string]string{}
@@ -1607,13 +1827,22 @@ func (s *Syncer) syncTrackedPRReviewComments(ctx context.Context, repo string, n
 	return nil
 }
 
-func (s *Syncer) syncPullReviewBodies(ctx context.Context, repo string, number int) error {
+func (s *Syncer) syncPullReviewBodies(ctx context.Context, repo string, number int, st *projectState) error {
 	t, err := s.Hub.Index().FindTicketByExternalRef(Adapter, fmt.Sprintf("%s#%d", repo, number))
 	if err != nil {
 		return nil
 	}
 	path := fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", repo, number)
-	_, err = s.pagesWithETags(ctx, map[string]string{}, path, false, func(body []byte) error {
+	// Conditional: an unchanged review listing answers 304, so nothing already imported is
+	// fetched again. Its ETag lives in the project's etags, advanced only after every page.
+	etags := map[string]string{}
+	if st != nil {
+		if st.etags == nil {
+			st.etags = map[string]string{}
+		}
+		etags = st.etags
+	}
+	_, err = s.pagesWithETags(ctx, etags, path, true, func(body []byte) error {
 		var reviews []ghPullReview
 		if err := json.Unmarshal(body, &reviews); err != nil {
 			return fmt.Errorf("decode pr reviews: %w", err)
@@ -1656,6 +1885,12 @@ func (s *Syncer) pagesWithETags(ctx context.Context, etags map[string]string, pa
 	if i := strings.Index(path, "&since="); i >= 0 {
 		etagKey = path[:i] // the watermark moves; the endpoint identity does not
 	}
+	return s.pagesWithETagKey(ctx, etags, etagKey, path, conditional, handle)
+}
+
+// pagesWithETagKey is pagesWithETags with an explicit cache key, for callers that cache a
+// different view of the same endpoint than pagesWithETags does.
+func (s *Syncer) pagesWithETagKey(ctx context.Context, etags map[string]string, etagKey, path string, conditional bool, handle func([]byte) error) (bool, error) {
 	page := 1
 	pending := ""
 	for {
@@ -1679,7 +1914,7 @@ func (s *Syncer) pagesWithETags(ctx context.Context, etags map[string]string, pa
 			return false, &rateLimitError{status: resp.status, retryAfter: capRateLimitBackoff(resp.limitDelay(s.now())), reason: limitReason(resp)}
 		}
 		if err != nil {
-			if perr != nil && strings.Contains(err.Error(), "304") {
+			if perr != nil && httpStatus(err) == 304 {
 				return page == 1, nil
 			}
 			return false, err // keep the cached ETag; retry next tick
