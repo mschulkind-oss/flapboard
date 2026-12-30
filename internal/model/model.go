@@ -229,10 +229,13 @@ func (c *ProjectDocsConfig) EffectiveVisibilityForPath(relPath string) (string, 
 	if c == nil {
 		return VisibilityPrivate, nil
 	}
-	clean := path.Clean(strings.TrimSpace(relPath))
+	clean, ok := normalizeDocRelPath(relPath)
+	if !ok {
+		return VisibilityPrivate, nil
+	}
 	for _, r := range c.Rules {
-		pat := strings.TrimSpace(r.Pattern)
-		if pat == "" {
+		pat, ok := normalizeDocRelPath(r.Pattern)
+		if !ok {
 			continue
 		}
 		if pat == clean {
@@ -243,6 +246,20 @@ func (c *ProjectDocsConfig) EffectiveVisibilityForPath(relPath string) (string, 
 		}
 	}
 	return c.EffectiveDefaultVisibility(), nil
+}
+
+// normalizeDocRelPath cleans a repo-relative doc path or rule pattern. It rejects empty input
+// and any leading "/", "./", or a backslash, so such inputs never match a rule.
+func normalizeDocRelPath(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, `\`) {
+		return "", false
+	}
+	clean := path.Clean(s)
+	if clean == "." {
+		return "", false
+	}
+	return clean, true
 }
 
 // ProjectSyncConfig holds opt-in external tracker sync settings for a project.
@@ -274,7 +291,6 @@ func NormalizeGitHubRepo(raw string) string {
 	if s == "" {
 		return ""
 	}
-	s = strings.TrimSuffix(s, ".git")
 	for _, prefix := range []string{
 		"https://github.com/",
 		"http://github.com/",
@@ -288,6 +304,12 @@ func NormalizeGitHubRepo(raw string) string {
 		}
 	}
 	s = strings.Trim(s, "/")
+	if len(s) >= len(".git") && strings.EqualFold(s[len(s)-len(".git"):], ".git") {
+		s = strings.TrimRight(s[:len(s)-len(".git")], "/")
+	}
+	if strings.Contains(s, "..") {
+		return ""
+	}
 	s = strings.ToLower(s)
 	if !githubRepoRe.MatchString(s) {
 		return ""
@@ -1160,18 +1182,49 @@ func BuildCommentTree(comments []Comment) []*CommentNode {
 	ordered := make([]*CommentNode, 0, len(sorted))
 	for _, c := range sorted {
 		n := &CommentNode{Comment: c}
-		nodes[c.ID] = n
+		nodes[NormalizeCommentID(c.ID)] = n
 		ordered = append(ordered, n)
+	}
+
+	// Resolve each comment's effective parent (case-normalized, known, not itself). Walking up
+	// from every comment and cutting the edge that closes a loop guarantees the forest is acyclic,
+	// so a malformed ParentID cycle cannot drop comments or recurse without bound.
+	effParent := make(map[string]string, len(ordered))
+	for _, n := range ordered {
+		id := NormalizeCommentID(n.Comment.ID)
+		pid := NormalizeCommentID(n.Comment.ParentID)
+		if pid == "" || pid == id {
+			continue
+		}
+		if _, ok := nodes[pid]; ok {
+			effParent[id] = pid
+		}
+	}
+	for _, n := range ordered {
+		start := NormalizeCommentID(n.Comment.ID)
+		seen := map[string]bool{}
+		for cur := start; ; {
+			if seen[cur] {
+				break
+			}
+			seen[cur] = true
+			next, ok := effParent[cur]
+			if !ok {
+				break
+			}
+			if next == start {
+				delete(effParent, cur)
+				break
+			}
+			cur = next
+		}
 	}
 
 	var roots []*CommentNode
 	for _, n := range ordered {
-		pid := n.Comment.ParentID
-		if pid != "" && pid != n.Comment.ID {
-			if parent, ok := nodes[pid]; ok {
-				parent.Children = append(parent.Children, n)
-				continue
-			}
+		if pid, ok := effParent[NormalizeCommentID(n.Comment.ID)]; ok {
+			nodes[pid].Children = append(nodes[pid].Children, n)
+			continue
 		}
 		roots = append(roots, n)
 	}

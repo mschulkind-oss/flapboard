@@ -82,6 +82,9 @@ type Principal struct {
 	Proxy bool `json:"proxy,omitempty"`
 	// Bindings are approved (project, role) pairs; each pair is evaluated independently.
 	Bindings []model.ProjectBinding `json:"bindings,omitempty"`
+	// BindingEnforced is sticky: set when the token declared bindings, so narrowing or
+	// invalidating Bindings can never turn a binding-scoped principal into an unbound one.
+	BindingEnforced bool `json:"-"`
 	// DefectVerifier and ExternalIdentities come from the token entry and gate defect verification.
 	DefectVerifier     bool     `json:"defect_verifier,omitempty"`
 	ExternalIdentities []string `json:"external_identities,omitempty"`
@@ -169,40 +172,47 @@ func principalFromToken(tok config.ResolvedToken, trustedScopeProject string) Pr
 
 	kind := strings.ToLower(strings.TrimSpace(tok.Kind))
 	jail := strings.TrimSpace(tok.Jail)
+	// A jail name routes unkinded and project-kinded tokens to the jail principal; poller and
+	// bridge tokens keep their own kind.
+	if jail != "" && (kind == "" || kind == string(PrincipalProject) || kind == config.TokenKindProxy || kind == string(PrincipalJail)) {
+		kind = string(PrincipalJail)
+	}
 
-	if kind == string(PrincipalPoller) {
+	// Exhaustive over the closed token-kind enum; unknown kinds fail closed to anonymous.
+	switch kind {
+	case string(PrincipalPoller):
 		id := "poller:" + name
 		if name == "" {
 			id = "poller:default"
 		}
 		return Principal{
-			ID:           id,
-			Kind:         PrincipalPoller,
-			Projects:     bound,
-			ScopeProject: scopeProj,
-			TokenName:    name,
-			IsHuman:      false,
-			Bindings:     bindings,
+			ID:              id,
+			Kind:            PrincipalPoller,
+			Projects:        bound,
+			ScopeProject:    scopeProj,
+			TokenName:       name,
+			IsHuman:         false,
+			Bindings:        bindings,
+			BindingEnforced: len(tok.Bindings) > 0,
 		}
-	}
 
-	if kind == string(PrincipalBridge) {
+	case string(PrincipalBridge):
 		id := "bridge:" + name
 		if name == "" {
 			id = "bridge:default"
 		}
 		return Principal{
-			ID:           id,
-			Kind:         PrincipalBridge,
-			Projects:     bound,
-			ScopeProject: scopeProj,
-			TokenName:    name,
-			IsHuman:      false,
-			Bindings:     bindings,
+			ID:              id,
+			Kind:            PrincipalBridge,
+			Projects:        bound,
+			ScopeProject:    scopeProj,
+			TokenName:       name,
+			IsHuman:         false,
+			Bindings:        bindings,
+			BindingEnforced: len(tok.Bindings) > 0,
 		}
-	}
 
-	if jail != "" || kind == string(PrincipalJail) {
+	case string(PrincipalJail):
 		if jail == "" {
 			jail = name
 		}
@@ -210,55 +220,59 @@ func principalFromToken(tok config.ResolvedToken, trustedScopeProject string) Pr
 			jail = "default"
 		}
 		return Principal{
-			ID:           "jail:" + jail,
-			Kind:         PrincipalJail,
-			Projects:     bound,
-			ScopeProject: scopeProj,
-			Jail:         jail,
-			TokenName:    name,
-			IsHuman:      false,
-			Bindings:     bindings,
+			ID:              "jail:" + jail,
+			Kind:            PrincipalJail,
+			Projects:        bound,
+			ScopeProject:    scopeProj,
+			Jail:            jail,
+			TokenName:       name,
+			IsHuman:         false,
+			Bindings:        bindings,
+			BindingEnforced: len(tok.Bindings) > 0,
 		}
-	}
 
-	if len(tok.Bindings) > 0 {
+	case "", string(PrincipalProject), config.TokenKindProxy:
+		if len(tok.Bindings) > 0 {
+			return Principal{
+				ID:              "participant:" + name,
+				Kind:            PrincipalParticipant,
+				Projects:        bound,
+				ScopeProject:    scopeProj,
+				TokenName:       name,
+				IsHuman:         false,
+				Bindings:        bindings,
+				BindingEnforced: true,
+			}
+		}
+
+		if len(bound) > 0 {
+			primary := bound[0]
+			if scopeProj != "" {
+				primary = scopeProj
+			}
+			return Principal{
+				ID:           "project:" + primary,
+				Kind:         PrincipalProject,
+				Projects:     bound,
+				ScopeProject: scopeProj,
+				TokenName:    name,
+				IsHuman:      false,
+			}
+		}
+
+		id := "hub:" + name
+		if name == "" {
+			id = "hub:default"
+		}
 		return Principal{
-			ID:           "participant:" + name,
-			Kind:         PrincipalParticipant,
-			Projects:     bound,
-			ScopeProject: scopeProj,
-			TokenName:    name,
-			IsHuman:      false,
-			Bindings:     bindings,
-		}
-	}
-
-	if len(bound) > 0 {
-		primary := bound[0]
-		if scopeProj != "" {
-			primary = scopeProj
-		}
-		return Principal{
-			ID:           "project:" + primary,
-			Kind:         PrincipalProject,
-			Projects:     bound,
+			ID:           id,
+			Kind:         PrincipalHub,
 			ScopeProject: scopeProj,
 			TokenName:    name,
 			IsHuman:      false,
 		}
 	}
-
-	id := "hub:" + name
-	if name == "" {
-		id = "hub:default"
-	}
-	return Principal{
-		ID:           id,
-		Kind:         PrincipalHub,
-		ScopeProject: scopeProj,
-		TokenName:    name,
-		IsHuman:      false,
-	}
+	return AnonymousPrincipal()
 }
 
 // trustChangeMatch decides the built-in trust:change gate. Poller, bridge, and consumer principals
@@ -304,6 +318,13 @@ func trustChangeMatch(p Principal, res Resource) RuleMatch {
 // accepted; a bound token needs an approved maintainer pair on the target project.
 func trustChangeBindingOK(p Principal, res Resource) bool {
 	if !isBindingPrincipal(p) {
+		// A non-binding project-scoped token may act only on its scope and bound projects.
+		if p.ScopeProject != "" && p.ScopeProject != res.Project {
+			return false
+		}
+		if len(p.Projects) > 0 && !slices.Contains(p.Projects, res.Project) {
+			return false
+		}
 		return true
 	}
 	for _, b := range p.Bindings {
@@ -790,7 +811,7 @@ func roleAllowsAction(role, action string) bool {
 
 // isBindingPrincipal reports whether p is authorized only through approved (project, role) pairs.
 func isBindingPrincipal(p Principal) bool {
-	return p.Kind == PrincipalParticipant || len(p.Bindings) > 0
+	return p.Kind == PrincipalParticipant || len(p.Bindings) > 0 || p.BindingEnforced
 }
 
 // narrowBindingsToScope returns a copy of bindings limited to scope when scope is set.
@@ -890,6 +911,14 @@ func bindingSelectorMatch(sel string, p Principal, targetProject string) (string
 }
 
 func (e *Engine) evalBuiltin(p Principal, action string, res Resource, filingRuleMatched, policyRuleMatched bool) (RuleMatch, bool) {
+	if (p.Kind == PrincipalConsumer || p.Kind == PrincipalBridge) && isWriteAction(action) {
+		return RuleMatch{
+			ID:     "default:" + string(p.Kind) + "-no-write",
+			Origin: "default",
+			Effect: EffectDeny,
+			Reason: fmt.Sprintf("%s principals may not %s", p.Kind, action),
+		}, true
+	}
 	switch action {
 	case ActionTicketFile:
 		if filingRuleMatched {
@@ -1286,17 +1315,39 @@ func isHubLevelPrincipal(p Principal) bool {
 		p.ScopeProject == "" && len(p.Projects) == 0
 }
 
+// isWriteAction reports whether action mutates tickets, gates, policy, or trust state.
+// bridge:sync is excluded: it is the bridge's own sanctioned write path.
+func isWriteAction(action string) bool {
+	switch action {
+	case ActionTicketFile, ActionTicketUpdate, ActionTicketMove, ActionTicketComment, ActionTicketSubscribe,
+		ActionRoadmapSync, ActionDocSync, ActionPolicyPropose, ActionPolicyApprove,
+		ActionGitHubEnable, ActionGitHubUpstream, ActionTrustChange:
+		return true
+	}
+	return strings.HasPrefix(action, "gate:")
+}
+
 // IsOwnerPrincipal reports whether p owns slug: a hub-level principal, a principal
 // whose scope or project list covers slug (ScopeProject takes precedence), or a
 // maintainer binding on slug whose scope is empty or equal to slug.
 func IsOwnerPrincipal(p Principal, slug string) bool {
-	if isHubLevelPrincipal(p) || principalOwnsProject(p, slug) {
+	// Consumers and bridges never own a project, whatever their scope.
+	if p.Kind == PrincipalConsumer || p.Kind == PrincipalBridge {
+		return false
+	}
+	// Binding principals (participants, viewers, reporters, and any token whose bindings were
+	// enforced, even if narrowed or invalidated to empty) own only through a maintainer pair.
+	// This check precedes the hub-level grant so sticky enforcement cannot be bypassed.
+	if isBindingPrincipal(p) {
+		return slices.Contains(p.Bindings, model.ProjectBinding{Project: slug, Role: model.RoleMaintainer})
+	}
+	if isHubLevelPrincipal(p) {
 		return true
 	}
 	if p.ScopeProject != "" && p.ScopeProject != slug {
 		return false
 	}
-	return slices.Contains(p.Bindings, model.ProjectBinding{Project: slug, Role: model.RoleMaintainer})
+	return principalOwnsProject(p, slug)
 }
 
 // PrincipalMatchesSelectors reports whether p matches any of selectors for project.
@@ -1387,7 +1438,9 @@ func isExternalUntrusted(res Resource) bool {
 	if res.Trust == "untrusted" {
 		return true
 	}
-	return strings.HasPrefix(res.Provenance, "github:")
+	prov := strings.ToLower(strings.TrimSpace(res.Provenance))
+	return prov == "github" || strings.HasPrefix(prov, "github:") ||
+		prov == "email" || strings.HasPrefix(prov, "email:")
 }
 
 // TrustedAuthorMatch reports whether author is listed in trusted_authors for the project
@@ -1787,8 +1840,19 @@ func bindingSelectorVisible(sel string, p Principal, targetOK func(string) bool)
 }
 
 func projectVisibleToPrincipal(slug string, p Principal) bool {
-	if p.Kind == PrincipalHuman || p.Kind == PrincipalHub || len(p.Projects) == 0 {
+	// A trusted scope confines every principal, human included.
+	if p.ScopeProject != "" {
+		return p.ScopeProject == slug
+	}
+	if p.Kind == PrincipalHuman {
 		return true
+	}
+	if p.Kind == PrincipalHub {
+		return true
+	}
+	if len(p.Projects) == 0 {
+		// Unscoped principals with hub reach see every project; others see none.
+		return isHubLevelPrincipal(p) || (p.Kind == PrincipalConsumer)
 	}
 	return slices.Contains(p.Projects, slug)
 }
@@ -1964,6 +2028,15 @@ func principalSelectorMatchesWithBoundaries(sel string, p Principal, srcBounds [
 	}
 	if s == string(p.Kind)+":*" || s == string(p.Kind) {
 		return true
+	}
+	if p.Proxy {
+		// A kind: proxy caller matches its bare workspace slug, the proxy kind, and any boundary.
+		if s == "proxy" || s == "boundary:*" {
+			return true
+		}
+		if caller := strings.TrimPrefix(strings.ToLower(p.ID), "project:"); caller != "" && s == caller {
+			return true
+		}
 	}
 	// Support matching project slug directly (e.g. "flapboard" or "project:flapboard")
 	// for filing rules' From field.

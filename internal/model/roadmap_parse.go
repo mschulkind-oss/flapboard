@@ -11,7 +11,7 @@ import (
 
 var (
 	roadmapStatusRe    = regexp.MustCompile(`\[((?:status|priority|milestone)\s*:[^\]]*)\]`)
-	roadmapTicketRe    = regexp.MustCompile(`\b([A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)*-[0-9]+)\b`)
+	roadmapTicketRe    = regexp.MustCompile(`\b((?:[0-9]+[A-Z]|[A-Z])[A-Z0-9]*(?:-(?:[0-9]+[A-Z]|[A-Z])[A-Z0-9]*)*-[0-9]+)\b`)
 	roadmapCheckboxRe  = regexp.MustCompile(`^\[([ xX])\]\s+`)
 	roadmapLocalLinkRe = regexp.MustCompile(`^\[([^\]]+)\]\(([^)\s]+)\)`)
 	roadmapBoldRe      = regexp.MustCompile(`^\*\*([^*]+)\*\*`)

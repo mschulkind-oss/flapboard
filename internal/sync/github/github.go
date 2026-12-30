@@ -2204,8 +2204,13 @@ func NormalizeGitHubRepo(raw string) string {
 		return ""
 	}
 	s = strings.TrimRight(s, "/")
-	s = strings.TrimSuffix(s, ".git")
+	if len(s) >= len(".git") && strings.EqualFold(s[len(s)-len(".git"):], ".git") {
+		s = s[:len(s)-len(".git")]
+	}
 	s = strings.TrimRight(s, "/")
+	if strings.Contains(s, "..") {
+		return ""
+	}
 	if !repoRe.MatchString(s) {
 		return ""
 	}

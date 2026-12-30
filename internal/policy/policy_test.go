@@ -61,10 +61,11 @@ func TestPrincipalDerivationNeverTrustsTokenNameAsHuman(t *testing.T) {
 			wantHuman: false,
 		},
 		{
-			name:      "token named human is still non-human hub principal",
+			// "human" is outside the closed token-kind enum, so it fails closed to anonymous.
+			name:      "unknown token kind named human fails closed to anonymous",
 			tok:       config.ResolvedToken{Name: "human:cookie", Kind: "human"},
-			wantID:    "hub:human:cookie",
-			wantKind:  PrincipalHub,
+			wantID:    "anonymous",
+			wantKind:  PrincipalAnonymous,
 			wantHuman: false,
 		},
 	}
