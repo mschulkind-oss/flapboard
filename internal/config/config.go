@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -283,7 +285,7 @@ func (c GitHubOrgConfig) EffectivePollInterval() (time.Duration, error) {
 
 // EffectiveFallbackProject returns the fallback project slug for unadopted repos (default "inbox").
 func (c GitHubOrgConfig) EffectiveFallbackProject() string {
-	if p := strings.TrimSpace(c.FallbackProject); p != "" {
+	if p := strings.ToLower(strings.TrimSpace(c.FallbackProject)); p != "" {
 		return p
 	}
 	return model.InboxProject
@@ -291,10 +293,19 @@ func (c GitHubOrgConfig) EffectiveFallbackProject() string {
 
 // Validate checks that the org sync entry has a valid org name, positive intervals,
 // and at least one enabled entity type (issues or pull_requests).
-func (c GitHubOrgConfig) Validate() error {
+//
+// Validate normalizes FallbackProject (trimmed, lowercased) in place once it validates, so the
+// stored value matches what EffectiveFallbackProject routes to; hence the pointer receiver.
+func (c *GitHubOrgConfig) Validate() error {
 	org := strings.TrimSpace(c.Org)
 	if !githubOrgNameRe.MatchString(org) {
 		return fmt.Errorf("invalid org %q", c.Org)
+	}
+	if fb := strings.ToLower(strings.TrimSpace(c.FallbackProject)); fb != "" {
+		if err := model.ValidateProjectSlug(fb); err != nil {
+			return fmt.Errorf("org %q: fallback_project: %w", org, err)
+		}
+		c.FallbackProject = fb
 	}
 	if _, err := c.EffectiveDiscoveryInterval(); err != nil {
 		return err
@@ -550,6 +561,17 @@ type TokenEntry struct {
 // workspace identity in X-Caller-Project; see docs/reference/per-token-proxy-scope.md.
 const TokenKindProxy = "proxy"
 
+// ValidTokenKind reports whether kind belongs to the closed token-kind enum: "" (unscoped
+// operator token), "project", "jail", "poller", "bridge", or "proxy" (case-insensitive).
+// Any other value is a typo that must fail closed instead of becoming an unscoped bearer token.
+func ValidTokenKind(kind string) bool {
+	switch strings.ToLower(kind) {
+	case "", "project", "jail", "poller", "bridge", TokenKindProxy:
+		return true
+	}
+	return false
+}
+
 // IsProxyKind reports whether a token kind is TokenKindProxy.
 func IsProxyKind(kind string) bool {
 	return strings.EqualFold(strings.TrimSpace(kind), TokenKindProxy)
@@ -652,6 +674,9 @@ func (c *Config) ValidateTokens() error {
 		return nil
 	}
 	for _, e := range c.Tokens {
+		if !ValidTokenKind(e.Kind) {
+			return fmt.Errorf("token %q: unknown kind %q (valid: \"\", project, jail, poller, bridge, proxy)", e.Name, e.Kind)
+		}
 		if _, err := NormalizeExternalIdentities(e.ExternalIdentities); err != nil {
 			return fmt.Errorf("token %q: %w", e.Name, err)
 		}
@@ -801,13 +826,31 @@ func EnsureHumanToken(path string) (string, error) {
 		_ = tmp.Close()
 		return "", fmt.Errorf("write temp human token: %w", err)
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("fsync temp human token: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return "", fmt.Errorf("close temp human token: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return "", fmt.Errorf("rename human token %s: %w", path, err)
+	// os.Link publishes the token only if path is still absent, so a concurrent creator
+	// is never overwritten (rename would silently replace it: a TOCTOU window).
+	if err := os.Link(tmpName, path); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			raw, rerr := os.ReadFile(path)
+			if rerr == nil {
+				if existing := strings.TrimSpace(string(raw)); existing != "" {
+					return existing, nil
+				}
+			}
+			return "", fmt.Errorf("human token %s was created concurrently but is unreadable: %v", path, rerr)
+		}
+		return "", fmt.Errorf("publish human token %s: %w", path, err)
 	}
-	cleanup = false
+	if d, derr := os.Open(dir); derr == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 	return tok, nil
 }
 
@@ -1067,9 +1110,15 @@ func normalizeSidingSlug(slug string) (string, error) {
 	return key, nil
 }
 
+// githubUpstreamEditMu serializes editGitHubUpstream read-modify-write cycles.
+var githubUpstreamEditMu sync.Mutex
+
 // editGitHubUpstream loads configPath as a YAML document, applies edit to its
 // github_upstream mapping (creating it when absent), and atomically rewrites the file.
 func editGitHubUpstream(configPath string, edit func(gu *yaml.Node) error) (*Config, error) {
+	// Serialize read-modify-write cycles so concurrent upstream edits cannot lose each other's update.
+	githubUpstreamEditMu.Lock()
+	defer githubUpstreamEditMu.Unlock()
 	if configPath == "" {
 		var err error
 		configPath, err = DefaultConfigPath()
@@ -1126,6 +1175,7 @@ func editGitHubUpstream(configPath string, edit func(gu *yaml.Node) error) (*Con
 		guNode.Tag = "!!map"
 		guNode.Value = ""
 		guNode.Content = nil
+		guNode.Alias = nil
 	} else if guNode.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("parse config %s: github_upstream must be a mapping", configPath)
 	}
@@ -1159,6 +1209,8 @@ func setYAMLScalar(m *yaml.Node, key, tag, value string) {
 			val.Tag = tag
 			val.Value = value
 			val.Style = 0
+			val.Content = nil
+			val.Alias = nil
 			return
 		}
 	}

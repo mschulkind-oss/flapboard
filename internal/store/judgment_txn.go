@@ -1,12 +1,15 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
-	"reflect"
 
 	"github.com/mschulkind-oss/flapboard/internal/model"
+	"gopkg.in/yaml.v3"
 )
 
 // UpdateTicketWithJudgments runs fn against the current ticket and its judgment history under one
@@ -36,13 +39,36 @@ func (s *MarkdownStore) UpdateTicketWithJudgments(id string, fn func(t *model.Ti
 	if err != nil {
 		return model.Ticket{}, nil, err
 	}
-	origTicket := t
+	// Snapshot canonical bytes before fn runs: fn may mutate nested slices or maps in place, which
+	// a shallow copy would share and hide from a change check.
+	ticketBefore, err := marshalTicketMarkdown(t)
+	if err != nil {
+		return model.Ticket{}, nil, err
+	}
+	sidecarBefore, err := yaml.Marshal(before)
+	if err != nil {
+		return model.Ticket{}, nil, err
+	}
+	sidecarPath := filepath.Join(dir, judgmentRequestsFile)
+	_, statErr := os.Stat(sidecarPath)
+	sidecarExisted := statErr == nil
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return model.Ticket{}, nil, statErr
+	}
 	work := append([]model.JudgmentRequest(nil), before...)
 	if err := fn(&t, &work); err != nil {
 		return model.Ticket{}, nil, err
 	}
-	ticketChanged := !reflect.DeepEqual(origTicket, t)
-	sidecarChanged := !reflect.DeepEqual(before, work)
+	ticketAfter, err := marshalTicketMarkdown(t)
+	if err != nil {
+		return model.Ticket{}, nil, err
+	}
+	sidecarAfter, err := yaml.Marshal(work)
+	if err != nil {
+		return model.Ticket{}, nil, err
+	}
+	ticketChanged := !bytes.Equal(ticketBefore, ticketAfter)
+	sidecarChanged := !bytes.Equal(sidecarBefore, sidecarAfter)
 	if sidecarChanged {
 		if err := writeJudgmentRequestsLocked(dir, work); err != nil {
 			return model.Ticket{}, nil, err
@@ -55,7 +81,7 @@ func (s *MarkdownStore) UpdateTicketWithJudgments(id string, fn func(t *model.Ti
 		})
 		if err != nil {
 			if sidecarChanged {
-				if rerr := writeJudgmentRequestsLocked(dir, before); rerr != nil {
+				if rerr := restoreJudgmentSidecar(dir, before, sidecarExisted); rerr != nil {
 					return model.Ticket{}, nil, errors.Join(err, fmt.Errorf("restore judgment requests for %s: %w", canonical, rerr))
 				}
 			}
@@ -64,4 +90,16 @@ func (s *MarkdownStore) UpdateTicketWithJudgments(id string, fn func(t *model.Ti
 		t = updated
 	}
 	return t, work, nil
+}
+
+// restoreJudgmentSidecar puts the sidecar back as it was before a failed transaction. A sidecar
+// created by the transaction is removed, not left behind as an empty list.
+func restoreJudgmentSidecar(dir string, before []model.JudgmentRequest, existed bool) error {
+	if !existed {
+		if err := os.Remove(filepath.Join(dir, judgmentRequestsFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return writeJudgmentRequestsLocked(dir, before)
 }

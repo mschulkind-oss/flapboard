@@ -107,6 +107,12 @@ func (s *MarkdownStore) getPRActionLocked(id string) (model.PRAction, error) {
 	if err := yaml.Unmarshal(raw, &a); err != nil {
 		return model.PRAction{}, fmt.Errorf("parse pr action %s: %w", norm, err)
 	}
+	if a.ID != "" && a.ID != norm {
+		return model.PRAction{}, fmt.Errorf("parse pr action %s: id %q does not match file", norm, a.ID)
+	}
+	if a.UnknownYAML, err = unknownTopLevelYAML(raw, yamlKnownKeys(model.PRAction{})); err != nil {
+		return model.PRAction{}, fmt.Errorf("parse pr action %s: %w", norm, err)
+	}
 	if a.ID == "" {
 		a.ID = norm
 	}
@@ -164,25 +170,32 @@ func (s *MarkdownStore) listPRActionsLocked(ticketID, status string) ([]model.PR
 
 // UpdatePRAction atomically mutates a PRAction on disk under the store mutex.
 func (s *MarkdownStore) UpdatePRAction(id string, mutate func(*model.PRAction) error) (model.PRAction, error) {
+	norm, err := normalizePRActionID(id)
+	if err != nil {
+		return model.PRAction{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	a, err := s.getPRActionLocked(id)
+	a, err := s.getPRActionLocked(norm)
 	if err != nil {
 		return model.PRAction{}, err
 	}
 	if err := mutate(&a); err != nil {
 		return model.PRAction{}, err
 	}
+	if a.ID != norm {
+		return model.PRAction{}, fmt.Errorf("update pr action %s: id is immutable", norm)
+	}
 	if err := a.Validate(); err != nil {
 		return model.PRAction{}, err
 	}
 	a.UpdatedAt = time.Now().UTC()
-	raw, err := yaml.Marshal(a)
+	raw, err := marshalYAMLPreserving(a, a.UnknownYAML)
 	if err != nil {
 		return model.PRAction{}, fmt.Errorf("marshal pr action: %w", err)
 	}
-	if err := writeFileAtomic(filepath.Join(s.prActionsPath(), a.ID+".yaml"), raw, 0o644); err != nil {
+	if err := writeFileAtomic(filepath.Join(s.prActionsPath(), norm+".yaml"), raw, 0o644); err != nil {
 		return model.PRAction{}, err
 	}
 	return a, nil

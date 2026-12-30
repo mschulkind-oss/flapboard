@@ -100,6 +100,12 @@ func (s *MarkdownStore) getPolicyProposalLocked(id string) (model.PolicyProposal
 	if err := yaml.Unmarshal(raw, &p); err != nil {
 		return model.PolicyProposal{}, fmt.Errorf("parse proposal %s: %w", norm, err)
 	}
+	if p.ID != "" && p.ID != norm {
+		return model.PolicyProposal{}, fmt.Errorf("parse proposal %s: id %q does not match file", norm, p.ID)
+	}
+	if p.UnknownYAML, err = unknownTopLevelYAML(raw, yamlKnownKeys(model.PolicyProposal{})); err != nil {
+		return model.PolicyProposal{}, fmt.Errorf("parse proposal %s: %w", norm, err)
+	}
 	if p.ID == "" {
 		p.ID = norm
 	}
@@ -150,22 +156,29 @@ func (s *MarkdownStore) ListPolicyProposals(status string) ([]model.PolicyPropos
 
 // UpdatePolicyProposal atomically mutates a PolicyProposal on disk under the store mutex.
 func (s *MarkdownStore) UpdatePolicyProposal(id string, mutate func(*model.PolicyProposal) error) (model.PolicyProposal, error) {
+	norm, err := normalizeProposalID(id)
+	if err != nil {
+		return model.PolicyProposal{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	p, err := s.getPolicyProposalLocked(id)
+	p, err := s.getPolicyProposalLocked(norm)
 	if err != nil {
 		return model.PolicyProposal{}, err
 	}
 	if err := mutate(&p); err != nil {
 		return model.PolicyProposal{}, err
 	}
+	if p.ID != norm {
+		return model.PolicyProposal{}, fmt.Errorf("update proposal %s: id is immutable", norm)
+	}
 	p.UpdatedAt = time.Now().UTC()
-	raw, err := yaml.Marshal(p)
+	raw, err := marshalYAMLPreserving(p, p.UnknownYAML)
 	if err != nil {
 		return model.PolicyProposal{}, fmt.Errorf("marshal policy proposal: %w", err)
 	}
-	if err := writeFileAtomic(filepath.Join(s.proposalsDir(), p.ID+".yaml"), raw, 0o644); err != nil {
+	if err := writeFileAtomic(filepath.Join(s.proposalsDir(), norm+".yaml"), raw, 0o644); err != nil {
 		return model.PolicyProposal{}, err
 	}
 	return p, nil

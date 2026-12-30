@@ -98,9 +98,18 @@ func (s *MarkdownStore) ChangeCommentTrust(ticketID, commentID string, req model
 	if err != nil {
 		return model.Ticket{}, model.Comment{}, model.TrustChange{}, err
 	}
+	if err := attachRequestRecord(dir, &t); err != nil {
+		return model.Ticket{}, model.Comment{}, model.TrustChange{}, err
+	}
 	cPath, c, err := findCommentLocked(dir, wantID)
 	if err != nil {
-		return model.Ticket{}, model.Comment{}, model.TrustChange{}, fmt.Errorf("%w: comment %q on %s", ErrNotFound, commentID, t.ID)
+		if errors.Is(err, ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
+			return model.Ticket{}, model.Comment{}, model.TrustChange{}, fmt.Errorf("%w: comment %q on %s", ErrNotFound, commentID, t.ID)
+		}
+		return model.Ticket{}, model.Comment{}, model.TrustChange{}, err
+	}
+	if err := attachResponseRecord(cPath, &c); err != nil {
+		return model.Ticket{}, model.Comment{}, model.TrustChange{}, err
 	}
 	rec, err := buildTrustChange(t, &c, req)
 	if err != nil {

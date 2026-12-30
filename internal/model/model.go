@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -157,6 +159,8 @@ type Project struct {
 	BuiltIn             bool                    `yaml:"-" json:"built_in,omitempty"`
 	CreatedAt           time.Time               `yaml:"created_at" json:"created_at"`
 	UpdatedAt           time.Time               `yaml:"updated_at,omitempty" json:"updated_at,omitempty"`
+	// UnknownYAML preserves unmodeled project.yaml keys across read-modify-write (never JSON).
+	UnknownYAML map[string]yaml.Node `yaml:"-" json:"-"`
 }
 
 // EffectiveVisibility returns the project's visibility tier. An explicit
@@ -579,6 +583,9 @@ type Comment struct {
 	Revision string `yaml:"revision,omitempty" json:"revision,omitempty"`
 	// Response is the request response record (responses/<ULID>.yaml); never written into the comment file.
 	Response *RequestResponse `json:"response,omitempty" yaml:"-"`
+	// UnknownYAML holds comment frontmatter keys this binary does not model, verbatim, so ordinary
+	// rewrites never drop them. Never serialized to JSON.
+	UnknownYAML map[string]yaml.Node `yaml:"-" json:"-"`
 }
 
 // CommentRevision records a prior body revision when a comment is edited in place.
@@ -1427,6 +1434,8 @@ type PolicyProposal struct {
 	ReviewedAt *time.Time     `yaml:"reviewed_at,omitempty" json:"reviewed_at,omitempty"`
 	CreatedAt  time.Time      `yaml:"created_at" json:"created_at"`
 	UpdatedAt  time.Time      `yaml:"updated_at" json:"updated_at"`
+	// UnknownYAML preserves unmodeled top-level keys across read-modify-write (never JSON).
+	UnknownYAML map[string]yaml.Node `yaml:"-" json:"-"`
 }
 
 // Bridge direction values (BridgeConfig.Direction).
@@ -1515,6 +1524,8 @@ type BridgeOutboxItem struct {
 	ReviewedAt  *time.Time        `yaml:"reviewed_at,omitempty" json:"reviewed_at,omitempty"`
 	CreatedAt   time.Time         `yaml:"created_at" json:"created_at"`
 	UpdatedAt   time.Time         `yaml:"updated_at" json:"updated_at"`
+	// UnknownYAML preserves unmodeled top-level keys across read-modify-write (never JSON).
+	UnknownYAML map[string]yaml.Node `yaml:"-" json:"-"`
 }
 
 // PRAction types for structured outbound GitHub PR mutations.
@@ -1556,6 +1567,8 @@ type PRAction struct {
 	Error       string    `yaml:"error,omitempty" json:"error,omitempty"`
 	CreatedAt   time.Time `yaml:"created_at" json:"created_at"`
 	UpdatedAt   time.Time `yaml:"updated_at" json:"updated_at"`
+	// UnknownYAML preserves unmodeled top-level keys across read-modify-write (never JSON).
+	UnknownYAML map[string]yaml.Node `yaml:"-" json:"-"`
 }
 
 // IsSHAPinned reports whether this action type requires pinning to a PR head_sha.

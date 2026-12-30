@@ -100,6 +100,12 @@ func (s *MarkdownStore) getBridgeOutboxItemLocked(id string) (model.BridgeOutbox
 	if err := yaml.Unmarshal(raw, &p); err != nil {
 		return model.BridgeOutboxItem{}, fmt.Errorf("parse bridge outbox item %s: %w", norm, err)
 	}
+	if p.ID != "" && p.ID != norm {
+		return model.BridgeOutboxItem{}, fmt.Errorf("parse bridge outbox item %s: id %q does not match file", norm, p.ID)
+	}
+	if p.UnknownYAML, err = unknownTopLevelYAML(raw, yamlKnownKeys(model.BridgeOutboxItem{})); err != nil {
+		return model.BridgeOutboxItem{}, fmt.Errorf("parse bridge outbox item %s: %w", norm, err)
+	}
 	if p.ID == "" {
 		p.ID = norm
 	}
@@ -150,22 +156,29 @@ func (s *MarkdownStore) ListBridgeOutboxItems(status string) ([]model.BridgeOutb
 
 // UpdateBridgeOutboxItem atomically mutates a BridgeOutboxItem on disk under the store mutex.
 func (s *MarkdownStore) UpdateBridgeOutboxItem(id string, mutate func(*model.BridgeOutboxItem) error) (model.BridgeOutboxItem, error) {
+	norm, err := normalizeBridgeOutboxID(id)
+	if err != nil {
+		return model.BridgeOutboxItem{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	p, err := s.getBridgeOutboxItemLocked(id)
+	p, err := s.getBridgeOutboxItemLocked(norm)
 	if err != nil {
 		return model.BridgeOutboxItem{}, err
 	}
 	if err := mutate(&p); err != nil {
 		return model.BridgeOutboxItem{}, err
 	}
+	if p.ID != norm {
+		return model.BridgeOutboxItem{}, fmt.Errorf("update bridge outbox item %s: id is immutable", norm)
+	}
 	p.UpdatedAt = time.Now().UTC()
-	raw, err := yaml.Marshal(p)
+	raw, err := marshalYAMLPreserving(p, p.UnknownYAML)
 	if err != nil {
 		return model.BridgeOutboxItem{}, fmt.Errorf("marshal bridge outbox item: %w", err)
 	}
-	if err := writeFileAtomic(filepath.Join(s.outboxDir(), p.ID+".yaml"), raw, 0o644); err != nil {
+	if err := writeFileAtomic(filepath.Join(s.outboxDir(), norm+".yaml"), raw, 0o644); err != nil {
 		return model.BridgeOutboxItem{}, err
 	}
 	return p, nil

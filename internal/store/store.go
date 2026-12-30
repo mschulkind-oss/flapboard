@@ -198,7 +198,7 @@ func (s *MarkdownStore) UpdateProject(slug string, mutate func(p *model.Project)
 	p.UpdatedAt = time.Now().UTC().Truncate(time.Second)
 
 	projFile := filepath.Join(s.root, p.Slug, "project.yaml")
-	data, err := yaml.Marshal(p)
+	data, err := marshalYAMLPreserving(p, p.UnknownYAML)
 	if err != nil {
 		return model.Project{}, err
 	}
@@ -246,7 +246,14 @@ func (s *MarkdownStore) getProjectLocked(slug string) (model.Project, error) {
 	if slug == model.InboxProject {
 		return model.InboxProjectMeta(), nil
 	}
+	if err := model.ValidateProjectSlug(slug); err != nil {
+		return model.Project{}, err
+	}
 	projFile := filepath.Join(s.root, slug, "project.yaml")
+	rel, err := filepath.Rel(s.root, projFile)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return model.Project{}, fmt.Errorf("project %q escapes the store root", slug)
+	}
 	p, err := readProjectYAML(projFile)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -266,6 +273,11 @@ func readProjectYAML(path string) (model.Project, error) {
 	if err := yaml.Unmarshal(raw, &p); err != nil {
 		return model.Project{}, fmt.Errorf("%s: parse project.yaml: %w", path, err)
 	}
+	unknown, err := unknownTopLevelYAML(raw, yamlKnownKeys(model.Project{}))
+	if err != nil {
+		return model.Project{}, fmt.Errorf("%s: parse project.yaml: %w", path, err)
+	}
+	p.UnknownYAML = unknown
 	if p.Slug == "" {
 		p.Slug = filepath.Base(filepath.Dir(path))
 	}
@@ -577,34 +589,63 @@ func (s *MarkdownStore) MoveTicketIf(id, targetProject string, allow func(model.
 		t.Aliases = append(t.Aliases, oldID)
 	}
 
-	// Update ticket.md and comments inside oldDir before atomic directory rename.
+	// Stage every rewrite inside oldDir before the atomic directory rename. Each original file is
+	// captured first; any failure restores them in reverse so a failed move leaves the source intact.
+	type stagedFile struct {
+		path string
+		orig []byte
+	}
+	var staged []stagedFile
+	rollback := func(cause error) error {
+		errs := []error{cause}
+		for i := len(staged) - 1; i >= 0; i-- {
+			if rerr := writeFileAtomic(staged[i].path, staged[i].orig, 0o644); rerr != nil {
+				errs = append(errs, fmt.Errorf("restore %s: %w", staged[i].path, rerr))
+			}
+		}
+		return errors.Join(errs...)
+	}
+	stage := func(path string, data []byte) error {
+		orig, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		staged = append(staged, stagedFile{path: path, orig: orig})
+		if err := markdownWriteFault(path); err != nil {
+			return err
+		}
+		return writeFileAtomic(path, data, 0o644)
+	}
+
 	tdata, err := marshalTicketMarkdown(t)
 	if err != nil {
 		return "", model.Ticket{}, nil, err
 	}
-	if err := writeFileAtomic(filepath.Join(oldDir, "ticket.md"), tdata, 0o644); err != nil {
-		return "", model.Ticket{}, nil, err
+	if err := stage(filepath.Join(oldDir, "ticket.md"), tdata); err != nil {
+		return "", model.Ticket{}, nil, rollback(err)
 	}
 
 	commentsDir := filepath.Join(oldDir, "comments")
-	if entries, err := os.ReadDir(commentsDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
-				continue
-			}
-			cPath := filepath.Join(commentsDir, e.Name())
-			c, err := readCommentMarkdown(cPath)
-			if err != nil {
-				return "", model.Ticket{}, nil, err
-			}
-			c.TicketID = t.ID
-			cdata, err := marshalCommentMarkdown(c)
-			if err != nil {
-				return "", model.Ticket{}, nil, err
-			}
-			if err := writeFileAtomic(cPath, cdata, 0o644); err != nil {
-				return "", model.Ticket{}, nil, err
-			}
+	entries, err := os.ReadDir(commentsDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", model.Ticket{}, nil, rollback(fmt.Errorf("read comments for move: %w", err))
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		cPath := filepath.Join(commentsDir, e.Name())
+		c, err := readCommentMarkdown(cPath)
+		if err != nil {
+			return "", model.Ticket{}, nil, rollback(err)
+		}
+		c.TicketID = t.ID
+		cdata, err := marshalCommentMarkdown(c)
+		if err != nil {
+			return "", model.Ticket{}, nil, rollback(err)
+		}
+		if err := stage(cPath, cdata); err != nil {
+			return "", model.Ticket{}, nil, rollback(err)
 		}
 	}
 	for i := range comments {
@@ -613,7 +654,7 @@ func (s *MarkdownStore) MoveTicketIf(id, targetProject string, allow func(model.
 
 	newDir := filepath.Join(targetProjDir, t.DisplayID())
 	if err := os.Rename(oldDir, newDir); err != nil {
-		return "", model.Ticket{}, nil, fmt.Errorf("move ticket dir: %w", err)
+		return "", model.Ticket{}, nil, rollback(fmt.Errorf("move ticket dir: %w", err))
 	}
 	return oldID, t, comments, nil
 }
@@ -1837,7 +1878,7 @@ func parseTicketMarkdown(path string, raw []byte) (model.Ticket, error) {
 }
 
 func marshalCommentMarkdown(c model.Comment) ([]byte, error) {
-	fm, err := yaml.Marshal(c)
+	fm, err := marshalYAMLPreserving(c, c.UnknownYAML)
 	if err != nil {
 		return nil, err
 	}
@@ -1868,6 +1909,11 @@ func readCommentMarkdown(path string) (model.Comment, error) {
 	if err := yaml.Unmarshal(fm, &c); err != nil {
 		return model.Comment{}, fmt.Errorf("%s: parse frontmatter: %w", path, err)
 	}
+	unknown, err := unknownTopLevelYAML(fm, yamlKnownKeys(model.Comment{}))
+	if err != nil {
+		return model.Comment{}, fmt.Errorf("%s: parse frontmatter: %w", path, err)
+	}
+	c.UnknownYAML = unknown
 	c.Body = body
 	return c, nil
 }
@@ -2116,13 +2162,18 @@ func readSubscriptionsRecord(ticketDir string) ([]model.LifecycleSubscription, e
 // writeSubscriptionsRecord atomically replaces <ticketDir>/subscriptions.yaml, removing it when empty.
 func writeSubscriptionsRecord(ticketDir string, subs []model.LifecycleSubscription) error {
 	path := filepath.Join(ticketDir, subscriptionsFileName)
-	if len(subs) == 0 {
+	// Keys this binary does not model survive the rewrite; a malformed existing file fails closed.
+	unknown, err := unknownTopLevelYAMLFile(path, yamlKnownKeys(subscriptionsFile{}))
+	if err != nil {
+		return err
+	}
+	if len(subs) == 0 && len(unknown) == 0 {
 		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("remove %s: %w", subscriptionsFileName, err)
 		}
 		return nil
 	}
-	data, err := yaml.Marshal(subscriptionsFile{Subscriptions: subs})
+	data, err := marshalYAMLPreserving(subscriptionsFile{Subscriptions: subs}, unknown)
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", subscriptionsFileName, err)
 	}
