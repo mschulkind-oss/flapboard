@@ -136,25 +136,25 @@
 }
 
 /* 5-column Flow Health table (STATE | NOW | DETAIL | WINDOW | TREND) */
-.ds-health {
+.concourse-page .ds-health {
   width: 100%;
   border-collapse: collapse;
   table-layout: auto;
   font-size: 13px;
   background: var(--surface-2);
 }
-.ds-health th,
-.ds-health td {
+.concourse-page .ds-health th,
+.concourse-page .ds-health td {
   padding: 6px 12px;
   border-bottom: 1px solid var(--border);
   text-align: left;
   vertical-align: middle;
 }
-.ds-health tbody tr:last-child th,
-.ds-health tbody tr:last-child td {
+.concourse-page .ds-health tbody tr:last-child th,
+.concourse-page .ds-health tbody tr:last-child td {
   border-bottom: none;
 }
-.ds-health thead th {
+.concourse-page .ds-health thead th {
   font-family: var(--mono);
   font-size: 11px;
   font-weight: 600;
@@ -163,37 +163,37 @@
   color: var(--muted);
   background: var(--surface-1);
 }
-.ds-health .now-col {
+.concourse-page .ds-health .now-col {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
   text-align: right;
   white-space: nowrap;
   width: 56px;
 }
-.ds-health .state-cell {
+.concourse-page .ds-health .state-cell {
   white-space: nowrap;
   width: 112px;
 }
-.ds-health .state-link {
+.concourse-page .ds-health .state-link {
   display: inline-flex;
   align-items: center;
   gap: 7px;
   color: var(--text);
   font-weight: 500;
 }
-.ds-health .state-link:hover {
+.concourse-page .ds-health .state-link:hover {
   color: var(--amber-ink);
   text-decoration: none;
 }
-.ds-health .detail-col {
+.concourse-page .ds-health .detail-col {
   color: var(--text-secondary);
 }
-.ds-health .window-col {
+.concourse-page .ds-health .window-col {
   white-space: nowrap;
   color: var(--text-secondary);
   padding-right: 14px;
 }
-.ds-health .trend-col {
+.concourse-page .ds-health .trend-col {
   width: 112px;
   white-space: nowrap;
   padding-left: 12px;
@@ -209,19 +209,19 @@
 }
 .signal-dot[data-signal='amber'] {
   background: var(--amber);
-  box-shadow: 0 0 6px rgba(245, 185, 66, 0.55);
+  box-shadow: 0 0 6px var(--ds-lit-rgba-245-185-66-0-55);
 }
 .signal-dot[data-signal='blue'] {
   background: var(--blue);
-  box-shadow: 0 0 6px rgba(93, 166, 245, 0.55);
+  box-shadow: 0 0 6px var(--ds-lit-rgba-93-166-245-0-55);
 }
 .signal-dot[data-signal='red'] {
   background: var(--red);
-  box-shadow: 0 0 6px rgba(232, 111, 111, 0.6);
+  box-shadow: 0 0 6px var(--ds-lit-rgba-232-111-111-0-6);
 }
 .signal-dot[data-signal='green'] {
   background: var(--green);
-  box-shadow: 0 0 6px rgba(56, 193, 114, 0.5);
+  box-shadow: 0 0 6px var(--ds-lit-rgba-56-193-114-0-5);
 }
 
 .period-val {
@@ -236,7 +236,7 @@
 }
 
 /* Proportional bar meters for In Transit & Friction */
-.ds-health .bar-inline {
+.concourse-page .ds-health .bar-inline {
   display: inline-block;
   width: 92px;
   height: 7px;
@@ -323,7 +323,7 @@
   padding: 12px 14px;
 }
 
-.ds-waiting {
+.concourse-page .ds-waiting {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -331,7 +331,7 @@
   flex-wrap: wrap;
   gap: 7px;
 }
-.ds-waiting li {
+.concourse-page .ds-waiting li {
   margin: 0;
 }
 .wait-chip {
@@ -487,15 +487,6 @@
   padding-bottom: 4px;
   border-bottom: 1px solid var(--border);
 }
-.band-title {
-  margin: 0;
-  font-family: var(--mono);
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  color: var(--text-secondary);
-}
 
 .dispatch-toolbar {
   display: flex;
@@ -562,16 +553,16 @@
   overflow: hidden;
 }
 .board-card.board-cleared {
-  border-color: rgba(56, 193, 114, 0.28);
+  border-color: var(--ds-lit-rgba-56-193-114-0-28);
 }
 
-.ds-filter-chips {
+.concourse-page .ds-filter-chips {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
-.ds-chip {
+.concourse-page .ds-chip {
   border: 1px solid var(--border-strong);
   border-radius: 999px;
   background: var(--panel);
@@ -581,7 +572,7 @@
   font-size: 11px;
   cursor: pointer;
 }
-.ds-chip:hover {
+.concourse-page .ds-chip:hover {
   border-color: var(--amber);
 }
 

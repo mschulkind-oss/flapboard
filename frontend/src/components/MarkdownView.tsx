@@ -1,5 +1,6 @@
 import { Fragment, useId, useState, type ReactNode } from 'react'
 import './MarkdownView.css'
+import { safeExternalHref, safeLinkHref } from '../api/safeUrl'
 
 /**
  * MarkdownView renders a ticket or comment body as React elements. It never uses
@@ -62,7 +63,6 @@ export function MentionLink({ slug, projects }: { slug: string; projects?: Proje
   const [open, setOpen] = useState(false)
   const cardId = useId()
   const info = lookupProject(projects, slug)
-  const href = info?.board_url ?? `/?project=${encodeURIComponent(slug)}`
   return (
     <span
       className="mention"
@@ -76,7 +76,7 @@ export function MentionLink({ slug, projects }: { slug: string; projects?: Proje
     >
       <a
         className="mention-link project-ref"
-        href={href}
+        href={safeLinkHref(info?.board_url, `/?project=${encodeURIComponent(slug)}`)}
         data-project-slug={slug}
         aria-describedby={open ? cardId : undefined}
       >
@@ -143,7 +143,7 @@ function renderInline(
       out.push(<em key={key}>{renderInline(m[3], projects, key)}</em>)
     } else if (m[4] !== undefined && m[5] !== undefined) {
       out.push(
-        <a key={key} href={m[5]} rel="noopener noreferrer">
+        <a key={key} href={safeExternalHref(m[5])} rel="noopener noreferrer">
           {renderText(m[4], projects, key)}
         </a>,
       )

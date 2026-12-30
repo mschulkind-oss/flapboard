@@ -5,11 +5,8 @@ import { contrastRatio, effectiveColors, type Layer, type RGBA } from '../src/te
 // Data comes from start-server.sh: `seed-demo` plus ACME-1/ACME-2/ACME-3 dependency edges,
 // a populated siding (`sqlite`), a live survey targeting 3 projects, and a Markdown comment.
 const TICKET = 'ACME-1'
-const SEEDED_AT = readFileSync(
-  new URL('../../.e2e-store/seeded-at', import.meta.url),
-  'utf8',
-).trim()
-const API_TOKEN = readFileSync(new URL('../../.e2e-store/token', import.meta.url), 'utf8').trim()
+const seedFile = (name: string) =>
+  readFileSync(new URL(`../../.e2e-store/${name}`, import.meta.url), 'utf8').trim()
 
 const THEMES = ['light', 'dark'] as const
 type Theme = (typeof THEMES)[number]
@@ -65,7 +62,7 @@ function attachDiagnostics(page: Page): PageDiagnostics {
 }
 
 async function open(page: Page, theme: Theme, path: string) {
-  await page.clock.setFixedTime(new Date(SEEDED_AT))
+  await page.clock.setFixedTime(new Date(seedFile('seeded-at')))
   await page.addInitScript((t) => window.localStorage.setItem('flapboard-theme', t), theme)
   const answered = page.waitForResponse((r) => r.url().includes('/v1/ui/') && r.ok())
   await page.goto(path)
@@ -164,7 +161,9 @@ async function auditRenderedPage(page: Page) {
       muted: boolean
       layers: Layer[]
     }> = []
-    for (const root of Array.from(document.querySelectorAll('.ds-topbar, header, main'))) {
+    for (const root of Array.from(
+      document.querySelectorAll('.ds-topbar, .ds-sidebar, header, main'),
+    )) {
       for (const el of Array.from(root.querySelectorAll('*'))) {
         const hasText = Array.from(el.childNodes).some(
           (n) => n.nodeType === Node.TEXT_NODE && (n.textContent ?? '').trim() !== '',
@@ -217,7 +216,8 @@ async function auditRenderedPage(page: Page) {
     for (const btn of Array.from(shell.querySelectorAll<HTMLButtonElement>('button'))) {
       if (!visible(btn)) continue
       const cs = getComputedStyle(btn)
-      const label = (btn.textContent ?? '').trim().slice(0, 28) || btn.getAttribute('aria-label') || 'button'
+      const label =
+        (btn.textContent ?? '').trim().slice(0, 28) || btn.getAttribute('aria-label') || 'button'
       if (cs.borderTopStyle === 'outset' || cs.borderLeftStyle === 'outset') {
         unstyledButtons.push(`button("${label}"): borderStyle=outset`)
       } else if (cs.backgroundColor === uaBg && btn.className.trim() === '') {
@@ -269,7 +269,9 @@ async function auditRenderedPage(page: Page) {
     }
 
     const barInlineFailures: string[] = []
-    for (const bar of Array.from(document.querySelectorAll<HTMLElement>('.ds-health .bar-inline'))) {
+    for (const bar of Array.from(
+      document.querySelectorAll<HTMLElement>('.ds-health .bar-inline'),
+    )) {
       if (!visible(bar)) continue
       const br = bar.getBoundingClientRect()
       const cell = bar.closest<HTMLElement>('.trend-col')
@@ -499,8 +501,8 @@ test.describe('split-flap ticker', () => {
           }
         }
         const heights = nonSpace.map((c) => Math.round(c.getBoundingClientRect().height))
-        const topFlapBgs = nonSpace.map((c) =>
-          getComputedStyle(c.querySelector('.sf-top') as HTMLElement).backgroundImage,
+        const topFlapBgs = nonSpace.map(
+          (c) => getComputedStyle(c.querySelector('.sf-top') as HTMLElement).backgroundImage,
         )
         const borders = nonSpace.map((c) => parseFloat(getComputedStyle(c).borderTopWidth))
         return {
@@ -555,7 +557,7 @@ test.describe('departure ticker contract', () => {
 // Suite 3: Real End-to-End Interactive & Live SSE Journeys
 // ---------------------------------------------------------------------------
 test.describe('interactive & live SSE journeys', () => {
-  test('live SSE updates board table and split-flap ticker without page reload', async ({
+  test('@mutating live SSE updates board table and split-flap ticker without page reload', async ({
     page,
     request,
   }) => {
@@ -569,7 +571,7 @@ test.describe('interactive & live SSE journeys', () => {
 
     const created = await request.post('/v1/tickets', {
       headers: {
-        Authorization: `Bearer ${API_TOKEN}`,
+        Authorization: `Bearer ${seedFile('token')}`,
         'Content-Type': 'application/json',
         'X-Actor': 'e2e',
       },

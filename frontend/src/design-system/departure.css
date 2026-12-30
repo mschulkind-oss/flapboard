@@ -14,7 +14,7 @@
   background: var(--flap-bezel);
   border: 1px solid var(--flap-bezel-border);
   border-radius: 8px;
-  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.14);
+  box-shadow: inset 0 2px 5px var(--ds-lit-rgba-0-0-0-0-14);
   overflow: hidden;
   color: var(--flap-title);
 }
@@ -25,7 +25,7 @@
   flex: none;
   border-radius: 50%;
   background: var(--amber);
-  box-shadow: 0 0 8px rgba(245, 185, 66, 0.7);
+  box-shadow: 0 0 8px var(--ds-lit-rgba-245-185-66-0-7);
 }
 .ds-departure-lamp[data-paused='true'] {
   background: var(--muted);

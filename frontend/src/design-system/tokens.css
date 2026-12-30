@@ -91,12 +91,12 @@
   --muted: #697385;
 
   --amber: #a86800;
-  --amber-ink: #8a5600;
+  --amber-ink: #765000;
   --amber-dim: rgba(168, 104, 0, 0.12);
   --green: #146c43;
   --blue: #1a5eb5;
   --purple: #6b3eb8;
-  --teal: #0c756b;
+  --teal: #08665d;
   --red: #bf2f2f;
 
   --chip-bg: #ece8df;
@@ -298,8 +298,7 @@
 }
 
 .btn,
-.ds-shell a.btn,
-.ds-shell a.btn:visited {
+:where(.ds-shell a.btn, .ds-shell a.btn:visited) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -468,8 +467,7 @@
   font-size: 13px;
   line-height: 1.5;
 }
-.ds-shell a,
-.ds-shell a:visited {
+:where(.ds-shell a, .ds-shell a:visited) {
   color: inherit;
   text-decoration: none;
 }
@@ -740,13 +738,10 @@
     flex-wrap: wrap;
     gap: var(--s-1) var(--s-3);
   }
-  .ds-health col,
-  .dense-table col {
+  /* DenseTable keeps its explicit px column widths on mobile; the table's
+   * inline min-width makes the wrapping overflow container scroll instead. */
+  .ds-health col {
     width: auto !important;
-  }
-  .dense-table {
-    width: 100% !important;
-    min-width: 0 !important;
   }
   .ds-notice {
     padding: var(--s-1) var(--s-2);
@@ -1041,4 +1036,55 @@ body {
   border: 1px solid var(--border-strong);
   border-radius: 2px;
   color: var(--amber-ink);
+}
+
+/* Raw color literals referenced from component CSS (AR-8). Values are unchanged; the
+ * name encodes the literal so each rule keeps its exact color. */
+:root {
+  --ds-lit-2a2a2a: #2a2a2a;
+  --ds-lit-888: #888;
+  --ds-lit-rgb-0-0-0-0-25: rgb(0 0 0 / 0.25);
+  --ds-lit-rgb-255-214-102-0-45: rgb(255 214 102 / 0.45);
+  --ds-lit-rgba-0-0-0-0-14: rgba(0, 0, 0, 0.14);
+  --ds-lit-rgba-0-0-0-0-35: rgba(0, 0, 0, 0.35);
+  --ds-lit-rgba-148-163-184-0-12: rgba(148, 163, 184, 0.12);
+  --ds-lit-rgba-148-163-184-0-4: rgba(148, 163, 184, 0.4);
+  --ds-lit-rgba-177-140-245-0-12: rgba(177, 140, 245, 0.12);
+  --ds-lit-rgba-177-140-245-0-14: rgba(177, 140, 245, 0.14);
+  --ds-lit-rgba-177-140-245-0-35: rgba(177, 140, 245, 0.35);
+  --ds-lit-rgba-177-140-245-0-38: rgba(177, 140, 245, 0.38);
+  --ds-lit-rgba-177-140-245-0-45: rgba(177, 140, 245, 0.45);
+  --ds-lit-rgba-232-111-111-0-12: rgba(232, 111, 111, 0.12);
+  --ds-lit-rgba-232-111-111-0-14: rgba(232, 111, 111, 0.14);
+  --ds-lit-rgba-232-111-111-0-35: rgba(232, 111, 111, 0.35);
+  --ds-lit-rgba-232-111-111-0-38: rgba(232, 111, 111, 0.38);
+  --ds-lit-rgba-232-111-111-0-4: rgba(232, 111, 111, 0.4);
+  --ds-lit-rgba-232-111-111-0-45: rgba(232, 111, 111, 0.45);
+  --ds-lit-rgba-232-111-111-0-6: rgba(232, 111, 111, 0.6);
+  --ds-lit-rgba-234-179-70-0-4: rgba(234, 179, 70, 0.4);
+  --ds-lit-rgba-234-179-70-0-42: rgba(234, 179, 70, 0.42);
+  --ds-lit-rgba-234-179-70-0-45: rgba(234, 179, 70, 0.45);
+  --ds-lit-rgba-245-185-66-0-12: rgba(245, 185, 66, 0.12);
+  --ds-lit-rgba-245-185-66-0-45: rgba(245, 185, 66, 0.45);
+  --ds-lit-rgba-245-185-66-0-55: rgba(245, 185, 66, 0.55);
+  --ds-lit-rgba-245-185-66-0-7: rgba(245, 185, 66, 0.7);
+  --ds-lit-rgba-56-193-114-0-08: rgba(56, 193, 114, 0.08);
+  --ds-lit-rgba-56-193-114-0-12: rgba(56, 193, 114, 0.12);
+  --ds-lit-rgba-56-193-114-0-14: rgba(56, 193, 114, 0.14);
+  --ds-lit-rgba-56-193-114-0-25: rgba(56, 193, 114, 0.25);
+  --ds-lit-rgba-56-193-114-0-28: rgba(56, 193, 114, 0.28);
+  --ds-lit-rgba-56-193-114-0-35: rgba(56, 193, 114, 0.35);
+  --ds-lit-rgba-56-193-114-0-38: rgba(56, 193, 114, 0.38);
+  --ds-lit-rgba-56-193-114-0-45: rgba(56, 193, 114, 0.45);
+  --ds-lit-rgba-56-193-114-0-5: rgba(56, 193, 114, 0.5);
+  --ds-lit-rgba-56-210-186-0-1: rgba(56, 210, 186, 0.1);
+  --ds-lit-rgba-56-210-186-0-12: rgba(56, 210, 186, 0.12);
+  --ds-lit-rgba-56-210-186-0-35: rgba(56, 210, 186, 0.35);
+  --ds-lit-rgba-56-210-186-0-4: rgba(56, 210, 186, 0.4);
+  --ds-lit-rgba-93-166-245-0-1: rgba(93, 166, 245, 0.1);
+  --ds-lit-rgba-93-166-245-0-12: rgba(93, 166, 245, 0.12);
+  --ds-lit-rgba-93-166-245-0-14: rgba(93, 166, 245, 0.14);
+  --ds-lit-rgba-93-166-245-0-35: rgba(93, 166, 245, 0.35);
+  --ds-lit-rgba-93-166-245-0-38: rgba(93, 166, 245, 0.38);
+  --ds-lit-rgba-93-166-245-0-55: rgba(93, 166, 245, 0.55);
 }

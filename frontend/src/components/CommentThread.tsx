@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Badge, CmdCopy, ReplyPill } from '../design-system'
+import { safeLinkHref } from '../api/safeUrl'
 import { ActorLink } from './ActorLink'
 import { MarkdownView, type ProjectDirectory } from './MarkdownView'
 import { RelativeTime } from './RelativeTime'
@@ -211,7 +212,11 @@ function CommentNode({
       >
         <header className="comment-head">
           <span className="comment-meta">
-            <a href={`#comment-${c.id}`} id={c.id} className="comment-id">
+            <a
+              href={safeLinkHref(`#comment-${c.id}`, '#comments')}
+              id={c.id}
+              className="comment-id"
+            >
               {c.id}
             </a>{' '}
             <ActorLink actor={c.author} className="comment-author" projects={projects} />

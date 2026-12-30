@@ -30,7 +30,7 @@ export function DenseTable<T>({
 }: DenseTableProps<T>) {
   const total = columns.reduce((sum, c) => sum + c.width, 0)
   return (
-    <div style={{ overflowX: 'auto' }}>
+    <div style={{ width: '100%', maxWidth: '100%', minWidth: 0, overflowX: 'auto' }}>
       <table
         className="dense-table"
         data-wrap={wrap ? 'true' : 'false'}

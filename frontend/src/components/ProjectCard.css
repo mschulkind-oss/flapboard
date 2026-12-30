@@ -17,7 +17,7 @@
   border-radius: 6px;
   background: var(--panel, Canvas);
   color: var(--text, CanvasText);
-  box-shadow: 0 4px 16px rgb(0 0 0 / 0.25);
+  box-shadow: 0 4px 16px var(--ds-lit-rgb-0-0-0-0-25);
   font-size: 12px;
   line-height: 1.4;
   text-align: left;

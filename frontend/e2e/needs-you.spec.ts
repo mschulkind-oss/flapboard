@@ -9,7 +9,8 @@ import { expect, test, type Page } from '@playwright/test'
 // Queue order is priority bucket, then present rank ascending, then unranked by filing time and ID.
 // Read-only checks run in both themes. Mutating flows run once, serially, in dark theme.
 
-const humanToken = readFileSync(new URL('../../.e2e-store/human.token', import.meta.url), 'utf8').trim()
+const seedFile = (name: string) =>
+  readFileSync(new URL(`../../.e2e-store/${name}`, import.meta.url), 'utf8').trim()
 
 const THEMES = ['light', 'dark'] as const
 const DESKTOP = { width: 1440, height: 900 }
@@ -53,7 +54,7 @@ function captureErrors(page: Page): string[] {
 /** Redeems a single-use host-admin link so browser writes carry the human session cookie. */
 async function signIn(page: Page) {
   const res = await page.request.post('/v1/auth/human-code', {
-    headers: { Authorization: `Bearer ${humanToken}` },
+    headers: { Authorization: `Bearer ${seedFile('human.token')}` },
   })
   expect(res.ok()).toBeTruthy()
   const { url } = (await res.json()) as { url: string }
@@ -83,7 +84,9 @@ async function queueIDs(page: Page): Promise<string[]> {
 function rowFor(page: Page, canonical: string) {
   return page
     .locator('[data-testid="needs-you-row"]')
-    .filter({ has: page.locator('.needs-you-title-row code', { hasText: new RegExp(`^${canonical}-`) }) })
+    .filter({
+      has: page.locator('.needs-you-title-row code', { hasText: new RegExp(`^${canonical}-`) }),
+    })
 }
 
 async function expectNoHorizontalOverflow(page: Page) {
@@ -119,7 +122,9 @@ for (const theme of THEMES) {
       await signIn(page)
       await open(page, '/?project=acme-api', theme)
       expect(await queueIDs(page)).toEqual(ACME_ORDER)
-      await expect(page.locator('[data-testid="needs-you-row"]', { hasText: 'BEACON-' })).toHaveCount(0)
+      await expect(
+        page.locator('[data-testid="needs-you-row"]', { hasText: 'BEACON-' }),
+      ).toHaveCount(0)
     })
 
     test('no horizontal overflow at desktop and mobile', async ({ page }) => {
@@ -134,38 +139,66 @@ for (const theme of THEMES) {
 }
 
 test.describe('Needs You mutations (dark)', () => {
-  test('priority bucket move and rank set/clear keep stable order after reload', async ({ page }) => {
+  test('priority bucket move and rank set/clear keep stable order after reload', async ({
+    page,
+  }) => {
     const errors = captureErrors(page)
     await signIn(page)
     await open(page, '/', 'dark')
 
     // Bucket move: BEACON-6 normal -> high lands after the high-bucket requests.
-    await rowFor(page, 'BEACON-6').getByLabel(/^Priority for BEACON-6/).selectOption('high')
+    await rowFor(page, 'BEACON-6')
+      .getByLabel(/^Priority for BEACON-6/)
+      .selectOption('high')
     await expect(rowFor(page, 'BEACON-6').locator('.needs-you-priority')).toHaveText('high')
-    expect((await queueIDs(page)).slice(0, 5)).toEqual(['BEACON-5', 'ACME-7', 'ACME-8', 'ACME-9', 'BEACON-6'])
+    expect((await queueIDs(page)).slice(0, 5)).toEqual([
+      'BEACON-5',
+      'ACME-7',
+      'ACME-8',
+      'ACME-9',
+      'BEACON-6',
+    ])
 
     // Rank set: rank 3 sorts BEACON-6 between ACME-7 (rank 2) and ACME-8 (rank 5).
-    await rowFor(page, 'BEACON-6').getByLabel(/^Rank for BEACON-6/).fill('3')
+    await rowFor(page, 'BEACON-6')
+      .getByLabel(/^Rank for BEACON-6/)
+      .fill('3')
     await rowFor(page, 'BEACON-6').getByRole('button', { name: 'Set rank' }).click()
     await expect(rowFor(page, 'BEACON-6').locator('.needs-you-rank')).toHaveText('rank 3')
     await page.reload()
     await expect(page.locator('[aria-busy="true"]')).toHaveCount(0)
-    expect((await queueIDs(page)).slice(0, 5)).toEqual(['BEACON-5', 'ACME-7', 'BEACON-6', 'ACME-8', 'ACME-9'])
+    expect((await queueIDs(page)).slice(0, 5)).toEqual([
+      'BEACON-5',
+      'ACME-7',
+      'BEACON-6',
+      'ACME-8',
+      'ACME-9',
+    ])
 
     // Rank clear: back to unranked, which sorts after every ranked request in the bucket.
     await rowFor(page, 'BEACON-6').getByRole('button', { name: 'Clear rank' }).click()
     await expect(rowFor(page, 'BEACON-6').locator('.needs-you-rank')).toContainText('unranked')
     await page.reload()
     await expect(page.locator('[aria-busy="true"]')).toHaveCount(0)
-    expect((await queueIDs(page)).slice(0, 5)).toEqual(['BEACON-5', 'ACME-7', 'ACME-8', 'ACME-9', 'BEACON-6'])
+    expect((await queueIDs(page)).slice(0, 5)).toEqual([
+      'BEACON-5',
+      'ACME-7',
+      'ACME-8',
+      'ACME-9',
+      'BEACON-6',
+    ])
 
     // Restore the seeded bucket so later checks see the demo priorities.
-    await rowFor(page, 'BEACON-6').getByLabel(/^Priority for BEACON-6/).selectOption('normal')
+    await rowFor(page, 'BEACON-6')
+      .getByLabel(/^Priority for BEACON-6/)
+      .selectOption('normal')
     await expect(rowFor(page, 'BEACON-6').locator('.needs-you-priority')).toHaveText('normal')
     expect(errors).toEqual([])
   })
 
-  test('approval Refuse and action Won\'t Do resolve to wontfix and leave the queue', async ({ page }) => {
+  test("approval Refuse and action Won't Do resolve to wontfix and leave the queue", async ({
+    page,
+  }) => {
     const errors = captureErrors(page)
     await signIn(page)
     await open(page, '/tickets/BEACON-9', 'dark')

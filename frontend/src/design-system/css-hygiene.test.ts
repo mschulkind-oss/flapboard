@@ -249,3 +249,169 @@ describe('dispatch desktop title-column budgets (PR-21)', () => {
     expect(dispatch).toMatch(/\.ds-dispatch \.ds-dp-dispatch\s*\{\s*width:\s*100%/)
   })
 })
+
+// Collision hygiene (AR-8 c2). A "bare" definition is a top-level, non-@media selector whose
+// only compound is `.class` (no descendant/child/sibling combinator), so ancestor and
+// container-scoped selectors like `.ds-shell a` or `.concourse-page > .ds-page-head` are not
+// counted. @media responsive overrides are exempt by design.
+interface TopRule {
+  selectors: string
+  body: string
+  inMedia: boolean
+}
+
+// Every style rule (top-level or nested in @media), with its prelude and declaration body.
+const topLevelRules = (css: string): TopRule[] => {
+  const text = stripComments(css)
+  const rules: TopRule[] = []
+  const stack: { prelude: string; openAt: number; inMedia: boolean; rule: boolean }[] = []
+  let start = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '{') {
+      const prelude = text.slice(start, i).trim().split(/[;}]/).pop()!.trim()
+      const inMedia =
+        stack.some((f) => f.prelude.startsWith('@media')) || prelude.startsWith('@media')
+      stack.push({ prelude, openAt: i, inMedia, rule: !prelude.startsWith('@') })
+      start = i + 1
+    } else if (ch === '}') {
+      const f = stack.pop()
+      if (f?.rule)
+        rules.push({ selectors: f.prelude, body: text.slice(f.openAt + 1, i), inMedia: f.inMedia })
+      start = i + 1
+    } else if (ch === ';') {
+      start = i + 1
+    }
+  }
+  return rules
+}
+
+const bareClasses = (prelude: string): string[] => {
+  const out: string[] = []
+  for (const raw of prelude.split(',')) {
+    const sel = raw.trim().split(/[\s>+~]/)[0] ?? ''
+    if (raw.trim() !== sel) continue
+    const m = /^\.(-?[_a-zA-Z][_a-zA-Z0-9-]*)/.exec(sel)
+    if (m) out.push(m[1]!)
+  }
+  return out
+}
+
+describe('CSS collision hygiene (AR-8 c2)', () => {
+  it('no bare top-level class is defined by more than one stylesheet outside @media', () => {
+    const owners = new Map<string, Set<string>>()
+    for (const f of cssFiles) {
+      for (const r of topLevelRules(f.text)) {
+        if (r.inMedia) continue
+        for (const c of bareClasses(r.selectors)) {
+          owners.set(c, (owners.get(c) ?? new Set()).add(f.path))
+        }
+      }
+    }
+    const dup = [...owners.entries()]
+      .filter(([, files]) => files.size > 1)
+      .map(([c, files]) => `.${c}: ${[...files].sort().join(', ')}`)
+      .sort()
+    expect(dup).toEqual([])
+  })
+})
+
+// Literal, table-display, and link-sink hygiene (AR-8 c2 b/c/d).
+const TABLE_TAG = /(^|[\s,>+~(])(table|thead|tbody|tfoot|tr|td|th)(?![\w-])/
+const TABLE_CLASS = /\.(dense-table|ds-dispatch|ds-health|survey-metrics)(?![\w-])/
+const DISPLAY_FLEX_GRID_BLOCK = /\bdisplay\s*:\s*(inline-(flex|grid)|flex|grid|block)\b/
+const DISPLAY_FLEX_GRID = /\bdisplay\s*:\s*(inline-(flex|grid)|flex|grid)\b/
+
+// Internal targets: static `#` fragments, single-slash app paths (not protocol-relative `//`),
+// and templates whose https:// origin is fixed. Everything else must go through a URL guard.
+const isGuardedHref = (expr: string): boolean => {
+  const e = expr.trim()
+  if (/^(safeExternalHref|safeLinkHref)\s*\(/.test(e)) return true
+  const quoted = /^(['"`])([\s\S]*)\1$/.exec(e)
+  if (!quoted) return false
+  const value = quoted[2]!
+  const dynamic = value.includes('${')
+
+  // A fragment is allowed only when it is literally present in source. A static app path must
+  // establish its first path segment before interpolation; `/${path}` could become `//host`.
+  if (value.startsWith('#')) return !dynamic
+  if (value.startsWith('/') && !value.startsWith('//')) {
+    if (!dynamic) return true
+    return /^\/[A-Za-z0-9._~?#-]/.test(value)
+  }
+
+  // `https://github.com/${path}` is safe because the authority is fixed. Reject
+  // `https://${host}/path`, whose variable can supply a different (or protocol-shaped) origin.
+  if (!value.startsWith('https://')) return false
+  const authorityEnd = value.slice('https://'.length).search(/[/?#]/)
+  const authority =
+    authorityEnd < 0
+      ? value.slice('https://'.length)
+      : value.slice('https://'.length, 'https://'.length + authorityEnd)
+  return (
+    /^[A-Za-z0-9.-]+(?::[0-9]+)?$/.test(authority) &&
+    (!dynamic || value.indexOf('${') > 'https://'.length + authority.length)
+  )
+}
+
+describe('CSS literal, table-display, and link-sink hygiene (AR-8 c2)', () => {
+  it('keeps hardcoded #hex and rgb()/rgba() colors inside tokens.css', () => {
+    const offenders: string[] = []
+    for (const f of cssFiles) {
+      if (f.path === 'design-system/tokens.css') continue
+      for (const m of stripComments(f.text).matchAll(/#[0-9a-fA-F]{3,8}\b|\brgba?\([^)]*\)/g)) {
+        offenders.push(`${f.path}: ${m[0]}`)
+      }
+    }
+    expect(offenders.sort()).toEqual([])
+  })
+
+  it('never sets flex, grid, or block display on table selectors or table classes', () => {
+    const offenders: string[] = []
+    for (const f of cssFiles) {
+      for (const r of topLevelRules(f.text)) {
+        // Judge the subject (last compound): `.ds-health .state-link` styles a link, not a table.
+        const subject = r.selectors.split(',').map(
+          (x) =>
+            x
+              .trim()
+              .split(/[\s>+~]+/)
+              .pop() ?? '',
+        )
+        const isTable = subject.some((c) => TABLE_TAG.test(` ${c}`) || TABLE_CLASS.test(c))
+        if (!isTable) continue
+        const body = r.body
+        if (DISPLAY_FLEX_GRID_BLOCK.test(body) && !r.inMedia) {
+          offenders.push(`${f.path}: ${r.selectors}`)
+        }
+        if (DISPLAY_FLEX_GRID.test(body) && r.inMedia) {
+          offenders.push(`${f.path}: ${r.selectors} (flex/grid in @media)`)
+        }
+      }
+    }
+    expect(offenders.sort()).toEqual([])
+  })
+
+  it('only accepts static or fixed-origin href expressions', () => {
+    expect(isGuardedHref("'#section'")).toBe(true)
+    expect(isGuardedHref("'/tickets/ACME-1'")).toBe(true)
+    expect(isGuardedHref('`/tickets/${encodeURIComponent(id)}`')).toBe(true)
+    expect(isGuardedHref('`https://github.com/${path}`')).toBe(true)
+    expect(isGuardedHref('`/${path}`')).toBe(false)
+    expect(isGuardedHref('`https://${host}/path`')).toBe(false)
+  })
+
+  it('guards every dynamic <a href={...}> sink in non-test TSX', () => {
+    const offenders: string[] = []
+    for (const f of sourceFiles) {
+      for (const m of f.text.matchAll(/href=\{/g)) {
+        const at = m.index ?? 0
+        if (!/<a\s[^<>]*$/.test(f.text.slice(0, at))) continue
+        const open = at + 'href='.length
+        const expr = f.text.slice(open + 1, matchBrace(f.text, open))
+        if (!isGuardedHref(expr)) offenders.push(`${f.path}: href={${expr.trim()}}`)
+      }
+    }
+    expect(offenders.sort()).toEqual([])
+  })
+})

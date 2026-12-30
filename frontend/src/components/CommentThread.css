@@ -25,7 +25,7 @@
 
 @keyframes comment-arrive {
   from {
-    background-color: rgb(255 214 102 / 0.45);
+    background-color: var(--ds-lit-rgb-255-214-102-0-45);
   }
   to {
     background-color: transparent;

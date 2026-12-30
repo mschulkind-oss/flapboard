@@ -1,4 +1,5 @@
 import { useEffect, useId, useState, type ReactNode } from 'react'
+import { safeLinkHref } from '../api/safeUrl'
 import type { ProjectDirectory, ProjectInfo } from './MarkdownView'
 import './ProjectCard.css'
 
@@ -66,7 +67,7 @@ export function ProjectCardLink({
       }}
     >
       <a
-        href={href}
+        href={safeLinkHref(href, '/')}
         className={className}
         title={title}
         data-project-slug={slug}

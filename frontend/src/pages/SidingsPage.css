@@ -11,6 +11,11 @@
   color: var(--muted);
 }
 
+.sidings-paired > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .sidings-filters {
   display: flex;
   flex-wrap: wrap;
@@ -54,6 +59,16 @@
 
 @media (max-width: 900px) {
   .sidings-paired {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sidings-filters,
+  .sidings-status-segments {
+    max-width: 100%;
+  }
+
+  .sidings-status-segments {
+    display: flex;
+    flex-wrap: wrap;
   }
 }

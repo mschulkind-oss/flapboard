@@ -3,7 +3,7 @@ import type { FormEvent, ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { AppShell, Band, Badge, CmdCopy, DenseTable, Notice } from '../design-system'
 import type { DenseColumn } from '../design-system'
-import { safeExternalHref } from '../api/safeUrl'
+import { safeExternalHref, safeLinkHref } from '../api/safeUrl'
 import { NAV_LINES } from './nav'
 import { postUIAction, useUIView } from './uiFetch'
 import type { JudgmentRequest, OutboxCommentItem, OutboxView } from './uiTypes'
@@ -89,7 +89,8 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
       key: 'jump',
       header: 'Jump',
       width: 90,
-      render: (r) => (r.pending > 0 ? <a href={`#${r.anchor}`}>jump ↓</a> : <span>—</span>),
+      render: (r) =>
+        r.pending > 0 ? <a href={safeLinkHref(`#${r.anchor}`, '#')}>jump ↓</a> : <span>—</span>,
     },
   ]
 
@@ -581,7 +582,7 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
   if (view.PRActionsUnavailable) unavailable.push('PR actions')
   if (view.JudgmentRequestsUnavailable) unavailable.push('judgment requests')
   return (
-    <div className="ds-page" aria-label="Outbox">
+    <div className="ds-page outbox-page" aria-label="Outbox">
       <h1>Outbox</h1>
       <p>
         <Badge tone={view.HumanAuthenticated ? 'ok' : 'warn'}>
