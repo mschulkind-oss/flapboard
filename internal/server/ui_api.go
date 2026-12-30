@@ -124,9 +124,9 @@ func (s *Server) registerUIAPIRoutes() {
 		return
 	}
 	route := func(pattern string, h http.HandlerFunc) {
-		s.mux.Handle(pattern, s.webSecurityHeaders(s.requireUIWebAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.register(routeSpec{Pattern: pattern, Action: routePolicyAction(pattern), Tier: "UI read", Scope: "scoped", Handler: s.webSecurityHeaders(s.requireUIWebAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.serveUIView(w, r, h)
-		}))))
+		})))})
 	}
 	route("GET /v1/ui/board", s.handleWebBoard)
 	route("GET /v1/ui/tickets/{id}", s.handleWebTicket)
@@ -150,10 +150,7 @@ func (s *Server) registerUIMutationRoutes() {
 		return
 	}
 	gated := func(pattern string, fn http.HandlerFunc) {
-		s.mux.Handle(pattern, s.webSecurityHeaders(markUIJSONMutation(s.requireWebAuth(s.requireHumanApproval(fn), true))))
-	}
-	open := func(pattern string, fn http.HandlerFunc) {
-		s.mux.Handle(pattern, s.webSecurityHeaders(markUIJSONMutation(s.requireWebAuth(fn, true))))
+		s.register(routeSpec{Pattern: pattern, Action: routePolicyAction(pattern), Tier: "UI human-gated JSON", Scope: "scoped", HumanGate: true, Handler: s.webSecurityHeaders(markUIJSONMutation(s.requireWebAuth(s.requireHumanApproval(fn), true)))})
 	}
 	gated("POST /v1/ui/outbox/{ticket}/{cid}/approve", s.handleWebOutboxApprove)
 	gated("POST /v1/ui/outbox/{ticket}/{cid}/reject", s.handleWebOutboxReject)
@@ -173,6 +170,6 @@ func (s *Server) registerUIMutationRoutes() {
 	gated("POST /v1/ui/outbox/bridge/{id}/reject", s.handleWebOutboxBridgeReject)
 	gated("POST /v1/ui/outbox/pr-actions/{id}/reject", s.handleWebPRActionReject)
 	gated("POST /v1/ui/github/enable", s.handleWebGitHubEnable)
-	open("POST /v1/ui/feedback", s.handleWebFeedbackSubmit)
-	open("POST /v1/ui/sidings/{slug}/repo", s.handleWebSidingRepo)
+	gated("POST /v1/ui/feedback", s.handleWebFeedbackSubmit)
+	gated("POST /v1/ui/sidings/{slug}/repo", s.handleWebSidingRepo)
 }

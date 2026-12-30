@@ -150,8 +150,14 @@ func TestBridgeAPIAuthAndAllowlists(t *testing.T) {
 	if code := get(exportURL, ""); code != http.StatusUnauthorized {
 		t.Fatalf("anonymous export = %d, want 401", code)
 	}
-	if code := post(ts.URL+"/v1/bridges/nope/sync", peerTok, payloadOK); code != http.StatusNotFound {
-		t.Fatalf("unknown bridge sync = %d, want 404", code)
+	if code := post(ts.URL+"/v1/bridges/nope/sync", peerTok, `{`); code != http.StatusNotFound {
+		t.Fatalf("unknown bridge sync = %d, want 404 before JSON decode", code)
+	}
+	if code := post(syncURL, otherTok, `{`); code != http.StatusNotFound {
+		t.Fatalf("unauthorized configured bridge sync = %d, want 404 before JSON decode", code)
+	}
+	if code := post(syncURL, peerTok, `{`); code != http.StatusBadRequest {
+		t.Fatalf("authorized configured bridge bad JSON = %d, want 400", code)
 	}
 	if code := post(syncURL, peerTok, payloadOK); code != http.StatusOK {
 		t.Fatalf("in-allowlist bridge sync = %d, want 200", code)

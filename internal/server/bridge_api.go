@@ -88,16 +88,46 @@ func (s *Server) handleBridgeSync(w http.ResponseWriter, r *http.Request) {
 		writeNotFoundItem(w)
 		return
 	}
+	g := s.newReadGateForRequest(r)
+	// Authorize access to the bridge itself before decoding payload bytes or consulting their
+	// project mappings. The same 404 is used for an unknown bridge and a caller with no
+	// discoverable, bridge:sync-authorized project on its allowlist.
+	bridgeAuthorized := false
+	var discoverableDecisions []policy.Decision
+	for _, raw := range b.Projects {
+		local := normalizeAPISlug(raw)
+		if local == "" || !g.allowsProjectDiscover(local) {
+			continue
+		}
+		dec := g.projectDecision(policy.ActionBridgeSync, local)
+		discoverableDecisions = append(discoverableDecisions, dec)
+		if dec.Allowed {
+			bridgeAuthorized = true
+			break
+		}
+	}
+	if !bridgeAuthorized {
+		if len(discoverableDecisions) == 0 {
+			writeNotFoundItem(w)
+			return
+		}
+		for _, dec := range discoverableDecisions {
+			if !dec.Allowed {
+				recordBindingAudit(r, g.principal, dec)
+			}
+		}
+		writeNotFoundItem(w)
+		return
+	}
 	var payload model.BridgeSyncPayload
 	if !decodeSnapshotBody(w, r, &payload) {
 		return
 	}
 	locals, mapped := bridgeLocalProjectsForPayload(b, payload)
 	if !mapped {
-		writeError(w, http.StatusForbidden, "forbidden", "payload names a project outside the bridge allowlist")
+		writeNotFoundItem(w)
 		return
 	}
-	g := s.newReadGateForRequest(r)
 	// Evaluate in sorted slug order so the audit does not depend on payload order.
 	slices.Sort(locals)
 	var decisions, denied []policy.Decision
@@ -192,6 +222,16 @@ func (s *Server) bridgeOutboxVisible(gate *readGate, item model.BridgeOutboxItem
 	return locals, true
 }
 
+// webBridgeOutboxVisible reports whether the web caller may act on the held bridge item id.
+func (s *Server) webBridgeOutboxVisible(r *http.Request, id string) bool {
+	item, err := s.hub.Store().GetBridgeOutboxItem(id)
+	if err != nil {
+		return false
+	}
+	_, ok := s.bridgeOutboxVisible(s.newWebReadGateForRequest(r), item)
+	return ok
+}
+
 // handleWebOutboxBridgeApprove sends one held bridge payload to its peer. Host admin only.
 func (s *Server) handleWebOutboxBridgeApprove(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
@@ -200,6 +240,10 @@ func (s *Server) handleWebOutboxBridgeApprove(w http.ResponseWriter, r *http.Req
 	}
 	id := r.PathValue("id")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
+	if !s.webBridgeOutboxVisible(r, id) {
+		writeUIMutationError(w, r, http.StatusNotFound, "not found")
+		return
+	}
 	updated, err := s.hub.ApproveBridgeOutboxItem(r.Context(), id, s.outboxHumanActor(r))
 	// A failed send is recorded on the item (status failed, last_error) and shown on /outbox.
 	if err != nil && updated.Status != model.BridgeOutboxFailed {
@@ -217,6 +261,10 @@ func (s *Server) handleWebOutboxBridgeReject(w http.ResponseWriter, r *http.Requ
 	}
 	id := r.PathValue("id")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
+	if !s.webBridgeOutboxVisible(r, id) {
+		writeUIMutationError(w, r, http.StatusNotFound, "not found")
+		return
+	}
 	if _, err := s.hub.RejectBridgeOutboxItem(id, s.outboxHumanActor(r)); err != nil {
 		s.writeOutboxGateError(w, r, err)
 		return

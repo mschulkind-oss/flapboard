@@ -47,6 +47,10 @@ func (s *Server) subscriptionProject(w http.ResponseWriter, r *http.Request, act
 		writeError(w, http.StatusBadRequest, "invalid_project", "a subscribing project is required and cannot be the inbox")
 		return "", false
 	}
+	if sc := s.scopeProject(r); sc != "" && project != sc {
+		writeError(w, http.StatusForbidden, "scope_denied", fmt.Sprintf("project %q is outside this request's scope", project))
+		return "", false
+	}
 	if bound := s.boundProjects(r); len(bound) > 0 && !slices.Contains(bound, project) {
 		writeError(w, http.StatusForbidden, "scope_denied", fmt.Sprintf("project %q is outside this token's scope", project))
 		return "", false

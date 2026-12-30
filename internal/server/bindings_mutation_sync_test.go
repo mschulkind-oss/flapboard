@@ -344,8 +344,8 @@ func TestSyncAuditRecordsParticipantAndBinding(t *testing.T) {
 	if !strings.Contains(line, "participant=participant:view") || strings.Contains(line, "binding=") {
 		t.Fatalf("denied docs sync audit = %s", line)
 	}
-	if code, _ := doBindingReq(t, ts, http.MethodPost, "/v1/bridges/link/sync", "tok-view", spoof, bridge); code != http.StatusForbidden {
-		t.Fatalf("viewer bridge sync = %d, want 403", code)
+	if code, _ := doBindingReq(t, ts, http.MethodPost, "/v1/bridges/link/sync", "tok-view", spoof, bridge); code != http.StatusNotFound {
+		t.Fatalf("viewer bridge sync = %d, want 404", code)
 	}
 	line = findRequestLine(t, logs.String(), "/v1/bridges/link/sync")
 	if !strings.Contains(line, "participant=participant:view") || strings.Contains(line, "binding=") {

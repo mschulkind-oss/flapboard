@@ -349,6 +349,9 @@ func (s *Server) handleListRoadmap(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
+	for i := range out {
+		out[i] = g.projectEntryLinks(out[i])
+	}
 	hash, syncedAt := rows.hash, rows.syncedAt
 	if rows.hashErr != nil {
 		hash, syncedAt = "", time.Time{}
@@ -480,11 +483,15 @@ func (s *Server) handleMaterializeRoadmap(w http.ResponseWriter, r *http.Request
 		}
 		t = fresh.sanitizeTicket(t)
 	} else {
+		if !fresh.allowsTicket(t) {
+			writeNotFoundItem(w)
+			return
+		}
 		if vis, _ := s.hub.ResolveTicketVisibility(t); model.NormalizeVisibility(vis) == model.VisibilityPublic && fresh.publicRoadmapWithdrawn(slug) {
 			writeNotFoundItem(w)
 			return
 		}
-		t = fresh.redactRequest(t)
+		t = fresh.sanitizeTicket(t)
 	}
 	writeJSON(w, status, map[string]any{"ticket": t, "created": created})
 }

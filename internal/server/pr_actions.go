@@ -182,6 +182,10 @@ func (s *Server) handleWebPRActionApprove(w http.ResponseWriter, r *http.Request
 		b := r.PostFormValue("body")
 		body = &b
 	}
+	if !s.webPRActionVisible(r, r.PathValue("id")) {
+		writeUIMutationError(w, r, http.StatusNotFound, "not found")
+		return
+	}
 	_, _, err := s.hub.ApprovePRAction(r.Context(), r.PathValue("id"), hub.ApprovePRActionInput{
 		Actor: s.outboxHumanActor(r),
 		Body:  body,
@@ -199,6 +203,10 @@ func (s *Server) handleWebPRActionReject(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
+	if !s.webPRActionVisible(r, r.PathValue("id")) {
+		writeUIMutationError(w, r, http.StatusNotFound, "not found")
+		return
+	}
 	_, _, err := s.hub.RejectPRAction(r.Context(), r.PathValue("id"), hub.RejectPRActionInput{
 		Actor:  s.outboxHumanActor(r),
 		Reason: strings.TrimSpace(r.PostFormValue("reason")),
@@ -208,6 +216,15 @@ func (s *Server) handleWebPRActionReject(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeUIMutationOK(w, r, redirectTarget)
+}
+
+// webPRActionVisible reports whether the web caller's gate can see the PR action's ticket.
+func (s *Server) webPRActionVisible(r *http.Request, id string) bool {
+	action, err := s.hub.Store().GetPRAction(id)
+	if err != nil {
+		return false
+	}
+	return s.newWebReadGateForRequest(r).ticketIDReadable(action.TicketID)
 }
 
 func writePRActionWebError(w http.ResponseWriter, r *http.Request, err error) {

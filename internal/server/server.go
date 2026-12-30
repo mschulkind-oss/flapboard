@@ -74,6 +74,7 @@ type Server struct {
 	webDist       fs.FS
 	webCSP        string
 	mux           *http.ServeMux
+	routes        []routeSpec
 	logger        *slog.Logger
 	slowThreshold time.Duration
 	bootID        string
@@ -283,73 +284,73 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) registerRoutes() {
 	// Health is unauthenticated for liveness probes.
-	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
+	s.register(routeSpec{Pattern: "GET /v1/health", Action: routePolicyAction("GET /v1/health"), Handler: http.HandlerFunc(s.handleHealth), Tier: "public", Scope: "none", HumanGate: false})
 
 	// Authenticated API routes.
-	s.mux.Handle("GET /v1/projects", s.requireAuth(http.HandlerFunc(s.handleListProjects)))
-	s.mux.Handle("POST /v1/projects", s.requireAuth(http.HandlerFunc(s.handleAdoptProject)))
-	s.mux.Handle("PATCH /v1/projects/{slug}", s.requireAuth(http.HandlerFunc(s.handleUpdateProject)))
-	s.mux.Handle("POST /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleCreateTicket)))
-	s.mux.Handle("POST /v1/branch-events", s.requireAuth(http.HandlerFunc(s.handleBranchEvent)))
-	s.mux.Handle("POST /v1/release-events", s.requireAuth(http.HandlerFunc(s.handleReleaseEvent)))
-	s.mux.Handle("GET /v1/tickets", s.requireAuth(http.HandlerFunc(s.handleListTickets)))
-	s.mux.Handle("GET /v1/tickets/{id}", s.requireAuth(http.HandlerFunc(s.handleGetTicket)))
-	s.mux.Handle("GET /v1/tickets/{id}/graph", s.requireAuth(http.HandlerFunc(s.handleGetTicketGraph)))
-	s.mux.Handle("GET /v1/tickets/{id}/subscriptions", s.requireAuth(http.HandlerFunc(s.handleListSubscriptions)))
-	s.mux.Handle("PUT /v1/tickets/{id}/subscriptions", s.requireAuth(http.HandlerFunc(s.handlePutSubscription)))
-	s.mux.Handle("DELETE /v1/tickets/{id}/subscriptions", s.requireAuth(http.HandlerFunc(s.handleDeleteSubscription)))
-	s.mux.Handle("PATCH /v1/tickets/{id}", s.requireBearerOrAdminHumanSession(http.HandlerFunc(s.handleUpdateTicket)))
-	s.mux.Handle("POST /v1/tickets/{id}/watchers", s.requireAuth(http.HandlerFunc(s.handleAddWatchers)))
-	s.mux.Handle("DELETE /v1/tickets/{id}/watchers", s.requireAuth(http.HandlerFunc(s.handleRemoveWatchers)))
-	s.mux.Handle("GET /v1/attention", s.requireAuth(http.HandlerFunc(s.handleAttention)))
-	s.mux.Handle("POST /v1/tickets/{id}/ack", s.requireAuth(http.HandlerFunc(s.handleAckTicket)))
-	s.mux.Handle("POST /v1/tickets/{id}/ack-revision", s.requireAuth(http.HandlerFunc(s.handleAckTicketRevision)))
-	s.mux.Handle("POST /v1/tickets/{id}/defer", s.requireAuth(http.HandlerFunc(s.handleDeferTicket)))
-	s.mux.Handle("DELETE /v1/tickets/{id}/defer", s.requireAuth(http.HandlerFunc(s.handleCancelTicketDeferral)))
-	s.mux.Handle("POST /v1/tickets/{id}/comment-revision", s.requireAuth(http.HandlerFunc(s.handleAddCommentRevision)))
-	s.mux.Handle("POST /v1/tickets/{id}/response-revision", s.requireAuth(http.HandlerFunc(s.handleAddResponseRevision)))
-	s.mux.Handle("POST /v1/tickets/{id}/move", s.requireAuth(http.HandlerFunc(s.handleMoveTicket)))
-	s.mux.Handle("POST /v1/tickets/{id}/merge", s.requireAuth(http.HandlerFunc(s.handleMergeTicket)))
-	s.mux.Handle("POST /v1/tickets/{id}/comments", s.requireBearerOrAdminHumanSession(http.HandlerFunc(s.handleAddComment)))
-	s.mux.Handle("POST /v1/tickets/{id}/changes", s.requireAuth(http.HandlerFunc(s.handleTicketChanges)))
-	s.mux.Handle("POST /v1/requests", s.requireAuth(http.HandlerFunc(s.handleCreateRequest)))
-	s.mux.Handle("POST /v1/tickets/{id}/responses", s.requireBearerOrAdminHumanSession(http.HandlerFunc(s.handleAddResponse)))
-	s.mux.Handle("POST /v1/tickets/{id}/defect-verification", s.requireAuth(http.HandlerFunc(s.handleRecordDefectVerification)))
-	s.mux.Handle("DELETE /v1/tickets/{id}/defect-verification", s.requireAuth(http.HandlerFunc(s.handleClearDefectVerification)))
-	s.mux.Handle("POST /v1/tickets/{id}/trust", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleChangeTicketTrust)))
-	s.mux.Handle("POST /v1/tickets/{id}/comments/{cid}/trust", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleChangeCommentTrust)))
-	s.mux.Handle("GET /v1/tickets/{id}/trust-history", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListTrustHistory)))
-	s.mux.Handle("POST /v1/tickets/{id}/triage-complete", s.requireAuth(http.HandlerFunc(s.handleTriageComplete)))
-	s.mux.Handle("POST /v1/tickets/{id}/judgment-requests", s.requireAuth(http.HandlerFunc(s.handleCreateJudgmentRequest)))
-	s.mux.Handle("GET /v1/tickets/{id}/judgment-requests", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListJudgmentRequests)))
-	s.mux.Handle("POST /v1/tickets/{id}/pr-actions", s.requireAuth(http.HandlerFunc(s.handleProposePRAction)))
-	s.mux.Handle("GET /v1/outbox/pr-actions", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListPRActions)))
-	s.mux.Handle("POST /v1/prs/track", s.requireAuth(http.HandlerFunc(s.handleTrackPR)))
-	s.mux.Handle("PATCH /v1/tickets/{id}/comments/{cid}", s.requireAuth(http.HandlerFunc(s.handleUpdateComment)))
-	s.mux.Handle("POST /v1/auth/human-code", http.HandlerFunc(s.handleCreateHumanCode))
-	s.mux.Handle("POST /v1/tickets/{id}/upstream", s.requireHumanApproval(http.HandlerFunc(s.handleUpstreamTicket)))
-	s.mux.Handle("GET /v1/github/status", s.requireAuthOrWebSession(http.HandlerFunc(s.handleGitHubStatus)))
-	s.mux.Handle("GET /v1/policy/explain", s.requireAuthOrHumanSession(http.HandlerFunc(s.handlePolicyExplain)))
-	s.mux.Handle("GET /v1/policy/rules", s.requireAuthOrHumanSession(http.HandlerFunc(s.handlePolicyRules)))
-	s.mux.Handle("POST /v1/policy/proposals", s.requireAuth(http.HandlerFunc(s.handleCreatePolicyProposal)))
-	s.mux.Handle("GET /v1/search", s.requireAuth(http.HandlerFunc(s.handleSearch)))
-	s.mux.Handle("GET /v1/events", s.requireAuthOrHumanSession(http.HandlerFunc(s.handleEvents)))
-	s.mux.Handle("POST /v1/admin/reindex", s.requireAuth(http.HandlerFunc(s.handleReindex)))
-	s.mux.Handle("POST /v1/projects/{slug}/roadmap/sync", s.requireAuth(http.HandlerFunc(s.handleSyncRoadmap)))
-	s.mux.Handle("POST /v1/bridges/{name}/sync", s.requireAuth(http.HandlerFunc(s.handleBridgeSync)))
-	s.mux.Handle("GET /v1/bridges/{name}/export", s.requireAuth(http.HandlerFunc(s.handleBridgeExport)))
-	s.mux.Handle("GET /v1/projects/{slug}/roadmap", s.requireAuth(http.HandlerFunc(s.handleListRoadmap)))
-	s.mux.Handle("POST /v1/projects/{slug}/roadmap/retrieve", s.requireAuth(http.HandlerFunc(s.handleRetrievePublicRoadmap)))
-	s.mux.Handle("POST /v1/projects/{slug}/roadmap/materialize", s.requireAuth(http.HandlerFunc(s.handleMaterializeRoadmap)))
-	s.mux.Handle("POST /v1/projects/{slug}/docs/sync", s.requireAuth(http.HandlerFunc(s.handleSyncDocs)))
-	s.mux.Handle("GET /v1/projects/{slug}/docs", s.requireAuth(http.HandlerFunc(s.handleListDocs)))
-	s.mux.Handle("GET /v1/projects/{slug}/docs/{path...}", s.requireAuth(http.HandlerFunc(s.handleGetDoc)))
-	s.mux.Handle("GET /v1/projects/{slug}/charter", s.requireAuth(http.HandlerFunc(s.handleGetCharter)))
-	s.mux.Handle("PUT /v1/projects/{slug}/charter", s.requireAuth(http.HandlerFunc(s.handlePublishCharter)))
-	s.mux.Handle("GET /v1/projects/{slug}/roadmap/versions", s.requireAuth(http.HandlerFunc(s.handleListAudienceVersions)))
-	s.mux.Handle("POST /v1/projects/{slug}/roadmap/versions/{audience}", s.requireAuth(http.HandlerFunc(s.handlePublishAudienceVersion)))
-	s.mux.Handle("POST /v1/projects/{slug}/roadmap/versions/{audience}/refresh", s.requireAuth(http.HandlerFunc(s.handleRefreshAudienceVersion)))
-	s.mux.Handle("POST /v1/projects/{slug}/roadmap/verification", s.requireAuth(http.HandlerFunc(s.handleRecordRoadmapVerification)))
+	s.register(routeSpec{Pattern: "GET /v1/projects", Action: routePolicyAction("GET /v1/projects"), Handler: s.requireAuth(http.HandlerFunc(s.handleListProjects)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/projects", Action: routePolicyAction("POST /v1/projects"), Handler: s.requireAuth(http.HandlerFunc(s.handleAdoptProject)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "PATCH /v1/projects/{slug}", Action: routePolicyAction("PATCH /v1/projects/{slug}"), Handler: s.requireAuth(http.HandlerFunc(s.handleUpdateProject)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets", Action: routePolicyAction("POST /v1/tickets"), Handler: s.requireAuth(http.HandlerFunc(s.handleCreateTicket)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/branch-events", Action: routePolicyAction("POST /v1/branch-events"), Handler: s.requireAuth(http.HandlerFunc(s.handleBranchEvent)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/release-events", Action: routePolicyAction("POST /v1/release-events"), Handler: s.requireAuth(http.HandlerFunc(s.handleReleaseEvent)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/tickets", Action: routePolicyAction("GET /v1/tickets"), Handler: s.requireAuth(http.HandlerFunc(s.handleListTickets)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/tickets/{id}", Action: routePolicyAction("GET /v1/tickets/{id}"), Handler: s.requireAuth(http.HandlerFunc(s.handleGetTicket)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/tickets/{id}/graph", Action: routePolicyAction("GET /v1/tickets/{id}/graph"), Handler: s.requireAuth(http.HandlerFunc(s.handleGetTicketGraph)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/tickets/{id}/subscriptions", Action: routePolicyAction("GET /v1/tickets/{id}/subscriptions"), Handler: s.requireAuth(http.HandlerFunc(s.handleListSubscriptions)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "PUT /v1/tickets/{id}/subscriptions", Action: routePolicyAction("PUT /v1/tickets/{id}/subscriptions"), Handler: s.requireAuth(http.HandlerFunc(s.handlePutSubscription)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "DELETE /v1/tickets/{id}/subscriptions", Action: routePolicyAction("DELETE /v1/tickets/{id}/subscriptions"), Handler: s.requireAuth(http.HandlerFunc(s.handleDeleteSubscription)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "PATCH /v1/tickets/{id}", Action: routePolicyAction("PATCH /v1/tickets/{id}"), Handler: s.requireBearerOrAdminHumanSession(http.HandlerFunc(s.handleUpdateTicket)), Tier: "requireBearerOrAdminHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/watchers", Action: routePolicyAction("POST /v1/tickets/{id}/watchers"), Handler: s.requireAuth(http.HandlerFunc(s.handleAddWatchers)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "DELETE /v1/tickets/{id}/watchers", Action: routePolicyAction("DELETE /v1/tickets/{id}/watchers"), Handler: s.requireAuth(http.HandlerFunc(s.handleRemoveWatchers)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/attention", Action: routePolicyAction("GET /v1/attention"), Handler: s.requireAuth(http.HandlerFunc(s.handleAttention)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/ack", Action: routePolicyAction("POST /v1/tickets/{id}/ack"), Handler: s.requireAuth(http.HandlerFunc(s.handleAckTicket)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/ack-revision", Action: routePolicyAction("POST /v1/tickets/{id}/ack-revision"), Handler: s.requireAuth(http.HandlerFunc(s.handleAckTicketRevision)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/defer", Action: routePolicyAction("POST /v1/tickets/{id}/defer"), Handler: s.requireAuth(http.HandlerFunc(s.handleDeferTicket)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "DELETE /v1/tickets/{id}/defer", Action: routePolicyAction("DELETE /v1/tickets/{id}/defer"), Handler: s.requireAuth(http.HandlerFunc(s.handleCancelTicketDeferral)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/comment-revision", Action: routePolicyAction("POST /v1/tickets/{id}/comment-revision"), Handler: s.requireAuth(http.HandlerFunc(s.handleAddCommentRevision)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/response-revision", Action: routePolicyAction("POST /v1/tickets/{id}/response-revision"), Handler: s.requireAuth(http.HandlerFunc(s.handleAddResponseRevision)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/move", Action: routePolicyAction("POST /v1/tickets/{id}/move"), Handler: s.requireAuth(http.HandlerFunc(s.handleMoveTicket)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/merge", Action: routePolicyAction("POST /v1/tickets/{id}/merge"), Handler: s.requireAuth(http.HandlerFunc(s.handleMergeTicket)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/comments", Action: routePolicyAction("POST /v1/tickets/{id}/comments"), Handler: s.requireBearerOrAdminHumanSession(http.HandlerFunc(s.handleAddComment)), Tier: "requireBearerOrAdminHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/changes", Action: routePolicyAction("POST /v1/tickets/{id}/changes"), Handler: s.requireAuth(http.HandlerFunc(s.handleTicketChanges)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/requests", Action: routePolicyAction("POST /v1/requests"), Handler: s.requireAuth(http.HandlerFunc(s.handleCreateRequest)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/responses", Action: routePolicyAction("POST /v1/tickets/{id}/responses"), Handler: s.requireBearerOrAdminHumanSession(http.HandlerFunc(s.handleAddResponse)), Tier: "requireBearerOrAdminHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/defect-verification", Action: routePolicyAction("POST /v1/tickets/{id}/defect-verification"), Handler: s.requireAuth(http.HandlerFunc(s.handleRecordDefectVerification)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "DELETE /v1/tickets/{id}/defect-verification", Action: routePolicyAction("DELETE /v1/tickets/{id}/defect-verification"), Handler: s.requireAuth(http.HandlerFunc(s.handleClearDefectVerification)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/trust", Action: routePolicyAction("POST /v1/tickets/{id}/trust"), Handler: s.requireAuthOrHumanSession(http.HandlerFunc(s.handleChangeTicketTrust)), Tier: "requireAuthOrHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/comments/{cid}/trust", Action: routePolicyAction("POST /v1/tickets/{id}/comments/{cid}/trust"), Handler: s.requireAuthOrHumanSession(http.HandlerFunc(s.handleChangeCommentTrust)), Tier: "requireAuthOrHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/tickets/{id}/trust-history", Action: routePolicyAction("GET /v1/tickets/{id}/trust-history"), Handler: s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListTrustHistory)), Tier: "requireAuthOrHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/triage-complete", Action: routePolicyAction("POST /v1/tickets/{id}/triage-complete"), Handler: s.requireAuth(http.HandlerFunc(s.handleTriageComplete)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/judgment-requests", Action: routePolicyAction("POST /v1/tickets/{id}/judgment-requests"), Handler: s.requireAuth(http.HandlerFunc(s.handleCreateJudgmentRequest)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/tickets/{id}/judgment-requests", Action: routePolicyAction("GET /v1/tickets/{id}/judgment-requests"), Handler: s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListJudgmentRequests)), Tier: "requireAuthOrHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/pr-actions", Action: routePolicyAction("POST /v1/tickets/{id}/pr-actions"), Handler: s.requireAuth(http.HandlerFunc(s.handleProposePRAction)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/outbox/pr-actions", Action: routePolicyAction("GET /v1/outbox/pr-actions"), Handler: s.requireAuthOrHumanSession(http.HandlerFunc(s.handleListPRActions)), Tier: "requireAuthOrHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/prs/track", Action: routePolicyAction("POST /v1/prs/track"), Handler: s.requireAuth(http.HandlerFunc(s.handleTrackPR)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "PATCH /v1/tickets/{id}/comments/{cid}", Action: routePolicyAction("PATCH /v1/tickets/{id}/comments/{cid}"), Handler: s.requireAuth(http.HandlerFunc(s.handleUpdateComment)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/auth/human-code", Action: routePolicyAction("POST /v1/auth/human-code"), Handler: http.HandlerFunc(s.handleCreateHumanCode), Tier: "public", Scope: "none", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/tickets/{id}/upstream", Action: routePolicyAction("POST /v1/tickets/{id}/upstream"), Handler: s.requireHumanApproval(http.HandlerFunc(s.handleUpstreamTicket)), Tier: "requireHumanApproval", Scope: "scoped", HumanGate: true})
+	s.register(routeSpec{Pattern: "GET /v1/github/status", Action: routePolicyAction("GET /v1/github/status"), Handler: s.requireAuthOrWebSession(http.HandlerFunc(s.handleGitHubStatus)), Tier: "requireAuthOrWebSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/policy/explain", Action: routePolicyAction("GET /v1/policy/explain"), Handler: s.requireAuthOrHumanSession(http.HandlerFunc(s.handlePolicyExplain)), Tier: "requireAuthOrHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/policy/rules", Action: routePolicyAction("GET /v1/policy/rules"), Handler: s.requireAuthOrHumanSession(http.HandlerFunc(s.handlePolicyRules)), Tier: "requireAuthOrHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/policy/proposals", Action: routePolicyAction("POST /v1/policy/proposals"), Handler: s.requireAuth(http.HandlerFunc(s.handleCreatePolicyProposal)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/search", Action: routePolicyAction("GET /v1/search"), Handler: s.requireAuth(http.HandlerFunc(s.handleSearch)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/events", Action: routePolicyAction("GET /v1/events"), Handler: s.requireAuthOrHumanSession(http.HandlerFunc(s.handleEvents)), Tier: "requireAuthOrHumanSession", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/admin/reindex", Action: routePolicyAction("POST /v1/admin/reindex"), Handler: s.requireAdmin(http.HandlerFunc(s.handleReindex)), Tier: "requireAdminAuth", Scope: "unscoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/projects/{slug}/roadmap/sync", Action: routePolicyAction("POST /v1/projects/{slug}/roadmap/sync"), Handler: s.requireAuth(http.HandlerFunc(s.handleSyncRoadmap)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/bridges/{name}/sync", Action: routePolicyAction("POST /v1/bridges/{name}/sync"), Handler: s.requireAuth(http.HandlerFunc(s.handleBridgeSync)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/bridges/{name}/export", Action: routePolicyAction("GET /v1/bridges/{name}/export"), Handler: s.requireAuth(http.HandlerFunc(s.handleBridgeExport)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/projects/{slug}/roadmap", Action: routePolicyAction("GET /v1/projects/{slug}/roadmap"), Handler: s.requireAuth(http.HandlerFunc(s.handleListRoadmap)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/projects/{slug}/roadmap/retrieve", Action: routePolicyAction("POST /v1/projects/{slug}/roadmap/retrieve"), Handler: s.requireAuth(http.HandlerFunc(s.handleRetrievePublicRoadmap)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/projects/{slug}/roadmap/materialize", Action: routePolicyAction("POST /v1/projects/{slug}/roadmap/materialize"), Handler: s.requireAuth(http.HandlerFunc(s.handleMaterializeRoadmap)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/projects/{slug}/docs/sync", Action: routePolicyAction("POST /v1/projects/{slug}/docs/sync"), Handler: s.requireAuth(http.HandlerFunc(s.handleSyncDocs)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/projects/{slug}/docs", Action: routePolicyAction("GET /v1/projects/{slug}/docs"), Handler: s.requireAuth(http.HandlerFunc(s.handleListDocs)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/projects/{slug}/docs/{path...}", Action: routePolicyAction("GET /v1/projects/{slug}/docs/{path...}"), Handler: s.requireAuth(http.HandlerFunc(s.handleGetDoc)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/projects/{slug}/charter", Action: routePolicyAction("GET /v1/projects/{slug}/charter"), Handler: s.requireAuth(http.HandlerFunc(s.handleGetCharter)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "PUT /v1/projects/{slug}/charter", Action: routePolicyAction("PUT /v1/projects/{slug}/charter"), Handler: s.requireAuth(http.HandlerFunc(s.handlePublishCharter)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "GET /v1/projects/{slug}/roadmap/versions", Action: routePolicyAction("GET /v1/projects/{slug}/roadmap/versions"), Handler: s.requireAuth(http.HandlerFunc(s.handleListAudienceVersions)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/projects/{slug}/roadmap/versions/{audience}", Action: routePolicyAction("POST /v1/projects/{slug}/roadmap/versions/{audience}"), Handler: s.requireAuth(http.HandlerFunc(s.handlePublishAudienceVersion)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/projects/{slug}/roadmap/versions/{audience}/refresh", Action: routePolicyAction("POST /v1/projects/{slug}/roadmap/versions/{audience}/refresh"), Handler: s.requireAuth(http.HandlerFunc(s.handleRefreshAudienceVersion)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
+	s.register(routeSpec{Pattern: "POST /v1/projects/{slug}/roadmap/verification", Action: routePolicyAction("POST /v1/projects/{slug}/roadmap/verification"), Handler: s.requireAuth(http.HandlerFunc(s.handleRecordRoadmapVerification)), Tier: "requireAuth", Scope: "scoped", HumanGate: false})
 
 	// Read-only JSON view models for the Vite/React UI (same handlers and scoping as /ui HTML).
 	s.registerUIAPIRoutes()
@@ -357,7 +358,7 @@ func (s *Server) registerRoutes() {
 	// Embedded read-only Web UI (enabled by default).
 	if !s.opts.DisableWebUI {
 		webRoute := func(pattern string, fn http.HandlerFunc) {
-			s.mux.Handle(pattern, s.webSecurityHeaders(fn))
+			s.register(routeSpec{Pattern: pattern, Action: routePolicyAction(pattern), Handler: s.webSecurityHeaders(fn), Tier: "web public", Scope: "none"})
 		}
 		protectedWebRoute := func(pattern string, fn http.HandlerFunc, isSSE bool) {
 			wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -366,10 +367,10 @@ func (s *Server) registerRoutes() {
 				}
 				fn(w, r)
 			})
-			s.mux.Handle(pattern, s.webSecurityHeaders(s.requireWebAuth(wrapped, isSSE)))
+			s.register(routeSpec{Pattern: pattern, Action: routePolicyAction(pattern), Handler: s.webSecurityHeaders(s.requireWebAuth(wrapped, isSSE)), Tier: "web protected", Scope: "none"})
 		}
 		humanGatedWebRoute := func(pattern string, fn http.HandlerFunc) {
-			s.mux.Handle(pattern, s.webSecurityHeaders(s.requireWebAuth(s.requireHumanApproval(fn), false)))
+			s.register(routeSpec{Pattern: pattern, Action: routePolicyAction(pattern), Handler: s.webSecurityHeaders(s.requireWebAuth(s.requireHumanApproval(fn), false)), Tier: "web human-gated", Scope: "scoped", HumanGate: true})
 		}
 		webRoute("GET /auth/human", s.handleHumanCodeExchange)
 		// Browser pages are served by the embedded SPA shell; the React pages read
@@ -399,10 +400,10 @@ func (s *Server) registerRoutes() {
 		protectedWebRoute("GET /sidings", s.handleSPA, false)
 		protectedWebRoute("GET /external", s.handleSPA, false)
 		protectedWebRoute("GET /feedback", s.handleSPA, false)
-		protectedWebRoute("POST /ui/feedback", s.handleWebFeedbackSubmit, false)
+		humanGatedWebRoute("POST /ui/feedback", s.handleWebFeedbackSubmit)
 		humanGatedWebRoute("POST /ui/github/enable", s.handleWebGitHubEnable)
 		humanGatedWebRoute("POST /ui/roadmap/{slug}/versions/{audience}/approve", s.handleWebRoadmapApprove)
-		protectedWebRoute("POST /ui/sidings/{slug}/repo", s.handleWebSidingRepo, false)
+		humanGatedWebRoute("POST /ui/sidings/{slug}/repo", s.handleWebSidingRepo)
 		protectedWebRoute("GET /tickets/{id}", s.handleSPA, false)
 		webRoute("GET /assets/{path...}", s.handleSPAAsset)
 		webRoute("GET /favicon.svg", s.handleWebFavicon)
@@ -931,15 +932,18 @@ func (s *Server) handleWebLoginPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWebLogout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     s.webAuthCookieName(),
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
-	})
+	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	for _, name := range s.allSessionCookieNames() {
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+			Secure:   secure,
+		})
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
@@ -1183,11 +1187,25 @@ func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if bound := s.boundProjects(r); len(bound) > 0 && !slices.Contains(bound, strings.ToLower(strings.TrimSpace(req.Slug))) {
+	slug := strings.ToLower(strings.TrimSpace(req.Slug))
+	if strings.TrimSpace(req.FromInbox) != "" {
+		if scope := s.scopeProject(r); scope != "" && scope != model.InboxProject {
+			writeError(w, http.StatusNotFound, "not_found", "inbox is outside the request scope")
+			return
+		}
+		if bound := s.boundProjects(r); len(bound) > 0 && !slices.Contains(bound, model.InboxProject) {
+			writeError(w, http.StatusForbidden, "project_out_of_scope", "inbox is outside the token's bound projects")
+			return
+		}
+		if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketMove, policy.Resource{Project: model.InboxProject}); !ok {
+			return
+		}
+	}
+	if bound := s.boundProjects(r); len(bound) > 0 && !slices.Contains(bound, slug) {
 		writeError(w, http.StatusForbidden, "project_out_of_scope", fmt.Sprintf("project %q is outside token bound project(s): %s", req.Slug, strings.Join(bound, ", ")))
 		return
 	}
-	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketUpdate, policy.Resource{Project: strings.ToLower(strings.TrimSpace(req.Slug))}); !ok {
+	if _, ok := s.enforceActionPolicy(w, r, policy.ActionTicketUpdate, policy.Resource{Project: slug}); !ok {
 		return
 	}
 
@@ -1216,7 +1234,9 @@ func (s *Server) handleAdoptProject(w http.ResponseWriter, r *http.Request) {
 	movedResponses := make([]map[string]any, 0, len(moved))
 	movedGate := s.newReadGateForRequest(r)
 	for _, t := range moved {
-		movedResponses = append(movedResponses, ticketResponse(movedGate.deriveTicket(t)))
+		if movedGate.allowsTicket(t) {
+			movedResponses = append(movedResponses, ticketResponse(movedGate.sanitizeTicket(t)))
+		}
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"project": adopted,
@@ -4374,6 +4394,10 @@ func (s *Server) handleWebOutboxApprove(w http.ResponseWriter, r *http.Request) 
 	ticketID := r.PathValue("ticket")
 	cid := r.PathValue("cid")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
+	if !s.newWebReadGateForRequest(r).ticketIDReadable(ticketID) {
+		writeUIMutationError(w, r, http.StatusNotFound, "not found")
+		return
+	}
 
 	var bodyPtr *string
 	if r.PostForm.Has("body") {
@@ -4424,6 +4448,10 @@ func (s *Server) handleWebOutboxReject(w http.ResponseWriter, r *http.Request) {
 	ticketID := r.PathValue("ticket")
 	cid := r.PathValue("cid")
 	redirectTarget := sanitizeRedirectPath(r.PostFormValue("redirect"), "/outbox")
+	if !s.newWebReadGateForRequest(r).ticketIDReadable(ticketID) {
+		writeUIMutationError(w, r, http.StatusNotFound, "not found")
+		return
+	}
 
 	actor := "human"
 	if s.opts.TrustActorHeader {
@@ -4630,6 +4658,10 @@ func (s *Server) handleUpstreamTicket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWebGitHubEnable(w http.ResponseWriter, r *http.Request) {
+	if s.scopeProject(r) != "" {
+		writeUIMutationError(w, r, http.StatusForbidden, "github enable is host-wide and not available to project-scoped requests")
+		return
+	}
 	if strings.TrimSpace(s.opts.ConfigPath) == "" {
 		writeUIMutationError(w, r, http.StatusInternalServerError, "config path is not configured")
 		return
@@ -4655,6 +4687,10 @@ func (s *Server) handleWebGitHubEnable(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 	slug := strings.ToLower(strings.TrimSpace(r.PathValue("slug")))
+	if !s.newWebReadGateForRequest(r).allowsProjectDiscover(slug) {
+		writeUIMutationError(w, r, http.StatusNotFound, "not_found")
+		return
+	}
 	var repo, redirectRaw string
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "application/json") {
@@ -4707,15 +4743,10 @@ func (s *Server) handleWebSidingRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	actor := "human"
-	if s.opts.TrustActorHeader {
-		if hdr := strings.TrimSpace(r.Header.Get("X-Actor")); hdr != "" {
-			actor = hdr
-		}
-	}
 	updated, err := s.hub.UpdateProject(slug, hub.UpdateProjectInput{
-		Repo:  &repo,
-		Actor: actor,
+		Repo:         &repo,
+		Actor:        s.outboxHumanActor(r),
+		ScopeProject: s.scopeProject(r),
 	})
 	if err != nil {
 		if uiJSON(r) {
@@ -4787,6 +4818,10 @@ func (s *Server) handleWebFeedback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request) {
+	if sc := s.scopeProject(r); sc != "" && sc != hub.SelfFeedbackProject {
+		writeUIMutationError(w, r, http.StatusNotFound, "not_found")
+		return
+	}
 	cfg := s.hub.Config()
 	if cfg != nil && !cfg.GitHubUpstream.EffectiveAllowSelfFeedback() {
 		if uiJSON(r) {
@@ -4805,14 +4840,13 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var title, body, kind, approvedBy string
+	var title, body, kind string
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "application/json") {
 		var req struct {
-			Title      string `json:"title"`
-			Body       string `json:"body"`
-			Kind       string `json:"kind"`
-			ApprovedBy string `json:"approved_by"`
+			Title string `json:"title"`
+			Body  string `json:"body"`
+			Kind  string `json:"kind"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -4821,7 +4855,6 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 		title = req.Title
 		body = req.Body
 		kind = req.Kind
-		approvedBy = req.ApprovedBy
 	} else {
 		if err := r.ParseForm(); err != nil {
 			writeUIMutationError(w, r, http.StatusBadRequest, "invalid form submission")
@@ -4830,7 +4863,6 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 		title = r.PostFormValue("title")
 		body = r.PostFormValue("body")
 		kind = r.PostFormValue("kind")
-		approvedBy = r.PostFormValue("approved_by")
 	}
 
 	title = strings.TrimSpace(title)
@@ -4846,13 +4878,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 	if kind == "" {
 		kind = "idea"
 	}
-	approvedBy = strings.TrimSpace(approvedBy)
-	if approvedBy == "" {
-		approvedBy = strings.TrimSpace(r.Header.Get("X-Actor"))
-	}
-	if approvedBy == "" {
-		approvedBy = "human"
-	}
+	approvedBy := s.outboxHumanActor(r)
 	if !isHumanActor(approvedBy) {
 		if uiJSON(r) {
 			writeError(w, http.StatusForbidden, "human_required", "upstream issue creation requires a human actor")
@@ -4910,7 +4936,7 @@ func (s *Server) handleWebFeedbackSubmit(w http.ResponseWriter, r *http.Request)
 
 	if uiJSON(r) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ticket":  updated,
+			"ticket":  s.newWebReadGateForRequest(r).sanitizeTicket(updated),
 			"comment": comment,
 		})
 		return
@@ -5539,6 +5565,10 @@ func (s *Server) handleWebRoadmapApprove(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	slug := normalizeAPISlug(r.PathValue("slug"))
+	if !s.newWebReadGateForRequest(r).allowsProjectDiscover(slug) {
+		writeUIMutationError(w, r, http.StatusNotFound, "not found")
+		return
+	}
 	audience := r.PathValue("audience")
 	hash := strings.TrimSpace(r.PostFormValue("content_hash"))
 	if _, err := s.hub.ApproveAudienceVersion(slug, audience, hash, "human:browser"); err != nil {
