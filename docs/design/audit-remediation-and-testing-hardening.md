@@ -2,7 +2,7 @@
 title: "Static-Audit Remediation and Systemic Testing Hardening"
 status: accepted
 stage: DECIDED
-updated: 2026-12-29
+updated: 2026-12-30
 next: "Execute tasks ar-1 through ar-12 in audit-remediation-and-testing-hardening-plan.md via the 5-lane AGY drain."
 tags: [design, security, reliability, testing, ci]
 summary: "Settled remediation and systemic test-architecture decisions closing 32 blockers and major defects uncovered by the full-repo static audit and 5 Whys root-cause analysis."
@@ -38,8 +38,8 @@ The follow-up 5 Whys investigation traced how these escaped `go test -race`, Vit
 
 ### `AR-D2`: Declarative server route registry, unified write loader, and exhaustive sanitizer
 
-- Replace raw `s.mux.Handle` calls in `internal/server/server.go` and `internal/server/ui_api.go` with a declarative `routeSpec` registry declaring auth tier, human-gate/CSRF requirement, scope class, and policy action, guarded by an AST test forbidding raw `mux.Handle` outside the registry.
-- Wrap `POST /ui/feedback`, `/v1/ui/feedback`, `/ui/sidings/{slug}/repo`, and `/v1/ui/sidings/{slug}/repo` in `humanGatedWebRoute` with CSRF and scope checks. Require admin/unscoped auth on `POST /v1/admin/reindex`. Clear both session cookies (`fb_session`, `flapboard_human_session`) on `POST /logout`. Enforce `inbox` scope and ticket sanitization on `handleAdoptProject` `from_inbox`, `boundProjects` + `enforceActionPolicy` on `POST /v1/policy/proposals`, `X-Scope-Project` on Web Outbox and subscription mutations, and auth/discoverability on `POST /v1/bridges/{name}/sync` (including empty payloads) and roadmap source views.
+- Replace raw `s.mux.Handle` / `s.mux.HandleFunc` calls in `internal/server/server.go` and `internal/server/ui_api.go` with a declarative `routeSpec` registry declaring auth tier, human-gate/CSRF requirement, scope class, and policy action, guarded by an AST test forbidding raw mux registration outside the registry.
+- Wrap `POST /ui/feedback`, `/v1/ui/feedback`, `/ui/sidings/{slug}/repo`, and `/v1/ui/sidings/{slug}/repo` in `humanGatedWebRoute` / gated JSON mutation middleware with CSRF, scope, and server-derived human actor checks. Require admin/unscoped hub bearer auth (`policy.PrincipalHub` with no project/binding/`X-Scope-Project` confinement) on `POST /v1/admin/reindex`. Clear both session cookies (`s.webAuthCookieName()`, default `config.DefaultWebAuthCookieName` = `"flapboard_web_token"`, and `humanSessionCookieName` = `"flapboard_human_session"`) via a shared `allSessionCookieNames()` helper on `POST /logout`. Enforce `inbox` scope and ticket sanitization on `handleAdoptProject` `from_inbox`, `boundProjects` + `enforceActionPolicy` (`policy.ActionPolicyPropose`) on `POST /v1/policy/proposals`, `X-Scope-Project` on Web Outbox / human-gated web mutations and `subscription_api.go` (`subscriptionProject`), and auth/discoverability on `POST /v1/bridges/{name}/sync` (including empty payloads) and roadmap source views (`handleListRoadmap` link projection and `handleMaterializeRoadmap` ticket read gate + sanitization).
 - Introduce one `loadTicketForWrite` helper (fixing `trust_api.go`'s `err != nil ||` short-circuit 200 bug and eliminating `403` vs `404` existence oracles on `enforceTicketPolicy`, `enforceUpdateTicketPolicy`, `enforceTicketMovePolicy`, and `composite.go`), one shared `addCommentInput` constructor (propagating token `Provenance`/`Trust` to `handleAddResponse` and `handleAddResponseRevision`), and principal+project-scoped `Idempotency-Key` with unconditional `!gate.allowsTicket(created)` replay checks.
 - Redact `Ticket.DuplicateOf`, `Ticket.Reporter`, `Event.Actor`, and `ticket.merged` payload refs, and add a reflection-enforced `sanitize_exhaustive_test.go` canary test that fails if any exported field on `Ticket`, `Comment`, or `Event` is unclassified.
 
