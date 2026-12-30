@@ -34,14 +34,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	packageName = "flapboard"
 	importName  = "flapboard"
-	versionPkg  = "github.com/mschulkind-oss/flapboard/internal/cli"
+	versionPkg  = "github.com/mschulkind-oss/flapboard/internal/buildinfo"
 
 	// creatorUnix is the ZIP "version made by" host-system byte (3 == Unix).
 	// Go's zip writer preserves the high byte and stamps the low byte with the
@@ -149,6 +151,10 @@ func run() error {
 		return fmt.Errorf("unknown platforms: %s", strings.Join(unknown, ", "))
 	}
 
+	if _, err := semverToPEP440(*version); err != nil {
+		return err
+	}
+
 	root := repoRoot()
 	commit := gitCommit(root)
 
@@ -205,25 +211,48 @@ func gitCommit(root string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// stampLdflags is the -ldflags a wheel's binaries carry. A release names its commit:
-// the version string is <version>+g<commit>, the form goreleaser and the Homebrew
-// formula stamp (OQ-DA2, ruled 2026-10-16), while the wheel's own version stays the
-// plain release version. With no commit known, both stamps fall back to the version.
-func stampLdflags(version, _ string) string {
-	return "-s -w -X " + versionPkg + ".Version=" + version
+// stampLdflags stamps the same build metadata as the other release builders.
+func stampLdflags(version, commit string) string {
+	root := repoRoot()
+	dirty := "false"
+	cmd := exec.Command("git", "status", "--porcelain")
+	cmd.Dir = root
+	if out, err := cmd.Output(); err == nil && len(out) > 0 {
+		dirty = "true"
+	}
+	return "-s -w -X " + versionPkg + ".version=" + version +
+		" -X " + versionPkg + ".commit=" + commit +
+		" -X " + versionPkg + ".dirty=" + dirty +
+		" -X " + versionPkg + ".buildTime=" + time.Now().UTC().Format(time.RFC3339)
+}
+
+var releaseVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)[.-]?(0|[1-9][0-9]*))?$`)
+
+// semverToPEP440 maps supported release prereleases (rc1, rc.1, rc-1 and so on) to
+// Python's canonical spelling. The same grammar gates release-request.yml.
+// Refuse unsupported prereleases rather than silently publishing a different version.
+func semverToPEP440(version string) (string, error) {
+	m := releaseVersionPattern.FindStringSubmatch(version)
+	if m == nil {
+		return "", fmt.Errorf("unsupported release version %q (want X.Y.Z or X.Y.Z-{alpha,beta,rc}[.-]N)", version)
+	}
+	base := m[1] + "." + m[2] + "." + m[3]
+	if m[4] == "" {
+		return base, nil
+	}
+	suffix := map[string]string{"alpha": "a", "beta": "b", "rc": "rc"}[m[4]]
+	return base + suffix + m[5], nil
 }
 
 // compileBinaries cross-compiles every host binary for one platform and returns
-// script-name -> bytes. The ldflags set is the retired Python builder's, kept
-// when the wheels were checked byte for byte against it: no -trimpath, unlike
-// scripts/build-go.sh and the flake's hermetic build.
+// script-name -> bytes, stamping buildinfo and removing local build paths.
 func compileBinaries(version, goos, goarch, goBinary, commit, tmpDir, root string) (map[string][]byte, error) {
 	ldflags := stampLdflags(version, commit)
 
 	out := map[string][]byte{}
 	for _, b := range binaries {
 		target := filepath.Join(tmpDir, b.script+"_"+goos+"_"+goarch)
-		cmd := exec.Command(goBinary, "build", "-ldflags="+ldflags, "-o", target, "./cmd/"+b.script)
+		cmd := exec.Command(goBinary, "build", "-trimpath", "-ldflags="+ldflags, "-o", target, "./cmd/"+b.script)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
 		var stderr bytes.Buffer
@@ -338,22 +367,26 @@ func generateRecord(files []fileEntry) string {
 // is generated over the full list (including its own placeholder entry) and its
 // content is then filled in.
 func buildWheel(bins map[string][]byte, version, platformTag, outputDir, root string) (string, error) {
+	wheelVersion, err := semverToPEP440(version)
+	if err != nil {
+		return "", err
+	}
 	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
 	if err != nil {
 		return "", err
 	}
 
 	var files []fileEntry
-	files = append(files, fileEntry{importName + "/__init__.py", []byte(generateInitPy(version))})
+	files = append(files, fileEntry{importName + "/__init__.py", []byte(generateInitPy(wheelVersion))})
 	files = append(files, fileEntry{importName + "/__main__.py", []byte("from . import main\nmain()\n")})
 	for _, b := range binaries {
 		files = append(files, fileEntry{importName + "/bin/" + b.script, bins[b.script]})
 	}
 
-	distInfo := importName + "-" + version + ".dist-info"
+	distInfo := importName + "-" + wheelVersion + ".dist-info"
 	// PyPI renders this README at pypi.org/project/yolo-jail/, where a repository-relative
 	// link 404s, so its links are pinned to the release tag first (readmelinks.go).
-	files = append(files, fileEntry{distInfo + "/METADATA", []byte(generateMetadata(version, pinReadmeLinks(string(readme), version)))})
+	files = append(files, fileEntry{distInfo + "/METADATA", []byte(generateMetadata(wheelVersion, pinReadmeLinks(string(readme), version)))})
 	files = append(files, fileEntry{distInfo + "/WHEEL", []byte(generateWheelMetadata(platformTag))})
 	files = append(files, fileEntry{distInfo + "/entry_points.txt", []byte(generateEntryPoints())})
 	// Apache-2.0 §4 redistribution obligations: ship LICENSE + NOTICE inside the
@@ -370,7 +403,7 @@ func buildWheel(bins map[string][]byte, version, platformTag, outputDir, root st
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return "", err
 	}
-	wheelPath := filepath.Join(outputDir, importName+"-"+version+"-py3-none-"+platformTag+".whl")
+	wheelPath := filepath.Join(outputDir, importName+"-"+wheelVersion+"-py3-none-"+platformTag+".whl")
 	if err := writeWheel(files, wheelPath); err != nil {
 		return "", err
 	}

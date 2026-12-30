@@ -19,7 +19,7 @@ const uiBuiltAt = process.env.FLAPBOARD_BUILD_TIME ?? new Date().toISOString()
 
 // `vite build` writes to frontend/dist. `just web-sync` mirrors that output
 // into web/dist, the directory web/embed.go embeds into the Go binary.
-const backend = process.env.FLAPBOARD_BACKEND ?? 'http://127.0.0.1:8312'
+const backend = process.env.FLAPBOARD_BACKEND ?? 'http://127.0.0.1:8313'
 
 export default defineConfig({
   plugins: [react()],
@@ -33,6 +33,9 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
+    host: process.env.FLAPBOARD_FRONTEND_HOST ?? '0.0.0.0',
+    port: Number(process.env.PORT ?? 8312),
+    strictPort: true,
     proxy: {
       '/v1': backend,
       '/ui': backend,

@@ -461,6 +461,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "writer-gate: unexpected positional arguments:", strings.Join(fs.Args(), " "))
+		return 2
+	}
 	inv, err := load(*path)
 	if err != nil {
 		fmt.Fprintln(stderr, "writer-gate:", err)

@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Unreserved release version (X.Y.Z or X.Y.Z-pre; do not include v)"
+        description: "Unreserved release version (X.Y.Z or X.Y.Z-{alpha,beta,rc}[.-]N; do not include v)"
         required: true
         type: string
       sha:
@@ -86,8 +86,8 @@ jobs:
             echo "::error::Reruns are refused; inspect the original run read-only with the owner."
             exit 1
           fi
-          if ! printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "::error::Invalid release version '$RELEASE_VERSION' (want X.Y.Z or X.Y.Z-pre)."
+          if ! printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)[.-]?(0|[1-9][0-9]*))?$'; then
+            echo "::error::Invalid release version '$RELEASE_VERSION' (want X.Y.Z or X.Y.Z-{alpha,beta,rc}[.-]N)."
             exit 1
           fi
           if ! printf '%s\n' "$RELEASE_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
@@ -198,8 +198,29 @@ jobs:
           # When minting, built after web-sync, so //go:embed all:dist compiles against the bundle the tag will carry.
           tags=()
           if [ "$BRIDGE_ONLY" = true ]; then tags=(-tags bridge_only); fi
-          go build -trimpath "${tags[@]}" -ldflags "-s -w -X github.com/mschulkind-oss/flapboard/internal/cli.Version=${RELEASE_VERSION}" -o /dev/null ./cmd/flapboard
-          go run ./tools/build-wheels --version "$RELEASE_VERSION" --output-dir "$RUNNER_TEMP/wheels"
+          pkg="github.com/mschulkind-oss/flapboard/internal/buildinfo"
+          btime="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          go build -trimpath "${tags[@]}" -ldflags "-s -w -X ${pkg}.version=${RELEASE_VERSION} -X ${pkg}.commit=${RELEASE_SHA} -X ${pkg}.dirty=false -X ${pkg}.buildTime=${btime}" -o "$RUNNER_TEMP/flapboard" ./cmd/flapboard
+          expected="flapboard ${RELEASE_VERSION} (${RELEASE_SHA:0:7})"
+          actual="$("$RUNNER_TEMP/flapboard" version)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Target version '$actual', expected '$expected'."
+            exit 1
+          fi
+          # Use the trusted builder; build and read README/LICENSE from the frozen target.
+          git show "${GITHUB_SHA}:tools/build-wheels/main.go" > "$RUNNER_TEMP/main.go"
+          git show "${GITHUB_SHA}:tools/build-wheels/zipwheel.go" > "$RUNNER_TEMP/zipwheel.go"
+          git show "${GITHUB_SHA}:tools/build-wheels/readmelinks.go" > "$RUNNER_TEMP/readmelinks.go"
+          go run "$RUNNER_TEMP/main.go" "$RUNNER_TEMP/zipwheel.go" "$RUNNER_TEMP/readmelinks.go" --version "$RELEASE_VERSION" --output-dir "$RUNNER_TEMP/wheels"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Validate wheels before tagging
+        run: |
+          python -m pip install twine
+          python -m twine check --strict "$RUNNER_TEMP"/wheels/*.whl
 
   tag-and-release:
     needs: [eligibility, prepare-target]

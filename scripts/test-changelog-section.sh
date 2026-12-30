@@ -716,13 +716,13 @@ done
 expect_file "request workflow calls readonly target preparation" "$root/.github/workflows/release-request.yml" \
     'sh scripts/changelog-section.sh "\$RELEASE_VERSION"'
 expect_file "release workflow verifies immutable tag and section" "$root/.github/workflows/release.yml" \
-    'sh scripts/changelog-section.sh "\$RELEASE_VERSION"'
+    'sh "\$RUNNER_TEMP/changelog-section.sh" "\$RELEASE_VERSION"'
 expect_file "release.yml extracts the exact target notes blob" "$root/.github/workflows/release.yml" \
     'git show "\$\{RELEASE_SHA\}:CHANGELOG.md"'
 expect_file "release.yml renders the tag-pinned section" "$root/.github/workflows/release.yml" \
-    'sh scripts/changelog-section.sh --link-base "\$base" --unwrap "\$RELEASE_VERSION"'
+    'sh "\$RUNNER_TEMP/changelog-section.sh" --link-base "\$base" --unwrap "\$RELEASE_VERSION"'
 expect_file "release.yml hands rendered notes to GoReleaser" "$root/.github/workflows/release.yml" \
-    'args: release --clean --release-notes \$\{\{ runner\.temp \}\}/release-notes\.md'
+    'args: release --clean --config \$\{\{ runner\.temp \}\}/goreleaser\.yaml --release-notes \$\{\{ runner\.temp \}\}/release-notes\.md'
 
 # ungated_jobs <workflow> <gate-job> — print every job whose `needs:` chain does
 # not reach <gate-job>. The gate job existing is not the gate: a job that does

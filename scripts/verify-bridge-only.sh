@@ -88,8 +88,11 @@ if printf '%s\n' "$help" | grep -Eq -- '--(watch-on|unwatch-on|all-events)'; the
     echo "verify-bridge-only: bridge binary for $sha exposes a feature flag in watch --help; refusing bridge_only release." >&2
     exit 1
 fi
-if "$bin" watch --all-events >/dev/null 2>&1 </dev/null; then
-    echo "verify-bridge-only: bridge binary for $sha accepts --all-events; refusing bridge_only release." >&2
+rc=0
+diagnostic=$("$bin" watch --all-events 2>&1 </dev/null) || rc=$?
+if [ "$rc" -eq 0 ] || ! printf '%s\n' "$diagnostic" | grep -Fxq -- 'flag provided but not defined: -all-events'; then
+    echo "verify-bridge-only: bridge binary for $sha did not reject --all-events with the unknown-flag diagnostic; refusing bridge_only release." >&2
+    printf '%s\n' "$diagnostic" >&2
     exit 1
 fi
 echo "verify-bridge-only: $sha is a verified bridge-only revision."

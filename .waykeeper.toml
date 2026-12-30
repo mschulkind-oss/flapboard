@@ -1,5 +1,5 @@
 [ports.http]
-env = "PORT"
+env = "PORT"       # Vite HMR; Go stays on the internal FLAPBOARD_BIND port
 caddy = true          # serves https://flapboard.localhost
 
 [[tabs]]

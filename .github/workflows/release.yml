@@ -61,7 +61,8 @@ jobs:
             echo "::error::Tag v${RELEASE_VERSION} resolves to ${actual}, which is not ${RELEASE_SHA} or a tag-only bundle commit on it."
             exit 1
           fi
-          sh scripts/changelog-section.sh "$RELEASE_VERSION" >/dev/null
+          git show "${GITHUB_SHA}:scripts/changelog-section.sh" > "$RUNNER_TEMP/changelog-section.sh"
+          sh "$RUNNER_TEMP/changelog-section.sh" "$RELEASE_VERSION" >/dev/null
 
       - uses: actions/setup-go@v5
         if: inputs.bridge_only == true
@@ -108,7 +109,8 @@ jobs:
           set -euo pipefail
           base="https://github.com/${GITHUB_REPOSITORY}/blob/v${RELEASE_VERSION}"
           git show "${RELEASE_SHA}:CHANGELOG.md" > "$RUNNER_TEMP/CHANGELOG.md"
-          sh scripts/changelog-section.sh --link-base "$base" --unwrap "$RELEASE_VERSION" "$RUNNER_TEMP/CHANGELOG.md" > "$RUNNER_TEMP/release-notes.md"
+          git show "${GITHUB_SHA}:scripts/changelog-section.sh" > "$RUNNER_TEMP/changelog-section.sh"
+          sh "$RUNNER_TEMP/changelog-section.sh" --link-base "$base" --unwrap "$RELEASE_VERSION" "$RUNNER_TEMP/CHANGELOG.md" > "$RUNNER_TEMP/release-notes.md"
 
       - uses: actions/setup-go@v5
         with:
@@ -117,16 +119,23 @@ jobs:
 
       - name: Enforce unknown-frontmatter writer gate (feature release)
         if: inputs.bridge_only != true
-        run: go run ./tools/writer-gate -feature
+        run: |
+          git show "${GITHUB_SHA}:tools/writer-gate/main.go" > "$RUNNER_TEMP/writer-gate.go"
+          go run "$RUNNER_TEMP/writer-gate.go" -feature
 
       - name: Inventory unknown-frontmatter writers (bridge-only release)
         if: inputs.bridge_only == true
-        run: go run ./tools/writer-gate
+        run: |
+          git show "${GITHUB_SHA}:tools/writer-gate/main.go" > "$RUNNER_TEMP/writer-gate.go"
+          go run "$RUNNER_TEMP/writer-gate.go"
+
+      - name: Load trusted GoReleaser build policy
+        run: git show "${GITHUB_SHA}:.goreleaser.yaml" > "$RUNNER_TEMP/goreleaser.yaml"
 
       - uses: goreleaser/goreleaser-action@v7
         with:
           version: "~> v2"
-          args: release --clean --release-notes ${{ runner.temp }}/release-notes.md
+          args: release --clean --config ${{ runner.temp }}/goreleaser.yaml --release-notes ${{ runner.temp }}/release-notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GOFLAGS: ${{ inputs.bridge_only == true && '-tags=bridge_only' || '' }}
@@ -137,19 +146,27 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Refuse publication rerun
+        if: github.run_attempt != 1
+        run: |
+          echo "::error::Publication reruns are refused; inspect partial state read-only with the owner."
+          exit 1
+
       - name: Update Homebrew formula
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           RELEASE_VERSION: ${{ inputs.version }}
           BRIDGE_ONLY: ${{ inputs.bridge_only }}
+          RELEASE_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
           TAG="v${RELEASE_VERSION}"
           build_tags=""
           if [ "$BRIDGE_ONLY" = true ]; then build_tags='"-tags=bridge_only", '; fi
           VERSION="${RELEASE_VERSION}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           TARBALL="https://github.com/mschulkind-oss/flapboard/archive/refs/tags/${TAG}.tar.gz"
-          SHA256=$(curl -sL "$TARBALL" | sha256sum | cut -d' ' -f1)
+          SHA256=$(curl -fsSL "$TARBALL" | sha256sum | cut -d' ' -f1)
 
           cat > flapboard.rb <<FORMULA
           class Flapboard < Formula
@@ -164,9 +181,12 @@ jobs:
             def install
               ldflags = %W[
                 -s -w
-                -X github.com/mschulkind-oss/flapboard/internal/cli.Version=#{version}
+                -X github.com/mschulkind-oss/flapboard/internal/buildinfo.version=#{version}
+                -X github.com/mschulkind-oss/flapboard/internal/buildinfo.commit=${RELEASE_SHA}
+                -X github.com/mschulkind-oss/flapboard/internal/buildinfo.dirty=false
+                -X github.com/mschulkind-oss/flapboard/internal/buildinfo.buildTime=${BUILD_TIME}
               ]
-              system "go", "build", ${build_tags}*std_go_args(ldflags:), "./cmd/flapboard"
+              system "go", "build", "-trimpath", ${build_tags}*std_go_args(ldflags:), "./cmd/flapboard"
             end
 
             test do
@@ -193,6 +213,12 @@ jobs:
     permissions:
       actions: write
     steps:
+      - name: Refuse publication rerun
+        if: github.run_attempt != 1
+        run: |
+          echo "::error::Publication reruns are refused; inspect partial state read-only with the owner."
+          exit 1
+
       - name: Dispatch PyPI wheel publication
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}

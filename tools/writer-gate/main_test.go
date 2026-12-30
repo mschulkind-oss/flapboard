@@ -398,3 +398,12 @@ func TestSemverOrdering(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectPositionalArguments(t *testing.T) {
+	for _, args := range [][]string{{"unexpected"}, {"unexpected", "-feature"}, {"--", "unexpected"}} {
+		var out, errb bytes.Buffer
+		if code := run(args, &out, &errb); code != 2 || !strings.Contains(errb.String(), "unexpected positional arguments") {
+			t.Fatalf("%q: code=%d stderr=%s", args, code, errb.String())
+		}
+	}
+}

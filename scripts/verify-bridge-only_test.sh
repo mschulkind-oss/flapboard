@@ -152,6 +152,17 @@ test_only=$(finish "feature in test only")
 printf '%s\n' "$bridge" "$test_only" > "$list"
 expect pass "$test_only" "listed revision with feature names only in tests passes"
 
+# An unrelated runtime error must not masquerade as unknown-flag rejection.
+start "$bridge"
+cat > "$repo/cmd/flapboard/main.go" <<'EOF'
+package main
+import ("fmt"; "os")
+func main() { fmt.Fprintln(os.Stderr, "connection refused"); os.Exit(1) }
+EOF
+runtime_error=$(finish "runtime failure")
+printf '%s\n' "$runtime_error" > "$list"
+expect refuse "$runtime_error" "runtime error does not prove flag rejection"
+
 # Listed clean bridge revision still passes beside feature entries.
 printf '%s\n' "$feature_all" "$bridge" > "$list"
 expect pass "$bridge" "listed clean revision passes beside a feature entry"

@@ -260,6 +260,11 @@ func (g *gate) listRunsForQuery(ctx context.Context, workflowID int64, query url
 			return nil, err
 		}
 		all = append(all, result.WorkflowRuns...)
+		// Filtered Actions run queries expose at most 1,000 results. Dispatch
+		// proofs are newest-first; an older proof can be replaced by a fresh dispatch.
+		if query.Get("event") == dispatchEvent && len(all) == 1000 && result.TotalCount >= 1000 {
+			return all, nil
+		}
 		if next == nil {
 			if result.TotalCount != len(all) {
 				return nil, errors.New("the Actions run pagination was incomplete")
@@ -351,7 +356,7 @@ func (g *gate) requireJobs(ctx context.Context, runID int64, attempt int) error 
 			families[family][item.Name] = true
 		}
 	}
-	for _, required := range []string{"Linux (check-ci)", "macOS (build & test)"} {
+	for _, required := range requiredJobFamilies {
 		if len(families[required]) == 0 {
 			return fmt.Errorf("completed CI run is missing required job %q", required)
 		}
@@ -659,8 +664,10 @@ func newestDispatched(runs []run, repo, sha string, workflowID int64, before map
 	return &eligibleRuns[0]
 }
 
+var requiredJobFamilies = []string{"Linux (check-ci)", "Linux (Playwright e2e)", "macOS (build & test)"}
+
 func jobFamily(name string) string {
-	for _, family := range []string{"Linux (check-ci)", "macOS (build & test)"} {
+	for _, family := range requiredJobFamilies {
 		if name == family || strings.HasPrefix(name, family+" (") {
 			return family
 		}

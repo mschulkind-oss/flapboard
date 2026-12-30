@@ -204,7 +204,7 @@ func TestRunAndJobPaginationAreConsumed(t *testing.T) {
 }
 
 func TestMissingRequiredOrFailedJobsRefuse(t *testing.T) {
-	for _, mode := range []string{"missing-macos", "failed-linux", "empty"} {
+	for _, mode := range []string{"missing-macos", "missing-e2e", "failed-linux", "empty"} {
 		t.Run(mode, func(t *testing.T) {
 			api := newFakeAPI()
 			api.runs = []run{testRun(100, 1, "completed", "success")}
@@ -608,10 +608,10 @@ func (api *fakeAPI) serveJobs(w http.ResponseWriter, r *http.Request) {
 	if api.jobMode == "empty" {
 		jobs = nil
 	}
-	if api.jobMode == "missing-macos" {
+	if api.jobMode == "missing-macos" || api.jobMode == "missing-e2e" {
 		filtered := jobs[:0]
 		for _, item := range jobs {
-			if item.Name != "macOS (build & test)" {
+			if (api.jobMode != "missing-macos" || item.Name != "macOS (build & test)") && (api.jobMode != "missing-e2e" || item.Name != "Linux (Playwright e2e)") {
 				filtered = append(filtered, item)
 			}
 		}
@@ -968,5 +968,37 @@ func successfulJobs() []job {
 	return []job{
 		{Name: "Linux (check-ci)", Conclusion: "success"},
 		{Name: "macOS (build & test)", Conclusion: "success"},
+		{Name: "Linux (Playwright e2e)", Conclusion: "success"},
+	}
+}
+
+func TestDispatchPaginationCap(t *testing.T) {
+	for _, linkAtCap := range []bool{false, true} {
+		t.Run(fmt.Sprint(linkAtCap), func(t *testing.T) {
+			pages := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pages++
+				if pages > 10 {
+					t.Error("requested beyond GitHub's 1,000-run cap")
+					http.Error(w, "cap", http.StatusUnprocessableEntity)
+					return
+				}
+				if pages < 10 || linkAtCap {
+					q := r.URL.Query()
+					q.Set("page", fmt.Sprint(pages+1))
+					w.Header().Set("Link", "<http://"+r.Host+r.URL.Path+"?"+q.Encode()+">; rel=\"next\"")
+				}
+				_ = json.NewEncoder(w).Encode(runList{TotalCount: 1200, WorkflowRuns: make([]run, 100)})
+			}))
+			defer server.Close()
+			api := newFakeAPI()
+			g, _ := newTestGate(t, api)
+			g.baseURL = server.URL
+			g.deadline = g.now().Add(time.Minute)
+			runs, err := g.listRunsForQuery(context.Background(), 123, url.Values{"event": {dispatchEvent}, "branch": {branch}, "per_page": {"100"}})
+			if err != nil || len(runs) != 1000 || pages != 10 {
+				t.Fatalf("runs=%d pages=%d err=%v", len(runs), pages, err)
+			}
+		})
 	}
 }

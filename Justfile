@@ -190,9 +190,12 @@ dev host="0.0.0.0" port="":
         go run ./cmd/flapboard seed-demo --config .dev-store/config.yaml --init-if-missing
     fi
     # Overmind runs the Go backend (air, live reload) and Vite (HMR) from the Procfile.
-    export FLAPBOARD_BIND="$bind"
-    export FLAPBOARD_BACKEND="http://127.0.0.1:${bind##*:}"
-    exec overmind start
+    export PORT="${bind##*:}"
+    export FLAPBOARD_FRONTEND_HOST="${bind%:*}"
+    export FLAPBOARD_BIND="${FLAPBOARD_BIND:-127.0.0.1:8313}"
+    export FLAPBOARD_BACKEND="${FLAPBOARD_BACKEND:-http://$FLAPBOARD_BIND}"
+    # --no-port: Overmind must not rewrite PORT per process; Vite gets the forwarded $PORT as-is.
+    exec overmind start --no-port
 
 # Wipe and re-seed the fictional .dev-store/ demo dataset cleanly.
 dev-reset:
@@ -251,7 +254,11 @@ dev-ro host="" port="" store="": web-ensure
 
 check: format lint test
 
-check-ci: lint-ci test frontend-check storybook-build
+check-ci: lint-ci test frontend-check storybook-build script-tests
+
+# Keep every top-level script test in the read-only CI gate.
+script-tests:
+    node --test scripts/*.test.mjs
 
 # Frontend gate: format, lint, typecheck, Vitest, and the production build.
 # Installs workspace dependencies first when a clean checkout has none.

@@ -8,9 +8,14 @@ before:
 builds:
   - main: ./cmd/flapboard
     binary: flapboard
+    flags:
+      - -trimpath
     ldflags:
       - -s -w
-      - -X github.com/mschulkind-oss/flapboard/internal/cli.Version={{.Version}}
+      - -X github.com/mschulkind-oss/flapboard/internal/buildinfo.version={{.Version}}
+      - -X github.com/mschulkind-oss/flapboard/internal/buildinfo.commit={{.FullCommit}}
+      - -X github.com/mschulkind-oss/flapboard/internal/buildinfo.dirty=false
+      - -X github.com/mschulkind-oss/flapboard/internal/buildinfo.buildTime={{.Date}}
     env:
       - CGO_ENABLED=0
     goos:
