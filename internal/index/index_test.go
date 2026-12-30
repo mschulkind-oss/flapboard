@@ -2089,13 +2089,13 @@ func TestIndexPRActionsAndRebuild(t *testing.T) {
 		t.Fatalf("ListPRActions: list=%+v err=%v", list, err)
 	}
 
-	// Rebuild clears old pr_actions and RebuildPRActions repopulates them.
+	// Rebuild preserves snapshot tables (pr_actions is canonical-derived and repopulated by RebuildPRActions).
 	if _, _, err := idx.Rebuild(nil, nil); err != nil {
 		t.Fatalf("Rebuild: %v", err)
 	}
 	afterClear, err := idx.ListPRActions("", "")
-	if err != nil || len(afterClear) != 0 {
-		t.Fatalf("expected 0 pr_actions after Rebuild, got %d (err=%v)", len(afterClear), err)
+	if err != nil || len(afterClear) != 1 {
+		t.Fatalf("expected pr_actions preserved across Rebuild, got %d (err=%v)", len(afterClear), err)
 	}
 
 	a2 := a1

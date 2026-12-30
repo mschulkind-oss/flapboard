@@ -18,10 +18,21 @@ func (idx *Index) SetEventPublisher(fn func(evs ...model.Event)) {
 	idx.publisher = fn
 }
 
-// publish runs the registered publisher. The caller holds eventMu for writing.
+// publish runs the registered publisher. The caller holds eventMu for writing. Only persisted
+// events (Seq > 0 and an Epoch stamp) are delivered; anything else never reached the events
+// table, so subscribers would see a sequence and epoch that cannot be replayed.
 func (idx *Index) publish(evs ...model.Event) {
-	if idx.publisher != nil && len(evs) > 0 {
-		idx.publisher(evs...)
+	if idx.publisher == nil || len(evs) == 0 {
+		return
+	}
+	persisted := make([]model.Event, 0, len(evs))
+	for _, ev := range evs {
+		if ev.Seq > 0 && ev.Epoch != "" {
+			persisted = append(persisted, ev)
+		}
+	}
+	if len(persisted) > 0 {
+		idx.publisher(persisted...)
 	}
 }
 

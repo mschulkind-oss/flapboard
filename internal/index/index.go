@@ -489,6 +489,8 @@ func (idx *Index) initSchema() error {
 			`DROP TABLE IF EXISTS snapshot_state`,
 			`DROP TABLE IF EXISTS trust_history`,
 			`DROP TABLE IF EXISTS judgment_requests`,
+			// Rotate the epoch on every schema change so cursors from the old schema cannot resume.
+			`DELETE FROM meta WHERE key = 'epoch'`,
 		} {
 			if _, err := idx.db.Exec(stmt); err != nil {
 				return fmt.Errorf("reset ephemeral schema: %w", err)
@@ -835,10 +837,6 @@ func (idx *Index) Rebuild(projects []model.Project, bundles []store.TicketBundle
 		`DELETE FROM tickets_fts`,
 		`DELETE FROM events`,
 		`DELETE FROM idempotency_keys`,
-		`DELETE FROM pr_actions`,
-		`DELETE FROM roadmap_entries`,
-		`DELETE FROM project_docs`,
-		`DELETE FROM snapshot_state`,
 		`DELETE FROM trust_history`,
 		`DELETE FROM judgment_requests`,
 		`DELETE FROM attention_deferrals`,
@@ -1004,6 +1002,11 @@ func (idx *Index) moveTicketAndEvent(oldID string, moved model.Ticket, comments 
 		}
 	}
 
+	ev, err = commitEventTx(tx, idx.epoch, moved, ev)
+	if err != nil {
+		return model.Event{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return model.Event{}, err
 	}
@@ -1042,13 +1045,8 @@ func (idx *Index) upsertTicketAndEvent(t model.Ticket, ev model.Event, idempoten
 	if err := rebuildFTSTx(tx, t, comments); err != nil {
 		return model.Event{}, err
 	}
-	ev.Epoch = idx.epoch
-	populateEventProvenance(&ev, t)
-	ev, err = appendEventTx(tx, ev)
+	ev, err = commitEventTx(tx, idx.epoch, t, ev)
 	if err != nil {
-		return model.Event{}, err
-	}
-	if err := deleteDeferralsForEventTx(tx, ev); err != nil {
 		return model.Event{}, err
 	}
 	if idempotencyKey != "" {
@@ -1080,6 +1078,22 @@ func populateEventProvenance(ev *model.Event, t model.Ticket) {
 	if ev.LifecycleState == "" {
 		ev.LifecycleState = t.LifecycleState
 	}
+}
+
+// commitEventTx stamps the database epoch and the ticket's provenance onto ev, appends it to
+// the events table, and clears any attention deferrals the event resolves. Every persisted
+// event write goes through here so the stamping cannot drift between write paths.
+func commitEventTx(tx *sql.Tx, epoch string, t model.Ticket, ev model.Event) (model.Event, error) {
+	ev.Epoch = epoch
+	populateEventProvenance(&ev, t)
+	ev, err := appendEventTx(tx, ev)
+	if err != nil {
+		return model.Event{}, err
+	}
+	if err := deleteDeferralsForEventTx(tx, ev); err != nil {
+		return model.Event{}, err
+	}
+	return ev, nil
 }
 
 // AddCommentAndEvent writes a comment + updated ticket timestamp, refreshes FTS5, and appends an event.
@@ -1366,7 +1380,11 @@ func (idx *Index) GetComment(ticketID, commentID string) (model.Comment, error) 
 func (idx *Index) ListTickets(f ListFilter) ([]model.Ticket, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
+	return idx.listTicketsLocked(f)
+}
 
+// listTicketsLocked is ListTickets without taking idx.mu; callers must already hold it.
+func (idx *Index) listTicketsLocked(f ListFilter) ([]model.Ticket, error) {
 	// A multi-status IN list with a LIMIT makes SQLite sort every matching row
 	// (O(N) when most tickets are terminal). Query each status through the
 	// (status, updated_at DESC, id DESC) index with its own LIMIT and merge.
@@ -1380,7 +1398,7 @@ func (idx *Index) ListTickets(f ListFilter) ([]model.Ticket, error) {
 			seen[st] = true
 			sub := f
 			sub.Statuses = []string{st}
-			part, err := idx.listTicketsLocked(sub)
+			part, err := idx.queryTicketsLocked(sub)
 			if err != nil {
 				return nil, err
 			}
@@ -1397,10 +1415,10 @@ func (idx *Index) ListTickets(f ListFilter) ([]model.Ticket, error) {
 		}
 		return merged, nil
 	}
-	return idx.listTicketsLocked(f)
+	return idx.queryTicketsLocked(f)
 }
 
-func (idx *Index) listTicketsLocked(f ListFilter) ([]model.Ticket, error) {
+func (idx *Index) queryTicketsLocked(f ListFilter) ([]model.Ticket, error) {
 	where, args := buildFilterSQL(f, "t")
 	q := `
 		SELECT t.id, t.slug, t.aliases_json, t.project, t.kind, t.title, t.body, t.status, t.priority, t.proposed_priority, t.severity, t.proposed_severity,
@@ -1463,7 +1481,7 @@ func (idx *Index) SearchTickets(query string, f ListFilter) ([]model.SearchResul
 
 	ftsQuery := formatFTS5Query(strings.TrimSpace(query))
 	if ftsQuery == "" {
-		tickets, err := idx.ListTickets(f)
+		tickets, err := idx.listTicketsLocked(f)
 		if err != nil {
 			return nil, err
 		}
@@ -1716,7 +1734,7 @@ func (idx *Index) ListProjectSummaries() ([]model.ProjectSummary, error) {
 	}
 	for _, r := range sc {
 		c := counts[r.project]
-		if r.status != "resolved" && r.status != "closed" && r.status != "wontfix" {
+		if r.status != "resolved" && r.status != "closed" && r.status != "wontfix" && r.status != "upstreamed" && r.status != "dismissed" {
 			c[0] += r.n
 		}
 		c[1] += r.n
@@ -2341,6 +2359,8 @@ func slicesIntersects(a, b []string) bool {
 
 // CommentCounts returns a map of ticket_id -> comment count across all indexed tickets.
 func (idx *Index) CommentCounts() (map[string]int, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	rows, err := idx.db.Query(`SELECT ticket_id, COUNT(*) FROM comments GROUP BY ticket_id`)
 	if err != nil {
 		return nil, fmt.Errorf("comment counts: %w", err)
@@ -2392,6 +2412,8 @@ func stringArgs(ids []string) []any {
 // CommentCountsForTickets returns ticket_id -> comment count for the given ticket IDs only.
 // Tickets without comments are absent from the map; an empty ids slice yields an empty map.
 func (idx *Index) CommentCountsForTickets(ids []string) (map[string]int, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	out := make(map[string]int)
 	for _, chunk := range chunkStrings(ids, sqlInChunk) {
 		rows, err := idx.db.Query(`SELECT ticket_id, COUNT(*) FROM comments WHERE ticket_id IN (`+placeholders(len(chunk))+`) GROUP BY ticket_id`, stringArgs(chunk)...)
@@ -2426,6 +2448,8 @@ func (idx *Index) OutgoingCounts() (map[string][2]int, error) {
 // nil allowed slice means no restriction. Both the reporter project and the
 // target ticket project must be allowed before a row is counted.
 func (idx *Index) OutgoingCountsForProjects(allowed []string) (map[string][2]int, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	crows, err := idx.reporterCounts()
 	if err != nil {
 		return nil, fmt.Errorf("outgoing counts: %w", err)
@@ -2481,28 +2505,30 @@ func formatFTS5Query(raw string) string {
 			break
 		}
 		if raw[i] == '"' {
-			start := i
-			i++
+			i++ // opening quote
+			innerStart := i
+			closed := false
 			for i < len(raw) {
 				if raw[i] == '"' {
 					if i+1 < len(raw) && raw[i+1] == '"' {
-						i += 2
+						i += 2 // escaped quote inside the phrase
 						continue
 					}
-					i++
+					closed = true
 					break
 				}
 				i++
 			}
-			tok := raw[start:i]
-			if len(tok) == 1 || tok[len(tok)-1] != '"' {
-				tok += `"`
+			inner := raw[innerStart:i]
+			if closed {
+				i++ // consume the closing quote
 			}
-			// Skip empty quoted phrases ("") which FTS5 rejects as syntax errors.
-			if tok == `""` {
+			// Skip empty quoted phrases ("") which FTS5 rejects as syntax errors. An unterminated
+			// phrase is closed here, so the emitted literal is always balanced.
+			if inner == "" {
 				continue
 			}
-			toks = append(toks, ftsToken{text: tok, quoted: true})
+			toks = append(toks, ftsToken{text: `"` + inner + `"`, quoted: true})
 			continue
 		}
 		start := i
@@ -2531,7 +2557,7 @@ func formatFTS5Query(raw string) string {
 			out = append(out, `"`+t.text+`"`)
 			continue
 		}
-		if t.text == "NEAR" || needsFTS5Quote(t.text) {
+		if isFTS5KeywordPrefix(t.text) || needsFTS5Quote(t.text) {
 			escaped := strings.ReplaceAll(t.text, `"`, `""`)
 			out = append(out, `"`+escaped+`"`)
 		} else {
@@ -2539,6 +2565,17 @@ func formatFTS5Query(raw string) string {
 		}
 	}
 	return strings.Join(out, " ")
+}
+
+// isFTS5KeywordPrefix reports whether an unquoted token is an FTS5 keyword with an optional
+// '*' prefix marker (AND*, OR*, NOT*, NEAR*). FTS5 rejects these unquoted, so they are
+// emitted as quoted phrases instead.
+func isFTS5KeywordPrefix(tok string) bool {
+	switch strings.TrimSuffix(tok, "*") {
+	case "AND", "OR", "NOT", "NEAR":
+		return true
+	}
+	return false
 }
 
 func needsFTS5Quote(tok string) bool {
@@ -2607,6 +2644,8 @@ func (idx *Index) FlowStats(project, window string) (FlowStats, error) {
 // allowed slice means no restriction. An explicit project outside allowed yields
 // empty stats, and the global view sums and ranks only allowed projects.
 func (idx *Index) FlowStatsForProjects(project string, allowed []string, window string) (FlowStats, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	allow := allowSet(allowed)
 	denied := project != "" && allow != nil && !allow[project]
 	win := NormalizeFlowWindow(window)
@@ -2735,7 +2774,7 @@ func (idx *Index) FlowStatsForProjects(project string, allowed []string, window 
 			COALESCE(SUM(CASE WHEN project = ? THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN priority IN ('high','urgent') THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN kind = 'bug' THEN 1 ELSE 0 END), 0)
-		FROM tickets INDEXED BY idx_tickets_active WHERE status IN ('open','triaged','in_progress','needs_info') AND `+scopeSQL,
+		FROM tickets INDEXED BY idx_tickets_active WHERE status IN ('open','triaged','in_progress','needs_info') AND kind != 'roadmap' AND `+scopeSQL,
 		append([]any{model.InboxProject}, scopeArgs...)...).Scan(&fs.InboxOpen, &fs.HighUrgent, &fs.BugOpen)
 	if err != nil {
 		return fs, fmt.Errorf("flow stats active: %w", err)
@@ -2759,7 +2798,7 @@ func (idx *Index) FlowStatsForProjects(project string, allowed []string, window 
 			*total++
 		}
 	}
-	cRows, err := idx.db.Query(`SELECT created_at FROM tickets WHERE `+scopeSQL+` AND created_at >= ? AND created_at < ?`, append(append([]any{}, scopeArgs...), startStr, endStr)...)
+	cRows, err := idx.db.Query(`SELECT created_at FROM tickets WHERE `+scopeSQL+` AND kind != 'roadmap' AND created_at >= ? AND created_at < ?`, append(append([]any{}, scopeArgs...), startStr, endStr)...)
 	if err != nil {
 		return fs, fmt.Errorf("flow stats created window: %w", err)
 	}
@@ -2770,7 +2809,7 @@ func (idx *Index) FlowStatsForProjects(project string, allowed []string, window 
 		}
 	}
 	_ = cRows.Close()
-	uRows, err := idx.db.Query(`SELECT updated_at FROM tickets WHERE `+scopeSQL+` AND status IN ('resolved','upstreamed','closed') AND updated_at >= ? AND updated_at < ?`, append(append([]any{}, scopeArgs...), startStr, endStr)...)
+	uRows, err := idx.db.Query(`SELECT updated_at FROM tickets WHERE `+scopeSQL+` AND kind != 'roadmap' AND status IN ('resolved','upstreamed','closed') AND updated_at >= ? AND updated_at < ?`, append(append([]any{}, scopeArgs...), startStr, endStr)...)
 	if err != nil {
 		return fs, fmt.Errorf("flow stats cleared window: %w", err)
 	}
@@ -3819,6 +3858,8 @@ func upsertPRActionTx(tx *sql.Tx, a model.PRAction) error {
 
 // GetPRAction returns a single PRAction from the index by ID.
 func (idx *Index) GetPRAction(id string) (model.PRAction, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	norm := strings.ToUpper(strings.TrimSpace(id))
 	row := idx.db.QueryRow(`
 		SELECT id, ticket_id, type, head_sha, status, review_event, merge_method,
@@ -3843,6 +3884,8 @@ func (idx *Index) GetPRAction(id string) (model.PRAction, error) {
 
 // ListPRActions returns indexed PRActions, optionally filtered by ticketID and/or status.
 func (idx *Index) ListPRActions(ticketID, status string) ([]model.PRAction, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	var where []string
 	var args []any
 	if tid := strings.TrimSpace(ticketID); tid != "" {
