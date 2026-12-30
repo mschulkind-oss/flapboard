@@ -3,6 +3,7 @@ import type { FormEvent, ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { AppShell, Band, Badge, CmdCopy, DenseTable, Notice } from '../design-system'
 import type { DenseColumn } from '../design-system'
+import { safeExternalHref } from '../api/safeUrl'
 import { NAV_LINES } from './nav'
 import { postUIAction, useUIView } from './uiFetch'
 import type { JudgmentRequest, OutboxCommentItem, OutboxView } from './uiTypes'
@@ -256,6 +257,35 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
                   <span className="outbox-row-detail">
                     {p.Direction} · head {p.HeadSHAShort || 'no data'}
                   </span>
+                  {p.Title ? <span className="outbox-row-detail">Title: {p.Title}</span> : null}
+                  {p.Repo ? <span className="outbox-row-detail">Repo: {p.Repo}</span> : null}
+                  {p.BaseBranch || p.HeadBranch ? (
+                    <span className="outbox-row-detail">
+                      {p.HeadBranch || 'no data'} → {p.BaseBranch || 'no data'}
+                    </span>
+                  ) : null}
+                  {p.ReviewEvent ? (
+                    <span className="outbox-row-detail">Review: {p.ReviewEvent}</span>
+                  ) : null}
+                  {p.MergeMethod ? (
+                    <span className="outbox-row-detail">Merge: {p.MergeMethod}</span>
+                  ) : null}
+                  {p.Body ? <pre className="outbox-changes">{p.Body}</pre> : null}
+                  <span className="outbox-row-detail">
+                    <Link to={`/tickets/${p.DisplayID}`}>{p.DisplayID}</Link>
+                    {safeExternalHref(p.ExternalURL) ? (
+                      <>
+                        {' '}
+                        <a
+                          href={safeExternalHref(p.ExternalURL)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {p.ExternalKey || 'external'}
+                        </a>
+                      </>
+                    ) : null}
+                  </span>
                   {p.Stale ? (
                     <span className="outbox-stale-notice" role="status">
                       Stale: the PR head moved since this action was proposed. Dismiss it, then
@@ -404,7 +434,7 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
           ) : null}
           <ul>
             {items.map((c) => (
-              <li key={c.Comment.id} className="outbox-row">
+              <li key={`${c.Ticket.id}-${c.Comment.id}`} className="outbox-row">
                 <span className="outbox-row-target">
                   {ticketLink(c.DisplayID, c.Ticket.id)} · {c.Comment.author}: {c.Comment.body}{' '}
                   {c.IsFailed ? <Badge tone="danger">failed</Badge> : null}
@@ -519,6 +549,10 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
               <li key={p.Proposal.id} className="outbox-row">
                 <span className="outbox-row-target">
                   {p.Proposal.title} · proposed by {p.Proposal.proposed_by}
+                  {p.Proposal.rationale ? (
+                    <span className="outbox-row-detail">{p.Proposal.rationale}</span>
+                  ) : null}
+                  {p.ChangesJSON ? <pre className="outbox-changes">{p.ChangesJSON}</pre> : null}
                 </span>
                 {actionButtons({
                   approve: `/v1/ui/outbox/proposals/${p.Proposal.id}/approve`,
@@ -539,6 +573,13 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
     ...sections.filter((s) => s.count === 0),
   ]
   const compactSafety = view.HumanAuthenticated && !view.ReadOnly
+  const unavailable: string[] = []
+  if (view.CommentsUnavailable) unavailable.push('comments')
+  if (view.TicketsUnavailable) unavailable.push('tickets')
+  if (view.ProposalsUnavailable) unavailable.push('policy proposals')
+  if (view.BridgeUnavailable) unavailable.push('bridge outbox')
+  if (view.PRActionsUnavailable) unavailable.push('PR actions')
+  if (view.JudgmentRequestsUnavailable) unavailable.push('judgment requests')
   return (
     <div className="ds-page" aria-label="Outbox">
       <h1>Outbox</h1>
@@ -565,9 +606,9 @@ export function OutboxPage({ view, onAction }: OutboxPageProps) {
         </Notice>
       ) : null}
       {error ? <Notice tone="danger">{error}</Notice> : null}
-      {view.JudgmentRequestsUnavailable ? (
+      {unavailable.length > 0 ? (
         <Notice tone="warn">
-          Pending judgment requests could not be read; counts may be incomplete.
+          Could not read {unavailable.join(', ')}; counts may be incomplete.
         </Notice>
       ) : null}
       {pendingFirst.map((s) =>
@@ -632,7 +673,8 @@ export function OutboxRoute() {
           view={data}
           onAction={async (path, fields) => {
             await postUIAction(path, fields)
-            reload()
+            // Hold busy until the refreshed view settles so action buttons stay disabled meanwhile.
+            await reload()
           }}
         />
       ) : null}

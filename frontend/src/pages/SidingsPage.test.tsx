@@ -215,14 +215,28 @@ describe('SidingsPage', () => {
     await screen.findByText('Upstream fails on Node 24')
     const open = screen.getByRole('button', { name: /^Open/ })
     const all = screen.getByRole('button', { name: /^All/ })
-    expect(all).toHaveAttribute('aria-pressed', 'true')
-    expect(open).toHaveAttribute('aria-pressed', 'false')
+    // With no status in the URL or view, the effective status is 'open' (the server default).
+    expect(open).toHaveAttribute('aria-pressed', 'true')
+    expect(all).toHaveAttribute('aria-pressed', 'false')
     expect(open).toHaveTextContent('2')
     expect(all).toHaveTextContent('6')
     fetchMock.mockClear()
     fireEvent.click(screen.getByRole('button', { name: 'resolved' }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalled())
     expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/v1/ui/sidings?status=resolved')
+  })
+
+  it("'All' requests status=all and marks itself pressed from the effective status", async () => {
+    renderAt('/sidings')
+    await screen.findByText('Upstream fails on Node 24')
+    fetchMock.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: /^All/ }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/v1/ui/sidings?status=all')
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /^All/ })).toHaveAttribute('aria-pressed', 'true'),
+    )
+    expect(screen.getByRole('button', { name: /^Open/ })).toHaveAttribute('aria-pressed', 'false')
   })
 
   it('Clear appears for active filters and resets them', async () => {

@@ -1,0 +1,40 @@
+{
+  "Sidebar": {
+    "InboxItem": null,
+    "AdoptedProjects": null,
+    "TopProjects": null,
+    "OtherProjects": null,
+    "AllOpenCount": 0,
+    "AllTotalCount": 0,
+    "ActiveSurveyCount": 0,
+    "OutboxCount": 0,
+    "SurveysActive": false,
+    "OutboxActive": false,
+    "RoadmapActive": false,
+    "RoadmapCount": 0,
+    "SelectedProj": "",
+    "VantageActive": false,
+    "HumanAuthenticated": false,
+    "HumanAuthOrigin": "",
+    "OpenUnavailable": false,
+    "ActiveSurveyUnavailable": false,
+    "OutboxUnavailable": false,
+    "RoadmapUnavailable": false,
+    "OutgoingUnavailable": false,
+    "ExternalSummary": {
+      "source_count": 0,
+      "open_count": 0,
+      "total_count": 0
+    },
+    "ExternalUnavailable": false
+  },
+  "CommentsUnavailable": false,
+  "SelectedStatus": "",
+  "ActiveCount": 0,
+  "PausedCount": 0,
+  "CompletedCount": 0,
+  "AllCount": 0,
+  "Surveys": null,
+  "DevMode": false,
+  "ReadOnly": false
+}

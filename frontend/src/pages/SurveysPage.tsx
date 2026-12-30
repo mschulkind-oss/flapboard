@@ -21,7 +21,7 @@ const STATUS_TABS: { value: string; label: string; count: (v: SurveysView) => nu
   { value: 'active', label: 'Active', count: (v) => v.ActiveCount },
   { value: 'paused', label: 'Paused', count: (v) => v.PausedCount },
   { value: 'completed', label: 'Completed', count: (v) => v.CompletedCount },
-  { value: '', label: 'All', count: (v) => v.AllCount },
+  { value: 'all', label: 'All', count: (v) => v.AllCount },
 ]
 
 /** Segmented progress bar: each share is a flex segment so labels never clip with an ellipsis. */

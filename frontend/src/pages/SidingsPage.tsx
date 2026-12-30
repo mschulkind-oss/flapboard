@@ -93,6 +93,8 @@ export function SidingsContent({ view, filters, onFiltersChange }: SidingsConten
   const missing = view.MissingRepoSidings ?? []
   const gh = hostStatus(view)
   const statuses = (view.Statuses ?? []).filter((s) => s !== 'open')
+  // The server echoes the status it applied; with none in the URL or view the default is 'open'.
+  const effectiveStatus = filters.status || view.SelectedStatus || 'open'
   const filtered = Boolean(
     filters.q || filters.source || (filters.status && filters.status !== 'open'),
   )
@@ -195,7 +197,7 @@ export function SidingsContent({ view, filters, onFiltersChange }: SidingsConten
           <button
             type="button"
             className="seg-btn"
-            aria-pressed={filters.status === 'open'}
+            aria-pressed={effectiveStatus === 'open'}
             onClick={() => onFiltersChange({ status: 'open' })}
           >
             Open <span className="tab-count ds-num">{view.Summary.open_count}</span>
@@ -203,8 +205,8 @@ export function SidingsContent({ view, filters, onFiltersChange }: SidingsConten
           <button
             type="button"
             className="seg-btn"
-            aria-pressed={filters.status === ''}
-            onClick={() => onFiltersChange({ status: '' })}
+            aria-pressed={effectiveStatus === 'all'}
+            onClick={() => onFiltersChange({ status: 'all' })}
           >
             All <span className="tab-count ds-num">{view.Summary.total_count}</span>
           </button>
@@ -213,7 +215,7 @@ export function SidingsContent({ view, filters, onFiltersChange }: SidingsConten
               key={s}
               type="button"
               className="seg-btn"
-              aria-pressed={filters.status === s}
+              aria-pressed={effectiveStatus === s}
               onClick={() => onFiltersChange({ status: s })}
             >
               {s}

@@ -9,7 +9,8 @@ export interface LiveViewState<T> {
   error: string | null
   loading: boolean
   live: LiveStatus
-  reload: () => void
+  /** Resolves once the refresh it requests has settled (success, error, or abort). */
+  reload: () => Promise<void>
 }
 
 /** Max delay before an SSE burst triggers a reload; bursts are coalesced within this window. */
@@ -20,6 +21,14 @@ interface Run {
   ctl: AbortController
   busy: boolean
   again: boolean
+  /** Highest reload request sequence this run's in-flight load was started to satisfy. */
+  covered: number
+}
+
+/** A pending reload() caller, resolved only by a load started at or after its request. */
+interface Waiter {
+  seq: number
+  resolve: () => void
 }
 
 /**
@@ -45,6 +54,16 @@ export function useLiveView<T>(
   loadRef.current = load
   const enabled = opts.enabled ?? true
   const runRef = useRef<Run | null>(null)
+  // Each reload() call takes the next sequence number; waiters settle only once a load that
+  // started at or after their own sequence has finished, never early on an older in-flight load.
+  const reqSeqRef = useRef(0)
+  const waitersRef = useRef<Waiter[]>([])
+
+  const flushWaiters = useCallback((upTo: number) => {
+    const ready = waitersRef.current.filter((w) => w.seq <= upTo)
+    waitersRef.current = waitersRef.current.filter((w) => w.seq > upTo)
+    for (const w of ready) w.resolve()
+  }, [])
 
   // Start a load for the current query, or queue one follow-up if a load is already running.
   const runLoad = useCallback(() => {
@@ -56,6 +75,7 @@ export function useLiveView<T>(
     }
     run.busy = true
     run.again = false
+    run.covered = reqSeqRef.current
     loadRef
       .current(run.ctl.signal)
       .then((v) => {
@@ -69,7 +89,9 @@ export function useLiveView<T>(
       })
       .finally(() => {
         run.busy = false
+        // An aborted generation is superseded; its successor settles the waiters it inherits.
         if (run.ctl.signal.aborted) return
+        flushWaiters(run.covered)
         if (run.again) runLoad()
         else setLoading(false)
       })
@@ -80,12 +102,17 @@ export function useLiveView<T>(
   useEffect(() => {
     if (!enabled) return
     const ctl = new AbortController()
-    runRef.current = { ctl, busy: false, again: false }
+    runRef.current = { ctl, busy: false, again: false, covered: 0 }
     setLoading(true)
     runLoad()
     return () => ctl.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, ...deps])
+
+  // A disabled view never loads, so release any reload() callers instead of leaving them pending.
+  useEffect(() => {
+    if (!enabled) flushWaiters(Number.MAX_SAFE_INTEGER)
+  }, [enabled, flushWaiters])
 
   // Refreshes reuse the current generation; they never abort the request in flight.
   useEffect(() => {
@@ -136,6 +163,13 @@ export function useLiveView<T>(
     }
   }, [data, live, publish, publishStation])
 
-  const reload = useCallback(() => setTick((n) => n + 1), [])
+  const reload = useCallback(
+    () =>
+      new Promise<void>((resolve) => {
+        waitersRef.current.push({ seq: ++reqSeqRef.current, resolve })
+        setTick((n) => n + 1)
+      }),
+    [],
+  )
   return { data, error, loading, live, reload }
 }

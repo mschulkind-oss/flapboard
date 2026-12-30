@@ -59,7 +59,7 @@ export interface UIViewState<T> {
   data: T | null
   error: string | null
   loading: boolean
-  reload: () => void
+  reload: () => Promise<void>
 }
 
 /**

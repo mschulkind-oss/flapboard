@@ -22,6 +22,21 @@ function Probe({ load }: { load: (signal: AbortSignal) => Promise<number> }) {
   return <p>value:{v.data ?? 'none'}</p>
 }
 
+/** Exposes the hook's reload so a test can request a refresh while another load is in flight. */
+function Harness({
+  load,
+  handle,
+}: {
+  load: (signal: AbortSignal) => Promise<number>
+  handle: { reload?: () => Promise<void> }
+}) {
+  const v = useLiveView(load, [], {
+    eventSourceFactory: (u) => new FakeES(u) as unknown as EventSource,
+  })
+  handle.reload = v.reload
+  return <p>value:{v.data ?? 'none'}</p>
+}
+
 afterEach(() => {
   FakeES.instances = []
 })
@@ -58,5 +73,42 @@ describe('useLiveView', () => {
     await waitFor(() => expect(screen.getByText(`value:${calls}`)).toBeInTheDocument(), {
       timeout: 2000,
     })
+  })
+
+  it('does not resolve reload() when an older in-flight load settles before the refresh runs', async () => {
+    // Each load stays pending until the test resolves it, so the order of settlement is explicit.
+    const pending: Array<(n: number) => void> = []
+    const load = () => new Promise<number>((resolve) => pending.push(resolve))
+    const handle: { reload?: () => Promise<void> } = {}
+    render(<Harness load={load} handle={handle} />)
+    expect(pending).toHaveLength(1)
+
+    // Request a refresh while the initial load is still in flight; it must queue behind it.
+    let settled = false
+    let refreshed!: Promise<void>
+    act(() => {
+      refreshed = handle.reload!()
+      void refreshed.then(() => {
+        settled = true
+      })
+    })
+
+    // The older load settles first. Its finally must not flush the waiter for the newer request.
+    await act(async () => {
+      pending[0](1)
+    })
+    await waitFor(() => expect(pending).toHaveLength(2))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(settled).toBe(false)
+
+    // Only the follow-up load the refresh started settles the waiter.
+    await act(async () => {
+      pending[1](2)
+      await refreshed
+    })
+    expect(settled).toBe(true)
+    expect(screen.getByText('value:2')).toBeInTheDocument()
   })
 })
