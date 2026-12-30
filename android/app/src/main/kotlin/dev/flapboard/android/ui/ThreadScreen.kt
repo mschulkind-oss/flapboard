@@ -13,7 +13,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -32,12 +32,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.unit.dp
 import dev.flapboard.android.core.ApiResult
 import dev.flapboard.android.core.DraftValidation
 import dev.flapboard.android.core.FlapboardApiClient
 import dev.flapboard.android.core.PairingConfig
 import dev.flapboard.android.core.TicketDetailDto
+import dev.flapboard.android.data.AppSseCursor
 import dev.flapboard.android.data.ForegroundSseClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -53,7 +57,7 @@ fun ThreadScreen(
 ) {
     val scope = rememberCoroutineScope()
     val api = remember { FlapboardApiClient() }
-    val sse = remember { ForegroundSseClient() }
+    val sse = remember { ForegroundSseClient(store = AppSseCursor) }
     var detail by remember { mutableStateOf<TicketDetailDto?>(null) }
     var reply by remember { mutableStateOf("") }
     var statusMessage by remember { mutableStateOf<String?>(null) }
@@ -72,13 +76,21 @@ fun ThreadScreen(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(ticketId, config) {
         refresh()
         val c = config ?: return@LaunchedEffect
-        sse.stream(c) { ev ->
-            if (ev.ticketId.equals(ticketId, ignoreCase = true)) {
-                refresh()
-            }
+        // Stream only while the screen is STARTED; the SSE cursor survives a background/foreground cycle.
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            sse.stream(
+                config = c,
+                onEvent = { ev ->
+                    // Match the route ID, the fetched canonical ID, and any prior IDs after a move.
+                    val known = setOfNotNull(ticketId, detail?.id) + detail?.aliases.orEmpty()
+                    if (known.any { it.equals(ev.ticketId, ignoreCase = true) }) refresh()
+                },
+                onResync = { refresh() },
+            )
         }
     }
 
@@ -165,7 +177,7 @@ fun ThreadScreen(
                     },
                     enabled = !isSending && reply.isNotBlank(),
                 ) {
-                    Icon(Icons.Default.Send, contentDescription = "Send reply")
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send reply")
                 }
             }
         }

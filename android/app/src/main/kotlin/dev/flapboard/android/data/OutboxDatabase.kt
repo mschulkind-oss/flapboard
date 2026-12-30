@@ -21,5 +21,10 @@ abstract class OutboxDatabase : RoomDatabase() {
                     "flapboard_outbox.db",
                 ).build().also { instance = it }
             }
+
+        /** Test seam: substitute a database (or null to restore the on-disk singleton). */
+        internal fun overrideForTest(database: OutboxDatabase?) {
+            synchronized(this) { instance = database }
+        }
     }
 }

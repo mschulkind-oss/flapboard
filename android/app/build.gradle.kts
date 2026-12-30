@@ -38,6 +38,25 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
+    }
+
+    lint {
+        // Fatal lint: any error or warning fails :app:lintDebug and CI.
+        abortOnError = true
+        warningsAsErrors = true
+        checkDependencies = false
+        // Version-currency checks are excluded: upgrading AGP 8 -> 9 and the androidx BOM is a
+        // separate toolchain migration, tracked outside this hardening item.
+        disable += setOf("GradleDependency", "AndroidGradlePluginVersion")
+        xmlReport = true
+        htmlReport = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
     }
 }
 
@@ -67,4 +86,14 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
+    testImplementation(libs.androidx.test.ext.junit)
+    testImplementation(libs.androidx.room.testing)
+    testImplementation(libs.androidx.work.testing)
+    testImplementation(libs.okhttp.mockwebserver)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 }

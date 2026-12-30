@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Bearer tokens and the offline outbox must never leave the device via cloud backup or device transfer. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="flapboard_credentials.xml" />
+        <exclude domain="database" path="flapboard_outbox.db" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="flapboard_credentials.xml" />
+        <exclude domain="database" path="flapboard_outbox.db" />
+    </device-transfer>
+</data-extraction-rules>

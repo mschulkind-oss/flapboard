@@ -2,6 +2,7 @@ package dev.flapboard.android.core
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -11,7 +12,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 
 @Serializable
 data class TicketDto(
@@ -50,6 +50,8 @@ data class TicketDetailDto(
     val body: String = "",
     val status: String = "",
     val priority: String = "",
+    /** Prior canonical IDs after a `flapboard move`; used to keep SSE tracking across moves. */
+    val aliases: List<String> = emptyList(),
     val comments: List<CommentDto> = emptyList(),
 )
 
@@ -63,6 +65,13 @@ data class SseEventDto(
     @SerialName("display_id") val displayId: String = "",
     val status: String = "",
     val actor: String = "",
+)
+
+/** Body of an SSE `event: resync_required` frame: the epoch and head sequence to resume from. */
+@Serializable
+data class SseResyncDto(
+    val epoch: String = "",
+    @SerialName("head_seq") val headSeq: Long = 0,
 )
 
 @Serializable
@@ -86,12 +95,12 @@ sealed interface ApiResult<out T> {
     data class NetworkError(val message: String) : ApiResult<Nothing>
 }
 
+/**
+ * Hub REST client. Total: malformed URLs, invalid header values, transport failures, and
+ * non-JSON 2xx bodies all surface as [ApiResult.NetworkError] instead of throwing.
+ */
 class FlapboardApiClient(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build(),
+    private val client: OkHttpClient = FlapboardHttp.client,
     private val json: Json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = false
@@ -99,15 +108,14 @@ class FlapboardApiClient(
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    fun checkConnection(baseUrl: String, token: String): ApiResult<Unit> {
-        val url = normalizeBaseUrl(baseUrl) + "/v1/projects"
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $token")
-            .get()
-            .build()
-        return execute(req) { _, code -> ApiResult.Ok(Unit, code) }
-    }
+    fun checkConnection(baseUrl: String, token: String): ApiResult<Unit> =
+        execute({
+            Request.Builder()
+                .url(normalizeBaseUrl(baseUrl) + "/v1/projects")
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+        }) { _, code -> ApiResult.Ok(Unit, code) }
 
     fun createTicket(
         baseUrl: String,
@@ -119,7 +127,6 @@ class FlapboardApiClient(
         body: String,
         idempotencyKey: String,
     ): ApiResult<TicketDto> {
-        val url = normalizeBaseUrl(baseUrl) + "/v1/tickets"
         val payload = json.encodeToString(
             CreateTicketBody(
                 project = project,
@@ -129,16 +136,15 @@ class FlapboardApiClient(
                 context = mapOf("source" to "mobile-voice"),
             ),
         )
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $token")
-            .header("X-Actor", actor)
-            .header("Idempotency-Key", idempotencyKey)
-            .post(payload.toRequestBody(jsonMediaType))
-            .build()
-        return execute(req) { raw, code ->
-            ApiResult.Ok(json.decodeFromString<TicketDto>(raw), code)
-        }
+        return execute({
+            Request.Builder()
+                .url(normalizeBaseUrl(baseUrl) + "/v1/tickets")
+                .header("Authorization", "Bearer $token")
+                .header("X-Actor", actor)
+                .header("Idempotency-Key", idempotencyKey)
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+        }) { raw, code -> ApiResult.Ok(json.decodeFromString<TicketDto>(raw), code) }
     }
 
     fun addComment(
@@ -150,42 +156,52 @@ class FlapboardApiClient(
         parentId: String? = null,
         idempotencyKey: String,
     ): ApiResult<CommentDto> {
-        val url = normalizeBaseUrl(baseUrl) + "/v1/tickets/$ticketId/comments"
         val payload = json.encodeToString(AddCommentBody(body = body, parentId = parentId))
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $token")
-            .header("X-Actor", actor)
-            .header("Idempotency-Key", idempotencyKey)
-            .post(payload.toRequestBody(jsonMediaType))
-            .build()
-        return execute(req) { raw, code ->
-            ApiResult.Ok(json.decodeFromString<CommentDto>(raw), code)
-        }
+        return execute({
+            Request.Builder()
+                .url(normalizeBaseUrl(baseUrl) + "/v1/tickets/$ticketId/comments")
+                .header("Authorization", "Bearer $token")
+                .header("X-Actor", actor)
+                .header("Idempotency-Key", idempotencyKey)
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+        }) { raw, code -> ApiResult.Ok(json.decodeFromString<CommentDto>(raw), code) }
     }
 
     fun getTicket(
         baseUrl: String,
         token: String,
         ticketId: String,
-    ): ApiResult<TicketDetailDto> {
-        val url = normalizeBaseUrl(baseUrl) + "/v1/tickets/$ticketId"
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $token")
-            .get()
-            .build()
-        return execute(req) { raw, code ->
-            ApiResult.Ok(json.decodeFromString<TicketDetailDto>(raw), code)
-        }
-    }
+    ): ApiResult<TicketDetailDto> =
+        execute({
+            Request.Builder()
+                .url(normalizeBaseUrl(baseUrl) + "/v1/tickets/$ticketId")
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+        }) { raw, code -> ApiResult.Ok(json.decodeFromString<TicketDetailDto>(raw), code) }
 
-    private fun <T> execute(request: Request, decode: (String, Int) -> ApiResult<T>): ApiResult<T> =
-        try {
+    private fun <T> execute(
+        buildRequest: () -> Request,
+        decode: (String, Int) -> ApiResult<T>,
+    ): ApiResult<T> {
+        // Request.Builder throws IllegalArgumentException for malformed URLs or header values.
+        val request = try {
+            buildRequest()
+        } catch (e: IllegalArgumentException) {
+            return ApiResult.NetworkError("Invalid hub URL or header: ${e.message ?: "rejected"}")
+        }
+        return try {
             client.newCall(request).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
-                    decode(raw, resp.code)
+                    try {
+                        decode(raw, resp.code)
+                    } catch (_: SerializationException) {
+                        ApiResult.NetworkError("Malformed hub response (HTTP ${resp.code})")
+                    } catch (_: IllegalArgumentException) {
+                        ApiResult.NetworkError("Malformed hub response (HTTP ${resp.code})")
+                    }
                 } else {
                     ApiResult.HttpError(resp.code, extractErrorMessage(raw, resp.code))
                 }
@@ -193,6 +209,7 @@ class FlapboardApiClient(
         } catch (e: IOException) {
             ApiResult.NetworkError(e.message ?: "network error")
         }
+    }
 
     private fun extractErrorMessage(raw: String, code: Int): String {
         val parsed = runCatching {
@@ -211,6 +228,13 @@ class FlapboardApiClient(
             val trimmed = data.trim()
             if (trimmed.isEmpty() || !trimmed.startsWith("{")) return null
             return runCatching { sseJson.decodeFromString<SseEventDto>(trimmed) }.getOrNull()
+        }
+
+        /** Pure parser for an SSE `event: resync_required` data payload. */
+        fun parseResyncData(data: String): SseResyncDto? {
+            val trimmed = data.trim()
+            if (!trimmed.startsWith("{")) return null
+            return runCatching { sseJson.decodeFromString<SseResyncDto>(trimmed) }.getOrNull()
         }
     }
 }
