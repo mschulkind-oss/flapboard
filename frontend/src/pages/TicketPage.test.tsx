@@ -679,6 +679,8 @@ describe('TicketPage live updates', () => {
 
   it('refreshes for comment, dependency, and resync events and ignores unrelated tickets', async () => {
     const fetchMock = routeFetch(() => jsonResponse(linkedView))
+    const uiReads = () =>
+      fetchMock.mock.calls.filter((c) => String(c[0]).startsWith('/v1/ui/tickets/')).length
     renderTicket()
     await screen.findByRole('heading', { name: 'Build the ticket detail page' })
     const es = FakeEventSource.instances[0]
@@ -686,10 +688,10 @@ describe('TicketPage live updates', () => {
     act(() => es.named('ticket.updated', { type: 'ticket.updated', ticket_id: 'FLAP-99' }))
     act(() => es.named('comment.created', { type: 'comment.created', ticket_id: 'FLAP-99' }))
     await sleep(300)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(uiReads()).toBe(1)
 
     act(() => es.named('comment.created', { type: 'comment.created', ticket_id: 'FLAP-14' }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(uiReads()).toBe(2))
 
     // A dependency edge to the viewed ticket refreshes the graph's status.
     act(() =>
@@ -698,13 +700,13 @@ describe('TicketPage live updates', () => {
         ticket_id: 'FLAP-3',
       }),
     )
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(uiReads()).toBe(3))
 
     act(() => es.named('resync_required', { epoch: 'e', head_seq: 3 }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4))
+    await waitFor(() => expect(uiReads()).toBe(4))
 
     act(() => es.named('store.reindexed', { type: 'store.reindexed' }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(5))
+    await waitFor(() => expect(uiReads()).toBe(5))
   })
 
   it('keeps one tabbable graph stop when a live refresh drops the focused dependency', async () => {

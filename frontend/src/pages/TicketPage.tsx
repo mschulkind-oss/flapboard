@@ -9,6 +9,7 @@ import { RelativeTime } from '../components/RelativeTime'
 import { RequestPanel } from '../components/RequestPanel'
 import { safeExternalHref } from '../api/safeUrl'
 import { DependencyGraph, type GraphNode } from '../components/DependencyGraph'
+import { TicketDAG } from '../components/TicketDAG'
 import { MarkdownView, type ProjectDirectory } from '../components/MarkdownView'
 import { ProjectCardLink } from '../components/ProjectCard'
 import { ActorLink, githubAuthor, shortActorName } from '../components/ActorLink'
@@ -840,6 +841,7 @@ export function TicketDetail({ view, onChanged }: { view: TicketView; onChanged?
   const depsFirst = hasDeps || Boolean(view.DependenciesUnavailable)
   const deps = (
     <Band title="Dependencies">
+      {hasDeps && <TicketDAG ticketId={t.id} refreshKey={t.updated_at} />}
       <DependencyGraph
         center={{
           display_id: view.DisplayID,

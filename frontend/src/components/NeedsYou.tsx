@@ -71,7 +71,7 @@ function RowControls({
       </label>
       <button
         type="button"
-        className="btn btn-muted"
+        className="needs-you-btn"
         disabled={readOnly || rank.trim() === ''}
         onClick={() => applyRank(Number(rank))}
       >
@@ -79,7 +79,7 @@ function RowControls({
       </button>
       <button
         type="button"
-        className="btn btn-muted"
+        className="needs-you-btn"
         disabled={readOnly || t.human_rank === undefined}
         onClick={() => {
           setRank('')
@@ -102,9 +102,14 @@ export function NeedsYouStrip({ rows, unavailable, readOnly, onChanged }: NeedsY
   const items = rows ?? []
   return (
     <section className="needs-you" aria-label="Needs You">
-      <h2 className="needs-you-title">Needs You</h2>
+      <div className="needs-you-header">
+        <h2 className="needs-you-title">Needs You</h2>
+        {!unavailable && items.length > 0 && (
+          <span className="needs-you-count">{items.length} waiting</span>
+        )}
+      </div>
       {unavailable ? (
-        <p role="alert" className="needs-you-empty">
+        <p role="alert" className="needs-you-empty needs-you-empty-alert">
           Needs You is unavailable right now.
         </p>
       ) : items.length === 0 ? (
@@ -116,34 +121,43 @@ export function NeedsYouStrip({ rows, unavailable, readOnly, onChanged }: NeedsY
             const req = t.request
             return (
               <li key={t.id} className="needs-you-row" data-testid="needs-you-row">
-                <div className="needs-you-head">
-                  <span className="needs-you-type">{req?.type ?? 'request'}</span>
-                  <span className="needs-you-status">{t.status}</span>
-                  <span className="needs-you-priority">{t.priority}</span>
-                  <span className="needs-you-rank">
-                    {t.human_rank === undefined ? (
-                      <>
-                        unranked
-                        {req?.filed_at && (
-                          <>
-                            {' · filed '}
-                            <RelativeTime value={req.filed_at} />
-                          </>
-                        )}
-                      </>
-                    ) : (
-                      `rank ${t.human_rank}`
+                <div className="needs-you-main">
+                  <span className="needs-you-badges">
+                    <span className="needs-you-type">{req?.type ?? 'request'}</span>
+                    <span className="needs-you-priority" data-priority={t.priority}>
+                      {t.priority}
+                    </span>
+                    <span className="needs-you-status">{t.status}</span>
+                    {t.self_filed && <span className="needs-you-self">self-filed</span>}
+                  </span>
+                  <Link
+                    className="needs-you-link"
+                    to={`/tickets/${encodeURIComponent(t.id)}`}
+                    title={row.DisplayID}
+                  >
+                    <code className="needs-you-id">{t.id}</code>
+                    <span className="needs-you-subject">{t.title}</span>
+                  </Link>
+                  <span className="needs-you-meta">
+                    <span className="needs-you-rank">
+                      {t.human_rank === undefined ? (
+                        <>
+                          unranked
+                          {req?.filed_at && (
+                            <>
+                              {' · filed '}
+                              <RelativeTime value={req.filed_at} />
+                            </>
+                          )}
+                        </>
+                      ) : (
+                        `rank ${t.human_rank}`
+                      )}
+                    </span>
+                    {req && req.requester === '' && (
+                      <span className="needs-you-redacted">requester hidden</span>
                     )}
                   </span>
-                  {t.self_filed && <span className="needs-you-self">self-filed</span>}
-                </div>
-                <div className="needs-you-title-row">
-                  <Link to={`/tickets/${encodeURIComponent(t.id)}`}>
-                    <code>{row.DisplayID}</code> {t.title}
-                  </Link>
-                  {req && req.requester === '' && (
-                    <span className="needs-you-redacted muted">requester hidden</span>
-                  )}
                 </div>
                 <RowControls row={row} readOnly={Boolean(readOnly)} onChanged={onChanged} />
               </li>

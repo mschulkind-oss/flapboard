@@ -692,6 +692,9 @@
     background 0.1s ease,
     border-color 0.1s ease;
 }
+.ds-sidebar li a:visited .nav-name {
+  color: var(--text);
+}
 .ds-sidebar li a:hover {
   color: var(--text);
   background: var(--panel);
@@ -706,6 +709,10 @@
   border-color: var(--border);
   font-weight: 600;
   text-decoration: none;
+}
+.ds-sidebar li a[aria-current='page']:visited .nav-name,
+.ds-sidebar li a.ds-nav-current:visited .nav-name {
+  color: var(--amber-ink);
 }
 .ds-nav-label {
   margin: 0;

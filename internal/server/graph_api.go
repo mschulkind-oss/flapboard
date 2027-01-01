@@ -15,8 +15,9 @@ import (
 
 // Bounds for the visible-only upstream walk of a graph read (TG-D11).
 const (
-	graphMaxDepth = 32
-	graphMaxLimit = 100
+	graphMaxDepth          = 32
+	graphMaxLimit          = 100
+	graphMaxComponentNodes = 150
 )
 
 // graphMaxUpstreamNodes is the upstream node budget (500). Var so budget tests can shrink it and
@@ -420,10 +421,196 @@ func buildTicketGraph(gate *readGate, rawID, direction string, limit int, cursor
 	}, nil
 }
 
+// buildTransitiveTicketGraph builds the policy-filtered connected component graph containing rawID
+// across both upstream and downstream links, bounded to maxNodes visible tickets.
+func buildTransitiveTicketGraph(gate *readGate, rawID string, maxNodes int) (model.TicketGraph, error) {
+	if gate == nil || gate.srv == nil || gate.srv.hub == nil || !gate.ticketIDReadable(rawID) {
+		return model.TicketGraph{}, errGraphNotFound
+	}
+	root, _, err := gate.srv.hub.GetTicket(rawID, "")
+	if err != nil {
+		return model.TicketGraph{}, errGraphNotFound
+	}
+	if maxNodes < 1 {
+		maxNodes = graphMaxComponentNodes
+	}
+
+	visited := map[string]bool{root.ID: true}
+	order := []string{root.ID}
+	queue := []string{root.ID}
+	limited := false
+
+	for len(queue) > 0 {
+		// Expand in batches so BFS stays fast on multi-hop components.
+		batch := queue
+		queue = nil
+		bEdges, bTickets, err := loadLinks(gate, batch)
+		if err != nil {
+			return model.TicketGraph{}, err
+		}
+		for _, id := range batch {
+			ls := neighbourSets(gate, bEdges, bTickets, id)
+			for _, next := range append(slices.Clone(ls.up), ls.down...) {
+				if visited[next] {
+					continue
+				}
+				if len(visited) >= maxNodes {
+					limited = true
+					continue
+				}
+				visited[next] = true
+				order = append(order, next)
+				queue = append(queue, next)
+			}
+		}
+	}
+
+	pEdges, pTickets, err := loadLinks(gate, order)
+	if err != nil {
+		return model.TicketGraph{}, err
+	}
+	pTickets[root.ID] = root
+
+	slices.Sort(order)
+	nodes := make([]model.GraphNode, 0, len(order))
+	for _, id := range order {
+		rawTicket, ok := pTickets[id]
+		if !ok {
+			continue
+		}
+		t := gate.deriveTicket(rawTicket)
+		req := gate.redactRequest(t)
+		ls := neighbourSets(gate, pEdges, pTickets, id)
+		isRoot := id == root.ID
+		n := model.GraphNode{
+			ID:                       t.ID,
+			DisplayID:                t.DisplayID(),
+			Project:                  t.Project,
+			Title:                    t.Title,
+			Kind:                     t.Kind,
+			Status:                   t.Status,
+			DuplicateOf:              t.DuplicateOf,
+			Fulfillment:              model.DependencyFulfillment(t),
+			UpstreamCount:            len(ls.up),
+			DownstreamCount:          len(ls.down),
+			UpstreamExpanded:         true,
+			DownstreamExpanded:       true,
+			IsRoot:                   isRoot,
+			HumanRank:                model.TicketHumanRank(t),
+			SelfFiled:                boolOr(t.SelfFiledView),
+			AllDependenciesFulfilled: boolOr(t.AllDependenciesFulfilledView),
+		}
+		if req.Request != nil {
+			n.Request = req.Request
+		}
+		nodes = append(nodes, n)
+	}
+
+	var edges []model.GraphEdge
+	seenEdge := map[[2]string]bool{}
+	for _, e := range pEdges {
+		if !visited[e.TicketID] || !visited[e.DependsOnID] {
+			continue
+		}
+		key := [2]string{e.DependsOnID, e.TicketID}
+		if seenEdge[key] {
+			continue
+		}
+		seenEdge[key] = true
+		edges = append(edges, model.GraphEdge{
+			From:        e.DependsOnID,
+			To:          e.TicketID,
+			Attribution: gate.redactGraphAttribution(declFromEdge(e)),
+		})
+	}
+	slices.SortFunc(edges, func(a, b model.GraphEdge) int {
+		if c := strings.Compare(a.From, b.From); c != 0 {
+			return c
+		}
+		return strings.Compare(a.To, b.To)
+	})
+
+	walk := &upstreamWalk{gate: gate}
+	walk.run(root)
+
+	declined := []model.GraphDeclinedPrerequisite{}
+	for id, d := range walk.depth {
+		if id != root.ID && model.DependencyFulfillment(walk.tickets[id]) == model.FulfillmentDeclined {
+			declined = append(declined, model.GraphDeclinedPrerequisite{ID: id, Depth: d})
+		}
+	}
+	sort.Slice(declined, func(i, j int) bool {
+		if declined[i].Depth != declined[j].Depth {
+			return declined[i].Depth < declined[j].Depth
+		}
+		return declined[i].ID < declined[j].ID
+	})
+
+	issues := []model.GraphIssue{}
+	seenIssue := map[model.GraphIssue]bool{}
+	for _, is := range walk.issues {
+		if !seenIssue[is] {
+			seenIssue[is] = true
+			issues = append(issues, is)
+		}
+	}
+	slices.SortFunc(issues, func(a, b model.GraphIssue) int {
+		if c := strings.Compare(a.Kind, b.Kind); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.From, b.From); c != 0 {
+			return c
+		}
+		return strings.Compare(a.To, b.To)
+	})
+
+	reasons := []string{}
+	if limited || walk.limited {
+		reasons = append(reasons, "traversal_limit")
+	}
+	for _, is := range issues {
+		reasons = append(reasons, is.Kind)
+	}
+	slices.Sort(reasons)
+	reasons = slices.Compact(reasons)
+
+	upstreamComplete := !walk.limited
+	return model.TicketGraph{
+		RootID:                root.ID,
+		Scope:                 "visible_only",
+		Complete:              !limited && upstreamComplete && len(issues) == 0,
+		IncompleteReasons:     reasons,
+		UpstreamScanComplete:  upstreamComplete,
+		Nodes:                 nodes,
+		Edges:                 edges,
+		DeclinedPrerequisites: declined,
+		Issues:                issues,
+		Pagination: model.GraphPagination{
+			Direction:  "both",
+			Limit:      maxNodes,
+			HasMore:    limited,
+			NextCursor: "",
+		},
+	}, nil
+}
+
 // handleGetTicketGraph serves GET /v1/tickets/{id}/graph (TG-D11).
 func (s *Server) handleGetTicketGraph(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	q := r.URL.Query()
+	if q.Get("transitive") == "true" || q.Get("transitive") == "1" {
+		g, err := buildTransitiveTicketGraph(s.newReadGateForRequest(r), id, graphMaxComponentNodes)
+		if errors.Is(err, errGraphNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("ticket %q not found", id))
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "graph_failed", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, g)
+		return
+	}
 	direction := q.Get("direction")
 	if direction == "" {
 		direction = "both"

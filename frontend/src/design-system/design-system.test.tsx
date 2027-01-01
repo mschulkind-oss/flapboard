@@ -366,6 +366,7 @@ describe('tokens.css regressions', () => {
       ':where(a, a:visited)',
       '.ds-shell a:visited',
       '.ds-sidebar li a:visited',
+      '.ds-sidebar li a:visited .nav-name',
       '.ds-shell a.ds-btn:visited',
       '.ds-shell a.ds-logo:visited',
     ]) {

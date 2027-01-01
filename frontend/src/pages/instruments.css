@@ -396,7 +396,8 @@
   gap: 6px;
   font-weight: 700;
 }
-.section-link {
+.section-link,
+.section-link:visited {
   font-family: var(--mono);
   font-size: 11px;
   color: var(--blue);
