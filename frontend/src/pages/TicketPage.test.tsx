@@ -680,7 +680,9 @@ describe('TicketPage live updates', () => {
   it('refreshes for comment, dependency, and resync events and ignores unrelated tickets', async () => {
     const fetchMock = routeFetch(() => jsonResponse(linkedView))
     const uiReads = () =>
-      fetchMock.mock.calls.filter((c) => String(c[0]).startsWith('/v1/ui/tickets/')).length
+      fetchMock.mock.calls.filter(
+        (c) => String(c[0]).startsWith('/v1/ui/tickets/') && !String(c[0]).includes('/graph'),
+      ).length
     renderTicket()
     await screen.findByRole('heading', { name: 'Build the ticket detail page' })
     const es = FakeEventSource.instances[0]

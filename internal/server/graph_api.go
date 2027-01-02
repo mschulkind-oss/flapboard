@@ -596,10 +596,19 @@ func buildTransitiveTicketGraph(gate *readGate, rawID string, maxNodes int) (mod
 
 // handleGetTicketGraph serves GET /v1/tickets/{id}/graph (TG-D11).
 func (s *Server) handleGetTicketGraph(w http.ResponseWriter, r *http.Request) {
+	s.serveTicketGraph(w, r, s.newReadGateForRequest(r))
+}
+
+// handleUITicketGraph serves GET /v1/ui/tickets/{id}/graph for the browser SPA using the web read gate.
+func (s *Server) handleUITicketGraph(w http.ResponseWriter, r *http.Request) {
+	s.serveTicketGraph(w, r, s.newWebReadGateForRequest(r))
+}
+
+func (s *Server) serveTicketGraph(w http.ResponseWriter, r *http.Request, gate *readGate) {
 	id := r.PathValue("id")
 	q := r.URL.Query()
 	if q.Get("transitive") == "true" || q.Get("transitive") == "1" {
-		g, err := buildTransitiveTicketGraph(s.newReadGateForRequest(r), id, graphMaxComponentNodes)
+		g, err := buildTransitiveTicketGraph(gate, id, graphMaxComponentNodes)
 		if errors.Is(err, errGraphNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("ticket %q not found", id))
 			return
@@ -636,7 +645,7 @@ func (s *Server) handleGetTicketGraph(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	g, err := buildTicketGraph(s.newReadGateForRequest(r), id, direction, limit, cursor)
+	g, err := buildTicketGraph(gate, id, direction, limit, cursor)
 	if errors.Is(err, errGraphNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("ticket %q not found", id))
 		return

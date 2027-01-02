@@ -473,7 +473,7 @@ export function TicketDAG({ ticketId, refreshKey }: TicketDAGProps) {
 
     try {
       Promise.resolve(
-        fetch(`/v1/tickets/${encodeURIComponent(ticketId)}/graph?transitive=true`, {
+        fetch(`/v1/ui/tickets/${encodeURIComponent(ticketId)}/graph?transitive=true`, {
           signal: ctl.signal,
         }),
       )

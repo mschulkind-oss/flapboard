@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -236,5 +237,48 @@ func TestTicketGraphTransitiveScopeIsolation(t *testing.T) {
 	codeHidden, _, _ := graphTestGet(t, ts, "tok-alpha", "/v1/tickets/"+hidden.ID+"/graph?transitive=true")
 	if codeHidden != http.StatusNotFound {
 		t.Fatalf("hidden root transitive status = %d, want 404", codeHidden)
+	}
+}
+
+// TestTicketGraphTransitiveUIRouteNoBearer verifies the browser UI route serves the transitive
+// DAG JSON without an API bearer token (guarded by requireUIWebAuth + web read gate).
+func TestTicketGraphTransitiveUIRouteNoBearer(t *testing.T) {
+	t.Parallel()
+	ts, _, h := newPolicyTestServer(t, false)
+	a, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project: "alpha",
+		Title:   "ui route A",
+		Kind:    "task",
+		Actor:   "test",
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket a: %v", err)
+	}
+	b, _, err := h.CreateTicket(hub.CreateTicketInput{
+		Project:   "alpha",
+		Title:     "ui route B",
+		Kind:      "task",
+		Actor:     "test",
+		DependsOn: []string{a.ID},
+	})
+	if err != nil {
+		t.Fatalf("CreateTicket b: %v", err)
+	}
+
+	// Issue a plain browser GET with no Authorization header (graphTestGet always sets Bearer).
+	resp, err := ts.Client().Get(ts.URL + "/v1/ui/tickets/" + b.ID + "/graph?transitive=true")
+	if err != nil {
+		t.Fatalf("GET UI graph route: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	var g model.TicketGraph
+	_ = json.Unmarshal(buf.Bytes(), &g)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("UI graph route without bearer status = %d (%s), want 200", resp.StatusCode, buf.String())
+	}
+	if len(g.Nodes) != 2 || len(g.Edges) != 1 || !hasEdge(g, a.ID, b.ID) {
+		t.Fatalf("UI graph route returned nodes=%d edges=%d (%s), want 2 and 1", len(g.Nodes), len(g.Edges), buf.String())
 	}
 }

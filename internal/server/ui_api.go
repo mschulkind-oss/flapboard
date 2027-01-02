@@ -130,6 +130,7 @@ func (s *Server) registerUIAPIRoutes() {
 	}
 	route("GET /v1/ui/board", s.handleWebBoard)
 	route("GET /v1/ui/tickets/{id}", s.handleWebTicket)
+	s.register(routeSpec{Pattern: "GET /v1/ui/tickets/{id}/graph", Action: routePolicyAction("GET /v1/ui/tickets/{id}/graph"), Tier: "UI read", Scope: "scoped", Handler: s.webSecurityHeaders(s.requireUIWebAuth(http.HandlerFunc(s.handleUITicketGraph)))})
 	route("GET /v1/ui/sidings", s.handleWebExternal)
 	route("GET /v1/ui/surveys", s.handleWebSurveys)
 	route("GET /v1/ui/outbox", s.handleWebOutbox)

@@ -12,7 +12,8 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.ds-crumbs a {
+.ds-crumbs a,
+.ds-crumbs a:visited {
   color: var(--text-secondary);
 }
 .ds-crumbs a:hover {
