@@ -108,8 +108,8 @@ export interface TicketDAGProps {
   refreshKey?: string
 }
 
-export const DAG_NODE_WIDTH = 236
-export const DAG_NODE_HEIGHT = 96
+export const DAG_NODE_WIDTH = 312
+export const DAG_NODE_HEIGHT = 128
 
 const MIN_ZOOM = 0.6
 const MAX_ZOOM = 1.4
@@ -363,12 +363,12 @@ function edgeKindFromState(state: DAGNodeState | undefined): LayoutEdge['kind'] 
  * Computes a deterministic layered layout for the dependency graph using dagre and returns
  * top-left positioned node coordinates alongside smooth SVG edge paths.
  */
-export function layoutDAG(graph: TicketGraphData, direction: 'LR' | 'TB' = 'LR'): DAGLayout {
+export function layoutDAG(graph: TicketGraphData, direction: 'LR' | 'TB' = 'TB'): DAGLayout {
   const g = new dagre.graphlib.Graph()
   g.setGraph({
     rankdir: direction,
-    nodesep: 28,
-    ranksep: 56,
+    nodesep: 24,
+    ranksep: 44,
     marginx: 20,
     marginy: 20,
   })
@@ -463,7 +463,7 @@ export function TicketDAG({ ticketId, refreshKey }: TicketDAGProps) {
   const [graph, setGraph] = useState<TicketGraphData | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(false)
-  const [direction, setDirection] = useState<'LR' | 'TB'>('LR')
+  const [direction, setDirection] = useState<'LR' | 'TB'>('TB')
   const [zoom, setZoom] = useState(1)
 
   useEffect(() => {
@@ -740,15 +740,13 @@ export function TicketDAG({ ticketId, refreshKey }: TicketDAGProps) {
                   }}
                   title={`${item.node.id}: ${item.node.title}`}
                 >
-                  <div className="dag-node-head">
-                    <code className="dag-node-id">{item.node.id}</code>
-                    <span className="dag-node-badges">
-                      <span className="dag-node-state" data-state={info.state}>
-                        {stateLabel(info.state)}
-                      </span>
-                      {item.node.is_root && <span className="dag-node-here">HERE</span>}
+                  <div className="dag-node-top">
+                    <span className="dag-node-state" data-state={info.state}>
+                      {stateLabel(info.state)}
                     </span>
+                    {item.node.is_root && <span className="dag-node-here">HERE</span>}
                   </div>
+                  <code className="dag-node-id">{item.node.id}</code>
                   <div className="dag-node-title">{item.node.title}</div>
                   <div className="dag-node-why">{info.why}</div>
                 </Link>

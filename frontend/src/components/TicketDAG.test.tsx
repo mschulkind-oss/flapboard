@@ -270,14 +270,19 @@ describe('TicketDAG component', () => {
     expect(within(viewport).getByText('HERE')).toBeInTheDocument()
   })
 
-  it('toggles LR/TB layout direction and zooms in, out, and reset', async () => {
+  it('toggles TB/LR layout direction and zooms in, out, and reset', async () => {
     mockGraphFetch(makeRichGraph())
     renderDAG('FB-3')
 
     const viewport = await screen.findByTestId('dag-viewport')
     const canvas = viewport.querySelector('.dag-canvas')!
-    expect(canvas).toHaveAttribute('data-direction', 'LR')
+    expect(canvas).toHaveAttribute('data-direction', 'TB')
     expect(canvas).toHaveAttribute('data-zoom', '1')
+
+    const lrBtn = screen.getByRole('button', { name: 'LR' })
+    fireEvent.click(lrBtn)
+    expect(lrBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(canvas).toHaveAttribute('data-direction', 'LR')
 
     const tbBtn = screen.getByRole('button', { name: 'TB' })
     fireEvent.click(tbBtn)
@@ -374,5 +379,54 @@ describe('TicketDAG component', () => {
     await waitFor(() => {
       expect(spy).toHaveBeenCalledTimes(2)
     })
+  })
+
+  it('gives long project ticket IDs room without crowding the state badge', async () => {
+    expect(DAG_NODE_WIDTH).toBeGreaterThanOrEqual(300)
+    expect(DAG_NODE_HEIGHT).toBeGreaterThanOrEqual(120)
+    mockGraphFetch({
+      root_id: 'POTATO-MUSIC-LAB-10',
+      scope: 'visible_only',
+      complete: true,
+      upstream_scan_complete: true,
+      nodes: [
+        makeNode({
+          id: 'POTATO-MUSIC-LAB-9',
+          title: 'Reconstruct piano research and experiments',
+          status: 'resolved',
+          fulfillment: 'fulfilled',
+        }),
+        makeNode({
+          id: 'POTATO-MUSIC-LAB-10',
+          title: 'Review reconstructed piano history and approve Neon campaign',
+          status: 'open',
+          fulfillment: 'outstanding',
+          request: { type: 'approval', requester: 'project:potato-music-lab/agent' },
+          is_root: true,
+          all_dependencies_fulfilled: true,
+        }),
+        makeNode({
+          id: 'POTATO-MUSIC-LAB-11',
+          title: 'Run approved Neon research implementation comparison',
+          status: 'triaged',
+          fulfillment: 'outstanding',
+          all_dependencies_fulfilled: false,
+        }),
+      ],
+      edges: [
+        { from: 'POTATO-MUSIC-LAB-9', to: 'POTATO-MUSIC-LAB-10' },
+        { from: 'POTATO-MUSIC-LAB-10', to: 'POTATO-MUSIC-LAB-11' },
+      ],
+    })
+    renderDAG('POTATO-MUSIC-LAB-10')
+    const viewport = await screen.findByTestId('dag-viewport')
+    const node = viewport.querySelector('.dag-node[data-node-id="POTATO-MUSIC-LAB-10"]')!
+    expect(node).toBeInTheDocument()
+    expect(within(node as HTMLElement).getByText('needs you')).toBeInTheDocument()
+    expect(within(node as HTMLElement).getByText('HERE')).toBeInTheDocument()
+    expect(within(node as HTMLElement).getByText('POTATO-MUSIC-LAB-10')).toBeInTheDocument()
+    expect(
+      within(node as HTMLElement).getByText('Approval needed · blocks 1 downstream'),
+    ).toBeInTheDocument()
   })
 })

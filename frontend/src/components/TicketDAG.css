@@ -233,13 +233,15 @@
 
 .dag-viewport {
   overflow: auto;
+  padding: 12px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 8px;
   background: var(--surface-1);
 }
 
 .dag-zoom-box {
   position: relative;
+  margin: 0 auto;
 }
 
 .dag-canvas {
@@ -311,10 +313,9 @@
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 8px 10px;
-  border-radius: 6px;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 8px;
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
   color: var(--text);
@@ -364,7 +365,7 @@
   box-shadow: var(--specular);
 }
 
-.dag-node-head {
+.dag-node-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -376,15 +377,10 @@
   font-family: var(--mono);
   font-size: 11px;
   font-weight: 700;
-  color: var(--text);
+  color: var(--text-secondary);
   white-space: nowrap;
-}
-
-.dag-node-badges {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dag-node-state,
@@ -436,9 +432,10 @@
 }
 
 .dag-node-title {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
-  line-height: 1.25;
+  line-height: 1.3;
+  max-height: 2.6em;
   color: var(--text);
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -447,8 +444,10 @@
 }
 
 .dag-node-why {
+  margin-top: auto;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
+  line-height: 1.3;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
